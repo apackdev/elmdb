@@ -49,8 +49,9 @@ pub use self::read::{
     read_packed_row, read_packed_row_projected, read_raw_dump_row, read_raw_stored_row,
     read_relations_in_filtered_in_txn, read_relations_in_in_txn, read_relations_out_filtered_in_txn,
     read_relations_out_in_txn, read_row_header, read_schema_epoch, read_single_field, read_stored_row, scan_adj_in_raw,
-    scan_adj_out_raw, scan_edges_by_kind, scan_live_type_keys_by_offset, scan_live_type_keys_in_range, scan_type_keys,
-    scan_type_keys_in_range, set_counter_in_txn, visit_adj_in_with_cursor, visit_adj_out_with_cursor,
+    scan_adj_out_raw, scan_all_type_keys_directed, scan_edges_by_kind, scan_live_type_keys_by_offset,
+    scan_live_type_keys_directed, scan_live_type_keys_in_range, scan_type_keys, scan_type_keys_in_range,
+    set_counter_in_txn, visit_adj_in_with_cursor, visit_adj_out_with_cursor,
 };
 use self::refs::*;
 use self::restore::*;
@@ -66,10 +67,9 @@ pub const CROSS_PROC_ENTITY_CAP: usize = 64;
 /// Magic bytes stored in `meta["format_magic"]` identifying a native elmdb v2 database.
 pub const DB_FORMAT_MAGIC: &[u8; 8] = b"ELMDBV2\0";
 /// On-disk database format version stored in `meta["format_version"]`.
-/// Current on-disk database format version (format 8: `commit_log` tree retired in favor of
-/// backend change journals, named per-index generation trees `idx/<id>/<tree_gen>`, and
-/// inline-capped covering values).
-pub const DB_FORMAT_VERSION: u32 = 8;
+/// Current on-disk database format version (format 9: single-partition total-ordered `TAG_MAIN`
+/// `Value` index with `240 B` zero-escaped `cut`-sentinel framing).
+pub const DB_FORMAT_VERSION: u32 = 9;
 
 const META_FORMAT_MAGIC_KEY: &[u8] = b"format_magic";
 const META_FORMAT_VERSION_KEY: &[u8] = b"format_version";

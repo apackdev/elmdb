@@ -275,9 +275,8 @@ pub(super) fn eval_terminal<R: KvRead>(
                 let mut conjuncts = Vec::new();
                 flatten_and(expr, &mut conjuncts);
                 if let Some(m) = ctx.find_best_compound_value_index(*type_id, &conjuncts, None)?
-                    && m.covers_all_conjuncts(conjuncts.len())
+                    && m.covers_all_conjuncts_exact(conjuncts.len())
                     && let Some(db) = ctx.open_index_ro(m.index_id)?
-                    && !index_has_aux_spillover(ctx, db, &m)?
                 {
                     let count = match m.byte_range {
                         None => {
@@ -285,11 +284,12 @@ pub(super) fn eval_terminal<R: KvRead>(
                             0
                         }
                         Some((ref start_inc, ref end_exc)) => {
-                            if m.index_fields.len() == 1
-                                && m.eq_conjuncts.len() == 1
-                                && m.trailing_conjunct.is_none()
-                                && let FilterExpr::Eq(_, val) = &conjuncts[m.eq_conjuncts[0]]
-                            {
+                            if m.index_fields.len() == 1 && m.eq_conjuncts.len() == 1 && m.trailing_conjunct.is_none() {
+                                let val = match &conjuncts[m.eq_conjuncts[0]] {
+                                    FilterExpr::Eq(_, v) => v,
+                                    FilterExpr::IsNull(_) => &CanonicalValue::Null,
+                                    _ => unreachable!("eq_conjuncts only binds Eq or IsNull"),
+                                };
                                 ctx.recorder.record_indexed_eq(m.index_id, hash_canonical_value(val));
                             } else {
                                 ctx.recorder.record_subdb_range(m.index_id, start_inc, end_exc);
@@ -468,44 +468,38 @@ pub(super) fn eval_terminal<R: KvRead>(
             Ok(QueryResult::Rows(rows))
         }
         TerminalSpec::Sum(field) => {
-            // Covering single-field `Value` index Sum pushdown (zero entity/bucket reads!).
+            // Covering single-field `Value` index Sum pushdown over `PART_NUMERIC` (zero entity reads!).
             if !ctx.force_unoptimized
                 && let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) = input
                 && let Some(idx) = ctx.find_ready_value_index(*type_id, *field)?
                 && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1)
                 && let Some(db) = ctx.open_index_ro(idx.id)?
             {
-                ctx.recorder.record_subdb_range(idx.id, value::RANGE_ALL_DATA.0, value::RANGE_ALL_DATA.1);
-                if !value::has_long_keys(ctx.txn, db)? && !value::has_unordered_keys(ctx.txn, db)? {
-                    let mut acc = ExactSum::default();
-                    let cancel = ctx.budgets.cancel;
-                    value::for_each_range_header(
-                        ctx.txn,
-                        db,
-                        value::RANGE_MAIN.0,
-                        value::RANGE_MAIN.1,
-                        |payload, count| {
-                            if let Some(flag) = cancel
-                                && flag.load(AtomicOrd::Relaxed)
-                            {
-                                return Err(ElmdbError::new(ErrorCode::Cancelled, "query cancelled"));
-                            }
-                            if let Some((hi, delta)) = value::decode_compound_numeric_pair(payload, 0)? {
-                                let lo = delta as f64;
-                                if !acc.add_repeated(hi, count) || (lo != 0.0 && !acc.add_repeated(lo, count)) {
-                                    return Err(ElmdbError::new(ErrorCode::ResourceLimit, "sum overflowed finite f64"));
-                                }
-                            }
-                            Ok(())
-                        },
-                    )?;
-                    let total = acc
-                        .try_total()
-                        .ok_or_else(|| ElmdbError::new(ErrorCode::ResourceLimit, "sum overflowed finite f64"))?;
-                    ctx.explain.pushed_filters.push("CoveringSum".to_string());
-                    ctx.explain.rows_returned = 1;
-                    return Ok(QueryResult::Sum(total));
-                }
+                let num_start = [value::TAG_MAIN, value::PART_NUMERIC];
+                let num_end = [value::TAG_MAIN, value::PART_NUMERIC + 1];
+                ctx.recorder.record_subdb_range(idx.id, &num_start, &num_end);
+                let mut acc = ExactSum::default();
+                let cancel = ctx.budgets.cancel;
+                value::for_each_range_header(ctx.txn, db, &num_start, &num_end, |payload, count| {
+                    if let Some(flag) = cancel
+                        && flag.load(AtomicOrd::Relaxed)
+                    {
+                        return Err(ElmdbError::new(ErrorCode::Cancelled, "query cancelled"));
+                    }
+                    if let Some((hi, delta)) = value::decode_compound_numeric_pair(payload, 0)? {
+                        let lo = delta as f64;
+                        if !acc.add_repeated(hi, count) || (lo != 0.0 && !acc.add_repeated(lo, count)) {
+                            return Err(ElmdbError::new(ErrorCode::ResourceLimit, "sum overflowed finite f64"));
+                        }
+                    }
+                    Ok(())
+                })?;
+                let total = acc
+                    .try_total()
+                    .ok_or_else(|| ElmdbError::new(ErrorCode::ResourceLimit, "sum overflowed finite f64"))?;
+                ctx.explain.pushed_filters.push("CoveringSum".to_string());
+                ctx.explain.rows_returned = 1;
+                return Ok(QueryResult::Sum(total));
             }
 
             let mut stream = eval_stream(ctx, input, None)?;
@@ -546,7 +540,8 @@ pub(super) fn eval_terminal<R: KvRead>(
             Ok(QueryResult::Sum(total))
         }
         TerminalSpec::MinMax(field) => {
-            // 2-seek O(log N) covering single-field `Value` index MinMax pushdown (zero entity reads!).
+            // 2-seek O(log N) covering single-field `Value` index MinMax pushdown (skipping `PART_NULL`
+            // via 1-row bounded boundary scans and resolving `> 240 B` `cut` tie groups on demand).
             if !ctx.force_unoptimized
                 && let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) = input
                 && let Some(tdef) = ctx.schema.type_by_id(*type_id)
@@ -556,43 +551,81 @@ pub(super) fn eval_terminal<R: KvRead>(
                 && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1)
                 && let Some(db) = ctx.open_index_ro(idx.id)?
             {
-                ctx.recorder.record_subdb_range(idx.id, value::RANGE_ALL_DATA.0, value::RANGE_ALL_DATA.1);
-                if !value::has_long_keys(ctx.txn, db)? && !value::has_unordered_keys(ctx.txn, db)? {
-                    let mut cur = ctx.txn.cursor(db)?;
-                    let min_v = match cur.seek_ge(value::RANGE_MAIN.0)? {
-                        Some((k, _)) => match k
-                            .strip_prefix(&[value::TAG_MAIN])
-                            .and_then(|r| r.len().checked_sub(8).map(|n| &r[..n]))
-                        {
-                            Some(payload) if !payload.is_empty() => value::decode_compound_column(payload, 0, hint)?,
-                            _ => None,
-                        },
-                        None => None,
-                    };
-                    let max_v = if min_v.is_some() {
-                        let last = match cur.seek_ge(value::RANGE_MAIN.1)? {
-                            Some(_) => cur.prev()?,
-                            None => cur.last()?,
-                        };
-                        match last {
-                            Some((k, _)) => match k
-                                .strip_prefix(&[value::TAG_MAIN])
-                                .and_then(|r| r.len().checked_sub(8).map(|n| &r[..n]))
-                            {
-                                Some(payload) if !payload.is_empty() => {
-                                    value::decode_compound_column(payload, 0, hint)?
-                                }
-                                _ => None,
-                            },
-                            None => None,
-                        }
-                    } else {
-                        None
-                    };
-                    ctx.explain.pushed_filters.push("CoveringMinMax".to_string());
-                    ctx.explain.rows_returned = 1;
-                    return Ok(QueryResult::MinMax { min: min_v, max: max_v });
+                fn first_boundary_key<R: KvRead>(
+                    txn: &R,
+                    db: SubDbHandle,
+                    start_inc: &[u8],
+                    end_exc: &[u8],
+                    reverse: bool,
+                ) -> Result<Option<Vec<u8>>> {
+                    if let Some(mut rows) = txn.scan_range_bounded(
+                        db,
+                        std::ops::Bound::Included(start_inc),
+                        std::ops::Bound::Excluded(end_exc),
+                        reverse,
+                        1,
+                    )? {
+                        return Ok(rows.pop().map(|(k, _)| k));
+                    }
+                    txn.scan_with(
+                        db,
+                        std::ops::Bound::Included(start_inc),
+                        std::ops::Bound::Excluded(end_exc),
+                        reverse,
+                        |k, _| Ok::<_, ElmdbError>(std::ops::ControlFlow::Break(k.to_vec())),
+                    )
                 }
+
+                fn resolve_boundary_val<R: KvRead>(
+                    ctx: &mut ExecCtx<'_, R>,
+                    db: SubDbHandle,
+                    field: FieldId,
+                    hint: value::ValueDecodeHint,
+                    k: &[u8],
+                    want_max: bool,
+                ) -> Result<Option<CanonicalValue>> {
+                    let (payload, _) = value::decode_main_entry_key(k)?;
+                    if !value::payload_is_cut(payload, 1)? {
+                        return value::decode_compound_column(payload, 0, hint);
+                    }
+                    let cut_start = value::main_key_prefix(payload);
+                    let cut_end = value::next_main_prefix(&cut_start);
+                    let mut cut_eks = Vec::new();
+                    value::for_each_range_posting(ctx.txn, db, &cut_start, &cut_end, |_p, ek| {
+                        cut_eks.push(ek);
+                        Ok(())
+                    })?;
+                    let target_ord = if want_max { Ordering::Greater } else { Ordering::Less };
+                    let mut best: Option<CanonicalValue> = None;
+                    for ek in cut_eks {
+                        ctx.check_cancel()?;
+                        if let Some(Some(v)) = ctx.read_field(ek, field)?
+                            && !matches!(v, CanonicalValue::Null)
+                            && best.as_ref().is_none_or(|b| compare_values_total(&v, b) == target_ord)
+                        {
+                            best = Some(v);
+                        }
+                    }
+                    Ok(best)
+                }
+
+                ctx.recorder.record_subdb_range(idx.id, value::RANGE_MAIN.0, value::RANGE_MAIN.1);
+                let non_null_start = [value::TAG_MAIN, value::PART_BOOL];
+                let min_v = match first_boundary_key(ctx.txn, db, &non_null_start, value::RANGE_MAIN.1, false)? {
+                    Some(k) => resolve_boundary_val(ctx, db, *field, hint, &k, false)?,
+                    None => None,
+                };
+                let max_v = if min_v.is_some() {
+                    match first_boundary_key(ctx.txn, db, &non_null_start, value::RANGE_MAIN.1, true)? {
+                        Some(k) => resolve_boundary_val(ctx, db, *field, hint, &k, true)?,
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                ctx.explain.pushed_filters.push("CoveringMinMax".to_string());
+                ctx.explain.rows_returned = 1;
+                return Ok(QueryResult::MinMax { min: min_v, max: max_v });
             }
 
             let mut stream = eval_stream(ctx, input, None)?;
@@ -621,7 +654,8 @@ pub(super) fn eval_terminal<R: KvRead>(
             Ok(QueryResult::MinMax { min: min_v, max: max_v })
         }
         TerminalSpec::GroupBy { field, counts_only } => {
-            // Covering single-field `Value` index GroupBy(counts_only) pushdown (zero entity/bucket reads!).
+            // Covering single-field `Value` index GroupBy(counts_only) pushdown (O(log N) Null count,
+            // 0 entity reads on non-cut values, primary-field tie split ONLY on >240 B cut groups!).
             if *counts_only
                 && !ctx.force_unoptimized
                 && let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) = input
@@ -632,48 +666,72 @@ pub(super) fn eval_terminal<R: KvRead>(
                 && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1)
                 && let Some(db) = ctx.open_index_ro(idx.id)?
             {
-                ctx.recorder.record_subdb_range(idx.id, value::RANGE_ALL_DATA.0, value::RANGE_ALL_DATA.1);
-                if !value::has_long_keys(ctx.txn, db)? && !value::has_unordered_keys(ctx.txn, db)? {
-                    ctx.check_cancel()?;
-                    let mut counts: Vec<(CanonicalValue, u64)> = Vec::new();
-                    let without_n = value::count_without_keys(ctx.txn, db)?;
-                    if without_n > 0 {
-                        ctx.charge_heap(64)?;
-                        counts.push((CanonicalValue::Null, without_n));
-                    }
-                    let cancel = ctx.budgets.cancel;
-                    let mut heap_used = ctx.heap_used;
-                    let max_heap = ctx.budgets.max_heap_bytes;
-                    value::for_each_range_header(
-                        ctx.txn,
-                        db,
-                        value::RANGE_MAIN.0,
-                        value::RANGE_MAIN.1,
-                        |payload, n| {
-                            if let Some(flag) = cancel
-                                && flag.load(AtomicOrd::Relaxed)
-                            {
-                                return Err(ElmdbError::new(ErrorCode::Cancelled, "query cancelled"));
-                            }
-                            if let Some(val) = value::decode_compound_column(payload, 0, hint)? {
-                                heap_used = heap_used.saturating_add(48 + estimate_value_bytes(&val));
-                                if heap_used > max_heap {
-                                    return Err(ElmdbError::new(
-                                        ErrorCode::ResourceLimit,
-                                        format!("query exceeded heap budget ({max_heap} B)"),
-                                    ));
-                                }
-                                counts.push((val, n));
-                            }
-                            Ok(())
-                        },
-                    )?;
-                    ctx.heap_used = heap_used;
-                    counts.sort_by(|a, b| compare_values_total(&a.0, &b.0));
-                    ctx.explain.pushed_filters.push("CoveringGroupBy".to_string());
-                    ctx.explain.rows_returned = counts.len() as u64;
-                    return Ok(QueryResult::GroupCounts(counts));
+                ctx.recorder.record_subdb_range(idx.id, value::RANGE_MAIN.0, value::RANGE_MAIN.1);
+                ctx.check_cancel()?;
+                let mut counts: Vec<(CanonicalValue, u64)> = Vec::new();
+                let null_start = [value::TAG_MAIN, value::PART_NULL];
+                let non_null_start = [value::TAG_MAIN, value::PART_BOOL];
+                let null_n = value::count_range_headers(ctx.txn, db, &null_start, &non_null_start)?;
+                if null_n > 0 {
+                    ctx.charge_heap(64)?;
+                    counts.push((CanonicalValue::Null, null_n));
                 }
+                let cancel = ctx.budgets.cancel;
+                let mut heap_used = ctx.heap_used;
+                let max_heap = ctx.budgets.max_heap_bytes;
+                let mut cut_prefixes: Vec<Vec<u8>> = Vec::new();
+                value::for_each_range_header(ctx.txn, db, &non_null_start, value::RANGE_MAIN.1, |payload, n| {
+                    if let Some(flag) = cancel
+                        && flag.load(AtomicOrd::Relaxed)
+                    {
+                        return Err(ElmdbError::new(ErrorCode::Cancelled, "query cancelled"));
+                    }
+                    if value::payload_is_cut(payload, 1)? {
+                        cut_prefixes.push(payload.to_vec());
+                        return Ok(());
+                    }
+                    if let Some(val) = value::decode_compound_column(payload, 0, hint)? {
+                        heap_used = heap_used.saturating_add(48 + estimate_value_bytes(&val));
+                        if heap_used > max_heap {
+                            return Err(ElmdbError::new(
+                                ErrorCode::ResourceLimit,
+                                format!("query exceeded heap budget ({max_heap} B)"),
+                            ));
+                        }
+                        counts.push((val, n));
+                    }
+                    Ok(())
+                })?;
+                ctx.heap_used = heap_used;
+                if !cut_prefixes.is_empty() {
+                    let mut cut_map: FxHashMap<Vec<u8>, (CanonicalValue, u64)> = FxHashMap::default();
+                    let mut cut_eks: Vec<EntityKey> = Vec::new();
+                    for cp in cut_prefixes {
+                        let start_k = value::main_key_prefix(&cp);
+                        let end_k = value::next_main_prefix(&start_k);
+                        cut_eks.clear();
+                        value::for_each_range_posting(ctx.txn, db, &start_k, &end_k, |_p, ek| {
+                            cut_eks.push(ek);
+                            Ok(())
+                        })?;
+                        for &ek in &cut_eks {
+                            ctx.check_cancel()?;
+                            let key_val = ctx.read_field(ek, *field)?.flatten().unwrap_or(CanonicalValue::Null);
+                            let gkey = canonical_group_key(&key_val);
+                            if let Some((_, c)) = cut_map.get_mut(&gkey) {
+                                *c += 1;
+                            } else {
+                                ctx.charge_heap(48 + gkey.len() + estimate_value_bytes(&key_val))?;
+                                cut_map.insert(gkey, (key_val, 1));
+                            }
+                        }
+                    }
+                    counts.extend(cut_map.into_values());
+                }
+                counts.sort_by(|a, b| compare_values_total(&a.0, &b.0));
+                ctx.explain.pushed_filters.push("CoveringGroupBy".to_string());
+                ctx.explain.rows_returned = counts.len() as u64;
+                return Ok(QueryResult::GroupCounts(counts));
             }
 
             let mut stream = eval_stream(ctx, input, None)?;

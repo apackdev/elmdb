@@ -1387,8 +1387,8 @@ fn whole_thread_open_covering_indexes_meet_v3_page_and_op_count_targets() {
         assert_eq!(c_preview.ext_id_gets, 0, "preview whole open ext_id_gets: {c_preview:?}");
         assert_eq!(c_preview.entity_gets, 0, "preview whole open must read 0 primary entity rows: {c_preview:?}");
         assert_eq!(
-            c_preview.hw_scans, 10,
-            "preview whole open must execute 5 aux probes + 5 bounded range scans: {c_preview:?}"
+            c_preview.hw_scans, 5,
+            "preview whole open must execute 5 bounded range scans (0 aux probes): {c_preview:?}"
         );
         assert_eq!(
             c_preview.hw_scan_rows, 200,
@@ -1436,10 +1436,7 @@ fn whole_thread_open_covering_indexes_meet_v3_page_and_op_count_targets() {
             c_full.entity_gets, 50,
             "full whole open must read ONLY the 50 >900 B messages (0 for 50 short msgs, 0 for 100 blocks): {c_full:?}"
         );
-        assert_eq!(
-            c_full.hw_scans, 10,
-            "full whole open must execute 5 aux probes + 5 bounded range scans: {c_full:?}"
-        );
+        assert_eq!(c_full.hw_scans, 5, "full whole open must execute 5 bounded range scans (0 aux probes): {c_full:?}");
         assert_eq!(
             c_full.hw_scan_rows, 200,
             "full whole open must scan exact 200 rows (0 prefetch overshoot): {c_full:?}"
@@ -1647,8 +1644,8 @@ fn covering_watch_invalidation_and_multibatch_actor_bounded_scans() {
         });
         check_ans(&ans_owner, &format!("owner {dir} off={offset}"));
         assert_eq!(c_owner.entity_gets, 0, "owner covering multi-batch must do 0 entity_gets");
-        // 1 aux probe + 2 bounded batches (256 + remainder) = 3 hw_scans total!
-        assert_eq!(c_owner.hw_scans, 3, "owner 320-row multi-batch must take 1 aux + 2 bounded scans: {c_owner:?}");
+        // 0 aux probes + 2 bounded batches (256 + remainder) = 2 hw_scans total!
+        assert_eq!(c_owner.hw_scans, 2, "owner 320-row multi-batch must take 2 bounded scans (0 aux): {c_owner:?}");
         assert_eq!(c_owner.hw_scan_rows, expected_len as u64, "exact rows scanned (0 overshoot): {c_owner:?}");
 
         let (ans_tx, c_tx) = measure(|| {
@@ -1656,7 +1653,7 @@ fn covering_watch_invalidation_and_multibatch_actor_bounded_scans() {
                 .expect("actor write-txn multi-batch")
         });
         check_ans(&ans_tx, &format!("transact {dir} off={offset}"));
-        assert_eq!(c_tx.hw_scans, 3, "actor write-txn must use ScanRangeBounded (3 scans, not cursor ramp): {c_tx:?}");
+        assert_eq!(c_tx.hw_scans, 2, "actor write-txn must use ScanRangeBounded (2 scans, 0 aux): {c_tx:?}");
         assert_eq!(c_tx.hw_scan_rows, expected_len as u64, "actor write-txn exact rows scanned: {c_tx:?}");
 
         let db_bg = std::sync::Arc::clone(&db);
@@ -1667,7 +1664,7 @@ fn covering_watch_invalidation_and_multibatch_actor_bounded_scans() {
         .join()
         .expect("join worker");
         check_ans(&ans_worker, &format!("worker {dir} off={offset}"));
-        assert_eq!(c_worker.hw_scans, 3, "worker actor-RO must use ScanRangeBounded (3 scans): {c_worker:?}");
+        assert_eq!(c_worker.hw_scans, 2, "worker actor-RO must use ScanRangeBounded (2 scans, 0 aux): {c_worker:?}");
         assert_eq!(c_worker.hw_scan_rows, expected_len as u64, "worker actor-RO exact rows scanned: {c_worker:?}");
     }
 
@@ -2036,7 +2033,14 @@ fn stage3b_query_check_cache_napi_count_assertions() {
         log_counts(&format!("stage3b_tag_without_{label}_ids"), c_null);
         let QueryAnswerBody::Ids { ids } = ans_null.body else { panic!("expected Ids") };
         assert_eq!(ids.len(), 5, "{label} must return exactly 5 null rows");
-        assert!(c_null.entity_gets <= 5, "{label} ids() must touch only matched rows (<= 5): {c_null:?}");
+        assert_eq!(
+            c_null.entity_gets, 0,
+            "{label} ids() must do 0 entity_gets via TAG_MAIN PART_NULL ext_id: {c_null:?}"
+        );
+        assert_eq!(
+            c_null.ext_id_gets, 0,
+            "{label} ids() must do 0 ext_id_gets via TAG_MAIN PART_NULL ext_id: {c_null:?}"
+        );
         assert!(c_null.hw_scan_rows <= 6, "{label} must scan only null rows, not all 200: {c_null:?}");
 
         let q_null_cnt = spec(json!({
@@ -2049,7 +2053,7 @@ fn stage3b_query_check_cache_napi_count_assertions() {
         log_counts(&format!("stage3b_tag_without_{label}_count"), c_cnt);
         assert_eq!(ans_cnt.body, QueryAnswerBody::Count { count: 5 });
         assert_eq!(c_cnt.entity_gets, 0, "{label} count() must do 0 entity_gets: {c_cnt:?}");
-        assert!(c_cnt.hw_scan_rows <= 6, "{label} count() must scan only null rows: {c_cnt:?}");
+        assert_eq!(c_cnt.hw_scan_rows, 0, "{label} count() must use O(log N) count_in (0 scanned rows): {c_cnt:?}");
     }
 
     // 3. Streaming `TypesMerge`: `Exists` & `LIMIT 2` across 300 rows (150 Alpha + 150 Beta) stop early!
@@ -2494,5 +2498,563 @@ fn stage3c_graph_pagination_writes_and_closure_watch_counts() {
         "owner-thread read_scoped_receipt() must take 0 actor hops (both read and durable probe): {c_ro_receipt:?}"
     );
 
+    db.close().expect("close");
+}
+
+#[test]
+fn stage_d1_single_partition_value_and_keyset_bounds_counts() {
+    let _serial = COUNT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Database::open(dir.path(), OpenOptions::default()).expect("open");
+    let schema: Schema = serde_json::from_value(json!({
+        "types": {
+            "Entry": {
+                "fields": {
+                    "threadId": { "type": "string" },
+                    "seq": { "type": "integer", "optional": true, "nullable": false },
+                    "tag": { "type": "string", "optional": true, "nullable": true },
+                    "title": { "type": "string", "optional": true, "nullable": false },
+                    "payload": { "type": "any", "optional": true, "nullable": true },
+                    "text": { "type": "string" }
+                },
+                "indexes": {
+                    "by_seq": {
+                        "kind": "value",
+                        "fields": ["seq"],
+                        "include": ["threadId", "text"],
+                        "previewField": ["text", 200]
+                    },
+                    "by_tag": {
+                        "kind": "value",
+                        "fields": ["tag"]
+                    },
+                    "by_payload": {
+                        "kind": "value",
+                        "fields": ["payload"]
+                    },
+                    "by_thread_seq": {
+                        "kind": "value",
+                        "fields": ["threadId", "seq"],
+                        "include": ["text"],
+                        "previewField": ["text", 200]
+                    },
+                    "by_title_en": {
+                        "kind": "order",
+                        "field": "title",
+                        "locale": "en"
+                    }
+                }
+            },
+            "Peer": {
+                "fields": {
+                    "label": { "type": "string" }
+                }
+            }
+        }
+    }))
+    .expect("parse schema");
+    db.declare_schema(&schema).expect("declare schema");
+
+    // Seed 600 Entry rows across 2 threads (`t1`: 500 rows, `t2`: 100 rows) + 120 Peer rows:
+    // - Null / omitted optional fields (`seq` omitted on 10 t2 rows, `tag` omitted or explicit Null)
+    // - Duplicate sort keys (`seq` has duplicates, `tag` has exact 240 B and >240 B cut ties)
+    // - Array / Object structured values in `payload`
+    // - Long `text` (> 600 B) exercising covering `previewField`
+    let cut_prefix = "P".repeat(240);
+    let exact_240 = cut_prefix.clone();
+    let mut ops = Vec::with_capacity(720);
+    for i in 0..600usize {
+        let thread_id = if i < 500 { "t1" } else { "t2" };
+        let mut fields = vec![
+            ("threadId".into(), CanonicalValue::String(thread_id.into())),
+            ("text".into(), CanonicalValue::String(format!("entry-{i:04}-{}", "x".repeat(600)))),
+        ];
+        // Leave `seq` omitted on 10 t2 rows (590..600) to test Null/missing in single-partition TAG_MAIN
+        if i < 590 {
+            // Include duplicate seqs on t2 while keeping t1 seqs 0..500 paired cleanly (with duplicates every 25)
+            let seq_val = if i < 500 { (i / 2) as i64 } else { (i as i64) * 10 };
+            fields.push(("seq".into(), CanonicalValue::Int(seq_val)));
+        }
+        // `tag`: mix omitted, explicit Null, short strings, exact 240 B, and a 6-row >240 B cut tie group!
+        match i {
+            0..=3 => {} // omitted optional+nullable
+            4..=7 => fields.push(("tag".into(), CanonicalValue::Null)),
+            8 => fields.push(("tag".into(), CanonicalValue::String(exact_240.clone()))),
+            9..=14 => {
+                // 6 rows sharing identical 240-byte prefix in reverse suffix order so raw EntityKey order != value order!
+                let suffix = (b'z' - (i - 9) as u8) as char;
+                fields.push(("tag".into(), CanonicalValue::String(format!("{cut_prefix}{suffix}-{i:04}"))));
+            }
+            _ => fields.push(("tag".into(), CanonicalValue::String(format!("tag-{:04}", i % 150)))),
+        }
+        // `title` for ICU OrderIndex ("en"): 10 missing (0..10), 6 >260 B collation-cut ties (10..16), rest normal strings
+        if i >= 10 && i < 16 {
+            let long_col = "alpha ".repeat(80);
+            let suffix = (b'z' - (i - 10) as u8) as char;
+            fields.push(("title".into(), CanonicalValue::String(format!("{long_col}{suffix}{i:04}"))));
+        } else if i >= 16 {
+            fields.push(("title".into(), CanonicalValue::String(format!("Title {:04}", (i * 37) % 500))));
+        }
+        // `payload`: structured Null / Bool / Int / String / Array / Object values
+        let payload_val = match i % 6 {
+            0 => CanonicalValue::Null,
+            1 => CanonicalValue::Bool(i % 12 == 1),
+            2 => CanonicalValue::Int((i as i64) - 200),
+            3 => CanonicalValue::String(format!("s-{i:04}")),
+            4 => CanonicalValue::Array(vec![CanonicalValue::Int((i % 7) as i64), CanonicalValue::Int(i as i64)]),
+            _ => CanonicalValue::Object(
+                [
+                    ("k".to_string(), CanonicalValue::Int((i % 11) as i64)),
+                    ("n".to_string(), CanonicalValue::Int(i as i64)),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+        };
+        fields.push(("payload".into(), payload_val));
+        ops.push(WireOp::Create { type_name: "Entry".into(), external_id: Some(format!("e-{i:04}")), fields });
+    }
+    for j in 0..120usize {
+        ops.push(WireOp::Create {
+            type_name: "Peer".into(),
+            external_id: Some(format!("p-{j:04}")),
+            fields: vec![("label".into(), CanonicalValue::String(format!("peer-{j:04}")))],
+        });
+    }
+    db.execute_batch(&ops).expect("seed stage d1");
+
+    // Warm snapshot/schema cache once before measuring page counts.
+    let _ = db
+        .execute_query_spec(
+            &spec(json!({
+                "source": { "kind": "type", "typeName": "Peer" },
+                "steps": [],
+                "terminal": { "kind": "count" }
+            })),
+            ExecBudgets::default(),
+        )
+        .expect("warm");
+
+    // Helper: paginate an `ids` query to exhaustion via `afterCursor` and compare with unpaginated answer!
+    let paginate_all_ids = |make_page_query: &dyn Fn(Option<&str>) -> QuerySpec| -> (Vec<String>, Vec<OpCounts>) {
+        let mut all_ids = Vec::new();
+        let mut page_counts = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let q = make_page_query(cursor.as_deref());
+            let (ans, c) = measure(|| db.execute_query_spec(&q, ExecBudgets::default()).expect("page ids"));
+            let QueryAnswerBody::Ids { ids } = ans.body else { panic!("expected Ids") };
+            page_counts.push(c);
+            if ids.is_empty() {
+                break;
+            }
+            all_ids.extend(ids);
+            match ans.next_cursor {
+                Some(nc) => cursor = Some(nc),
+                None => break,
+            }
+        }
+        (all_ids, page_counts)
+    };
+
+    for dir_str in ["asc", "desc"] {
+        // -----------------------------------------------------------------------
+        // Path 1: Single-column `Value` index (`by_seq` with Nulls + duplicates,
+        //         `by_payload` with Array/Object, and `by_tag` with 240 B / >240 B cut ties)
+        // -----------------------------------------------------------------------
+        let full_seq = db
+            .execute_query_spec(
+                &spec(json!({
+                    "source": { "kind": "type", "typeName": "Entry" },
+                    "steps": [{ "kind": "orderSlice", "by": "field", "field": "seq", "dir": dir_str }],
+                    "terminal": { "kind": "ids" }
+                })),
+                ExecBudgets::default(),
+            )
+            .expect("full seq");
+        let QueryAnswerBody::Ids { ids: expected_seq_ids } = full_seq.body else { unreachable!() };
+        assert_eq!(expected_seq_ids.len(), 600);
+
+        let (paged_seq_ids, seq_counts) = paginate_all_ids(&|after| {
+            let mut step = json!({ "kind": "orderSlice", "by": "field", "field": "seq", "dir": dir_str, "limit": 20 });
+            if let Some(tok) = after {
+                step["afterCursor"] = json!(tok);
+            }
+            spec(json!({
+                "source": { "kind": "type", "typeName": "Entry" },
+                "steps": [step],
+                "terminal": { "kind": "ids" }
+            }))
+        });
+        assert_eq!(paged_seq_ids, expected_seq_ids, "Path 1 by_seq {dir_str} pagination mismatch");
+        let p1 = seq_counts[0];
+        for (idx, c_k) in seq_counts.iter().take(30).enumerate().skip(1) {
+            assert_eq!(c_k.entity_gets, 0, "Path 1 by_seq {dir_str} page {idx} must do 0 entity_gets: {c_k:?}");
+            assert_eq!(c_k.ext_id_gets, 0, "Path 1 by_seq {dir_str} page {idx} must do 0 ext_id_gets: {c_k:?}");
+            assert_eq!(c_k.hw_scans, 1, "Path 1 by_seq {dir_str} page {idx} must do 1 hw_scan: {c_k:?}");
+            assert_eq!(c_k.hw_scan_rows, 20, "Path 1 by_seq {dir_str} page {idx} must scan exact 20 rows: {c_k:?}");
+            assert!(
+                c_k.pages_read <= p1.pages_read + 2,
+                "Path 1 by_seq {dir_str} page {idx} O(log N + page) pages_read={} vs p1={}: {c_k:?}",
+                c_k.pages_read,
+                p1.pages_read
+            );
+        }
+
+        // Structured Array/Object total-order pagination (`by_payload`, limit 25)
+        let full_payload = db
+            .execute_query_spec(
+                &spec(json!({
+                    "source": { "kind": "type", "typeName": "Entry" },
+                    "steps": [{ "kind": "orderSlice", "by": "field", "field": "payload", "dir": dir_str }],
+                    "terminal": { "kind": "ids" }
+                })),
+                ExecBudgets::default(),
+            )
+            .expect("full payload");
+        let QueryAnswerBody::Ids { ids: expected_payload_ids } = full_payload.body else { unreachable!() };
+        let (paged_payload_ids, payload_counts) = paginate_all_ids(&|after| {
+            let mut step =
+                json!({ "kind": "orderSlice", "by": "field", "field": "payload", "dir": dir_str, "limit": 25 });
+            if let Some(tok) = after {
+                step["afterCursor"] = json!(tok);
+            }
+            spec(json!({
+                "source": { "kind": "type", "typeName": "Entry" },
+                "steps": [step],
+                "terminal": { "kind": "ids" }
+            }))
+        });
+        assert_eq!(paged_payload_ids, expected_payload_ids, "Path 1 by_payload {dir_str} pagination mismatch");
+        assert!(
+            payload_counts[1].entity_gets <= 1,
+            "Path 1 by_payload {dir_str} page 2 entity_gets <= 1 (boundary cursor only): {:?}",
+            payload_counts[1]
+        );
+
+        // Cut-tie pagination (`by_tag`, limit 4 so pagination cuts directly through BOTH the 8-row Null
+        // tie group and the 6-row >240 B `cut` tie group in both `asc` and `desc`!)
+        let full_tag = db
+            .execute_query_spec(
+                &spec(json!({
+                    "source": { "kind": "type", "typeName": "Entry" },
+                    "steps": [{ "kind": "orderSlice", "by": "field", "field": "tag", "dir": dir_str }],
+                    "terminal": { "kind": "ids" }
+                })),
+                ExecBudgets::default(),
+            )
+            .expect("full tag");
+        let QueryAnswerBody::Ids { ids: expected_tag_ids } = full_tag.body else { unreachable!() };
+        let (paged_tag_ids, tag_counts) = paginate_all_ids(&|after| {
+            let mut step = json!({ "kind": "orderSlice", "by": "field", "field": "tag", "dir": dir_str, "limit": 4 });
+            if let Some(tok) = after {
+                step["afterCursor"] = json!(tok);
+            }
+            spec(json!({
+                "source": { "kind": "type", "typeName": "Entry" },
+                "steps": [step],
+                "terminal": { "kind": "ids" }
+            }))
+        });
+        assert_eq!(paged_tag_ids, expected_tag_ids, "Path 1 by_tag (with >240B cut ties) {dir_str} mismatch");
+        let mut saw_cut_tie_reads = false;
+        for (idx, c_t) in tag_counts.iter().enumerate() {
+            if c_t.entity_gets > 1 {
+                saw_cut_tie_reads = true;
+            }
+            assert!(
+                c_t.entity_gets <= 7,
+                "Path 1 by_tag {dir_str} page {idx} must read primary rows ONLY for the 6-row cut tie group: {c_t:?}"
+            );
+        }
+        assert!(saw_cut_tie_reads, "Path 1 by_tag {dir_str} limit=4 must split and drain the 6-row cut tie group");
+
+        // -----------------------------------------------------------------------
+        // Path 2: `CompoundValueOrder` (`WHERE threadId = 't1' ORDER BY seq Asc/Desc LIMIT 20` -> `ids()`)
+        // -----------------------------------------------------------------------
+        let full_comp_ids = db
+            .execute_query_spec(
+                &spec(json!({
+                    "source": { "kind": "type", "typeName": "Entry" },
+                    "steps": [
+                        { "kind": "filter", "expr": { "op": "eq", "field": "threadId", "value": "t1" } },
+                        { "kind": "orderSlice", "by": "field", "field": "seq", "dir": dir_str }
+                    ],
+                    "terminal": { "kind": "ids" }
+                })),
+                ExecBudgets::default(),
+            )
+            .expect("full compound ids");
+        let QueryAnswerBody::Ids { ids: expected_comp_ids } = full_comp_ids.body else { unreachable!() };
+        assert_eq!(expected_comp_ids.len(), 500);
+
+        let (paged_comp_ids, comp_counts) = paginate_all_ids(&|after| {
+            let mut step = json!({ "kind": "orderSlice", "by": "field", "field": "seq", "dir": dir_str, "limit": 20 });
+            if let Some(tok) = after {
+                step["afterCursor"] = json!(tok);
+            }
+            spec(json!({
+                "source": { "kind": "type", "typeName": "Entry" },
+                "steps": [
+                    { "kind": "filter", "expr": { "op": "eq", "field": "threadId", "value": "t1" } },
+                    step
+                ],
+                "terminal": { "kind": "ids" }
+            }))
+        });
+        assert_eq!(paged_comp_ids, expected_comp_ids, "Path 2 CompoundValueOrder {dir_str} mismatch");
+        let cp1 = comp_counts[0];
+        for (idx, c_k) in comp_counts.iter().take(25).enumerate().skip(1) {
+            assert_eq!(c_k.entity_gets, 0, "Path 2 CompoundValueOrder {dir_str} page {idx} entity_gets: {c_k:?}");
+            assert_eq!(c_k.ext_id_gets, 0, "Path 2 CompoundValueOrder {dir_str} page {idx} ext_id_gets: {c_k:?}");
+            assert_eq!(c_k.hw_scans, 1, "Path 2 CompoundValueOrder {dir_str} page {idx} hw_scans: {c_k:?}");
+            assert_eq!(c_k.hw_scan_rows, 20, "Path 2 CompoundValueOrder {dir_str} page {idx} hw_scan_rows: {c_k:?}");
+            assert!(
+                c_k.pages_read <= cp1.pages_read + 2,
+                "Path 2 CompoundValueOrder {dir_str} page {idx} pages_read={} vs p1={}",
+                c_k.pages_read,
+                cp1.pages_read
+            );
+        }
+
+        // -----------------------------------------------------------------------
+        // Path 3: `CoveringRows` (`WHERE threadId = 't1' ORDER BY seq` & unfiltered `ORDER BY seq`, previewFields)
+        // -----------------------------------------------------------------------
+        for filtered in [true, false] {
+            let mut all_cov_ids = Vec::new();
+            let mut cov_counts = Vec::new();
+            let mut cursor: Option<String> = None;
+            loop {
+                let mut steps = Vec::new();
+                if filtered {
+                    steps.push(json!({ "kind": "filter", "expr": { "op": "eq", "field": "threadId", "value": "t1" } }));
+                }
+                let mut ostep =
+                    json!({ "kind": "orderSlice", "by": "field", "field": "seq", "dir": dir_str, "limit": 20 });
+                if let Some(tok) = cursor.as_deref() {
+                    ostep["afterCursor"] = json!(tok);
+                }
+                steps.push(ostep);
+                let q_cov = spec(json!({
+                    "source": { "kind": "type", "typeName": "Entry" },
+                    "steps": steps,
+                    "terminal": {
+                        "kind": "rows",
+                        "fields": ["threadId", "seq", "text"],
+                        "previewFields": { "text": 200 }
+                    }
+                }));
+                let (ans, c) = measure(|| db.execute_query_spec(&q_cov, ExecBudgets::default()).expect("cov rows"));
+                let QueryAnswerBody::Rows { rows } = ans.body else { panic!("expected Rows") };
+                cov_counts.push(c);
+                if rows.is_empty() {
+                    break;
+                }
+                for r in &rows {
+                    let txt = r.fields.get("text").and_then(|v| v.as_str()).expect("preview text");
+                    assert!(txt.len() <= 200, "preview text must stay <= 200 bytes");
+                    all_cov_ids.push(r.id.clone());
+                }
+                match ans.next_cursor {
+                    Some(nc) => cursor = Some(nc),
+                    None => break,
+                }
+            }
+            let expected = if filtered { &expected_comp_ids } else { &expected_seq_ids };
+            assert_eq!(&all_cov_ids, expected, "Path 3 CoveringRows filtered={filtered} {dir_str} mismatch");
+            let cov_p1 = cov_counts[0];
+            let full_pages = expected.len() / 20;
+            for (idx, c_k) in cov_counts.iter().take(full_pages).enumerate().skip(1) {
+                assert_eq!(
+                    c_k.entity_gets, 0,
+                    "Path 3 CoveringRows filtered={filtered} {dir_str} page {idx} must do 0 entity_gets: {c_k:?}"
+                );
+                assert_eq!(
+                    c_k.ext_id_gets, 0,
+                    "Path 3 CoveringRows filtered={filtered} {dir_str} page {idx} must do 0 ext_id_gets: {c_k:?}"
+                );
+                assert_eq!(
+                    c_k.hw_scans, 1,
+                    "Path 3 CoveringRows filtered={filtered} {dir_str} page {idx} must do 1 hw_scan: {c_k:?}"
+                );
+                assert_eq!(
+                    c_k.hw_scan_rows, 20,
+                    "Path 3 CoveringRows filtered={filtered} {dir_str} page {idx} must scan 20 rows: {c_k:?}"
+                );
+                assert!(
+                    c_k.pages_read <= cov_p1.pages_read + 2,
+                    "Path 3 CoveringRows filtered={filtered} {dir_str} page {idx} pages_read={} vs p1={}",
+                    c_k.pages_read,
+                    cov_p1.pages_read
+                );
+            }
+        }
+
+        // -----------------------------------------------------------------------
+        // Path 4: `TypeKeyOrder` & `TypesKeyOrder` (`by: "entityKey"`, `Asc` & `Desc`)
+        // -----------------------------------------------------------------------
+        let full_tk = db
+            .execute_query_spec(
+                &spec(json!({
+                    "source": { "kind": "type", "typeName": "Entry" },
+                    "steps": [{ "kind": "orderSlice", "by": "entityKey", "dir": dir_str }],
+                    "terminal": { "kind": "ids" }
+                })),
+                ExecBudgets::default(),
+            )
+            .expect("full TypeKeyOrder");
+        let QueryAnswerBody::Ids { ids: expected_tk_ids } = full_tk.body else { unreachable!() };
+        assert_eq!(expected_tk_ids.len(), 600);
+
+        let (paged_tk_ids, tk_counts) = paginate_all_ids(&|after| {
+            let mut step = json!({ "kind": "orderSlice", "by": "entityKey", "dir": dir_str, "limit": 20 });
+            if let Some(tok) = after {
+                step["afterCursor"] = json!(tok);
+            }
+            spec(json!({
+                "source": { "kind": "type", "typeName": "Entry" },
+                "steps": [step],
+                "terminal": { "kind": "ids" }
+            }))
+        });
+        assert_eq!(paged_tk_ids, expected_tk_ids, "Path 4 TypeKeyOrder {dir_str} mismatch");
+        let tk_p1 = tk_counts[0];
+        for (idx, c_k) in tk_counts.iter().take(30).enumerate().skip(1) {
+            assert_eq!(
+                c_k.entity_gets, 20,
+                "Path 4 TypeKeyOrder {dir_str} page {idx} must resolve only the 20 returned ids (not 600): {c_k:?}"
+            );
+            assert_eq!(c_k.hw_scans, 1, "Path 4 TypeKeyOrder {dir_str} page {idx} must do 1 hw_scan: {c_k:?}");
+            assert_eq!(c_k.hw_scan_rows, 20, "Path 4 TypeKeyOrder {dir_str} page {idx} must scan 20 rows: {c_k:?}");
+            assert!(
+                c_k.pages_read <= tk_p1.pages_read + 2,
+                "Path 4 TypeKeyOrder {dir_str} page {idx} pages_read={} vs p1={}",
+                c_k.pages_read,
+                tk_p1.pages_read
+            );
+        }
+
+        // `TypesKeyOrder` (`["Entry", "Peer"]`, `Asc` & `Desc`)
+        let full_tks = db
+            .execute_query_spec(
+                &spec(json!({
+                    "source": { "kind": "types", "typeNames": ["Entry", "Peer"] },
+                    "steps": [{ "kind": "orderSlice", "by": "entityKey", "dir": dir_str }],
+                    "terminal": { "kind": "ids" }
+                })),
+                ExecBudgets::default(),
+            )
+            .expect("full TypesKeyOrder");
+        let QueryAnswerBody::Ids { ids: expected_tks_ids } = full_tks.body else { unreachable!() };
+        assert_eq!(expected_tks_ids.len(), 720);
+
+        let (paged_tks_ids, tks_counts) = paginate_all_ids(&|after| {
+            let mut step = json!({ "kind": "orderSlice", "by": "entityKey", "dir": dir_str, "limit": 20 });
+            if let Some(tok) = after {
+                step["afterCursor"] = json!(tok);
+            }
+            spec(json!({
+                "source": { "kind": "types", "typeNames": ["Entry", "Peer"] },
+                "steps": [step],
+                "terminal": { "kind": "ids" }
+            }))
+        });
+        assert_eq!(paged_tks_ids, expected_tks_ids, "Path 4 TypesKeyOrder {dir_str} mismatch");
+        for (idx, c_k) in tks_counts.iter().take(36).enumerate().skip(1) {
+            assert_eq!(
+                c_k.entity_gets, 20,
+                "Path 4 TypesKeyOrder {dir_str} page {idx} must resolve only the 20 returned ids (not 720): {c_k:?}"
+            );
+            assert!(c_k.hw_scans <= 2, "Path 4 TypesKeyOrder {dir_str} page {idx} must do <= 2 hw_scans: {c_k:?}");
+            assert!(
+                c_k.hw_scan_rows <= 40,
+                "Path 4 TypesKeyOrder {dir_str} page {idx} must scan <= 40 rows across 2 types: {c_k:?}"
+            );
+        }
+
+        // -----------------------------------------------------------------------
+        // Path 5: `OrderIndex` (ICU locale "en", `Asc` & `Desc` across TAG_MISSING, strings, and cut ties)
+        // -----------------------------------------------------------------------
+        let full_ord = db
+            .execute_query_spec(
+                &spec(json!({
+                    "source": { "kind": "type", "typeName": "Entry" },
+                    "steps": [{ "kind": "orderSlice", "by": "field", "field": "title", "locale": "en", "dir": dir_str }],
+                    "terminal": { "kind": "ids" }
+                })),
+                ExecBudgets::default(),
+            )
+            .expect("full OrderIndex");
+        let QueryAnswerBody::Ids { ids: expected_ord_ids } = full_ord.body else { unreachable!() };
+        assert_eq!(expected_ord_ids.len(), 600);
+
+        let (paged_ord_ids, ord_counts) = paginate_all_ids(&|after| {
+            let mut step = json!({
+                "kind": "orderSlice",
+                "by": "field",
+                "field": "title",
+                "locale": "en",
+                "dir": dir_str,
+                "limit": 20
+            });
+            if let Some(tok) = after {
+                step["afterCursor"] = json!(tok);
+            }
+            spec(json!({
+                "source": { "kind": "type", "typeName": "Entry" },
+                "steps": [step],
+                "terminal": { "kind": "ids" }
+            }))
+        });
+        assert_eq!(paged_ord_ids, expected_ord_ids, "Path 5 OrderIndex {dir_str} mismatch");
+        let ord_p1 = ord_counts[0];
+        // Non-cut interior pages (pages 5..25) must do <= 1 entity_get (at most the 1 boundary row for next_cursor)
+        // and scan <= 20 rows!
+        for (idx, c_k) in ord_counts.iter().take(25).enumerate().skip(5) {
+            assert!(
+                c_k.entity_gets <= 1,
+                "Path 5 OrderIndex {dir_str} interior page {idx} must do <= 1 entity_get: {c_k:?}"
+            );
+            assert!(
+                c_k.hw_scan_rows <= 20,
+                "Path 5 OrderIndex {dir_str} interior page {idx} must scan <= 20 rows: {c_k:?}"
+            );
+            assert!(
+                c_k.pages_read <= ord_p1.pages_read + 4,
+                "Path 5 OrderIndex {dir_str} interior page {idx} pages_read={} vs p1={}",
+                c_k.pages_read,
+                ord_p1.pages_read
+            );
+        }
+
+        // Also run a limit=4 pagination pass on `by_title_en` so keyset `afterCursor` cuts directly
+        // through BOTH the 10-row `TAG_MISSING` group and the 6-row >256 B `cut` tie group in `asc` & `desc`!
+        let (paged_ord_4, ord_4_counts) = paginate_all_ids(&|after| {
+            let mut step = json!({
+                "kind": "orderSlice",
+                "by": "field",
+                "field": "title",
+                "locale": "en",
+                "dir": dir_str,
+                "limit": 4
+            });
+            if let Some(tok) = after {
+                step["afterCursor"] = json!(tok);
+            }
+            spec(json!({
+                "source": { "kind": "type", "typeName": "Entry" },
+                "steps": [step],
+                "terminal": { "kind": "ids" }
+            }))
+        });
+        assert_eq!(paged_ord_4, expected_ord_ids, "Path 5 OrderIndex limit=4 {dir_str} mismatch");
+        assert!(
+            ord_4_counts.iter().any(|c| c.entity_gets > 1),
+            "Path 5 OrderIndex limit=4 {dir_str} must exercise cut_cursor_filter across the 6-row cut tie group"
+        );
+    }
+
+    let report = db.check(None).expect("db.check(None) must succeed");
+    assert!(report.clean, "db.check(None) report must be clean: {report:?}");
     db.close().expect("close");
 }

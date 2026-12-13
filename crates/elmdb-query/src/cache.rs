@@ -26,18 +26,16 @@ pub const DEFAULT_PLAN_CACHE_CAP: usize = 384;
 pub const TOP_K_HEAP_THRESHOLD: usize = 16_384;
 
 /// Single authoritative ordering strategy chosen by the optimizer, cached in [`CachedStrategy`],
-/// and bound at execution time against runtime cursor bytes and index aux-partition state.
+/// and bound at execution time against runtime cursor bytes and collator stamps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OrderPlan {
-    /// Direct `TAG_TYPE_LIST` scan for `OrderSpec::EntityKey(Asc)` on single-type `Source(Type)`.
+    /// Direct `TAG_TYPE_LIVE` / `TAG_TYPE_TRASHED` scan for `OrderSpec::EntityKey(Asc | Desc)`.
     TypeKeyOrder,
-    /// Direct ICU-collated `Order` index scan on unfiltered live `Source(Type)` (`after: None`).
+    /// Direct ICU-collated `Order` index scan (`None | Offset | Cursor::Field`).
     OrderIndex(IndexId),
-    /// Direct single-field `Value` index scan on unfiltered live `Source(Type)` (`after: None`).
-    ValueIndexScan(IndexId),
-    /// Direct single-field `Value` index keyset seek (`Cursor::Field` with `ValueKeyClass::Indexed`).
-    ValueKeyset(IndexId),
-    /// Compound `Value` index `Filter` + aligned `Order` pushdown (`after: None`).
+    /// Direct single-field `Value` index scan or keyset seek (`None | Offset | Cursor::Field`).
+    ValueIndex(IndexId),
+    /// Compound `Value` index `Filter` + aligned `Order` pushdown (`None | Offset | Cursor::Field`).
     CompoundValueOrder(IndexId),
     /// Push `limit` into `LogicalNode::Score` for `OrderSpec::Score(Desc)` (`after: None`),
     /// followed by bounded `TopKHeap` (when `top_k_heap == true`) or `FullSort`.
@@ -52,9 +50,7 @@ impl OrderPlan {
     /// Returns the `IndexId` used for index-order pushdown, if any.
     pub fn order_index_id(self) -> Option<IndexId> {
         match self {
-            Self::OrderIndex(id) | Self::ValueIndexScan(id) | Self::ValueKeyset(id) | Self::CompoundValueOrder(id) => {
-                Some(id)
-            }
+            Self::OrderIndex(id) | Self::ValueIndex(id) | Self::CompoundValueOrder(id) => Some(id),
             Self::TypeKeyOrder | Self::ScoreLimit { .. } | Self::TopKHeap | Self::FullSort => None,
         }
     }
@@ -87,7 +83,7 @@ pub enum FilterShape {
     Eq {
         field: FieldId,
         is_null: bool,
-        is_indexable: bool,
+        is_cut: bool,
     },
     Ne {
         field: FieldId,
@@ -101,13 +97,18 @@ pub enum FilterShape {
         field: FieldId,
         has_low: bool,
         low_inc: bool,
-        low_indexable: bool,
+        low_comparable: bool,
+        low_cut: bool,
         has_high: bool,
         high_inc: bool,
-        high_indexable: bool,
+        high_comparable: bool,
+        high_cut: bool,
         cross_type: bool,
     },
-    StartsWith(FieldId),
+    StartsWith {
+        field: FieldId,
+        is_cut: bool,
+    },
     Contains(FieldId),
     Regex(FieldId),
     IsNull(FieldId),
@@ -174,7 +175,7 @@ pub enum TerminalShape {
 pub enum AfterShape {
     None,
     Offset,
-    Keyset { indexable: bool },
+    Keyset,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -204,15 +205,6 @@ impl PlanShapeKey {
     }
 }
 
-/// Returns `true` iff `after` is a `Cursor::Field` whose value is stored in the ordered `TAG_MAIN`
-/// partition of a single-field `Value` index (so `ValueKeyset` can seek directly), with zero allocation.
-pub(crate) fn is_indexable_field_cursor(after: Option<&crate::Cursor>) -> bool {
-    matches!(
-        after,
-        Some(crate::Cursor::Field { value: cv, .. }) if elmdb_projections::value::is_single_value_indexable(cv)
-    )
-}
-
 fn bucket_len(n: usize) -> InBucket {
     match n {
         0 => InBucket::Zero,
@@ -226,7 +218,7 @@ fn shape_filter(expr: &FilterExpr) -> FilterShape {
         FilterExpr::Eq(field, val) => FilterShape::Eq {
             field: *field,
             is_null: matches!(val, CanonicalValue::Null),
-            is_indexable: elmdb_projections::value::is_single_value_indexable(val),
+            is_cut: elmdb_projections::value::encode_compound_values(&[val]).is_cut,
         },
         FilterExpr::Ne(field, val) => FilterShape::Ne { field: *field, is_null: matches!(val, CanonicalValue::Null) },
         FilterExpr::In(field, vals) => FilterShape::In { field: *field, bucket: bucket_len(vals.len()) },
@@ -234,13 +226,17 @@ fn shape_filter(expr: &FilterExpr) -> FilterShape {
             field: *field,
             has_low: low.is_some(),
             low_inc: low.as_ref().is_some_and(|(_, i)| *i),
-            low_indexable: low.as_ref().is_none_or(|(v, _)| elmdb_projections::value::is_single_value_indexable(v)),
+            low_comparable: low.as_ref().is_none_or(|(v, _)| crate::optimizer::bounds_comparable(v, v)),
+            low_cut: low.as_ref().is_some_and(|(v, _)| elmdb_projections::value::encode_compound_values(&[v]).is_cut),
             has_high: high.is_some(),
             high_inc: high.as_ref().is_some_and(|(_, i)| *i),
-            high_indexable: high.as_ref().is_none_or(|(v, _)| elmdb_projections::value::is_single_value_indexable(v)),
+            high_comparable: high.as_ref().is_none_or(|(v, _)| crate::optimizer::bounds_comparable(v, v)),
+            high_cut: high.as_ref().is_some_and(|(v, _)| elmdb_projections::value::encode_compound_values(&[v]).is_cut),
             cross_type: matches!((low, high), (Some((lv, _)), Some((hv, _))) if !crate::optimizer::bounds_comparable(lv, hv)),
         },
-        FilterExpr::StartsWith(f, _) => FilterShape::StartsWith(*f),
+        FilterExpr::StartsWith(f, prefix) => {
+            FilterShape::StartsWith { field: *f, is_cut: prefix.len() > elmdb_projections::MAX_VALUE_PART_BYTES }
+        }
         FilterExpr::Contains(f, _) => FilterShape::Contains(*f),
         FilterExpr::Regex(f, _) => FilterShape::Regex(*f),
         FilterExpr::IsNull(f) => FilterShape::IsNull(*f),
@@ -349,7 +345,7 @@ fn shape_node(node: &LogicalNode) -> NodeShape {
                 None => AfterShape::None,
                 Some(crate::Cursor::Offset(0)) => AfterShape::None,
                 Some(crate::Cursor::Offset(_)) => AfterShape::Offset,
-                Some(_) => AfterShape::Keyset { indexable: is_indexable_field_cursor(after.as_ref()) },
+                Some(_) => AfterShape::Keyset,
             },
             limit: match limit {
                 None => LimitShape::None,

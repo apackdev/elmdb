@@ -22,6 +22,6 @@ pub use registry::{BuildPolicy, ExternalProjection, ProjectionRegistry};
 pub use state::{BuildState, CheckReport, DEFAULT_BUILD_CHUNK, IndexMismatch, IndexStatus, ProjectionStats};
 pub use text::{BmwSearchStats, TextHit, TextStats, map_utf8_spans_to_utf16};
 pub use value::{
-    COVERING_INLINE_LIMIT, CoveringFieldValue, DecodedCoveringValue, MAX_INDEXED_STRING, ValueKeyClass,
+    COVERING_INLINE_LIMIT, CoveringFieldValue, DecodedCoveringValue, EncodedValueTuple, MAX_VALUE_PART_BYTES,
     truncate_utf8_prefix,
 };

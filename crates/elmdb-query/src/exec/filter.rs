@@ -1,26 +1,23 @@
 use super::*;
 
-/// Estimates selectivity/cardinality for a single pushdown conjunct in O(1) using `count_eq` /
-/// bounded 16-key range probes, enabling rarest-first `AND` execution and early empty short-circuit.
+/// Estimates selectivity/cardinality for a single pushdown conjunct in O(log N) / O(1) using
+/// `count_eq` and `probe_range_cardinality`, enabling rarest-first `AND` execution.
 pub(super) fn estimate_conjunct_cost<R: KvRead>(
     ctx: &ExecCtx<'_, R>,
     type_id: TypeId,
     expr: &FilterExpr,
 ) -> Result<u64> {
     match expr {
-        FilterExpr::Eq(field, CanonicalValue::Null) | FilterExpr::IsNull(field) => {
+        FilterExpr::IsNull(field) => {
             if let Some(idx) = ctx.find_ready_value_index(type_id, *field)?
-                && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1)
                 && let Some(db) = ctx.open_index_ro(idx.id)?
             {
-                return value::count_without_keys(ctx.txn, db);
+                return value::count_eq(ctx.txn, db, &[&CanonicalValue::Null]);
             }
             Ok(u64::MAX / 2)
         }
         FilterExpr::Eq(field, val) => {
             if let Some(idx) = ctx.find_ready_value_index(type_id, *field)?
-                && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1)
-                && matches!(value::encode_compound_values(&[val]), ValueKeyClass::Indexed(_))
                 && let Some(db) = ctx.open_index_ro(idx.id)?
             {
                 return value::count_eq(ctx.txn, db, &[val]);
@@ -32,48 +29,53 @@ pub(super) fn estimate_conjunct_cost<R: KvRead>(
                 return Ok(0);
             }
             if let Some(idx) = ctx.find_ready_value_index(type_id, *field)?
-                && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1)
                 && let Some(db) = ctx.open_index_ro(idx.id)?
             {
                 let mut sum = 0u64;
                 for v in vals {
-                    if matches!(value::encode_compound_values(&[v]), ValueKeyClass::Indexed(_)) {
-                        sum = sum.saturating_add(value::count_eq(ctx.txn, db, &[v])?);
-                    } else {
-                        return Ok(u64::MAX / 4);
-                    }
-                }
-                if value::has_long_keys(ctx.txn, db)? {
-                    sum = sum.saturating_add(16);
+                    sum = sum.saturating_add(value::count_eq(ctx.txn, db, &[v])?);
                 }
                 return Ok(sum);
             }
             Ok(u64::MAX / 4)
         }
         FilterExpr::Range { field, low, high } if low.is_some() || high.is_some() => {
+            if low.as_ref().is_some_and(|(v, _)| !crate::optimizer::bounds_comparable(v, v))
+                || high.as_ref().is_some_and(|(v, _)| !crate::optimizer::bounds_comparable(v, v))
+                || matches!((low, high), (Some((lv, _)), Some((hv, _))) if !crate::optimizer::bounds_comparable(lv, hv))
+            {
+                return Ok(0);
+            }
             if let Some(idx) = ctx.find_ready_value_index(type_id, *field)?
                 && let Some(db) = ctx.open_index_ro(idx.id)?
-                && let value::CompoundBounds::Range(lo, hi) = value::compute_compound_bounds(
+            {
+                return match value::compute_compound_bounds(
                     &[],
                     value::TrailingBound::Range {
                         low: low.as_ref().map(|(v, i)| (v, *i)),
                         high: high.as_ref().map(|(v, i)| (v, *i)),
                     },
-                )
-            {
-                let (seen, exact) = value::probe_range_cardinality(ctx.txn, db, &lo, &hi, 16)?;
-                return Ok(if exact { seen } else { seen.saturating_mul(8).max(256) });
+                ) {
+                    value::CompoundBounds::Range { start_inc, end_exc, .. } => {
+                        let (seen, exact) = value::probe_range_cardinality(ctx.txn, db, &start_inc, &end_exc, 16)?;
+                        Ok(if exact { seen } else { seen.saturating_mul(8).max(256) })
+                    }
+                    value::CompoundBounds::Empty => Ok(0),
+                };
             }
             Ok(u64::MAX / 3)
         }
         FilterExpr::StartsWith(field, prefix) => {
             if let Some(idx) = ctx.find_ready_value_index(type_id, *field)?
                 && let Some(db) = ctx.open_index_ro(idx.id)?
-                && let value::CompoundBounds::Range(lo, hi) =
-                    value::compute_compound_bounds(&[], value::TrailingBound::StartsWith(prefix.as_str()))
             {
-                let (seen, exact) = value::probe_range_cardinality(ctx.txn, db, &lo, &hi, 16)?;
-                return Ok(if exact { seen } else { seen.saturating_mul(8).max(256) });
+                return match value::compute_compound_bounds(&[], value::TrailingBound::StartsWith(prefix.as_str())) {
+                    value::CompoundBounds::Range { start_inc, end_exc, .. } => {
+                        let (seen, exact) = value::probe_range_cardinality(ctx.txn, db, &start_inc, &end_exc, 16)?;
+                        Ok(if exact { seen } else { seen.saturating_mul(8).max(256) })
+                    }
+                    value::CompoundBounds::Empty => Ok(0),
+                };
             }
             Ok(u64::MAX / 3)
         }
@@ -95,8 +97,6 @@ pub(super) fn eval_filter<R: KvRead>(
     expr: &FilterExpr,
     limit_hint: Option<u64>,
 ) -> Result<StreamOp> {
-    // Attempt compound/single Value index, Trigram, or HasLink pushdown when sitting directly above
-    // a live single-type Source!
     if !ctx.force_unoptimized
         && let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) = input
     {
@@ -108,16 +108,12 @@ pub(super) fn eval_filter<R: KvRead>(
         if let Some(m) = ctx.find_best_compound_value_index(*type_id, &conjuncts, None)?
             && let Some(db) = ctx.open_index_ro(m.index_id)?
         {
-            let is_exact_key_order = m.eq_conjuncts.len() == m.index_fields.len();
-            let all_consumed = m.covers_all_conjuncts(conjuncts.len());
+            let is_exact_key_order =
+                m.eq_conjuncts.len() == m.index_fields.len() || (m.has_cut_bound && m.trailing_conjunct.is_none());
+            let all_consumed_exact = m.covers_all_conjuncts_exact(conjuncts.len());
 
-            // Pure pull-based `ValueIndexChunkCursor` streaming (zero full-posting materialization!)
-            // when no aux spillover exists AND either:
-            // - keys are already in exact ascending `EntityKey` order (single posting list!), OR
-            // - caller only wants 1 key (`Exists` early stop!).
             if (is_exact_key_order || limit_hint == Some(1))
-                && (all_consumed || m.bound_cols() >= 2)
-                && !index_has_aux_spillover(ctx, db, &m)?
+                && (m.covers_all_conjuncts(conjuncts.len()) || m.bound_cols() >= 2)
             {
                 let Some((start_inc, end_exc)) = m.byte_range.clone() else {
                     ctx.recorder.record_subdb_range(m.index_id, value::RANGE_MAIN.0, value::RANGE_MAIN.1);
@@ -127,8 +123,13 @@ pub(super) fn eval_filter<R: KvRead>(
                 if m.index_fields.len() == 1
                     && m.eq_conjuncts.len() == 1
                     && m.trailing_conjunct.is_none()
-                    && let FilterExpr::Eq(_, val) = &conjuncts[m.eq_conjuncts[0]]
+                    && !m.has_cut_bound
                 {
+                    let val = match &conjuncts[m.eq_conjuncts[0]] {
+                        FilterExpr::Eq(_, v) => v,
+                        FilterExpr::IsNull(_) => &CanonicalValue::Null,
+                        _ => unreachable!("eq_conjuncts only binds Eq or IsNull"),
+                    };
                     ctx.recorder.record_indexed_eq(m.index_id, hash_canonical_value(val));
                 } else {
                     ctx.recorder.record_subdb_range(m.index_id, &start_inc, &end_exc);
@@ -142,10 +143,11 @@ pub(super) fn eval_filter<R: KvRead>(
                     is_covering,
                     order_col: None,
                 };
-                if !all_consumed {
+                if !all_consumed_exact {
                     let mut residual = Vec::new();
                     for (ci, c) in conjuncts.into_iter().enumerate() {
-                        if !m.eq_conjuncts.contains(&ci) && m.trailing_conjunct != Some(ci) {
+                        let bound_by_index = m.eq_conjuncts.contains(&ci) || m.trailing_conjunct == Some(ci);
+                        if !bound_by_index || m.has_cut_bound {
                             residual.push(c);
                         }
                     }
@@ -165,7 +167,6 @@ pub(super) fn eval_filter<R: KvRead>(
         }
 
         // General path B: Compound index + cardinality-ordered multi-index Leapfrog intersection!
-        // First try to consume >= 2 conjuncts with a single compound index scan.
         let mut consumed = vec![false; conjuncts.len()];
         let mut index_lists: Vec<Vec<EntityKey>> = Vec::new();
         let mut residual: Vec<FilterExpr> = Vec::new();
@@ -174,8 +175,7 @@ pub(super) fn eval_filter<R: KvRead>(
             && m.bound_cols() >= 2
             && let Some(db) = ctx.open_index_ro(m.index_id)?
         {
-            let has_aux = index_has_aux_spillover(ctx, db, &m)?;
-            let mut keys = match m.byte_range.clone() {
+            let keys = match m.byte_range.clone() {
                 None => {
                     ctx.recorder.record_subdb_range(m.index_id, value::RANGE_MAIN.0, value::RANGE_MAIN.1);
                     Vec::new()
@@ -211,32 +211,16 @@ pub(super) fn eval_filter<R: KvRead>(
                     acc
                 }
             };
-            if has_aux {
-                ctx.check_cancel()?;
-                let long_ks = value::scan_long_keys(ctx.txn, db)?;
-                ctx.charge_heap(long_ks.len().saturating_mul(8))?;
-                keys.extend(long_ks);
-                if !m.binds_all_columns() {
-                    ctx.check_cancel()?;
-                    let without_ks = value::scan_without_keys(ctx.txn, db)?;
-                    ctx.charge_heap(without_ks.len().saturating_mul(8))?;
-                    keys.extend(without_ks);
-                    ctx.check_cancel()?;
-                    let unordered_ks = value::scan_unordered_keys(ctx.txn, db)?;
-                    ctx.charge_heap(unordered_ks.len().saturating_mul(8))?;
-                    keys.extend(unordered_ks);
-                }
-            }
             ctx.explain.pushed_filters.push(format!("CompoundValue({})", m.index_name));
             for &ci in &m.eq_conjuncts {
                 consumed[ci] = true;
-                if has_aux {
+                if m.has_cut_bound {
                     residual.push(conjuncts[ci].clone());
                 }
             }
             if let Some(ti) = m.trailing_conjunct {
                 consumed[ti] = true;
-                if has_aux {
+                if m.has_cut_bound {
                     residual.push(conjuncts[ti].clone());
                 }
             }
@@ -324,6 +308,74 @@ pub(super) fn eval_filter<R: KvRead>(
     Ok(filtered.with_limit(limit_hint))
 }
 
+fn try_pushdown_eq_value<R: KvRead>(
+    ctx: &mut ExecCtx<'_, R>,
+    type_id: TypeId,
+    field: FieldId,
+    val: &CanonicalValue,
+    is_null_label: bool,
+) -> Result<Option<(Vec<EntityKey>, bool, String)>> {
+    let Some(idx) = ctx.find_ready_value_index_cached(type_id, field)? else {
+        return Ok(None);
+    };
+    let Some(db) = ctx.open_index_ro(idx.id)? else {
+        return Ok(None);
+    };
+    let is_single = matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1);
+    let is_covering = index_is_covering(idx);
+    let enc = value::encode_compound_values(&[val]);
+    let keys = if is_single && !enc.is_cut {
+        ctx.recorder.record_indexed_eq(idx.id, hash_canonical_value(val));
+        if ctx.collect_ext_ids {
+            let pairs = value::lookup_eq_with_ext_ids(ctx.txn, db, &[val], is_covering)?;
+            let mut out = Vec::with_capacity(pairs.len());
+            for (ek, ext_id) in pairs {
+                ctx.record_resolved_ext_id(ek, ext_id);
+                out.push(ek);
+            }
+            out
+        } else {
+            value::lookup_eq(ctx.txn, db, &[val])?
+        }
+    } else {
+        match value::compute_compound_bounds(&[val], value::TrailingBound::None) {
+            value::CompoundBounds::Range { start_inc, end_exc, .. } => {
+                ctx.recorder.record_subdb_range(idx.id, &start_inc, &end_exc);
+            }
+            value::CompoundBounds::Empty => {
+                ctx.recorder.record_subdb_range(idx.id, value::RANGE_MAIN.0, value::RANGE_MAIN.1);
+            }
+        }
+        if ctx.collect_ext_ids {
+            let pairs = value::scan_range_with_ext_ids(
+                ctx.txn,
+                db,
+                Some((&[val], true)),
+                Some((&[val], true)),
+                false,
+                None,
+                is_covering,
+            )?;
+            let mut out = Vec::with_capacity(pairs.len());
+            for (ek, ext_id) in pairs {
+                ctx.record_resolved_ext_id(ek, ext_id);
+                out.push(ek);
+            }
+            out
+        } else {
+            value::scan_range(ctx.txn, db, Some((&[val], true)), Some((&[val], true)), false, None)?
+        }
+    };
+    let label = if is_null_label {
+        format!("ValueIsNull({})", idx.name)
+    } else if enc.is_cut {
+        format!("ValueCutEq({})", idx.name)
+    } else {
+        format!("ValueEq({})", idx.name)
+    };
+    Ok(Some((keys, enc.is_cut, label)))
+}
+
 /// Attempts to push one `And` conjunct into a Ready Value index, Trigram index, or smaller-side `HasLink` adjacency!
 /// Returns `Some((candidate_keys, needs_residual_verification, explain_label))`.
 pub(super) fn try_pushdown_conjunct<R: KvRead>(
@@ -332,120 +384,13 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
     conjunct: &FilterExpr,
 ) -> Result<Option<(Vec<EntityKey>, bool, String)>> {
     match conjunct {
-        FilterExpr::IsNull(field) | FilterExpr::Eq(field, CanonicalValue::Null) => {
-            let Some(idx) = ctx.find_ready_value_index_cached(type_id, *field)? else {
-                return Ok(None);
-            };
-            if !matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1) {
-                return Ok(None);
-            }
-            let Some(db) = ctx.open_index_ro(idx.id)? else {
-                return Ok(None);
-            };
-            ctx.recorder.record_subdb_range(idx.id, value::RANGE_WITHOUT.0, value::RANGE_WITHOUT.1);
-            let keys = value::scan_without_keys(ctx.txn, db)?;
-            Ok(Some((keys, false, format!("ValueIsNull({})", idx.name))))
-        }
+        FilterExpr::IsNull(field) => try_pushdown_eq_value(ctx, type_id, *field, &CanonicalValue::Null, true),
         FilterExpr::Eq(field, val) => {
-            let Some(idx) = ctx.find_ready_value_index_cached(type_id, *field)? else {
-                return Ok(None);
-            };
-            let Some(db) = ctx.open_index_ro(idx.id)? else {
-                return Ok(None);
-            };
-            let is_single = matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1);
-            let is_covering = index_is_covering(idx);
-            match value::encode_compound_values(&[val]) {
-                ValueKeyClass::Indexed(_) => {
-                    let mut keys = if is_single {
-                        ctx.recorder.record_indexed_eq(idx.id, hash_canonical_value(val));
-                        if ctx.collect_ext_ids {
-                            let pairs = value::lookup_eq_with_ext_ids(ctx.txn, db, &[val], is_covering)?;
-                            let mut out = Vec::with_capacity(pairs.len());
-                            for (ek, ext_id) in pairs {
-                                ctx.record_resolved_ext_id(ek, ext_id);
-                                out.push(ek);
-                            }
-                            out
-                        } else {
-                            value::lookup_eq(ctx.txn, db, &[val])?
-                        }
-                    } else {
-                        // Compound index: record exact `[start_inc, end_exc)` prefix in TAG_MAIN plus aux partitions!
-                        match value::compute_compound_bounds(&[val], value::TrailingBound::None) {
-                            value::CompoundBounds::Range(start_inc, end_exc) => {
-                                ctx.recorder.record_subdb_range(idx.id, &start_inc, &end_exc);
-                            }
-                            value::CompoundBounds::Empty | value::CompoundBounds::Unindexable => {
-                                ctx.recorder.record_subdb_range(idx.id, value::RANGE_MAIN.0, value::RANGE_MAIN.1);
-                            }
-                        }
-                        if ctx.collect_ext_ids {
-                            let pairs = value::scan_range_with_ext_ids(
-                                ctx.txn,
-                                db,
-                                Some((&[val], true)),
-                                Some((&[val], true)),
-                                false,
-                                None,
-                                is_covering,
-                            )?;
-                            let mut out = Vec::with_capacity(pairs.len());
-                            for (ek, ext_id) in pairs {
-                                ctx.record_resolved_ext_id(ek, ext_id);
-                                out.push(ek);
-                            }
-                            out
-                        } else {
-                            value::scan_range(ctx.txn, db, Some((&[val], true)), Some((&[val], true)), false, None)?
-                        }
-                    };
-                    // On a single-field index, an `Indexed(_)` scalar can NEVER match a row in `TAG_LONG`
-                    // (which only holds >448 B strings/dangling refs), so skip `TAG_LONG` completely!
-                    let mut needs_residual = false;
-                    if !is_single {
-                        ctx.recorder.record_subdb_range(idx.id, value::RANGE_AUX_ALL.0, value::RANGE_AUX_ALL.1);
-                        let before = keys.len();
-                        keys.extend(value::scan_long_keys(ctx.txn, db)?);
-                        keys.extend(value::scan_without_keys(ctx.txn, db)?);
-                        keys.extend(value::scan_unordered_keys(ctx.txn, db)?);
-                        if keys.len() != before {
-                            needs_residual = true;
-                        }
-                    }
-                    Ok(Some((keys, needs_residual, format!("ValueEq({})", idx.name))))
-                }
-                ValueKeyClass::Long => {
-                    // Long string > 448 B lives in `TAG_LONG` (and for compound indexes, possibly TAG_WITHOUT/TAG_UNORDERED).
-                    if is_single {
-                        ctx.recorder.record_subdb_range(idx.id, value::RANGE_LONG.0, value::RANGE_LONG.1);
-                    } else {
-                        ctx.recorder.record_subdb_range(idx.id, value::RANGE_AUX_ALL.0, value::RANGE_AUX_ALL.1);
-                    }
-                    let mut keys = value::scan_long_keys(ctx.txn, db)?;
-                    if !is_single {
-                        keys.extend(value::scan_without_keys(ctx.txn, db)?);
-                        keys.extend(value::scan_unordered_keys(ctx.txn, db)?);
-                    }
-                    Ok(Some((keys, true, format!("ValueLongEq({})", idx.name))))
-                }
-                ValueKeyClass::Without | ValueKeyClass::Unordered => Ok(None),
-            }
+            try_pushdown_eq_value(ctx, type_id, *field, val, matches!(val, CanonicalValue::Null))
         }
         FilterExpr::In(field, vals) => {
             if vals.is_empty() {
                 return Ok(Some((Vec::new(), false, "EmptyIn".into())));
-            }
-            if vals.iter().any(|v| {
-                matches!(
-                    v,
-                    CanonicalValue::Null
-                        | CanonicalValue::Object(_)
-                        | CanonicalValue::Array(_)
-                        | CanonicalValue::Bytes(_)
-                )
-            }) {
-                return Ok(None);
             }
             let Some(idx) = ctx.find_ready_value_index_cached(type_id, *field)? else {
                 return Ok(None);
@@ -456,82 +401,63 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
             let is_single = matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1);
             let is_covering = index_is_covering(idx);
             let mut keys = Vec::new();
-            let mut has_long = false;
+            let mut needs_residual = false;
             for v in vals {
-                match value::encode_compound_values(&[v]) {
-                    ValueKeyClass::Indexed(_) => {
-                        if is_single {
-                            ctx.recorder.record_indexed_eq(idx.id, hash_canonical_value(v));
-                            if ctx.collect_ext_ids {
-                                for (ek, ext_id) in value::lookup_eq_with_ext_ids(ctx.txn, db, &[v], is_covering)? {
-                                    ctx.record_resolved_ext_id(ek, ext_id);
-                                    keys.push(ek);
-                                }
-                            } else {
-                                keys.extend(value::lookup_eq(ctx.txn, db, &[v])?);
-                            }
-                        } else {
-                            match value::compute_compound_bounds(&[v], value::TrailingBound::None) {
-                                value::CompoundBounds::Range(start_inc, end_exc) => {
-                                    ctx.recorder.record_subdb_range(idx.id, &start_inc, &end_exc);
-                                }
-                                value::CompoundBounds::Empty | value::CompoundBounds::Unindexable => {
-                                    ctx.recorder.record_subdb_range(idx.id, value::RANGE_MAIN.0, value::RANGE_MAIN.1);
-                                }
-                            }
-                            if ctx.collect_ext_ids {
-                                for (ek, ext_id) in value::scan_range_with_ext_ids(
-                                    ctx.txn,
-                                    db,
-                                    Some((&[v], true)),
-                                    Some((&[v], true)),
-                                    false,
-                                    None,
-                                    is_covering,
-                                )? {
-                                    ctx.record_resolved_ext_id(ek, ext_id);
-                                    keys.push(ek);
-                                }
-                            } else {
-                                keys.extend(value::scan_range(
-                                    ctx.txn,
-                                    db,
-                                    Some((&[v], true)),
-                                    Some((&[v], true)),
-                                    false,
-                                    None,
-                                )?);
-                            }
+                let enc = value::encode_compound_values(&[v]);
+                needs_residual |= enc.is_cut;
+                if is_single && !enc.is_cut {
+                    ctx.recorder.record_indexed_eq(idx.id, hash_canonical_value(v));
+                    if ctx.collect_ext_ids {
+                        for (ek, ext_id) in value::lookup_eq_with_ext_ids(ctx.txn, db, &[v], is_covering)? {
+                            ctx.record_resolved_ext_id(ek, ext_id);
+                            keys.push(ek);
+                        }
+                    } else {
+                        keys.extend(value::lookup_eq(ctx.txn, db, &[v])?);
+                    }
+                } else {
+                    match value::compute_compound_bounds(&[v], value::TrailingBound::None) {
+                        value::CompoundBounds::Range { start_inc, end_exc, .. } => {
+                            ctx.recorder.record_subdb_range(idx.id, &start_inc, &end_exc);
+                        }
+                        value::CompoundBounds::Empty => {
+                            ctx.recorder.record_subdb_range(idx.id, value::RANGE_MAIN.0, value::RANGE_MAIN.1);
                         }
                     }
-                    ValueKeyClass::Long => has_long = true,
-                    ValueKeyClass::Without | ValueKeyClass::Unordered => return Ok(None),
+                    if ctx.collect_ext_ids {
+                        for (ek, ext_id) in value::scan_range_with_ext_ids(
+                            ctx.txn,
+                            db,
+                            Some((&[v], true)),
+                            Some((&[v], true)),
+                            false,
+                            None,
+                            is_covering,
+                        )? {
+                            ctx.record_resolved_ext_id(ek, ext_id);
+                            keys.push(ek);
+                        }
+                    } else {
+                        keys.extend(value::scan_range(
+                            ctx.txn,
+                            db,
+                            Some((&[v], true)),
+                            Some((&[v], true)),
+                            false,
+                            None,
+                        )?);
+                    }
                 }
-            }
-            let mut needs_residual = has_long;
-            if !is_single {
-                ctx.recorder.record_subdb_range(idx.id, value::RANGE_AUX_ALL.0, value::RANGE_AUX_ALL.1);
-                let before = keys.len();
-                keys.extend(value::scan_long_keys(ctx.txn, db)?);
-                keys.extend(value::scan_without_keys(ctx.txn, db)?);
-                keys.extend(value::scan_unordered_keys(ctx.txn, db)?);
-                if keys.len() != before {
-                    needs_residual = true;
-                }
-            } else if has_long {
-                ctx.recorder.record_subdb_range(idx.id, value::RANGE_LONG.0, value::RANGE_LONG.1);
-                keys.extend(value::scan_long_keys(ctx.txn, db)?);
             }
             Ok(Some((keys, needs_residual, format!("ValueIn({})", idx.name))))
         }
         FilterExpr::Range { field, low, high } => {
-            // Fully open range matches TAG_UNORDERED too; fall back to primary scan for soundness.
             if low.is_none() && high.is_none() {
                 return Ok(None);
             }
-            // Cross-type bounds (e.g. Int(5) .. String("z") on an Any field) can never satisfy both bounds!
-            if let (Some((lv, _)), Some((hv, _))) = (low, high)
-                && compare_values(lv, hv).is_none()
+            if low.as_ref().is_some_and(|(v, _)| !crate::optimizer::bounds_comparable(v, v))
+                || high.as_ref().is_some_and(|(v, _)| !crate::optimizer::bounds_comparable(v, v))
+                || matches!((low, high), (Some((lv, _)), Some((hv, _))) if !crate::optimizer::bounds_comparable(lv, hv))
             {
                 return Ok(Some((Vec::new(), false, "EmptyRange".into())));
             }
@@ -541,14 +467,10 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
             let Some(db) = ctx.open_index_ro(idx.id)? else {
                 return Ok(None);
             };
-            let is_single = matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1);
             let l_arr;
             let h_arr;
             let lo = match low {
                 Some((v, inc)) => {
-                    if !matches!(value::encode_compound_values(&[v]), ValueKeyClass::Indexed(_)) {
-                        return Ok(None);
-                    }
                     l_arr = [v];
                     Some((l_arr.as_slice(), *inc))
                 }
@@ -556,9 +478,6 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
             };
             let hi = match high {
                 Some((v, inc)) => {
-                    if !matches!(value::encode_compound_values(&[v]), ValueKeyClass::Indexed(_)) {
-                        return Ok(None);
-                    }
                     h_arr = [v];
                     Some((h_arr.as_slice(), *inc))
                 }
@@ -572,10 +491,10 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
                 },
             );
             let is_covering = index_is_covering(idx);
-            let mut keys = match bounds {
-                value::CompoundBounds::Range(start_inc, end_exc) => {
+            let (keys, needs_residual) = match bounds {
+                value::CompoundBounds::Range { start_inc, end_exc, has_cut_bound } => {
                     ctx.recorder.record_subdb_range(idx.id, &start_inc, &end_exc);
-                    if ctx.collect_ext_ids {
+                    let ks = if ctx.collect_ext_ids {
                         let pairs = value::scan_range_with_ext_ids(ctx.txn, db, lo, hi, false, None, is_covering)?;
                         let mut out = Vec::with_capacity(pairs.len());
                         for (ek, ext_id) in pairs {
@@ -585,37 +504,11 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
                         out
                     } else {
                         value::scan_range(ctx.txn, db, lo, hi, false, None)?
-                    }
+                    };
+                    (ks, has_cut_bound)
                 }
-                value::CompoundBounds::Empty => Vec::new(),
-                value::CompoundBounds::Unindexable => return Ok(None),
+                value::CompoundBounds::Empty => (Vec::new(), false),
             };
-            let need_long = !is_single
-                || matches!(low, Some((CanonicalValue::String(_) | CanonicalValue::DanglingRef(_), _)))
-                || matches!(high, Some((CanonicalValue::String(_) | CanonicalValue::DanglingRef(_), _)));
-            let mut needs_residual = false;
-            if need_long {
-                ctx.recorder.record_subdb_range(idx.id, value::RANGE_LONG.0, value::RANGE_LONG.1);
-                let long_keys = value::scan_long_keys(ctx.txn, db)?;
-                if !long_keys.is_empty() {
-                    needs_residual = true;
-                    keys.extend(long_keys);
-                }
-            }
-            if !is_single {
-                ctx.recorder.record_subdb_range(
-                    idx.id,
-                    value::RANGE_WITHOUT_AND_UNORDERED.0,
-                    value::RANGE_WITHOUT_AND_UNORDERED.1,
-                );
-                let without_keys = value::scan_without_keys(ctx.txn, db)?;
-                let unordered_keys = value::scan_unordered_keys(ctx.txn, db)?;
-                if !without_keys.is_empty() || !unordered_keys.is_empty() {
-                    needs_residual = true;
-                    keys.extend(without_keys);
-                    keys.extend(unordered_keys);
-                }
-            }
             Ok(Some((keys, needs_residual, format!("ValueRange({})", idx.name))))
         }
         FilterExpr::StartsWith(field, prefix) => {
@@ -625,43 +518,26 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
             let Some(db) = ctx.open_index_ro(idx.id)? else {
                 return Ok(None);
             };
-            let is_single = matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1);
             let is_covering = index_is_covering(idx);
-            let mut keys = match value::compute_compound_bounds(&[], value::TrailingBound::StartsWith(prefix)) {
-                value::CompoundBounds::Range(start_inc, end_exc) => {
-                    ctx.recorder.record_subdb_range(idx.id, &start_inc, &end_exc);
-                    if ctx.collect_ext_ids {
-                        let pairs = value::scan_prefix_string_with_ext_ids(ctx.txn, db, prefix, None, is_covering)?;
-                        let mut out = Vec::with_capacity(pairs.len());
-                        for (ek, ext_id) in pairs {
-                            ctx.record_resolved_ext_id(ek, ext_id);
-                            out.push(ek);
-                        }
-                        out
-                    } else {
-                        value::scan_prefix_string(ctx.txn, db, prefix, None)?
+            let (keys, needs_residual) =
+                match value::compute_compound_bounds(&[], value::TrailingBound::StartsWith(prefix)) {
+                    value::CompoundBounds::Range { start_inc, end_exc, has_cut_bound } => {
+                        ctx.recorder.record_subdb_range(idx.id, &start_inc, &end_exc);
+                        let ks = if ctx.collect_ext_ids {
+                            let pairs = value::scan_prefix_string_with_ext_ids(ctx.txn, db, prefix, None, is_covering)?;
+                            let mut out = Vec::with_capacity(pairs.len());
+                            for (ek, ext_id) in pairs {
+                                ctx.record_resolved_ext_id(ek, ext_id);
+                                out.push(ek);
+                            }
+                            out
+                        } else {
+                            value::scan_prefix_string(ctx.txn, db, prefix, None)?
+                        };
+                        (ks, has_cut_bound)
                     }
-                }
-                value::CompoundBounds::Empty | value::CompoundBounds::Unindexable => Vec::new(),
-            };
-            ctx.recorder.record_subdb_range(idx.id, value::RANGE_LONG.0, value::RANGE_LONG.1);
-            let long_keys = value::scan_long_keys(ctx.txn, db)?;
-            let mut needs_residual = !long_keys.is_empty();
-            keys.extend(long_keys);
-            if !is_single {
-                ctx.recorder.record_subdb_range(
-                    idx.id,
-                    value::RANGE_WITHOUT_AND_UNORDERED.0,
-                    value::RANGE_WITHOUT_AND_UNORDERED.1,
-                );
-                let without_keys = value::scan_without_keys(ctx.txn, db)?;
-                let unordered_keys = value::scan_unordered_keys(ctx.txn, db)?;
-                if !without_keys.is_empty() || !unordered_keys.is_empty() {
-                    needs_residual = true;
-                    keys.extend(without_keys);
-                    keys.extend(unordered_keys);
-                }
-            }
+                    value::CompoundBounds::Empty => (Vec::new(), false),
+                };
             Ok(Some((keys, needs_residual, format!("ValuePrefix({})", idx.name))))
         }
         FilterExpr::Contains(field, needle) => {

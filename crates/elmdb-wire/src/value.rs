@@ -371,6 +371,108 @@ pub fn encode_numeric_index_key(val: &CanonicalValue) -> Option<[u8; NUMERIC_IND
     }
 }
 
+/// Total-order extension of [`encode_numeric_index_key`] that also maps synthetic non-finite
+/// `CanonicalValue::Float` values (`-Infinity < finite Int/Float < +Infinity < NaN`, with all `NaN`
+/// bit patterns canonicalized to `+NaN`) to their exact 10-byte total-order key.
+pub fn encode_numeric_index_key_total(val: &CanonicalValue) -> Option<[u8; NUMERIC_INDEX_KEY_LEN]> {
+    if let Some(key) = encode_numeric_index_key(val) {
+        return Some(key);
+    }
+    match *val {
+        CanonicalValue::Float(f) => {
+            let cf = if f.is_nan() { f64::from_bits(0x7ff8_0000_0000_0000) } else { f };
+            let [b0, b1, b2, b3, b4, b5, b6, b7] = sortable_f64_bytes(cf);
+            Some([b0, b1, b2, b3, b4, b5, b6, b7, 0x80, 0x00])
+        }
+        _ => None,
+    }
+}
+
+/// Canonical total-order rank (`0..=9`) of a [`CanonicalValue`], matching `Value` index `PART_*` tags:
+/// `Null(0) < Bool(1) < Numeric(2) < Timestamp(3) < EntityRef(4) < String(5) < DanglingRef(6) < Bytes(7) < Array(8) < Object(9)`.
+#[inline]
+pub fn type_rank(v: &CanonicalValue) -> u8 {
+    match v {
+        CanonicalValue::Null => 0,
+        CanonicalValue::Bool(_) => 1,
+        CanonicalValue::Int(_) | CanonicalValue::Float(_) => 2,
+        CanonicalValue::Timestamp { .. } => 3,
+        CanonicalValue::EntityRef(_) => 4,
+        CanonicalValue::String(_) => 5,
+        CanonicalValue::DanglingRef(_) => 6,
+        CanonicalValue::Bytes(_) => 7,
+        CanonicalValue::Array(_) => 8,
+        CanonicalValue::Object(_) => 9,
+    }
+}
+
+/// Partial domain-matched scalar ordering (`Int` ∪ finite `Float`, `Bool`, `Timestamp`, `EntityRef`,
+/// `String`, `DanglingRef`). Returns `None` across distinct types or structured/null/non-finite values.
+pub fn compare_values(a: &CanonicalValue, b: &CanonicalValue) -> Option<Ordering> {
+    if let Some(ord) = compare_numeric(a, b) {
+        return Some(ord);
+    }
+    match (a, b) {
+        (CanonicalValue::Bool(x), CanonicalValue::Bool(y)) => Some(x.cmp(y)),
+        (CanonicalValue::Timestamp { ms: m1, ns: n1 }, CanonicalValue::Timestamp { ms: m2, ns: n2 }) => {
+            Some(m1.cmp(m2).then_with(|| n1.cmp(n2)))
+        }
+        (CanonicalValue::EntityRef(x), CanonicalValue::EntityRef(y)) => Some(x.cmp(y)),
+        (CanonicalValue::String(x), CanonicalValue::String(y)) => Some(x.cmp(y)),
+        (CanonicalValue::DanglingRef(x), CanonicalValue::DanglingRef(y)) => Some(x.cmp(y)),
+        _ => None,
+    }
+}
+
+/// Canonical total ordering over all [`CanonicalValue`]s, strictly antisymmetric, transitive, and
+/// consistent with `PartialEq` / `Eq` (including `Int(5) == Float(5.0)` and canonicalized `NaN`).
+pub fn compare_values_total(a: &CanonicalValue, b: &CanonicalValue) -> Ordering {
+    if let Some(ord) = compare_values(a, b) {
+        return ord;
+    }
+    type_rank(a).cmp(&type_rank(b)).then_with(|| match (a, b) {
+        (CanonicalValue::Float(x), CanonicalValue::Float(y)) => {
+            let cx = if x.is_nan() { f64::from_bits(0x7ff8_0000_0000_0000) } else { *x };
+            let cy = if y.is_nan() { f64::from_bits(0x7ff8_0000_0000_0000) } else { *y };
+            cx.total_cmp(&cy)
+        }
+        (CanonicalValue::Int(_), CanonicalValue::Float(y)) => {
+            if !y.is_nan() && y.is_sign_negative() {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            }
+        }
+        (CanonicalValue::Float(x), CanonicalValue::Int(_)) => {
+            if !x.is_nan() && x.is_sign_negative() {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        }
+        (CanonicalValue::Bytes(x), CanonicalValue::Bytes(y)) => x.cmp(y),
+        (CanonicalValue::Array(xs), CanonicalValue::Array(ys)) => {
+            for (x, y) in xs.iter().zip(ys.iter()) {
+                let ord = compare_values_total(x, y);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            xs.len().cmp(&ys.len())
+        }
+        (CanonicalValue::Object(xs), CanonicalValue::Object(ys)) => {
+            for ((kx, vx), (ky, vy)) in xs.iter().zip(ys.iter()) {
+                let ord = kx.cmp(ky).then_with(|| compare_values_total(vx, vy));
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            xs.len().cmp(&ys.len())
+        }
+        _ => Ordering::Equal,
+    })
+}
+
 /// Exact inverse of [`encode_numeric_index_key`], returning `(base_f64, int_delta)` where the
 /// exact mathematical value is `base_f64 + int_delta` (`int_delta` is in `-512..=512` and is `0`
 /// for all finite floats and all integers with `|i| <= 2^53`).
@@ -974,6 +1076,67 @@ mod tests {
             assert_eq!(encoded_value_len_capped(&empty, 9), Some(9));
             assert_eq!(encoded_value_len_capped(&empty, 8), None);
             assert_eq!(encoded_value_len_capped(&empty, 0), None);
+        }
+    }
+
+    #[test]
+    fn compare_values_total_and_numeric_total_key_laws() {
+        let pos_nan = CanonicalValue::Float(f64::from_bits(0x7ff8_0000_0000_0001));
+        let neg_nan = CanonicalValue::Float(f64::from_bits(0xfff8_0000_0000_0002));
+        assert_eq!(pos_nan, neg_nan);
+        assert_eq!(compare_values_total(&pos_nan, &neg_nan), Ordering::Equal);
+        assert_eq!(encode_numeric_index_key_total(&pos_nan), encode_numeric_index_key_total(&neg_nan));
+        assert_eq!(encode_numeric_index_key_total(&CanonicalValue::Null), None);
+
+        let ordered = vec![
+            CanonicalValue::Null,
+            CanonicalValue::Bool(false),
+            CanonicalValue::Bool(true),
+            CanonicalValue::Float(f64::NEG_INFINITY),
+            CanonicalValue::Int(i64::MIN),
+            CanonicalValue::Float(-0.0),
+            CanonicalValue::Int(0),
+            CanonicalValue::Int(5),
+            CanonicalValue::Float(5.0),
+            CanonicalValue::Int(i64::MAX),
+            CanonicalValue::Float(f64::INFINITY),
+            neg_nan,
+            pos_nan,
+            CanonicalValue::Timestamp { ms: -10, ns: 0 },
+            CanonicalValue::Timestamp { ms: -10, ns: 5 },
+            CanonicalValue::Timestamp { ms: 0, ns: 0 },
+            CanonicalValue::EntityRef(1),
+            CanonicalValue::EntityRef(2),
+            CanonicalValue::String("a".into()),
+            CanonicalValue::String("b".into()),
+            CanonicalValue::DanglingRef("a".into()),
+            CanonicalValue::DanglingRef("b".into()),
+            CanonicalValue::Bytes(vec![0]),
+            CanonicalValue::Bytes(vec![1]),
+            CanonicalValue::Array(vec![]),
+            CanonicalValue::Array(vec![CanonicalValue::Null]),
+            CanonicalValue::Array(vec![CanonicalValue::Int(1), CanonicalValue::Int(9)]),
+            CanonicalValue::Array(vec![CanonicalValue::Int(2)]),
+            CanonicalValue::Object(vec![]),
+            CanonicalValue::object(vec![("a".into(), CanonicalValue::Int(1))]).unwrap(),
+            CanonicalValue::object(vec![("a".into(), CanonicalValue::Float(1.0)), ("b".into(), CanonicalValue::Null)])
+                .unwrap(),
+            CanonicalValue::object(vec![("b".into(), CanonicalValue::Int(0))]).unwrap(),
+        ];
+
+        for (i, a) in ordered.iter().enumerate() {
+            assert_eq!(compare_values_total(a, a), Ordering::Equal);
+            for (j, b) in ordered.iter().enumerate() {
+                let ord = compare_values_total(a, b);
+                assert_eq!(ord == Ordering::Equal, a == b, "Eq/Ord agreement failed at ({i}, {j}): {a:?} vs {b:?}");
+                if i < j && a != b {
+                    assert_eq!(ord, Ordering::Less, "expected Less at ({i}, {j}): {a:?} vs {b:?}");
+                    assert_eq!(compare_values_total(b, a), Ordering::Greater);
+                }
+                if let (Some(ka), Some(kb)) = (encode_numeric_index_key_total(a), encode_numeric_index_key_total(b)) {
+                    assert_eq!(ka.cmp(&kb), ord, "numeric key order mismatch for {a:?} vs {b:?}");
+                }
+            }
         }
     }
 }

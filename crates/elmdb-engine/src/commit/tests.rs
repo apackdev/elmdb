@@ -3621,3 +3621,188 @@ fn stage_c_restore_loaded_dangling_ref_and_auto_id_hwm_unit_tests() {
     assert_eq!(hwms.get("Active"), Some(&10));
     assert_eq!(hwms.get("ArchType"), Some(&7));
 }
+
+#[test]
+fn directed_type_key_scans_cover_asc_desc_boundaries_merge_and_corruption() {
+    use elmdb_wire::{EntityTarget, WireOp};
+
+    let store = SimKvStore::new(SimKvConfig::default());
+    let eng = Engine::open(store, SimClock::new(1_700_000_000_000)).unwrap();
+    let mut fields = BTreeMap::new();
+    fields.insert("n".into(), RawField { kind: RawFieldKind::Integer, optional: false, nullable: false });
+    let mut types = BTreeMap::new();
+    types.insert("A".into(), RawType { fields: fields.clone(), indexes: BTreeMap::new(), ..Default::default() });
+    types.insert("B".into(), RawType { fields, indexes: BTreeMap::new(), ..Default::default() });
+    eng.set_schema(&RawSchema { types, relations: BTreeMap::new() }).unwrap();
+
+    for i in 1..=6 {
+        eng.execute_batch(&[WireOp::Create {
+            type_name: "A".into(),
+            external_id: Some(format!("a-{i}")),
+            fields: vec![("n".into(), CanonicalValue::Int(i))],
+        }])
+        .unwrap();
+    }
+    eng.execute_batch(&[
+        WireOp::Trash { target: EntityTarget::ExternalId("a-2".into()) },
+        WireOp::Trash { target: EntityTarget::ExternalId("a-5".into()) },
+        WireOp::Create {
+            type_name: "B".into(),
+            external_id: Some("b-1".into()),
+            fields: vec![("n".into(), CanonicalValue::Int(99))],
+        },
+    ])
+    .unwrap();
+
+    let (ro, sc) = eng.begin_read_pinned().unwrap();
+    let tid = sc.type_by_name("A").unwrap().id;
+    let dbs = eng.dbs();
+
+    // Live keys are [1, 3, 4, 6]; all keys are [1, 2, 3, 4, 5, 6].
+    assert_eq!(scan_live_type_keys_directed(&ro, &dbs, tid, None, false, 0).unwrap(), vec![]);
+    assert_eq!(
+        scan_live_type_keys_directed(&ro, &dbs, tid, None, false, 10).unwrap(),
+        vec![EntityKey(1), EntityKey(3), EntityKey(4), EntityKey(6)]
+    );
+    assert_eq!(
+        scan_live_type_keys_directed(&ro, &dbs, tid, None, true, 10).unwrap(),
+        vec![EntityKey(6), EntityKey(4), EntityKey(3), EntityKey(1)]
+    );
+    assert_eq!(
+        scan_live_type_keys_directed(&ro, &dbs, tid, Some(EntityKey(3)), false, 2).unwrap(),
+        vec![EntityKey(4), EntityKey(6)]
+    );
+    assert_eq!(
+        scan_live_type_keys_directed(&ro, &dbs, tid, Some(EntityKey(4)), true, 2).unwrap(),
+        vec![EntityKey(3), EntityKey(1)]
+    );
+    assert_eq!(scan_live_type_keys_directed(&ro, &dbs, tid, Some(EntityKey(0)), true, 5).unwrap(), vec![]);
+    assert_eq!(scan_live_type_keys_directed(&ro, &dbs, tid, Some(EntityKey(u64::MAX)), false, 5).unwrap(), vec![]);
+    assert_eq!(
+        scan_live_type_keys_in_range(&ro, &dbs, tid, Some(EntityKey(4)), Some(EntityKey(3)), 5).unwrap(),
+        vec![]
+    );
+    assert_eq!(
+        scan_live_type_keys_in_range(&ro, &dbs, tid, Some(EntityKey(1)), Some(EntityKey(4)), 5).unwrap(),
+        vec![EntityKey(3), EntityKey(4)]
+    );
+
+    struct NoBoundedScanTxn<'a, R: KvRead>(&'a R);
+    impl<R: KvRead> KvRead for NoBoundedScanTxn<'_, R> {
+        type Cursor<'c>
+            = R::Cursor<'c>
+        where
+            Self: 'c;
+        fn get(
+            &self,
+            db: elmdb_storage::SubDbHandle,
+            key: &[u8],
+        ) -> std::result::Result<Option<elmdb_storage::KvBytes<'_>>, elmdb_storage::StorageError> {
+            self.0.get(db, key)
+        }
+        fn cursor(
+            &self,
+            db: elmdb_storage::SubDbHandle,
+        ) -> std::result::Result<Self::Cursor<'_>, elmdb_storage::StorageError> {
+            self.0.cursor(db)
+        }
+        fn entries(&self, db: elmdb_storage::SubDbHandle) -> std::result::Result<u64, elmdb_storage::StorageError> {
+            self.0.entries(db)
+        }
+        fn txnid(&self) -> u64 {
+            self.0.txnid()
+        }
+        fn open_subdb_existing(
+            &self,
+            name: &str,
+            flags: elmdb_storage::DbFlags,
+        ) -> std::result::Result<Option<elmdb_storage::SubDbHandle>, elmdb_storage::StorageError> {
+            self.0.open_subdb_existing(name, flags)
+        }
+    }
+
+    // Exact single-key `lo == h` boundary (`after = Some(3), max_inclusive = Some(4)` -> `[EntityKey(4)]`):
+    assert_eq!(
+        scan_live_type_keys_in_range(&ro, &dbs, tid, Some(EntityKey(3)), Some(EntityKey(4)), 5).unwrap(),
+        vec![EntityKey(4)]
+    );
+    // `scan_with` fallback (when `scan_range_bounded` returns `Ok(None)`) matches bounded path & honors `limit`:
+    let no_bounded = NoBoundedScanTxn(&ro);
+    assert_eq!(
+        scan_live_type_keys_directed(&no_bounded, &dbs, tid, None, false, 2).unwrap(),
+        vec![EntityKey(1), EntityKey(3)]
+    );
+    assert_eq!(
+        scan_live_type_keys_directed(&no_bounded, &dbs, tid, None, true, 2).unwrap(),
+        vec![EntityKey(6), EntityKey(4)]
+    );
+
+    // Merged live + trashed (`Asc` & `Desc`, limit == 0, and bounded keyset):
+    assert_eq!(scan_all_type_keys_directed(&ro, &dbs, tid, None, true, 0).unwrap(), vec![]);
+    assert_eq!(
+        scan_all_type_keys_directed(&ro, &dbs, tid, None, true, 10).unwrap(),
+        vec![EntityKey(6), EntityKey(5), EntityKey(4), EntityKey(3), EntityKey(2), EntityKey(1)]
+    );
+    assert_eq!(
+        scan_all_type_keys_directed(&ro, &dbs, tid, Some(EntityKey(5)), true, 3).unwrap(),
+        vec![EntityKey(4), EntityKey(3), EntityKey(2)]
+    );
+    assert_eq!(
+        scan_all_type_keys_directed(&ro, &dbs, tid, Some(EntityKey(2)), false, 3).unwrap(),
+        vec![EntityKey(3), EntityKey(4), EntityKey(5)]
+    );
+    drop(ro);
+
+    // Populate `TypeId(u16::MAX)` + `[TAG_TYPE_LIVE + 1, 0, 0, ...]` sentinel + synthetic dual-tag key:
+    eng.run_maintenance_write(|txn, _, dbs| {
+        let mut max_tid_k = [0u8; 11];
+        max_tid_k[0] = TAG_TYPE_LIVE;
+        max_tid_k[1..3].copy_from_slice(&u16::MAX.to_be_bytes());
+        max_tid_k[3..11].copy_from_slice(&EntityKey(77).to_be_bytes());
+        txn.put(dbs.adj, &max_tid_k, &[])?;
+
+        let mut next_tag_k = [0u8; 11];
+        next_tag_k[0] = TAG_TYPE_LIVE + 1;
+        next_tag_k[3..11].copy_from_slice(&EntityKey(999).to_be_bytes());
+        txn.put(dbs.adj, &next_tag_k, &[])?;
+
+        // Synthetic dual-tag entry (`EntityKey(3)` also in `TAG_TYPE_TRASHED`) exercises `Ordering::Equal` dedup:
+        let mut dual_k = [0u8; 11];
+        dual_k[0] = TAG_TYPE_TRASHED;
+        dual_k[1..3].copy_from_slice(&tid.0.to_be_bytes());
+        dual_k[3..11].copy_from_slice(&EntityKey(3).to_be_bytes());
+        txn.put(dbs.adj, &dual_k, &[])?;
+        Ok(())
+    })
+    .unwrap();
+    let (ro_max, _) = eng.begin_read_pinned().unwrap();
+    assert_eq!(
+        scan_live_type_keys_directed(&ro_max, &dbs, TypeId(u16::MAX), None, false, 5).unwrap(),
+        vec![EntityKey(77)]
+    );
+    assert_eq!(
+        scan_live_type_keys_directed(&ro_max, &dbs, TypeId(u16::MAX), None, true, 5).unwrap(),
+        vec![EntityKey(77)]
+    );
+    assert_eq!(
+        scan_all_type_keys_directed(&ro_max, &dbs, tid, None, false, 10).unwrap(),
+        vec![EntityKey(1), EntityKey(2), EntityKey(3), EntityKey(4), EntityKey(5), EntityKey(6)]
+    );
+    drop(ro_max);
+
+    // Corrupt key length inside `TAG_TYPE_LIVE` prefix fails closed with `Corrupted` on both paths:
+    eng.run_maintenance_write(|txn, _, dbs| {
+        let mut bad = vec![TAG_TYPE_LIVE];
+        bad.extend_from_slice(&tid.0.to_be_bytes());
+        bad.extend_from_slice(&[1, 2, 3]);
+        txn.put(dbs.adj, &bad, &[])?;
+        Ok(())
+    })
+    .unwrap();
+    let (ro2, _) = eng.begin_read_pinned().unwrap();
+    assert_eq!(scan_live_type_keys_directed(&ro2, &dbs, tid, None, false, 10).unwrap_err().code, ErrorCode::Corrupted);
+    assert_eq!(
+        scan_live_type_keys_directed(&NoBoundedScanTxn(&ro2), &dbs, tid, None, false, 10).unwrap_err().code,
+        ErrorCode::Corrupted
+    );
+}

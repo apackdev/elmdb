@@ -308,7 +308,7 @@ fn cursors_native_pin_symbolic_targets_pass_rev_cas_and_soft_reset() {
         let (after_reset, _) = store.read(|snap| read_cursor_snap(snap, "search")).expect("read after reset");
         assert!(after_reset.is_none());
         let (pin_after_reset, _) = store.read(|snap| Ok::<_, HardwoodError>(snap.cursor(b"search")?)).expect("pin");
-        assert_eq!(pin_after_reset, Some(c_reset.seq), "reset must unpin old journal segments");
+        assert_eq!(pin_after_reset, None, "reset must physically end native cursor to unpin old journal segments");
 
         let stale_after_reset = store.write(|tx| {
             advance_cursor_tx(
@@ -402,13 +402,13 @@ fn cursors_survive_clear_reset_replace_with_dir_and_backup_without_desync() {
         backup.close();
     }
 
-    // 2. `clear()` tombstones active cursors so `read_cursor_snap` returns `None`, old pin is
-    //    unpinned, and re-creating `proj/fts` with `expected = None` succeeds!
-    let clear_rc = live.clear(&[], &[]).expect("clear");
+    // 2. `clear()` physically ends active cursors so `read_cursor_snap` returns `None`, old pin is
+    //    unpinned, and re-creating `proj/fts` with `expected = None` succeeds with monotonic `rev`!
+    let _clear_rc = live.clear(&[], &[]).expect("clear");
     let (after_clear, _) = live.read(|snap| read_cursor_snap(snap, "proj/fts")).expect("read after clear");
     assert!(after_clear.is_none());
     let (pin_after_clear, _) = live.read(|snap| Ok::<_, HardwoodError>(snap.cursor(b"proj/fts")?)).expect("pin");
-    assert_eq!(pin_after_clear, Some(clear_rc.seq), "clear must advance native cursor to unpin old segments");
+    assert_eq!(pin_after_clear, None, "clear must physically end native cursor to unpin old segments");
 
     let (recreated_after_clear, _) = live
         .write(|tx| {
@@ -427,13 +427,13 @@ fn cursors_survive_clear_reset_replace_with_dir_and_backup_without_desync() {
     assert!(recreated_after_clear.rev > cur1.rev);
 
     // 3. `replace_with_dir(&backup_path)` (where `backup_path` ALSO has an active `proj/fts` cursor!)
-    //    must strip incoming `cursor_env/*` and tombstone target's existing `proj/fts` so target
+    //    must strip incoming `cursor_env/*` and end target's existing `proj/fts` so target
     //    starts clean and can re-create `proj/fts` with `expected = None`.
-    let replace_rc = live.replace_with_dir(&backup_path, &[]).expect("replace_with_dir");
+    let _replace_rc = live.replace_with_dir(&backup_path, &[]).expect("replace_with_dir");
     let (after_replace, _) = live.read(|snap| read_cursor_snap(snap, "proj/fts")).expect("read after replace");
     assert!(after_replace.is_none(), "replace_with_dir must not import foreign cursor envelopes");
     let (pin_after_replace, _) = live.read(|snap| Ok::<_, HardwoodError>(snap.cursor(b"proj/fts")?)).expect("pin");
-    assert_eq!(pin_after_replace, Some(replace_rc.seq));
+    assert_eq!(pin_after_replace, None);
 
     let (recreated_after_replace, _) = live
         .write(|tx| {

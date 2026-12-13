@@ -2473,5 +2473,26 @@ fn stage3c_graph_pagination_writes_and_closure_watch_counts() {
     let changed_node = db.tracked_watch_changed(cw_id).expect("tracked_watch_changed node");
     assert!(changed_node, "Node write must dirty Node closure watch");
 
+    // 5. Stage B 0-hop owner-thread durability & receipt checks (`H4`):
+    //    `last_commit()`, `durable(seq)`, and `read_scoped_receipt(...)` must each take 0 actor hops.
+    let (head_seq, c_last_commit) = measure(|| db.last_commit().expect("last_commit"));
+    log_counts("stage_b_last_commit", c_last_commit);
+    assert_eq!(c_last_commit.actor_hops, 0, "owner-thread last_commit() must take 0 actor hops: {c_last_commit:?}");
+
+    let (_dur_state, c_durable) = measure(|| db.durable(head_seq).expect("durable"));
+    log_counts("stage_b_durable", c_durable);
+    assert_eq!(c_durable.actor_hops, 0, "owner-thread durable(seq) must take 0 actor hops: {c_durable:?}");
+
+    let (ro_receipt, c_ro_receipt) =
+        measure(|| db.read_scoped_receipt(|ro| Ok(ro.get_row("n-dirty")?.is_some())).expect("read_scoped_receipt"));
+    log_counts("stage_b_read_scoped_receipt", c_ro_receipt);
+    assert!(ro_receipt.value);
+    assert_eq!(ro_receipt.read_seq, head_seq);
+    assert_eq!(c_ro_receipt.snapshots, 1);
+    assert_eq!(
+        c_ro_receipt.actor_hops, 0,
+        "owner-thread read_scoped_receipt() must take 0 actor hops (both read and durable probe): {c_ro_receipt:?}"
+    );
+
     db.close().expect("close");
 }

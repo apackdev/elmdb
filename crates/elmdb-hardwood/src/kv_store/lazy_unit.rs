@@ -2,21 +2,56 @@ use super::*;
 
 #[derive(Clone)]
 pub(super) enum UnitPoison {
+    Closed,
     DataReplaced { known_epoch: u64, current_epoch: u64 },
     WriteConflict(String),
     SnapshotExpired(String),
-    Other(String),
+    SequenceRangeExceeded { epoch: u32 },
+    StorageFull(String),
+    Io { kind: std::io::ErrorKind, msg: String },
+    Corrupted(String),
+    WrongFormat(String),
+    ValueTooLarge(String),
+    InvalidArgument(String),
+    Poisoned(String),
 }
 
 impl UnitPoison {
+    pub(super) fn from_hardwood_error(err: &HardwoodError) -> Self {
+        match err {
+            HardwoodError::Closed => Self::Closed,
+            HardwoodError::DataReplaced { known_epoch, current_epoch } => {
+                Self::DataReplaced { known_epoch: *known_epoch, current_epoch: *current_epoch }
+            }
+            HardwoodError::WriteConflict(msg) => Self::WriteConflict(msg.clone()),
+            HardwoodError::SnapshotExpired(msg) => Self::SnapshotExpired(msg.clone()),
+            HardwoodError::SequenceRangeExceeded { epoch } => Self::SequenceRangeExceeded { epoch: *epoch },
+            HardwoodError::StorageFull(msg) => Self::StorageFull(msg.clone()),
+            HardwoodError::Io(io) => Self::Io { kind: io.kind(), msg: io.to_string() },
+            HardwoodError::Corrupted(msg) => Self::Corrupted(msg.clone()),
+            HardwoodError::WrongFormat(msg) => Self::WrongFormat(msg.clone()),
+            HardwoodError::ValueTooLarge(msg) => Self::ValueTooLarge(msg.clone()),
+            HardwoodError::InvalidArgument(msg) => Self::InvalidArgument(msg.clone()),
+            other => Self::Poisoned(other.to_string()),
+        }
+    }
+
     pub(super) fn to_hardwood_error(&self) -> HardwoodError {
         match self {
+            Self::Closed => HardwoodError::Closed,
             Self::DataReplaced { known_epoch, current_epoch } => {
                 HardwoodError::DataReplaced { known_epoch: *known_epoch, current_epoch: *current_epoch }
             }
             Self::WriteConflict(msg) => HardwoodError::WriteConflict(msg.clone()),
             Self::SnapshotExpired(msg) => HardwoodError::SnapshotExpired(msg.clone()),
-            Self::Other(msg) => HardwoodError::Poisoned(msg.clone()),
+            Self::SequenceRangeExceeded { epoch } => HardwoodError::SequenceRangeExceeded { epoch: *epoch },
+            Self::StorageFull(msg) => HardwoodError::StorageFull(msg.clone()),
+            Self::Io { kind, msg } => HardwoodError::Io(std::io::Error::new(*kind, msg.clone())),
+            Self::Corrupted(msg) => HardwoodError::Corrupted(msg.clone()),
+            Self::WrongFormat(msg) => HardwoodError::WrongFormat(msg.clone()),
+            Self::ValueTooLarge(msg) => HardwoodError::ValueTooLarge(msg.clone()),
+            Self::InvalidArgument(msg) => HardwoodError::InvalidArgument(msg.clone()),
+            Self::Poisoned(msg) => HardwoodError::Poisoned(msg.clone()),
         }
     }
 
@@ -42,11 +77,8 @@ pub(super) fn classify_unit_refusal(store: &HardwoodStore, err: hardwood::Error)
     {
         return UnitPoison::DataReplaced { known_epoch: store.known_replacement_epoch(), current_epoch };
     }
-    match err {
-        hardwood::Error::Changed => UnitPoison::WriteConflict(err.to_string()),
-        hardwood::Error::Expired => UnitPoison::SnapshotExpired(err.to_string()),
-        other => UnitPoison::Other(other.to_string()),
-    }
+    let hw = HardwoodError::from(err);
+    UnitPoison::from_hardwood_error(&hw)
 }
 
 pub(super) struct LazyUnitState<'a> {
@@ -54,6 +86,7 @@ pub(super) struct LazyUnitState<'a> {
     pub(super) overlay: WriteSubDbOverlay,
     pub(super) unit: Option<Unit<'a>>,
     pub(super) snap_seq: Seq,
+    pub(super) upgraded_reads_from: Option<u64>,
     pub(super) upgraded_commit_seq: Option<u64>,
     pub(super) reads_from_upgrade: Seq,
     pub(super) local_guard: Option<LocalCommitGuard>,
@@ -79,16 +112,16 @@ impl<'a> LazyUnitState<'a> {
         err
     }
 
-    pub(super) fn ensure_upgraded(&mut self) -> Result<u64, StorageError> {
+    pub(super) fn ensure_upgraded(&mut self) -> Result<(u64, u64), StorageError> {
         self.ensure_upgraded_hw().map_err(StorageError::from)
     }
 
-    pub(super) fn ensure_upgraded_hw(&mut self) -> Result<u64, HardwoodError> {
+    pub(super) fn ensure_upgraded_hw(&mut self) -> Result<(u64, u64), HardwoodError> {
         if let Some(ref p) = self.poison {
             return Err(p.to_hardwood_error());
         }
-        if let Some(cseq) = self.upgraded_commit_seq {
-            return Ok(cseq);
+        if let (Some(rf), Some(cseq)) = (self.upgraded_reads_from, self.upgraded_commit_seq) {
+            return Ok((rf, cseq));
         }
         let Some(u) = self.unit.as_mut() else {
             return Err(HardwoodError::Closed);
@@ -100,19 +133,28 @@ impl<'a> LazyUnitState<'a> {
             Ok::<_, LazyDoorErr<HardwoodError>>((base, next))
         }) {
             Ok((base, next)) => {
+                let rf = match seq_to_js_safe(base) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let _ = self.poison_with(UnitPoison::from_hardwood_error(&err));
+                        return Err(err);
+                    }
+                };
                 let cseq = match seq_to_js_safe(next) {
                     Ok(v) => v,
                     Err(err) => {
-                        let _ = self.poison_with(UnitPoison::Other(err.to_string()));
+                        let _ = self.poison_with(UnitPoison::from_hardwood_error(&err));
                         return Err(err);
                     }
                 };
                 let lg = store.begin_local_commit_guard();
                 lg.mark_in_flight(next);
                 self.local_guard = Some(lg);
+                self.snap_seq = next;
                 self.reads_from_upgrade = base;
+                self.upgraded_reads_from = Some(rf);
                 self.upgraded_commit_seq = Some(cseq);
-                Ok(cseq)
+                Ok((rf, cseq))
             }
             Err(LazyDoorErr::Hardwood(hw_err)) => {
                 // `Unit::writing` already transitioned `unit` to `Is::Ended` on `Changed` / `Expired`.
@@ -122,16 +164,9 @@ impl<'a> LazyUnitState<'a> {
                 let _ = self.poison_with(poison);
                 Err(err)
             }
-            Err(LazyDoorErr::Inner(HardwoodError::DataReplaced { known_epoch, current_epoch })) => {
-                let poison = UnitPoison::DataReplaced { known_epoch, current_epoch };
-                let err = poison.to_hardwood_error();
-                let _ = self.poison_with(poison);
-                Err(err)
-            }
             Err(LazyDoorErr::Inner(err)) => {
-                let msg = err.to_string();
-                self.abort_inner();
-                self.poison = Some(UnitPoison::Other(msg));
+                let poison = UnitPoison::from_hardwood_error(&err);
+                let _ = self.poison_with(poison);
                 Err(err)
             }
         }
@@ -174,7 +209,7 @@ impl<'a> LazyUnitState<'a> {
         &mut self,
         f: impl FnOnce(&mut Tx<'_>, &mut WriteSubDbOverlay, u64) -> Result<T, StorageError>,
     ) -> Result<T, StorageError> {
-        let cseq = self.ensure_upgraded()?;
+        let (_rf, cseq) = self.ensure_upgraded()?;
         let Some(u) = self.unit.as_mut() else {
             return Err(StorageError::Closed);
         };
@@ -229,7 +264,7 @@ pub(super) fn run_lazy_unit_loop(
             return;
         }
     };
-    let reads_from = match seq_to_js_safe(snap_seq) {
+    let read_seq = match seq_to_js_safe(snap_seq) {
         Ok(v) => v,
         Err(err) => {
             let _ = unit.abort();
@@ -237,7 +272,7 @@ pub(super) fn run_lazy_unit_loop(
             return;
         }
     };
-    start_reply.send(Ok(WriteStartInfo { reads_from, commit_seq: None }));
+    start_reply.send(Ok(WriteStartInfo { phase: elmdb_storage::UnitPhase::Reading { read_seq } }));
 
     let registry = store.registry();
     let mut state = LazyUnitState {
@@ -245,6 +280,7 @@ pub(super) fn run_lazy_unit_loop(
         overlay: WriteSubDbOverlay::new(),
         unit: Some(unit),
         snap_seq,
+        upgraded_reads_from: None,
         upgraded_commit_seq: None,
         reads_from_upgrade: Seq::NONE,
         local_guard: None,
@@ -340,11 +376,29 @@ pub(super) fn run_lazy_unit_loop(
                 reply.send(res);
             }
             WriteCmd::OpenSubDbExisting { name, flags, reply } => {
+                // Always verify live existence in the unit's MVCC snapshot (`snap.made` /
+                // `snap.count`) first so dropped or future-snapshot trees never return ghost
+                // handles and `\0trees` catalog probes are tracked for lazy upgrade conflict
+                // detection (`kv.rs:993, 1368`).
+                if let Some(ref p) = state.poison {
+                    reply.send(Err(p.to_storage_error()));
+                    continue;
+                }
+                let is_unupgraded = state.upgraded_commit_seq.is_none();
                 let exists = state.run_read(|snap, _ov| {
                     crate::layout::validate_tree_name(name.as_bytes()).map_err(StorageError::from)?;
-                    Ok(snap.made(name.as_bytes()).map_err(|e| StorageError::from(HardwoodError::from(e)))?.is_some())
+                    let b = name.as_bytes();
+                    let found = snap.made(b).map_err(|e| StorageError::from(HardwoodError::from(e)))?.is_some()
+                        || snap.count(b).map_err(|e| StorageError::from(HardwoodError::from(e)))? != 0;
+                    Ok(found)
                 });
                 let res = match exists {
+                    // While still `Is::Reading` against a committed snapshot, `name` is committed on
+                    // disk: register it directly in `SubDbRegistry` so cold read-only `transact()`
+                    // units cache the handle and burn 0 `u32` IDs on abort (`M5b`).
+                    Ok(true) if is_unupgraded => {
+                        registry.write().unwrap_or_else(|e| e.into_inner()).register(&name, flags).map(Some)
+                    }
                     Ok(true) => state.overlay.insert_or_get(registry, &name, flags).map(Some),
                     Ok(false) => Ok(None),
                     Err(e) => Err(e),

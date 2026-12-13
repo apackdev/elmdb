@@ -7,11 +7,8 @@
 //!
 //! Both `replace_with_dir` and `backup_to` stream chunk-by-chunk directly from a non-expiring
 //! `Db::read_kept` snapshot into the destination's `Tx::load()` — O(chunk) peak RAM regardless of
-//! database size.
-//!
-//! Note: pre-replacement native `\0cursors` entries cannot be deleted on `hardwood` `82f2845`; once
-//! stage-5 cursor delete and `Tx::trees()` land (`docs/v3/seam.md` §4.1 Ask 4), replacement and
-//! clear/reset will also drop native `\0cursors` and drop the temporary `META_TREE_MANIFEST` table.
+//! database size. Pre-replacement native `\0cursors` entries are physically ended via
+//! `Tx::end_cursor` inside the replacement commit (`end_all_cursors_for_replacement_tx`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
@@ -19,12 +16,12 @@ use std::path::{Path, PathBuf};
 
 use hardwood::{Loaded, Row, Seq, Snap, Tx};
 
-use crate::cursors::tombstone_all_cursors_for_replacement_tx;
+use crate::cursors::end_all_cursors_for_replacement_tx;
 use crate::error::HardwoodError;
 use crate::layout::{
-    META_CURSOR_ENV_PREFIX, META_FEED_DELETED_THROUGH, META_FORMAT_VERSION, META_REPLACEMENT_EPOCH, META_TREE_MANIFEST,
-    PRIMARY_TREES, TREE_BLOBS, TREE_FEED, TREE_META, decode_tree_manifest, encode_meta_u64, encode_tree_manifest,
-    seq_to_be_bytes, validate_tree_name,
+    META_CURSOR_ENV_PREFIX, META_CURSOR_REV_HWM, META_FEED_DELETED_THROUGH, META_FORMAT_VERSION,
+    META_REPLACEMENT_EPOCH, META_TREE_MANIFEST, PRIMARY_TREES, TREE_BLOBS, TREE_FEED, TREE_META, decode_tree_manifest,
+    encode_meta_u64, encode_tree_manifest, seq_to_be_bytes, validate_tree_name,
 };
 use crate::store::HardwoodStore;
 
@@ -137,8 +134,10 @@ impl HardwoodStore {
         let source_path = source_dir.as_ref();
         ensure_distinct_dirs(self.dir(), source_path, "replace_with_dir")?;
 
-        // Pit of success: `open_existing` can NEVER create a fresh empty DB at a typo path.
-        let source = HardwoodStore::open_existing(source_path)?;
+        // Pit of success: `open_read_only_with_no_sync` writes zero files (`0555`/EROFS-safe),
+        // enforces matching `test_no_sync` (`hardwood` vs `hardtest`), and can NEVER create a fresh
+        // empty DB at a typo path.
+        let source = HardwoodStore::open_read_only_with_no_sync(source_path, self.is_test_no_sync())?;
         ensure_distinct_canonical(self.dir(), source.dir(), "replace_with_dir")?;
 
         let mut committed_receipt: Option<ReplaceReceipt> = None;
@@ -171,12 +170,12 @@ impl HardwoodStore {
                 let mut loaded_trees: Vec<(Vec<u8>, Loaded)> = Vec::with_capacity(source_trees.len() + 1);
                 let mut meta_rows: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
 
-                let cursor_tombstones = tombstone_all_cursors_for_replacement_tx(tx, deleted_through)?;
+                let preserved_cursor_rev_hwm = end_all_cursors_for_replacement_tx(tx)?;
 
                 for name in &source_trees {
                     if name.as_slice() == TREE_META {
                         for (k, v) in scan_entire_tree(snap, TREE_META)? {
-                            if !k.starts_with(META_CURSOR_ENV_PREFIX) {
+                            if k != META_CURSOR_REV_HWM && !k.starts_with(META_CURSOR_ENV_PREFIX) {
                                 meta_rows.insert(k, v);
                             }
                         }
@@ -186,8 +185,8 @@ impl HardwoodStore {
                     loaded_trees.push((name.clone(), loaded));
                 }
 
-                for (k, v) in cursor_tombstones {
-                    meta_rows.insert(k, v);
+                if let Some(hwm) = preserved_cursor_rev_hwm {
+                    meta_rows.insert(META_CURSOR_REV_HWM.to_vec(), encode_meta_u64(hwm).to_vec());
                 }
                 meta_rows.insert(META_REPLACEMENT_EPOCH.to_vec(), encode_meta_u64(next_epoch).to_vec());
                 meta_rows.insert(META_FEED_DELETED_THROUGH.to_vec(), seq_to_be_bytes(deleted_through).to_vec());
@@ -291,14 +290,14 @@ impl HardwoodStore {
                 by_name.keys().filter(|name| !is_primary_tree(name.as_slice())).cloned().collect();
             let manifest_bytes = encode_tree_manifest(&incoming_dynamic)?;
 
-            let cursor_tombstones = tombstone_all_cursors_for_replacement_tx(tx, deleted_through)?;
+            let preserved_cursor_rev_hwm = end_all_cursors_for_replacement_tx(tx)?;
 
             let mut loaded_trees: Vec<(Vec<u8>, Loaded)> = Vec::with_capacity(by_name.len() + 1);
             let mut meta_rows: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
             for (name, rows) in &by_name {
                 if name.as_slice() == TREE_META {
                     for (k, v) in rows {
-                        if !k.starts_with(META_CURSOR_ENV_PREFIX) {
+                        if k != META_CURSOR_REV_HWM && !k.starts_with(META_CURSOR_ENV_PREFIX) {
                             meta_rows.insert(k.clone(), v.clone());
                         }
                     }
@@ -308,8 +307,8 @@ impl HardwoodStore {
                 loaded_trees.push((name.clone(), loaded));
             }
 
-            for (k, v) in cursor_tombstones {
-                meta_rows.insert(k, v);
+            if let Some(hwm) = preserved_cursor_rev_hwm {
+                meta_rows.insert(META_CURSOR_REV_HWM.to_vec(), encode_meta_u64(hwm).to_vec());
             }
             meta_rows.insert(META_REPLACEMENT_EPOCH.to_vec(), encode_meta_u64(next_epoch).to_vec());
             meta_rows.insert(META_FEED_DELETED_THROUGH.to_vec(), seq_to_be_bytes(deleted_through).to_vec());
@@ -374,6 +373,7 @@ impl HardwoodStore {
             if k == META_REPLACEMENT_EPOCH
                 || k == META_FEED_DELETED_THROUGH
                 || k == META_TREE_MANIFEST
+                || k == META_CURSOR_REV_HWM
                 || k.starts_with(META_CURSOR_ENV_PREFIX)
             {
                 return Err(HardwoodError::InvalidArgument(format!(
@@ -416,7 +416,7 @@ impl HardwoodStore {
                 }
             }
 
-            let cursor_tombstones = tombstone_all_cursors_for_replacement_tx(tx, deleted_through)?;
+            let preserved_cursor_rev_hwm = end_all_cursors_for_replacement_tx(tx)?;
 
             let mut meta_rows: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
             if let Some(fmt_val) = tx.get(TREE_META, META_FORMAT_VERSION)? {
@@ -427,8 +427,8 @@ impl HardwoodStore {
                     meta_rows.insert(meta_key.to_vec(), val);
                 }
             }
-            for (k, v) in cursor_tombstones {
-                meta_rows.insert(k, v);
+            if let Some(hwm) = preserved_cursor_rev_hwm {
+                meta_rows.insert(META_CURSOR_REV_HWM.to_vec(), encode_meta_u64(hwm).to_vec());
             }
             meta_rows.insert(META_REPLACEMENT_EPOCH.to_vec(), encode_meta_u64(next_epoch).to_vec());
             meta_rows.insert(META_FEED_DELETED_THROUGH.to_vec(), seq_to_be_bytes(deleted_through).to_vec());
@@ -508,6 +508,7 @@ impl HardwoodStore {
                                 if k != META_REPLACEMENT_EPOCH
                                     && k != META_FEED_DELETED_THROUGH
                                     && k != META_TREE_MANIFEST
+                                    && k != META_CURSOR_REV_HWM
                                     && !k.starts_with(META_CURSOR_ENV_PREFIX)
                                 {
                                     total_rows += 1;
@@ -525,6 +526,12 @@ impl HardwoodStore {
                     meta_rows.insert(META_REPLACEMENT_EPOCH.to_vec(), encode_meta_u64(0).to_vec());
                     meta_rows
                         .insert(META_FEED_DELETED_THROUGH.to_vec(), seq_to_be_bytes(backup_deleted_through).to_vec());
+                    if meta_rows.contains_key(b"format_magic".as_slice()) {
+                        meta_rows.insert(
+                            b"commit_seq".to_vec(),
+                            crate::layout::seq_to_u64(backup_deleted_through).to_le_bytes().to_vec(),
+                        );
+                    }
                     if !backup_dynamic.is_empty() {
                         meta_rows.insert(META_TREE_MANIFEST.to_vec(), encode_tree_manifest(&backup_dynamic)?);
                     }

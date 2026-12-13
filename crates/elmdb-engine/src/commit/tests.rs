@@ -232,6 +232,9 @@ fn open_existing_db_ro_maps_incompatible_subdb_flags_to_corrupted() {
         fn page_size(&self) -> usize {
             self.0.page_size()
         }
+        fn is_foreign_non_empty(&self, ro: &Self::DirectRoTxn<'_>) -> bool {
+            self.0.is_foreign_non_empty(&ro.0)
+        }
     }
 
     let seed_store = SimKvStore::new(SimKvConfig::default());
@@ -1353,6 +1356,9 @@ fn with_read_pinned_caches_verified_seq_for_nonzero_txnid() {
         }
         fn page_size(&self) -> usize {
             self.inner.page_size()
+        }
+        fn is_foreign_non_empty(&self, ro: &Self::DirectRoTxn<'_>) -> bool {
+            self.inner.is_foreign_non_empty(&ro.inner)
         }
     }
 
@@ -2807,6 +2813,9 @@ fn stage3a_partial_write_blob_skip_multi_op_deltas_hooks_and_index_guards() {
         }
         fn page_size(&self) -> usize {
             self.inner.page_size()
+        }
+        fn is_foreign_non_empty(&self, ro: &Self::DirectRoTxn<'_>) -> bool {
+            self.inner.is_foreign_non_empty(&ro.inner)
         }
     }
 

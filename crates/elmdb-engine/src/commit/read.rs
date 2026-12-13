@@ -161,7 +161,10 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                     "meta" => {
                         if key.as_slice() == META_COMMIT_SEQ_KEY {
                             saw_commit_seq = true;
-                        } else if key.starts_with(b"cursor_env/") || key.as_slice() == b"feed_deleted_through" {
+                        } else if key.starts_with(b"cursor_env/")
+                            || key.as_slice() == b"feed_deleted_through"
+                            || key.as_slice() == b"cursor_rev_hwm"
+                        {
                             // Cursor/feed housekeeping metadata does not affect entity/query watches.
                         } else {
                             return Ok((schema, tip_maint, tip_seq, None));

@@ -182,6 +182,14 @@ struct WorkerShared {
     sync_count: Arc<AtomicU64>,
 }
 
+pub(crate) struct AbortedWaiters(Vec<Waiter>);
+
+impl AbortedWaiters {
+    pub(crate) fn fail_closed(self) {
+        fail_all_with(self.0, &HardwoodError::Closed);
+    }
+}
+
 /// Lazily spawned per-open-database background durability worker.
 pub(crate) struct DurabilityWorker {
     shared: Arc<WorkerShared>,
@@ -231,6 +239,17 @@ impl DurabilityWorker {
         state.waiters.push(Waiter { seq, on_settled });
         self.shared.cv.notify_one();
         Ok(())
+    }
+
+    /// Immediately marks the worker closed and extracts any queued waiters so the caller can fail
+    /// them with [`HardwoodError::Closed`] outside any outer mutex without blocking on an in-flight
+    /// sync or `JoinHandle::join` (`H4`/`C3`).
+    pub(crate) fn take_aborted_waiters(&self) -> AbortedWaiters {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.closing = true;
+        state.closed = true;
+        self.shared.cv.notify_all();
+        AbortedWaiters(std::mem::take(&mut state.waiters))
     }
 
     /// Signals graceful shutdown (one final sync covering queued waiters, then rejecting any
@@ -393,28 +412,41 @@ where
         //      `DurabilityNotYet` (outcome unknown, zero wasted syncs).
         let head = worker_store.committed().unwrap_or(Seq::NONE);
         let target_opt = pending.iter().filter(|w| w.seq <= head).map(|w| w.seq).max();
-        let Some(target) = target_opt else {
-            for waiter in pending {
-                let seq = waiter.seq;
-                settle_waiter(waiter, Err(HardwoodError::DurabilityNotYet { seq }));
+        let (target, sync_target) = match target_opt {
+            // If the highest pending waiter is from an earlier epoch than the database's published
+            // `head`, syncing `head` (in the current epoch) is what commits the epoch boundary and
+            // settles earlier-epoch waiters to `Durable` or `Lost`.
+            Some(t) => (t, effective_sync_target(t, head)),
+            None => {
+                // Right after crash recovery before any write has begun the new session's pending
+                // epoch, `head` is either `Seq::NONE` (all of epoch 1 wiped) or an earlier-epoch
+                // commit whose epoch-start durability still reads `NotYet` until the new epoch's
+                // commit is sealed and synced. Seal that recovery epoch once for `head` so wiped
+                // pre-crash commits (`w.seq > head`, `w.seq.epoch() <= head.epoch() + 1`) settle
+                // to `Lost`, while keeping live sessions 0-sync on uncommitted future `w.seq > head`.
+                let first_pending = pending.iter().map(|w| w.seq).min().expect("pending non-empty");
+                let needs_epoch_seal = head == Seq::NONE
+                    || (first_pending.epoch() <= head.epoch().saturating_add(1)
+                        && matches!(worker_store.durable(Seq::new(head.epoch(), 1)), Ok(Durability::NotYet)));
+                if !needs_epoch_seal {
+                    for waiter in pending {
+                        let seq = waiter.seq;
+                        settle_waiter(waiter, Err(HardwoodError::DurabilityNotYet { seq }));
+                    }
+                    if is_closing {
+                        let leftovers = {
+                            let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                            state.closed = true;
+                            std::mem::take(&mut state.waiters)
+                        };
+                        fail_all_with(leftovers, &HardwoodError::Closed);
+                        break;
+                    }
+                    continue;
+                }
+                (first_pending, first_pending)
             }
-            if is_closing {
-                let leftovers = {
-                    let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                    state.closed = true;
-                    std::mem::take(&mut state.waiters)
-                };
-                fail_all_with(leftovers, &HardwoodError::Closed);
-                break;
-            }
-            continue;
         };
-
-        // If the highest pending waiter is from an earlier epoch than the database's published
-        // `head`, syncing `head` (in the current epoch) is what commits the epoch boundary and
-        // settles earlier-epoch waiters to `Durable` or `Lost` (also avoids spankyed/hardwood#370
-        // where `sync_to(old_epoch)` treats `durable == (E, 0) >= (E-1, P)` as already enough).
-        let sync_target = effective_sync_target(target, head);
 
         shared.sync_count.fetch_add(1, Ordering::Release);
         let sync_res = worker_store.wait_durable(sync_target);
@@ -511,6 +543,13 @@ where
 
                 if !requeue.is_empty() {
                     let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.closed {
+                        let tail = std::mem::take(&mut state.waiters);
+                        drop(state);
+                        fail_all_with(requeue, &HardwoodError::Closed);
+                        fail_all_with(tail, &HardwoodError::Closed);
+                        break;
+                    }
                     requeue.extend(std::mem::take(&mut state.waiters));
                     state.waiters = requeue;
                 }
@@ -546,8 +585,8 @@ where
     // `worker_store` drops cleanly here BEFORE `shutdown()` returns.
 }
 
-fn effective_sync_target(target: Seq, head: Seq) -> Seq {
-    if target.epoch() < head.epoch() { head } else { target }
+pub(crate) fn effective_sync_target(target: Seq, head: Seq) -> Seq {
+    if target.epoch() < head.epoch() { Seq::new(head.epoch(), 1) } else { target }
 }
 
 #[cfg(all(test, not(any(loom, shuttle))))]
@@ -569,9 +608,9 @@ mod tests {
         assert_eq!(durable_watermark_for(e1_s2, Some(e2_s9)), e1_s2);
         assert_eq!(durable_watermark_for(e1_s2, None), e1_s2);
 
-        // `effective_sync_target`: earlier-epoch waiter syncs current-epoch head (spankyed/hardwood#370);
-        // same-epoch (or newer) waiter syncs `target` directly.
-        assert_eq!(effective_sync_target(e1_s2, e2_s9), e2_s9);
+        // `effective_sync_target`: earlier-epoch waiter syncs current-epoch epoch-begin `Seq(head.epoch(), 1)`
+        // (matching `hardwood` `Hold::answered_by`, spankyed/hardwood#370); same-epoch (or newer) waiter syncs `target`.
+        assert_eq!(effective_sync_target(e1_s2, e2_s9), Seq::new(2, 1));
         assert_eq!(effective_sync_target(e1_s2, e1_s5), e1_s2);
         assert_eq!(effective_sync_target(e1_s5, e1_s5), e1_s5);
         assert_eq!(effective_sync_target(e2_s9, e1_s5), e2_s9);

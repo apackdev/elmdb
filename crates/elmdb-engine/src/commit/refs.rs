@@ -137,7 +137,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
             }
 
             if !changed_fields.is_empty() {
-                next.header.updated_seq = self.commit_seq;
+                next.header.updated_seq = self.commit_seq();
                 next.header.updated_at_ms = self.now_ms;
                 next.header.field_count = next.fields.len() as u16;
                 self.write_row_and_blobs(referrer_key, Some((&old_raw, &old_row)), &next, &[])?;

@@ -1165,14 +1165,62 @@ mod stage3b_chunk_cursor_tests {
                 }
 
                 // Every offset 0..=all.len()+1 must yield the exact suffix of `all` on BOTH uncounted
-                // (`SimKvStore`) and counted (`rank`/`select`) backends!
+                // (`UncountedReadTxn`) and counted (`rank`/`select`) backends!
+                struct UncountedReadTxn<'a, R: KvRead>(&'a R);
+                impl<R: KvRead> KvRead for UncountedReadTxn<'_, R> {
+                    type Cursor<'c>
+                        = R::Cursor<'c>
+                    where
+                        Self: 'c;
+                    fn get(
+                        &self,
+                        db: SubDbHandle,
+                        key: &[u8],
+                    ) -> std::result::Result<Option<elmdb_storage::KvBytes<'_>>, elmdb_storage::StorageError>
+                    {
+                        self.0.get(db, key)
+                    }
+                    fn cursor(
+                        &self,
+                        db: SubDbHandle,
+                    ) -> std::result::Result<Self::Cursor<'_>, elmdb_storage::StorageError> {
+                        self.0.cursor(db)
+                    }
+                    fn entries(&self, db: SubDbHandle) -> std::result::Result<u64, elmdb_storage::StorageError> {
+                        self.0.entries(db)
+                    }
+                    fn txnid(&self) -> u64 {
+                        self.0.txnid()
+                    }
+                    fn open_subdb_existing(
+                        &self,
+                        name: &str,
+                        flags: DbFlags,
+                    ) -> std::result::Result<Option<SubDbHandle>, elmdb_storage::StorageError> {
+                        self.0.open_subdb_existing(name, flags)
+                    }
+                    fn is_integer_key(
+                        &self,
+                        db: SubDbHandle,
+                    ) -> std::result::Result<bool, elmdb_storage::StorageError> {
+                        self.0.is_integer_key(db)
+                    }
+                }
+                let uncounted = UncountedReadTxn(ro);
                 for offset in 0..=(all.len() + 1) {
                     let expected = &all[offset.min(all.len())..];
-                    let mut off_cur =
-                        OrderIndexChunkCursor::new(ro, db, Arc::clone(&coll), fid, reverse, offset as u64, true)?;
+                    let mut off_cur = OrderIndexChunkCursor::new(
+                        &uncounted,
+                        db,
+                        Arc::clone(&coll),
+                        fid,
+                        reverse,
+                        offset as u64,
+                        true,
+                    )?;
                     let mut suffix = Vec::new();
                     loop {
-                        let n = off_cur.next_chunk(ro, &dbs, 1, &mut suffix)?;
+                        let n = off_cur.next_chunk(&uncounted, &dbs, 1, &mut suffix)?;
                         assert!(n <= 1, "next_chunk must not exceed want=1 (got {n})");
                         if n == 0 {
                             break;

@@ -268,25 +268,20 @@ fn read_only_kv_store_zero_write_sync_unsynced_and_adapter() {
         latest_seq = c.seq;
         rw.close();
     }
-    let exp_err = ro
-        .with_read(|txn| {
-            let meta = txn.open_subdb_existing("meta", DbFlags::DEFAULT)?.expect("meta");
-            Ok::<_, StorageError>(txn.get(meta, b"k")?.map(|b| b.into_owned()))
-        })
-        .expect_err("owner-thread ReadOnly must observe SnapshotExpired after 2 checkpoints");
-    assert!(matches!(exp_err, StorageError::SnapshotExpired(_)), "expected SnapshotExpired, got {exp_err:?}");
-    let retry_val = ro
+    // H6: pre-flight expired `ReadOnly` refreshes transparently on the first call AND refreshes
+    // the actor's `ReadOnly` so `committed()` advances without throwing `SnapshotExpired`.
+    let preflight_val = ro
         .with_read(|txn| {
             let meta = txn.open_subdb_existing("meta", DbFlags::DEFAULT)?.expect("meta");
             Ok::<_, StorageError>(txn.get(meta, b"cp-1")?.map(|b| b.into_owned()))
         })
-        .expect("retry after expire must succeed");
-    assert_eq!(retry_val.as_deref(), Some(&b"ok"[..]));
-    let after_seq = ro.committed().expect("committed after expire");
+        .expect("pre-flight expired owner-thread ReadOnly must refresh transparently");
+    assert_eq!(preflight_val.as_deref(), Some(&b"ok"[..]));
+    let after_seq = ro.committed().expect("committed after preflight refresh");
     assert!(after_seq >= latest_seq, "actor committed() must advance after owner-thread ReadOnly refresh");
 
-    // Round-2 High #1: owner-thread `with_read()` expiring while holding an active `begin_read()`
-    // must NOT self-deadlock on `ActorCmd::RefreshReadOnly`.
+    // Round-2 High #1 + H6: owner-thread `with_read()` pre-flight refreshing AND mid-closure
+    // expiring while holding an active `begin_read()` must NOT self-deadlock on `ActorCmd::RefreshReadOnly`.
     let held_ro = ro.begin_read().expect("begin_read on ro");
     for step in 2u8..4 {
         let rw = HardwoodStore::open(dir.path()).expect("open checkpoint writer");
@@ -299,13 +294,32 @@ fn read_only_kv_store_zero_write_sync_unsynced_and_adapter() {
             .expect("write checkpoint row");
         rw.close();
     }
-    let nested_exp = ro
+    let nested_val = ro
         .with_read(|txn| {
             let meta = txn.open_subdb_existing("meta", DbFlags::DEFAULT)?.expect("meta");
-            Ok::<_, StorageError>(txn.get(meta, b"k")?.map(|b| b.into_owned()))
+            Ok::<_, StorageError>(txn.get(meta, b"cp-3")?.map(|b| b.into_owned()))
         })
-        .expect_err("expired with_read while holding begin_read must return SnapshotExpired, not deadlock");
-    assert!(matches!(nested_exp, StorageError::SnapshotExpired(_)), "got {nested_exp:?}");
+        .expect("pre-flight refresh while holding begin_read must succeed without deadlocking");
+    assert_eq!(nested_val.as_deref(), Some(&b"ok2"[..]));
+
+    let mid_exp = ro
+        .with_read(|txn| {
+            let meta = txn.open_subdb_existing("meta", DbFlags::DEFAULT)?.expect("meta");
+            let _ = txn.get(meta, b"k")?;
+            for step in 4u8..6 {
+                let rw = HardwoodStore::open(dir.path()).expect("open checkpoint writer mid-snap");
+                let key = format!("cp-{step}");
+                rw.write(|tx| {
+                    tx.put(crate::layout::TREE_META, key.as_bytes(), b"ok3")?;
+                    Ok::<_, HardwoodError>(())
+                })
+                .expect("write mid checkpoint row");
+                rw.close();
+            }
+            Ok::<_, StorageError>(())
+        })
+        .expect_err("mid-closure 2-checkpoint expiry while holding begin_read must return SnapshotExpired");
+    assert!(matches!(mid_exp, StorageError::SnapshotExpired(_)), "got {mid_exp:?}");
     drop(held_ro);
     ro.close();
 }

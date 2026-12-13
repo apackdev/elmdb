@@ -95,8 +95,7 @@ impl Default for TransactOptions {
 struct ActiveTxnSlot {
     canonical_dir: PathBuf,
     ctx: Option<TxnCtx<'static, HardwoodKvStore, SystemClock>>,
-    commit_seq: Option<u64>,
-    read_seq: u64,
+    phase: elmdb_engine::UnitPhase,
     cursors_touched: bool,
     cursors_touched_stack: Vec<bool>,
 }
@@ -264,7 +263,7 @@ impl Database {
                 let slot = map
                     .get(&self.id)
                     .ok_or_else(|| ElmdbError::new(ErrorCode::Internal, "expected active transaction"))?;
-                Ok(slot.read_seq)
+                Ok(slot.phase.reads_from())
             });
         }
         self.forbid_same_path_other_handle_read("lastCommit")?;
@@ -275,8 +274,10 @@ impl Database {
     /// Returns the pending monotonic commit sequence number if currently inside `transact()` or `beforeCommit`,
     /// or `None` outside an active write transaction.
     pub fn pending_commit_seq(&self) -> Option<u64> {
-        try_with_active_txns(|m| m.try_borrow().ok().and_then(|map| map.get(&self.id).and_then(|slot| slot.commit_seq)))
-            .flatten()
+        try_with_active_txns(|m| {
+            m.try_borrow().ok().and_then(|map| map.get(&self.id).and_then(|slot| slot.phase.pending_commit_seq()))
+        })
+        .flatten()
     }
 
     pub fn dir(&self) -> &Path {

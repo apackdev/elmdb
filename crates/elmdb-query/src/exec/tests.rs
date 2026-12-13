@@ -2347,11 +2347,44 @@ fn count_type_keys_fast_path_respects_force_unoptimized_records_once_and_sets_ex
     assert_eq!(spy_ro_unopt.count_in_calls.get(), 0, "ForceUnoptimizedScan must bypass count_type_keys fast path");
     assert!(!out_unopt.explain.count_pushdown);
 
-    // 3. Non-counted backend (plain SimKvStore returning None): must NOT double-record `record_type_scan`.
+    // 3. Non-counted backend (UncountedRead returning None): must NOT double-record `record_type_scan`.
+    struct UncountedRead<'a, R: KvRead>(&'a R);
+    impl<R: KvRead> KvRead for UncountedRead<'_, R> {
+        type Cursor<'c>
+            = R::Cursor<'c>
+        where
+            Self: 'c;
+        fn get(&self, db: SubDbHandle, key: &[u8]) -> std::result::Result<Option<KvBytes<'_>>, StorageError> {
+            self.0.get(db, key)
+        }
+        fn cursor(&self, db: SubDbHandle) -> std::result::Result<Self::Cursor<'_>, StorageError> {
+            self.0.cursor(db)
+        }
+        fn entries(&self, db: SubDbHandle) -> std::result::Result<u64, StorageError> {
+            self.0.entries(db)
+        }
+        fn txnid(&self) -> u64 {
+            self.0.txnid()
+        }
+        fn is_read_only(&self) -> bool {
+            self.0.is_read_only()
+        }
+        fn open_subdb_existing(
+            &self,
+            name: &str,
+            flags: DbFlags,
+        ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
+            self.0.open_subdb_existing(name, flags)
+        }
+        fn is_integer_key(&self, db: SubDbHandle) -> std::result::Result<bool, StorageError> {
+            self.0.is_integer_key(db)
+        }
+    }
+    let uncounted_ro = UncountedRead(&ro);
     let mut rec_sim_single = SpyRecorder::default();
     let out_sim_single = qe
         .execute_with_dbs(
-            &ro,
+            &uncounted_ro,
             eng.dbs(),
             &sc,
             &single_plan,
@@ -2361,12 +2394,13 @@ fn count_type_keys_fast_path_respects_force_unoptimized_records_once_and_sets_ex
         )
         .unwrap();
     assert_eq!(out_sim_single.result, QueryResult::Count(1));
+    assert!(!out_sim_single.explain.count_pushdown);
     assert_eq!(rec_sim_single.type_scans, vec![tid_a], "non-counted fallback must record type scan once, not twice");
 
     let mut rec_sim_multi = SpyRecorder::default();
     let out_sim_multi = qe
         .execute_with_dbs(
-            &ro,
+            &uncounted_ro,
             eng.dbs(),
             &sc,
             &multi_plan,

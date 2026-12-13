@@ -51,6 +51,7 @@ pub struct SubDbRegistry {
     by_name: HashMap<String, SubDbHandle>,
     entries: HashMap<u32, SubDbEntry>,
     next_id: u32,
+    generation: u64,
 }
 
 impl SubDbRegistry {
@@ -58,12 +59,19 @@ impl SubDbRegistry {
         Self::default()
     }
 
+    /// Current replacement generation of this registry.
+    #[must_use]
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
     /// Clears committed handle mappings after a replacement / clear / reset / adopt while
-    /// preserving monotonic `next_id`, so stale pre-reset `SubDbHandle`s fail closed with
-    /// `StorageError::InvalidSubDb` and are never aliased by post-reset trees.
+    /// preserving monotonic `next_id` and bumping `generation`, so stale pre-reset `SubDbHandle`s
+    /// fail closed with `StorageError::InvalidSubDb` and in-flight pre-reset overlays cannot merge.
     pub(crate) fn reset_on_replacement(&mut self) {
         self.by_name.clear();
         self.entries.clear();
+        self.generation = self.generation.wrapping_add(1);
     }
 
     /// Allocates a fresh, never-recycled `SubDbHandle` ID for an uncommitted write overlay.
@@ -107,8 +115,14 @@ impl SubDbRegistry {
         Ok(handle)
     }
 
-    /// Commits a write transaction's [`WriteSubDbOverlay`] entries into the shared registry.
+    /// Commits a write transaction's [`WriteSubDbOverlay`] entries into the shared registry if
+    /// its replacement `generation` still matches the registry.
     pub(crate) fn commit_overlay(&mut self, overlay: WriteSubDbOverlay) {
+        if let Some(overlay_gen) = overlay.generation
+            && overlay_gen != self.generation
+        {
+            return;
+        }
         for (handle, name, entry) in overlay.added {
             self.entries.insert(handle.raw(), entry);
             self.by_name.entry(name).or_insert(handle);
@@ -135,6 +149,7 @@ impl SubDbRegistry {
 /// [`SubDbRegistry`] — eliminating concurrent-reader handle invalidation and slot aliasing.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct WriteSubDbOverlay {
+    generation: Option<u64>,
     added: Vec<(SubDbHandle, String, SubDbEntry)>,
     by_name: HashMap<String, SubDbHandle>,
     by_handle: HashMap<u32, SubDbEntry>,
@@ -203,13 +218,16 @@ impl WriteSubDbOverlay {
         if let Some(committed) = registry.read().unwrap_or_else(|e| e.into_inner()).check_flags(name, flags)? {
             return Ok(committed);
         }
-        let handle = {
+        let (handle, reg_gen) = {
             let mut reg = registry.write().unwrap_or_else(|e| e.into_inner());
             if let Some(committed) = reg.check_flags(name, flags)? {
                 return Ok(committed);
             }
-            reg.alloc_handle()?
+            (reg.alloc_handle()?, reg.generation())
         };
+        if self.generation.is_none() {
+            self.generation = Some(reg_gen);
+        }
         let entry = SubDbEntry { tree: Arc::new(name.as_bytes().to_vec()), flags };
         self.by_handle.insert(handle.raw(), entry.clone());
         self.by_name.insert(name.to_owned(), handle);
@@ -1638,6 +1656,33 @@ mod borrowed_read_expiry_tests {
         assert!(
             matches!(e5, StorageError::SnapshotExpired(_)),
             "scan_with(int corrupt len) must surface SnapshotExpired, got {e5:?}"
+        );
+    }
+
+    #[test]
+    fn subdb_registry_generation_rejects_stale_overlay_across_replacement() {
+        let rw_reg = RwLock::new(SubDbRegistry::new());
+        assert_eq!(rw_reg.read().unwrap().generation(), 0);
+
+        let mut stale_ov = WriteSubDbOverlay::new();
+        let h_stale = stale_ov.insert_or_get(&rw_reg, "pre_replace_idx", DbFlags::DEFAULT).unwrap();
+
+        rw_reg.write().unwrap().reset_on_replacement();
+        assert_eq!(rw_reg.read().unwrap().generation(), 1);
+
+        // Stale overlay from generation 0 must be ignored after replacement.
+        rw_reg.write().unwrap().commit_overlay(stale_ov);
+        assert!(matches!(rw_reg.read().unwrap().resolve(h_stale), Err(StorageError::InvalidSubDb { .. })));
+        assert_eq!(rw_reg.read().unwrap().check_flags("pre_replace_idx", DbFlags::DEFAULT).unwrap(), None);
+
+        // Fresh overlay captured at generation 1 must merge cleanly.
+        let mut fresh_ov = WriteSubDbOverlay::new();
+        let h_fresh = fresh_ov.insert_or_get(&rw_reg, "post_replace_idx", DbFlags::INTEGER_KEY).unwrap();
+        assert!(h_fresh.raw() > h_stale.raw());
+        rw_reg.write().unwrap().commit_overlay(fresh_ov);
+        assert_eq!(
+            rw_reg.read().unwrap().check_flags("post_replace_idx", DbFlags::INTEGER_KEY).unwrap(),
+            Some(h_fresh)
         );
     }
 }

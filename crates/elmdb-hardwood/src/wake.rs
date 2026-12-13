@@ -218,14 +218,21 @@ impl LocalCommitGuard {
     /// Settles a committed local write: clears `in_flight_local`, advances `last_observed`
     /// directly when uncontested (`last_observed == reads_from`) to prevent `local_set` eviction on
     /// long-lived handles, and otherwise records `seq` in `local_set`.
+    ///
+    /// When an upgraded lazy `Unit` rolls back its savepoint (or writes 0 mutations),
+    /// `Unit::commit()` publishes no commit and returns `seq == reads_from`; in that case we must
+    /// clear `in_flight_local` without marking `reads_from` as local (since `reads_from` may have
+    /// been authored by an external writer).
     pub(crate) fn commit(mut self, reads_from: Seq, seq: Seq) {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         state.in_flight_local = None;
-        if state.last_observed == reads_from {
-            state.last_observed = seq;
-            state.prune_local_through(seq);
-        } else {
-            state.record_local(seq);
+        if seq > reads_from {
+            if state.last_observed == reads_from {
+                state.last_observed = seq;
+                state.prune_local_through(seq);
+            } else {
+                state.record_local(seq);
+            }
         }
         self.committed = true;
         self.shared.cv.notify_one();

@@ -95,15 +95,23 @@ mod imp {
     }
 
     pub fn record_hw_get(tree: &[u8]) {
-        HW_GETS.fetch_add(1, Ordering::Relaxed);
+        record_hw_get_many(tree, 1);
+    }
+
+    pub fn record_hw_get_many(tree: &[u8], count: usize) {
+        let n = count as u64;
+        if n == 0 {
+            return;
+        }
+        HW_GETS.fetch_add(n, Ordering::Relaxed);
         if tree == TREE_META {
-            META_GETS.fetch_add(1, Ordering::Relaxed);
+            META_GETS.fetch_add(n, Ordering::Relaxed);
         } else if tree == TREE_EXT_ID {
-            EXT_ID_GETS.fetch_add(1, Ordering::Relaxed);
+            EXT_ID_GETS.fetch_add(n, Ordering::Relaxed);
         } else if tree == TREE_ENTITIES {
-            ENTITY_GETS.fetch_add(1, Ordering::Relaxed);
+            ENTITY_GETS.fetch_add(n, Ordering::Relaxed);
         } else if tree == TREE_BLOBS {
-            BLOB_GETS.fetch_add(1, Ordering::Relaxed);
+            BLOB_GETS.fetch_add(n, Ordering::Relaxed);
         }
     }
 
@@ -182,11 +190,15 @@ mod tests {
     fn op_counts_record_hw_scan_and_pages_read() {
         let before = snapshot();
         record_hw_get(TREE_BLOBS);
+        record_hw_get_many(TREE_ENTITIES, 3);
+        record_hw_get_many(TREE_ENTITIES, 0);
         record_hw_scan(7);
         record_pages_read_with(|| 5);
         let after = snapshot();
         let delta = after.delta_since(before);
         assert!(delta.blob_gets >= 1);
+        assert!(delta.entity_gets >= 3);
+        assert!(delta.hw_gets >= 4);
         assert!(delta.hw_scans >= 1);
         assert!(delta.hw_scan_rows >= 7);
         assert!(delta.pages_read >= 5);
@@ -208,6 +220,8 @@ mod imp {
     #[inline(always)]
     pub fn record_hw_get(_tree: &[u8]) {}
     #[inline(always)]
+    pub fn record_hw_get_many(_tree: &[u8], _count: usize) {}
+    #[inline(always)]
     pub fn record_hw_scan(_rows: usize) {}
     #[inline(always)]
     pub fn record_hw_count() {}
@@ -217,8 +231,37 @@ mod imp {
 
 pub use imp::snapshot;
 pub(crate) use imp::{
-    record_actor_hop, record_hw_count, record_hw_get, record_hw_scan, record_pages_read_with, record_snapshot,
+    record_actor_hop, record_hw_count, record_hw_get, record_hw_get_many, record_hw_scan, record_pages_read_with,
+    record_snapshot,
 };
+
+/// Zero-overhead row counter for [`HardwoodSnapTxn::scan_with`] and [`HardwoodWriteTxn::scan_with`].
+/// Compiles to a 0-byte ZST when `op-counts` is disabled.
+pub(crate) struct ScanRowCounter(#[cfg(all(feature = "op-counts", not(any(loom, shuttle))))] usize);
+
+impl ScanRowCounter {
+    #[inline(always)]
+    pub(crate) fn new() -> Self {
+        Self(
+            #[cfg(all(feature = "op-counts", not(any(loom, shuttle))))]
+            0,
+        )
+    }
+
+    #[inline(always)]
+    pub(crate) fn tick(&mut self) {
+        #[cfg(all(feature = "op-counts", not(any(loom, shuttle))))]
+        {
+            self.0 += 1;
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn finish(self) {
+        #[cfg(all(feature = "op-counts", not(any(loom, shuttle))))]
+        record_hw_scan(self.0);
+    }
+}
 
 /// Runs `f` and returns `(result, OpCounts delta)` observed during `f`.
 pub fn measure<R>(f: impl FnOnce() -> R) -> (R, OpCounts) {

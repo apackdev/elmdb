@@ -1815,3 +1815,100 @@ fn hnsw_comprehensive_mutant_killers() {
     })
     .unwrap();
 }
+
+#[test]
+fn set_entity_embeddings_batch_by_ext_id_commits_atomically_and_rolls_back_on_error() {
+    use elmdb_engine::{RawField, RawFieldKind, RawIndex, RawIndexKind, RawSchema, RawType};
+    use elmdb_wire::{CanonicalValue, WireOp};
+
+    let store = SimKvStore::new(SimKvConfig::default());
+    let eng = Engine::open(store, elmdb_sim::SimClock::new(1_000)).unwrap();
+    eng.set_schema(&RawSchema {
+        types: BTreeMap::from([(
+            "Doc".into(),
+            RawType {
+                fields: BTreeMap::from([(
+                    "title".into(),
+                    RawField { kind: RawFieldKind::String, optional: false, nullable: false },
+                )]),
+                indexes: BTreeMap::from([(
+                    "emb".into(),
+                    RawIndex {
+                        kind: RawIndexKind::Vector {
+                            fields: vec!["title".into()],
+                            dims: 4,
+                            quantization: "sq8".into(),
+                        },
+                    },
+                )]),
+                ..Default::default()
+            },
+        )]),
+        relations: BTreeMap::new(),
+    })
+    .unwrap();
+    eng.execute_batch(&[
+        WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some("d1".into()),
+            fields: vec![("title".into(), CanonicalValue::String("a".into()))],
+        },
+        WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some("d2".into()),
+            fields: vec![("title".into(), CanonicalValue::String("b".into()))],
+        },
+        WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some("d_trashed".into()),
+            fields: vec![("title".into(), CanonicalValue::String("c".into()))],
+        },
+        WireOp::Trash { target: elmdb_wire::EntityTarget::ExternalId("d_trashed".into()) },
+    ])
+    .unwrap();
+
+    let v1 = [vec![1.0f32, 0.0, 0.0, 0.0]];
+    let v2 = [vec![0.0f32, 1.0, 0.0, 0.0]];
+    // Mid-batch failure (missing entity / trashed entity / unknown own-type dotted index) rolls back earlier items in the same batch!
+    assert_eq!(
+        set_entity_embeddings_batch_by_ext_id(&eng, &[("Doc.nope", "d1", &v1)]).unwrap_err().code,
+        ErrorCode::UnknownIndex
+    );
+    assert_eq!(
+        set_entity_embeddings_batch_by_ext_id(&eng, &[("emb", "d1", &v1), ("emb", "missing", &v2)]).unwrap_err().code,
+        ErrorCode::EntityNotFound
+    );
+    assert_eq!(
+        set_entity_embeddings_batch_by_ext_id(&eng, &[("emb", "d1", &v1), ("emb", "d_trashed", &v2)]).unwrap_err().code,
+        ErrorCode::EntityTrashed
+    );
+    let schema = eng.schema();
+    let idx = schema.indexes[0].id;
+    let ek1 = eng.get_row("d1").unwrap().unwrap().key;
+    assert!(
+        eng.with_read_pinned(|ro, _sc| read_entity_embeddings(ro, &eng.dbs(), idx, ek1, 4)).unwrap().is_empty(),
+        "failed batch must not leave partial d1 embedding committed"
+    );
+
+    // Valid batch commits all entities in one maintenance transaction and persists accumulated HnswMeta.
+    let (touched, mr) =
+        set_entity_embeddings_batch_by_ext_id(&eng, &[("emb", "d1", &v1), ("Doc.emb", "d2", &v2)]).unwrap();
+    assert_eq!(touched, vec![idx]);
+    assert!(mr.maint_seq > 0);
+    assert_eq!(flush(&eng, idx).unwrap(), 2);
+    let vproj = VectorProjection;
+    let mismatches = eng
+        .with_read_pinned(|ro, sc| {
+            let db = ro.open_subdb_existing(&sc.indexes[0].tree_name(), DbFlags::DEFAULT)?;
+            <VectorProjection as ExternalProjection<SimKvStore>>::check_index(
+                &vproj,
+                ro,
+                sc,
+                &eng.dbs(),
+                &sc.indexes[0],
+                db,
+            )
+        })
+        .unwrap();
+    assert!(mismatches.is_empty(), "check_index must be clean after batch embeddings: {mismatches:?}");
+}

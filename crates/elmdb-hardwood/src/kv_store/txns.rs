@@ -61,6 +61,39 @@ impl HardwoodAccess for HardwoodDirectReadTxn<'_> {
     }
 }
 
+fn actor_scan_with<R: KvRead, B, E: From<StorageError>>(
+    txn: &R,
+    db: SubDbHandle,
+    start: Bound<&[u8]>,
+    end: Bound<&[u8]>,
+    reverse: bool,
+    mut each: impl FnMut(&[u8], &[u8]) -> Result<ControlFlow<B>, E>,
+) -> Result<Option<B>, E> {
+    let mut chunk = 32usize;
+    let mut cursor_key: Option<Vec<u8>> = None;
+    loop {
+        let (cur_start, cur_end) = match (&cursor_key, reverse) {
+            (None, _) => (start, end),
+            (Some(k), false) => (Bound::Excluded(k.as_slice()), end),
+            (Some(k), true) => (start, Bound::Excluded(k.as_slice())),
+        };
+        let rows = txn.scan_range_bounded(db, cur_start, cur_end, reverse, chunk).map_err(E::from)?.unwrap_or_default();
+        let fetched = rows.len();
+        let mut last_k = None;
+        for (k, v) in rows {
+            if let ControlFlow::Break(b) = each(&k, &v)? {
+                return Ok(Some(b));
+            }
+            last_k = Some(k);
+        }
+        if fetched < chunk {
+            return Ok(None);
+        }
+        cursor_key = last_k;
+        chunk = chunk.saturating_mul(4).min(256);
+    }
+}
+
 impl KvRead for HardwoodDirectReadTxn<'_> {
     type Cursor<'b>
         = HardwoodCursor<'b, Self>
@@ -71,6 +104,49 @@ impl KvRead for HardwoodDirectReadTxn<'_> {
         match self {
             Self::Snap(s, _) => s.get(db, key),
             Self::Actor(a) => a.get(db, key),
+        }
+    }
+
+    fn get_with<R, E>(&self, db: SubDbHandle, key: &[u8], f: impl FnOnce(&[u8]) -> Result<R, E>) -> Result<Option<R>, E>
+    where
+        E: From<StorageError>,
+    {
+        match self {
+            Self::Snap(s, _) => s.get_with(db, key, f),
+            Self::Actor(a) => a.get_with(db, key, f),
+        }
+    }
+
+    fn get_many_with<K, E>(
+        &self,
+        db: SubDbHandle,
+        keys: &[K],
+        each: impl FnMut(usize, Option<&[u8]>) -> Result<(), E>,
+    ) -> Result<(), E>
+    where
+        K: AsRef<[u8]>,
+        E: From<StorageError>,
+    {
+        match self {
+            Self::Snap(s, _) => s.get_many_with(db, keys, each),
+            Self::Actor(a) => a.get_many_with(db, keys, each),
+        }
+    }
+
+    fn scan_with<B, E>(
+        &self,
+        db: SubDbHandle,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        reverse: bool,
+        each: impl FnMut(&[u8], &[u8]) -> Result<ControlFlow<B>, E>,
+    ) -> Result<Option<B>, E>
+    where
+        E: From<StorageError>,
+    {
+        match self {
+            Self::Snap(s, _) => s.scan_with(db, start, end, reverse, each),
+            Self::Actor(a) => a.scan_with(db, start, end, reverse, each),
         }
     }
 
@@ -290,6 +366,42 @@ impl KvRead for HardwoodActorReadTxn {
 
     fn get(&self, db: SubDbHandle, key: &[u8]) -> Result<Option<KvBytes<'_>>, StorageError> {
         Ok(self.ro_queue.call(|reply| RoCmd::Get { db, key: key.to_vec(), reply })??.map(Cow::Owned))
+    }
+
+    fn get_many_with<K, E>(
+        &self,
+        db: SubDbHandle,
+        keys: &[K],
+        mut each: impl FnMut(usize, Option<&[u8]>) -> Result<(), E>,
+    ) -> Result<(), E>
+    where
+        K: AsRef<[u8]>,
+        E: From<StorageError>,
+    {
+        let owned_keys: Vec<Vec<u8>> = keys.iter().map(|k| k.as_ref().to_vec()).collect();
+        let vals = self
+            .ro_queue
+            .call(|reply| RoCmd::GetMany { db, keys: owned_keys, reply })
+            .map_err(E::from)?
+            .map_err(E::from)?;
+        for (idx, opt_v) in vals.iter().enumerate() {
+            each(idx, opt_v.as_deref())?;
+        }
+        Ok(())
+    }
+
+    fn scan_with<B, E>(
+        &self,
+        db: SubDbHandle,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        reverse: bool,
+        each: impl FnMut(&[u8], &[u8]) -> Result<ControlFlow<B>, E>,
+    ) -> Result<Option<B>, E>
+    where
+        E: From<StorageError>,
+    {
+        actor_scan_with(self, db, start, end, reverse, each)
     }
 
     fn cursor(&self, db: SubDbHandle) -> Result<Self::Cursor<'_>, StorageError> {
@@ -522,6 +634,42 @@ impl KvRead for HardwoodActorWriteTxn {
 
     fn get(&self, db: SubDbHandle, key: &[u8]) -> Result<Option<KvBytes<'_>>, StorageError> {
         Ok(self.unit_queue.call(|reply| WriteCmd::Get { db, key: key.to_vec(), reply })??.map(Cow::Owned))
+    }
+
+    fn get_many_with<K, E>(
+        &self,
+        db: SubDbHandle,
+        keys: &[K],
+        mut each: impl FnMut(usize, Option<&[u8]>) -> Result<(), E>,
+    ) -> Result<(), E>
+    where
+        K: AsRef<[u8]>,
+        E: From<StorageError>,
+    {
+        let owned_keys: Vec<Vec<u8>> = keys.iter().map(|k| k.as_ref().to_vec()).collect();
+        let vals = self
+            .unit_queue
+            .call(|reply| WriteCmd::GetMany { db, keys: owned_keys, reply })
+            .map_err(E::from)?
+            .map_err(E::from)?;
+        for (idx, opt_v) in vals.iter().enumerate() {
+            each(idx, opt_v.as_deref())?;
+        }
+        Ok(())
+    }
+
+    fn scan_with<B, E>(
+        &self,
+        db: SubDbHandle,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        reverse: bool,
+        each: impl FnMut(&[u8], &[u8]) -> Result<ControlFlow<B>, E>,
+    ) -> Result<Option<B>, E>
+    where
+        E: From<StorageError>,
+    {
+        actor_scan_with(self, db, start, end, reverse, each)
     }
 
     fn cursor(&self, db: SubDbHandle) -> Result<Self::Cursor<'_>, StorageError> {

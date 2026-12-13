@@ -9,7 +9,7 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::ops::Bound;
+use std::ops::{Bound, ControlFlow};
 
 use elmdb_storage::locks::sync::{Arc, RwLock};
 use elmdb_storage::{DbFlags, KvBytes, KvCursor, KvEntry, KvMut, KvRead, StorageError, SubDbHandle};
@@ -222,13 +222,17 @@ impl WriteSubDbOverlay {
     }
 }
 
+#[inline]
+pub(crate) fn encode_int_key_be(key: &[u8]) -> Result<[u8; 8], StorageError> {
+    let arr: [u8; 8] = key.try_into().map_err(|_| StorageError::BadValSize { len: key.len() })?;
+    Ok(u64::from_ne_bytes(arr).to_be_bytes())
+}
+
 pub(crate) fn encode_key<'a>(flags: DbFlags, key: &'a [u8]) -> Result<Cow<'a, [u8]>, StorageError> {
     if !flags.integer_key {
         return Ok(Cow::Borrowed(key));
     }
-    let arr: [u8; 8] = key.try_into().map_err(|_| StorageError::BadValSize { len: key.len() })?;
-    let val = u64::from_ne_bytes(arr);
-    Ok(Cow::Owned(val.to_be_bytes().to_vec()))
+    Ok(Cow::Owned(encode_int_key_be(key)?.to_vec()))
 }
 
 fn decode_key(flags: DbFlags, key: Vec<u8>) -> Result<Vec<u8>, StorageError> {
@@ -463,10 +467,22 @@ impl<'a, A: HardwoodAccess> KvCursor<'a> for HardwoodCursor<'a, A> {
     }
 }
 
+type GetManyVisitor<'a> = &'a mut dyn FnMut(usize, Option<&[u8]>);
+type ScanWithVisitor<'a> = &'a mut dyn FnMut(&[u8], &[u8]) -> ControlFlow<()>;
+
 /// Internal object-safe bridge erasing `Snap`'s outer lifetime so `HardwoodSnapTxn<'s>` has a
 /// single lifetime parameter (compatible with `KvStore::DirectRoTxn<'a>` HRTB with zero `unsafe`).
 trait SnapBridge {
     fn get(&mut self, tree: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>, hardwood::Error>;
+    fn get_with(&mut self, tree: &[u8], key: &[u8], with: &mut dyn FnMut(&[u8])) -> Result<bool, hardwood::Error>;
+    fn get_many_fixed8(
+        &mut self,
+        tree: &[u8],
+        keys: &[[u8; 8]],
+        each: GetManyVisitor<'_>,
+    ) -> Result<(), hardwood::Error>;
+    fn get_many_slices(&mut self, tree: &[u8], keys: &[&[u8]], each: GetManyVisitor<'_>)
+    -> Result<(), hardwood::Error>;
     fn scan(
         &mut self,
         tree: &[u8],
@@ -474,6 +490,13 @@ trait SnapBridge {
         reverse: bool,
         limit: usize,
     ) -> Result<Vec<Row>, hardwood::Error>;
+    fn scan_with(
+        &mut self,
+        tree: &[u8],
+        range: &(Bound<Vec<u8>>, Bound<Vec<u8>>),
+        reverse: bool,
+        each: ScanWithVisitor<'_>,
+    ) -> Result<(), hardwood::Error>;
     fn count(&mut self, tree: &[u8]) -> Result<u64, hardwood::Error>;
     fn count_in(&mut self, tree: &[u8], range: &(Bound<Vec<u8>>, Bound<Vec<u8>>)) -> Result<u64, hardwood::Error>;
     fn rank(&mut self, tree: &[u8], key: &[u8]) -> Result<u64, hardwood::Error>;
@@ -502,6 +525,28 @@ impl SnapBridge for Snap<'_> {
     fn get(&mut self, tree: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>, hardwood::Error> {
         Snap::get(self, tree, key)
     }
+    fn get_with(&mut self, tree: &[u8], key: &[u8], with: &mut dyn FnMut(&[u8])) -> Result<bool, hardwood::Error> {
+        Ok(Snap::get_with(self, tree, key, |val| {
+            with(val);
+        })?
+        .is_some())
+    }
+    fn get_many_fixed8(
+        &mut self,
+        tree: &[u8],
+        keys: &[[u8; 8]],
+        each: &mut dyn FnMut(usize, Option<&[u8]>),
+    ) -> Result<(), hardwood::Error> {
+        Snap::get_many_with(self, tree, keys, each)
+    }
+    fn get_many_slices(
+        &mut self,
+        tree: &[u8],
+        keys: &[&[u8]],
+        each: &mut dyn FnMut(usize, Option<&[u8]>),
+    ) -> Result<(), hardwood::Error> {
+        Snap::get_many_with(self, tree, keys, each)
+    }
     fn scan(
         &mut self,
         tree: &[u8],
@@ -510,6 +555,16 @@ impl SnapBridge for Snap<'_> {
         limit: usize,
     ) -> Result<Vec<Row>, hardwood::Error> {
         Snap::scan(self, tree, range, reverse, limit)
+    }
+    fn scan_with(
+        &mut self,
+        tree: &[u8],
+        range: &(Bound<Vec<u8>>, Bound<Vec<u8>>),
+        reverse: bool,
+        each: &mut dyn FnMut(&[u8], &[u8]) -> ControlFlow<()>,
+    ) -> Result<(), hardwood::Error> {
+        let _ = Snap::scan_with(self, tree, range, reverse, each)?;
+        Ok(())
     }
     fn count(&mut self, tree: &[u8]) -> Result<u64, hardwood::Error> {
         Snap::count(self, tree)
@@ -679,8 +734,166 @@ impl KvRead for HardwoodSnapTxn<'_> {
 
     fn get(&self, db: SubDbHandle, key: &[u8]) -> Result<Option<KvBytes<'_>>, StorageError> {
         let (tree, flags) = self.resolve_arc(db)?;
-        let enc = encode_key(flags, key)?;
-        Ok(self.hw_get(&tree, &enc)?.map(Cow::Owned))
+        let be_buf: [u8; 8];
+        let enc: &[u8] = if flags.integer_key {
+            be_buf = encode_int_key_be(key)?;
+            &be_buf
+        } else {
+            key
+        };
+        Ok(self.hw_get(&tree, enc)?.map(Cow::Owned))
+    }
+
+    fn get_with<R, E>(&self, db: SubDbHandle, key: &[u8], f: impl FnOnce(&[u8]) -> Result<R, E>) -> Result<Option<R>, E>
+    where
+        E: From<StorageError>,
+    {
+        let (tree, flags) = self.resolve_arc(db).map_err(E::from)?;
+        let be_buf: [u8; 8];
+        let enc: &[u8] = if flags.integer_key {
+            be_buf = encode_int_key_be(key).map_err(E::from)?;
+            &be_buf
+        } else {
+            key
+        };
+        crate::op_counts::record_hw_get(&tree);
+        let mut f_slot = Some(f);
+        let mut out: Option<Result<R, E>> = None;
+        // Check `hardwood::Error` (`Expired` -> `SnapshotExpired`) strictly BEFORE inspecting `out`,
+        // because an optimistic `Snap` that expires mid-read may have shown stale recycled-page bytes.
+        let found = self
+            .snap
+            .borrow_mut()
+            .get_with(&tree, enc, &mut |val| {
+                if let Some(cb) = f_slot.take() {
+                    out = Some(cb(val));
+                }
+            })
+            .map_err(|e| E::from(StorageError::from(HardwoodError::from(e))))?;
+        if !found {
+            return Ok(None);
+        }
+        match out {
+            Some(res) => res.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn get_many_with<K, E>(
+        &self,
+        db: SubDbHandle,
+        keys: &[K],
+        mut each: impl FnMut(usize, Option<&[u8]>) -> Result<(), E>,
+    ) -> Result<(), E>
+    where
+        K: AsRef<[u8]>,
+        E: From<StorageError>,
+    {
+        let (tree, flags) = self.resolve_arc(db).map_err(E::from)?;
+        let mut first_err: Option<E> = None;
+        let mut on_item = |idx: usize, opt_val: Option<&[u8]>| {
+            if first_err.is_none()
+                && let Err(err) = each(idx, opt_val)
+            {
+                first_err = Some(err);
+            }
+        };
+        if flags.integer_key {
+            let mut stack_keys = [[0u8; 8]; 32];
+            let heap_keys: Vec<[u8; 8]>;
+            let enc_slice: &[[u8; 8]] = if let Some(dst_slice) = stack_keys.get_mut(..keys.len()) {
+                for (dst, k) in dst_slice.iter_mut().zip(keys.iter()) {
+                    *dst = encode_int_key_be(k.as_ref()).map_err(E::from)?;
+                }
+                dst_slice
+            } else {
+                heap_keys = keys
+                    .iter()
+                    .map(|k| encode_int_key_be(k.as_ref()).map_err(E::from))
+                    .collect::<Result<Vec<_>, E>>()?;
+                &heap_keys
+            };
+            crate::op_counts::record_hw_get_many(&tree, keys.len());
+            self.snap
+                .borrow_mut()
+                .get_many_fixed8(&tree, enc_slice, &mut on_item)
+                .map_err(|e| E::from(StorageError::from(HardwoodError::from(e))))?;
+        } else {
+            let mut stack_slices: [&[u8]; 32] = [&[]; 32];
+            let heap_slices: Vec<&[u8]>;
+            let slices: &[&[u8]] = if let Some(dst_slice) = stack_slices.get_mut(..keys.len()) {
+                for (dst, k) in dst_slice.iter_mut().zip(keys.iter()) {
+                    *dst = k.as_ref();
+                }
+                dst_slice
+            } else {
+                heap_slices = keys.iter().map(K::as_ref).collect();
+                &heap_slices
+            };
+            crate::op_counts::record_hw_get_many(&tree, keys.len());
+            self.snap
+                .borrow_mut()
+                .get_many_slices(&tree, slices, &mut on_item)
+                .map_err(|e| E::from(StorageError::from(HardwoodError::from(e))))?;
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn scan_with<B, E>(
+        &self,
+        db: SubDbHandle,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        reverse: bool,
+        mut each: impl FnMut(&[u8], &[u8]) -> Result<ControlFlow<B>, E>,
+    ) -> Result<Option<B>, E>
+    where
+        E: From<StorageError>,
+    {
+        let (tree, flags) = self.resolve_arc(db).map_err(E::from)?;
+        let range = (encode_bound(flags, start).map_err(E::from)?, encode_bound(flags, end).map_err(E::from)?);
+        let mut rows_visited = crate::op_counts::ScanRowCounter::new();
+        let mut broke: Option<B> = None;
+        let mut closure_err: Option<E> = None;
+        self.snap
+            .borrow_mut()
+            .scan_with(&tree, &range, reverse, &mut |raw_k, raw_v| {
+                rows_visited.tick();
+                let step = if flags.integer_key {
+                    match <[u8; 8]>::try_from(raw_k) {
+                        Ok(arr) => {
+                            let ne = u64::from_be_bytes(arr).to_ne_bytes();
+                            each(&ne, raw_v)
+                        }
+                        Err(_) => Err(E::from(StorageError::Corrupted(format!(
+                            "corrupt INTEGER_KEY length {} in hardwood tree",
+                            raw_k.len()
+                        )))),
+                    }
+                } else {
+                    each(raw_k, raw_v)
+                };
+                match step {
+                    Ok(ControlFlow::Continue(())) => ControlFlow::Continue(()),
+                    Ok(ControlFlow::Break(val)) => {
+                        broke = Some(val);
+                        ControlFlow::Break(())
+                    }
+                    Err(err) => {
+                        closure_err = Some(err);
+                        ControlFlow::Break(())
+                    }
+                }
+            })
+            .map_err(|e| E::from(StorageError::from(HardwoodError::from(e))))?;
+        rows_visited.finish();
+        if let Some(err) = closure_err {
+            return Err(err);
+        }
+        Ok(broke)
     }
 
     fn cursor(&self, db: SubDbHandle) -> Result<Self::Cursor<'_>, StorageError> {
@@ -925,8 +1138,142 @@ impl KvRead for HardwoodWriteTxn<'_, '_> {
 
     fn get(&self, db: SubDbHandle, key: &[u8]) -> Result<Option<KvBytes<'_>>, StorageError> {
         let (tree, flags) = self.resolve_arc(db)?;
-        let enc = encode_key(flags, key)?;
-        Ok(self.hw_get(&tree, &enc)?.map(Cow::Owned))
+        let be_buf: [u8; 8];
+        let enc: &[u8] = if flags.integer_key {
+            be_buf = encode_int_key_be(key)?;
+            &be_buf
+        } else {
+            key
+        };
+        Ok(self.hw_get(&tree, enc)?.map(Cow::Owned))
+    }
+
+    fn get_with<R, E>(&self, db: SubDbHandle, key: &[u8], f: impl FnOnce(&[u8]) -> Result<R, E>) -> Result<Option<R>, E>
+    where
+        E: From<StorageError>,
+    {
+        let (tree, flags) = self.resolve_arc(db).map_err(E::from)?;
+        let be_buf: [u8; 8];
+        let enc: &[u8] = if flags.integer_key {
+            be_buf = encode_int_key_be(key).map_err(E::from)?;
+            &be_buf
+        } else {
+            key
+        };
+        crate::op_counts::record_hw_get(&tree);
+        let out = self
+            .tx
+            .borrow_mut()
+            .get_with(&tree, enc, f)
+            .map_err(|e| E::from(StorageError::from(HardwoodError::from(e))))?;
+        match out {
+            Some(res) => res.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn get_many_with<K, E>(
+        &self,
+        db: SubDbHandle,
+        keys: &[K],
+        mut each: impl FnMut(usize, Option<&[u8]>) -> Result<(), E>,
+    ) -> Result<(), E>
+    where
+        K: AsRef<[u8]>,
+        E: From<StorageError>,
+    {
+        let (tree, flags) = self.resolve_arc(db).map_err(E::from)?;
+        let mut first_err: Option<E> = None;
+        let mut on_item = |idx: usize, opt_val: Option<&[u8]>| {
+            if first_err.is_none()
+                && let Err(err) = each(idx, opt_val)
+            {
+                first_err = Some(err);
+            }
+        };
+        if flags.integer_key {
+            let mut stack_keys = [[0u8; 8]; 32];
+            let heap_keys: Vec<[u8; 8]>;
+            let enc_slice: &[[u8; 8]] = if let Some(dst_slice) = stack_keys.get_mut(..keys.len()) {
+                for (dst, k) in dst_slice.iter_mut().zip(keys.iter()) {
+                    *dst = encode_int_key_be(k.as_ref()).map_err(E::from)?;
+                }
+                dst_slice
+            } else {
+                heap_keys = keys
+                    .iter()
+                    .map(|k| encode_int_key_be(k.as_ref()).map_err(E::from))
+                    .collect::<Result<Vec<_>, E>>()?;
+                &heap_keys
+            };
+            crate::op_counts::record_hw_get_many(&tree, keys.len());
+            self.tx
+                .borrow_mut()
+                .get_many_with(&tree, enc_slice, &mut on_item)
+                .map_err(|e| E::from(StorageError::from(HardwoodError::from(e))))?;
+        } else {
+            crate::op_counts::record_hw_get_many(&tree, keys.len());
+            self.tx
+                .borrow_mut()
+                .get_many_with(&tree, keys, &mut on_item)
+                .map_err(|e| E::from(StorageError::from(HardwoodError::from(e))))?;
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn scan_with<B, E>(
+        &self,
+        db: SubDbHandle,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        reverse: bool,
+        mut each: impl FnMut(&[u8], &[u8]) -> Result<ControlFlow<B>, E>,
+    ) -> Result<Option<B>, E>
+    where
+        E: From<StorageError>,
+    {
+        let (tree, flags) = self.resolve_arc(db).map_err(E::from)?;
+        let range = (encode_bound(flags, start).map_err(E::from)?, encode_bound(flags, end).map_err(E::from)?);
+        let mut rows_visited = crate::op_counts::ScanRowCounter::new();
+        let mut closure_err: Option<E> = None;
+        let broke = self
+            .tx
+            .borrow_mut()
+            .scan_with(&tree, &range, reverse, |raw_k, raw_v| {
+                rows_visited.tick();
+                let step = if flags.integer_key {
+                    match <[u8; 8]>::try_from(raw_k) {
+                        Ok(arr) => {
+                            let ne = u64::from_be_bytes(arr).to_ne_bytes();
+                            each(&ne, raw_v)
+                        }
+                        Err(_) => Err(E::from(StorageError::Corrupted(format!(
+                            "corrupt INTEGER_KEY length {} in hardwood tree",
+                            raw_k.len()
+                        )))),
+                    }
+                } else {
+                    each(raw_k, raw_v)
+                };
+                match step {
+                    Ok(ControlFlow::Continue(())) => ControlFlow::Continue(()),
+                    Ok(ControlFlow::Break(val)) => ControlFlow::Break(Some(val)),
+                    Err(err) => {
+                        closure_err = Some(err);
+                        ControlFlow::Break(None)
+                    }
+                }
+            })
+            .map_err(|e| E::from(StorageError::from(HardwoodError::from(e))))?
+            .flatten();
+        rows_visited.finish();
+        if let Some(err) = closure_err {
+            return Err(err);
+        }
+        Ok(broke)
     }
 
     fn cursor(&self, db: SubDbHandle) -> Result<Self::Cursor<'_>, StorageError> {
@@ -1132,5 +1479,165 @@ impl HardwoodStore {
             self.registry().write().unwrap_or_else(|e| e.into_inner()).commit_overlay(overlay);
         }
         res
+    }
+}
+
+#[cfg(test)]
+#[cfg(not(loom))]
+mod borrowed_read_expiry_tests {
+    use super::*;
+
+    /// Mock `SnapBridge` simulating an optimistic reader whose page is recycled mid-read:
+    /// feeds stale/corrupt bytes to the caller's closure (which returns `Err(Corrupted)`),
+    /// then returns `Err(hardwood::Error::Expired)`.
+    struct ExpiredAfterStaleCallSnap;
+
+    impl SnapBridge for ExpiredAfterStaleCallSnap {
+        fn get(&mut self, _: &[u8], _: &[u8]) -> Result<Option<Vec<u8>>, hardwood::Error> {
+            Err(hardwood::Error::Expired)
+        }
+        fn get_with(&mut self, _: &[u8], _: &[u8], with: &mut dyn FnMut(&[u8])) -> Result<bool, hardwood::Error> {
+            with(b"stale-garbage-from-recycled-page");
+            Err(hardwood::Error::Expired)
+        }
+        fn get_many_fixed8(
+            &mut self,
+            _: &[u8],
+            keys: &[[u8; 8]],
+            each: &mut dyn FnMut(usize, Option<&[u8]>),
+        ) -> Result<(), hardwood::Error> {
+            for idx in 0..keys.len() {
+                each(idx, Some(b"stale-garbage-from-recycled-page"));
+            }
+            Err(hardwood::Error::Expired)
+        }
+        fn get_many_slices(
+            &mut self,
+            _: &[u8],
+            keys: &[&[u8]],
+            each: &mut dyn FnMut(usize, Option<&[u8]>),
+        ) -> Result<(), hardwood::Error> {
+            for idx in 0..keys.len() {
+                each(idx, Some(b"stale-garbage-from-recycled-page"));
+            }
+            Err(hardwood::Error::Expired)
+        }
+        fn scan(
+            &mut self,
+            _: &[u8],
+            _: &(Bound<Vec<u8>>, Bound<Vec<u8>>),
+            _: bool,
+            _: usize,
+        ) -> Result<Vec<Row>, hardwood::Error> {
+            Err(hardwood::Error::Expired)
+        }
+        fn scan_with(
+            &mut self,
+            _: &[u8],
+            _: &(Bound<Vec<u8>>, Bound<Vec<u8>>),
+            _: bool,
+            each: &mut dyn FnMut(&[u8], &[u8]) -> ControlFlow<()>,
+        ) -> Result<(), hardwood::Error> {
+            let _ = each(b"short", b"stale-garbage");
+            Err(hardwood::Error::Expired)
+        }
+        fn count(&mut self, _: &[u8]) -> Result<u64, hardwood::Error> {
+            Err(hardwood::Error::Expired)
+        }
+        fn count_in(&mut self, _: &[u8], _: &(Bound<Vec<u8>>, Bound<Vec<u8>>)) -> Result<u64, hardwood::Error> {
+            Err(hardwood::Error::Expired)
+        }
+        fn rank(&mut self, _: &[u8], _: &[u8]) -> Result<u64, hardwood::Error> {
+            Err(hardwood::Error::Expired)
+        }
+        fn select(&mut self, _: &[u8], _: u64) -> Result<Option<Row>, hardwood::Error> {
+            Err(hardwood::Error::Expired)
+        }
+        fn made(&mut self, _: &[u8]) -> Result<Option<Seq>, hardwood::Error> {
+            Err(hardwood::Error::Expired)
+        }
+        fn has_catalog(&mut self) -> Result<bool, hardwood::Error> {
+            Err(hardwood::Error::Expired)
+        }
+        fn changed_since_range(
+            &mut self,
+            _: &[u8],
+            _: &(Bound<Vec<u8>>, Bound<Vec<u8>>),
+            _: Seq,
+        ) -> Result<bool, hardwood::Error> {
+            Err(hardwood::Error::Expired)
+        }
+        fn changed_since(
+            &mut self,
+            _: &[&str],
+            _: &ChangedPosition,
+            _: Seq,
+            _: usize,
+            _: Option<Seq>,
+        ) -> Result<ChangedEntities, HardwoodError> {
+            Err(HardwoodError::SnapshotExpired("expired".into()))
+        }
+        fn read_cursor(&mut self, _: &str) -> Result<Option<StoredCursorValue>, HardwoodError> {
+            Err(HardwoodError::SnapshotExpired("expired".into()))
+        }
+        fn list_cursors_for_dump(&mut self) -> Result<Vec<DumpCursorEntry>, HardwoodError> {
+            Err(HardwoodError::SnapshotExpired("expired".into()))
+        }
+    }
+
+    #[test]
+    fn snapshot_expired_strictly_overrides_closure_decode_errors_in_borrowed_reads() {
+        let reg = RwLock::new(SubDbRegistry::new());
+        let h_bytes = reg.write().unwrap().register("bytes", DbFlags::DEFAULT).unwrap();
+        let h_int = reg.write().unwrap().register("entities", DbFlags::INTEGER_KEY).unwrap();
+        let mut mock = ExpiredAfterStaleCallSnap;
+        let txn = HardwoodSnapTxn { snap: RefCell::new(&mut mock), registry: &reg, overlay: None, txnid: 1 };
+
+        let e1 = txn
+            .get_with::<(), StorageError>(h_bytes, b"k", |_| Err(StorageError::Corrupted("stale decode".into())))
+            .unwrap_err();
+        assert!(matches!(e1, StorageError::SnapshotExpired(_)), "get_with must surface SnapshotExpired, got {e1:?}");
+
+        let e2 = txn
+            .get_many_with::<_, StorageError>(h_bytes, &[&b"a"[..], &b"b"[..]], |_, _| {
+                Err(StorageError::Corrupted("stale decode".into()))
+            })
+            .unwrap_err();
+        assert!(
+            matches!(e2, StorageError::SnapshotExpired(_)),
+            "get_many_with(bytes) must surface SnapshotExpired, got {e2:?}"
+        );
+
+        let e3 = txn
+            .get_many_with::<_, StorageError>(h_int, &[1u64.to_ne_bytes(), 2u64.to_ne_bytes()], |_, _| {
+                Err(StorageError::Corrupted("stale decode".into()))
+            })
+            .unwrap_err();
+        assert!(
+            matches!(e3, StorageError::SnapshotExpired(_)),
+            "get_many_with(int) must surface SnapshotExpired, got {e3:?}"
+        );
+
+        let e4 = txn
+            .scan_with::<(), StorageError>(h_bytes, Bound::Unbounded, Bound::Unbounded, false, |_, _| {
+                Err(StorageError::Corrupted("stale decode".into()))
+            })
+            .unwrap_err();
+        assert!(
+            matches!(e4, StorageError::SnapshotExpired(_)),
+            "scan_with(bytes) must surface SnapshotExpired, got {e4:?}"
+        );
+
+        // On INTEGER_KEY, mock yields 5-byte `b"short"`, triggering internal corrupt-length check,
+        // which MUST ALSO be overridden by `SnapshotExpired`!
+        let e5 = txn
+            .scan_with::<(), StorageError>(h_int, Bound::Unbounded, Bound::Unbounded, false, |_, _| {
+                Ok(ControlFlow::Continue(()))
+            })
+            .unwrap_err();
+        assert!(
+            matches!(e5, StorageError::SnapshotExpired(_)),
+            "scan_with(int corrupt len) must surface SnapshotExpired, got {e5:?}"
+        );
     }
 }

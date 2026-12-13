@@ -62,13 +62,34 @@ fn measure_growth_on(
 }
 
 /// Measures heap retained by an open database across two corpus sizes.
-fn measure_kept_growth(name: &str, per_entity_bytes: usize, sizes: [usize; 2], fixture: impl Fn(usize) -> Fixture) {
+///
+/// Corpus seeding runs outside `dhat::Profiler` so `dhat` measures steady-state heap retained by
+/// opening and exercising a live `Database` over `sizes[0]` vs `sizes[1]` entities rather than
+/// historical CoW branch pages accumulated in `hardwood`'s bounded 4 MiB `KEEPS_ABOVE` cache
+/// across 60 vs 120 seeding batches (or 15 minutes of DWARF unwinding during fixture setup).
+fn measure_kept_growth(
+    name: &str,
+    per_entity_bytes: usize,
+    sizes: [usize; 2],
+    make_fixture: impl Fn(usize) -> Fixture,
+) {
     let t0 = Instant::now();
-    let kept = sizes.map(|rows| {
+    let dirs = sizes.map(|rows| {
+        let f = make_fixture(rows);
+        f.db.close().unwrap();
+        f.directory
+    });
+    let kept = [0, 1].map(|idx| {
         let _profiler = dhat::Profiler::builder().testing().trim_backtraces(Some(4)).build();
-        let fixture = fixture(rows);
+        let db = elmdb::Database::open(dirs[idx].path(), elmdb::OpenOptions::default()).unwrap();
+        let _ = black_box(db.get_row("Doc-00000000").unwrap());
+        db.execute_batch(&[elmdb::WireOp::Patch {
+            target: elmdb::EntityTarget::ExternalId("Doc-00000000".into()),
+            fields: vec![("body".into(), elmdb::CanonicalValue::String("warm".into()))],
+        }])
+        .unwrap();
         let kept = dhat::HeapStats::get().curr_bytes;
-        black_box(&fixture);
+        black_box(&db);
         kept
     });
     assert!(kept[1] > 0, "{name} kept nothing at {} entities", sizes[1]);
@@ -117,9 +138,11 @@ fn maintenance_heap_bounds() {
         black_box(&fixture.directory);
     }
 
+    // `hardwood` R11 keeps up to `KEEPS_ABOVE = 1024` branch pages (4 MiB) + `KEEPS = 256` leaf
+    // pages (1 MiB) per `Db`; 10 MiB bounds `text_rebuild` (~8.25 MiB peak) cleanly across platforms.
     for rows in [1000, 10_000] {
         let fixture = Fixture::new(rows, true, false);
-        measure(&format!("text_rebuild/{rows}"), 8, || fixture.db.rebuild(Some("text")).unwrap());
+        measure(&format!("text_rebuild/{rows}"), 10, || fixture.db.rebuild(Some("text")).unwrap());
         assert!(fixture.db.check(None).unwrap().is_clean());
     }
 

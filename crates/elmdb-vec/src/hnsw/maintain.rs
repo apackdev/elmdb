@@ -29,6 +29,95 @@ pub fn read_entity_embeddings<R: KvRead>(
     Ok(out)
 }
 
+fn upsert_entity_chunks_with_meta<W: KvMut>(
+    txn: &mut W,
+    dbs: &SystemDbs,
+    index_id: IndexId,
+    db: SubDbHandle,
+    entity: EntityKey,
+    chunks: &[Vec<f32>],
+    meta: &mut HnswMeta,
+) -> Result<()> {
+    // Collect existing chunks for this entity so removed trailing chunks are cleaned up.
+    let old_chunks = list_live_chunks_for_entity(txn, db, entity)?;
+
+    for (chunk_idx, vec) in chunks.iter().enumerate() {
+        let chunk = chunk_idx as u32;
+        let vec_gen = meta.next_vec_gen;
+        meta.next_vec_gen = meta
+            .next_vec_gen
+            .checked_add(1)
+            .ok_or_else(|| ElmdbError::new(ErrorCode::StorageFull, "vector generation counter exhausted"))?;
+
+        // Persist exact F32 vector in primary `dbs.embeddings`.
+        txn.put(dbs.embeddings, &primary_emb_key(index_id, entity, chunk), &encode_primary_emb(vec_gen, vec))?;
+
+        // Update `TAG_LIVE_MAP`: if an HNSW node already existed for `(entity, chunk)`, retire it to `dead_nodes`!
+        let lmk = live_map_key(entity, chunk);
+        if let Some(old_raw) = txn.get(db, &lmk)? {
+            let old_map = LiveMapping::decode(&old_raw)?;
+            if old_map.node_id.is_some() {
+                meta.live_nodes = meta.live_nodes.saturating_sub(1);
+                meta.dead_nodes = meta.dead_nodes.saturating_add(1);
+            }
+        }
+        txn.put(db, &lmk, &LiveMapping { node_id: None, vec_gen }.encode())?;
+
+        // Enqueue into persisted `TAG_PENDING`.
+        let pk = pending_key(entity, chunk);
+        let existed_pending = txn.get(db, &pk)?.is_some();
+        txn.put(db, &pk, &PendingUpsert(vec_gen).encode())?;
+        if !existed_pending {
+            meta.pending_count = meta.pending_count.saturating_add(1);
+        }
+    }
+
+    // Remove any trailing chunks that no longer exist.
+    let new_len = chunks.len() as u32;
+    for (old_chunk, old_map) in old_chunks {
+        if old_chunk >= new_len {
+            remove_single_chunk(txn, dbs, db, (index_id, entity, old_chunk), old_map, meta, true)?;
+        }
+    }
+    Ok(())
+}
+
+fn resolve_vector_index_for_entity<'a>(
+    schema: &'a CompiledSchema,
+    row_type_id: elmdb_engine::TypeId,
+    ext_id: &str,
+    index_name: &str,
+) -> Result<(&'a IndexDef, u32)> {
+    // Check exact unqualified index name on this entity's type first (supports dotted index names like `v1.emb`),
+    // then fall back to `TypeName.indexName` qualification.
+    let def = if let Some(exact) = schema.indexes.iter().find(|i| i.type_id == row_type_id && i.name == index_name) {
+        exact
+    } else if let Some((tn, short_name)) = index_name.split_once('.') {
+        let td = schema
+            .type_by_id(row_type_id)
+            .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "row references unknown TypeId"))?;
+        if td.name != tn {
+            return Err(ElmdbError::new(
+                ErrorCode::EndpointMismatch,
+                format!("entity '{ext_id}' has type '{}', not '{tn}'", td.name),
+            ));
+        }
+        schema
+            .indexes
+            .iter()
+            .find(|i| i.type_id == row_type_id && i.name == short_name)
+            .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index '{index_name}'")))?
+    } else if schema.indexes.iter().any(|i| i.name == index_name) {
+        return Err(ElmdbError::new(ErrorCode::EndpointMismatch, "entity type does not match vector index"));
+    } else {
+        return Err(ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index '{index_name}'")));
+    };
+    let IndexKind::Vector { dims, .. } = &def.kind else {
+        return Err(ElmdbError::new(ErrorCode::InvalidArgument, format!("index '{index_name}' is not a vector index")));
+    };
+    Ok((def, *dims))
+}
+
 /// Atomically stores exact F32 embedding chunk(s) for `entity` in `dbs.embeddings`, updates
 /// `TAG_LIVE_MAP`, and enqueues `TAG_PENDING` inside any caller-owned write transaction (`W: KvMut`).
 pub fn set_entity_embeddings_in_txn<W: KvMut>(
@@ -56,49 +145,7 @@ pub fn set_entity_embeddings_in_txn<W: KvMut>(
     }
 
     let mut meta = load_meta_or_init(txn, db, def)?;
-
-    // Collect existing chunks for this entity so removed trailing chunks are cleaned up.
-    let old_chunks = list_live_chunks_for_entity(txn, db, entity)?;
-
-    for (chunk_idx, vec) in chunks.iter().enumerate() {
-        let chunk = chunk_idx as u32;
-        let vec_gen = meta.next_vec_gen;
-        meta.next_vec_gen = meta
-            .next_vec_gen
-            .checked_add(1)
-            .ok_or_else(|| ElmdbError::new(ErrorCode::StorageFull, "vector generation counter exhausted"))?;
-
-        // Persist exact F32 vector in primary `dbs.embeddings`.
-        txn.put(dbs.embeddings, &primary_emb_key(def.id, entity, chunk), &encode_primary_emb(vec_gen, vec))?;
-
-        // Update `TAG_LIVE_MAP`: if an HNSW node already existed for `(entity, chunk)`, retire it to `dead_nodes`!
-        let lmk = live_map_key(entity, chunk);
-        if let Some(old_raw) = txn.get(db, &lmk)? {
-            let old_map = LiveMapping::decode(&old_raw)?;
-            if old_map.node_id.is_some() {
-                meta.live_nodes = meta.live_nodes.saturating_sub(1);
-                meta.dead_nodes = meta.dead_nodes.saturating_add(1);
-            }
-        }
-        txn.put(db, &lmk, &LiveMapping { node_id: None, vec_gen }.encode())?;
-
-        // Enqueue into persisted `TAG_PENDING`.
-        let pk = pending_key(entity, chunk);
-        let existed_pending = txn.get(db, &pk)?.is_some();
-        txn.put(db, &pk, &PendingUpsert(vec_gen).encode())?;
-        if !existed_pending {
-            meta.pending_count = meta.pending_count.saturating_add(1);
-        }
-    }
-
-    // Remove any trailing chunks that no longer exist.
-    let new_len = chunks.len() as u32;
-    for (old_chunk, old_map) in old_chunks {
-        if old_chunk >= new_len {
-            remove_single_chunk(txn, dbs, db, (def.id, entity, old_chunk), old_map, &mut meta, true)?;
-        }
-    }
-
+    upsert_entity_chunks_with_meta(txn, dbs, def.id, db, entity, chunks, &mut meta)?;
     txn.put(db, &[TAG_META], &meta.encode())?;
     Ok(BackpressureHint {
         pending_count: meta.pending_count,
@@ -127,7 +174,6 @@ pub fn set_entity_embeddings<S: KvStore, C: Clock>(
 /// Atomically resolves `ext_id` and its type-scoped vector `index_name` (supporting both
 /// unqualified `"emb"` scoped to the entity's own `TypeId` and `"TypeName.emb"`) inside ONE
 /// write transaction so there is zero TOCTOU race and zero cross-type index ambiguity!
-/// Returns `(index_id, active_slot, backpressure_hint, maint_receipt)` captured atomically in the write txn.
 pub fn set_entity_embeddings_by_ext_id<S: KvStore, C: Clock>(
     engine: &Engine<S, C>,
     index_name: &str,
@@ -142,89 +188,15 @@ pub fn set_entity_embeddings_by_ext_id<S: KvStore, C: Clock>(
         if row.header.is_trashed() {
             return Err(ElmdbError::new(ErrorCode::EntityTrashed, "cannot embed trashed entity"));
         }
-
-        // Check exact unqualified index name on this entity's type first (supports dotted index names like `v1.emb`),
-        // then fall back to `TypeName.indexName` qualification.
-        let def = if let Some(exact) =
-            schema.indexes.iter().find(|i| i.type_id == row.header.type_id && i.name == index_name)
-        {
-            exact
-        } else {
-            let (req_type_name, short_name) = match index_name.split_once('.') {
-                Some((t, n)) => (Some(t), n),
-                None => (None, index_name),
-            };
-            if let Some(tn) = req_type_name {
-                let td = schema
-                    .type_by_id(row.header.type_id)
-                    .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "row references unknown TypeId"))?;
-                if td.name != tn {
-                    return Err(ElmdbError::new(
-                        ErrorCode::EndpointMismatch,
-                        format!("entity '{ext_id}' has type '{}', not '{tn}'", td.name),
-                    ));
-                }
-            }
-            schema.indexes.iter().find(|i| i.type_id == row.header.type_id && i.name == short_name).ok_or_else(
-                || {
-                    if schema.indexes.iter().any(|i| i.name == short_name || i.name == index_name) {
-                        ElmdbError::new(ErrorCode::EndpointMismatch, "entity type does not match vector index")
-                    } else {
-                        ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index '{index_name}'"))
-                    }
-                },
-            )?
-        };
-        let IndexKind::Vector { dims, .. } = &def.kind else {
-            return Err(ElmdbError::new(
-                ErrorCode::InvalidArgument,
-                format!("index '{index_name}' is not a vector index"),
-            ));
-        };
+        let (def, dims) = resolve_vector_index_for_entity(schema, row.header.type_id, ext_id, index_name)?;
         for c in chunks {
-            validate_vector(c, *dims)?;
+            validate_vector(c, dims)?;
         }
 
         let index_id = def.id;
         let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
         let mut meta = load_meta_or_init(txn, db, def)?;
-        let old_chunks = list_live_chunks_for_entity(txn, db, entity)?;
-
-        for (chunk_idx, vec) in chunks.iter().enumerate() {
-            let chunk = chunk_idx as u32;
-            let vec_gen = meta.next_vec_gen;
-            meta.next_vec_gen = meta
-                .next_vec_gen
-                .checked_add(1)
-                .ok_or_else(|| ElmdbError::new(ErrorCode::StorageFull, "vector generation counter exhausted"))?;
-
-            txn.put(dbs.embeddings, &primary_emb_key(index_id, entity, chunk), &encode_primary_emb(vec_gen, vec))?;
-
-            let lmk = live_map_key(entity, chunk);
-            if let Some(old_raw) = txn.get(db, &lmk)? {
-                let old_map = LiveMapping::decode(&old_raw)?;
-                if old_map.node_id.is_some() {
-                    meta.live_nodes = meta.live_nodes.saturating_sub(1);
-                    meta.dead_nodes = meta.dead_nodes.saturating_add(1);
-                }
-            }
-            txn.put(db, &lmk, &LiveMapping { node_id: None, vec_gen }.encode())?;
-
-            let pk = pending_key(entity, chunk);
-            let existed_pending = txn.get(db, &pk)?.is_some();
-            txn.put(db, &pk, &PendingUpsert(vec_gen).encode())?;
-            if !existed_pending {
-                meta.pending_count = meta.pending_count.saturating_add(1);
-            }
-        }
-
-        let new_len = chunks.len() as u32;
-        for (old_chunk, old_map) in old_chunks {
-            if old_chunk >= new_len {
-                remove_single_chunk(txn, dbs, db, (index_id, entity, old_chunk), old_map, &mut meta, true)?;
-            }
-        }
-
+        upsert_entity_chunks_with_meta(txn, dbs, index_id, db, entity, chunks, &mut meta)?;
         txn.put(db, &[TAG_META], &meta.encode())?;
         Ok((
             index_id,
@@ -235,6 +207,46 @@ pub fn set_entity_embeddings_by_ext_id<S: KvStore, C: Clock>(
         ))
     })?;
     Ok((index_id, hint, mr))
+}
+
+/// Atomically writes a batch of `(index_name, ext_id, chunks)` primary embeddings and `TAG_PENDING`
+/// entries inside a single maintenance write transaction, caching `HnswMeta` per touched `IndexId`
+/// and rolling back the entire batch on any validation error.
+pub fn set_entity_embeddings_batch_by_ext_id<S: KvStore, C: Clock>(
+    engine: &Engine<S, C>,
+    entries: &[(&str, &str, &[Vec<f32>])],
+) -> Result<(Vec<IndexId>, MaintReceipt)> {
+    engine.run_maintenance_write(|txn, schema, dbs| {
+        let mut metas: BTreeMap<IndexId, (SubDbHandle, HnswMeta)> = BTreeMap::new();
+        for &(index_name, ext_id, chunks) in entries {
+            let entity = elmdb_engine::lookup_ext_id_in_txn(txn, dbs, ext_id)?
+                .ok_or_else(|| ElmdbError::new(ErrorCode::EntityNotFound, format!("entity '{ext_id}' not found")))?;
+            let row = read_packed_row(txn, dbs, entity)?
+                .ok_or_else(|| ElmdbError::new(ErrorCode::EntityNotFound, format!("entity '{ext_id}' not found")))?;
+            if row.header.is_trashed() {
+                return Err(ElmdbError::new(ErrorCode::EntityTrashed, "cannot embed trashed entity"));
+            }
+            let (def, dims) = resolve_vector_index_for_entity(schema, row.header.type_id, ext_id, index_name)?;
+            for c in chunks {
+                validate_vector(c, dims)?;
+            }
+            let (db, meta) = match metas.entry(def.id) {
+                std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
+                std::collections::btree_map::Entry::Vacant(v) => {
+                    let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
+                    let meta = load_meta_or_init(txn, db, def)?;
+                    v.insert((db, meta))
+                }
+            };
+            upsert_entity_chunks_with_meta(txn, dbs, def.id, *db, entity, chunks, meta)?;
+        }
+        let mut touched = Vec::with_capacity(metas.len());
+        for (index_id, (db, meta)) in metas {
+            txn.put(db, &[TAG_META], &meta.encode())?;
+            touched.push(index_id);
+        }
+        Ok(touched)
+    })
 }
 
 /// Removes all embeddings for `entity` in `index_id` cleanly (both primary and derived).

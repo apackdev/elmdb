@@ -14,6 +14,17 @@ pub(super) fn run_ro_loop(
                 let res = txn.get(db, &key).map(|opt| opt.map(|v| v.into_owned()));
                 reply.send(res);
             }
+            RoCmd::GetMany { db, keys, reply } => {
+                let txn = HardwoodSnapTxn::new(snap, registry, snap_seq);
+                let mut out: Vec<Option<Vec<u8>>> = vec![None; keys.len()];
+                let res = txn
+                    .get_many_with::<_, StorageError>(db, &keys, |idx, opt_v| {
+                        out[idx] = opt_v.map(<[u8]>::to_vec);
+                        Ok(())
+                    })
+                    .map(|()| out);
+                reply.send(res);
+            }
             RoCmd::HwGet { tree, key, reply } => {
                 crate::op_counts::record_hw_get(&tree);
                 let res = snap.get(&tree, &key).map_err(|e| StorageError::from(HardwoodError::from(e)));
@@ -103,6 +114,19 @@ pub(super) fn run_write_loop(
                 let ov = std::mem::take(overlay);
                 let txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, ov, commit_seq);
                 let res = txn.get(db, &key).map(|opt| opt.map(|v| v.into_owned()));
+                *overlay = txn.into_overlay();
+                reply.send(res);
+            }
+            WriteCmd::GetMany { db, keys, reply } => {
+                let ov = std::mem::take(overlay);
+                let txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, ov, commit_seq);
+                let mut out: Vec<Option<Vec<u8>>> = vec![None; keys.len()];
+                let res = txn
+                    .get_many_with::<_, StorageError>(db, &keys, |idx, opt_v| {
+                        out[idx] = opt_v.map(<[u8]>::to_vec);
+                        Ok(())
+                    })
+                    .map(|()| out);
                 *overlay = txn.into_overlay();
                 reply.send(res);
             }

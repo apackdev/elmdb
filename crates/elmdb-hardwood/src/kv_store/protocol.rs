@@ -32,6 +32,11 @@ pub(super) enum RoCmd {
         key: Vec<u8>,
         reply: ReplyTx<Result<Option<Vec<u8>>, StorageError>>,
     },
+    GetMany {
+        db: SubDbHandle,
+        keys: Vec<Vec<u8>>,
+        reply: ReplyTx<Result<Vec<Option<Vec<u8>>>, StorageError>>,
+    },
     HwGet {
         tree: Vec<u8>,
         key: Vec<u8>,
@@ -183,6 +188,11 @@ pub(super) enum WriteCmd {
         db: SubDbHandle,
         key: Vec<u8>,
         reply: ReplyTx<Result<Option<Vec<u8>>, StorageError>>,
+    },
+    GetMany {
+        db: SubDbHandle,
+        keys: Vec<Vec<u8>>,
+        reply: ReplyTx<Result<Vec<Option<Vec<u8>>>, StorageError>>,
     },
     HwGet {
         tree: Vec<u8>,

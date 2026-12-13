@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::ops::Bound;
+use std::ops::{Bound, ControlFlow};
 
 use crate::error::StorageError;
 use crate::locks::LockScopeId;
@@ -78,6 +78,85 @@ pub trait KvRead {
         Self: 'a;
 
     fn get(&self, db: SubDbHandle, key: &[u8]) -> Result<Option<KvBytes<'_>>, StorageError>;
+    /// Invokes `f` on the borrowed bytes of `key` in `db` without allocating an intermediate
+    /// `Vec<u8>` when natively supported by the backend (`HardwoodSnapTxn`, `HardwoodWriteTxn`,
+    /// `SimRoTxn`, `SimRwTxn`).
+    fn get_with<R, E>(&self, db: SubDbHandle, key: &[u8], f: impl FnOnce(&[u8]) -> Result<R, E>) -> Result<Option<R>, E>
+    where
+        E: From<StorageError>,
+    {
+        match self.get(db, key).map_err(E::from)? {
+            Some(v) => f(v.as_ref()).map(Some),
+            None => Ok(None),
+        }
+    }
+    /// Fetches a slice of keys sorted in ascending sub-DB order (numeric `u64` order for
+    /// [`DbFlags::INTEGER_KEY`] trees, lexicographical byte order otherwise) in a single merged
+    /// B-tree descent, invoking `each(index, Some(value_bytes))` or `each(index, None)` in order.
+    ///
+    /// Duplicate adjacent keys are allowed and answered in order. Returns
+    /// [`StorageError::InvalidArgument`] (without invoking `each`) if `keys` are out of order, and
+    /// [`StorageError::BadValSize`] if any key in an `INTEGER_KEY` tree is not 8 bytes.
+    fn get_many_with<K, E>(
+        &self,
+        db: SubDbHandle,
+        keys: &[K],
+        mut each: impl FnMut(usize, Option<&[u8]>) -> Result<(), E>,
+    ) -> Result<(), E>
+    where
+        K: AsRef<[u8]>,
+        E: From<StorageError>,
+    {
+        let int_key = self.is_integer_key(db).map_err(E::from)?;
+        if int_key {
+            let mut prev: Option<u64> = None;
+            for k in keys {
+                let raw = k.as_ref();
+                let arr: [u8; 8] = raw.try_into().map_err(|_| E::from(StorageError::BadValSize { len: raw.len() }))?;
+                let v = u64::from_ne_bytes(arr);
+                if let Some(p) = prev
+                    && v < p
+                {
+                    return Err(E::from(StorageError::InvalidArgument(
+                        "get_many_with keys must be sorted in ascending INTEGER_KEY order".to_owned(),
+                    )));
+                }
+                prev = Some(v);
+            }
+        } else if keys.windows(2).any(|w| w[0].as_ref() > w[1].as_ref()) {
+            return Err(E::from(StorageError::InvalidArgument(
+                "get_many_with keys must be sorted in ascending byte order".to_owned(),
+            )));
+        }
+        for (idx, k) in keys.iter().enumerate() {
+            match self.get(db, k.as_ref()).map_err(E::from)? {
+                Some(val) => each(idx, Some(val.as_ref()))?,
+                None => each(idx, None)?,
+            }
+        }
+        Ok(())
+    }
+    /// Streams entries in `(start, end)` in ascending (`reverse = false`) or descending
+    /// (`reverse = true`) sub-DB order directly to `each(key_bytes, val_bytes)` without allocating
+    /// owned `(Vec<u8>, Vec<u8>)` pairs per row when natively supported by the backend.
+    ///
+    /// Stops immediately when `each` returns `Ok(ControlFlow::Break(b))` (returning `Ok(Some(b))`)
+    /// or `Err(e)`. Returns `Ok(None)` when the range is exhausted. Callers scanning a prefix
+    /// should pass an explicit upper/lower bound rather than `Bound::Unbounded` + manual `Break` so
+    /// tracked lazy write units record tight conflict intervals.
+    fn scan_with<B, E>(
+        &self,
+        db: SubDbHandle,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        reverse: bool,
+        mut each: impl FnMut(&[u8], &[u8]) -> Result<ControlFlow<B>, E>,
+    ) -> Result<Option<B>, E>
+    where
+        E: From<StorageError>,
+    {
+        default_scan_with(self, db, start, end, reverse, &mut each)
+    }
     fn cursor(&self, db: SubDbHandle) -> Result<Self::Cursor<'_>, StorageError>;
     fn entries(&self, db: SubDbHandle) -> Result<u64, StorageError>;
     /// Optional O(log N) exact key count within `(start, end)` when natively supported by the backend
@@ -173,70 +252,137 @@ pub trait KvMut: KvRead {
     }
 }
 
+fn parse_int_bound(bound: Bound<&[u8]>) -> Result<Bound<u64>, StorageError> {
+    Ok(match bound {
+        Bound::Unbounded => Bound::Unbounded,
+        Bound::Included(b) => {
+            let arr: [u8; 8] = b.try_into().map_err(|_| StorageError::BadValSize { len: b.len() })?;
+            Bound::Included(u64::from_ne_bytes(arr))
+        }
+        Bound::Excluded(b) => {
+            let arr: [u8; 8] = b.try_into().map_err(|_| StorageError::BadValSize { len: b.len() })?;
+            Bound::Excluded(u64::from_ne_bytes(arr))
+        }
+    })
+}
+
+fn key_above_start(
+    integer_key: bool,
+    start: Bound<&[u8]>,
+    start_u64: Bound<u64>,
+    key: &[u8],
+) -> Result<bool, StorageError> {
+    if integer_key {
+        let arr: [u8; 8] = key
+            .try_into()
+            .map_err(|_| StorageError::Corrupted(format!("corrupt INTEGER_KEY length {} in scan_with", key.len())))?;
+        let kv = u64::from_ne_bytes(arr);
+        Ok(match start_u64 {
+            Bound::Unbounded => true,
+            Bound::Included(lo) => kv >= lo,
+            Bound::Excluded(lo) => kv > lo,
+        })
+    } else {
+        Ok(match start {
+            Bound::Unbounded => true,
+            Bound::Included(lo) => key >= lo,
+            Bound::Excluded(lo) => key > lo,
+        })
+    }
+}
+
+fn key_below_end(integer_key: bool, end: Bound<&[u8]>, end_u64: Bound<u64>, key: &[u8]) -> Result<bool, StorageError> {
+    if integer_key {
+        let arr: [u8; 8] = key
+            .try_into()
+            .map_err(|_| StorageError::Corrupted(format!("corrupt INTEGER_KEY length {} in scan_with", key.len())))?;
+        let kv = u64::from_ne_bytes(arr);
+        Ok(match end_u64 {
+            Bound::Unbounded => true,
+            Bound::Included(hi) => kv <= hi,
+            Bound::Excluded(hi) => kv < hi,
+        })
+    } else {
+        Ok(match end {
+            Bound::Unbounded => true,
+            Bound::Included(hi) => key <= hi,
+            Bound::Excluded(hi) => key < hi,
+        })
+    }
+}
+
+type ScanWithFn<'a, B, E> = &'a mut dyn FnMut(&[u8], &[u8]) -> Result<ControlFlow<B>, E>;
+
+fn default_scan_with<R: KvRead + ?Sized, B, E: From<StorageError>>(
+    txn: &R,
+    db: SubDbHandle,
+    start: Bound<&[u8]>,
+    end: Bound<&[u8]>,
+    reverse: bool,
+    each: ScanWithFn<'_, B, E>,
+) -> Result<Option<B>, E> {
+    let integer_key = txn.is_integer_key(db).map_err(E::from)?;
+    let (start_u64, end_u64) = if integer_key {
+        (parse_int_bound(start).map_err(E::from)?, parse_int_bound(end).map_err(E::from)?)
+    } else {
+        (Bound::Unbounded, Bound::Unbounded)
+    };
+    let mut cur = txn.cursor(db).map_err(E::from)?;
+    if !reverse {
+        let mut entry = match start {
+            Bound::Unbounded => cur.first().map_err(E::from)?,
+            Bound::Included(k) => cur.seek_ge(k).map_err(E::from)?,
+            Bound::Excluded(k) => match cur.seek_ge(k).map_err(E::from)? {
+                Some((found, _)) if found.as_ref() == k => cur.next().map_err(E::from)?,
+                other => other,
+            },
+        };
+        while let Some((k, v)) = entry {
+            if !key_below_end(integer_key, end, end_u64, k.as_ref()).map_err(E::from)? {
+                break;
+            }
+            if let ControlFlow::Break(b) = each(k.as_ref(), v.as_ref())? {
+                return Ok(Some(b));
+            }
+            entry = cur.next().map_err(E::from)?;
+        }
+    } else {
+        let mut entry = match end {
+            Bound::Unbounded => cur.last().map_err(E::from)?,
+            Bound::Included(k) => match cur.seek_ge(k).map_err(E::from)? {
+                Some((found, val)) if found.as_ref() == k => Some((found, val)),
+                Some(_) => cur.prev().map_err(E::from)?,
+                None => cur.last().map_err(E::from)?,
+            },
+            Bound::Excluded(k) => match cur.seek_ge(k).map_err(E::from)? {
+                Some(_) => cur.prev().map_err(E::from)?,
+                None => cur.last().map_err(E::from)?,
+            },
+        };
+        while let Some((k, v)) = entry {
+            if !key_above_start(integer_key, start, start_u64, k.as_ref()).map_err(E::from)? {
+                break;
+            }
+            if let ControlFlow::Break(b) = each(k.as_ref(), v.as_ref())? {
+                return Ok(Some(b));
+            }
+            entry = cur.prev().map_err(E::from)?;
+        }
+    }
+    Ok(None)
+}
+
 fn collect_keys_in_range<R: KvRead + ?Sized>(
     txn: &R,
     db: SubDbHandle,
     start: Bound<&[u8]>,
     end: Bound<&[u8]>,
 ) -> Result<Vec<Vec<u8>>, StorageError> {
-    let integer_key = txn.is_integer_key(db)?;
-    let end_u64 = if integer_key {
-        match start {
-            Bound::Included(lo) | Bound::Excluded(lo) if lo.len() != 8 => {
-                return Err(StorageError::BadValSize { len: lo.len() });
-            }
-            _ => {}
-        }
-        match end {
-            Bound::Unbounded => None,
-            Bound::Included(hi) => {
-                let arr: [u8; 8] = hi.try_into().map_err(|_| StorageError::BadValSize { len: hi.len() })?;
-                Some((u64::from_ne_bytes(arr), true))
-            }
-            Bound::Excluded(hi) => {
-                let arr: [u8; 8] = hi.try_into().map_err(|_| StorageError::BadValSize { len: hi.len() })?;
-                Some((u64::from_ne_bytes(arr), false))
-            }
-        }
-    } else {
-        None
-    };
-
     let mut keys: Vec<Vec<u8>> = Vec::new();
-    let mut cur = txn.cursor(db)?;
-    let mut entry = match start {
-        Bound::Unbounded => cur.first()?,
-        Bound::Included(k) => cur.seek_ge(k)?,
-        Bound::Excluded(k) => match cur.seek_ge(k)? {
-            Some((found, _)) if found.as_ref() == k => cur.next()?,
-            other => other,
-        },
-    };
-    while let Some((k, _)) = entry {
-        let in_end = if integer_key {
-            match end_u64 {
-                None => true,
-                Some((hi_val, inclusive)) => {
-                    let arr: [u8; 8] = k.as_ref().try_into().map_err(|_| {
-                        StorageError::Corrupted(format!("corrupt INTEGER_KEY length {} in delete_range", k.len()))
-                    })?;
-                    let kv = u64::from_ne_bytes(arr);
-                    if inclusive { kv <= hi_val } else { kv < hi_val }
-                }
-            }
-        } else {
-            match end {
-                Bound::Unbounded => true,
-                Bound::Included(hi) => k.as_ref() <= hi,
-                Bound::Excluded(hi) => k.as_ref() < hi,
-            }
-        };
-        if !in_end {
-            break;
-        }
-        keys.push(k.into_owned());
-        entry = cur.next()?;
-    }
+    let _: Option<()> = txn.scan_with(db, start, end, false, |k, _| {
+        keys.push(k.to_vec());
+        Ok::<_, StorageError>(ControlFlow::Continue(()))
+    })?;
     Ok(keys)
 }
 
@@ -455,6 +601,13 @@ mod kv_read_default_tests {
     struct MemCursor<'a> {
         entries: Vec<(&'a [u8], &'a [u8])>,
         pos: Option<usize>,
+        int_key: bool,
+    }
+    fn mem_key_cmp(int_key: bool, a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+        if int_key && let (Ok(aa), Ok(bb)) = (<[u8; 8]>::try_from(a), <[u8; 8]>::try_from(b)) {
+            return u64::from_ne_bytes(aa).cmp(&u64::from_ne_bytes(bb));
+        }
+        a.cmp(b)
     }
     impl<'a> KvCursor<'a> for MemCursor<'a> {
         fn first(&mut self) -> Result<Option<KvEntry<'a>>, StorageError> {
@@ -479,7 +632,8 @@ mod kv_read_default_tests {
             }
         }
         fn seek_ge(&mut self, key: &[u8]) -> Result<Option<KvEntry<'a>>, StorageError> {
-            let idx = self.entries.partition_point(|(k, _)| *k < key);
+            let int_key = self.int_key;
+            let idx = self.entries.partition_point(|(k, _)| mem_key_cmp(int_key, k, key).is_lt());
             if idx < self.entries.len() {
                 self.pos = Some(idx);
                 let (k, v) = self.entries[idx];
@@ -490,7 +644,8 @@ mod kv_read_default_tests {
             }
         }
         fn seek_exact(&mut self, key: &[u8]) -> Result<Option<KvBytes<'a>>, StorageError> {
-            match self.entries.binary_search_by_key(&key, |(k, _)| *k) {
+            let int_key = self.int_key;
+            match self.entries.binary_search_by(|(k, _)| mem_key_cmp(int_key, k, key)) {
                 Ok(idx) => {
                     self.pos = Some(idx);
                     Ok(Some(Cow::Borrowed(self.entries[idx].1)))
@@ -554,8 +709,12 @@ mod kv_read_default_tests {
             Ok(self.map.get(key).map(|v| Cow::Borrowed(v.as_slice())))
         }
         fn cursor(&self, _db: SubDbHandle) -> Result<Self::Cursor<'_>, StorageError> {
-            let entries = self.map.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
-            Ok(MemCursor { entries, pos: None })
+            let mut entries: Vec<(&[u8], &[u8])> = self.map.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
+            let int_key = self.int_key;
+            if int_key {
+                entries.sort_by(|(a, _), (b, _)| mem_key_cmp(true, a, b));
+            }
+            Ok(MemCursor { entries, pos: None, int_key })
         }
         fn entries(&self, _db: SubDbHandle) -> Result<u64, StorageError> {
             Ok(self.map.len() as u64)
@@ -787,5 +946,142 @@ mod kv_read_default_tests {
         sp.fail_abort = true;
         assert!(with_savepoint(&mut sp, |_| Err::<(), StorageError>(StorageError::Closed)).is_err());
         assert_eq!(sp.abort_calls.load(Ordering::SeqCst), 2, "must break immediately when abort_savepoint errs");
+
+        // 5. Default `get_with`, `get_many_with` (byte + integer_key + duplicates + out-of-order), and `scan_with` (fwd + rev + break + inverted).
+        let mut mr = MemRw {
+            map: BTreeMap::from([
+                (b"a".to_vec(), b"1".to_vec()),
+                (b"c".to_vec(), b"3".to_vec()),
+                (b"e".to_vec(), b"5".to_vec()),
+            ]),
+            ..MemRw::empty()
+        };
+        assert_eq!(mr.get_with::<_, StorageError>(sub, b"c", |v| Ok(v.to_vec())).unwrap(), Some(b"3".to_vec()));
+        assert_eq!(mr.get_with::<_, StorageError>(sub, b"missing", |v| Ok(v.to_vec())).unwrap(), None);
+
+        let mut got = Vec::new();
+        mr.get_many_with::<_, StorageError>(sub, &[&b"a"[..], &b"b"[..], &b"c"[..], &b"c"[..]], |i, v| {
+            got.push((i, v.map(<[u8]>::to_vec)));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(got, vec![(0, Some(b"1".to_vec())), (1, None), (2, Some(b"3".to_vec())), (3, Some(b"3".to_vec())),]);
+        let mut called = 0usize;
+        assert!(matches!(
+            mr.get_many_with::<_, StorageError>(sub, &[&b"c"[..], &b"a"[..]], |_, _| {
+                called += 1;
+                Ok(())
+            }),
+            Err(StorageError::InvalidArgument(_))
+        ));
+        assert_eq!(called, 0, "out-of-order get_many_with must reject before calling closure");
+
+        // Forward and reverse `scan_with` with inclusive/exclusive/unbounded/inverted bounds & early Break.
+        let collect_scan = |txn: &MemRw, lo: Bound<&[u8]>, hi: Bound<&[u8]>, rev: bool| -> Vec<(Vec<u8>, Vec<u8>)> {
+            let mut out = Vec::new();
+            let _: Option<()> = txn
+                .scan_with(sub, lo, hi, rev, |k, v| {
+                    out.push((k.to_vec(), v.to_vec()));
+                    Ok::<_, StorageError>(ControlFlow::Continue(()))
+                })
+                .unwrap();
+            out
+        };
+        assert_eq!(
+            collect_scan(&mr, Bound::Unbounded, Bound::Unbounded, true),
+            vec![(b"e".to_vec(), b"5".to_vec()), (b"c".to_vec(), b"3".to_vec()), (b"a".to_vec(), b"1".to_vec()),]
+        );
+        assert_eq!(
+            collect_scan(&mr, Bound::Excluded(&b"a"[..]), Bound::Included(&b"c"[..]), true),
+            vec![(b"c".to_vec(), b"3".to_vec())]
+        );
+        assert_eq!(
+            collect_scan(&mr, Bound::Included(&b"a"[..]), Bound::Included(&b"d"[..]), true),
+            vec![(b"c".to_vec(), b"3".to_vec()), (b"a".to_vec(), b"1".to_vec())]
+        );
+        assert_eq!(
+            collect_scan(&mr, Bound::Included(&b"a"[..]), Bound::Included(&b"z"[..]), true),
+            vec![(b"e".to_vec(), b"5".to_vec()), (b"c".to_vec(), b"3".to_vec()), (b"a".to_vec(), b"1".to_vec())]
+        );
+        assert_eq!(
+            collect_scan(&mr, Bound::Included(&b"c"[..]), Bound::Excluded(&b"z"[..]), true),
+            vec![(b"e".to_vec(), b"5".to_vec()), (b"c".to_vec(), b"3".to_vec())]
+        );
+        assert_eq!(
+            collect_scan(&mr, Bound::Included(&b"a"[..]), Bound::Excluded(&b"e"[..]), true),
+            vec![(b"c".to_vec(), b"3".to_vec()), (b"a".to_vec(), b"1".to_vec())]
+        );
+        // Inverted range yields empty in both directions.
+        assert!(collect_scan(&mr, Bound::Included(&b"d"[..]), Bound::Included(&b"b"[..]), false).is_empty());
+        assert!(collect_scan(&mr, Bound::Included(&b"d"[..]), Bound::Included(&b"b"[..]), true).is_empty());
+
+        let broke = mr
+            .scan_with(sub, Bound::Unbounded, Bound::Unbounded, false, |k, _| {
+                if k == b"c" {
+                    Ok::<_, StorageError>(ControlFlow::Break(42usize))
+                } else {
+                    Ok(ControlFlow::Continue(()))
+                }
+            })
+            .unwrap();
+        assert_eq!(broke, Some(42));
+        let broke_rev = mr
+            .scan_with(sub, Bound::Unbounded, Bound::Unbounded, true, |k, _| {
+                if k == b"c" {
+                    Ok::<_, StorageError>(ControlFlow::Break(99usize))
+                } else {
+                    Ok(ControlFlow::Continue(()))
+                }
+            })
+            .unwrap();
+        assert_eq!(broke_rev, Some(99));
+
+        // Integer-key `get_many_with` and reverse `scan_with` (where 0x0100 > 0x00ff numerically even though LE byte [0x00, 0x01] < [0xff, 0x00]).
+        mr.map.clear();
+        mr.int_key = true;
+        let k_lo = 255u64.to_ne_bytes();
+        let k_hi = 256u64.to_ne_bytes();
+        let k_top = 512u64.to_ne_bytes();
+        mr.map.insert(k_lo.to_vec(), b"255".to_vec());
+        mr.map.insert(k_hi.to_vec(), b"256".to_vec());
+        mr.map.insert(k_top.to_vec(), b"512".to_vec());
+        let mut igot = Vec::new();
+        mr.get_many_with::<_, StorageError>(sub, &[k_lo, k_lo, k_hi], |i, v| {
+            igot.push((i, v.unwrap().to_vec()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(igot, vec![(0, b"255".to_vec()), (1, b"255".to_vec()), (2, b"256".to_vec())]);
+        assert!(matches!(
+            mr.get_many_with::<_, StorageError>(sub, &[k_hi, k_lo], |_, _| Ok(())),
+            Err(StorageError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            mr.get_many_with::<_, StorageError>(sub, &[&b"short"[..]], |_, _| Ok(())),
+            Err(StorageError::BadValSize { len: 5 })
+        ));
+        assert_eq!(
+            collect_scan(&mr, Bound::Included(&k_lo[..]), Bound::Included(&k_hi[..]), true),
+            vec![(k_hi.to_vec(), b"256".to_vec()), (k_lo.to_vec(), b"255".to_vec())]
+        );
+        assert_eq!(
+            collect_scan(&mr, Bound::Excluded(&k_lo[..]), Bound::Excluded(&k_top[..]), false),
+            vec![(k_hi.to_vec(), b"256".to_vec())]
+        );
+        assert_eq!(
+            collect_scan(&mr, Bound::Excluded(&k_lo[..]), Bound::Excluded(&k_top[..]), true),
+            vec![(k_hi.to_vec(), b"256".to_vec())]
+        );
+        assert_eq!(
+            collect_scan(&mr, Bound::Excluded(&k_lo[..]), Bound::Excluded(&k_hi[..]), true),
+            Vec::<(Vec<u8>, Vec<u8>)>::new()
+        );
+        mr.map.insert(b"bad".to_vec(), b"x".to_vec());
+        assert!(matches!(
+            mr.scan_with::<(), StorageError>(sub, Bound::Included(&k_lo[..]), Bound::Unbounded, true, |_, _| {
+                Ok(ControlFlow::Continue(()))
+            }),
+            Err(StorageError::Corrupted(_))
+        ));
     }
 }

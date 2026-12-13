@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, VecDeque};
-use std::ops::Bound;
+use std::ops::{Bound, ControlFlow};
 use std::sync::Arc;
 
 use elmdb_storage::locks::sync::{AtomicU32, Ordering as AtomicOrdering, PlainMutex as Mutex};
@@ -359,6 +359,118 @@ fn read_get<'a>(snap: &'a KvSnapshot, db: SubDbHandle, key: &[u8]) -> Result<Opt
     Ok(sub.entries.get(&parsed).map(|v| Cow::Borrowed(v.as_slice())))
 }
 
+fn read_get_with<R, E>(
+    snap: &KvSnapshot,
+    db: SubDbHandle,
+    key: &[u8],
+    f: impl FnOnce(&[u8]) -> Result<R, E>,
+) -> Result<Option<R>, E>
+where
+    E: From<StorageError>,
+{
+    let sub = snap.dbs.get(&db).ok_or_else(|| E::from(StorageError::InvalidSubDb { handle: db.raw() }))?;
+    let parsed = SimKey::from_slice(sub.flags, key).map_err(E::from)?;
+    match sub.entries.get(&parsed) {
+        Some(v) => f(v.as_slice()).map(Some),
+        None => Ok(None),
+    }
+}
+
+fn read_get_many_with<K, E>(
+    snap: &KvSnapshot,
+    db: SubDbHandle,
+    keys: &[K],
+    mut each: impl FnMut(usize, Option<&[u8]>) -> Result<(), E>,
+) -> Result<(), E>
+where
+    K: AsRef<[u8]>,
+    E: From<StorageError>,
+{
+    let sub = snap.dbs.get(&db).ok_or_else(|| E::from(StorageError::InvalidSubDb { handle: db.raw() }))?;
+    let mut parsed = Vec::with_capacity(keys.len());
+    for k in keys {
+        let sk = SimKey::from_slice(sub.flags, k.as_ref()).map_err(E::from)?;
+        if let Some(prev) = parsed.last()
+            && sk < *prev
+        {
+            return Err(E::from(StorageError::InvalidArgument(
+                "get_many_with keys must be sorted in ascending sub-DB order".to_owned(),
+            )));
+        }
+        parsed.push(sk);
+    }
+    for (idx, sk) in parsed.iter().enumerate() {
+        match sub.entries.get(sk) {
+            Some(v) => each(idx, Some(v.as_slice()))?,
+            None => each(idx, None)?,
+        }
+    }
+    Ok(())
+}
+
+fn parse_sim_bound(flags: DbFlags, bound: Bound<&[u8]>) -> Result<Bound<SimKey>, StorageError> {
+    Ok(match bound {
+        Bound::Unbounded => Bound::Unbounded,
+        Bound::Included(b) => {
+            if flags.integer_key {
+                Bound::Included(SimKey::from_slice(flags, b)?)
+            } else {
+                Bound::Included(SimKey::Bytes(b.to_vec()))
+            }
+        }
+        Bound::Excluded(b) => {
+            if flags.integer_key {
+                Bound::Excluded(SimKey::from_slice(flags, b)?)
+            } else {
+                Bound::Excluded(SimKey::Bytes(b.to_vec()))
+            }
+        }
+    })
+}
+
+fn sim_range_is_empty(start: &Bound<SimKey>, end: &Bound<SimKey>) -> bool {
+    match (start, end) {
+        (Bound::Unbounded, _) | (_, Bound::Unbounded) => false,
+        (Bound::Included(lo), Bound::Included(hi)) => lo > hi,
+        (Bound::Included(lo), Bound::Excluded(hi))
+        | (Bound::Excluded(lo), Bound::Included(hi))
+        | (Bound::Excluded(lo), Bound::Excluded(hi)) => lo >= hi,
+    }
+}
+
+fn read_scan_with<B, E>(
+    snap: &KvSnapshot,
+    db: SubDbHandle,
+    start: Bound<&[u8]>,
+    end: Bound<&[u8]>,
+    reverse: bool,
+    mut each: impl FnMut(&[u8], &[u8]) -> Result<ControlFlow<B>, E>,
+) -> Result<Option<B>, E>
+where
+    E: From<StorageError>,
+{
+    let sub = snap.dbs.get(&db).ok_or_else(|| E::from(StorageError::InvalidSubDb { handle: db.raw() }))?;
+    let lo = parse_sim_bound(sub.flags, start).map_err(E::from)?;
+    let hi = parse_sim_bound(sub.flags, end).map_err(E::from)?;
+    if sim_range_is_empty(&lo, &hi) {
+        return Ok(None);
+    }
+    if !reverse {
+        for (k, v) in sub.entries.range((lo, hi)) {
+            if let ControlFlow::Break(b) = each(k.as_bytes(), v.as_slice())? {
+                return Ok(Some(b));
+            }
+        }
+    } else {
+        for (k, v) in sub.entries.range((lo, hi)).rev() {
+            if let ControlFlow::Break(b) = each(k.as_bytes(), v.as_slice())? {
+                return Ok(Some(b));
+            }
+        }
+    }
+    Ok(None)
+}
+
 fn read_cursor<'a>(snap: &'a KvSnapshot, db: SubDbHandle) -> Result<SimCursor<'a>, StorageError> {
     let sub = snap.dbs.get(&db).ok_or(StorageError::InvalidSubDb { handle: db.raw() })?;
     Ok(SimCursor { db: sub, pos: CursorPos::Unpositioned })
@@ -394,6 +506,40 @@ impl KvRead for SimRoTxn {
 
     fn get(&self, db: SubDbHandle, key: &[u8]) -> Result<Option<KvBytes<'_>>, StorageError> {
         read_get(&self.snapshot, db, key)
+    }
+
+    fn get_with<R, E>(&self, db: SubDbHandle, key: &[u8], f: impl FnOnce(&[u8]) -> Result<R, E>) -> Result<Option<R>, E>
+    where
+        E: From<StorageError>,
+    {
+        read_get_with(&self.snapshot, db, key, f)
+    }
+
+    fn get_many_with<K, E>(
+        &self,
+        db: SubDbHandle,
+        keys: &[K],
+        each: impl FnMut(usize, Option<&[u8]>) -> Result<(), E>,
+    ) -> Result<(), E>
+    where
+        K: AsRef<[u8]>,
+        E: From<StorageError>,
+    {
+        read_get_many_with(&self.snapshot, db, keys, each)
+    }
+
+    fn scan_with<B, E>(
+        &self,
+        db: SubDbHandle,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        reverse: bool,
+        each: impl FnMut(&[u8], &[u8]) -> Result<ControlFlow<B>, E>,
+    ) -> Result<Option<B>, E>
+    where
+        E: From<StorageError>,
+    {
+        read_scan_with(&self.snapshot, db, start, end, reverse, each)
     }
 
     fn cursor(&self, db: SubDbHandle) -> Result<Self::Cursor<'_>, StorageError> {
@@ -445,6 +591,40 @@ impl KvRead for SimRwTxn {
 
     fn get(&self, db: SubDbHandle, key: &[u8]) -> Result<Option<KvBytes<'_>>, StorageError> {
         read_get(self.top(), db, key)
+    }
+
+    fn get_with<R, E>(&self, db: SubDbHandle, key: &[u8], f: impl FnOnce(&[u8]) -> Result<R, E>) -> Result<Option<R>, E>
+    where
+        E: From<StorageError>,
+    {
+        read_get_with(self.top(), db, key, f)
+    }
+
+    fn get_many_with<K, E>(
+        &self,
+        db: SubDbHandle,
+        keys: &[K],
+        each: impl FnMut(usize, Option<&[u8]>) -> Result<(), E>,
+    ) -> Result<(), E>
+    where
+        K: AsRef<[u8]>,
+        E: From<StorageError>,
+    {
+        read_get_many_with(self.top(), db, keys, each)
+    }
+
+    fn scan_with<B, E>(
+        &self,
+        db: SubDbHandle,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        reverse: bool,
+        each: impl FnMut(&[u8], &[u8]) -> Result<ControlFlow<B>, E>,
+    ) -> Result<Option<B>, E>
+    where
+        E: From<StorageError>,
+    {
+        read_scan_with(self.top(), db, start, end, reverse, each)
     }
 
     fn cursor(&self, db: SubDbHandle) -> Result<Self::Cursor<'_>, StorageError> {
@@ -1076,5 +1256,131 @@ mod tests {
             .expect("crash_power_loss must clamp journal_evicted_through to disk_txnid");
         assert_eq!(post_crash.len(), 1);
         assert_eq!(post_crash[0].txnid, 3);
+    }
+
+    #[test]
+    fn sim_borrowed_reads_get_with_get_many_with_and_scan_with() {
+        let store = SimKvStore::default();
+        let (h_bytes, h_int) = {
+            let mut rw = store.begin_write().unwrap();
+            let hb = rw.open_subdb("bytes", DbFlags::DEFAULT).unwrap();
+            let hi = rw.open_subdb("ints", DbFlags::INTEGER_KEY).unwrap();
+            for (k, v) in [(&b"a"[..], &b"1"[..]), (&b"c"[..], &b"3"[..]), (&b"e"[..], &b"5"[..])] {
+                rw.put(hb, k, v).unwrap();
+            }
+            for (k, v) in [(255u64, &b"255"[..]), (256u64, &b"256"[..]), (512u64, &b"512"[..])] {
+                rw.put(hi, &k.to_ne_bytes(), v).unwrap();
+            }
+            // Verify RYOW on `SimRwTxn` before commit.
+            assert_eq!(rw.get_with::<_, StorageError>(hb, b"c", |v| Ok(v.to_vec())).unwrap(), Some(b"3".to_vec()));
+            let mut rw_many = Vec::new();
+            rw.get_many_with::<_, StorageError>(
+                hi,
+                &[100u64.to_ne_bytes(), 255u64.to_ne_bytes(), 255u64.to_ne_bytes(), 256u64.to_ne_bytes()],
+                |idx, v| {
+                    rw_many.push((idx, v.map(<[u8]>::to_vec)));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                rw_many,
+                vec![(0, None), (1, Some(b"255".to_vec())), (2, Some(b"255".to_vec())), (3, Some(b"256".to_vec()))]
+            );
+            let mut rw_rev = Vec::new();
+            let _: Option<()> = rw
+                .scan_with(
+                    hi,
+                    Bound::Included(&255u64.to_ne_bytes()[..]),
+                    Bound::Excluded(&512u64.to_ne_bytes()[..]),
+                    true,
+                    |k, v| {
+                        let n = u64::from_ne_bytes(k.try_into().unwrap());
+                        rw_rev.push((n, v.to_vec()));
+                        Ok::<_, StorageError>(ControlFlow::Continue(()))
+                    },
+                )
+                .unwrap();
+            assert_eq!(rw_rev, vec![(256, b"256".to_vec()), (255, b"255".to_vec())]);
+            rw.commit().unwrap();
+            (hb, hi)
+        };
+
+        let ro = store.begin_read().unwrap();
+        assert_eq!(ro.get_with::<_, StorageError>(h_bytes, b"a", |v| Ok(v.to_vec())).unwrap(), Some(b"1".to_vec()));
+        assert_eq!(ro.get_with::<_, StorageError>(h_bytes, b"z", |v| Ok(v.to_vec())).unwrap(), None);
+
+        // Out-of-order `get_many_with` rejects before invoking closure on both byte and INTEGER_KEY trees.
+        let mut called = 0usize;
+        assert!(matches!(
+            ro.get_many_with::<_, StorageError>(h_bytes, &[&b"e"[..], &b"a"[..]], |_, _| {
+                called += 1;
+                Ok(())
+            }),
+            Err(StorageError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            ro.get_many_with::<_, StorageError>(h_int, &[256u64.to_ne_bytes(), 255u64.to_ne_bytes()], |_, _| {
+                called += 1;
+                Ok(())
+            }),
+            Err(StorageError::InvalidArgument(_))
+        ));
+        assert_eq!(called, 0);
+
+        // Singleton inclusive range `[c, c]` returns 1 row (kills `lo > hi` -> `lo >= hi` in `sim_range_is_empty`).
+        let mut single = Vec::new();
+        let _: Option<()> = ro
+            .scan_with(h_bytes, Bound::Included(&b"c"[..]), Bound::Included(&b"c"[..]), false, |k, v| {
+                single.push((k.to_vec(), v.to_vec()));
+                Ok::<_, StorageError>(ControlFlow::Continue(()))
+            })
+            .unwrap();
+        assert_eq!(single, vec![(b"c".to_vec(), b"3".to_vec())]);
+
+        // Empty / inverted ranges (both `lo == hi` and `lo > hi`) never panic `BTreeMap::range`.
+        for (lo, hi) in [
+            (Bound::Included(&b"e"[..]), Bound::Included(&b"a"[..])),
+            (Bound::Excluded(&b"e"[..]), Bound::Excluded(&b"a"[..])),
+            (Bound::Included(&b"e"[..]), Bound::Excluded(&b"a"[..])),
+            (Bound::Excluded(&b"e"[..]), Bound::Included(&b"a"[..])),
+            (Bound::Excluded(&b"c"[..]), Bound::Excluded(&b"c"[..])),
+            (Bound::Included(&b"c"[..]), Bound::Excluded(&b"c"[..])),
+            (Bound::Excluded(&b"c"[..]), Bound::Included(&b"c"[..])),
+            (Bound::Included(&b""[..]), Bound::Excluded(&b"a"[..])),
+        ] {
+            for rev in [false, true] {
+                let mut rows = 0usize;
+                let _: Option<()> = ro
+                    .scan_with(h_bytes, lo, hi, rev, |_, _| {
+                        rows += 1;
+                        Ok::<_, StorageError>(ControlFlow::Continue(()))
+                    })
+                    .unwrap();
+                assert_eq!(rows, 0);
+            }
+        }
+
+        // Early `ControlFlow::Break` in forward & reverse `scan_with`.
+        let b1 = ro
+            .scan_with(h_bytes, Bound::Included(&b""[..]), Bound::Unbounded, false, |k, v| {
+                if k == b"c" {
+                    Ok::<_, StorageError>(ControlFlow::Break(v.to_vec()))
+                } else {
+                    Ok(ControlFlow::Continue(()))
+                }
+            })
+            .unwrap();
+        assert_eq!(b1, Some(b"3".to_vec()));
+        let b2 = ro
+            .scan_with(h_bytes, Bound::Unbounded, Bound::Unbounded, true, |k, v| {
+                if k == b"c" {
+                    Ok::<_, StorageError>(ControlFlow::Break(v.to_vec()))
+                } else {
+                    Ok(ControlFlow::Continue(()))
+                }
+            })
+            .unwrap();
+        assert_eq!(b2, Some(b"3".to_vec()));
     }
 }

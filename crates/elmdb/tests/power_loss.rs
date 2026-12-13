@@ -147,12 +147,13 @@ fn torn_journal_tail_recovers_cleanly_and_corrupt_header_fails_closed() {
     // 2. Inject non-zero torn bytes past the committed tail in the newest journal segment:
     //    reopen must recover cleanly to `model` with `restored.is_some()`.
     let seg = newest_journal_segment(dir.path());
-    let seg_len = std::fs::metadata(&seg).unwrap().len();
     {
+        let raw = std::fs::read(&seg).unwrap();
+        let tail = raw.iter().rposition(|&b| b != 0).map_or(4096, |i| i + 1) as u64;
+        let tear_off = tail + 64;
         let mut f = std::fs::OpenOptions::new().write(true).open(&seg).unwrap();
-        let tear_off = seg_len.saturating_sub(8192).max(4096);
         f.seek(SeekFrom::Start(tear_off)).unwrap();
-        f.write_all(&vec![0xAA; 8192]).unwrap();
+        f.write_all(&vec![0xAA; 4096]).unwrap();
         f.sync_all().unwrap();
     }
     let (recovered, report) = held_at(dir.path(), 4).unwrap();

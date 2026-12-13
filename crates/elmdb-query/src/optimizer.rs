@@ -921,6 +921,7 @@ fn compute_strategy<R: KvRead>(
             FilterExpr::IsNull(f) => Some((*f, &CanonicalValue::Null)),
             _ => None,
         })
+        && crate::exec::value_has_only_finite_floats(val)
         && !value::encode_compound_values(&[val]).is_cut
         && let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) = src.as_ref()
         && let Some(idx) = find_ready_value_index_with_meta(txn, dbs, meta, schema, *type_id, field)?

@@ -198,17 +198,25 @@ impl<'a, 's> ReadView<'a, 's> {
         let mut noop = elmdb_query::NoopReadRecorder;
         match self.txn {
             ReadViewTxn::Direct(ro) => {
-                let mut lookup_ext = |ext_id: &str| lookup_ext_id_in_txn(ro, &dbs, ext_id);
+                let pre = pre_resolve_source_ids_in_txn(ro, &dbs, &spec.source)?;
+                let (id_map_opt, seed_ext_ids) = match pre {
+                    Some((id_map, key_map)) => (Some(id_map), Some(key_map)),
+                    None => (None, None),
+                };
+                let mut lookup_ext = |ext_id: &str| {
+                    if let Some(ref id_map) = id_map_opt
+                        && let Some(&found) = id_map.get(ext_id)
+                    {
+                        return Ok(found);
+                    }
+                    lookup_ext_id_in_txn(ro, &dbs, ext_id)
+                };
                 let plan = compile_query_spec(self.schema, spec, &mut lookup_ext)?;
                 let out = self.db.query_engine.execute_in_txn(self.eng, ro, self.schema, &plan, budgets, &mut noop)?;
+                let mut prefetched =
+                    prefetch_unresolved_ext_ids_in_txn(ro, &dbs, &out.result, out.resolved_ext_ids, seed_ext_ids)?;
                 let explain = spec.explain.then_some(&out.explain);
-                let resolved_ext_ids = &out.resolved_ext_ids;
-                let mut lookup_key = |ek: EntityKey| {
-                    if let Some(ext_id) = resolved_ext_ids.get(&ek) {
-                        return Ok(Some(ext_id.clone()));
-                    }
-                    lookup_key_ext_id_in_txn(ro, &dbs, ek)
-                };
+                let mut lookup_key = |ek: EntityKey| Ok(prefetched.resolve(ek));
                 materialize_query_answer(
                     self.schema,
                     &plan,
@@ -219,17 +227,25 @@ impl<'a, 's> ReadView<'a, 's> {
                 )
             }
             ReadViewTxn::Active(tx) => {
-                let mut lookup_ext = |ext_id: &str| lookup_ext_id_in_txn(tx, &dbs, ext_id);
+                let pre = pre_resolve_source_ids_in_txn(tx, &dbs, &spec.source)?;
+                let (id_map_opt, seed_ext_ids) = match pre {
+                    Some((id_map, key_map)) => (Some(id_map), Some(key_map)),
+                    None => (None, None),
+                };
+                let mut lookup_ext = |ext_id: &str| {
+                    if let Some(ref id_map) = id_map_opt
+                        && let Some(&found) = id_map.get(ext_id)
+                    {
+                        return Ok(found);
+                    }
+                    lookup_ext_id_in_txn(tx, &dbs, ext_id)
+                };
                 let plan = compile_query_spec(self.schema, spec, &mut lookup_ext)?;
                 let out = self.db.query_engine.execute_in_txn(self.eng, tx, self.schema, &plan, budgets, &mut noop)?;
+                let mut prefetched =
+                    prefetch_unresolved_ext_ids_in_txn(tx, &dbs, &out.result, out.resolved_ext_ids, seed_ext_ids)?;
                 let explain = spec.explain.then_some(&out.explain);
-                let resolved_ext_ids = &out.resolved_ext_ids;
-                let mut lookup_key = |ek: EntityKey| {
-                    if let Some(ext_id) = resolved_ext_ids.get(&ek) {
-                        return Ok(Some(ext_id.clone()));
-                    }
-                    lookup_key_ext_id_in_txn(tx, &dbs, ek)
-                };
+                let mut lookup_key = |ek: EntityKey| Ok(prefetched.resolve(ek));
                 materialize_query_answer(
                     self.schema,
                     &plan,
@@ -252,17 +268,25 @@ impl<'a, 's> ReadView<'a, 's> {
         let mut noop = elmdb_query::NoopReadRecorder;
         match self.txn {
             ReadViewTxn::Direct(ro) => {
-                let mut lookup_ext = |ext_id: &str| lookup_ext_id_in_txn(ro, &dbs, ext_id);
+                let pre = pre_resolve_source_ids_in_txn(ro, &dbs, &spec.spec.source)?;
+                let (id_map_opt, seed_ext_ids) = match pre {
+                    Some((id_map, key_map)) => (Some(id_map), Some(key_map)),
+                    None => (None, None),
+                };
+                let mut lookup_ext = |ext_id: &str| {
+                    if let Some(ref id_map) = id_map_opt
+                        && let Some(&found) = id_map.get(ext_id)
+                    {
+                        return Ok(found);
+                    }
+                    lookup_ext_id_in_txn(ro, &dbs, ext_id)
+                };
                 let plan = compile_query_spec_canonical(self.schema, spec, &mut lookup_ext)?;
                 let out = self.db.query_engine.execute_in_txn(self.eng, ro, self.schema, &plan, budgets, &mut noop)?;
+                let mut prefetched =
+                    prefetch_unresolved_ext_ids_in_txn(ro, &dbs, &out.result, out.resolved_ext_ids, seed_ext_ids)?;
                 let explain = spec.spec.explain.then_some(&out.explain);
-                let resolved_ext_ids = &out.resolved_ext_ids;
-                let mut lookup_key = |ek: EntityKey| {
-                    if let Some(ext_id) = resolved_ext_ids.get(&ek) {
-                        return Ok(Some(ext_id.clone()));
-                    }
-                    lookup_key_ext_id_in_txn(ro, &dbs, ek)
-                };
+                let mut lookup_key = |ek: EntityKey| Ok(prefetched.resolve(ek));
                 materialize_query_answer_canonical(
                     self.schema,
                     &plan,
@@ -273,17 +297,25 @@ impl<'a, 's> ReadView<'a, 's> {
                 )
             }
             ReadViewTxn::Active(tx) => {
-                let mut lookup_ext = |ext_id: &str| lookup_ext_id_in_txn(tx, &dbs, ext_id);
+                let pre = pre_resolve_source_ids_in_txn(tx, &dbs, &spec.spec.source)?;
+                let (id_map_opt, seed_ext_ids) = match pre {
+                    Some((id_map, key_map)) => (Some(id_map), Some(key_map)),
+                    None => (None, None),
+                };
+                let mut lookup_ext = |ext_id: &str| {
+                    if let Some(ref id_map) = id_map_opt
+                        && let Some(&found) = id_map.get(ext_id)
+                    {
+                        return Ok(found);
+                    }
+                    lookup_ext_id_in_txn(tx, &dbs, ext_id)
+                };
                 let plan = compile_query_spec_canonical(self.schema, spec, &mut lookup_ext)?;
                 let out = self.db.query_engine.execute_in_txn(self.eng, tx, self.schema, &plan, budgets, &mut noop)?;
+                let mut prefetched =
+                    prefetch_unresolved_ext_ids_in_txn(tx, &dbs, &out.result, out.resolved_ext_ids, seed_ext_ids)?;
                 let explain = spec.spec.explain.then_some(&out.explain);
-                let resolved_ext_ids = &out.resolved_ext_ids;
-                let mut lookup_key = |ek: EntityKey| {
-                    if let Some(ext_id) = resolved_ext_ids.get(&ek) {
-                        return Ok(Some(ext_id.clone()));
-                    }
-                    lookup_key_ext_id_in_txn(tx, &dbs, ek)
-                };
+                let mut lookup_key = |ek: EntityKey| Ok(prefetched.resolve(ek));
                 materialize_query_answer_canonical(
                     self.schema,
                     &plan,
@@ -555,16 +587,13 @@ pub(super) fn read_canonical_row_resolved_in_txn<R: KvRead>(
     let Some(stored) = read_stored_row(ro, schema, dbs, ek)? else {
         return Ok(None);
     };
-    let mut cache: FxHashMap<EntityKey, String> = FxHashMap::default();
-    let mut resolve_key = |k: EntityKey| -> Result<String> {
-        if let Some(cached) = cache.get(&k) {
-            return Ok(cached.clone());
-        }
-        let resolved = lookup_key_ext_id_in_txn(ro, dbs, k)?.unwrap_or_else(|| format!("__deleted:{}", k.0));
-        cache.insert(k, resolved.clone());
-        Ok(resolved)
-    };
-    Ok(Some(CanonicalRow::from_stored_resolved(&stored, &mut resolve_key)?))
+    // `read_stored_row` already resolves every `EntityRef` / `DanglingRef` in a single owned pass!
+    Ok(Some(CanonicalRow {
+        id: stored.id,
+        type_name: stored.type_name,
+        trashed: stored.trashed,
+        fields: stored.fields,
+    }))
 }
 
 pub(super) fn read_canonical_edges_resolved_in_txn<R: KvRead>(
@@ -577,11 +606,8 @@ pub(super) fn read_canonical_edges_resolved_in_txn<R: KvRead>(
     target_id: Option<&str>,
 ) -> Result<Vec<CanonicalRelationRow>> {
     let target_key = match target_id {
-        Some(tid) => match ro.get(dbs.ext_id, tid.as_bytes())? {
-            Some(bytes) => match <[u8; 8]>::try_from(bytes.as_ref()) {
-                Ok(arr) => Some(EntityKey(u64::from_le_bytes(arr))),
-                Err(_) => return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt ext_id entry")),
-            },
+        Some(tid) => match lookup_ext_id_in_txn(ro, dbs, tid)? {
+            Some(k) => Some(k),
             None => return Ok(Vec::new()),
         },
         None => None,
@@ -600,30 +626,36 @@ pub(super) fn read_canonical_edges_resolved_in_txn<R: KvRead>(
             raw.extend(in_edges);
         }
     }
-    let mut cache: FxHashMap<EntityKey, String> = FxHashMap::default();
+    let empty_resolved: FxHashMap<EntityKey, String> = FxHashMap::default();
+    let mut needed: Vec<EntityKey> = Vec::with_capacity(raw.len().saturating_mul(2));
+    for e in &raw {
+        needed.push(e.src);
+        needed.push(e.dst);
+        if let Some(info) = &e.info {
+            collect_value_entity_refs(info, &empty_resolved, &mut needed);
+        }
+    }
+    needed.sort_unstable();
+    needed.dedup();
+    let mut cache: FxHashMap<EntityKey, String> = FxHashMap::with_capacity_and_hasher(needed.len(), Default::default());
+    if !needed.is_empty() {
+        let ne_keys: Vec<[u8; 8]> = needed.iter().map(|ek| ek.to_ne_bytes()).collect();
+        ro.get_many_with(dbs.entities, &ne_keys, |idx, opt_raw| -> Result<()> {
+            let ek = needed[idx];
+            let s = match opt_raw {
+                Some(raw_row) => decode_row_header_ref(raw_row)?.0.ext_id.to_owned(),
+                None => format!("__deleted:{}", ek.0),
+            };
+            cache.insert(ek, s);
+            Ok(())
+        })?;
+    }
     let mut out = Vec::with_capacity(raw.len());
     for e in &raw {
-        let src_id = if let Some(s) = cache.get(&e.src) {
-            s.clone()
-        } else {
-            let s = lookup_key_ext_id_in_txn(ro, dbs, e.src)?.unwrap_or_else(|| format!("__deleted:{}", e.src.0));
-            cache.insert(e.src, s.clone());
-            s
-        };
-        let dst_id = if let Some(s) = cache.get(&e.dst) {
-            s.clone()
-        } else {
-            let s = lookup_key_ext_id_in_txn(ro, dbs, e.dst)?.unwrap_or_else(|| format!("__deleted:{}", e.dst.0));
-            cache.insert(e.dst, s.clone());
-            s
-        };
+        let src_id = cache.get(&e.src).cloned().unwrap_or_else(|| format!("__deleted:{}", e.src.0));
+        let dst_id = cache.get(&e.dst).cloned().unwrap_or_else(|| format!("__deleted:{}", e.dst.0));
         let mut resolve_key = |k: EntityKey| -> Result<String> {
-            if let Some(cached) = cache.get(&k) {
-                return Ok(cached.clone());
-            }
-            let resolved = lookup_key_ext_id_in_txn(ro, dbs, k)?.unwrap_or_else(|| format!("__deleted:{}", k.0));
-            cache.insert(k, resolved.clone());
-            Ok(resolved)
+            Ok(cache.get(&k).cloned().unwrap_or_else(|| format!("__deleted:{}", k.0)))
         };
         out.push(CanonicalRelationRow::from_stored_resolved(e, src_id, dst_id, &mut resolve_key)?);
     }

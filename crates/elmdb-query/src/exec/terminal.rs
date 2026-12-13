@@ -130,32 +130,66 @@ pub(super) fn materialize_hits<R: KvRead>(
         let mut loaded_rows: FxHashMap<EntityKey, PackedRow> = FxHashMap::default();
         loaded_rows.reserve(sorted_keys.len());
         let mut chunk_temp_bytes: usize = 0;
+        let mut uncached_eks: Vec<EntityKey> = Vec::with_capacity(sorted_keys.len());
+        let mut blob_reqs: Vec<([u8; 10], EntityKey, FieldId, usize)> = Vec::new();
+
         for ek in sorted_keys {
             ctx.check_cancel()?;
-            let row_opt = if let Some(raw) = ctx.raw_row_cache.get(&ek) {
-                Some(decode_row_projected(
-                    raw,
-                    |fid| needed_mask.contains(fid),
-                    |fid| Ok(ctx.txn.get(ctx.dbs.blobs, &blob_key(ek, fid))?.map(std::borrow::Cow::into_owned)),
-                )?)
-            } else if let Some(raw) = ctx.txn.get(ctx.dbs.entities, &ek.to_ne_bytes())? {
-                ctx.explain.rows_scanned += 1;
-                Some(decode_row_projected(
-                    &raw,
-                    |fid| needed_mask.contains(fid),
-                    |fid| Ok(ctx.txn.get(ctx.dbs.blobs, &blob_key(ek, fid))?.map(std::borrow::Cow::into_owned)),
-                )?)
-            } else {
-                None
-            };
-            if let Some(row) = row_opt {
-                let decoded_bytes = 64
-                    + row.header.ext_id.len()
-                    + row.fields.values().map(|v| 16 + estimate_value_bytes(v)).sum::<usize>();
-                ctx.charge_heap(decoded_bytes)?;
-                chunk_temp_bytes = chunk_temp_bytes.saturating_add(decoded_bytes);
+            if let Some(raw) = ctx.raw_row_cache.get(&ek) {
+                let row_ref = PackedRowRef::parse(raw)?;
+                let (row, _, spilled_fields) =
+                    row_ref.decode_inline_and_plan_blobs(false, false, |fid| needed_mask.contains(fid))?;
+                for (fid, exp_len) in spilled_fields {
+                    blob_reqs.push((blob_key(ek, fid), ek, fid, exp_len));
+                }
                 loaded_rows.insert(ek, row);
+            } else {
+                uncached_eks.push(ek);
             }
+        }
+
+        if !uncached_eks.is_empty() {
+            ctx.check_cancel()?;
+            let ne_keys: Vec<[u8; 8]> = uncached_eks.iter().map(|ek| ek.to_ne_bytes()).collect();
+            let mut scanned_delta = 0u64;
+            ctx.txn.get_many_with(ctx.dbs.entities, &ne_keys, |idx, opt_raw| -> Result<()> {
+                if let Some(raw) = opt_raw {
+                    let ek = uncached_eks[idx];
+                    scanned_delta += 1;
+                    let row_ref = PackedRowRef::parse(raw)?;
+                    let (row, _, spilled_fields) =
+                        row_ref.decode_inline_and_plan_blobs(false, false, |fid| needed_mask.contains(fid))?;
+                    for (fid, exp_len) in spilled_fields {
+                        blob_reqs.push((blob_key(ek, fid), ek, fid, exp_len));
+                    }
+                    loaded_rows.insert(ek, row);
+                }
+                Ok(())
+            })?;
+            ctx.explain.rows_scanned += scanned_delta;
+        }
+
+        if !blob_reqs.is_empty() {
+            blob_reqs.sort_unstable_by_key(|a| a.0);
+            let bkeys: Vec<[u8; 10]> = blob_reqs.iter().map(|&(bk, _, _, _)| bk).collect();
+            ctx.txn.get_many_with(ctx.dbs.blobs, &bkeys, |bidx, opt_braw| -> Result<()> {
+                let (_, ek, fid, exp_len) = blob_reqs[bidx];
+                let braw = opt_braw.ok_or_else(|| {
+                    ElmdbError::new(ErrorCode::Corrupted, format!("missing spilled blob for field {fid:?}"))
+                })?;
+                let cv = decode_spilled_blob_value(exp_len, braw)?;
+                if let Some(row) = loaded_rows.get_mut(&ek) {
+                    row.fields.insert(fid, cv);
+                }
+                Ok(())
+            })?;
+        }
+
+        for row in loaded_rows.values() {
+            let decoded_bytes =
+                64 + row.header.ext_id.len() + row.fields.values().map(|v| 16 + estimate_value_bytes(v)).sum::<usize>();
+            ctx.charge_heap(decoded_bytes)?;
+            chunk_temp_bytes = chunk_temp_bytes.saturating_add(decoded_bytes);
         }
 
         for &(ek, score) in chunk {
@@ -267,40 +301,15 @@ pub(super) fn eval_terminal<R: KvRead>(
             Ok(QueryResult::Exists(found))
         }
         TerminalSpec::Count => {
-            // Covering compound `Value` index count pushdown (zero bucket or row reads!).
+            // Pure single-index `Value` count pushdown (O(log N) via `count_in`; 0 row or posting scans!).
             if !ctx.force_unoptimized
                 && let LogicalNode::Filter { input: src, expr } = input
                 && let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) = src.as_ref()
+                && let Some(count) = try_eval_indexed_count(ctx, *type_id, expr)?
             {
-                let mut conjuncts = Vec::new();
-                flatten_and(expr, &mut conjuncts);
-                if let Some(m) = ctx.find_best_compound_value_index(*type_id, &conjuncts, None)?
-                    && m.covers_all_conjuncts_exact(conjuncts.len())
-                    && let Some(db) = ctx.open_index_ro(m.index_id)?
-                {
-                    let count = match m.byte_range {
-                        None => {
-                            ctx.recorder.record_subdb_range(m.index_id, value::RANGE_MAIN.0, value::RANGE_MAIN.1);
-                            0
-                        }
-                        Some((ref start_inc, ref end_exc)) => {
-                            if m.index_fields.len() == 1 && m.eq_conjuncts.len() == 1 && m.trailing_conjunct.is_none() {
-                                let val = match &conjuncts[m.eq_conjuncts[0]] {
-                                    FilterExpr::Eq(_, v) => v,
-                                    FilterExpr::IsNull(_) => &CanonicalValue::Null,
-                                    _ => unreachable!("eq_conjuncts only binds Eq or IsNull"),
-                                };
-                                ctx.recorder.record_indexed_eq(m.index_id, hash_canonical_value(val));
-                            } else {
-                                ctx.recorder.record_subdb_range(m.index_id, start_inc, end_exc);
-                            }
-                            value::count_range_headers(ctx.txn, db, start_inc, end_exc)?
-                        }
-                    };
-                    ctx.explain.count_pushdown = true;
-                    ctx.explain.rows_returned = 1;
-                    return Ok(QueryResult::Count(count));
-                }
+                ctx.explain.count_pushdown = true;
+                ctx.explain.rows_returned = 1;
+                return Ok(QueryResult::Count(count));
             }
             let mut stream = eval_stream(ctx, input, None)?;
             let mut batch = KeyBatch::default();
@@ -355,36 +364,114 @@ pub(super) fn eval_terminal<R: KvRead>(
             let mut sorted_fetch: Vec<EntityKey> = Vec::with_capacity(BATCH_SIZE);
             while stream.next_batch(ctx, BATCH_SIZE as u16, &mut batch)? {
                 let n = batch.len as usize;
-                // Sorted, deduplicated primary-row fetch per batch (in ascending EntityKey order,
-                // eliminating redundant fetches and ready for hardwood batched sorted descent).
+                let last_ek = batch.keys[n - 1];
+                let unproj_cursor_fid =
+                    cursor_order_field.filter(|of| fields.as_ref().is_some_and(|fm| !fm.contains(*of)));
+
+                // Sorted, deduplicated primary-row hydration per batch via `get_many_with`
+                // (`0` raw-row `Vec<u8>` copies, plus at most 1 sorted `get_many_with` on `dbs.blobs`).
                 sorted_fetch.clear();
+                let mut use_counts: FxHashMap<EntityKey, usize> =
+                    FxHashMap::with_capacity_and_hasher(n, Default::default());
                 for i in 0..n {
                     let ek = batch.keys[i];
+                    *use_counts.entry(ek).or_insert(0) += 1;
                     if !ctx.row_cache.contains_key(&ek) && !ctx.raw_row_cache.contains_key(&ek) {
                         sorted_fetch.push(ek);
                     }
                 }
                 sorted_fetch.sort_unstable();
                 sorted_fetch.dedup();
-                let mut batch_raw: FxHashMap<EntityKey, KvBytes<'_>> =
-                    FxHashMap::with_capacity_and_hasher(sorted_fetch.len(), Default::default());
-                let mut batch_raw_bytes: usize = 0;
-                for &ek in &sorted_fetch {
+
+                let mut batch_decoded: FxHashMap<EntityKey, (PackedRow, usize, usize)> =
+                    FxHashMap::with_capacity_and_hasher(n, Default::default());
+                let mut blob_reqs: Vec<([u8; 10], EntityKey, FieldId, usize)> = Vec::new();
+
+                // 1. Decode any keys buffered in `ctx.raw_row_cache` (releasing raw bytes first).
+                for i in 0..n {
+                    let ek = batch.keys[i];
+                    if let Some(raw) = ctx.take_raw_row(ek) {
+                        let extra_cursor = if ek == last_ek { unproj_cursor_fid } else { None };
+                        let row_ref = PackedRowRef::parse(&raw)?;
+                        let (row, need_spilled_extra, spilled_fields) = match fields.as_ref() {
+                            Some(fm) => row_ref.decode_inline_and_plan_blobs(false, false, |fid| {
+                                fm.contains(fid) || extra_cursor == Some(fid)
+                            })?,
+                            None => row_ref.decode_inline_and_plan_blobs(true, true, |_| true)?,
+                        };
+                        if need_spilled_extra {
+                            blob_reqs.push((blob_key(ek, EXTRA_BLOB_FIELD_ID), ek, EXTRA_BLOB_FIELD_ID, 0));
+                        }
+                        for (fid, exp_len) in spilled_fields {
+                            blob_reqs.push((blob_key(ek, fid), ek, fid, exp_len));
+                        }
+                        ctx.explain.rows_scanned += 1;
+                        let uses = use_counts.get(&ek).copied().unwrap_or(1);
+                        batch_decoded.insert(ek, (row, 0, uses));
+                    }
+                }
+
+                // 2. Sorted zero-copy `get_many_with` across all uncached `sorted_fetch` keys.
+                if !sorted_fetch.is_empty() {
                     ctx.check_cancel()?;
-                    if ctx.heap_used.saturating_add(batch_raw_bytes) >= ctx.budgets.max_heap_bytes {
-                        break;
-                    }
-                    if let Some(raw) = ctx.txn.get(ctx.dbs.entities, &ek.to_ne_bytes())? {
-                        batch_raw_bytes = batch_raw_bytes.saturating_add(raw.len().saturating_add(48));
-                        batch_raw.insert(ek, raw);
-                    }
+                    let ne_keys: Vec<[u8; 8]> = sorted_fetch.iter().map(|ek| ek.to_ne_bytes()).collect();
+                    let mut scanned_delta = 0u64;
+                    ctx.txn.get_many_with(ctx.dbs.entities, &ne_keys, |idx, opt_raw| -> Result<()> {
+                        if let Some(raw) = opt_raw {
+                            let ek = sorted_fetch[idx];
+                            let extra_cursor = if ek == last_ek { unproj_cursor_fid } else { None };
+                            let row_ref = PackedRowRef::parse(raw)?;
+                            let (row, need_spilled_extra, spilled_fields) = match fields.as_ref() {
+                                Some(fm) => row_ref.decode_inline_and_plan_blobs(false, false, |fid| {
+                                    fm.contains(fid) || extra_cursor == Some(fid)
+                                })?,
+                                None => row_ref.decode_inline_and_plan_blobs(true, true, |_| true)?,
+                            };
+                            if need_spilled_extra {
+                                blob_reqs.push((blob_key(ek, EXTRA_BLOB_FIELD_ID), ek, EXTRA_BLOB_FIELD_ID, 0));
+                            }
+                            for (fid, exp_len) in spilled_fields {
+                                blob_reqs.push((blob_key(ek, fid), ek, fid, exp_len));
+                            }
+                            scanned_delta += 1;
+                            let uses = use_counts.get(&ek).copied().unwrap_or(1);
+                            batch_decoded.insert(ek, (row, 0, uses));
+                        }
+                        Ok(())
+                    })?;
+                    ctx.explain.rows_scanned += scanned_delta;
+                }
+
+                // 3. Sorted zero-copy `get_many_with` across all spilled blobs for this 256-row batch.
+                if !blob_reqs.is_empty() {
+                    blob_reqs.sort_unstable_by_key(|a| a.0);
+                    let bkeys: Vec<[u8; 10]> = blob_reqs.iter().map(|&(bk, _, _, _)| bk).collect();
+                    ctx.txn.get_many_with(ctx.dbs.blobs, &bkeys, |bidx, opt_braw| -> Result<()> {
+                        let (_, ek, fid, exp_len) = blob_reqs[bidx];
+                        let braw = opt_braw.ok_or_else(|| {
+                            ElmdbError::new(ErrorCode::Corrupted, format!("missing spilled blob for field {fid:?}"))
+                        })?;
+                        if let Some((row, _, _)) = batch_decoded.get_mut(&ek) {
+                            if fid == EXTRA_BLOB_FIELD_ID {
+                                decode_spilled_extra_blob_into(braw, &mut row.extra)?;
+                            } else {
+                                let cv = decode_spilled_blob_value(exp_len, braw)?;
+                                row.fields.insert(fid, cv);
+                            }
+                        }
+                        Ok(())
+                    })?;
+                }
+
+                for (row, temp_b, _) in batch_decoded.values_mut() {
+                    let b = estimate_projected_row_bytes(&row.header.ext_id, &row.fields, &row.extra);
+                    ctx.charge_heap(b)?;
+                    *temp_b = b;
                 }
 
                 for i in 0..n {
                     let ek = batch.keys[i];
-                    let need_unprojected_cursor_field = cursor_order_field
-                        .filter(|of| fields.as_ref().is_some_and(|fm| !fm.contains(*of)))
-                        .filter(|_| i + 1 == n);
+                    let need_unprojected_cursor_field = unproj_cursor_fid.filter(|_| i + 1 == n);
                     let mut unprojected_cursor_val: Option<CanonicalValue> = None;
                     let row_opt = if let Some(cached) = ctx.row_cache.get(&ek) {
                         if let Some(of) = need_unprojected_cursor_field {
@@ -396,36 +483,26 @@ pub(super) fn eval_terminal<R: KvRead>(
                             cloned.fields.retain(|&fid, _| fm.contains(fid));
                         }
                         Some(cloned)
-                    } else if let Some(raw) = ctx.take_raw_row(ek) {
-                        let decoded = ctx.decode_row_from_raw(ek, &raw, fields.as_ref())?;
+                    } else if let Some((row, temp_b, uses)) = batch_decoded.get_mut(&ek) {
                         if let Some(of) = need_unprojected_cursor_field {
-                            let val = decode_single_field(&raw, of, |fid| {
-                                Ok(ctx.txn.get(ctx.dbs.blobs, &blob_key(ek, fid))?.map(std::borrow::Cow::into_owned))
-                            })?;
-                            unprojected_cursor_val = Some(val.unwrap_or(CanonicalValue::Null));
+                            unprojected_cursor_val = Some(row.fields.get(&of).cloned().unwrap_or(CanonicalValue::Null));
                         }
-                        ctx.explain.rows_scanned += 1;
-                        Some(decoded)
-                    } else if let Some(raw) = batch_raw.get(&ek) {
-                        let decoded = ctx.decode_row_from_raw(ek, raw, fields.as_ref())?;
-                        if let Some(of) = need_unprojected_cursor_field {
-                            let val = decode_single_field(raw, of, |fid| {
-                                Ok(ctx.txn.get(ctx.dbs.blobs, &blob_key(ek, fid))?.map(std::borrow::Cow::into_owned))
-                            })?;
-                            unprojected_cursor_val = Some(val.unwrap_or(CanonicalValue::Null));
+                        if *uses == 1 {
+                            let (mut owned, tb, _) = batch_decoded.remove(&ek).expect("present");
+                            ctx.heap_used = ctx.heap_used.saturating_sub(tb);
+                            if let Some(of) = unproj_cursor_fid {
+                                owned.fields.remove(&of);
+                            }
+                            Some(owned)
+                        } else {
+                            *uses -= 1;
+                            let mut cloned = row.clone();
+                            let _ = temp_b;
+                            if let Some(of) = unproj_cursor_fid {
+                                cloned.fields.remove(&of);
+                            }
+                            Some(cloned)
                         }
-                        ctx.explain.rows_scanned += 1;
-                        Some(decoded)
-                    } else if let Some(raw) = ctx.txn.get(ctx.dbs.entities, &ek.to_ne_bytes())? {
-                        let decoded = ctx.decode_row_from_raw(ek, &raw, fields.as_ref())?;
-                        if let Some(of) = need_unprojected_cursor_field {
-                            let val = decode_single_field(&raw, of, |fid| {
-                                Ok(ctx.txn.get(ctx.dbs.blobs, &blob_key(ek, fid))?.map(std::borrow::Cow::into_owned))
-                            })?;
-                            unprojected_cursor_val = Some(val.unwrap_or(CanonicalValue::Null));
-                        }
-                        ctx.explain.rows_scanned += 1;
-                        Some(decoded)
                     } else {
                         None
                     };
@@ -821,4 +898,230 @@ pub(super) fn eval_terminal<R: KvRead>(
             Ok(QueryResult::Degrees(out))
         }
     }
+}
+
+pub(crate) fn value_has_only_finite_floats(v: &CanonicalValue) -> bool {
+    match v {
+        CanonicalValue::Float(f) => f.is_finite(),
+        CanonicalValue::Array(xs) => xs.iter().all(value_has_only_finite_floats),
+        CanonicalValue::Object(map) => map.iter().all(|(_, val)| value_has_only_finite_floats(val)),
+        CanonicalValue::Null
+        | CanonicalValue::Bool(_)
+        | CanonicalValue::Int(_)
+        | CanonicalValue::Timestamp { .. }
+        | CanonicalValue::EntityRef(_)
+        | CanonicalValue::String(_)
+        | CanonicalValue::DanglingRef(_)
+        | CanonicalValue::Bytes(_) => true,
+    }
+}
+
+fn expr_has_only_finite_floats(expr: &FilterExpr) -> bool {
+    match expr {
+        FilterExpr::Eq(_, v) | FilterExpr::Ne(_, v) => value_has_only_finite_floats(v),
+        FilterExpr::In(_, vs) => vs.iter().all(value_has_only_finite_floats),
+        FilterExpr::Range { low, high, .. } => {
+            low.as_ref().is_none_or(|(v, _)| value_has_only_finite_floats(v))
+                && high.as_ref().is_none_or(|(v, _)| value_has_only_finite_floats(v))
+        }
+        FilterExpr::IsNull(_)
+        | FilterExpr::IsPresent(_)
+        | FilterExpr::StartsWith(_, _)
+        | FilterExpr::Contains(_, _)
+        | FilterExpr::Regex(_, _)
+        | FilterExpr::HasLink { .. } => true,
+        FilterExpr::And(xs) | FilterExpr::Or(xs) => xs.iter().all(expr_has_only_finite_floats),
+        FilterExpr::Not(inner) => expr_has_only_finite_floats(inner),
+    }
+}
+
+pub(super) fn merge_disjoint_intervals(mut intervals: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<(Vec<u8>, Vec<u8>)> {
+    intervals.retain(|(lo, hi)| lo < hi);
+    intervals.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut merged: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(intervals.len());
+    for (lo, hi) in intervals {
+        if let Some(last) = merged.last_mut()
+            && lo <= last.1
+        {
+            last.1 = std::cmp::max(std::mem::take(&mut last.1), hi);
+        } else {
+            merged.push((lo, hi));
+        }
+    }
+    merged
+}
+
+/// Evaluates `Of(T).where(expr).count()` in O(log N) via `KvRead::count_in` (`0` row reads, `0`
+/// posting scans) whenever a single ready `Value` index on `type_id` covers every conjunct of `expr`
+/// without hitting Stage D1's `240 B` `cut` sentinel (`Eq`, `IsNull`, `Range`, `StartsWith`, `In`,
+/// `IsPresent`, `Ne`, and compound `Eq` prefixes followed by any of those trailing predicates).
+fn try_eval_indexed_count<R: KvRead>(
+    ctx: &mut ExecCtx<'_, R>,
+    type_id: TypeId,
+    expr: &FilterExpr,
+) -> Result<Option<u64>> {
+    if !expr_has_only_finite_floats(expr) {
+        return Ok(None);
+    }
+    let mut conjuncts = Vec::new();
+    flatten_and(expr, &mut conjuncts);
+    if conjuncts.is_empty() {
+        return Ok(None);
+    }
+
+    // 1. Standard single/compound `Eq`, `IsNull`, `Range`, `StartsWith` match.
+    if let Some(m) = ctx.find_best_compound_value_index(type_id, &conjuncts, None)?
+        && m.covers_all_conjuncts_exact(conjuncts.len())
+        && let Some(db) = ctx.open_index_ro(m.index_id)?
+    {
+        let count = match m.byte_range {
+            None => {
+                ctx.recorder.record_subdb_range(m.index_id, value::RANGE_MAIN.0, value::RANGE_MAIN.1);
+                0
+            }
+            Some((ref start_inc, ref end_exc)) => {
+                if m.index_fields.len() == 1 && m.eq_conjuncts.len() == 1 && m.trailing_conjunct.is_none() {
+                    let val = match &conjuncts[m.eq_conjuncts[0]] {
+                        FilterExpr::Eq(_, v) => v,
+                        FilterExpr::IsNull(_) => &CanonicalValue::Null,
+                        _ => unreachable!("eq_conjuncts only binds Eq or IsNull"),
+                    };
+                    ctx.recorder.record_indexed_eq(m.index_id, hash_canonical_value(val));
+                } else {
+                    ctx.recorder.record_subdb_range(m.index_id, start_inc, end_exc);
+                }
+                value::count_range_headers(ctx.txn, db, start_inc, end_exc)?
+            }
+        };
+        return Ok(Some(count));
+    }
+
+    // 2. Contiguous equality prefix `fields[0..m]` + trailing `In`, `IsPresent`, or `Ne` on `fields[m]`.
+    struct BestCountMatch {
+        arity: usize,
+        index_id: IndexId,
+        intervals: Vec<(Vec<u8>, Vec<u8>)>,
+        watch_lo: Vec<u8>,
+        watch_hi: Vec<u8>,
+    }
+    let mut best_match: Option<BestCountMatch> = None;
+    for def in &ctx.schema.indexes {
+        if def.type_id != type_id {
+            continue;
+        }
+        let IndexKind::Value { fields, .. } = &def.kind else {
+            continue;
+        };
+        if !ctx.is_index_ready(def.id)? {
+            continue;
+        }
+
+        let mut eq_conjuncts: Vec<usize> = Vec::new();
+        let mut eq_vals: Vec<&CanonicalValue> = Vec::new();
+        for &col_fid in fields {
+            let found = conjuncts.iter().enumerate().find_map(|(ci, c)| {
+                if eq_conjuncts.contains(&ci) {
+                    return None;
+                }
+                match c {
+                    FilterExpr::Eq(f, v) if *f == col_fid => Some((ci, v)),
+                    FilterExpr::IsNull(f) if *f == col_fid => Some((ci, &CanonicalValue::Null)),
+                    _ => None,
+                }
+            });
+            if let Some((ci, v)) = found {
+                eq_conjuncts.push(ci);
+                eq_vals.push(v);
+            } else {
+                break;
+            }
+        }
+
+        let m = eq_conjuncts.len();
+        if m + 1 != conjuncts.len() || m == fields.len() {
+            continue;
+        }
+        let prefix_enc = value::encode_compound_values(&eq_vals);
+        if prefix_enc.is_cut {
+            continue;
+        }
+        let Some((rem_ci, rem_expr)) = conjuncts.iter().enumerate().find(|(ci, _)| !eq_conjuncts.contains(ci)) else {
+            continue;
+        };
+        let _ = rem_ci;
+        let trail_fid = fields[m];
+        let prefix = value::main_key_prefix(&prefix_enc.payload);
+        let prefix_end = value::next_main_prefix(&prefix);
+
+        let intervals_opt: Option<Vec<(Vec<u8>, Vec<u8>)>> = match rem_expr {
+            FilterExpr::IsPresent(f) if *f == trail_fid => {
+                let mut lo = prefix.clone();
+                lo.push(value::PART_NULL + 1);
+                Some(vec![(lo, prefix_end.clone())])
+            }
+            FilterExpr::Ne(f, target) if *f == trail_fid => {
+                let mut tuple = eq_vals.clone();
+                tuple.push(target);
+                let t_enc = value::encode_compound_values(&tuple);
+                if t_enc.is_cut {
+                    None
+                } else {
+                    let lo_v = value::main_key_prefix(&t_enc.payload);
+                    let hi_v = value::next_main_prefix(&lo_v);
+                    Some(merge_disjoint_intervals(vec![(prefix.clone(), lo_v), (hi_v, prefix_end.clone())]))
+                }
+            }
+            FilterExpr::In(f, vals) if *f == trail_fid => {
+                let mut raw_iv = Vec::with_capacity(vals.len());
+                let mut any_cut = false;
+                for v in vals {
+                    let mut tuple = eq_vals.clone();
+                    tuple.push(v);
+                    let t_enc = value::encode_compound_values(&tuple);
+                    if t_enc.is_cut {
+                        any_cut = true;
+                        break;
+                    }
+                    let lo_v = value::main_key_prefix(&t_enc.payload);
+                    let hi_v = value::next_main_prefix(&lo_v);
+                    raw_iv.push((lo_v, hi_v));
+                }
+                if any_cut { None } else { Some(merge_disjoint_intervals(raw_iv)) }
+            }
+            _ => None,
+        };
+
+        if let Some(intervals) = intervals_opt {
+            // Prefer exact-arity / narrower index on tie (`fields.len()` ascending).
+            let replace = match &best_match {
+                None => true,
+                // mutant-skip: replace < with <= in try_eval_indexed_count
+                // Equal-arity indexes over identical equality prefix + trailing column yield identical count and watch prefix.
+                Some(prev) => fields.len() < prev.arity,
+            };
+            if replace {
+                best_match = Some(BestCountMatch {
+                    arity: fields.len(),
+                    index_id: def.id,
+                    intervals,
+                    watch_lo: prefix,
+                    watch_hi: prefix_end,
+                });
+            }
+        }
+    }
+
+    let Some(BestCountMatch { index_id, intervals, watch_lo, watch_hi, .. }) = best_match else {
+        return Ok(None);
+    };
+    let Some(db) = ctx.open_index_ro(index_id)? else {
+        return Ok(None);
+    };
+    ctx.recorder.record_subdb_range(index_id, &watch_lo, &watch_hi);
+    let mut sum = 0u64;
+    for (lo, hi) in &intervals {
+        ctx.check_cancel()?;
+        sum = sum.saturating_add(value::count_range_headers(ctx.txn, db, lo, hi)?);
+    }
+    Ok(Some(sum))
 }

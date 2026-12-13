@@ -31,9 +31,20 @@ pub(super) fn estimate_conjunct_cost<R: KvRead>(
             if let Some(idx) = ctx.find_ready_value_index(type_id, *field)?
                 && let Some(db) = ctx.open_index_ro(idx.id)?
             {
-                let mut sum = 0u64;
+                let mut raw_iv = Vec::with_capacity(vals.len());
                 for v in vals {
-                    sum = sum.saturating_add(value::count_eq(ctx.txn, db, &[v])?);
+                    if !super::terminal::value_has_only_finite_floats(v) {
+                        continue;
+                    }
+                    let enc = value::encode_compound_values(&[v]);
+                    let lo = value::main_key_prefix(&enc.payload);
+                    let hi = value::next_main_prefix(&lo);
+                    raw_iv.push((lo, hi));
+                }
+                let merged = super::terminal::merge_disjoint_intervals(raw_iv);
+                let mut sum = 0u64;
+                for (lo, hi) in &merged {
+                    sum = sum.saturating_add(value::count_range_headers(ctx.txn, db, lo, hi)?);
                 }
                 return Ok(sum);
             }
@@ -57,8 +68,14 @@ pub(super) fn estimate_conjunct_cost<R: KvRead>(
                     },
                 ) {
                     value::CompoundBounds::Range { start_inc, end_exc, .. } => {
-                        let (seen, exact) = value::probe_range_cardinality(ctx.txn, db, &start_inc, &end_exc, 16)?;
-                        Ok(if exact { seen } else { seen.saturating_mul(8).max(256) })
+                        if let Some(cnt) =
+                            ctx.txn.count_in(db, Bound::Included(&start_inc), Bound::Excluded(&end_exc))?
+                        {
+                            Ok(cnt)
+                        } else {
+                            let (seen, exact) = value::probe_range_cardinality(ctx.txn, db, &start_inc, &end_exc, 16)?;
+                            Ok(if exact { seen } else { seen.saturating_mul(8).max(256) })
+                        }
                     }
                     value::CompoundBounds::Empty => Ok(0),
                 };
@@ -71,19 +88,54 @@ pub(super) fn estimate_conjunct_cost<R: KvRead>(
             {
                 return match value::compute_compound_bounds(&[], value::TrailingBound::StartsWith(prefix.as_str())) {
                     value::CompoundBounds::Range { start_inc, end_exc, .. } => {
-                        let (seen, exact) = value::probe_range_cardinality(ctx.txn, db, &start_inc, &end_exc, 16)?;
-                        Ok(if exact { seen } else { seen.saturating_mul(8).max(256) })
+                        if let Some(cnt) =
+                            ctx.txn.count_in(db, Bound::Included(&start_inc), Bound::Excluded(&end_exc))?
+                        {
+                            Ok(cnt)
+                        } else {
+                            let (seen, exact) = value::probe_range_cardinality(ctx.txn, db, &start_inc, &end_exc, 16)?;
+                            Ok(if exact { seen } else { seen.saturating_mul(8).max(256) })
+                        }
                     }
                     value::CompoundBounds::Empty => Ok(0),
                 };
             }
             Ok(u64::MAX / 3)
         }
+        FilterExpr::IsPresent(field) => {
+            if let Some(idx) = ctx.find_ready_value_index(type_id, *field)?
+                && let Some(db) = ctx.open_index_ro(idx.id)?
+            {
+                let lo = [value::TAG_MAIN, value::PART_NULL + 1];
+                let hi = [value::TAG_MAIN + 1];
+                if let Some(cnt) = ctx.txn.count_in(db, Bound::Included(&lo[..]), Bound::Excluded(&hi[..]))? {
+                    return Ok(cnt);
+                }
+            }
+            Ok(u64::MAX / 2)
+        }
+        FilterExpr::Ne(field, val) => {
+            if super::terminal::value_has_only_finite_floats(val)
+                && let Some(idx) = ctx.find_ready_value_index(type_id, *field)?
+                && let Some(db) = ctx.open_index_ro(idx.id)?
+            {
+                let enc = value::encode_compound_values(&[val]);
+                if !enc.is_cut {
+                    let lo_v = value::main_key_prefix(&enc.payload);
+                    let hi_v = value::next_main_prefix(&lo_v);
+                    if let (Some(c1), Some(c2)) = (
+                        ctx.txn.count_in(db, Bound::Included(value::RANGE_MAIN.0), Bound::Excluded(lo_v.as_slice()))?,
+                        ctx.txn.count_in(db, Bound::Included(hi_v.as_slice()), Bound::Excluded(value::RANGE_MAIN.1))?,
+                    ) {
+                        return Ok(c1.saturating_add(c2));
+                    }
+                }
+            }
+            Ok(u64::MAX / 2)
+        }
         FilterExpr::HasLink { target: Some(_), .. } => Ok(64),
         FilterExpr::Contains(_, _) | FilterExpr::Regex(_, _) => Ok(512),
         FilterExpr::Range { .. }
-        | FilterExpr::Ne(..)
-        | FilterExpr::IsPresent(..)
         | FilterExpr::HasLink { target: None, .. }
         | FilterExpr::And(..)
         | FilterExpr::Or(..)
@@ -204,7 +256,7 @@ pub(super) fn eval_filter<R: KvRead>(
                         }
                         ctx.charge_heap(n.saturating_mul(8))?;
                         for (ek, ext_id) in chunk.drain(..) {
-                            ctx.record_resolved_ext_id(ek, ext_id);
+                            ctx.record_resolved_ext_id(ek, ext_id)?;
                             acc.push(ek);
                         }
                     }
@@ -327,15 +379,21 @@ fn try_pushdown_eq_value<R: KvRead>(
     let keys = if is_single && !enc.is_cut {
         ctx.recorder.record_indexed_eq(idx.id, hash_canonical_value(val));
         if ctx.collect_ext_ids {
-            let pairs = value::lookup_eq_with_ext_ids(ctx.txn, db, &[val], is_covering)?;
+            let mut pairs_charge = 0usize;
+            let pairs = {
+                let mut budget = ScanBudget::new(&mut pairs_charge, ctx.remaining_heap(), ctx.budgets.cancel);
+                value::lookup_eq_with_ext_ids_budgeted(ctx.txn, db, &[val], is_covering, &mut budget)?
+            };
             let mut out = Vec::with_capacity(pairs.len());
             for (ek, ext_id) in pairs {
-                ctx.record_resolved_ext_id(ek, ext_id);
+                ctx.record_resolved_ext_id(ek, ext_id)?;
                 out.push(ek);
             }
             out
         } else {
-            value::lookup_eq(ctx.txn, db, &[val])?
+            let mut scan_charge = 0usize;
+            let mut budget = ScanBudget::new(&mut scan_charge, ctx.remaining_heap(), ctx.budgets.cancel);
+            value::lookup_eq_budgeted(ctx.txn, db, &[val], &mut budget)?
         }
     } else {
         match value::compute_compound_bounds(&[val], value::TrailingBound::None) {
@@ -347,23 +405,38 @@ fn try_pushdown_eq_value<R: KvRead>(
             }
         }
         if ctx.collect_ext_ids {
-            let pairs = value::scan_range_with_ext_ids(
+            let mut pairs_charge = 0usize;
+            let pairs = {
+                let mut budget = ScanBudget::new(&mut pairs_charge, ctx.remaining_heap(), ctx.budgets.cancel);
+                value::scan_range_with_ext_ids_budgeted(
+                    ctx.txn,
+                    db,
+                    Some((&[val], true)),
+                    Some((&[val], true)),
+                    false,
+                    None,
+                    is_covering,
+                    &mut budget,
+                )?
+            };
+            let mut out = Vec::with_capacity(pairs.len());
+            for (ek, ext_id) in pairs {
+                ctx.record_resolved_ext_id(ek, ext_id)?;
+                out.push(ek);
+            }
+            out
+        } else {
+            let mut scan_charge = 0usize;
+            let mut budget = ScanBudget::new(&mut scan_charge, ctx.remaining_heap(), ctx.budgets.cancel);
+            value::scan_range_budgeted(
                 ctx.txn,
                 db,
                 Some((&[val], true)),
                 Some((&[val], true)),
                 false,
                 None,
-                is_covering,
-            )?;
-            let mut out = Vec::with_capacity(pairs.len());
-            for (ek, ext_id) in pairs {
-                ctx.record_resolved_ext_id(ek, ext_id);
-                out.push(ek);
-            }
-            out
-        } else {
-            value::scan_range(ctx.txn, db, Some((&[val], true)), Some((&[val], true)), false, None)?
+                &mut budget,
+            )?
         }
     };
     let label = if is_null_label {
@@ -408,12 +481,19 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
                 if is_single && !enc.is_cut {
                     ctx.recorder.record_indexed_eq(idx.id, hash_canonical_value(v));
                     if ctx.collect_ext_ids {
-                        for (ek, ext_id) in value::lookup_eq_with_ext_ids(ctx.txn, db, &[v], is_covering)? {
-                            ctx.record_resolved_ext_id(ek, ext_id);
+                        let mut tmp_charge = keys.len().saturating_mul(8);
+                        let pairs = {
+                            let mut budget = ScanBudget::new(&mut tmp_charge, ctx.remaining_heap(), ctx.budgets.cancel);
+                            value::lookup_eq_with_ext_ids_budgeted(ctx.txn, db, &[v], is_covering, &mut budget)?
+                        };
+                        for (ek, ext_id) in pairs {
+                            ctx.record_resolved_ext_id(ek, ext_id)?;
                             keys.push(ek);
                         }
                     } else {
-                        keys.extend(value::lookup_eq(ctx.txn, db, &[v])?);
+                        let mut tmp_charge = keys.len().saturating_mul(8);
+                        let mut budget = ScanBudget::new(&mut tmp_charge, ctx.remaining_heap(), ctx.budgets.cancel);
+                        keys.extend(value::lookup_eq_budgeted(ctx.txn, db, &[v], &mut budget)?);
                     }
                 } else {
                     match value::compute_compound_bounds(&[v], value::TrailingBound::None) {
@@ -425,26 +505,35 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
                         }
                     }
                     if ctx.collect_ext_ids {
-                        for (ek, ext_id) in value::scan_range_with_ext_ids(
-                            ctx.txn,
-                            db,
-                            Some((&[v], true)),
-                            Some((&[v], true)),
-                            false,
-                            None,
-                            is_covering,
-                        )? {
-                            ctx.record_resolved_ext_id(ek, ext_id);
+                        let mut tmp_charge = keys.len().saturating_mul(8);
+                        let pairs = {
+                            let mut budget = ScanBudget::new(&mut tmp_charge, ctx.remaining_heap(), ctx.budgets.cancel);
+                            value::scan_range_with_ext_ids_budgeted(
+                                ctx.txn,
+                                db,
+                                Some((&[v], true)),
+                                Some((&[v], true)),
+                                false,
+                                None,
+                                is_covering,
+                                &mut budget,
+                            )?
+                        };
+                        for (ek, ext_id) in pairs {
+                            ctx.record_resolved_ext_id(ek, ext_id)?;
                             keys.push(ek);
                         }
                     } else {
-                        keys.extend(value::scan_range(
+                        let mut tmp_charge = keys.len().saturating_mul(8);
+                        let mut budget = ScanBudget::new(&mut tmp_charge, ctx.remaining_heap(), ctx.budgets.cancel);
+                        keys.extend(value::scan_range_budgeted(
                             ctx.txn,
                             db,
                             Some((&[v], true)),
                             Some((&[v], true)),
                             false,
                             None,
+                            &mut budget,
                         )?);
                     }
                 }
@@ -495,15 +584,30 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
                 value::CompoundBounds::Range { start_inc, end_exc, has_cut_bound } => {
                     ctx.recorder.record_subdb_range(idx.id, &start_inc, &end_exc);
                     let ks = if ctx.collect_ext_ids {
-                        let pairs = value::scan_range_with_ext_ids(ctx.txn, db, lo, hi, false, None, is_covering)?;
+                        let mut tmp_charge = 0usize;
+                        let pairs = {
+                            let mut budget = ScanBudget::new(&mut tmp_charge, ctx.remaining_heap(), ctx.budgets.cancel);
+                            value::scan_range_with_ext_ids_budgeted(
+                                ctx.txn,
+                                db,
+                                lo,
+                                hi,
+                                false,
+                                None,
+                                is_covering,
+                                &mut budget,
+                            )?
+                        };
                         let mut out = Vec::with_capacity(pairs.len());
                         for (ek, ext_id) in pairs {
-                            ctx.record_resolved_ext_id(ek, ext_id);
+                            ctx.record_resolved_ext_id(ek, ext_id)?;
                             out.push(ek);
                         }
                         out
                     } else {
-                        value::scan_range(ctx.txn, db, lo, hi, false, None)?
+                        let mut tmp_charge = 0usize;
+                        let mut budget = ScanBudget::new(&mut tmp_charge, ctx.remaining_heap(), ctx.budgets.cancel);
+                        value::scan_range_budgeted(ctx.txn, db, lo, hi, false, None, &mut budget)?
                     };
                     (ks, has_cut_bound)
                 }
@@ -524,15 +628,29 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
                     value::CompoundBounds::Range { start_inc, end_exc, has_cut_bound } => {
                         ctx.recorder.record_subdb_range(idx.id, &start_inc, &end_exc);
                         let ks = if ctx.collect_ext_ids {
-                            let pairs = value::scan_prefix_string_with_ext_ids(ctx.txn, db, prefix, None, is_covering)?;
+                            let mut tmp_charge = 0usize;
+                            let pairs = {
+                                let mut budget =
+                                    ScanBudget::new(&mut tmp_charge, ctx.remaining_heap(), ctx.budgets.cancel);
+                                value::scan_prefix_string_with_ext_ids_budgeted(
+                                    ctx.txn,
+                                    db,
+                                    prefix,
+                                    None,
+                                    is_covering,
+                                    &mut budget,
+                                )?
+                            };
                             let mut out = Vec::with_capacity(pairs.len());
                             for (ek, ext_id) in pairs {
-                                ctx.record_resolved_ext_id(ek, ext_id);
+                                ctx.record_resolved_ext_id(ek, ext_id)?;
                                 out.push(ek);
                             }
                             out
                         } else {
-                            value::scan_prefix_string(ctx.txn, db, prefix, None)?
+                            let mut tmp_charge = 0usize;
+                            let mut budget = ScanBudget::new(&mut tmp_charge, ctx.remaining_heap(), ctx.budgets.cancel);
+                            value::scan_prefix_string_budgeted(ctx.txn, db, prefix, None, &mut budget)?
                         };
                         (ks, has_cut_bound)
                     }
@@ -552,7 +670,11 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
                 return Ok(None);
             };
             ctx.recorder.record_subdb_range(idx.id, trigram::RANGE_ALL.0, trigram::RANGE_ALL.1);
-            let keys = trigram::intersect_trigrams(ctx.txn, db, &trigs)?;
+            let mut tmp_charge = 0usize;
+            let keys = {
+                let mut budget = ScanBudget::new(&mut tmp_charge, ctx.remaining_heap(), ctx.budgets.cancel);
+                trigram::intersect_trigrams_budgeted(ctx.txn, db, &trigs, &mut budget)?
+            };
             Ok(Some((keys, true, format!("TrigramContains({})", idx.name))))
         }
         FilterExpr::Regex(field, pattern) => {
@@ -567,7 +689,11 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
                 return Ok(None);
             };
             ctx.recorder.record_subdb_range(idx.id, trigram::RANGE_ALL.0, trigram::RANGE_ALL.1);
-            let keys = trigram::intersect_trigrams(ctx.txn, db, &trigs)?;
+            let mut tmp_charge = 0usize;
+            let keys = {
+                let mut budget = ScanBudget::new(&mut tmp_charge, ctx.remaining_heap(), ctx.budgets.cancel);
+                trigram::intersect_trigrams_budgeted(ctx.txn, db, &trigs, &mut budget)?
+            };
             Ok(Some((keys, true, format!("TrigramRegex({})", idx.name))))
         }
         FilterExpr::HasLink { rel_kinds, dir, target: Some(target_key) } => {
@@ -582,30 +708,42 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
             };
             ctx.recorder.record_edge_adj(*target_key, rel_kinds, rev_dir);
             let empty_mask = FieldMask::empty();
+            let mut peers: Vec<EntityKey> = Vec::new();
+            let mut peers_charged = 0usize;
+            {
+                let mut cur = ctx.txn.cursor(ctx.dbs.adj)?;
+                if matches!(rev_dir, EdgeDir::In | EdgeDir::Both) {
+                    visit_adj_in_with_cursor(&mut cur, *target_key, rel_kinds, |src, _, _| {
+                        ctx.check_cancel()?;
+                        ctx.charge_heap(8)?;
+                        peers_charged = peers_charged.saturating_add(8);
+                        peers.push(src);
+                        Ok(())
+                    })?;
+                }
+                if matches!(rev_dir, EdgeDir::Out | EdgeDir::Both) {
+                    visit_adj_out_with_cursor(&mut cur, *target_key, rel_kinds, |dst, _, _| {
+                        ctx.check_cancel()?;
+                        ctx.charge_heap(8)?;
+                        peers_charged = peers_charged.saturating_add(8);
+                        peers.push(dst);
+                        Ok(())
+                    })?;
+                }
+            }
             let mut linked = Vec::new();
-            if matches!(rev_dir, EdgeDir::In | EdgeDir::Both) {
-                for (src, _, _) in scan_adj_in_raw(ctx.txn, &ctx.dbs, *target_key, rel_kinds)? {
-                    // Record liveness/trash dependency for EVERY adjacent neighbor inspected!
-                    ctx.recorder.record_point_entity(src, &empty_mask);
-                    if let Some((tid, trashed)) = ctx.read_header_meta(src)?
-                        && tid == type_id
-                        && !trashed
-                    {
-                        linked.push(src);
-                    }
+            for peer in peers {
+                ctx.check_cancel()?;
+                // Record liveness/trash dependency for EVERY adjacent neighbor inspected!
+                ctx.recorder.record_point_entity(peer, &empty_mask);
+                if let Some((tid, trashed)) = ctx.read_header_meta(peer)?
+                    && tid == type_id
+                    && !trashed
+                {
+                    linked.push(peer);
                 }
             }
-            if matches!(rev_dir, EdgeDir::Out | EdgeDir::Both) {
-                for (dst, _, _) in scan_adj_out_raw(ctx.txn, &ctx.dbs, *target_key, rel_kinds)? {
-                    ctx.recorder.record_point_entity(dst, &empty_mask);
-                    if let Some((tid, trashed)) = ctx.read_header_meta(dst)?
-                        && tid == type_id
-                        && !trashed
-                    {
-                        linked.push(dst);
-                    }
-                }
-            }
+            ctx.heap_used = ctx.heap_used.saturating_sub(peers_charged);
             Ok(Some((linked, false, "HasLinkDriveFromTarget".into())))
         }
         FilterExpr::Ne(..)

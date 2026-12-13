@@ -45,6 +45,11 @@ pub(crate) const UNMODELLED: &[(&str, &[&str], &str)] = &[
         "memoized TypeFieldLookup OnceLock cache derived purely from immutable TypeDef::fields and invalidated via &mut self",
     ),
     (
+        "elmdb-projections/src/lib.rs",
+        &["std::sync::atomic::AtomicBool", "std::sync::atomic::Ordering"],
+        "caller-owned ExecBudgets query cancellation AtomicBool checked inside ScanBudget",
+    ),
+    (
         "elmdb-query/src/exec/mod.rs",
         &["std::sync::OnceLock", "std::sync::atomic::AtomicBool", "std::sync::atomic::Ordering"],
         "process-global LevenshteinAutomatonBuilder OnceLock cache and caller-owned query cancellation AtomicBool",

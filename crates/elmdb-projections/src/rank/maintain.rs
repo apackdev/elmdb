@@ -780,15 +780,7 @@ pub fn rebuild_in_txn<W: KvMut>(
     let mut meta = RankMeta::default();
     let teleport = 1.0 - meta.damping;
 
-    let keys = scan_type_keys(txn, dbs, type_id)?;
-    let mut live_keys = Vec::new();
-    for ek in keys {
-        if let Some(row) = read_packed_row(txn, dbs, ek)?
-            && !row.header.is_trashed()
-        {
-            live_keys.push(ek);
-        }
-    }
+    let live_keys = scan_live_type_keys_in_range(txn, dbs, type_id, None, None, usize::MAX)?;
 
     let mut key_to_idx: FxHashMap<EntityKey, usize> =
         FxHashMap::with_capacity_and_hasher(live_keys.len(), Default::default());

@@ -55,6 +55,37 @@ impl KvRead for MemHnswTxn {
         Ok(self.map.get(key).map(|v| std::borrow::Cow::Borrowed(v.as_slice())))
     }
 
+    fn get_with<R, E>(
+        &self,
+        _db: SubDbHandle,
+        key: &[u8],
+        f: impl FnOnce(&[u8]) -> std::result::Result<R, E>,
+    ) -> std::result::Result<Option<R>, E>
+    where
+        E: From<StorageError>,
+    {
+        match self.map.get(key) {
+            Some(v) => Ok(Some(f(v.as_slice())?)),
+            None => Ok(None),
+        }
+    }
+
+    fn get_many_with<K, E>(
+        &self,
+        _db: SubDbHandle,
+        keys: &[K],
+        mut f: impl FnMut(usize, Option<&[u8]>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E>
+    where
+        K: AsRef<[u8]>,
+        E: From<StorageError>,
+    {
+        for (i, k) in keys.iter().enumerate() {
+            f(i, self.map.get(k.as_ref()).map(Vec::as_slice))?;
+        }
+        Ok(())
+    }
+
     fn cursor(&self, _db: SubDbHandle) -> std::result::Result<Self::Cursor<'_>, StorageError> {
         Err(StorageError::InvalidState("MemHnswTxn does not support cursor".to_owned()))
     }
@@ -216,9 +247,9 @@ impl<S: KvStore> ExternalProjection<S> for VectorProjection {
                 let chunk = u32::from_be_bytes(k[12..16].try_into().expect("4"));
                 let (gen_id, vec) = decode_primary_emb(&v, *dims as usize)?;
                 max_gen = max_gen.max(gen_id);
-                match read_packed_row(txn, dbs, ek)? {
-                    Some(row) if row.header.type_id == def.type_id => {
-                        if !row.header.is_trashed() {
+                match read_row_header(txn, dbs, ek)? {
+                    Some(hdr) if hdr.type_id == def.type_id => {
+                        if !hdr.is_trashed() {
                             let node_id = insert_hnsw_node(&mut mem, db, &mut meta, ek, chunk, gen_id, &vec)?;
                             mem.put(
                                 db,
@@ -280,20 +311,20 @@ impl<S: KvStore> ExternalProjection<S> for VectorProjection {
                     continue;
                 }
                 let ek = EntityKey::from_be_bytes(k[4..12].try_into().expect("8"));
-                match read_packed_row(txn, dbs, ek)? {
+                match read_row_header(txn, dbs, ek)? {
                     None => {
                         push_mismatch(&mut mismatches, format!("orphan primary embedding ({ek:?}): missing entity"));
                     }
-                    Some(row) if row.header.type_id != def.type_id => {
+                    Some(hdr) if hdr.type_id != def.type_id => {
                         push_mismatch(
                             &mut mismatches,
                             format!(
                                 "orphan primary embedding ({ek:?}): wrong entity type {:?} != {:?}",
-                                row.header.type_id, def.type_id
+                                hdr.type_id, def.type_id
                             ),
                         );
                     }
-                    Some(row) if !row.header.is_trashed() => {
+                    Some(hdr) if !hdr.is_trashed() => {
                         if !reported_missing_subdb {
                             reported_missing_subdb = true;
                             push_mismatch(&mut mismatches, "vector sub-DB missing".into());
@@ -365,23 +396,23 @@ impl<S: KvStore> ExternalProjection<S> for VectorProjection {
                         continue;
                     }
                 };
-                match read_packed_row(txn, dbs, ek)? {
+                match read_row_header(txn, dbs, ek)? {
                     None => {
                         push_mismatch(
                             &mut mismatches,
                             format!("orphan primary embedding ({ek:?}, {chunk}): missing entity"),
                         );
                     }
-                    Some(row) if row.header.type_id != def.type_id => {
+                    Some(hdr) if hdr.type_id != def.type_id => {
                         push_mismatch(
                             &mut mismatches,
                             format!(
                                 "orphan primary embedding ({ek:?}, {chunk}): entity type {:?} != index type {:?}",
-                                row.header.type_id, def.type_id
+                                hdr.type_id, def.type_id
                             ),
                         );
                     }
-                    Some(row) if !row.header.is_trashed() => {
+                    Some(hdr) if !hdr.is_trashed() => {
                         primary.insert((ek, chunk), gen_id);
                     }
                     Some(_) => {}

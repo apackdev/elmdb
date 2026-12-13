@@ -1616,4 +1616,123 @@ fn hardwood_borrowed_reads_get_with_get_many_with_and_scan_with_across_all_txn_k
     })
     .unwrap();
     hw.close();
+
+    // 5. `scan_bounded_with` across owner `Snap`, foreign-thread `Actor` reader, and `HardwoodActorWriteTxn`
+    //    covering `limit = 0`, `ReachedLimit`, `Exhausted(n)`, and `Break(val)`.
+    let store_b = HardwoodKvStore::open_with_options(dir.path(), false, None, true, None).unwrap();
+    store_b
+        .with_read(|ro| -> Result<(), StorageError> {
+            let hb = ro.open_subdb_ro("bytes_t", DbFlags::DEFAULT)?.unwrap();
+            assert_eq!(
+                ro.scan_bounded_with::<(), StorageError>(hb, Bound::Unbounded, Bound::Unbounded, false, 0, |_, _| {
+                    panic!("limit=0 must not call closure")
+                })?,
+                elmdb_storage::BoundedScanStop::ReachedLimit
+            );
+            let mut ks = Vec::new();
+            let s1 = ro.scan_bounded_with::<(), StorageError>(
+                hb,
+                Bound::Included(&b"k-000"[..]),
+                Bound::Excluded(&b"k-005"[..]),
+                false,
+                3,
+                |k, _| {
+                    ks.push(k.to_vec());
+                    Ok(ControlFlow::Continue(()))
+                },
+            )?;
+            assert_eq!(s1, elmdb_storage::BoundedScanStop::ReachedLimit);
+            assert_eq!(ks.len(), 3);
+            Ok(())
+        })
+        .unwrap();
+
+    let store_b_bg = store_b.clone();
+    std::thread::spawn(move || {
+        store_b_bg
+            .with_read(|ro| -> Result<(), StorageError> {
+                assert!(matches!(ro, HardwoodDirectReadTxn::Actor(_)));
+                let hb = ro.open_subdb_ro("bytes_t", DbFlags::DEFAULT)?.unwrap();
+                assert_eq!(
+                    ro.scan_bounded_with::<(), StorageError>(
+                        hb,
+                        Bound::Unbounded,
+                        Bound::Unbounded,
+                        false,
+                        0,
+                        |_, _| panic!("limit=0 must not call closure"),
+                    )?,
+                    elmdb_storage::BoundedScanStop::ReachedLimit
+                );
+                let mut cnt = 0usize;
+                let s_lim = ro.scan_bounded_with::<(), StorageError>(
+                    hb,
+                    Bound::Included(&b"k-010"[..]),
+                    Bound::Excluded(&b"k-020"[..]),
+                    false,
+                    4,
+                    |_, _| {
+                        cnt += 1;
+                        Ok(ControlFlow::Continue(()))
+                    },
+                )?;
+                assert_eq!(s_lim, elmdb_storage::BoundedScanStop::ReachedLimit);
+                assert_eq!(cnt, 4);
+
+                let s_exh = ro.scan_bounded_with::<(), StorageError>(
+                    hb,
+                    Bound::Included(&b"k-010"[..]),
+                    Bound::Excluded(&b"k-013"[..]),
+                    true,
+                    10,
+                    |_, _| Ok(ControlFlow::Continue(())),
+                )?;
+                assert_eq!(s_exh, elmdb_storage::BoundedScanStop::Exhausted(3));
+
+                let s_brk = ro.scan_bounded_with::<Vec<u8>, StorageError>(
+                    hb,
+                    Bound::Included(&b"k-010"[..]),
+                    Bound::Excluded(&b"k-020"[..]),
+                    false,
+                    5,
+                    |k, v| {
+                        if k == b"k-011" { Ok(ControlFlow::Break(v.to_vec())) } else { Ok(ControlFlow::Continue(())) }
+                    },
+                )?;
+                assert_eq!(s_brk, elmdb_storage::BoundedScanStop::Break(b"v-011".to_vec()));
+                Ok(())
+            })
+            .unwrap();
+    })
+    .join()
+    .unwrap();
+
+    {
+        let rw_b = store_b.begin_write().unwrap();
+        let hb = rw_b.open_subdb_existing("bytes_t", DbFlags::DEFAULT).unwrap().unwrap();
+        let s_rw = rw_b
+            .scan_bounded_with::<(), StorageError>(
+                hb,
+                Bound::Included(&b"k-000"[..]),
+                Bound::Excluded(&b"k-002"[..]),
+                false,
+                5,
+                |_, _| Ok(ControlFlow::Continue(())),
+            )
+            .unwrap();
+        assert_eq!(s_rw, elmdb_storage::BoundedScanStop::Exhausted(2));
+        let s_rw_lim = rw_b
+            .scan_bounded_with::<(), StorageError>(
+                hb,
+                Bound::Included(&b"k-000"[..]),
+                Bound::Excluded(&b"k-005"[..]),
+                false,
+                2,
+                |_, _| Ok(ControlFlow::Continue(())),
+            )
+            .unwrap();
+        assert_eq!(s_rw_lim, elmdb_storage::BoundedScanStop::ReachedLimit);
+        rw_b.abort();
+    }
+    store_b.close();
 }

@@ -192,6 +192,9 @@ fn open_existing_db_ro_maps_incompatible_subdb_flags_to_corrupted() {
         ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
             Err(StorageError::InvalidState("flag mismatch".into()))
         }
+        fn is_integer_key(&self, db: SubDbHandle) -> std::result::Result<bool, StorageError> {
+            self.0.is_integer_key(db)
+        }
     }
     struct FlagMismatchStore(SimKvStore);
     impl KvStore for FlagMismatchStore {
@@ -1045,6 +1048,9 @@ fn count_type_keys_handles_boundary_type_ids_and_adjacent_tags() {
         ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
             self.0.open_subdb_existing(name, flags)
         }
+        fn is_integer_key(&self, db: SubDbHandle) -> std::result::Result<bool, StorageError> {
+            self.0.is_integer_key(db)
+        }
         fn count_in(
             &self,
             db: SubDbHandle,
@@ -1157,6 +1163,9 @@ fn count_type_keys_handles_boundary_type_ids_and_adjacent_tags() {
             flags: DbFlags,
         ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
             self.inner.open_subdb_existing(name, flags)
+        }
+        fn is_integer_key(&self, db: SubDbHandle) -> std::result::Result<bool, StorageError> {
+            self.inner.is_integer_key(db)
         }
     }
     impl<W: KvMut> KvMut for WriteCountTxn<'_, W> {
@@ -1308,6 +1317,9 @@ fn with_read_pinned_caches_verified_seq_for_nonzero_txnid() {
             flags: DbFlags,
         ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
             self.inner.open_subdb_existing(name, flags)
+        }
+        fn is_integer_key(&self, db: SubDbHandle) -> std::result::Result<bool, StorageError> {
+            self.inner.is_integer_key(db)
         }
     }
 
@@ -1731,6 +1743,34 @@ fn stage1c2_commit_log_prev_seq_chain_trash_flags_preservation_and_unlink_archiv
         w.commit().unwrap();
     }
     assert_eq!(eng_j.read_commit_summaries_since(before_meta_hk).unwrap().unwrap().len(), 2);
+
+    // Non-None `meta["replacement_epoch"]` present during Patch catch-up (`all_entities_needing_type` non-empty):
+    // matching `replacement_epoch` succeeds (`Some`), then cleaning up `replacement_epoch` keeps state tidy.
+    {
+        let mut w = store_j.begin_write().unwrap();
+        let next_s = w.commit_seq_override().unwrap();
+        w.put(eng_j.dbs().meta, b"replacement_epoch", &7u64.to_be_bytes()).unwrap();
+        w.put(eng_j.dbs().meta, META_COMMIT_SEQ_KEY, &next_s.to_le_bytes()).unwrap();
+        w.commit().unwrap();
+    }
+    let before_rep_patch = eng_j.with_read_pinned(|ro, _| read_commit_seq(ro, &eng_j.dbs())).unwrap();
+    eng_j
+        .execute_batch(&[WireOp::Patch {
+            target: EntityTarget::ExternalId("j1".into()),
+            fields: vec![("title".into(), CanonicalValue::String("rep-ok".into()))],
+        }])
+        .unwrap();
+    let rep_sums =
+        eng_j.read_commit_summaries_since(before_rep_patch).unwrap().expect("matching replacement_epoch must succeed");
+    assert_eq!(rep_sums.len(), 1);
+    assert_eq!(rep_sums[0].touched_types, vec![doc_tid]);
+    {
+        let mut w = store_j.begin_write().unwrap();
+        let next_s = w.commit_seq_override().unwrap();
+        assert!(w.del(eng_j.dbs().meta, b"replacement_epoch").unwrap());
+        w.put(eng_j.dbs().meta, META_COMMIT_SEQ_KEY, &next_s.to_le_bytes()).unwrap();
+        w.commit().unwrap();
+    }
 
     // Exact `CROSS_PROC_ENTITY_CAP` boundary: 64 entities -> `Some(64)`, 65 entities -> `None`.
     let before_64 = eng_j.with_read_pinned(|ro, _| read_commit_seq(ro, &eng_j.dbs())).unwrap();
@@ -2707,6 +2747,9 @@ fn stage3a_partial_write_blob_skip_multi_op_deltas_hooks_and_index_guards() {
         ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
             self.inner.open_subdb_existing(name, flags)
         }
+        fn is_integer_key(&self, db: SubDbHandle) -> std::result::Result<bool, StorageError> {
+            self.inner.is_integer_key(db)
+        }
         fn txnid(&self) -> u64 {
             self.inner.txnid()
         }
@@ -2734,6 +2777,9 @@ fn stage3a_partial_write_blob_skip_multi_op_deltas_hooks_and_index_guards() {
             flags: DbFlags,
         ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
             self.inner.open_subdb_existing(name, flags)
+        }
+        fn is_integer_key(&self, db: SubDbHandle) -> std::result::Result<bool, StorageError> {
+            self.inner.is_integer_key(db)
         }
         fn txnid(&self) -> u64 {
             self.inner.txnid()
@@ -3719,6 +3765,12 @@ fn directed_type_key_scans_cover_asc_desc_boundaries_merge_and_corruption() {
         ) -> std::result::Result<Option<elmdb_storage::SubDbHandle>, elmdb_storage::StorageError> {
             self.0.open_subdb_existing(name, flags)
         }
+        fn is_integer_key(
+            &self,
+            db: elmdb_storage::SubDbHandle,
+        ) -> std::result::Result<bool, elmdb_storage::StorageError> {
+            self.0.is_integer_key(db)
+        }
     }
 
     // Exact single-key `lo == h` boundary (`after = Some(3), max_inclusive = Some(4)` -> `[EntityKey(4)]`):
@@ -3805,4 +3857,196 @@ fn directed_type_key_scans_cover_asc_desc_boundaries_merge_and_corruption() {
         scan_live_type_keys_directed(&NoBoundedScanTxn(&ro2), &dbs, tid, None, false, 10).unwrap_err().code,
         ErrorCode::Corrupted
     );
+}
+
+#[test]
+#[cfg(not(loom))]
+fn stage_d2_get_field_zero_unreturned_zstd_decompressions_and_object_refs() {
+    let eng = Engine::open(SimKvStore::new(SimKvConfig::default()), SimClock::new(100)).unwrap();
+
+    let mut t = RawType { additional_fields: true, ..Default::default() };
+    t.fields.insert("smallActive".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
+    t.fields.insert("zstdActive".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
+    t.fields.insert("spilledActive".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
+    t.fields.insert("smallArch".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: false });
+    t.fields.insert("zstdArch".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: false });
+    t.fields.insert("spilledArch".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: false });
+    t.fields.insert("jsonField".into(), RawField { kind: RawFieldKind::Object, optional: true, nullable: false });
+
+    let mut target_t = RawType::default();
+    target_t.fields.insert("name".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
+
+    let mut s1 = RawSchema::default();
+    s1.types.insert("Doc".into(), t);
+    s1.types.insert("Target".into(), target_t);
+    eng.set_schema(&s1).unwrap();
+
+    let inline_zstd = "Z".repeat(1_200); // > 256 B & <= 4 KiB -> inline FIELD_FLAG_ZSTD
+    let spilled_blob = "S".repeat(10_000); // > 4 KiB -> spilled zstd blob
+    eng.execute_batch(&[
+        WireOp::Create {
+            type_name: "Target".into(),
+            external_id: Some("tgt-1".into()),
+            fields: vec![("name".into(), CanonicalValue::String("Target One".into()))],
+        },
+        WireOp::Create {
+            type_name: "Target".into(),
+            external_id: Some("tgt-2".into()),
+            fields: vec![("name".into(), CanonicalValue::String("Target Two".into()))],
+        },
+        WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some("d-inline-extra".into()),
+            fields: vec![
+                ("smallActive".into(), CanonicalValue::String("hi".into())),
+                ("zstdActive".into(), CanonicalValue::String(inline_zstd.clone())),
+                ("spilledActive".into(), CanonicalValue::String(spilled_blob.clone())),
+                ("smallArch".into(), CanonicalValue::String("arch-hi".into())),
+                ("zstdArch".into(), CanonicalValue::String("A".repeat(1_200))),
+                ("spilledArch".into(), CanonicalValue::String("B".repeat(9_000))),
+                ("extraTiny".into(), CanonicalValue::String("ex-tiny".into())),
+                ("extraPad".into(), CanonicalValue::String("E".repeat(900))),
+            ],
+        },
+        WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some("d-spilled-extra".into()),
+            fields: vec![
+                ("smallActive".into(), CanonicalValue::String("hi2".into())),
+                ("zstdActive".into(), CanonicalValue::String(inline_zstd.clone())),
+                ("spilledActive".into(), CanonicalValue::String(spilled_blob.clone())),
+                ("smallArch".into(), CanonicalValue::String("arch-fallback".into())),
+                ("zstdArch".into(), CanonicalValue::String("C".repeat(1_200))),
+                ("spilledArch".into(), CanonicalValue::String("D".repeat(9_000))),
+                // Shadow `zstdArch` inside spilled `extra` (> 4 KiB)!
+                ("bigExtra".into(), CanonicalValue::String("X".repeat(6_000))),
+            ],
+        },
+    ])
+    .unwrap();
+
+    // Archive `smallArch`, `zstdArch`, and `spilledArch`:
+    let mut s2 = s1.clone();
+    let doc_t = s2.types.get_mut("Doc").unwrap();
+    doc_t.fields.remove("smallArch");
+    doc_t.fields.remove("zstdArch");
+    doc_t.fields.remove("spilledArch");
+    eng.set_schema(&s2).unwrap();
+
+    // Now write `zstdArch` as a dynamic `extra` override on `d-spilled-extra`:
+    eng.execute_batch(&[WireOp::Patch {
+        target: elmdb_wire::EntityTarget::ExternalId("d-spilled-extra".into()),
+        fields: vec![("zstdArch".into(), CanonicalValue::String("override-from-spilled-extra".into()))],
+    }])
+    .unwrap();
+
+    // 1. Uncompressed active declared field -> 0 zstd decompressions!
+    crate::row::test_reset_zstd_decompress_calls();
+    assert_eq!(eng.get_field("d-inline-extra", "smallActive").unwrap(), Some(CanonicalValue::String("hi".into())));
+    assert_eq!(crate::row::test_zstd_decompress_calls(), 0, "smallActive must trigger 0 zstd decompressions");
+
+    // 2. Inline zstd-compressed `extra` field -> 1 zstd decompression (only `inline_extra`, 0 sibling fields/blobs)!
+    crate::row::test_reset_zstd_decompress_calls();
+    assert_eq!(eng.get_field("d-inline-extra", "extraTiny").unwrap(), Some(CanonicalValue::String("ex-tiny".into())));
+    assert_eq!(crate::row::test_zstd_decompress_calls(), 1, "compressed inline_extra must decompress only extra");
+
+    // 3. Uncompressed archived field when inline_extra is zstd-compressed -> 1 zstd decompression (extra check only, 0 sibling zstdActive/zstdArch/blobs)!
+    crate::row::test_reset_zstd_decompress_calls();
+    assert_eq!(eng.get_field("d-inline-extra", "smallArch").unwrap(), Some(CanonicalValue::String("arch-hi".into())));
+    assert_eq!(
+        crate::row::test_zstd_decompress_calls(),
+        1,
+        "archived lookup must not decompress zstdActive/zstdArch/blobs"
+    );
+
+    // 4. Non-existent field on row with spilled `extra` -> 1 zstd decompression (spilled extra check only, 0 declared fields/blobs)!
+    crate::row::test_reset_zstd_decompress_calls();
+    assert_eq!(eng.get_field("d-spilled-extra", "missingField").unwrap(), None);
+    assert_eq!(
+        crate::row::test_zstd_decompress_calls(),
+        1,
+        "missing field must not decompress declared zstd fields/blobs"
+    );
+
+    // 5. Spilled `extra` shadowing an inline zstd archived field (`zstdArch`) -> 1 zstd decompression (never decompresses shadowed `zstdArch`!)
+    crate::row::test_reset_zstd_decompress_calls();
+    assert_eq!(
+        eng.get_field("d-spilled-extra", "zstdArch").unwrap(),
+        Some(CanonicalValue::String("override-from-spilled-extra".into()))
+    );
+    assert_eq!(
+        crate::row::test_zstd_decompress_calls(),
+        1,
+        "spilled extra shadowing inline zstdArch must not decompress shadowed zstdArch"
+    );
+
+    // 6. Spilled `extra` falling back to uncompressed archived field (`smallArch`) & spilled archived field (`spilledArch`):
+    crate::row::test_reset_zstd_decompress_calls();
+    assert_eq!(
+        eng.get_field("d-spilled-extra", "smallArch").unwrap(),
+        Some(CanonicalValue::String("arch-fallback".into()))
+    );
+    assert_eq!(crate::row::test_zstd_decompress_calls(), 1);
+    crate::row::test_reset_zstd_decompress_calls();
+    assert_eq!(
+        eng.get_field("d-spilled-extra", "spilledArch").unwrap(),
+        Some(CanonicalValue::String("D".repeat(9_000)))
+    );
+    assert_eq!(crate::row::test_zstd_decompress_calls(), 2, "spilled extra + winning spilledArch only");
+    let full_spilled_row = eng.get_row("d-spilled-extra").unwrap().unwrap();
+    assert_eq!(full_spilled_row.fields.get("spilledActive"), Some(&CanonicalValue::String(spilled_blob)));
+    assert_eq!(
+        full_spilled_row.fields.get("zstdArch"),
+        Some(&CanonicalValue::String("override-from-spilled-extra".into()))
+    );
+    assert_eq!(full_spilled_row.fields.get("spilledArch"), Some(&CanonicalValue::String("D".repeat(9_000))));
+
+    // 7. `CanonicalValue::Object` containing `EntityRef` / `DanglingRef` resolves in both `get_row` and `get_field`!
+    eng.execute_batch(&[WireOp::Create {
+        type_name: "Doc".into(),
+        external_id: Some("d-obj-ref".into()),
+        fields: vec![
+            ("smallActive".into(), CanonicalValue::String("obj".into())),
+            ("zstdActive".into(), CanonicalValue::String("z".into())),
+            ("spilledActive".into(), CanonicalValue::String("s".into())),
+        ],
+    }])
+    .unwrap();
+    eng.run_maintenance_write(|txn, schema, dbs| {
+        let tgt1_ek = lookup_ext_id_in_txn(txn, dbs, "tgt-1")?.unwrap();
+        let tgt2_ek = lookup_ext_id_in_txn(txn, dbs, "tgt-2")?.unwrap();
+        let doc_ek = lookup_ext_id_in_txn(txn, dbs, "d-obj-ref")?.unwrap();
+        let json_fid = schema.type_by_name("Doc").unwrap().field_by_name("jsonField").unwrap().id;
+        let mut packed = read_packed_row(txn, dbs, doc_ek)?.unwrap();
+        packed.fields.insert(
+            json_fid,
+            CanonicalValue::Object(vec![
+                ("a".into(), CanonicalValue::EntityRef(tgt1_ek.0)),
+                (
+                    "b".into(),
+                    CanonicalValue::Array(vec![
+                        CanonicalValue::EntityRef(tgt2_ek.0),
+                        CanonicalValue::DanglingRef("ghost-9".into()),
+                    ]),
+                ),
+            ]),
+        );
+        let enc = encode_row(&packed)?;
+        assert!(enc.blobs.is_empty());
+        txn.put(dbs.entities, &doc_ek.to_ne_bytes(), &enc.row_bytes)?;
+        Ok(())
+    })
+    .unwrap();
+    let expected_json = CanonicalValue::Object(vec![
+        ("a".into(), CanonicalValue::String("tgt-1".into())),
+        (
+            "b".into(),
+            CanonicalValue::Array(vec![
+                CanonicalValue::String("tgt-2".into()),
+                CanonicalValue::String("ghost-9".into()),
+            ]),
+        ),
+    ]);
+    assert_eq!(eng.get_field("d-obj-ref", "jsonField").unwrap(), Some(expected_json.clone()));
+    assert_eq!(eng.get_row("d-obj-ref").unwrap().unwrap().fields.get("jsonField"), Some(&expected_json));
 }

@@ -736,6 +736,9 @@ fn drain_pushes_true_max_abs_r_order_partial_check_rank_eps_edges_and_writeback_
         ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
             self.inner.open_subdb_existing(name, flags)
         }
+        fn is_integer_key(&self, db: SubDbHandle) -> std::result::Result<bool, StorageError> {
+            self.inner.is_integer_key(db)
+        }
     }
     impl<W: KvMut> KvMut for CountingKvMut<'_, W> {
         fn open_subdb(&mut self, name: &str, flags: DbFlags) -> std::result::Result<SubDbHandle, StorageError> {
@@ -1529,4 +1532,62 @@ fn decode_inv_sortable_f64_round_trips_and_scan_ranked_does_zero_node_gets() {
         vec![(EntityKey(1), 2.5), (EntityKey(2), 0.15), (EntityKey(3), -1.25)]
     );
     assert_eq!(scan_ranked(&ro, db, true, Some(2)).unwrap(), vec![(EntityKey(3), -1.25), (EntityKey(2), 0.15)]);
+    drop(ro);
+
+    // `ordinal_rank_of`: O(log N) 0-based descending rank via `KvRead::count_in` on `TAG_ORDER`.
+    let mut rw2 = store.begin_write().unwrap();
+    save_node(&mut rw2, db, EntityKey(1), None, RankNode { x: 2.5, r: 0.0, out_weight: 0.0 }, 0.1).unwrap();
+    save_node(&mut rw2, db, EntityKey(2), None, RankNode { x: 0.15, r: 0.0, out_weight: 0.0 }, 0.1).unwrap();
+    save_node(&mut rw2, db, EntityKey(3), None, RankNode { x: -1.25, r: 0.0, out_weight: 0.0 }, 0.1).unwrap();
+    rw2.commit().unwrap();
+
+    struct UncountedRankRead<'a, R: KvRead>(&'a R);
+    impl<R: KvRead> KvRead for UncountedRankRead<'_, R> {
+        type Cursor<'c>
+            = R::Cursor<'c>
+        where
+            Self: 'c;
+        fn get(
+            &self,
+            db: SubDbHandle,
+            key: &[u8],
+        ) -> std::result::Result<Option<elmdb_storage::KvBytes<'_>>, elmdb_storage::StorageError> {
+            self.0.get(db, key)
+        }
+        fn cursor(&self, db: SubDbHandle) -> std::result::Result<Self::Cursor<'_>, elmdb_storage::StorageError> {
+            self.0.cursor(db)
+        }
+        fn entries(&self, db: SubDbHandle) -> std::result::Result<u64, elmdb_storage::StorageError> {
+            self.0.entries(db)
+        }
+        fn txnid(&self) -> u64 {
+            self.0.txnid()
+        }
+        fn open_subdb_existing(
+            &self,
+            name: &str,
+            flags: DbFlags,
+        ) -> std::result::Result<Option<SubDbHandle>, elmdb_storage::StorageError> {
+            self.0.open_subdb_existing(name, flags)
+        }
+        fn is_integer_key(&self, db: SubDbHandle) -> std::result::Result<bool, elmdb_storage::StorageError> {
+            self.0.is_integer_key(db)
+        }
+        fn count_in(
+            &self,
+            _db: SubDbHandle,
+            _start: std::ops::Bound<&[u8]>,
+            _end: std::ops::Bound<&[u8]>,
+        ) -> std::result::Result<Option<u64>, elmdb_storage::StorageError> {
+            Ok(None)
+        }
+    }
+
+    let ro2 = store.begin_read().unwrap();
+    assert_eq!(ordinal_rank_of(&ro2, db, EntityKey(1)).unwrap(), Some(Some(0)));
+    assert_eq!(ordinal_rank_of(&ro2, db, EntityKey(2)).unwrap(), Some(Some(1)));
+    assert_eq!(ordinal_rank_of(&ro2, db, EntityKey(3)).unwrap(), Some(Some(2)));
+    assert_eq!(ordinal_rank_of(&ro2, db, EntityKey(999)).unwrap(), None);
+    let unc = UncountedRankRead(&ro2);
+    assert_eq!(ordinal_rank_of(&unc, db, EntityKey(2)).unwrap(), Some(None));
 }

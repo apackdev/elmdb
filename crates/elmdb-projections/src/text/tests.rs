@@ -449,6 +449,9 @@ fn update_stored_doc_diff_matches_remove_plus_insert_and_skips_unchanged_terms()
         ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
             self.inner.open_subdb_existing(name, flags)
         }
+        fn is_integer_key(&self, db: SubDbHandle) -> std::result::Result<bool, StorageError> {
+            self.inner.is_integer_key(db)
+        }
         fn txnid(&self) -> u64 {
             self.inner.txnid()
         }
@@ -647,4 +650,219 @@ fn stage3b_compact_run_levels_and_reduce_run_fanin_bound_open_files() {
     }
     merged_terms.sort();
     assert_eq!(merged_terms, vec!["k0", "k1", "k2", "k3", "k4"]);
+}
+
+#[test]
+fn bmw_uncounted_read_and_prefix_group_initial_target_pruning_account_exact_blocks() {
+    use elmdb_engine::EntityKey;
+    use elmdb_sim::{SimKvConfig, SimKvStore};
+    use elmdb_storage::{DbFlags, KvBytes, KvMut, KvRead, KvStore, KvWrite, StorageError, SubDbHandle};
+
+    struct UncountedRead<'a, R: KvRead>(&'a R);
+    impl<R: KvRead> KvRead for UncountedRead<'_, R> {
+        type Cursor<'c>
+            = R::Cursor<'c>
+        where
+            Self: 'c;
+        fn get(&self, db: SubDbHandle, key: &[u8]) -> std::result::Result<Option<KvBytes<'_>>, StorageError> {
+            self.0.get(db, key)
+        }
+        fn cursor(&self, db: SubDbHandle) -> std::result::Result<Self::Cursor<'_>, StorageError> {
+            self.0.cursor(db)
+        }
+        fn entries(&self, db: SubDbHandle) -> std::result::Result<u64, StorageError> {
+            self.0.entries(db)
+        }
+        fn txnid(&self) -> u64 {
+            self.0.txnid()
+        }
+        fn open_subdb_existing(
+            &self,
+            name: &str,
+            flags: DbFlags,
+        ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
+            self.0.open_subdb_existing(name, flags)
+        }
+        fn is_integer_key(&self, db: SubDbHandle) -> std::result::Result<bool, StorageError> {
+            self.0.is_integer_key(db)
+        }
+        fn count_in(
+            &self,
+            _db: SubDbHandle,
+            _start: std::ops::Bound<&[u8]>,
+            _end: std::ops::Bound<&[u8]>,
+        ) -> std::result::Result<Option<u64>, StorageError> {
+            Ok(None)
+        }
+    }
+
+    let store = SimKvStore::new(SimKvConfig::default());
+    let mut w = store.begin_write().unwrap();
+    let db = w.open_subdb("idx/1/0", DbFlags::DEFAULT).unwrap();
+    let mut stats = TextStats::empty(1);
+    // Bucket 0 (`EntityKey(1)`), Bucket 2 (`EntityKey(300)`), Bucket 4 (`EntityKey(600)`).
+    for (ek, doc_terms) in [
+        (EntityKey(1), &["common", "preearly"][..]),
+        (EntityKey(300), &["common"][..]),
+        (EntityKey(600), &["common", "prelate", "rare"][..]),
+    ] {
+        let len = doc_terms.len() as u64;
+        let doc = StoredDoc {
+            weighted_doc_len: len,
+            field_lens: vec![len],
+            terms: doc_terms
+                .iter()
+                .enumerate()
+                .map(|(p, t)| ((*t).to_string(), 1, vec![(0u8, vec![p as u32])]))
+                .collect(),
+        };
+        insert_stored_doc(&mut w, db, ek, &doc, &mut stats).unwrap();
+    }
+    w.put(db, &[TAG_STATS], &stats.encode()).unwrap();
+    w.commit().unwrap();
+
+    let ro = store.begin_read().unwrap();
+    let uncounted = UncountedRead(&ro);
+
+    // 1. `require_all = true, prefix = false` on `"rare common"` seeks `"common"` directly to bucket 4,
+    //    skipping buckets 0 and 2 (`blocks_pruned == 2`) identically on both counted and uncounted readers!
+    let (hits_c, stats_c) = search_bmw_full(&ro, db, "rare common", 5, true, false, None, None).unwrap();
+    let (hits_u, stats_u) = search_bmw_full(&uncounted, db, "rare common", 5, true, false, None, None).unwrap();
+    assert_eq!(hits_c.len(), 1);
+    assert_eq!(hits_c[0].key, EntityKey(600));
+    assert_eq!(hits_u, hits_c);
+    assert_eq!(stats_c.blocks_pruned, 2);
+    assert_eq!(stats_u.blocks_pruned, 2, "UncountedRead fallback must count skipped blocks accurately");
+
+    // 2. `require_all = true, prefix = true` on `"rare pre"` seeks `"pre*"` (`preearly` in bucket 0,
+    //    `prelate` in bucket 4) to `lead_doc = EntityKey(600)`: `preearly`'s 1 block precedes `lead_doc`
+    //    and is folded into `blocks_pruned == 1` while unwrapping the surviving 1-child cursor!
+    let (phits_c, pstats_c) = search_bmw_full(&ro, db, "rare pre", 5, true, true, None, None).unwrap();
+    let (phits_u, pstats_u) = search_bmw_full(&uncounted, db, "rare pre", 5, true, true, None, None).unwrap();
+    assert_eq!(phits_c.len(), 1);
+    assert_eq!(phits_c[0].key, EntityKey(600));
+    assert_eq!(phits_u, phits_c);
+    assert_eq!(pstats_c.blocks_pruned, 1);
+    assert_eq!(pstats_u.blocks_pruned, 1);
+
+    // 3. Exact KV call count checks on `target_bucket == 0`, adjacent `cb.bucket + 1 == target_bucket`,
+    //    and `probe_ge` / `cur_block` fast-path hits (`0` redundant `count_in` or `scan_with` calls!).
+    struct CountingTextRead<'a, R: KvRead> {
+        inner: &'a R,
+        count_ins: std::cell::Cell<usize>,
+        scans: std::cell::Cell<usize>,
+    }
+    impl<R: KvRead> KvRead for CountingTextRead<'_, R> {
+        type Cursor<'c>
+            = R::Cursor<'c>
+        where
+            Self: 'c;
+        fn get(&self, db: SubDbHandle, key: &[u8]) -> std::result::Result<Option<KvBytes<'_>>, StorageError> {
+            self.inner.get(db, key)
+        }
+        fn cursor(&self, db: SubDbHandle) -> std::result::Result<Self::Cursor<'_>, StorageError> {
+            self.inner.cursor(db)
+        }
+        fn entries(&self, db: SubDbHandle) -> std::result::Result<u64, StorageError> {
+            self.inner.entries(db)
+        }
+        fn txnid(&self) -> u64 {
+            self.inner.txnid()
+        }
+        fn open_subdb_existing(
+            &self,
+            name: &str,
+            flags: DbFlags,
+        ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
+            self.inner.open_subdb_existing(name, flags)
+        }
+        fn is_integer_key(&self, db: SubDbHandle) -> std::result::Result<bool, StorageError> {
+            self.inner.is_integer_key(db)
+        }
+        fn count_in(
+            &self,
+            db: SubDbHandle,
+            start: std::ops::Bound<&[u8]>,
+            end: std::ops::Bound<&[u8]>,
+        ) -> std::result::Result<Option<u64>, StorageError> {
+            self.count_ins.set(self.count_ins.get() + 1);
+            self.inner.count_in(db, start, end)
+        }
+        fn scan_with<B, E>(
+            &self,
+            db: SubDbHandle,
+            start: std::ops::Bound<&[u8]>,
+            end: std::ops::Bound<&[u8]>,
+            reverse: bool,
+            f: impl FnMut(&[u8], &[u8]) -> std::result::Result<std::ops::ControlFlow<B>, E>,
+        ) -> std::result::Result<Option<B>, E>
+        where
+            E: From<StorageError>,
+        {
+            self.scans.set(self.scans.get() + 1);
+            self.inner.scan_with(db, start, end, reverse, f)
+        }
+    }
+
+    // Add bucket 1 (`EntityKey(130)`) so advancing from bucket 0 to bucket 1 has `cb.bucket + 1 == target_bucket`
+    // (`0` intermediate blocks -> `0` `count_in` calls!).
+    drop(ro);
+    let mut w2 = store.begin_write().unwrap();
+    let db_adj = w2.open_subdb("idx/2/0", DbFlags::DEFAULT).unwrap();
+    let mut stats2 = TextStats::empty(1);
+    for (ek, doc_terms) in [
+        (EntityKey(1), &["adj", "w1", "w2"][..]),
+        (EntityKey(130), &["adj", "nextonly", "w1"][..]),
+        (EntityKey(400), &["w2", "far"][..]),
+    ] {
+        let len = doc_terms.len() as u64;
+        let doc = StoredDoc {
+            weighted_doc_len: len,
+            field_lens: vec![len],
+            terms: doc_terms
+                .iter()
+                .enumerate()
+                .map(|(p, t)| ((*t).to_string(), 1, vec![(0u8, vec![p as u32])]))
+                .collect(),
+        };
+        insert_stored_doc(&mut w2, db_adj, ek, &doc, &mut stats2).unwrap();
+    }
+    w2.put(db_adj, &[TAG_STATS], &stats2.encode()).unwrap();
+    w2.commit().unwrap();
+
+    let ro2 = store.begin_read().unwrap();
+    let spy = CountingTextRead { inner: &ro2, count_ins: std::cell::Cell::new(0), scans: std::cell::Cell::new(0) };
+    // Opening `"adj"` at `initial_target = EntityKey(0)` (`target_bucket == 0`) then advancing from bucket 0
+    // directly to adjacent bucket 1 (`EntityKey(130)`) must issue 0 `count_in` calls!
+    let dict_adj = ro2.get_with(db_adj, &dict_key("adj"), TermDictEntry::decode).unwrap().unwrap();
+    let (Some(mut cur_adj), _) =
+        query::BmwTermCursor::open_from_dict(&spy, db_adj, "adj", dict_adj, &stats2, EntityKey(0)).unwrap()
+    else {
+        panic!("expected adj cursor");
+    };
+    assert_eq!(spy.count_ins.get(), 0, "target_bucket==0 must issue 0 count_in calls");
+    cur_adj.advance_to(&spy, db_adj, EntityKey(130)).unwrap();
+    assert_eq!(cur_adj.cur_doc, Some(EntityKey(130)));
+    assert_eq!(spy.count_ins.get(), 0, "adjacent cb.bucket+1==target_bucket must issue 0 count_in calls");
+
+    // Directly exercise `BmwTermCursor::{probe_ge, block_ub_at, block_end_covering}` cache hits!
+    let dict_w2 = ro2.get_with(db_adj, &dict_key("w2"), TermDictEntry::decode).unwrap().unwrap();
+    spy.scans.set(0);
+    let (Some(mut cur_w2), _) =
+        query::BmwTermCursor::open_from_dict(&spy, db_adj, "w2", dict_w2, &stats2, EntityKey(0)).unwrap()
+    else {
+        panic!("expected cursor");
+    };
+    assert_eq!(spy.scans.get(), 1, "open_from_dict does 1 scan");
+    // `cb.bucket == 0 == target_bucket`: `block_ub_at` and `block_end_covering` hit `cur_block` with 0 scans!
+    assert!(cur_w2.block_ub_at(&spy, db_adj, EntityKey(1), 2.0).unwrap() > 0.0);
+    assert_eq!(cur_w2.block_end_covering(&spy, db_adj, EntityKey(1)).unwrap(), 1);
+    assert_eq!(cur_w2.block_end_covering(&spy, db_adj, EntityKey(0)).unwrap(), 1);
+    assert_eq!(spy.scans.get(), 1, "cb.bucket == target_bucket must do 0 extra scans");
+    // `target_bucket == 2 > cb.bucket == 0`: first `block_ub_at` calls `probe_ge` (1 scan), second `block_end_covering`
+    // at the same `target_bucket == 2` hits `self.probe` (`qb == target_bucket`) with 0 extra scans!
+    assert_eq!(cur_w2.block_ub_at(&spy, db_adj, EntityKey(260), 2.0).unwrap(), 0.0);
+    assert_eq!(spy.scans.get(), 2);
+    assert_eq!(cur_w2.block_end_covering(&spy, db_adj, EntityKey(260)).unwrap(), (3u64 << BLOCK_SHIFT) - 1);
+    assert_eq!(spy.scans.get(), 2, "probe_ge cache hit must do 0 extra scans");
 }

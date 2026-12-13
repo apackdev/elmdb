@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BinaryHeap};
 
 use elmdb_engine::{
     CompiledSchema, EdgeDelta, Engine, EntityDelta, EntityKey, IndexDef, IndexId, IndexKind, MaintReceipt, SystemDbs,
-    read_packed_row,
+    read_row_header,
 };
 use elmdb_projections::{BuildState, ExternalProjection, IndexMismatch};
 use elmdb_storage::{Clock, DbFlags, KvBytes, KvCursor, KvMut, KvRead, KvStore, KvWrite, StorageError, SubDbHandle};

@@ -1023,6 +1023,24 @@ std::thread_local! {
     static TEST_ZSTD_COMPRESS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
+#[cfg(not(loom))]
+std::thread_local! {
+    static TEST_ZSTD_DECOMPRESS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[cfg(not(loom))]
+pub(crate) fn test_reset_zstd_decompress_calls() {
+    TEST_ZSTD_DECOMPRESS_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+#[cfg(not(loom))]
+pub(crate) fn test_zstd_decompress_calls() -> usize {
+    TEST_ZSTD_DECOMPRESS_CALLS.with(|c| c.get())
+}
+
 /// Level-1 zstd compression reusing a thread-local `zstd::bulk::Compressor` (avoids per-field `ZSTD_CCtx` churn).
 fn compress_zstd_level1(raw: &[u8]) -> Option<Vec<u8>> {
     #[cfg(test)]
@@ -1043,6 +1061,9 @@ fn compress_zstd_level1(raw: &[u8]) -> Option<Vec<u8>> {
 /// above 64 KiB (defeating 4 GiB OOM bomb headers), and enforces `decompressed.len() == expected_len <= max_bytes`.
 fn decompress_zstd_bounded(compressed: &[u8], expected_len: usize, max_bytes: usize) -> Result<Vec<u8>> {
     use zstd::stream::raw::{DParameter, Decoder, InBuffer, Operation, OutBuffer};
+    #[cfg(test)]
+    #[cfg(not(loom))]
+    TEST_ZSTD_DECOMPRESS_CALLS.with(|c| c.set(c.get() + 1));
     if expected_len > max_bytes {
         return Err(ElmdbError::new(
             ErrorCode::Corrupted,
@@ -1182,6 +1203,22 @@ fn decode_inline_field(payload: &[u8], fflags: u8, val_off: usize, min_off: usiz
     Ok((field_ref.into_owned(), consumed))
 }
 
+/// Outcome of probing a single `FieldId` in `PackedRowRef`'s 8-byte `FieldDir` without
+/// decompressing or decoding any inline payload or spilled blob.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldDirProbe {
+    Inline { fflags: u8, val_off: usize },
+    SpilledBlob { expected_len: usize },
+}
+
+enum BlobDecodeMode<F> {
+    Eager(F),
+    PlanOnly,
+}
+
+pub type PlannedBlobList = Vec<(FieldId, usize)>;
+type FilteredDecodeOut = (PackedRow, bool, PlannedBlobList, PlannedBlobList);
+
 impl<'a> PackedRowRef<'a> {
     /// Parses the fixed header, `ext_id`, `FieldDir`, and inline `ExtraFields` bounds in O(1)
     /// with zero heap allocations.
@@ -1205,21 +1242,9 @@ impl<'a> PackedRowRef<'a> {
         usize::from(self.header.field_count)
     }
 
-    /// Looks up a single declared field via O(log F) binary search in `FieldDir`, returning a
-    /// zero-copy `DecodedFieldRef::Borrowed(ScalarRef)` for uncompressed inline scalar fields
-    /// without re-parsing the row header or allocating `ext_id`.
-    pub fn get_field_ref<'b, F>(&self, target: FieldId, load_blob: F) -> Result<Option<DecodedFieldRef<'a>>>
-    where
-        F: FnMut(FieldId) -> Result<Option<std::borrow::Cow<'b, [u8]>>>,
-    {
-        self.get_field_ref_with_bytes(target, load_blob)
-    }
-
-    fn get_field_ref_with_bytes<F, B>(&self, target: FieldId, mut load_blob: F) -> Result<Option<DecodedFieldRef<'a>>>
-    where
-        F: FnMut(FieldId) -> Result<Option<B>>,
-        B: AsRef<[u8]>,
-    {
+    /// Pure O(log F) binary search in `FieldDir` returning the field's storage location without
+    /// decompressing or decoding any inline payload or spilled blob.
+    pub fn probe_field_dir(&self, target: FieldId) -> Result<Option<FieldDirProbe>> {
         let mut lo = 0usize;
         let mut hi = self.field_count();
         while lo < hi {
@@ -1236,28 +1261,87 @@ impl<'a> PackedRowRef<'a> {
                                 "FIELD_FLAG_BLOB set without row FLAG_HAS_BLOBS",
                             ));
                         }
-                        let raw_blob = load_blob(target)?.ok_or_else(|| {
-                            ElmdbError::new(ErrorCode::Corrupted, format!("missing blob for field {target:?}"))
-                        })?;
-                        let decompressed = decompress_blob(raw_blob.as_ref())?;
-                        if val_off != decompressed.len() {
-                            return Err(ElmdbError::new(
-                                ErrorCode::Corrupted,
-                                format!("FieldDir blob length {val_off} != decompressed length {}", decompressed.len()),
-                            ));
-                        }
-                        let (val, consumed) = decode_value(&decompressed)?;
-                        if consumed != decompressed.len() {
-                            return Err(ElmdbError::new(ErrorCode::Corrupted, "trailing bytes in blob value"));
-                        }
-                        return Ok(Some(DecodedFieldRef::Owned(val)));
+                        return Ok(Some(FieldDirProbe::SpilledBlob { expected_len: val_off }));
                     }
-                    let (field_ref, _) = decode_inline_field_ref(self.payload, fflags, val_off, self.values_base)?;
-                    return Ok(Some(field_ref));
+                    return Ok(Some(FieldDirProbe::Inline { fflags, val_off }));
                 }
             }
         }
         Ok(None)
+    }
+
+    /// Decodes a single inline `FieldDirProbe::Inline` hit (`0` decompression unless `FIELD_FLAG_ZSTD` is set on this field).
+    pub fn decode_inline_dir_hit(&self, fflags: u8, val_off: usize) -> Result<DecodedFieldRef<'a>> {
+        let (field_ref, _) = decode_inline_field_ref(self.payload, fflags, val_off, self.values_base)?;
+        Ok(field_ref)
+    }
+
+    /// Looks up a single dynamic `extra` field in inline `ExtraFields` without touching any declared
+    /// field or spilled blob, skipping non-matching `extra` values in O(1) with zero heap allocations.
+    pub fn get_inline_extra_field(&self, target_name: &str) -> Result<Option<CanonicalValue>> {
+        let Some(extra_slice) = self.inline_extra else {
+            return Ok(None);
+        };
+        if (self.header.flags & FLAG_EXTRA_ZSTD) != 0 {
+            let mut zcur = ByteCursor::new(extra_slice);
+            let orig_len = zcur.read_u32("truncated compressed ExtraFields header")? as usize;
+            let decompressed = decompress_zstd_bounded(zcur.remaining(), orig_len, INLINE_BLOB_THRESHOLD)?;
+            lookup_extra_field_in_slice(&decompressed, target_name)
+        } else {
+            lookup_extra_field_in_slice(extra_slice, target_name)
+        }
+    }
+
+    /// Looks up a single declared field via O(log F) binary search in `FieldDir`, returning a
+    /// zero-copy `DecodedFieldRef::Borrowed(ScalarRef)` for uncompressed inline scalar fields
+    /// without re-parsing the row header or allocating `ext_id`.
+    pub fn get_field_ref<'b, F>(&self, target: FieldId, load_blob: F) -> Result<Option<DecodedFieldRef<'a>>>
+    where
+        F: FnMut(FieldId) -> Result<Option<std::borrow::Cow<'b, [u8]>>>,
+    {
+        self.get_field_ref_with_bytes(target, load_blob)
+    }
+
+    fn get_field_ref_with_bytes<F, B>(&self, target: FieldId, mut load_blob: F) -> Result<Option<DecodedFieldRef<'a>>>
+    where
+        F: FnMut(FieldId) -> Result<Option<B>>,
+        B: AsRef<[u8]>,
+    {
+        match self.probe_field_dir(target)? {
+            None => Ok(None),
+            Some(FieldDirProbe::SpilledBlob { expected_len }) => {
+                let raw_blob = load_blob(target)?.ok_or_else(|| {
+                    ElmdbError::new(ErrorCode::Corrupted, format!("missing blob for field {target:?}"))
+                })?;
+                let val = decode_spilled_blob_value(expected_len, raw_blob.as_ref())?;
+                Ok(Some(DecodedFieldRef::Owned(val)))
+            }
+            Some(FieldDirProbe::Inline { fflags, val_off }) => Ok(Some(self.decode_inline_dir_hit(fflags, val_off)?)),
+        }
+    }
+
+    /// Non-reentrant zero-copy inline row decode safe to invoke inside a `KvRead::get_with` /
+    /// `get_many_with` closure: decodes the header, inline `ExtraFields` (if `include_extra`), and
+    /// matching inline declared fields directly from the borrowed B-tree leaf slice, returning
+    /// `(partial_row, need_spilled_extra, ascending_spilled_field_blobs)` for follow-up batch hydration.
+    pub fn decode_inline_and_plan_blobs<P>(
+        &self,
+        include_extra: bool,
+        full_decode: bool,
+        include: P,
+    ) -> Result<(PackedRow, bool, PlannedBlobList)>
+    where
+        P: Fn(FieldId) -> bool,
+    {
+        let (row, need_extra, planned_blobs, _) = self
+            .decode_filtered_inner::<fn(FieldId) -> Result<Option<&'static [u8]>>, P, _, &'static [u8]>(
+                include_extra,
+                full_decode,
+                include,
+                |_, _| false,
+                BlobDecodeMode::PlanOnly,
+            )?;
+        Ok((row, need_extra, planned_blobs))
     }
 
     /// Unified filtered row decoder shared by [`decode_row`] (`full_decode = true`),
@@ -1269,8 +1353,32 @@ impl<'a> PackedRowRef<'a> {
         full_decode: bool,
         include: P,
         skip_blob: S,
-        mut load_blob: F,
+        load_blob: F,
     ) -> Result<(PackedRow, Vec<(FieldId, usize)>)>
+    where
+        F: FnMut(FieldId) -> Result<Option<B>>,
+        B: AsRef<[u8]>,
+        P: Fn(FieldId) -> bool,
+        S: Fn(FieldId, usize) -> bool,
+    {
+        let (row, _, _, skipped) = self.decode_filtered_inner(
+            include_extra,
+            full_decode,
+            include,
+            skip_blob,
+            BlobDecodeMode::Eager(load_blob),
+        )?;
+        Ok((row, skipped))
+    }
+
+    fn decode_filtered_inner<F, P, S, B>(
+        &self,
+        include_extra: bool,
+        full_decode: bool,
+        include: P,
+        skip_blob: S,
+        mut blob_mode: BlobDecodeMode<F>,
+    ) -> Result<FilteredDecodeOut>
     where
         F: FnMut(FieldId) -> Result<Option<B>>,
         B: AsRef<[u8]>,
@@ -1281,13 +1389,21 @@ impl<'a> PackedRowRef<'a> {
         let count = self.field_count();
 
         let mut extra = BTreeMap::new();
+        let mut need_spilled_extra = false;
         if header.has_extra() {
             if header.extra_spilled() {
                 if include_extra {
-                    let raw_blob = load_blob(EXTRA_BLOB_FIELD_ID)?
-                        .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "missing spilled ExtraFields blob"))?;
-                    let extra_slice = decompress_blob(raw_blob.as_ref())?;
-                    decode_extra_slice(&extra_slice, &mut extra)?;
+                    match &mut blob_mode {
+                        BlobDecodeMode::Eager(load_blob) => {
+                            let raw_blob = load_blob(EXTRA_BLOB_FIELD_ID)?.ok_or_else(|| {
+                                ElmdbError::new(ErrorCode::Corrupted, "missing spilled ExtraFields blob")
+                            })?;
+                            decode_spilled_extra_blob_into(raw_blob.as_ref(), &mut extra)?;
+                        }
+                        BlobDecodeMode::PlanOnly => {
+                            need_spilled_extra = true;
+                        }
+                    }
                 }
             } else if let Some(extra_slice) = self.inline_extra
                 && include_extra
@@ -1305,6 +1421,7 @@ impl<'a> PackedRowRef<'a> {
         }
 
         let mut fields = BTreeMap::new();
+        let mut planned_blobs = Vec::new();
         let mut skipped_blobs = Vec::new();
         let mut prev_fid: Option<FieldId> = None;
         let mut prev_inline_off: Option<usize> = None;
@@ -1340,20 +1457,18 @@ impl<'a> PackedRowRef<'a> {
                     skipped_blobs.push((fid, val_off));
                     continue;
                 }
-                let raw_blob = load_blob(fid)?
-                    .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, format!("missing blob for field {fid:?}")))?;
-                let decompressed = decompress_blob(raw_blob.as_ref())?;
-                if val_off != decompressed.len() {
-                    return Err(ElmdbError::new(
-                        ErrorCode::Corrupted,
-                        format!("FieldDir blob length {val_off} != decompressed length {}", decompressed.len()),
-                    ));
+                match &mut blob_mode {
+                    BlobDecodeMode::Eager(load_blob) => {
+                        let raw_blob = load_blob(fid)?.ok_or_else(|| {
+                            ElmdbError::new(ErrorCode::Corrupted, format!("missing blob for field {fid:?}"))
+                        })?;
+                        let v = decode_spilled_blob_value(val_off, raw_blob.as_ref())?;
+                        fields.insert(fid, v);
+                    }
+                    BlobDecodeMode::PlanOnly => {
+                        planned_blobs.push((fid, val_off));
+                    }
                 }
-                let (v, consumed) = decode_value(&decompressed)?;
-                if consumed != decompressed.len() {
-                    return Err(ElmdbError::new(ErrorCode::Corrupted, "trailing bytes in blob value"));
-                }
-                fields.insert(fid, v);
             } else {
                 if val_off < self.values_base || val_off >= self.payload.len() {
                     return Err(ElmdbError::new(ErrorCode::Corrupted, "FieldDir offset out of bounds"));
@@ -1390,8 +1505,65 @@ impl<'a> PackedRowRef<'a> {
             return Err(ElmdbError::new(ErrorCode::Corrupted, "trailing bytes in PackedRow payload"));
         }
 
-        Ok((PackedRow { header, fields, extra }, skipped_blobs))
+        Ok((PackedRow { header, fields, extra }, need_spilled_extra, planned_blobs, skipped_blobs))
     }
+}
+
+/// Decompresses and decodes a spilled declared-field blob from its borrowed `dbs.blobs` slice.
+pub fn decode_spilled_blob_value(expected_len: usize, raw_blob: &[u8]) -> Result<CanonicalValue> {
+    let decompressed = decompress_blob(raw_blob)?;
+    if expected_len != decompressed.len() {
+        return Err(ElmdbError::new(
+            ErrorCode::Corrupted,
+            format!("FieldDir blob length {expected_len} != decompressed length {}", decompressed.len()),
+        ));
+    }
+    let (v, consumed) = decode_value(&decompressed)?;
+    if consumed != decompressed.len() {
+        return Err(ElmdbError::new(ErrorCode::Corrupted, "trailing bytes in blob value"));
+    }
+    Ok(v)
+}
+
+/// Decompresses and decodes a spilled `EXTRA_BLOB_FIELD_ID` blob into `out`.
+pub fn decode_spilled_extra_blob_into(raw_blob: &[u8], out: &mut BTreeMap<String, CanonicalValue>) -> Result<()> {
+    let extra_slice = decompress_blob(raw_blob)?;
+    decode_extra_slice(&extra_slice, out)
+}
+
+/// Decompresses a spilled `EXTRA_BLOB_FIELD_ID` blob and looks up a single dynamic `extra` field
+/// without allocating or decoding non-matching `extra` entries.
+pub fn lookup_spilled_extra_blob(raw_blob: &[u8], target_name: &str) -> Result<Option<CanonicalValue>> {
+    let extra_slice = decompress_blob(raw_blob)?;
+    lookup_extra_field_in_slice(&extra_slice, target_name)
+}
+
+fn lookup_extra_field_in_slice(extra_slice: &[u8], target_name: &str) -> Result<Option<CanonicalValue>> {
+    let mut cur = ByteCursor::new(extra_slice);
+    let extra_count = cur.read_u32("truncated ExtraFields count")? as usize;
+    let mut found = None;
+    for _ in 0..extra_count {
+        let klen = cur.read_u32("truncated extra key len")? as usize;
+        let key_bytes = cur.take(klen, "truncated extra key")?;
+        let key = std::str::from_utf8(key_bytes)
+            .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid UTF-8 extra key"))?;
+        let consumed = if key == target_name {
+            let (val, c) = decode_value(cur.remaining())?;
+            found = Some(val);
+            c
+        } else {
+            let (_, c) = decode_value_ref(cur.remaining())?;
+            c
+        };
+        cur.pos = cur
+            .pos
+            .checked_add(consumed)
+            .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "extra value offset overflow"))?;
+    }
+    if cur.pos != extra_slice.len() {
+        return Err(ElmdbError::new(ErrorCode::Corrupted, "trailing bytes in ExtraFields"));
+    }
+    Ok(found)
 }
 
 /// Decodes a single declared field via O(log F) binary search in `FieldDir` without decompressing

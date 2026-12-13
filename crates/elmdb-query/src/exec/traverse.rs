@@ -1,5 +1,39 @@
 use super::*;
 
+fn collect_unique_neighbors_budgeted<R: KvRead>(
+    ctx: &mut ExecCtx<'_, R>,
+    u: EntityKey,
+    rel_kinds: &[RelKindId],
+    dir: EdgeDir,
+) -> Result<(Vec<EntityKey>, usize)> {
+    let mut nexts = Vec::new();
+    let mut charged = 0usize;
+    {
+        let mut cur = ctx.txn.cursor(ctx.dbs.adj)?;
+        if matches!(dir, EdgeDir::Out | EdgeDir::Both) {
+            visit_adj_out_with_cursor(&mut cur, u, rel_kinds, |dst, _, _| {
+                ctx.check_cancel()?;
+                ctx.charge_heap(8)?;
+                charged = charged.saturating_add(8);
+                nexts.push(dst);
+                Ok(())
+            })?;
+        }
+        if matches!(dir, EdgeDir::In | EdgeDir::Both) {
+            visit_adj_in_with_cursor(&mut cur, u, rel_kinds, |src, _, _| {
+                ctx.check_cancel()?;
+                ctx.charge_heap(8)?;
+                charged = charged.saturating_add(8);
+                nexts.push(src);
+                Ok(())
+            })?;
+        }
+    }
+    nexts.sort_unstable();
+    nexts.dedup();
+    Ok((nexts, charged))
+}
+
 pub(super) fn eval_traverse<R: KvRead>(
     ctx: &mut ExecCtx<'_, R>,
     input: &LogicalNode,
@@ -51,19 +85,8 @@ pub(super) fn eval_traverse<R: KvRead>(
                     continue;
                 }
                 ctx.recorder.record_edge_adj(u, rel_kinds, *dir);
-                let mut nexts = Vec::new();
-                if matches!(dir, EdgeDir::Out | EdgeDir::Both) {
-                    for (dst, _, _) in scan_adj_out_raw(ctx.txn, &ctx.dbs, u, rel_kinds)? {
-                        nexts.push(dst);
-                    }
-                }
-                if matches!(dir, EdgeDir::In | EdgeDir::Both) {
-                    for (src, _, _) in scan_adj_in_raw(ctx.txn, &ctx.dbs, u, rel_kinds)? {
-                        nexts.push(src);
-                    }
-                }
-                nexts.sort_unstable();
-                nexts.dedup();
+                let (nexts, nexts_charged) = collect_unique_neighbors_budgeted(ctx, u, rel_kinds, *dir)?;
+                ctx.heap_used = ctx.heap_used.saturating_sub(nexts_charged);
                 for v in nexts {
                     if visited.contains_key(&v) || hidden.contains(&v) {
                         continue;
@@ -143,19 +166,8 @@ pub(super) fn eval_traverse<R: KvRead>(
                     continue;
                 }
                 ctx.recorder.record_edge_adj(u, rel_kinds, *dir);
-                let mut nexts = Vec::new();
-                if matches!(dir, EdgeDir::Out | EdgeDir::Both) {
-                    for (dst, _, _) in scan_adj_out_raw(ctx.txn, &ctx.dbs, u, rel_kinds)? {
-                        nexts.push(dst);
-                    }
-                }
-                if matches!(dir, EdgeDir::In | EdgeDir::Both) {
-                    for (src, _, _) in scan_adj_in_raw(ctx.txn, &ctx.dbs, u, rel_kinds)? {
-                        nexts.push(src);
-                    }
-                }
-                nexts.sort_unstable();
-                nexts.dedup();
+                let (nexts, nexts_charged) = collect_unique_neighbors_budgeted(ctx, u, rel_kinds, *dir)?;
+                ctx.heap_used = ctx.heap_used.saturating_sub(nexts_charged);
                 for v in nexts {
                     if parent.contains_key(&v) || hidden.contains(&v) {
                         continue;
@@ -275,21 +287,11 @@ pub(super) fn eval_shortest_path_bidir<R: KvRead>(
             for u in std::mem::take(&mut fwd_frontier) {
                 ctx.check_cancel()?;
                 ctx.recorder.record_edge_adj(u, rel_kinds, dir);
-                let mut nexts = Vec::new();
-                if matches!(dir, EdgeDir::Out | EdgeDir::Both) {
-                    for (dst, _, _) in scan_adj_out_raw(ctx.txn, &ctx.dbs, u, rel_kinds)? {
-                        nexts.push(dst);
-                    }
-                }
-                if matches!(dir, EdgeDir::In | EdgeDir::Both) {
-                    for (src, _, _) in scan_adj_in_raw(ctx.txn, &ctx.dbs, u, rel_kinds)? {
-                        nexts.push(src);
-                    }
-                }
-                nexts.sort_unstable();
-                nexts.dedup();
+                let (nexts, nexts_charged) = collect_unique_neighbors_budgeted(ctx, u, rel_kinds, dir)?;
+                ctx.heap_used = ctx.heap_used.saturating_sub(nexts_charged);
                 for v in nexts {
                     if bwd_dist.get(&v) == Some(&d_bwd) {
+                        ctx.charge_heap(16)?;
                         meeting_edges.push((u, v));
                         continue;
                     }
@@ -326,22 +328,12 @@ pub(super) fn eval_shortest_path_bidir<R: KvRead>(
             for u in std::mem::take(&mut bwd_frontier) {
                 ctx.check_cancel()?;
                 ctx.recorder.record_edge_adj(u, rel_kinds, rev_dir);
-                let mut nexts = Vec::new();
-                if matches!(rev_dir, EdgeDir::Out | EdgeDir::Both) {
-                    for (dst, _, _) in scan_adj_out_raw(ctx.txn, &ctx.dbs, u, rel_kinds)? {
-                        nexts.push(dst);
-                    }
-                }
-                if matches!(rev_dir, EdgeDir::In | EdgeDir::Both) {
-                    for (src, _, _) in scan_adj_in_raw(ctx.txn, &ctx.dbs, u, rel_kinds)? {
-                        nexts.push(src);
-                    }
-                }
-                nexts.sort_unstable();
-                nexts.dedup();
+                let (nexts, nexts_charged) = collect_unique_neighbors_budgeted(ctx, u, rel_kinds, rev_dir)?;
+                ctx.heap_used = ctx.heap_used.saturating_sub(nexts_charged);
                 for v in nexts {
                     if fwd_dist.get(&v) == Some(&d_fwd) {
                         // In forward graph direction, edge is `v -> u`.
+                        ctx.charge_heap(16)?;
                         meeting_edges.push((v, u));
                         continue;
                     }
@@ -385,30 +377,51 @@ pub(super) fn eval_shortest_path_bidir<R: KvRead>(
             let mut fwd_seen: FxHashSet<EntityKey> = FxHashSet::default();
             let mut fwd_q: VecDeque<EntityKey> = VecDeque::new();
 
+            let mut recon_charged = meeting_edges.len().saturating_mul(16);
             for (u, v) in meeting_edges {
+                ctx.check_cancel()?;
+                let edge_b = if sp_adj.contains_key(&u) { 8 } else { 40 };
+                ctx.charge_heap(edge_b)?;
+                recon_charged = recon_charged.saturating_add(edge_b);
                 sp_adj.entry(u).or_default().push(v);
                 if back_seen.insert(u) {
+                    ctx.charge_heap(24)?;
+                    recon_charged = recon_charged.saturating_add(24);
                     back_q.push_back(u);
                 }
                 if fwd_seen.insert(v) {
+                    ctx.charge_heap(24)?;
+                    recon_charged = recon_charged.saturating_add(24);
                     fwd_q.push_back(v);
                 }
             }
             while let Some(x) = back_q.pop_front() {
+                ctx.check_cancel()?;
                 if let Some(preds) = fwd_preds.get(&x) {
                     for &p in preds {
+                        let edge_b = if sp_adj.contains_key(&p) { 8 } else { 40 };
+                        ctx.charge_heap(edge_b)?;
+                        recon_charged = recon_charged.saturating_add(edge_b);
                         sp_adj.entry(p).or_default().push(x);
                         if back_seen.insert(p) {
+                            ctx.charge_heap(24)?;
+                            recon_charged = recon_charged.saturating_add(24);
                             back_q.push_back(p);
                         }
                     }
                 }
             }
             while let Some(x) = fwd_q.pop_front() {
+                ctx.check_cancel()?;
                 if let Some(succs) = bwd_succs.get(&x) {
                     for &s in succs {
+                        let edge_b = if sp_adj.contains_key(&x) { 8 } else { 40 };
+                        ctx.charge_heap(edge_b)?;
+                        recon_charged = recon_charged.saturating_add(edge_b);
                         sp_adj.entry(x).or_default().push(s);
                         if fwd_seen.insert(s) {
+                            ctx.charge_heap(24)?;
+                            recon_charged = recon_charged.saturating_add(24);
                             fwd_q.push_back(s);
                         }
                     }
@@ -427,6 +440,10 @@ pub(super) fn eval_shortest_path_bidir<R: KvRead>(
                 path.push(next);
                 cur = next;
             }
+            drop(sp_adj);
+            drop(back_seen);
+            drop(fwd_seen);
+            ctx.heap_used = ctx.heap_used.saturating_sub(recon_charged);
             let out: Vec<(EntityKey, f64)> = path.into_iter().enumerate().map(|(i, k)| (k, i as f64)).collect();
             return Ok(StreamOp::from_vec(out));
         }

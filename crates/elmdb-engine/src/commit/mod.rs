@@ -19,7 +19,7 @@ use crate::catalog::{
 use crate::ids::{EntityKey, FieldId, FieldMask, IndexId, RelKey, RelKindId, TypeId, TypeMask};
 use crate::row::{
     INLINE_BLOB_THRESHOLD, MAX_EXT_ID_BYTES, PackedEdge, PackedRow, PackedRowRef, RowHeader, blob_field_ids_of,
-    blob_key, decode_row, decode_row_header, decode_row_skipping_blobs, decode_single_field, encode_row,
+    blob_key, decode_row, decode_row_header, decode_row_skipping_blobs, encode_row,
     encode_row_with_reuse_preserving_blobs, patch_row_timestamps_in_place,
 };
 #[cfg(test)]
@@ -44,8 +44,8 @@ use self::open::*;
 use self::ops::*;
 use self::read::*;
 pub use self::read::{
-    count_type_keys, get_counter_in_txn, list_counters_in_txn, lookup_ext_id_in_txn, max_type_key,
-    next_counter_bounded_in_txn, next_counter_in_txn, read_commit_seq, read_maint_seq, read_packed_field,
+    count_type_keys, get_counter_in_txn, hydrate_planned_blobs_in_txn, list_counters_in_txn, lookup_ext_id_in_txn,
+    max_type_key, next_counter_bounded_in_txn, next_counter_in_txn, read_commit_seq, read_maint_seq, read_packed_field,
     read_packed_row, read_packed_row_projected, read_raw_dump_row, read_raw_stored_row,
     read_relations_in_filtered_in_txn, read_relations_in_in_txn, read_relations_out_filtered_in_txn,
     read_relations_out_in_txn, read_row_header, read_schema_epoch, read_single_field, read_stored_row, scan_adj_in_raw,

@@ -61,6 +61,29 @@ impl HardwoodAccess for HardwoodDirectReadTxn<'_> {
     }
 }
 
+fn actor_scan_bounded_with<R: KvRead, B, E: From<StorageError>>(
+    txn: &R,
+    db: SubDbHandle,
+    start: Bound<&[u8]>,
+    end: Bound<&[u8]>,
+    reverse: bool,
+    limit: usize,
+    mut each: impl FnMut(&[u8], &[u8]) -> Result<ControlFlow<B>, E>,
+) -> Result<elmdb_storage::BoundedScanStop<B>, E> {
+    let rows = txn.scan_range_bounded(db, start, end, reverse, limit).map_err(E::from)?.unwrap_or_default();
+    let fetched = rows.len();
+    for (k, v) in rows {
+        if let ControlFlow::Break(b) = each(&k, &v)? {
+            return Ok(elmdb_storage::BoundedScanStop::Break(b));
+        }
+    }
+    if fetched < limit {
+        Ok(elmdb_storage::BoundedScanStop::Exhausted(fetched))
+    } else {
+        Ok(elmdb_storage::BoundedScanStop::ReachedLimit)
+    }
+}
+
 fn actor_scan_with<R: KvRead, B, E: From<StorageError>>(
     txn: &R,
     db: SubDbHandle,
@@ -147,6 +170,24 @@ impl KvRead for HardwoodDirectReadTxn<'_> {
         match self {
             Self::Snap(s, _) => s.scan_with(db, start, end, reverse, each),
             Self::Actor(a) => a.scan_with(db, start, end, reverse, each),
+        }
+    }
+
+    fn scan_bounded_with<B, E>(
+        &self,
+        db: SubDbHandle,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        reverse: bool,
+        limit: usize,
+        each: impl FnMut(&[u8], &[u8]) -> Result<ControlFlow<B>, E>,
+    ) -> Result<elmdb_storage::BoundedScanStop<B>, E>
+    where
+        E: From<StorageError>,
+    {
+        match self {
+            Self::Snap(s, _) => s.scan_bounded_with(db, start, end, reverse, limit, each),
+            Self::Actor(a) => a.scan_bounded_with(db, start, end, reverse, limit, each),
         }
     }
 
@@ -402,6 +443,21 @@ impl KvRead for HardwoodActorReadTxn {
         E: From<StorageError>,
     {
         actor_scan_with(self, db, start, end, reverse, each)
+    }
+
+    fn scan_bounded_with<B, E>(
+        &self,
+        db: SubDbHandle,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        reverse: bool,
+        limit: usize,
+        each: impl FnMut(&[u8], &[u8]) -> Result<ControlFlow<B>, E>,
+    ) -> Result<elmdb_storage::BoundedScanStop<B>, E>
+    where
+        E: From<StorageError>,
+    {
+        actor_scan_bounded_with(self, db, start, end, reverse, limit, each)
     }
 
     fn cursor(&self, db: SubDbHandle) -> Result<Self::Cursor<'_>, StorageError> {
@@ -666,6 +722,21 @@ impl KvRead for HardwoodActorWriteTxn {
         E: From<StorageError>,
     {
         actor_scan_with(self, db, start, end, reverse, each)
+    }
+
+    fn scan_bounded_with<B, E>(
+        &self,
+        db: SubDbHandle,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        reverse: bool,
+        limit: usize,
+        each: impl FnMut(&[u8], &[u8]) -> Result<ControlFlow<B>, E>,
+    ) -> Result<elmdb_storage::BoundedScanStop<B>, E>
+    where
+        E: From<StorageError>,
+    {
+        actor_scan_bounded_with(self, db, start, end, reverse, limit, each)
     }
 
     fn cursor(&self, db: SubDbHandle) -> Result<Self::Cursor<'_>, StorageError> {

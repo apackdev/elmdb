@@ -9,7 +9,7 @@
 use std::collections::BTreeSet;
 
 use elmdb_engine::{EntityKey, FieldId, PackedRow};
-use elmdb_storage::{KvCursor, KvRead, SubDbHandle};
+use elmdb_storage::{KvRead, SubDbHandle};
 use elmdb_wire::{CanonicalValue, ElmdbError, ErrorCode, Result};
 use roaring::RoaringBitmap;
 
@@ -317,28 +317,40 @@ pub fn apply_delta<W: KvMut>(
 
 /// O(1) document-frequency lookup for a trigram.
 pub fn trigram_df<R: KvRead>(txn: &R, db: SubDbHandle, trig: &str) -> Result<u32> {
-    match txn.get(db, &df_key(trig))? {
-        Some(raw) if raw.len() == 4 => Ok(u32::from_le_bytes(raw.as_ref().try_into().expect("4"))),
-        Some(_) => Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt trig_df")),
-        None => Ok(0),
-    }
+    Ok(txn
+        .get_with(db, &df_key(trig), |raw| -> Result<u32> {
+            let arr: [u8; 4] = raw.try_into().map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "corrupt trig_df"))?;
+            Ok(u32::from_le_bytes(arr))
+        })?
+        .unwrap_or(0))
 }
 
 /// Scans all entities that exceeded `MAX_TRIGRAMS_PER_DOC` (`TAG_OVERFLOW`) so queries never suffer false negatives.
 pub fn scan_overflow_keys<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<Vec<EntityKey>> {
+    scan_overflow_keys_budgeted(txn, db, &mut crate::ScanBudget::unbounded())
+}
+
+pub fn scan_overflow_keys_budgeted<R: KvRead>(
+    txn: &R,
+    db: SubDbHandle,
+    budget: &mut crate::ScanBudget<'_>,
+) -> Result<Vec<EntityKey>> {
+    budget.check_cancel()?;
     let mut out = Vec::new();
-    let mut cur = txn.cursor(db)?;
-    let mut step = cur.seek_ge(&[TAG_OVERFLOW])?;
-    while let Some((k, _)) = step {
-        if k.first() != Some(&TAG_OVERFLOW) {
-            break;
-        }
-        if k.len() != 9 {
-            return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated trigram overflow key"));
-        }
-        out.push(EntityKey::from_be_bytes(k[1..9].try_into().expect("8")));
-        step = cur.next()?;
-    }
+    txn.scan_with(
+        db,
+        std::ops::Bound::Included(&[TAG_OVERFLOW][..]),
+        std::ops::Bound::Excluded(&[TAG_OVERFLOW + 1][..]),
+        false,
+        |k, _| -> Result<std::ops::ControlFlow<()>> {
+            if k.len() != 9 {
+                return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated trigram overflow key"));
+            }
+            budget.charge(8)?;
+            out.push(EntityKey::from_be_bytes(k[1..9].try_into().expect("8")));
+            Ok(std::ops::ControlFlow::Continue(()))
+        },
+    )?;
     Ok(out)
 }
 
@@ -349,65 +361,87 @@ pub fn scan_overflow_keys<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<Vec<Ent
 /// 3. Loads blocks of the rarest trigram and intersects with remaining trigrams block-by-block, exiting early
 ///    as soon as the surviving candidate set becomes empty, then unions `TAG_OVERFLOW` keys for zero false negatives.
 pub fn intersect_trigrams<R: KvRead>(txn: &R, db: SubDbHandle, required: &[String]) -> Result<Vec<EntityKey>> {
+    intersect_trigrams_budgeted(txn, db, required, &mut crate::ScanBudget::unbounded())
+}
+
+pub fn intersect_trigrams_budgeted<R: KvRead>(
+    txn: &R,
+    db: SubDbHandle,
+    required: &[String],
+    budget: &mut crate::ScanBudget<'_>,
+) -> Result<Vec<EntityKey>> {
     if required.is_empty() {
         return Ok(Vec::new());
     }
-    let overflow = scan_overflow_keys(txn, db)?;
+    budget.check_cancel()?;
     let mut ranked: Vec<(&str, u32)> = Vec::with_capacity(required.len());
     for t in required {
         let df = trigram_df(txn, db, t)?;
         if df == 0 {
-            return Ok(overflow);
+            return scan_overflow_keys_budgeted(txn, db, budget);
         }
         ranked.push((t.as_str(), df));
     }
+    let overflow = scan_overflow_keys_budgeted(txn, db, budget)?;
     ranked.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0)));
     ranked.dedup_by_key(|(t, _)| *t);
 
-    // Scan blocks of the rarest trigram.
+    // Scan blocks of the rarest trigram via zero-copy `scan_with`.
     let rarest = ranked[0].0;
     let mut prefix = Vec::with_capacity(2 + rarest.len());
     prefix.push(TAG_TRIGRAM);
     prefix.extend_from_slice(rarest.as_bytes());
     prefix.push(0x00);
+    let mut max_key = Vec::with_capacity(prefix.len() + 8);
+    max_key.extend_from_slice(&prefix);
+    max_key.extend_from_slice(&u64::MAX.to_be_bytes());
 
     let mut blocks: Vec<(u64, RoaringBitmap)> = Vec::new();
-    {
-        let mut cur = txn.cursor(db)?;
-        let mut step = cur.seek_ge(&prefix)?;
-        while let Some((k, v)) = step {
+    txn.scan_with(
+        db,
+        std::ops::Bound::Included(prefix.as_slice()),
+        std::ops::Bound::Included(max_key.as_slice()),
+        false,
+        |k, v| -> Result<std::ops::ControlFlow<()>> {
             if k.len() != prefix.len() + 8 || !k.starts_with(&prefix) {
-                break;
+                return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated trigram block key"));
             }
             let block = u64::from_be_bytes(k[prefix.len()..prefix.len() + 8].try_into().expect("8"));
             if block >= (1u64 << 48) {
                 return Err(ElmdbError::new(ErrorCode::Corrupted, "trigram block exceeds 48-bit key space"));
             }
-            blocks.push((block, decode_bitmap(&v)?));
-            step = cur.next()?;
-        }
-    }
+            budget.charge(v.len().saturating_add(32))?;
+            blocks.push((block, decode_bitmap(v)?));
+            Ok(std::ops::ControlFlow::Continue(()))
+        },
+    )?;
 
-    // Intersect remaining trigrams in ascending `df` order, dropping empty blocks early!
+    // Intersect remaining trigrams in ascending `df` order using sorted `get_many_with`!
     for &(trig, _) in &ranked[1..] {
         if blocks.is_empty() {
             break;
         }
+        budget.check_cancel()?;
+        let tkeys: Vec<Vec<u8>> = blocks.iter().map(|&(block, _)| trigram_key(trig, block)).collect();
         let mut next_blocks = Vec::with_capacity(blocks.len());
-        for (block, mut bm) in blocks {
-            if let Some(raw) = txn.get(db, &trigram_key(trig, block))? {
-                let other = decode_bitmap(&raw)?;
+        let mut old_iter = blocks.into_iter();
+        txn.get_many_with(db, &tkeys, |_idx, opt_raw| -> Result<()> {
+            let (block, mut bm) = old_iter.next().expect("1-to-1 with tkeys");
+            if let Some(raw) = opt_raw {
+                let other = decode_bitmap(raw)?;
                 bm &= other;
                 if !bm.is_empty() {
                     next_blocks.push((block, bm));
                 }
             }
-        }
+            Ok(())
+        })?;
         blocks = next_blocks;
     }
 
     let mut out = Vec::new();
     for (block, bm) in blocks {
+        budget.charge((bm.len() as usize).saturating_mul(8))?;
         let base = block << 16;
         for off in bm.iter() {
             out.push(EntityKey(base | (off as u64)));

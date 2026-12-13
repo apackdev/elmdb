@@ -4523,17 +4523,18 @@ fn phase2_round2_mutant_kill_coverage() {
         }),
         terminal: TerminalSpec::Ids,
     });
-    // Exact heap budget for deduplicated `[k4_trashed, k0]` -> `k2` (296 B):
-    // if `||` becomes `&&`, duplicate seeds add +48 B (344 B > 296 B) and fail ResourceLimit!
+    // Exact heap peak for deduplicated `[k4_trashed, k0]` -> `k2` including shortest-path DAG
+    // reconstruction (`248 B` frontier + `168 B` meeting/DAG peak = `416 B`):
+    // if `||` becomes `&&`, duplicate seeds add +48 B (464 B > 416 B) and fail ResourceLimit!
     let sp_res = qe
-        .execute(&engine, &sp_dup, ExecBudgets { max_traversal_visited: 4, max_heap_bytes: 296, ..Default::default() })
+        .execute(&engine, &sp_dup, ExecBudgets { max_traversal_visited: 4, max_heap_bytes: 416, ..Default::default() })
         .unwrap();
     assert_eq!(sp_res.result, QueryResult::Ids(vec![k0, k1, k2]));
     assert_eq!(
         qe.execute(
             &engine,
             &sp_dup,
-            ExecBudgets { max_traversal_visited: 4, max_heap_bytes: 295, ..Default::default() }
+            ExecBudgets { max_traversal_visited: 4, max_heap_bytes: 415, ..Default::default() }
         )
         .unwrap_err()
         .code,

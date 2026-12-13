@@ -142,7 +142,7 @@ where
                 let after = if let Some(off) = *offset {
                     if off > 0 { Some(Cursor::Offset(off)) } else { None }
                 } else if let Some(token) = after_cursor {
-                    let expected_hash = plan_cursor_fingerprint(&node, &order);
+                    let expected_hash = plan_cursor_fingerprint(schema, &node, &order);
                     Some(decode_opaque_cursor(token, &expected_hash, &order)?)
                 } else if let Some(aid) = after_id {
                     let key = resolve_ext_id(aid)?.ok_or_else(|| {
@@ -334,6 +334,11 @@ where
             }
         };
         node = LogicalNode::Terminal { input: Box::new(node), terminal };
+    } else if !matches!(node, LogicalNode::GraphAnalyze { .. }) {
+        // Normalize omitted terminal (`terminal: None`) onto `TerminalSpec::Ids` (except bare
+        // `GraphAnalyze`, whose structured `GraphPpr`/`GraphGroups`/`GraphTopo` body differs from
+        // `project_graph_terminal(..., TerminalSpec::Ids)`), sharing the exact `PlanCache` entry!
+        node = LogicalNode::Terminal { input: Box::new(node), terminal: TerminalSpec::Ids };
     }
 
     lit.finish()?;

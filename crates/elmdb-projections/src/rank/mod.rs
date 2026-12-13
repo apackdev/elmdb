@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use elmdb_engine::{
     EdgeDelta, Engine, EntityDelta, EntityKey, IndexId, IndexKind, MaintReceipt, RelKindId, SystemDbs, TypeId,
-    read_packed_row, scan_adj_in_raw, scan_adj_out_raw, scan_type_keys,
+    scan_adj_in_raw, scan_adj_out_raw, scan_live_type_keys_in_range,
 };
 use elmdb_storage::{Clock, DbFlags, KvCursor, KvRead, KvStore, SubDbHandle};
 use elmdb_wire::{ElmdbError, ErrorCode, Result};

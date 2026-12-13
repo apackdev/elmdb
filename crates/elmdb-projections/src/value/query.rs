@@ -7,22 +7,35 @@ use super::*;
 /// Exact prefix lookup in `TAG_MAIN` returning all matching `EntityKey`s in ascending order.
 /// When `encode_compound_values(vals).is_cut` is `true`, returns all `cut`-prefix candidates.
 pub fn lookup_eq<R: KvRead>(txn: &R, db: SubDbHandle, vals: &[&CanonicalValue]) -> Result<Vec<EntityKey>> {
+    lookup_eq_budgeted(txn, db, vals, &mut crate::ScanBudget::unbounded())
+}
+
+pub fn lookup_eq_budgeted<R: KvRead>(
+    txn: &R,
+    db: SubDbHandle,
+    vals: &[&CanonicalValue],
+    budget: &mut crate::ScanBudget<'_>,
+) -> Result<Vec<EntityKey>> {
     let enc = encode_compound_values(vals);
     let prefix = main_key_prefix(&enc.payload);
+    let end_exc = next_main_prefix(&prefix);
     let expected_len = prefix.len() + 8;
-    let mut cur = txn.cursor(db)?;
+    budget.check_cancel()?;
     let mut out = Vec::new();
-    let mut step = cur.seek_ge(&prefix)?;
-    while let Some((k, _)) = step {
-        if !k.starts_with(&prefix) {
-            break;
-        }
-        if k.len() == expected_len {
-            let ek = EntityKey::from_be_bytes(k[prefix.len()..].try_into().expect("8"));
-            out.push(ek);
-        }
-        step = cur.next()?;
-    }
+    txn.scan_with(
+        db,
+        Bound::Included(prefix.as_slice()),
+        Bound::Excluded(end_exc.as_slice()),
+        false,
+        |k, _| -> Result<std::ops::ControlFlow<()>> {
+            if k.len() == expected_len {
+                budget.charge(8)?;
+                let ek = EntityKey::from_be_bytes(k[prefix.len()..].try_into().expect("8"));
+                out.push(ek);
+            }
+            Ok(std::ops::ControlFlow::Continue(()))
+        },
+    )?;
     Ok(out)
 }
 
@@ -34,23 +47,37 @@ pub fn lookup_eq_with_ext_ids<R: KvRead>(
     vals: &[&CanonicalValue],
     is_covering: bool,
 ) -> Result<Vec<(EntityKey, Option<String>)>> {
+    lookup_eq_with_ext_ids_budgeted(txn, db, vals, is_covering, &mut crate::ScanBudget::unbounded())
+}
+
+pub fn lookup_eq_with_ext_ids_budgeted<R: KvRead>(
+    txn: &R,
+    db: SubDbHandle,
+    vals: &[&CanonicalValue],
+    is_covering: bool,
+    budget: &mut crate::ScanBudget<'_>,
+) -> Result<Vec<(EntityKey, Option<String>)>> {
     let enc = encode_compound_values(vals);
     let prefix = main_key_prefix(&enc.payload);
+    let end_exc = next_main_prefix(&prefix);
     let expected_len = prefix.len() + 8;
-    let mut cur = txn.cursor(db)?;
+    budget.check_cancel()?;
     let mut out = Vec::new();
-    let mut step = cur.seek_ge(&prefix)?;
-    while let Some((k, v)) = step {
-        if !k.starts_with(&prefix) {
-            break;
-        }
-        if k.len() == expected_len {
-            let ek = EntityKey::from_be_bytes(k[prefix.len()..].try_into().expect("8"));
-            let ext_id = decode_ext_id_from_main_value(&v, is_covering)?;
-            out.push((ek, ext_id));
-        }
-        step = cur.next()?;
-    }
+    txn.scan_with(
+        db,
+        Bound::Included(prefix.as_slice()),
+        Bound::Excluded(end_exc.as_slice()),
+        false,
+        |k, v| -> Result<std::ops::ControlFlow<()>> {
+            if k.len() == expected_len {
+                let ek = EntityKey::from_be_bytes(k[prefix.len()..].try_into().expect("8"));
+                let ext_id = decode_ext_id_from_main_value(v, is_covering)?;
+                budget.charge(16 + ext_id.as_ref().map_or(0, String::len))?;
+                out.push((ek, ext_id));
+            }
+            Ok(std::ops::ControlFlow::Continue(()))
+        },
+    )?;
     Ok(out)
 }
 
@@ -93,8 +120,22 @@ pub fn scan_range<R: KvRead>(
     reverse: bool,
     limit: Option<usize>,
 ) -> Result<Vec<EntityKey>> {
+    scan_range_budgeted(txn, db, low, high, reverse, limit, &mut crate::ScanBudget::unbounded())
+}
+
+pub fn scan_range_budgeted<R: KvRead>(
+    txn: &R,
+    db: SubDbHandle,
+    low: Option<(&[&CanonicalValue], bool)>,
+    high: Option<(&[&CanonicalValue], bool)>,
+    reverse: bool,
+    limit: Option<usize>,
+    budget: &mut crate::ScanBudget<'_>,
+) -> Result<Vec<EntityKey>> {
+    budget.check_cancel()?;
     let mut out = Vec::new();
     scan_range_inner(txn, db, low, high, reverse, limit, |ek, _v| {
+        budget.charge(8)?;
         out.push(ek);
         Ok(())
     })?;
@@ -111,9 +152,34 @@ pub fn scan_range_with_ext_ids<R: KvRead>(
     limit: Option<usize>,
     is_covering: bool,
 ) -> Result<Vec<(EntityKey, Option<String>)>> {
+    scan_range_with_ext_ids_budgeted(
+        txn,
+        db,
+        low,
+        high,
+        reverse,
+        limit,
+        is_covering,
+        &mut crate::ScanBudget::unbounded(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn scan_range_with_ext_ids_budgeted<R: KvRead>(
+    txn: &R,
+    db: SubDbHandle,
+    low: Option<(&[&CanonicalValue], bool)>,
+    high: Option<(&[&CanonicalValue], bool)>,
+    reverse: bool,
+    limit: Option<usize>,
+    is_covering: bool,
+    budget: &mut crate::ScanBudget<'_>,
+) -> Result<Vec<(EntityKey, Option<String>)>> {
+    budget.check_cancel()?;
     let mut out = Vec::new();
     scan_range_inner(txn, db, low, high, reverse, limit, |ek, v| {
         let ext_id = decode_ext_id_from_main_value(v, is_covering)?;
+        budget.charge(16 + ext_id.as_ref().map_or(0, String::len))?;
         out.push((ek, ext_id));
         Ok(())
     })?;
@@ -183,29 +249,22 @@ where
         (None, None) => RANGE_MAIN.1.to_vec(),
     };
 
-    let mut count = 0usize;
-    let mut cur = txn.cursor(db)?;
-    let mut step = if !reverse {
-        cur.seek_ge(&start_inc)?
-    } else {
-        match cur.seek_ge(&end_exc)? {
-            Some(_) => cur.prev()?,
-            None => cur.last()?,
-        }
-    };
-
-    while let Some((k, v)) = step {
-        if k.as_ref() < start_inc.as_slice() || k.as_ref() >= end_exc.as_slice() {
-            break;
-        }
-        let (_, ek) = decode_main_entry_key(&k)?;
-        on_entry(ek, &v)?;
-        count += 1;
-        if count >= cap {
-            break;
-        }
-        step = if reverse { cur.prev()? } else { cur.next()? };
+    if start_inc >= end_exc {
+        return Ok(());
     }
+    let mut count = 0usize;
+    txn.scan_with(
+        db,
+        Bound::Included(start_inc.as_slice()),
+        Bound::Excluded(end_exc.as_slice()),
+        reverse,
+        |k, v| -> Result<std::ops::ControlFlow<()>> {
+            let (_, ek) = decode_main_entry_key(k)?;
+            on_entry(ek, v)?;
+            count += 1;
+            if count == cap { Ok(std::ops::ControlFlow::Break(())) } else { Ok(std::ops::ControlFlow::Continue(())) }
+        },
+    )?;
     Ok(())
 }
 
@@ -217,8 +276,20 @@ pub fn scan_prefix_string<R: KvRead>(
     prefix: &str,
     limit: Option<usize>,
 ) -> Result<Vec<EntityKey>> {
+    scan_prefix_string_budgeted(txn, db, prefix, limit, &mut crate::ScanBudget::unbounded())
+}
+
+pub fn scan_prefix_string_budgeted<R: KvRead>(
+    txn: &R,
+    db: SubDbHandle,
+    prefix: &str,
+    limit: Option<usize>,
+    budget: &mut crate::ScanBudget<'_>,
+) -> Result<Vec<EntityKey>> {
+    budget.check_cancel()?;
     let mut out = Vec::new();
     scan_prefix_string_inner(txn, db, prefix, limit, |ek, _v| {
+        budget.charge(8)?;
         out.push(ek);
         Ok(())
     })?;
@@ -233,9 +304,22 @@ pub fn scan_prefix_string_with_ext_ids<R: KvRead>(
     limit: Option<usize>,
     is_covering: bool,
 ) -> Result<Vec<(EntityKey, Option<String>)>> {
+    scan_prefix_string_with_ext_ids_budgeted(txn, db, prefix, limit, is_covering, &mut crate::ScanBudget::unbounded())
+}
+
+pub fn scan_prefix_string_with_ext_ids_budgeted<R: KvRead>(
+    txn: &R,
+    db: SubDbHandle,
+    prefix: &str,
+    limit: Option<usize>,
+    is_covering: bool,
+    budget: &mut crate::ScanBudget<'_>,
+) -> Result<Vec<(EntityKey, Option<String>)>> {
+    budget.check_cancel()?;
     let mut out = Vec::new();
     scan_prefix_string_inner(txn, db, prefix, limit, |ek, v| {
         let ext_id = decode_ext_id_from_main_value(v, is_covering)?;
+        budget.charge(16 + ext_id.as_ref().map_or(0, String::len))?;
         out.push((ek, ext_id));
         Ok(())
     })?;
@@ -263,20 +347,18 @@ where
     };
 
     let mut count = 0usize;
-    let mut cur = txn.cursor(db)?;
-    let mut step = cur.seek_ge(&start_inc)?;
-    while let Some((k, v)) = step {
-        if k.as_ref() >= end_exc.as_slice() {
-            break;
-        }
-        let (_, ek) = decode_main_entry_key(&k)?;
-        on_entry(ek, &v)?;
-        count += 1;
-        if count >= cap {
-            break;
-        }
-        step = cur.next()?;
-    }
+    txn.scan_with(
+        db,
+        Bound::Included(start_inc.as_slice()),
+        Bound::Excluded(end_exc.as_slice()),
+        false,
+        |k, v| -> Result<std::ops::ControlFlow<()>> {
+            let (_, ek) = decode_main_entry_key(k)?;
+            on_entry(ek, v)?;
+            count += 1;
+            if count == cap { Ok(std::ops::ControlFlow::Break(())) } else { Ok(std::ops::ControlFlow::Continue(())) }
+        },
+    )?;
     Ok(())
 }
 
@@ -666,48 +748,9 @@ impl ValueIndexChunkCursor {
         Ok(())
     }
 
-    fn fetch_raw_batch<R: KvRead>(
-        &mut self,
-        txn: &R,
-        db: SubDbHandle,
-        raw_want: usize,
-    ) -> Result<(Vec<elmdb_storage::OwnedKvEntry>, bool)> {
-        let (start_b, end_b) = if !self.started {
-            if let Some(ref start_k) = self.start_override {
-                if !self.reverse {
-                    (Bound::Included(start_k.as_slice()), Bound::Excluded(self.end_exc.as_slice()))
-                } else {
-                    (Bound::Included(self.start_inc.as_slice()), Bound::Included(start_k.as_slice()))
-                }
-            } else {
-                (Bound::Included(self.start_inc.as_slice()), Bound::Excluded(self.end_exc.as_slice()))
-            }
-        } else if !self.reverse {
-            (Bound::Excluded(self.resume_key.as_slice()), Bound::Excluded(self.end_exc.as_slice()))
-        } else {
-            (Bound::Included(self.start_inc.as_slice()), Bound::Excluded(self.resume_key.as_slice()))
-        };
-
-        if let Some(rows) = txn.scan_range_bounded(db, start_b, end_b, self.reverse, raw_want)? {
-            self.started = true;
-            let exhausted = rows.len() < raw_want;
-            return Ok((rows, exhausted));
-        }
-
-        let mut rows = Vec::new();
-        let broke = txn.scan_with(db, start_b, end_b, self.reverse, |k, v| -> Result<_> {
-            rows.push((k.to_vec(), v.to_vec()));
-            if rows.len() == raw_want {
-                Ok(std::ops::ControlFlow::Break(()))
-            } else {
-                Ok(std::ops::ControlFlow::Continue(()))
-            }
-        })?;
-        self.started = true;
-        Ok((rows, broke.is_none()))
-    }
-
-    pub(super) fn pull_entries<R: KvRead, F>(
+    /// Streams up to `demand` matching `(EntityKey, borrowed_payload, borrowed_value)` entries
+    /// directly from B-tree leaf pages with zero `Vec<u8>` allocations per non-cut row.
+    pub fn visit_entries<R: KvRead, F>(
         &mut self,
         txn: &R,
         db: SubDbHandle,
@@ -733,130 +776,114 @@ impl ValueIndexChunkCursor {
             return Ok(emitted);
         }
 
+        let tie_arity = self.order_tie_ctx.as_ref().map(|(_, fids)| fids.len());
+
         while !self.done && emitted < demand {
-            let raw_want = (demand - emitted).saturating_add(self.skip_remaining);
-            let (mut rows, mut exhausted) = self.fetch_raw_batch(txn, db, raw_want)?;
-            if rows.is_empty() {
-                self.done = true;
-                break;
-            }
-            self.resume_key.clear();
-            self.resume_key.extend_from_slice(&rows.last().expect("non-empty").0);
-
-            let Some((dbs, ref tie_fields)) = self.order_tie_ctx.clone() else {
-                for (k, v) in rows {
-                    let (payload, ek) = decode_main_entry_key(&k)?;
-                    if self.skip_remaining > 0 {
-                        self.skip_remaining -= 1;
-                        continue;
-                    }
-                    on_entry(ek, payload, &v)?;
-                    self.last_yielded = Some((ek, payload.to_vec()));
-                    emitted += 1;
-                }
-                if exhausted {
-                    self.done = true;
-                }
-                continue;
-            };
-
-            let arity = tie_fields.len();
-            let mut any_cut = false;
-            for (k, _) in &rows {
-                let (payload, _) = decode_main_entry_key(k)?;
-                if payload_is_cut(payload, arity)? {
-                    any_cut = true;
-                    break;
-                }
-            }
-
-            if !any_cut {
-                for (k, v) in rows {
-                    let (payload, ek) = decode_main_entry_key(&k)?;
-                    if self.skip_remaining > 0 {
-                        self.skip_remaining -= 1;
-                        continue;
-                    }
-                    on_entry(ek, payload, &v)?;
-                    self.last_yielded = Some((ek, payload.to_vec()));
-                    emitted += 1;
-                }
-                if exhausted {
-                    self.done = true;
-                }
-                continue;
-            }
-
-            // If the final entry of a full batch is `cut`, drain any remaining adjacent keys of
-            // that same `cut` tie group so a tie group is never split across chunk boundaries!
-            if !exhausted {
-                let last_k = rows.last().expect("non-empty").0.clone();
-                let (last_p, _) = decode_main_entry_key(&last_k)?;
-                if payload_is_cut(last_p, arity)? {
-                    let tie_prefix = &last_k[..last_k.len() - 8];
-                    let mut cur = txn.cursor(db)?;
-                    let _ = cur.seek_ge(&last_k)?;
-                    loop {
-                        let next_step = if self.reverse { cur.prev()? } else { cur.next()? };
-                        let Some((nk, nv)) = next_step else {
-                            exhausted = true;
-                            break;
-                        };
-                        if nk.len() < 10 || &nk[..nk.len() - 8] != tie_prefix {
-                            break;
+            let mut hit_cut: Option<(Vec<u8>, Vec<u8>)> = None;
+            let mut next_resume: Option<Vec<u8>> = None;
+            let stop = {
+                let (start_b, end_b) = if !self.started {
+                    if let Some(ref start_k) = self.start_override {
+                        if !self.reverse {
+                            (Bound::Included(start_k.as_slice()), Bound::Excluded(self.end_exc.as_slice()))
+                        } else {
+                            (Bound::Included(self.start_inc.as_slice()), Bound::Included(start_k.as_slice()))
                         }
-                        let nk_owned = nk.into_owned();
-                        self.resume_key.clear();
-                        self.resume_key.extend_from_slice(&nk_owned);
-                        rows.push((nk_owned, nv.into_owned()));
+                    } else {
+                        (Bound::Included(self.start_inc.as_slice()), Bound::Excluded(self.end_exc.as_slice()))
                     }
-                }
+                } else if !self.reverse {
+                    (Bound::Excluded(self.resume_key.as_slice()), Bound::Excluded(self.end_exc.as_slice()))
+                } else {
+                    (Bound::Included(self.start_inc.as_slice()), Bound::Excluded(self.resume_key.as_slice()))
+                };
+                let reverse = self.reverse;
+                let scan_limit = (demand - emitted).saturating_add(self.skip_remaining);
+                let skip_rem = &mut self.skip_remaining;
+                let last_yielded = &mut self.last_yielded;
+                txn.scan_bounded_with(
+                    db,
+                    start_b,
+                    end_b,
+                    reverse,
+                    scan_limit,
+                    |k, v| -> Result<std::ops::ControlFlow<()>> {
+                        let (payload, ek) = decode_main_entry_key(k)?;
+                        if let Some(arity) = tie_arity
+                            && payload_is_cut(payload, arity)?
+                        {
+                            hit_cut = Some((k.to_vec(), v.to_vec()));
+                            return Ok(std::ops::ControlFlow::Break(()));
+                        }
+                        match &mut next_resume {
+                            Some(buf) => {
+                                buf.clear();
+                                buf.extend_from_slice(k);
+                            }
+                            slot @ None => {
+                                *slot = Some(k.to_vec());
+                            }
+                        }
+                        if *skip_rem > 0 {
+                            *skip_rem -= 1;
+                            return Ok(std::ops::ControlFlow::Continue(()));
+                        }
+                        on_entry(ek, payload, v)?;
+                        if let Some((prev_ek, prev_p)) = last_yielded.as_mut() {
+                            *prev_ek = ek;
+                            prev_p.clear();
+                            prev_p.extend_from_slice(payload);
+                        } else {
+                            *last_yielded = Some((ek, payload.to_vec()));
+                        }
+                        emitted += 1;
+                        Ok(std::ops::ControlFlow::Continue(()))
+                    },
+                )?
+            };
+            if let Some(nr) = next_resume {
+                self.started = true;
+                self.resume_key = nr;
             }
 
-            let mut idx = 0usize;
-            while idx < rows.len() {
-                let (payload_0, ek_0) = decode_main_entry_key(&rows[idx].0)?;
-                if !payload_is_cut(payload_0, arity)? {
-                    let p_vec = payload_0.to_vec();
-                    let v_vec = std::mem::take(&mut rows[idx].1);
-                    idx += 1;
-                    if self.skip_remaining > 0 {
-                        self.skip_remaining -= 1;
-                    } else if emitted < demand {
-                        on_entry(ek_0, &p_vec, &v_vec)?;
-                        self.last_yielded = Some((ek_0, p_vec));
-                        emitted += 1;
-                    } else {
-                        self.buffered.push_back((ek_0, p_vec, v_vec));
+            if let Some((first_k, first_v)) = hit_cut {
+                let (dbs, tie_fields) = self.order_tie_ctx.clone().expect("tie_arity was Some");
+                let (first_p, first_ek) = decode_main_entry_key(&first_k)?;
+                let cut_payload = first_p.to_vec();
+                let mut raw_group: Vec<(Vec<u8>, Vec<u8>)> = vec![(first_k, first_v)];
+                let (g_start_b, g_end_b) = if !self.reverse {
+                    (Bound::Excluded(raw_group[0].0.as_slice()), Bound::Excluded(self.end_exc.as_slice()))
+                } else {
+                    (Bound::Included(self.start_inc.as_slice()), Bound::Excluded(raw_group[0].0.as_slice()))
+                };
+                let mut extra_siblings: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+                let group_broke = txn.scan_with(db, g_start_b, g_end_b, self.reverse, |nk, nv| -> Result<_> {
+                    let (np, _) = decode_main_entry_key(nk)?;
+                    if np != cut_payload.as_slice() {
+                        return Ok(std::ops::ControlFlow::Break(()));
                     }
-                    continue;
+                    extra_siblings.push((nk.to_vec(), nv.to_vec()));
+                    Ok(std::ops::ControlFlow::Continue(()))
+                })?;
+                raw_group.extend(extra_siblings);
+                self.started = true;
+                self.resume_key.clear();
+                self.resume_key.extend_from_slice(&raw_group.last().expect("non-empty").0);
+                if group_broke.is_none() {
+                    self.done = true;
                 }
 
-                // Collect contiguous `cut` tie group sharing `cut_payload`.
-                let cut_payload = payload_0.to_vec();
-                let g_start = idx;
-                idx += 1;
-                while idx < rows.len() {
-                    let (p_i, _) = decode_main_entry_key(&rows[idx].0)?;
-                    if p_i != cut_payload.as_slice() {
-                        break;
-                    }
-                    idx += 1;
-                }
-                let g_len = idx - g_start;
                 let matches_cut_filter =
                     self.cut_cursor_filter.as_ref().is_some_and(|cf| cf.cut_payload == cut_payload);
 
-                if g_len == 1 && !matches_cut_filter {
-                    let v_vec = std::mem::take(&mut rows[g_start].1);
+                if raw_group.len() == 1 && !matches_cut_filter {
+                    let (_, v_vec) = raw_group.pop().expect("len 1");
                     if self.skip_remaining > 0 {
                         self.skip_remaining -= 1;
-                    } else if emitted < demand {
-                        on_entry(ek_0, &cut_payload, &v_vec)?;
-                        self.last_yielded = Some((ek_0, cut_payload));
-                        emitted += 1;
                     } else {
-                        self.buffered.push_back((ek_0, cut_payload, v_vec));
+                        on_entry(first_ek, &cut_payload, &v_vec)?;
+                        self.last_yielded = Some((first_ek, cut_payload));
+                        emitted += 1;
                     }
                     continue;
                 }
@@ -866,9 +893,9 @@ impl ValueIndexChunkCursor {
                     val_bytes: Vec<u8>,
                     tuple: Vec<CanonicalValue>,
                 }
-                let mut group = Vec::with_capacity(g_len);
-                for slot in &mut rows[g_start..idx] {
-                    let (_, ek) = decode_main_entry_key(&slot.0)?;
+                let mut group = Vec::with_capacity(raw_group.len());
+                for (rk, rv) in raw_group {
+                    let (_, ek) = decode_main_entry_key(&rk)?;
                     let partial = read_packed_row_projected(txn, &dbs, ek, |fid| tie_fields.contains(&fid))?;
                     let tuple: Vec<CanonicalValue> = tie_fields
                         .iter()
@@ -888,7 +915,7 @@ impl ValueIndexChunkCursor {
                             continue;
                         }
                     }
-                    group.push(TieEntry { ek, val_bytes: std::mem::take(&mut slot.1), tuple });
+                    group.push(TieEntry { ek, val_bytes: rv, tuple });
                 }
 
                 let rev = self.reverse;
@@ -908,10 +935,11 @@ impl ValueIndexChunkCursor {
                         self.buffered.push_back((item.ek, cut_payload.clone(), item.val_bytes));
                     }
                 }
-            }
-
-            if exhausted {
-                self.done = true;
+            } else {
+                self.started = true;
+                if matches!(stop, elmdb_storage::BoundedScanStop::Exhausted(_)) {
+                    self.done = true;
+                }
             }
         }
         Ok(emitted)
@@ -925,7 +953,7 @@ impl ValueIndexChunkCursor {
         demand: usize,
         out: &mut Vec<EntityKey>,
     ) -> Result<usize> {
-        self.pull_entries(txn, db, demand, |ek, _payload, _v| {
+        self.visit_entries(txn, db, demand, |ek, _payload, _v| {
             out.push(ek);
             Ok(())
         })
@@ -940,7 +968,7 @@ impl ValueIndexChunkCursor {
         is_covering: bool,
         out: &mut Vec<(EntityKey, Option<String>)>,
     ) -> Result<usize> {
-        self.pull_entries(txn, db, demand, |ek, _payload, v| {
+        self.visit_entries(txn, db, demand, |ek, _payload, v| {
             let ext_id = decode_ext_id_from_main_value(v, is_covering)?;
             out.push((ek, ext_id));
             Ok(())
@@ -955,7 +983,7 @@ impl ValueIndexChunkCursor {
         demand: usize,
         out: &mut Vec<(EntityKey, Vec<u8>)>,
     ) -> Result<usize> {
-        self.pull_entries(txn, db, demand, |ek, payload, _v| {
+        self.visit_entries(txn, db, demand, |ek, payload, _v| {
             out.push((ek, payload.to_vec()));
             Ok(())
         })
@@ -970,7 +998,7 @@ impl ValueIndexChunkCursor {
         demand: usize,
         out: &mut Vec<(EntityKey, Vec<u8>, Vec<u8>)>,
     ) -> Result<usize> {
-        self.pull_entries(txn, db, demand, |ek, payload, v| {
+        self.visit_entries(txn, db, demand, |ek, payload, v| {
             out.push((ek, payload.to_vec(), v.to_vec()));
             Ok(())
         })
@@ -986,7 +1014,7 @@ impl ValueIndexChunkCursor {
         is_covering: bool,
         out: &mut Vec<(EntityKey, Vec<u8>, Option<String>)>,
     ) -> Result<usize> {
-        self.pull_entries(txn, db, demand, |ek, payload, v| {
+        self.visit_entries(txn, db, demand, |ek, payload, v| {
             let ext_id = decode_ext_id_from_main_value(v, is_covering)?;
             out.push((ek, payload.to_vec(), ext_id));
             Ok(())
@@ -1032,27 +1060,28 @@ where
     if start_inc >= end_exc {
         return Ok(());
     }
-    let mut cur = txn.cursor(db)?;
-    let mut step = cur.seek_ge(start_inc)?;
     let mut cur_payload: Vec<u8> = Vec::new();
     let mut cur_count: u64 = 0;
-    while let Some((k, _)) = step {
-        if k.as_ref() >= end_exc {
-            break;
-        }
-        let (payload, _) = decode_main_entry_key(&k)?;
-        if cur_count > 0 && payload == cur_payload.as_slice() {
-            cur_count = cur_count.saturating_add(1);
-        } else {
-            if cur_count > 0 {
-                f(&cur_payload, cur_count)?;
+    txn.scan_with(
+        db,
+        Bound::Included(start_inc),
+        Bound::Excluded(end_exc),
+        false,
+        |k, _| -> Result<std::ops::ControlFlow<()>> {
+            let (payload, _) = decode_main_entry_key(k)?;
+            if cur_count > 0 && payload == cur_payload.as_slice() {
+                cur_count = cur_count.saturating_add(1);
+            } else {
+                if cur_count > 0 {
+                    f(&cur_payload, cur_count)?;
+                }
+                cur_payload.clear();
+                cur_payload.extend_from_slice(payload);
+                cur_count = 1;
             }
-            cur_payload.clear();
-            cur_payload.extend_from_slice(payload);
-            cur_count = 1;
-        }
-        step = cur.next()?;
-    }
+            Ok(std::ops::ControlFlow::Continue(()))
+        },
+    )?;
     if cur_count > 0 {
         f(&cur_payload, cur_count)?;
     }
@@ -1072,16 +1101,20 @@ pub fn for_each_range_posting<R: KvRead, F>(
 where
     F: FnMut(&[u8], EntityKey) -> Result<()>,
 {
-    let mut cur = txn.cursor(db)?;
-    let mut step = cur.seek_ge(start_inc)?;
-    while let Some((k, _)) = step {
-        if k.as_ref() >= end_exc {
-            break;
-        }
-        let (payload, ek) = decode_main_entry_key(&k)?;
-        f(payload, ek)?;
-        step = cur.next()?;
+    if start_inc >= end_exc {
+        return Ok(());
     }
+    txn.scan_with(
+        db,
+        Bound::Included(start_inc),
+        Bound::Excluded(end_exc),
+        false,
+        |k, _| -> Result<std::ops::ControlFlow<()>> {
+            let (payload, ek) = decode_main_entry_key(k)?;
+            f(payload, ek)?;
+            Ok(std::ops::ControlFlow::Continue(()))
+        },
+    )?;
     Ok(())
 }
 
@@ -1123,46 +1156,76 @@ pub fn probe_range_cardinality<R: KvRead>(
 #[derive(Debug, Clone, PartialEq)]
 pub enum GuidedAction {
     Accept(f64),
+    CheckPrimary,
     Skip,
     SeekTo(Vec<u8>),
     Stop,
 }
 
 pub type GuidedStringScanResult = (Vec<(EntityKey, f64)>, Vec<EntityKey>);
+pub type GuidedStringScanExtResult = (Vec<(EntityKey, f64, Option<String>)>, Vec<EntityKey>);
+
+fn valid_cut_utf8_prefix(bytes: &[u8]) -> Result<&str> {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => Ok(s),
+        Err(e) if e.error_len().is_none() => {
+            Ok(std::str::from_utf8(&bytes[..e.valid_up_to()]).expect("valid_up_to is utf8"))
+        }
+        Err(_) => Err(ElmdbError::new(ErrorCode::Corrupted, "invalid utf8 in cut string value index key")),
+    }
+}
 
 /// DFA-guided sorted B+Tree scan over the `PART_STRING` partition of a single-field `Value` index,
-/// returning `(accepted_non_cut_hits, cut_candidates)` so `> 240 B` `cut` strings are collected in
-/// the same pass with zero extra seeks and never decoded as truncated UTF-8.
-pub fn scan_string_keys_guided_with_cut_candidates<R: KvRead, F>(
+/// optionally decoding inline `ext_id` values on accepted non-cut hits and charging `budget`.
+///
+/// Calls `decide(str_or_prefix, is_cut_prefix)`:
+/// - On non-cut keys (`is_cut_prefix == false`), `Accept(score)` emits `(ek, score, ext_id)`.
+/// - On `> 240 B` cut keys (`is_cut_prefix == true`), if the 240-byte prefix already reached a dead
+///   DFA state (`SINK_STATE`), `decide` may return `SeekTo(target)` / `Stop` to jump past the dead
+///   cut subtree with `0` primary-row reads; if the prefix is still viable, `decide` returns
+///   `CheckPrimary` to queue `ek` for exact residual verification.
+pub fn scan_string_keys_guided_with_ext_ids<R: KvRead, F>(
     txn: &R,
     db: SubDbHandle,
+    is_covering: bool,
+    collect_ext_ids: bool,
+    budget: &mut crate::ScanBudget<'_>,
     mut decide: F,
-) -> Result<GuidedStringScanResult>
+) -> Result<GuidedStringScanExtResult>
 where
-    F: FnMut(&str) -> Result<GuidedAction>,
+    F: FnMut(&str, bool) -> Result<GuidedAction>,
 {
-    let mut out: Vec<(EntityKey, f64)> = Vec::new();
+    budget.check_cancel()?;
+    let mut out: Vec<(EntityKey, f64, Option<String>)> = Vec::new();
     let mut cut_candidates: Vec<EntityKey> = Vec::new();
     let mut cur = txn.cursor(db)?;
     let mut step = cur.seek_ge(&[TAG_MAIN, PART_STRING])?;
     let mut last_payload: Vec<u8> = Vec::new();
     let mut last_accept: Option<f64> = None;
+    let mut last_check_primary = false;
     let mut last_skip = false;
-    while let Some((k, _)) = step {
+    let mut visited = 0usize;
+    while let Some((k, v)) = step {
+        visited = visited.wrapping_add(1);
+        if (visited & 255) == 0 {
+            budget.check_cancel()?;
+        }
         if k.len() < 2 || k[0] != TAG_MAIN || k[1] != PART_STRING {
             break;
         }
         let (payload, ek) = decode_main_entry_key(&k)?;
-        if payload_is_cut(payload, 1)? {
-            // Validate framing integrity without running `from_utf8` on a 240-byte cut slice.
-            let _ = decode_capped_order_bytes(&payload[1..])?;
-            cut_candidates.push(ek);
-            step = cur.next()?;
-            continue;
-        }
+        let is_cut = payload_is_cut(payload, 1)?;
         if !last_payload.is_empty() && payload == last_payload.as_slice() {
             if let Some(score) = last_accept {
-                out.push((ek, score));
+                let ext_id = if collect_ext_ids { decode_ext_id_from_main_value(&v, is_covering)? } else { None };
+                budget.charge(24 + ext_id.as_ref().map_or(0, String::len))?;
+                out.push((ek, score, ext_id));
+                step = cur.next()?;
+                continue;
+            }
+            if last_check_primary {
+                budget.charge(8)?;
+                cut_candidates.push(ek);
                 step = cur.next()?;
                 continue;
             }
@@ -1172,16 +1235,35 @@ where
             }
         }
         let (raw_str, _, _) = decode_capped_order_bytes(&payload[1..])?;
-        let s = String::from_utf8(raw_str)
-            .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid utf8 in string value index key"))?;
+        let s_ref: &str = if is_cut {
+            valid_cut_utf8_prefix(&raw_str)?
+        } else {
+            std::str::from_utf8(&raw_str)
+                .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid utf8 in string value index key"))?
+        };
         last_payload.clear();
         last_payload.extend_from_slice(payload);
         last_accept = None;
+        last_check_primary = false;
         last_skip = false;
-        match decide(&s)? {
+        match decide(s_ref, is_cut)? {
             GuidedAction::Accept(score) => {
-                last_accept = Some(score);
-                out.push((ek, score));
+                if is_cut {
+                    last_check_primary = true;
+                    budget.charge(8)?;
+                    cut_candidates.push(ek);
+                } else {
+                    last_accept = Some(score);
+                    let ext_id = if collect_ext_ids { decode_ext_id_from_main_value(&v, is_covering)? } else { None };
+                    budget.charge(24 + ext_id.as_ref().map_or(0, String::len))?;
+                    out.push((ek, score, ext_id));
+                }
+                step = cur.next()?;
+            }
+            GuidedAction::CheckPrimary => {
+                last_check_primary = true;
+                budget.charge(8)?;
+                cut_candidates.push(ek);
                 step = cur.next()?;
             }
             GuidedAction::Skip => {
@@ -1215,6 +1297,30 @@ where
         }
     }
     Ok((out, cut_candidates))
+}
+
+/// DFA-guided sorted B+Tree scan over the `PART_STRING` partition of a single-field `Value` index,
+/// returning `(accepted_non_cut_hits, cut_candidates)` so `> 240 B` `cut` strings are collected in
+/// the same pass with zero extra seeks and never decoded as truncated UTF-8.
+pub fn scan_string_keys_guided_with_cut_candidates<R: KvRead, F>(
+    txn: &R,
+    db: SubDbHandle,
+    mut decide: F,
+) -> Result<GuidedStringScanResult>
+where
+    F: FnMut(&str) -> Result<GuidedAction>,
+{
+    let (hits, cuts) = scan_string_keys_guided_with_ext_ids(
+        txn,
+        db,
+        false,
+        false,
+        &mut crate::ScanBudget::unbounded(),
+        |s, is_cut| {
+            if is_cut { Ok(GuidedAction::CheckPrimary) } else { decide(s) }
+        },
+    )?;
+    Ok((hits.into_iter().map(|(ek, s, _)| (ek, s)).collect(), cuts))
 }
 
 /// DFA-guided sorted B+Tree scan over non-cut `PART_STRING` keys of a single-field `Value` index.

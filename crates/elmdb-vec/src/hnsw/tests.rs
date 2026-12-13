@@ -2185,3 +2185,615 @@ fn m1_vector_check_index_reports_corrupt_key_len_without_early_break_and_flags_o
         .unwrap();
     assert_eq!(capped_none.len(), 16);
 }
+
+#[test]
+fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
+    use elmdb_engine::SystemDbs;
+    use elmdb_storage::StorageError;
+    use std::cell::Cell;
+
+    struct ScanSpy<'a, R: KvRead> {
+        inner: &'a R,
+        pending_scans: Cell<usize>,
+        vec_db: SubDbHandle,
+    }
+    impl<R: KvRead> KvRead for ScanSpy<'_, R> {
+        type Cursor<'c>
+            = R::Cursor<'c>
+        where
+            Self: 'c;
+        fn txnid(&self) -> u64 {
+            self.inner.txnid()
+        }
+        fn open_subdb_existing(
+            &self,
+            name: &str,
+            flags: DbFlags,
+        ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
+            self.inner.open_subdb_existing(name, flags)
+        }
+        fn is_integer_key(&self, db: SubDbHandle) -> std::result::Result<bool, StorageError> {
+            self.inner.is_integer_key(db)
+        }
+        fn get(
+            &self,
+            db: SubDbHandle,
+            key: &[u8],
+        ) -> std::result::Result<Option<elmdb_storage::KvBytes<'_>>, StorageError> {
+            self.inner.get(db, key)
+        }
+        fn cursor(&self, db: SubDbHandle) -> std::result::Result<Self::Cursor<'_>, StorageError> {
+            self.inner.cursor(db)
+        }
+        fn entries(&self, db: SubDbHandle) -> std::result::Result<u64, StorageError> {
+            self.inner.entries(db)
+        }
+        fn scan_with<B, E>(
+            &self,
+            db: SubDbHandle,
+            start: std::ops::Bound<&[u8]>,
+            end: std::ops::Bound<&[u8]>,
+            reverse: bool,
+            f: impl FnMut(&[u8], &[u8]) -> std::result::Result<std::ops::ControlFlow<B>, E>,
+        ) -> std::result::Result<Option<B>, E>
+        where
+            E: From<StorageError>,
+        {
+            if db == self.vec_db
+                && match start {
+                    std::ops::Bound::Included(s) | std::ops::Bound::Excluded(s) => s.first() == Some(&TAG_PENDING),
+                    std::ops::Bound::Unbounded => false,
+                }
+            {
+                self.pending_scans.set(self.pending_scans.get() + 1);
+            }
+            self.inner.scan_with(db, start, end, reverse, f)
+        }
+    }
+
+    // 1. `H11.5`: `live_nodes = 0, pending_count = 100_000` with `allowed.len() = 3_000` (`3% < 5%`
+    //    of `live_nodes + pending_count`, > `EXACT_SCAN_THRESHOLD = 2048`): `search_near` MUST
+    //    route through `exact_scan_allowed` (0 `TAG_PENDING` scans) instead of scanning all pending entries!
+    let store = SimKvStore::new(SimKvConfig::default());
+    let mut w = store.begin_write().unwrap();
+    let dbs = SystemDbs::open_or_create(&mut w).unwrap();
+    let idx_id = elmdb_engine::IndexId(7);
+    let def = IndexDef {
+        id: idx_id,
+        name: "emb".into(),
+        type_id: elmdb_engine::TypeId(1),
+        tree_gen: 0,
+        kind: elmdb_engine::IndexKind::Vector { fields: Vec::new(), dims: 4, quantization: "sq8".into() },
+    };
+    let vec_db = w.open_subdb(&def.tree_name(), DbFlags::DEFAULT).unwrap();
+    let mut meta = HnswMeta::new(4, Quantization::Sq8, 42);
+    meta.live_nodes = 0;
+    meta.pending_count = 100_000;
+    w.put(vec_db, &[TAG_META], &meta.encode()).unwrap();
+    // Populate one real candidate `EntityKey(77)` in `TAG_LIVE_MAP` + `dbs.embeddings`, plus an unmatched pending entry.
+    w.put(vec_db, &live_map_key(EntityKey(77), 0), &LiveMapping { vec_gen: 1, node_id: None }.encode()).unwrap();
+    w.put(vec_db, &pending_key(EntityKey(77), 0), &PendingUpsert(1).encode()).unwrap();
+    w.put(vec_db, &pending_key(EntityKey(999_999), 0), &PendingUpsert(1).encode()).unwrap();
+    let emb_payload = encode_primary_emb(1, &[1.0f32, 0.0, 0.0, 0.0]);
+    w.put(dbs.embeddings, &primary_emb_key(idx_id, EntityKey(77), 0), &emb_payload).unwrap();
+    w.commit().unwrap();
+
+    let mut allowed_3k: FxHashSet<EntityKey> = (1u64..=3_000).map(EntityKey).collect();
+    assert!(allowed_3k.len() > EXACT_SCAN_THRESHOLD);
+    assert!(!should_exact_scan(allowed_3k.len(), 0), "without pending_count, live_nodes=0 missed exact scan");
+    assert!(should_exact_scan(allowed_3k.len(), 100_000));
+    allowed_3k.insert(EntityKey(77));
+
+    let ro = store.begin_read().unwrap();
+    let spy = ScanSpy { inner: &ro, pending_scans: Cell::new(0), vec_db };
+    let hits = search_near(
+        &spy,
+        &dbs,
+        &def,
+        vec_db,
+        &[1.0, 0.0, 0.0, 0.0],
+        SearchNearOpts { top_k: 5, candidates: Some(&allowed_3k), best_chunk_per_entity: true },
+    )
+    .unwrap();
+    assert_eq!(spy.pending_scans.get(), 0, "search_near must use exact_scan_allowed and skip TAG_PENDING scan");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].key, EntityKey(77));
+    drop(ro);
+
+    // Additional `search_near` exact-scan crossover & 256-entry `TAG_PENDING` batch boundaries (`U2`):
+    // - `entry_point = None, live_nodes = 0, pending_count = 5_000, |allowed| = 3_001` (`60% >= 5%`,
+    //   `should_exact_scan == false`, `entry_point.is_none() && 3_001 < 5_000 == true`) -> `pending_scans == 0`!
+    // - `entry_point = None, live_nodes = 0, pending_count = 3_001, |allowed| = 3_001` (`3_001 < 3_001 == false`) -> `pending_scans == 1`!
+    // - `entry_point = Some(0), live_nodes = 100_000, pending_count = 0, |allowed| = 3_001` (`3% < 5%`) -> `pending_scans == 0`!
+    // - `entry_point = Some(0), live_nodes = 1, pending_count = 5_000, |allowed| = 3_001` (`60% >= 5%`, `entry_point.is_some()`) -> `pending_scans == 1`!
+    // - `260` pending entries with `candidates = None` -> `pending_scans == 2` (256-entry batch + 4-entry tail via `Bound::Excluded`)!
+    {
+        let mut wm = store.begin_write().unwrap();
+        wm.put(
+            vec_db,
+            &node_key(0),
+            &PackedHnswNode {
+                entity: EntityKey(77),
+                chunk: 0,
+                vec_gen: 1,
+                level: 0,
+                vec: QuantVec::Sq8 { min: 0.0, scale: 1.0, data: vec![255, 0, 0, 0] },
+                neighbors: vec![vec![]],
+            }
+            .encode(),
+        )
+        .unwrap();
+        for p in 1000u64..1260 {
+            wm.put(vec_db, &pending_key(EntityKey(p), 0), &PendingUpsert(1).encode()).unwrap();
+        }
+        wm.commit().unwrap();
+    }
+    let check_pending_scans = |ep: Option<u32>, live: u64, pend: u64, cands: Option<&FxHashSet<EntityKey>>| -> usize {
+        let mut wm = store.begin_write().unwrap();
+        let mut m = HnswMeta::new(4, Quantization::Sq8, 42);
+        m.entry_point = ep;
+        m.live_nodes = live;
+        m.pending_count = pend;
+        wm.put(vec_db, &[TAG_META], &m.encode()).unwrap();
+        wm.commit().unwrap();
+        let r = store.begin_read().unwrap();
+        let s = ScanSpy { inner: &r, pending_scans: Cell::new(0), vec_db };
+        let _ = search_near(
+            &s,
+            &dbs,
+            &def,
+            vec_db,
+            &[1.0, 0.0, 0.0, 0.0],
+            SearchNearOpts { top_k: 5, candidates: cands, best_chunk_per_entity: true },
+        )
+        .unwrap();
+        s.pending_scans.get()
+    };
+    assert_eq!(check_pending_scans(None, 0, 5_000, Some(&allowed_3k)), 0);
+    assert_eq!(check_pending_scans(None, 0, 3_000, Some(&allowed_3k)), 2);
+    assert_eq!(check_pending_scans(Some(0), 100_000, 0, Some(&allowed_3k)), 0);
+    assert_eq!(check_pending_scans(Some(0), 1, 5_000, Some(&allowed_3k)), 2);
+    assert_eq!(
+        check_pending_scans(Some(0), 1, 260, None),
+        2,
+        "260 pending entries must split into 256 + 4 batch scans"
+    );
+    let empty_set: FxHashSet<EntityKey> = FxHashSet::default();
+    assert!(
+        search_near(
+            &store.begin_read().unwrap(),
+            &dbs,
+            &def,
+            vec_db,
+            &[1.0, 0.0, 0.0, 0.0],
+            SearchNearOpts { top_k: 5, candidates: Some(&empty_set), best_chunk_per_entity: true },
+        )
+        .unwrap()
+        .is_empty()
+    );
+
+    // 2. `M8`: Dynamic ACORN 2-hop activation when `enable_two_hop == false` (global selectivity >= 35%)
+    //    yet local neighborhood has `< 35%` acceptance across >= 16 evaluated 1-hop neighbors, PLUS
+    //    `two_hop_seen` hub dedup across multiple bridges under tight `max_two_hop_probes`!
+    let mut w2 = store.begin_write().unwrap();
+    let db2 = w2.open_subdb("acorn_dyn_dedup", DbFlags::DEFAULT).unwrap();
+    let put_n =
+        |w: &mut <SimKvStore as elmdb_storage::KvStore>::RwTxn, nid: u32, ek: u64, v: [f32; 4], nbrs: Vec<u32>| {
+            let node = PackedHnswNode {
+                entity: EntityKey(ek),
+                chunk: 0,
+                vec_gen: 1,
+                level: 0,
+                vec: QuantVec::F32(v.to_vec()),
+                neighbors: vec![nbrs],
+            };
+            w.put(db2, &node_key(nid), &node.encode()).unwrap();
+            w.put(db2, &live_map_key(EntityKey(ek), 0), &LiveMapping { vec_gen: 1, node_id: Some(nid) }.encode())
+                .unwrap();
+        };
+    // Entry `0` (dist 0.4, allowed, fills `ef = 1`) has 16 unmatched high-dist 1-hop neighbors `1..=16`.
+    // Neighbors `1..=15` have no 2-hop children; neighbor `16` (evaluated 16th -> `0 / 16 < 35%`!) bridges
+    // to target `99` (`EntityKey(99)`, dist `0.0`, allowed)! Even with `enable_two_hop = false`, dynamic
+    // selectivity triggers on the 16th evaluated 1-hop neighbor and recovers `EntityKey(99)`!
+    let entry_nbrs: Vec<u32> = (1u32..=16).collect();
+    put_n(&mut w2, 0, 1000, [0.6, 0.8, 0.0, 0.0], entry_nbrs);
+    for nid in 1u32..=15 {
+        put_n(&mut w2, nid, 2000 + nid as u64, [0.0, 1.0, 0.0, 0.0], vec![]);
+    }
+    put_n(&mut w2, 16, 2016, [0.0, 1.0, 0.0, 0.0], vec![99]);
+    put_n(&mut w2, 99, 99, [1.0, 0.0, 0.0, 0.0], vec![]);
+    w2.commit().unwrap();
+
+    let ro2 = store.begin_read().unwrap();
+    let q = PreparedQuery::new(&[1.0, 0.0, 0.0, 0.0]);
+    let allowed_dyn: FxHashSet<EntityKey> = [EntityKey(1000), EntityKey(99)].into_iter().collect();
+    let dyn_res = search_layer_beam_filtered(&ro2, db2, &q, 0, 1, 4096, Some(&allowed_dyn), true, false).unwrap();
+    assert_eq!(
+        dyn_res[0].0,
+        EntityKey(99),
+        "dynamic <35% runtime selectivity after 16 1-hop evaluations must activate ACORN 2-hop: {dyn_res:?}"
+    );
+    drop(ro2);
+
+    // `two_hop_seen` dedup: Bridge 1 has unmatched hubs `[10, 11]`; Bridge 2 ALSO shares `[10, 11]` before
+    // allowed target `4`. Under `max_two_hop_probes = 3`, without `two_hop_seen` Bridge 2 would re-probe `10`
+    // as probe #3 and miss `4`; WITH `two_hop_seen`, Bridge 2 skips `[10, 11]` and probes `4` as probe #3!
+    let mut w3 = store.begin_write().unwrap();
+    let db3 = w3.open_subdb("acorn_hub_dedup", DbFlags::DEFAULT).unwrap();
+    let put_n3 =
+        |w: &mut <SimKvStore as elmdb_storage::KvStore>::RwTxn, nid: u32, ek: u64, v: [f32; 4], nbrs: Vec<u32>| {
+            let node = PackedHnswNode {
+                entity: EntityKey(ek),
+                chunk: 0,
+                vec_gen: 1,
+                level: 0,
+                vec: QuantVec::F32(v.to_vec()),
+                neighbors: vec![nbrs],
+            };
+            w.put(db3, &node_key(nid), &node.encode()).unwrap();
+            w.put(db3, &live_map_key(EntityKey(ek), 0), &LiveMapping { vec_gen: 1, node_id: Some(nid) }.encode())
+                .unwrap();
+        };
+    put_n3(&mut w3, 0, 100, [0.6, 0.8, 0.0, 0.0], vec![1, 2]);
+    put_n3(&mut w3, 1, 101, [0.0, 1.0, 0.0, 0.0], vec![10, 11]);
+    put_n3(&mut w3, 2, 102, [0.0, 1.0, 0.0, 0.0], vec![10, 11, 4]);
+    put_n3(&mut w3, 10, 110, [0.0, 0.0, 1.0, 0.0], vec![]);
+    put_n3(&mut w3, 11, 111, [0.0, 0.0, 0.0, 1.0], vec![]);
+    put_n3(&mut w3, 4, 4, [1.0, 0.0, 0.0, 0.0], vec![]);
+    w3.commit().unwrap();
+
+    let ro3 = store.begin_read().unwrap();
+    let allowed_dedup: FxHashSet<EntityKey> = [EntityKey(100), EntityKey(4)].into_iter().collect();
+    let dedup_res =
+        search_layer_beam_filtered_with_caps(&ro3, db3, &q, 0, 1, 100, 10, 3, Some(&allowed_dedup), true, true)
+            .unwrap();
+    assert_eq!(
+        dedup_res[0].0,
+        EntityKey(4),
+        "two_hop_seen must deduplicate shared unmatched 2-hop hubs [10, 11] within max_two_hop_probes=3: {dedup_res:?}"
+    );
+
+    // `M1` (Round-1 adversarial review): unprobed 2-hop neighbors after `visited.len() >= effective_max_visits`
+    // break must NOT be poisoned in `two_hop_seen` when subsequent 1-hop evaluations dynamically raise
+    // `effective_max_visits`!
+    let mut w4 = store.begin_write().unwrap();
+    let db4 = w4.open_subdb("acorn_unprobed_not_poisoned", DbFlags::DEFAULT).unwrap();
+    let put_n4 =
+        |w: &mut <SimKvStore as elmdb_storage::KvStore>::RwTxn, nid: u32, ek: u64, v: [f32; 4], nbrs: Vec<u32>| {
+            let node = PackedHnswNode {
+                entity: EntityKey(ek),
+                chunk: 0,
+                vec_gen: 1,
+                level: 0,
+                vec: QuantVec::F32(v.to_vec()),
+                neighbors: vec![nbrs],
+            };
+            w.put(db4, &node_key(nid), &node.encode()).unwrap();
+            w.put(db4, &live_map_key(EntityKey(ek), 0), &LiveMapping { vec_gen: 1, node_id: Some(nid) }.encode())
+                .unwrap();
+        };
+    let mut allowed_m1: FxHashSet<EntityKey> = FxHashSet::default();
+    allowed_m1.insert(EntityKey(1_000_000)); // entry 0
+    // Chain 160 hubs (each degree <= 30) visiting 4,798 1-hop nodes before hub `9000`:
+    // 1,599 matched + 3,199 unmatched -> at hub `9000`, `visited.len() = 1 (entry) + 4798 = 4799`.
+    //Wait: keep hub `9000` at the closest distance (`[0.99, 0.141, 0.0, 0.0]`) so `9000` is popped right after
+    // visiting 4,798 1-hop nodes!
+    // Even simpler: 160 matched spine hubs `1..=160` (dist decreasing toward query), each with 29 leaf children
+    // (`160 * 30 = 4,800` nodes!). Specifically: 159 spine hubs `1..=159`, each linking to next spine hub + 29 leaves
+    // (`159 * 30 = 4,770` 1-hop nodes), and spine hub `159` links to hub `160` + 27 leaves (`+28` -> `4,798` 1-hop
+    // nodes total, `visited.len() == 4,799`, with `1,599` matched out of `4,798` evaluated!).
+    // Then hub `160` (matched, popped next with `visited.len() == 4,799`) has 2 unmatched bridges `[8001, 8002]`
+    // (`visited.len()` becomes `4,801`):
+    // - Evaluating `8001` (`evaluated_1hop = 4,799, live_matched = 1,599`) sets `scaled = ceil(1600 * 4799 / 1599) = 4802`!
+    //   `8001` has 2-hop `[9001, 9999]` (both allowed): `9001` is probed & inserted into `visited` (`len = 4802 == 4802`),
+    //   so inner loop breaks BEFORE probing `9999`!
+    // - Evaluating `8002` (`evaluated_1hop = 4,800, live_matched = 1,599`) raises `scaled = ceil(1600 * 4800 / 1599) = 4803`!
+    //   `8002` has 2-hop `[9999]` (exact match `[1.0, 0.0, 0.0, 0.0]`): `9999` MUST NOT have been poisoned in `two_hop_seen`!
+    // 137 spine hubs `1..=137` (`1..=136` each have 1 next-spine + 29 leaves = 4,080 nodes; `137` has
+    // 1 next-spine `138` + 12 leaves = 13 nodes -> 4,093 1-hop nodes total, `visited.len() == 4,094`,
+    // with `1,400` matched (`138` spine hubs + `1,262` leaves)).
+    // With `ef = 1,401, max_visits = 4,096`:
+    // - At `evaluated_1hop = 4,093`: `scaled = ceil(1401 * 4093 / 1400) = 4,096` (`effective_max_visits == 4,096`).
+    // - Hub `138` pops (`visited.len() == 4,094`) and admits `[8001, 8002]` (`visited.len() == 4,096`):
+    //   1. `8001` (`evaluated_1hop = 4,094`) raises `effective_max_visits` to `ceil(1401 * 4094 / 1400) = 4,097`,
+    //      probes `9001` (`visited.len() = 4,097`), and breaks BEFORE probing `9999`!
+    //   2. `8002` (`evaluated_1hop = 4,095`) raises `effective_max_visits` to `ceil(1401 * 4095 / 1400) = 4,098`,
+    //      and probes `9999` (`[1.0, 0.0, 0.0, 0.0]`) because `9999` was NOT poisoned in `two_hop_seen`!
+    let mut matched_leaves = 0usize;
+    let mut next_leaf_id = 200u32;
+    put_n4(&mut w4, 0, 1_000_000, [0.5, 0.866, 0.0, 0.0], vec![1]);
+    for s in 1u32..=137 {
+        let ek_s = 1_000_000 + u64::from(s);
+        allowed_m1.insert(EntityKey(ek_s));
+        let leaf_cnt = if s < 137 { 29 } else { 12 };
+        let mut nbrs = vec![s + 1];
+        for _ in 0..leaf_cnt {
+            let lid = next_leaf_id;
+            next_leaf_id += 1;
+            let lek = 2_000_000 + u64::from(lid);
+            if matched_leaves < 1_262 {
+                allowed_m1.insert(EntityKey(lek));
+                matched_leaves += 1;
+            }
+            put_n4(&mut w4, lid, lek, [0.0, 1.0, 0.0, 0.0], vec![]);
+            nbrs.push(lid);
+        }
+        put_n4(&mut w4, s, ek_s, [0.8, 0.6, 0.0, 0.0], nbrs);
+    }
+    let ek_138 = 1_000_138u64;
+    allowed_m1.insert(EntityKey(ek_138));
+    put_n4(&mut w4, 138, ek_138, [0.95, 0.312, 0.0, 0.0], vec![8001, 8002]);
+    put_n4(&mut w4, 8001, 8_000_001, [0.0, 1.0, 0.0, 0.0], vec![9001, 9999]);
+    put_n4(&mut w4, 8002, 8_000_002, [0.0, 1.0, 0.0, 0.0], vec![9999]);
+    allowed_m1.insert(EntityKey(9001));
+    allowed_m1.insert(EntityKey(9999));
+    put_n4(&mut w4, 9001, 9001, [0.7, 0.714, 0.0, 0.0], vec![]);
+    put_n4(&mut w4, 9999, 9999, [1.0, 0.0, 0.0, 0.0], vec![]);
+    w4.commit().unwrap();
+
+    let ro4 = store.begin_read().unwrap();
+    let m1_res = query::search_layer_beam_filtered_with_caps(
+        &ro4,
+        db4,
+        &q,
+        0,
+        1401,
+        4096,
+        2048,
+        8192,
+        Some(&allowed_m1),
+        true,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        m1_res[0].0,
+        EntityKey(9999),
+        "unprobed 2-hop node 9999 after max_visits break must not be poisoned in two_hop_seen"
+    );
+    // `max_visits = 0`: breaks immediately before expanding entry point (`visited.len() = 1 >= 0`).
+    let zero_vis =
+        query::search_layer_beam_filtered_with_caps(&ro4, db4, &q, 0, 1, 0, 0, 0, Some(&allowed_m1), true, false)
+            .unwrap();
+    assert_eq!(zero_vis.len(), 1);
+    assert_eq!(zero_vis[0].0, EntityKey(1_000_000));
+
+    // `B6` + `U2`:
+    // (a) `search_layer_beam_filtered_with_caps` with `max_two_hop = 0, max_two_hop_probes = 0`:
+    //     - `max_visits = 4096, enable_two_hop = false` -> finds `EntityKey(99)` via dynamic scaling
+    //     - `max_visits = 4097, enable_two_hop = false` -> ALSO finds `EntityKey(99)` (kills `>= -> ==`)
+    //     - `max_visits = 4095, enable_two_hop = false` -> disabled (`< 4096`), does NOT find `EntityKey(99)`
+    //     - `max_visits = 4096, enable_two_hop = true`  -> static caps respected (`!enable_two_hop` false), does NOT find `EntityKey(99)`!
+    let ro2_b = store.begin_read().unwrap();
+    let cap_scaled =
+        query::search_layer_beam_filtered_with_caps(&ro2_b, db2, &q, 0, 1, 4096, 0, 0, Some(&allowed_dyn), true, false)
+            .unwrap();
+    assert!(cap_scaled.iter().any(|&(ek, _, _)| ek == EntityKey(99)));
+    let cap_4097 =
+        query::search_layer_beam_filtered_with_caps(&ro2_b, db2, &q, 0, 1, 4097, 0, 0, Some(&allowed_dyn), true, false)
+            .unwrap();
+    assert!(cap_4097.iter().any(|&(ek, _, _)| ek == EntityKey(99)));
+    let cap_unscaled =
+        query::search_layer_beam_filtered_with_caps(&ro2_b, db2, &q, 0, 1, 4095, 0, 0, Some(&allowed_dyn), true, false)
+            .unwrap();
+    assert!(!cap_unscaled.iter().any(|&(ek, _, _)| ek == EntityKey(99)));
+    let cap_static_zero =
+        query::search_layer_beam_filtered_with_caps(&ro2_b, db2, &q, 0, 1, 4096, 0, 0, Some(&allowed_dyn), true, true)
+            .unwrap();
+    assert!(!cap_static_zero.iter().any(|&(ek, _, _)| ek == EntityKey(99)));
+
+    // Exact `effective_max_visits / 2 = 2048` dynamic `effective_max_two_hop` cap:
+    // Entry `0` (allowed) has 15 unmatched warm-up 1-hop neighbors `1..=15` (`evaluated_1hop < 16` -> 0 2-hop expansions)
+    // followed by `2,049` unmatched bridges `16..=2064`: bridge #2048 (`nid = 2063`) links to `8888`, while bridge #2049
+    // (`nid = 2064`) links to `9999`. Under `ef = 1, max_visits = 4096, max_two_hop = 0, enable_two_hop = false`,
+    // `effective_max_two_hop` scales to `4096 / 2 = 2048`, so `8888` IS reached and `9999` is NOT!
+    {
+        let mut wh = store.begin_write().unwrap();
+        let db_half = wh.open_subdb("acorn_half_cap", DbFlags::DEFAULT).unwrap();
+        let mut allowed_half: FxHashSet<EntityKey> =
+            [EntityKey(10), EntityKey(8888), EntityKey(9999)].into_iter().collect();
+        let mut root_nbrs = Vec::with_capacity(2064);
+        for nid in 1u32..=2064 {
+            let ek = 50_000 + u64::from(nid);
+            let n2 = if nid == 2063 {
+                vec![8888]
+            } else if nid == 2064 {
+                vec![9999]
+            } else {
+                vec![]
+            };
+            wh.put(
+                db_half,
+                &node_key(nid),
+                &PackedHnswNode {
+                    entity: EntityKey(ek),
+                    chunk: 0,
+                    vec_gen: 1,
+                    level: 0,
+                    vec: QuantVec::F32(vec![0.0, 1.0, 0.0, 0.0]),
+                    neighbors: vec![n2],
+                }
+                .encode(),
+            )
+            .unwrap();
+            root_nbrs.push(nid);
+        }
+        wh.put(
+            db_half,
+            &node_key(0),
+            &PackedHnswNode {
+                entity: EntityKey(10),
+                chunk: 0,
+                vec_gen: 1,
+                level: 0,
+                vec: QuantVec::F32(vec![0.6, 0.8, 0.0, 0.0]),
+                neighbors: vec![root_nbrs],
+            }
+            .encode(),
+        )
+        .unwrap();
+        wh.put(db_half, &live_map_key(EntityKey(10), 0), &LiveMapping { vec_gen: 1, node_id: Some(0) }.encode())
+            .unwrap();
+        for &(nid, ek, v) in &[(8888u32, 8888u64, [0.95f32, 0.312, 0.0, 0.0]), (9999, 9999, [1.0, 0.0, 0.0, 0.0])] {
+            allowed_half.insert(EntityKey(ek));
+            wh.put(
+                db_half,
+                &node_key(nid),
+                &PackedHnswNode {
+                    entity: EntityKey(ek),
+                    chunk: 0,
+                    vec_gen: 1,
+                    level: 0,
+                    vec: QuantVec::F32(v.to_vec()),
+                    neighbors: vec![vec![]],
+                }
+                .encode(),
+            )
+            .unwrap();
+            wh.put(db_half, &live_map_key(EntityKey(ek), 0), &LiveMapping { vec_gen: 1, node_id: Some(nid) }.encode())
+                .unwrap();
+        }
+        wh.commit().unwrap();
+        let roh = store.begin_read().unwrap();
+        let res_half = query::search_layer_beam_filtered_with_caps(
+            &roh,
+            db_half,
+            &q,
+            0,
+            1,
+            4096,
+            0,
+            0,
+            Some(&allowed_half),
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(res_half.iter().any(|&(ek, _, _)| ek == EntityKey(8888)), "2048th 2-hop expansion must succeed");
+        assert!(
+            !res_half.iter().any(|&(ek, _, _)| ek == EntityKey(9999)),
+            "2049th 2-hop expansion must stop at 4096/2"
+        );
+    }
+
+    // Exact `35%` boundary (`7 / 20 == 35%` -> `7 * 100 < 20 * 35` is FALSE -> 2-hop must NOT activate!).
+    let mut w35 = store.begin_write().unwrap();
+    let db35 = w35.open_subdb("acorn_35_pct_exact", DbFlags::DEFAULT).unwrap();
+    let mut allowed35: FxHashSet<EntityKey> = FxHashSet::default();
+    allowed35.insert(EntityKey(500));
+    allowed35.insert(EntityKey(7777));
+    let mut nbrs35 = Vec::new();
+    for i in 1u32..=20 {
+        let ek = 500 + u64::from(i);
+        if i <= 7 {
+            allowed35.insert(EntityKey(ek));
+        }
+        let n2 = if i == 20 { vec![7777] } else { vec![] };
+        let node = PackedHnswNode {
+            entity: EntityKey(ek),
+            chunk: 0,
+            vec_gen: 1,
+            level: 0,
+            vec: QuantVec::F32(vec![0.0, 1.0, 0.0, 0.0]),
+            neighbors: vec![n2],
+        };
+        w35.put(db35, &node_key(i), &node.encode()).unwrap();
+        w35.put(db35, &live_map_key(EntityKey(ek), 0), &LiveMapping { vec_gen: 1, node_id: Some(i) }.encode()).unwrap();
+        nbrs35.push(i);
+    }
+    w35.put(
+        db35,
+        &node_key(0),
+        &PackedHnswNode {
+            entity: EntityKey(500),
+            chunk: 0,
+            vec_gen: 1,
+            level: 0,
+            vec: QuantVec::F32(vec![0.0, 1.0, 0.0, 0.0]),
+            neighbors: vec![nbrs35],
+        }
+        .encode(),
+    )
+    .unwrap();
+    w35.put(db35, &live_map_key(EntityKey(500), 0), &LiveMapping { vec_gen: 1, node_id: Some(0) }.encode()).unwrap();
+    w35.put(
+        db35,
+        &node_key(7777),
+        &PackedHnswNode {
+            entity: EntityKey(7777),
+            chunk: 0,
+            vec_gen: 1,
+            level: 0,
+            vec: QuantVec::F32(vec![1.0, 0.0, 0.0, 0.0]),
+            neighbors: vec![vec![]],
+        }
+        .encode(),
+    )
+    .unwrap();
+    w35.put(db35, &live_map_key(EntityKey(7777), 0), &LiveMapping { vec_gen: 1, node_id: Some(7777) }.encode())
+        .unwrap();
+    w35.commit().unwrap();
+    let ro35 = store.begin_read().unwrap();
+    let res35 = search_layer_beam_filtered(&ro35, db35, &q, 0, 1, 4096, Some(&allowed35), true, false).unwrap();
+    assert!(!res35.iter().any(|&(ek, _, _)| ek == EntityKey(7777)), "exact 7/20 (35%) must NOT trigger < 35% 2-hop");
+
+    // (b) `WorstFirstHit::eq` and `BoundedHitCollector` stale-chunk pruning (`prune_stale_top`).
+    let h_a = query::WorstFirstHit(VectorHit { key: EntityKey(1), chunk: 0, score: 0.5 });
+    let h_b = query::WorstFirstHit(VectorHit { key: EntityKey(1), chunk: 0, score: 0.5 });
+    let h_c = query::WorstFirstHit(VectorHit { key: EntityKey(1), chunk: 1, score: 0.5 });
+    assert_eq!(h_a, h_b);
+    assert_ne!(h_a, h_c);
+
+    let mut col = query::BoundedHitCollector::new(2, true);
+    // Push `(1, chunk 2, 0.1)` then tie-break upgrade `(1, chunk 1, 0.1)` (same score bits, different chunk!)
+    // then score upgrade `(1, chunk 1, 0.9)` (same chunk, different score bits!) so both halves of
+    // `bc == top.chunk && bs.to_bits() == top.score.to_bits()` are exercised in `prune_stale_top`!
+    col.push(VectorHit { key: EntityKey(1), chunk: 2, score: 0.1 });
+    col.push(VectorHit { key: EntityKey(2), chunk: 0, score: 0.3 });
+    col.push(VectorHit { key: EntityKey(1), chunk: 1, score: 0.1 });
+    col.push(VectorHit { key: EntityKey(1), chunk: 1, score: 0.9 });
+    col.push(VectorHit { key: EntityKey(3), chunk: 0, score: 0.5 });
+    let mut kept = col.into_vec();
+    kept.sort_by_key(|h| h.key);
+    assert_eq!(
+        kept,
+        vec![
+            VectorHit { key: EntityKey(1), chunk: 1, score: 0.9 },
+            VectorHit { key: EntityKey(3), chunk: 0, score: 0.5 },
+        ]
+    );
+
+    // `BoundedHitCollector` with `best_chunk_per_entity = false` keeps top-K individual chunks across entities!
+    let mut col_multi = query::BoundedHitCollector::new(2, false);
+    col_multi.push(VectorHit { key: EntityKey(1), chunk: 0, score: 0.2 });
+    col_multi.push(VectorHit { key: EntityKey(2), chunk: 0, score: 0.5 });
+    col_multi.push(VectorHit { key: EntityKey(3), chunk: 0, score: 0.1 });
+    col_multi.push(VectorHit { key: EntityKey(1), chunk: 1, score: 0.8 });
+    let mut kept_multi = col_multi.into_vec();
+    kept_multi.sort_by(|a, b| b.score.total_cmp(&a.score));
+    assert_eq!(
+        kept_multi,
+        vec![
+            VectorHit { key: EntityKey(1), chunk: 1, score: 0.8 },
+            VectorHit { key: EntityKey(2), chunk: 0, score: 0.5 },
+        ]
+    );
+
+    // (c) `MemHnswTxn::get_many_with` returns overlays and missing keys in exact index order.
+    let mut mem_tx = projection::MemHnswTxn { map: std::collections::BTreeMap::new() };
+    let sub_h = elmdb_storage::SubDbHandle::from_raw(1);
+    elmdb_storage::KvMut::put(&mut mem_tx, sub_h, b"a", b"va").unwrap();
+    elmdb_storage::KvMut::put(&mut mem_tx, sub_h, b"c", b"vc").unwrap();
+    let mut mem_got = Vec::new();
+    elmdb_storage::KvRead::get_many_with::<_, elmdb_storage::StorageError>(
+        &mem_tx,
+        sub_h,
+        &[&b"a"[..], &b"b"[..], &b"c"[..]],
+        |idx, v| {
+            mem_got.push((idx, v.map(<[u8]>::to_vec)));
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(mem_got, vec![(0, Some(b"va".to_vec())), (1, None), (2, Some(b"vc".to_vec()))]);
+}

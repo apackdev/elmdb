@@ -18,6 +18,7 @@ impl Database {
     /// and `execute_query_spec_canonical`.
     pub(super) fn execute_query_spec_with<A>(
         &self,
+        source: &QuerySource,
         want_explain: bool,
         budgets: ExecBudgets<'_>,
         mut compile: impl FnMut(
@@ -39,18 +40,26 @@ impl Database {
                 let dbs = ctx.dbs();
                 let schema = ctx.schema();
                 let txn = ctx.txn();
-                let mut lookup_ext = |ext_id: &str| lookup_ext_id_in_txn(txn, &dbs, ext_id);
+                let pre = pre_resolve_source_ids_in_txn(txn, &dbs, source)?;
+                let (id_map_opt, seed_ext_ids) = match pre {
+                    Some((id_map, key_map)) => (Some(id_map), Some(key_map)),
+                    None => (None, None),
+                };
+                let mut lookup_ext = |ext_id: &str| {
+                    if let Some(ref id_map) = id_map_opt
+                        && let Some(&found) = id_map.get(ext_id)
+                    {
+                        return Ok(found);
+                    }
+                    lookup_ext_id_in_txn(txn, &dbs, ext_id)
+                };
                 let plan = compile(schema, &mut lookup_ext)?;
                 let mut noop = elmdb_query::NoopReadRecorder;
                 let out = self.query_engine.execute_in_txn(&eng, txn, schema, &plan, budgets, &mut noop)?;
+                let mut prefetched =
+                    prefetch_unresolved_ext_ids_in_txn(txn, &dbs, &out.result, out.resolved_ext_ids, seed_ext_ids)?;
                 let explain = want_explain.then_some(&out.explain);
-                let resolved_ext_ids = &out.resolved_ext_ids;
-                let mut lookup_key = |ek: EntityKey| {
-                    if let Some(ext_id) = resolved_ext_ids.get(&ek) {
-                        return Ok(Some(ext_id.clone()));
-                    }
-                    lookup_key_ext_id_in_txn(txn, &dbs, ek)
-                };
+                let mut lookup_key = |ek: EntityKey| Ok(prefetched.resolve(ek));
                 materialize(schema, &plan, out.result, explain, out.next_cursor.as_ref(), &mut lookup_key)
             });
         }
@@ -58,18 +67,26 @@ impl Database {
         retry_on_snapshot_expired(|| {
             eng.with_read_pinned(|ro, schema| {
                 let dbs = eng.dbs();
-                let mut lookup_ext = |ext_id: &str| lookup_ext_id_in_txn(ro, &dbs, ext_id);
+                let pre = pre_resolve_source_ids_in_txn(ro, &dbs, source)?;
+                let (id_map_opt, seed_ext_ids) = match pre {
+                    Some((id_map, key_map)) => (Some(id_map), Some(key_map)),
+                    None => (None, None),
+                };
+                let mut lookup_ext = |ext_id: &str| {
+                    if let Some(ref id_map) = id_map_opt
+                        && let Some(&found) = id_map.get(ext_id)
+                    {
+                        return Ok(found);
+                    }
+                    lookup_ext_id_in_txn(ro, &dbs, ext_id)
+                };
                 let plan = compile(schema, &mut lookup_ext)?;
                 let mut noop = elmdb_query::NoopReadRecorder;
                 let out = self.query_engine.execute_in_txn(&eng, ro, schema, &plan, budgets, &mut noop)?;
+                let mut prefetched =
+                    prefetch_unresolved_ext_ids_in_txn(ro, &dbs, &out.result, out.resolved_ext_ids, seed_ext_ids)?;
                 let explain = want_explain.then_some(&out.explain);
-                let resolved_ext_ids = &out.resolved_ext_ids;
-                let mut lookup_key = |ek: EntityKey| {
-                    if let Some(ext_id) = resolved_ext_ids.get(&ek) {
-                        return Ok(Some(ext_id.clone()));
-                    }
-                    lookup_key_ext_id_in_txn(ro, &dbs, ek)
-                };
+                let mut lookup_key = |ek: EntityKey| Ok(prefetched.resolve(ek));
                 materialize(schema, &plan, out.result, explain, out.next_cursor.as_ref(), &mut lookup_key)
             })
         })
@@ -80,6 +97,7 @@ impl Database {
     /// in a single pass without cloning `spec` or building an intermediate `CanonicalQueryAnswer`.
     pub fn execute_query_spec(&self, spec: &QuerySpec, budgets: ExecBudgets<'_>) -> Result<QueryAnswer> {
         self.execute_query_spec_with(
+            &spec.source,
             spec.explain,
             budgets,
             |schema, lookup_ext| compile_query_spec(schema, spec, lookup_ext),
@@ -97,6 +115,7 @@ impl Database {
         budgets: ExecBudgets<'_>,
     ) -> Result<CanonicalQueryAnswer> {
         self.execute_query_spec_with(
+            &spec.spec.source,
             spec.spec.explain,
             budgets,
             |schema, lookup_ext| compile_query_spec_canonical(schema, spec, lookup_ext),

@@ -13,14 +13,14 @@ pub enum HardwoodDirectReadTxn<'a> {
 impl HardwoodDirectReadTxn<'_> {
     pub fn changed_since(
         &self,
-        types: &[&str],
+        type_ids: &[u16],
         position: &ChangedPosition,
         upper_seq: Seq,
         limit: usize,
     ) -> Result<ChangedEntities, HardwoodError> {
         match self {
-            Self::Snap(s, trimmed) => s.changed_since(types, position, upper_seq, limit, *trimmed),
-            Self::Actor(a) => a.changed_since(types, position, upper_seq, limit),
+            Self::Snap(s, trimmed) => s.changed_since(type_ids, position, upper_seq, limit, *trimmed),
+            Self::Actor(a) => a.changed_since(type_ids, position, upper_seq, limit),
         }
     }
 
@@ -274,7 +274,7 @@ impl HardwoodActorReadTxn {
     }
     pub fn changed_since(
         &self,
-        types: &[&str],
+        type_ids: &[u16],
         position: &ChangedPosition,
         upper_seq: Seq,
         limit: usize,
@@ -282,7 +282,7 @@ impl HardwoodActorReadTxn {
         let (tx, rx) = oneshot();
         self.ro_queue
             .send(RoCmd::ChangedSince {
-                types: types.iter().map(|s| (*s).to_owned()).collect(),
+                type_ids: type_ids.to_vec(),
                 position: position.clone(),
                 upper_seq,
                 limit,
@@ -490,7 +490,7 @@ impl HardwoodActorWriteTxn {
 
     pub fn changed_since_in_tx(
         &self,
-        types: &[&str],
+        type_ids: &[u16],
         position: &ChangedPosition,
         upper_seq: Seq,
         limit: usize,
@@ -498,7 +498,7 @@ impl HardwoodActorWriteTxn {
         let (tx, rx) = oneshot();
         self.unit_queue
             .send(WriteCmd::ChangedSince {
-                types: types.iter().map(|s| (*s).to_owned()).collect(),
+                type_ids: type_ids.to_vec(),
                 position: position.clone(),
                 upper_seq,
                 limit,

@@ -21,7 +21,7 @@ pub fn check_primary_integrity<R: KvRead>(
         let mut cur = ro.cursor(dbs.ext_id)?;
         let mut step = cur.first()?;
         while let Some((k, v)) = step {
-            if mismatches.len() >= max_mismatches {
+            if mismatches.len() == max_mismatches {
                 return Ok(mismatches);
             }
             let ext_id = match std::str::from_utf8(&k) {
@@ -172,13 +172,83 @@ pub fn check_primary_integrity<R: KvRead>(
         }
     }
 
+    // 3b. `embeddings` -> `schema.indexes` (`IndexKind::Vector`), payload layout/finiteness, & `entities`
+    {
+        let mut cur = ro.cursor(dbs.embeddings)?;
+        let mut step = cur.first()?;
+        while let Some((k, v)) = step {
+            if mismatches.len() == max_mismatches {
+                return Ok(mismatches);
+            }
+            if k.len() != 16 {
+                push(&mut mismatches, format!("primary(embeddings): invalid key len {}", k.len()));
+                step = cur.next()?;
+                continue;
+            }
+            let idx_id = IndexId(u32::from_be_bytes(k[0..4].try_into().expect("4")));
+            let ek = EntityKey::from_be_bytes(k[4..12].try_into().expect("8"));
+            let chunk = u32::from_be_bytes(k[12..16].try_into().expect("4"));
+            let Some(def) = schema.index_by_id(idx_id) else {
+                push(
+                    &mut mismatches,
+                    format!(
+                        "primary(embeddings): orphan embedding ({idx_id:?}, {ek:?}, {chunk}) for unknown/non-vector index"
+                    ),
+                );
+                step = cur.next()?;
+                continue;
+            };
+            let IndexKind::Vector { dims, .. } = &def.kind else {
+                push(
+                    &mut mismatches,
+                    format!(
+                        "primary(embeddings): orphan embedding ({idx_id:?}, {ek:?}, {chunk}) for unknown/non-vector index"
+                    ),
+                );
+                step = cur.next()?;
+                continue;
+            };
+            let expected_len = 12usize + (*dims as usize) * 4;
+            let payload_ok = v.len() == expected_len
+                && u32::from_le_bytes(v[8..12].try_into().expect("4")) == *dims
+                && v[12..].as_chunks::<4>().0.iter().all(|&b| f32::from_le_bytes(b).is_finite());
+            if !payload_ok {
+                push(
+                    &mut mismatches,
+                    format!("primary(embeddings): corrupt payload for ({idx_id:?}, {ek:?}, {chunk})"),
+                );
+            }
+            match ro.get(dbs.entities, &ek.to_ne_bytes())? {
+                None => push(
+                    &mut mismatches,
+                    format!("primary(embeddings): orphan embedding ({idx_id:?}, {ek:?}, {chunk}): missing entity"),
+                ),
+                Some(raw) => match decode_row_header(&raw) {
+                    Ok((hdr, _)) if hdr.type_id == def.type_id => {}
+                    Ok((hdr, _)) => push(
+                        &mut mismatches,
+                        format!(
+                            "primary(embeddings): orphan embedding ({idx_id:?}, {ek:?}, {chunk}): wrong entity type {:?} != {:?}",
+                            hdr.type_id, def.type_id
+                        ),
+                    ),
+                    Err(e) => push(
+                        &mut mismatches,
+                        format!("primary(embeddings): owner entity {ek:?} corrupt: {}", e.message),
+                    ),
+                },
+            }
+            step = cur.next()?;
+        }
+    }
+
     // 4. `relations` -> `entities` & `adj` (`TAG_ADJ_OUT`, `TAG_ADJ_IN`, `TAG_ADJ_BY_KIND`)
     let mut max_rel_key = 0u64;
     {
         let mut cur = ro.cursor(dbs.relations)?;
         let mut step = cur.first()?;
         while let Some((k, v)) = step {
-            if mismatches.len() >= max_mismatches {
+            if mismatches.len() == max_mismatches {
                 return Ok(mismatches);
             }
             let Ok(rk_bytes): std::result::Result<[u8; 8], _> = k.as_ref().try_into() else {
@@ -229,7 +299,7 @@ pub fn check_primary_integrity<R: KvRead>(
         let mut cur = ro.cursor(dbs.adj)?;
         let mut step = cur.first()?;
         while let Some((k, v)) = step {
-            if mismatches.len() >= max_mismatches {
+            if mismatches.len() == max_mismatches {
                 return Ok(mismatches);
             }
             match k.first().copied() {
@@ -263,8 +333,11 @@ pub fn check_primary_integrity<R: KvRead>(
                     }
                 }
                 Some(TAG_ADJ_BY_KIND) => {
-                    if k.len() != 11 {
-                        push(&mut mismatches, format!("primary(adj): corrupt adj_by_kind key len {}", k.len()));
+                    if k.len() != 11 || !v.is_empty() {
+                        push(
+                            &mut mismatches,
+                            format!("primary(adj): corrupt adj_by_kind key len {}, val len {}", k.len(), v.len()),
+                        );
                     } else {
                         let kind = RelKindId(u16::from_be_bytes(k[1..3].try_into().expect("2")));
                         let rk = RelKey::from_be_bytes(k[3..11].try_into().expect("8"));
@@ -278,8 +351,11 @@ pub fn check_primary_integrity<R: KvRead>(
                     }
                 }
                 Some(TAG_REF_IN) => {
-                    if k.len() != 19 {
-                        push(&mut mismatches, format!("primary(adj): corrupt ref_in key len {}", k.len()));
+                    if k.len() != 19 || !v.is_empty() {
+                        push(
+                            &mut mismatches,
+                            format!("primary(adj): corrupt ref_in key len {}, val len {}", k.len(), v.len()),
+                        );
                     } else {
                         let target = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
                         let referrer = EntityKey::from_be_bytes(k[9..17].try_into().expect("8"));
@@ -308,8 +384,11 @@ pub fn check_primary_integrity<R: KvRead>(
                 }
                 Some(tag @ (TAG_TYPE_LIVE | TAG_TYPE_TRASHED)) => {
                     let expects_trashed = tag == TAG_TYPE_TRASHED;
-                    if k.len() != 11 {
-                        push(&mut mismatches, format!("primary(adj): corrupt type_list key len {}", k.len()));
+                    if k.len() != 11 || !v.is_empty() {
+                        push(
+                            &mut mismatches,
+                            format!("primary(adj): corrupt type_list key len {}, val len {}", k.len(), v.len()),
+                        );
                     } else {
                         let tid = TypeId(u16::from_be_bytes(k[1..3].try_into().expect("2")));
                         let ek = EntityKey::from_be_bytes(k[3..11].try_into().expect("8"));

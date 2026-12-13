@@ -139,7 +139,28 @@ impl Database {
         let eng = self.enter_op()?;
         self.require_writable()?;
         self.forbid_inside_txn("renameType")?;
-        let compiled = eng.rename_type(old_type, new_type, rewrite_ids)?;
+        let compiled =
+            eng.rename_type_with_before_commit(old_type, new_type, rewrite_ids, |hw_tx, seq, type_id, rewritten| {
+                if !rewritten.is_empty() {
+                    let mut entries = Vec::new();
+                    for (old_ext, new_ext) in rewritten {
+                        entries.push(FeedDeltaEntry {
+                            entity_id: old_ext.clone(),
+                            type_id: type_id.0,
+                            destroyed: true,
+                        });
+                        entries.push(FeedDeltaEntry {
+                            entity_id: new_ext.clone(),
+                            type_id: type_id.0,
+                            destroyed: false,
+                        });
+                    }
+                    hw_tx
+                        .write_feed_entries_in_tx(u64_to_seq(seq), entries)
+                        .map_err(|e| ElmdbError::from(StorageError::from(e)))?;
+                }
+                Ok(())
+            })?;
         let (seq, maint_seq, epoch) = retry_on_snapshot_expired(|| {
             eng.with_read_pinned(|ro, ro_schema| {
                 let seq = read_commit_seq(ro, &eng.dbs())?;

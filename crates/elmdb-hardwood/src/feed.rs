@@ -1,13 +1,15 @@
 //! Same-commit `TREE_FEED` delta encoding, bounded `changedSince`, and two-part pruning
 //! (`api-decisions.md` §14).
 //!
-//! - Feed keys are `seq_to_be_bytes(seq) || entity_id_utf8`, giving strict `(Seq, entity_id)` order.
+//! - Feed keys are `seq_to_be_bytes(seq) || type_id.to_be_bytes() || entity_id_utf8`, giving
+//!   strict `(Seq, TypeId, entity_id)` order across type renames and same-commit cross-type
+//!   destroy+create pairs.
 //! - Inside a lazy `transact()` catch-up unit, `changed_since_*` strictly bounds its scan at
 //!   `<= BE(upper_seq)` so it never tracks the tail gap past the unit's snapshot `S`.
 //! - Never calls `Db::changes()` inside `Db::write` (uses `meta["feed_deleted_through"]` plus the
 //!   store's monotonic cached `known_trimmed_through` watermark).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::ops::Bound;
 
 use hardwood::{Seq, Snap, Tx};
@@ -27,10 +29,43 @@ const FEED_SCAN_CHUNK: usize = 64;
 pub struct FeedDeltaEntry {
     /// External entity ID (`ext_id`).
     pub entity_id: String,
-    /// Entity type name (e.g. `"Collection"`, `"Note"`).
-    pub type_name: String,
+    /// Immutable catalog `TypeId(u16)` so `TREE_FEED` entries remain stable across O(1) `renameType`.
+    pub type_id: u16,
     /// `true` if the entity was destroyed in this commit; `false` for create/update/trash/restore/link.
     pub destroyed: bool,
+}
+
+/// Zero-allocation-for-common-schemas (`type_id < 128`) bitset filter over requested `TypeId`s.
+#[derive(Debug, Clone, Default)]
+struct FeedTypeMask {
+    low: u128,
+    high: Vec<u16>,
+}
+
+impl FeedTypeMask {
+    fn from_slice(type_ids: &[u16]) -> Self {
+        let mut mask = Self::default();
+        for &tid in type_ids {
+            if tid < 128 {
+                mask.low |= 1u128 << u32::from(tid);
+            } else {
+                mask.high.push(tid);
+            }
+        }
+        if !mask.high.is_empty() {
+            mask.high.sort_unstable();
+            mask.high.dedup();
+        }
+        mask
+    }
+
+    fn is_empty(&self) -> bool {
+        self.low == 0 && self.high.is_empty()
+    }
+
+    fn contains(&self, tid: u16) -> bool {
+        if tid < 128 { (self.low & (1u128 << u32::from(tid))) != 0 } else { self.high.binary_search(&tid).is_ok() }
+    }
 }
 
 /// Cursor position within `TREE_FEED` (`api-decisions.md` §14 `ChangedPosition`).
@@ -38,7 +73,7 @@ pub struct FeedDeltaEntry {
 pub struct ChangedPosition {
     /// Commit sequence number (`Seq::NONE` = start of history).
     pub sequence: Seq,
-    /// Optional in-commit entity ID continuation key when a single commit spans pages.
+    /// Optional in-commit `"{type_id:04x}:{entity_id}"` continuation key when a single commit spans pages.
     pub key: Option<String>,
 }
 
@@ -52,11 +87,11 @@ impl ChangedPosition {
 /// Page returned by `changed_since` (`api-decisions.md` §14 `ChangedEntities`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangedEntities {
-    /// Non-destroyed mutated entity IDs in `(Seq, entity_id)` order.
+    /// Non-destroyed mutated entity IDs in `(Seq, TypeId, entity_id)` order.
     pub ids: Vec<String>,
     /// Commit `Seq` corresponding 1-to-1 with `ids`.
     pub sequences: Vec<Seq>,
-    /// Destroyed entity IDs in `(Seq, entity_id)` order.
+    /// Destroyed entity IDs in `(Seq, TypeId, entity_id)` order.
     pub destroyed: Vec<String>,
     /// `true` when no further matching changes exist up to the snapshot boundary.
     pub done: bool,
@@ -66,67 +101,61 @@ pub struct ChangedEntities {
     pub complete: bool,
 }
 
-/// Encodes a `TREE_FEED` key: `BE(seq)[8] || entity_id_utf8`.
+/// Encodes a `TREE_FEED` key: `BE(seq)[8] || BE(type_id)[2] || entity_id_utf8`.
 #[must_use]
-pub fn encode_feed_key(seq: Seq, entity_id: &str) -> Vec<u8> {
-    let mut key = Vec::with_capacity(8 + entity_id.len());
-    key.extend_from_slice(&seq_to_be_bytes(seq));
-    key.extend_from_slice(entity_id.as_bytes());
-    key
+pub fn encode_feed_key(seq: Seq, type_id: u16, entity_id: &str) -> Vec<u8> {
+    [&seq_to_be_bytes(seq)[..], &type_id.to_be_bytes()[..], entity_id.as_bytes()].concat()
 }
 
-/// Decodes a `TREE_FEED` key into `(Seq, entity_id)`.
-pub fn decode_feed_key(raw: &[u8]) -> Result<(Seq, String), HardwoodError> {
-    if raw.len() < 8 {
-        return Err(HardwoodError::Corrupted(format!("feed key too short ({} bytes, expected >= 8)", raw.len())));
+/// Decodes a `TREE_FEED` key into `(Seq, type_id, borrowed entity_id)` with zero heap allocation.
+pub fn decode_feed_key(raw: &[u8]) -> Result<(Seq, u16, &str), HardwoodError> {
+    if raw.len() < 10 {
+        return Err(HardwoodError::Corrupted(format!("feed key too short ({} bytes, expected >= 10)", raw.len())));
     }
-    let seq_bytes: [u8; 8] = raw[..8].try_into().expect("checked len >= 8");
-    let entity_id = std::str::from_utf8(&raw[8..])
-        .map_err(|e| HardwoodError::Corrupted(format!("invalid UTF-8 entity_id in feed key: {e}")))?
-        .to_owned();
-    Ok((seq_from_be_bytes(seq_bytes), entity_id))
+    let seq_bytes: [u8; 8] = raw[..8].try_into().expect("checked len >= 10");
+    let type_id = u16::from_be_bytes([raw[8], raw[9]]);
+    let entity_id = std::str::from_utf8(&raw[10..])
+        .map_err(|e| HardwoodError::Corrupted(format!("invalid UTF-8 entity_id in feed key: {e}")))?;
+    Ok((seq_from_be_bytes(seq_bytes), type_id, entity_id))
 }
 
-/// Encodes a `TREE_FEED` value: `flags(1) || type_len(2 LE) || type_name_utf8`.
-pub fn encode_feed_value(destroyed: bool, type_name: &str) -> Result<Vec<u8>, HardwoodError> {
-    let type_len = u16::try_from(type_name.len()).map_err(|_| {
-        HardwoodError::InvalidArgument(format!("feed type_name length {} exceeds u16::MAX", type_name.len()))
-    })?;
-    let mut val = Vec::with_capacity(3 + type_name.len());
-    val.push(if destroyed { FLAG_DESTROYED } else { FLAG_CHANGED });
-    val.extend_from_slice(&type_len.to_le_bytes());
-    val.extend_from_slice(type_name.as_bytes());
-    Ok(val)
+/// Encodes a 1-byte `TREE_FEED` value: `[FLAG_DESTROYED]` or `[FLAG_CHANGED]`.
+#[must_use]
+pub const fn encode_feed_value(destroyed: bool) -> [u8; 1] {
+    [if destroyed { FLAG_DESTROYED } else { FLAG_CHANGED }]
 }
 
-/// Decodes a `TREE_FEED` value into `(destroyed, type_name)`.
-pub fn decode_feed_value(raw: &[u8]) -> Result<(bool, String), HardwoodError> {
-    if raw.len() < 3 {
-        return Err(HardwoodError::Corrupted(format!("feed value too short ({} bytes)", raw.len())));
+/// Decodes a 1-byte `TREE_FEED` value into `destroyed: bool`.
+pub fn decode_feed_value(raw: &[u8]) -> Result<bool, HardwoodError> {
+    if raw.len() != 1 {
+        return Err(HardwoodError::Corrupted(format!("feed value length mismatch (expected 1, got {})", raw.len())));
     }
-    let flags = raw[0];
-    if flags != FLAG_CHANGED && flags != FLAG_DESTROYED {
-        return Err(HardwoodError::Corrupted(format!("invalid feed value flags 0x{flags:02x}")));
+    match raw[0] {
+        FLAG_DESTROYED => Ok(true),
+        FLAG_CHANGED => Ok(false),
+        flags => Err(HardwoodError::Corrupted(format!("invalid feed value flags 0x{flags:02x}"))),
     }
-    let type_len = u16::from_le_bytes([raw[1], raw[2]]) as usize;
-    if raw.len() != 3 + type_len {
-        return Err(HardwoodError::Corrupted(format!(
-            "feed value length mismatch (expected {}, got {})",
-            3 + type_len,
-            raw.len()
-        )));
-    }
-    let type_name = std::str::from_utf8(&raw[3..])
-        .map_err(|e| HardwoodError::Corrupted(format!("invalid UTF-8 type_name in feed value: {e}")))?
-        .to_owned();
-    Ok((flags == FLAG_DESTROYED, type_name))
 }
 
-/// Records same-commit entity deltas into `TREE_FEED` keyed by `(BE(commit_seq), entity_id)`.
+fn format_continuation_key(type_id: u16, entity_id: &str) -> String {
+    format!("{type_id:04x}:{entity_id}")
+}
+
+fn parse_continuation_key(key: &str) -> Result<(u16, &str), HardwoodError> {
+    let bytes = key.as_bytes();
+    if bytes.len() < 5 || bytes[4] != b':' || !bytes[..4].iter().all(u8::is_ascii_hexdigit) {
+        return Err(HardwoodError::InvalidArgument(format!("invalid changedSince continuation key '{key}'")));
+    }
+    let type_id = u16::from_str_radix(&key[..4], 16)
+        .map_err(|_| HardwoodError::InvalidArgument(format!("invalid changedSince continuation key '{key}'")))?;
+    Ok((type_id, &key[5..]))
+}
+
+/// Records same-commit entity deltas into `TREE_FEED` keyed by `(BE(commit_seq), BE(type_id), entity_id)`.
 ///
-/// Deduplicates multiple mutations to the same `entity_id` within one commit using last-write-wins
-/// (so update-then-destroy records `destroyed = true`, while destroy-then-recreate in the same
-/// commit records `destroyed = false`).
+/// Deduplicates multiple mutations to the same `(type_id, entity_id)` within one commit using
+/// last-write-wins (so update-then-destroy records `destroyed = true`, destroy-then-recreate of the
+/// same type records `destroyed = false`, and cross-type destroy+create keeps both entries).
 pub fn write_feed_entries_tx(
     tx: &mut Tx<'_>,
     commit_seq: Seq,
@@ -135,14 +164,14 @@ pub fn write_feed_entries_tx(
     if entries.is_empty() {
         return Ok(0);
     }
-    let mut dedup: BTreeMap<&str, (&str, bool)> = BTreeMap::new();
+    let mut dedup: BTreeMap<(u16, &str), bool> = BTreeMap::new();
     for entry in entries {
-        dedup.insert(entry.entity_id.as_str(), (entry.type_name.as_str(), entry.destroyed));
+        dedup.insert((entry.type_id, entry.entity_id.as_str()), entry.destroyed);
     }
     let count = dedup.len();
-    for (entity_id, (type_name, destroyed)) in dedup {
-        let k = encode_feed_key(commit_seq, entity_id);
-        let v = encode_feed_value(destroyed, type_name)?;
+    for ((type_id, entity_id), destroyed) in dedup {
+        let k = encode_feed_key(commit_seq, type_id, entity_id);
+        let v = encode_feed_value(destroyed);
         tx.put(TREE_FEED, &k, &v)?;
     }
     Ok(count)
@@ -198,14 +227,19 @@ fn position_is_pruned(position: &ChangedPosition, feed_deleted_through: Seq) -> 
 
 type KeyRange = (Bound<Vec<u8>>, Bound<Vec<u8>>);
 
-fn position_bounds(position: &ChangedPosition, upper_seq: Seq) -> Option<KeyRange> {
+fn position_bounds(position: &ChangedPosition, upper_seq: Seq) -> Result<Option<KeyRange>, HardwoodError> {
     if position.sequence > upper_seq {
-        return None;
+        return Ok(None);
     }
     let lower = match &position.key {
-        Some(k) => Bound::Excluded(encode_feed_key(position.sequence, k)),
+        Some(k) => {
+            let (tid, eid) = parse_continuation_key(k)?;
+            Bound::Excluded(encode_feed_key(position.sequence, tid, eid))
+        }
         None => {
-            let next_u64 = seq_to_u64(position.sequence).checked_add(1)?;
+            let Some(next_u64) = seq_to_u64(position.sequence).checked_add(1) else {
+                return Ok(None);
+            };
             Bound::Included(next_u64.to_be_bytes().to_vec())
         }
     };
@@ -213,13 +247,13 @@ fn position_bounds(position: &ChangedPosition, upper_seq: Seq) -> Option<KeyRang
         Some(next_u64) => Bound::Excluded(next_u64.to_be_bytes().to_vec()),
         None => Bound::Unbounded,
     };
-    Some((lower, upper))
+    Ok(Some((lower, upper)))
 }
 
 /// Runs a bounded `changed_since` scan over `TREE_FEED` on a `Snap` (`<= BE(upper_seq)`).
 pub fn changed_since_snap(
     snap: &mut Snap<'_>,
-    types: &[&str],
+    type_ids: &[u16],
     position: &ChangedPosition,
     upper_seq: Seq,
     limit: usize,
@@ -227,6 +261,9 @@ pub fn changed_since_snap(
 ) -> Result<ChangedEntities, HardwoodError> {
     if limit == 0 {
         return Err(HardwoodError::InvalidArgument("changedSince limit must be > 0".to_owned()));
+    }
+    if let Some(ref k) = position.key {
+        let _ = parse_continuation_key(k)?;
     }
     let deleted_through = read_feed_deleted_through_snap(snap)?;
     if position_is_pruned(position, deleted_through)
@@ -243,7 +280,7 @@ pub fn changed_since_snap(
     }
     scan_feed_bounded(
         |range, chunk_limit| Ok(snap.scan(TREE_FEED, range, false, chunk_limit)?),
-        types,
+        type_ids,
         position,
         upper_seq,
         limit,
@@ -256,7 +293,7 @@ pub fn changed_since_snap(
 /// on `meta["feed_deleted_through"]` and the store's monotonic cached `known_trimmed_through`.
 pub fn changed_since_tx(
     tx: &mut Tx<'_>,
-    types: &[&str],
+    type_ids: &[u16],
     position: &ChangedPosition,
     upper_seq: Seq,
     limit: usize,
@@ -264,6 +301,9 @@ pub fn changed_since_tx(
 ) -> Result<ChangedEntities, HardwoodError> {
     if limit == 0 {
         return Err(HardwoodError::InvalidArgument("changedSince limit must be > 0".to_owned()));
+    }
+    if let Some(ref k) = position.key {
+        let _ = parse_continuation_key(k)?;
     }
     let deleted_through = read_feed_deleted_through_tx(tx)?;
     if position_is_pruned(position, deleted_through)
@@ -280,7 +320,7 @@ pub fn changed_since_tx(
     }
     scan_feed_bounded(
         |range, chunk_limit| Ok(tx.scan(TREE_FEED, range, false, chunk_limit)?),
-        types,
+        type_ids,
         position,
         upper_seq,
         limit,
@@ -289,25 +329,16 @@ pub fn changed_since_tx(
 
 fn scan_feed_bounded(
     mut scan: impl FnMut(&KeyRange, usize) -> Result<Vec<hardwood::Row>, HardwoodError>,
-    types: &[&str],
+    type_ids: &[u16],
     position: &ChangedPosition,
     upper_seq: Seq,
     limit: usize,
 ) -> Result<ChangedEntities, HardwoodError> {
-    let type_set: HashSet<&str> = types.iter().copied().collect();
+    let mask = FeedTypeMask::from_slice(type_ids);
+    let bounds = position_bounds(position, upper_seq)?;
     // Never rewind `next` below `position` when `position.sequence > upper_seq`.
     let end_next = if position.sequence > upper_seq { position.clone() } else { ChangedPosition::at(upper_seq) };
-    if type_set.is_empty() {
-        return Ok(ChangedEntities {
-            ids: Vec::new(),
-            sequences: Vec::new(),
-            destroyed: Vec::new(),
-            done: true,
-            next: end_next,
-            complete: true,
-        });
-    }
-    let Some((mut lower, upper)) = position_bounds(position, upper_seq) else {
+    let Some((mut lower, upper)) = bounds else {
         return Ok(ChangedEntities {
             ids: Vec::new(),
             sequences: Vec::new(),
@@ -317,12 +348,22 @@ fn scan_feed_bounded(
             complete: true,
         });
     };
+    if mask.is_empty() {
+        return Ok(ChangedEntities {
+            ids: Vec::new(),
+            sequences: Vec::new(),
+            destroyed: Vec::new(),
+            done: true,
+            next: end_next,
+            complete: true,
+        });
+    }
 
     let mut ids = Vec::new();
     let mut sequences = Vec::new();
     let mut destroyed = Vec::new();
     let mut emitted = 0usize;
-    let mut last_emitted: Option<(Seq, String)> = None;
+    let mut last_emitted: Option<(Seq, u16, String)> = None;
     let chunk_size = FEED_SCAN_CHUNK.max(limit.min(512));
 
     loop {
@@ -334,30 +375,34 @@ fn scan_feed_bounded(
         }
         let last_raw_key = rows[got - 1].0.clone();
         for (raw_k, raw_v) in rows {
-            let (seq, entity_id) = decode_feed_key(&raw_k)?;
-            let (is_destroyed, type_name) = decode_feed_value(&raw_v)?;
-            if !type_set.contains(type_name.as_str()) {
+            let (seq, type_id, entity_id) = decode_feed_key(&raw_k)?;
+            let is_destroyed = decode_feed_value(&raw_v)?;
+            if !mask.contains(type_id) {
                 continue;
             }
             if emitted >= limit {
                 // At least one more matching entry exists beyond `limit`: return continuation key.
-                let (next_seq, next_key) = last_emitted.expect("limit > 0 implies emitted >= 1");
+                let (next_seq, next_tid, next_eid) = last_emitted.expect("limit > 0 implies emitted >= 1");
                 return Ok(ChangedEntities {
                     ids,
                     sequences,
                     destroyed,
                     done: false,
-                    next: ChangedPosition { sequence: next_seq, key: Some(next_key) },
+                    next: ChangedPosition {
+                        sequence: next_seq,
+                        key: Some(format_continuation_key(next_tid, &next_eid)),
+                    },
                     complete: true,
                 });
             }
+            let owned_id = entity_id.to_owned();
             if is_destroyed {
-                destroyed.push(entity_id.clone());
+                destroyed.push(owned_id.clone());
             } else {
-                ids.push(entity_id.clone());
+                ids.push(owned_id.clone());
                 sequences.push(seq);
             }
-            last_emitted = Some((seq, entity_id));
+            last_emitted = Some((seq, type_id, owned_id));
             emitted += 1;
         }
         if got < chunk_size {
@@ -384,7 +429,7 @@ pub fn prune_feed_below_tx(tx: &mut Tx<'_>, cursor_floor: Seq) -> Result<Option<
     let Some((highest_raw_key, _)) = highest.into_iter().next() else {
         return Ok(None);
     };
-    let (highest_deleted_seq, _) = decode_feed_key(&highest_raw_key)?;
+    let (highest_deleted_seq, _, _) = decode_feed_key(&highest_raw_key)?;
     let deleted = tx.delete_range(TREE_FEED, &range)?;
     if deleted == 0 {
         return Ok(None);
@@ -429,12 +474,15 @@ impl HardwoodStore {
     /// + monotonic `known_trimmed_through`).
     pub fn changed_since(
         &self,
-        types: &[&str],
+        type_ids: &[u16],
         position: &ChangedPosition,
         limit: usize,
     ) -> Result<ChangedEntities, HardwoodError> {
         if limit == 0 {
             return Err(HardwoodError::InvalidArgument("changedSince limit must be > 0".to_owned()));
+        }
+        if let Some(ref k) = position.key {
+            let _ = parse_continuation_key(k)?;
         }
         // Check hardwood journal retention outside `Db::write` (including `Seq::NONE`, since
         // `Hold::changes(Seq::NONE)` returns `None` once segment 0 is trimmed).
@@ -452,7 +500,7 @@ impl HardwoodStore {
         let (mut page, snap_seq) = self.read(|snap| {
             // `snap` is snapshot-isolated at `snap_seq`, so scanning up to `u64::MAX` never
             // observes rows beyond `snap_seq`; we validate `position.sequence <= snap_seq` below.
-            changed_since_snap(snap, types, position, u64_to_seq(u64::MAX), limit, trimmed)
+            changed_since_snap(snap, type_ids, position, u64_to_seq(u64::MAX), limit, trimmed)
         })?;
         // If `position.sequence` is ahead of `snap_seq` (e.g., rolled back by crash recovery or
         // fabricated from a lost epoch), signal `complete: false` instead of rewinding `next`.
@@ -606,5 +654,82 @@ impl HardwoodStore {
             Err(MaintTxErr::NoOp) => Ok(None),
             Err(MaintTxErr::Store(err)) => Err(err),
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg(not(loom))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn feed_type_mask_key_value_and_continuation_codec_boundaries() {
+        let empty = FeedTypeMask::from_slice(&[]);
+        assert!(empty.is_empty());
+        assert!(!empty.contains(0));
+        assert!(!empty.contains(128));
+
+        // Duplicate & out-of-order IDs across `< 128` (`0`, `1`, `127`) and `>= 128` (`500`, `128`, `u16::MAX`):
+        let mask = FeedTypeMask::from_slice(&[0, 1, 1, 127, 127, 500, 128, u16::MAX, 128]);
+        assert!(!mask.is_empty());
+        for expected in [0, 1, 127, 128, 500, u16::MAX] {
+            assert!(mask.contains(expected), "mask must contain {expected}");
+        }
+        for absent in [2, 126, 129, 499, u16::MAX - 1] {
+            assert!(!mask.contains(absent), "mask must not contain {absent}");
+        }
+        let low_only = FeedTypeMask::from_slice(&[1]);
+        assert!(!low_only.is_empty());
+        assert!(low_only.contains(1));
+        assert!(!low_only.contains(128));
+        let high_only = FeedTypeMask::from_slice(&[128]);
+        assert!(!high_only.is_empty());
+        assert!(!high_only.contains(127));
+        assert!(high_only.contains(128));
+
+        let seq = Seq::new(3, 7);
+        let k = encode_feed_key(seq, 0x1234, "note:1");
+        assert_eq!(decode_feed_key(&k).unwrap(), (seq, 0x1234, "note:1"));
+        let empty_eid = encode_feed_key(seq, 1, "");
+        assert_eq!(empty_eid.len(), 10);
+        assert_eq!(decode_feed_key(&empty_eid).unwrap(), (seq, 1, ""));
+        assert!(matches!(decode_feed_key(&empty_eid[..9]), Err(HardwoodError::Corrupted(_))));
+        let mut bad_utf8 = empty_eid.clone();
+        bad_utf8.push(0xFF);
+        assert!(matches!(decode_feed_key(&bad_utf8), Err(HardwoodError::Corrupted(_))));
+
+        assert!(decode_feed_value(&encode_feed_value(true)).unwrap());
+        assert!(!decode_feed_value(&encode_feed_value(false)).unwrap());
+        assert!(matches!(decode_feed_value(&[]), Err(HardwoodError::Corrupted(_))));
+        assert!(matches!(decode_feed_value(&[FLAG_CHANGED, 0]), Err(HardwoodError::Corrupted(_))));
+        assert!(matches!(decode_feed_value(&[0x00]), Err(HardwoodError::Corrupted(_))));
+        assert!(matches!(decode_feed_value(&[0x03]), Err(HardwoodError::Corrupted(_))));
+
+        let cont = format_continuation_key(0x00ab, "ent:99");
+        assert_eq!(cont, "00ab:ent:99");
+        assert_eq!(parse_continuation_key(&cont).unwrap(), (0x00ab, "ent:99"));
+        assert_eq!(parse_continuation_key("0001:").unwrap(), (1, ""));
+        for bad in ["", "0001", "000g:a", "+001:a", "-001:a", "0001x", "0001-a"] {
+            assert!(
+                matches!(parse_continuation_key(bad), Err(HardwoodError::InvalidArgument(_))),
+                "bad continuation key {bad:?} must fail"
+            );
+        }
+
+        // Upfront continuation-key validation in `HardwoodStore::changed_since`, `changed_since_snap`,
+        // and `changed_since_tx` even when `position.sequence` is ahead of `upper_seq` or pruned!
+        let dir = tempfile::tempdir().unwrap();
+        let store = HardwoodStore::open(dir.path()).unwrap();
+        let future_bad = ChangedPosition { sequence: Seq::new(99, 99), key: Some("bad-key".into()) };
+        assert!(matches!(store.changed_since(&[1], &future_bad, 10), Err(HardwoodError::InvalidArgument(_))));
+        let snap_err = store
+            .read(|snap| changed_since_snap(snap, &[1], &future_bad, Seq::NONE, 10, Some(Seq::new(99, 99))))
+            .unwrap_err();
+        assert!(matches!(snap_err, HardwoodError::InvalidArgument(_)));
+        let tx_err = store
+            .write(|tx| changed_since_tx(tx, &[1], &future_bad, Seq::NONE, 10, Some(Seq::new(99, 99))))
+            .unwrap_err();
+        assert!(matches!(tx_err, HardwoodError::InvalidArgument(_)));
+        store.close();
     }
 }

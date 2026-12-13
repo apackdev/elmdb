@@ -529,7 +529,7 @@ trait SnapBridge {
     ) -> Result<bool, hardwood::Error>;
     fn changed_since(
         &mut self,
-        types: &[&str],
+        type_ids: &[u16],
         position: &ChangedPosition,
         upper_seq: Seq,
         limit: usize,
@@ -614,13 +614,13 @@ impl SnapBridge for Snap<'_> {
     }
     fn changed_since(
         &mut self,
-        types: &[&str],
+        type_ids: &[u16],
         position: &ChangedPosition,
         upper_seq: Seq,
         limit: usize,
         trimmed_through: Option<Seq>,
     ) -> Result<ChangedEntities, HardwoodError> {
-        changed_since_snap(self, types, position, upper_seq, limit, trimmed_through)
+        changed_since_snap(self, type_ids, position, upper_seq, limit, trimmed_through)
     }
     fn read_cursor(&mut self, name: &str) -> Result<Option<StoredCursorValue>, HardwoodError> {
         read_cursor_snap(self, name)
@@ -663,13 +663,13 @@ impl<'s> HardwoodSnapTxn<'s> {
 
     pub fn changed_since(
         &self,
-        types: &[&str],
+        type_ids: &[u16],
         position: &ChangedPosition,
         upper_seq: Seq,
         limit: usize,
         trimmed_through: Option<Seq>,
     ) -> Result<ChangedEntities, HardwoodError> {
-        self.snap.borrow_mut().changed_since(types, position, upper_seq, limit, trimmed_through)
+        self.snap.borrow_mut().changed_since(type_ids, position, upper_seq, limit, trimmed_through)
     }
 
     pub fn read_cursor(&self, name: &str) -> Result<Option<StoredCursorValue>, HardwoodError> {
@@ -1587,7 +1587,7 @@ mod borrowed_read_expiry_tests {
         }
         fn changed_since(
             &mut self,
-            _: &[&str],
+            _: &[u16],
             _: &ChangedPosition,
             _: Seq,
             _: usize,

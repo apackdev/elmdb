@@ -104,7 +104,7 @@ pub(super) enum RoCmd {
         reply: ReplyTx<Result<bool, StorageError>>,
     },
     ChangedSince {
-        types: Vec<String>,
+        type_ids: Vec<u16>,
         position: ChangedPosition,
         upper_seq: Seq,
         limit: usize,
@@ -298,7 +298,7 @@ pub(super) enum WriteCmd {
     AbortRoot,
     // Hardwood v3 in-unit operations
     ChangedSince {
-        types: Vec<String>,
+        type_ids: Vec<u16>,
         position: ChangedPosition,
         upper_seq: Seq,
         limit: usize,
@@ -408,7 +408,7 @@ pub(super) enum ActorCmd {
         reply: ReplyTx<Result<bool, HardwoodError>>,
     },
     ChangedSince {
-        types: Vec<String>,
+        type_ids: Vec<u16>,
         position: ChangedPosition,
         limit: usize,
         reply: ReplyTx<Result<ChangedEntities, HardwoodError>>,

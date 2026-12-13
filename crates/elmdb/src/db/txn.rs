@@ -523,7 +523,9 @@ impl Database {
         if self.has_active_txn() {
             return self.with_active_ctx_mut(|ctx| ctx.next_counter_bounded(name, max_value));
         }
-        eng.next_counter_bounded(name, max_value)
+        let (next, schema, summary) = eng.next_counter_bounded_with_summary(name, max_value)?;
+        self.hub.notify_commit(&schema, &summary, self.watch_clock_ms());
+        Ok(next)
     }
 
     /// Reads generic transactional counter `name` (`0` if unset), seeing uncommitted writes inside `transact`.
@@ -545,7 +547,9 @@ impl Database {
         if self.has_active_txn() {
             return self.with_active_ctx_mut(|ctx| ctx.set_counter(name, value));
         }
-        eng.set_counter(name, value)
+        let (schema, summary) = eng.set_counter_with_summary(name, value)?;
+        self.hub.notify_commit(&schema, &summary, self.watch_clock_ms());
+        Ok(())
     }
 
     /// Runs an atomic read-write closure inside a single LMDB write transaction (Rust `&mut TxnCtx` API).
@@ -719,7 +723,6 @@ pub(super) fn finalize_hardwood_feed_and_cursors(
     ctx.ensure_write_ready()?;
     ctx.flush_projections()?;
     let commit_seq = u64_to_seq(ctx.commit_seq());
-    let schema = Arc::clone(ctx.schema());
     let mut entries: Vec<FeedDeltaEntry> = Vec::new();
     let mut destroyed_keys: FxHashSet<EntityKey> = FxHashSet::default();
 
@@ -731,13 +734,7 @@ pub(super) fn finalize_hardwood_feed_and_cursors(
         if destroyed {
             destroyed_keys.insert(d.key);
         }
-        if let Some(tdef) = schema.type_by_id(d.type_id) {
-            entries.push(FeedDeltaEntry {
-                entity_id: row.header.ext_id.clone(),
-                type_name: tdef.name.clone(),
-                destroyed,
-            });
-        }
+        entries.push(FeedDeltaEntry { entity_id: row.header.ext_id.clone(), type_id: d.type_id.0, destroyed });
     }
 
     let edge_endpoints: Vec<EntityKey> = ctx
@@ -752,9 +749,7 @@ pub(super) fn finalize_hardwood_feed_and_cursors(
         }
         if let Some(raw) = ctx.txn().get(ctx.dbs().entities, &key.to_ne_bytes())? {
             let (hdr, _) = decode_row_header(&raw)?;
-            if let Some(tdef) = schema.type_by_id(hdr.type_id) {
-                entries.push(FeedDeltaEntry { entity_id: hdr.ext_id, type_name: tdef.name.clone(), destroyed: false });
-            }
+            entries.push(FeedDeltaEntry { entity_id: hdr.ext_id, type_id: hdr.type_id.0, destroyed: false });
         }
     }
 

@@ -1219,9 +1219,12 @@ impl KvMut for SimRwTxn {
             sub.entries.clear();
             snap.approx_bytes = snap.approx_bytes.saturating_sub(freed);
         }
+        let is_feed = tree_name == "feed";
         snap.pending_write_log.broad_trees.insert(tree_name);
-        snap.pending_broad_change = true;
-        snap.pending_point_keys.clear();
+        if !is_feed {
+            snap.pending_broad_change = true;
+            snap.pending_point_keys.clear();
+        }
         snap.dirty = true;
         Ok(())
     }
@@ -1239,8 +1242,10 @@ impl KvMut for SimRwTxn {
         }
         snap.pending_write_log.catalog_changed.insert(name.to_owned());
         snap.pending_write_log.broad_trees.insert(name.to_owned());
-        snap.pending_broad_change = true;
-        snap.pending_point_keys.clear();
+        if name != "feed" {
+            snap.pending_broad_change = true;
+            snap.pending_point_keys.clear();
+        }
         snap.dirty = true;
         Ok(true)
     }
@@ -1266,9 +1271,12 @@ impl KvMut for SimRwTxn {
             }
         }
         snap.approx_bytes = snap.approx_bytes.saturating_sub(freed);
+        let is_feed = tree_name == "feed";
         snap.pending_write_log.broad_trees.insert(tree_name);
-        snap.pending_broad_change = true;
-        snap.pending_point_keys.clear();
+        if !is_feed {
+            snap.pending_broad_change = true;
+            snap.pending_point_keys.clear();
+        }
         snap.dirty = true;
         Ok(keys.len() as u64)
     }
@@ -2357,6 +2365,69 @@ mod tests {
             lazy_at_init2.abort();
             lazy_at_seed.ensure_write_upgraded().expect("reads_from == commit_log_evicted_through is still in window");
             lazy_at_seed.abort();
+        }
+
+        // 6. `TREE_FEED` (`"feed"`) `delete_range`, `truncate`, and `drop_subdb` must NOT mark
+        //    `journal_changes_since` `has_broad_change = true` (whereas non-`"feed"` trees MUST).
+        {
+            let fstore = SimKvStore::new(SimKvConfig::default());
+            let base = {
+                let mut w = fstore.begin_write().unwrap();
+                let feed = w.open_subdb("feed", DbFlags::DEFAULT).unwrap();
+                let other = w.open_subdb("other", DbFlags::DEFAULT).unwrap();
+                let _ = w.open_subdb("meta", DbFlags::DEFAULT).unwrap();
+                w.put(feed, b"f1", b"\x02").unwrap();
+                w.put(feed, b"f2", b"\x02").unwrap();
+                w.put(other, b"o1", b"1").unwrap();
+                w.put(other, b"o2", b"2").unwrap();
+                w.commit().unwrap().txnid
+            };
+
+            // `delete_range`, `truncate`, `drop_subdb` on `"feed"` keep `has_broad_change == false` and preserve `meta` point keys:
+            {
+                let mut w = fstore.begin_write().unwrap();
+                let feed = w.open_subdb("feed", DbFlags::DEFAULT).unwrap();
+                let meta = w.open_subdb("meta", DbFlags::DEFAULT).unwrap();
+                w.put(meta, b"commit_seq", &1u64.to_le_bytes()).unwrap();
+                assert_eq!(w.delete_range(feed, Bound::Included(&b"f1"[..]), Bound::Excluded(&b"f2"[..])).unwrap(), 1);
+                w.commit().unwrap();
+            }
+            {
+                let mut w = fstore.begin_write().unwrap();
+                let feed = w.open_subdb("feed", DbFlags::DEFAULT).unwrap();
+                let meta = w.open_subdb("meta", DbFlags::DEFAULT).unwrap();
+                w.put(meta, b"commit_seq", &2u64.to_le_bytes()).unwrap();
+                w.truncate(feed).unwrap();
+                w.commit().unwrap();
+            }
+            {
+                let mut w = fstore.begin_write().unwrap();
+                let meta = w.open_subdb("meta", DbFlags::DEFAULT).unwrap();
+                w.put(meta, b"commit_seq", &3u64.to_le_bytes()).unwrap();
+                assert!(w.drop_subdb("feed").unwrap());
+                w.commit().unwrap();
+            }
+            let feed_commits = fstore.journal_changes_since(base).unwrap().unwrap();
+            assert_eq!(feed_commits.len(), 3);
+            for c in &feed_commits {
+                assert!(!c.has_broad_change);
+                assert_eq!(c.point_keys, vec![("meta".to_owned(), b"commit_seq".to_vec())]);
+            }
+
+            // `delete_range` on `"other"` MUST set `has_broad_change == true` and clear `point_keys`:
+            let before_other = feed_commits[2].txnid;
+            {
+                let mut w = fstore.begin_write().unwrap();
+                let other = w.open_subdb("other", DbFlags::DEFAULT).unwrap();
+                let meta = w.open_subdb("meta", DbFlags::DEFAULT).unwrap();
+                w.put(meta, b"commit_seq", &2u64.to_le_bytes()).unwrap();
+                assert_eq!(w.delete_range(other, Bound::Included(&b"o1"[..]), Bound::Unbounded).unwrap(), 2);
+                w.commit().unwrap();
+            }
+            let other_commits = fstore.journal_changes_since(before_other).unwrap().unwrap();
+            assert_eq!(other_commits.len(), 1);
+            assert!(other_commits[0].has_broad_change);
+            assert!(other_commits[0].point_keys.is_empty());
         }
     }
 }

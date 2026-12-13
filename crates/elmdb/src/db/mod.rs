@@ -347,6 +347,7 @@ pub(crate) struct DumpSnapshot {
     pub cursors: Vec<(String, u32, bool)>,
     pub next_entity_key: u64,
     pub next_rel_key: u64,
+    pub auto_id_hwms: BTreeMap<String, u64>,
 }
 
 fn resolve_unique_index_id(schema: &CompiledSchema, name: &str) -> Result<IndexId> {

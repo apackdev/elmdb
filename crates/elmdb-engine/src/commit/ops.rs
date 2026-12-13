@@ -442,6 +442,35 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                 for fid in old_blobs {
                     self.txn.del(self.engine.dbs.blobs, &blob_key(key, fid))?;
                 }
+                // Purge any primary `dbs.embeddings` rows owned by `key` directly in `Destroy`
+                // so primary storage never leaks orphan embeddings even if a Vector index is
+                // `Failed`/`Degraded` or running under `NoopProjectionSink`.
+                for idx in &self.schema.indexes {
+                    if idx.type_id != type_id {
+                        continue;
+                    }
+                    let IndexKind::Vector { .. } = idx.kind else {
+                        continue;
+                    };
+                    let mut prefix = [0u8; 12];
+                    prefix[0..4].copy_from_slice(&idx.id.0.to_be_bytes());
+                    prefix[4..12].copy_from_slice(&key.to_be_bytes());
+                    let mut to_del = Vec::new();
+                    {
+                        let mut cur = self.txn.cursor(self.engine.dbs.embeddings)?;
+                        let mut step = cur.seek_ge(&prefix)?;
+                        while let Some((k, _)) = step {
+                            if !k.starts_with(&prefix) {
+                                break;
+                            }
+                            to_del.push(k.to_vec());
+                            step = cur.next()?;
+                        }
+                    }
+                    for k in to_del {
+                        self.txn.del(self.engine.dbs.embeddings, &k)?;
+                    }
+                }
                 self.txn.del(self.engine.dbs.ext_id, old_row.header.ext_id.as_bytes())?;
                 apply_entity_trash_state(
                     &mut self.txn,
@@ -760,6 +789,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                     format!("field '{path}' cannot reference entity '{ext_id}' of disallowed type"),
                 ));
             }
+            let _ = require_active_type(&self.schema, hdr.type_id)?;
             Ok(target_key)
         })
     }

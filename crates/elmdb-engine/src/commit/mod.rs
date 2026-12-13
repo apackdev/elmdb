@@ -54,7 +54,7 @@ pub use self::read::{
 };
 use self::refs::*;
 use self::restore::*;
-pub use self::restore::{LoadedEntitySpec, LoadedRelationSpec, read_sequence_hwms_in_txn};
+pub use self::restore::{LoadedEntitySpec, LoadedRelationSpec, read_auto_id_hwms_in_txn, read_sequence_hwms_in_txn};
 use self::txn::*;
 
 /// Maximum cascade rounds for `beforeCommit` hooks before aborting with `HookCycleLimit`.

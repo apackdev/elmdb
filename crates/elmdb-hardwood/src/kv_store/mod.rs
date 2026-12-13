@@ -517,7 +517,7 @@ impl HardwoodKvStore {
 
     pub fn changed_since(
         &self,
-        types: &[&str],
+        type_ids: &[u16],
         position: &ChangedPosition,
         limit: usize,
     ) -> Result<ChangedEntities, HardwoodError> {
@@ -525,12 +525,7 @@ impl HardwoodKvStore {
         let (tx, rx) = oneshot();
         self.actor
             .cmd_queue
-            .send(ActorCmd::ChangedSince {
-                types: types.iter().map(|s| (*s).to_owned()).collect(),
-                position: position.clone(),
-                limit,
-                reply: tx,
-            })
+            .send(ActorCmd::ChangedSince { type_ids: type_ids.to_vec(), position: position.clone(), limit, reply: tx })
             .map_err(|_| HardwoodError::Closed)?;
         rx.recv().map_err(|_| HardwoodError::Closed)?
     }
@@ -1024,8 +1019,9 @@ impl KvStore for HardwoodKvStore {
             let mut has_broad_change = false;
             let mut point_keys = Vec::new();
             for (tree, tree_ranges) in ranges.of_trees() {
-                // Skip hardwood internal metadata trees (`\0epochs`, `\0cursors`, etc.).
-                if tree.first() == Some(&0) {
+                // Skip hardwood internal metadata trees (`\0epochs`, `\0cursors`, etc.) and
+                // `TREE_FEED` (whose point writes and `DeleteRange` prunes never affect entity/query watches).
+                if tree.first() == Some(&0) || tree == crate::layout::TREE_FEED {
                     continue;
                 }
                 let Ok(tree_str) = std::str::from_utf8(tree) else {

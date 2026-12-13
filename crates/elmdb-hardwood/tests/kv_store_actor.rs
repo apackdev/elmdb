@@ -142,7 +142,7 @@ fn kv_store_actor_lazy_unit_precedence_poisoning_feed_prune_and_wake() {
         let cseq = u64_to_seq(tx.commit_seq_override().expect("cseq"));
         tx.write_feed_entries_in_tx(
             cseq,
-            vec![FeedDeltaEntry { entity_id: "e1".into(), type_name: "Note".into(), destroyed: false }],
+            vec![FeedDeltaEntry { entity_id: "e1".into(), type_id: 1, destroyed: false }],
         )
         .expect("write feed 1");
         tx.commit().expect("commit seed");
@@ -156,18 +156,25 @@ fn kv_store_actor_lazy_unit_precedence_poisoning_feed_prune_and_wake() {
         let cseq = u64_to_seq(tx.commit_seq_override().expect("cseq2"));
         tx.write_feed_entries_in_tx(
             cseq,
-            vec![FeedDeltaEntry { entity_id: "e2".into(), type_name: "Note".into(), destroyed: false }],
+            vec![FeedDeltaEntry { entity_id: "e2".into(), type_id: 1, destroyed: false }],
         )
         .expect("write feed 2");
         tx.commit().expect("commit 2");
         cseq
     };
-    let before_page = store_a.changed_since(&["Note"], &ChangedPosition::at(Seq::NONE), 10).expect("changed_since");
+    let before_page = store_a.changed_since(&[1], &ChangedPosition::at(Seq::NONE), 10).expect("changed_since");
     assert_eq!(before_page.ids, vec!["e1", "e2"]);
     let pruned = store_a.prune_unretained_feed_maint(Some(0)).expect("prune unpinned");
     assert_eq!(pruned, Some(second_seq));
-    let after_page =
-        store_a.changed_since(&["Note"], &ChangedPosition::at(Seq::NONE), 10).expect("changed_since after");
+    // `DeleteRange` pruning on `TREE_FEED` must NOT set `has_broad_change` in `journal_changes_since`!
+    let prune_changes =
+        elmdb_storage::KvStore::journal_changes_since(&store_a, seq_to_u64(second_seq)).unwrap().unwrap();
+    assert!(!prune_changes.is_empty());
+    assert!(
+        prune_changes.iter().all(|c| !c.has_broad_change),
+        "TREE_FEED DeleteRange prune must not report has_broad_change: {prune_changes:?}"
+    );
+    let after_page = store_a.changed_since(&[1], &ChangedPosition::at(Seq::NONE), 10).expect("changed_since after");
     assert!(!after_page.complete);
 
     // Lazy unit (`begin_write_owned`): savepoint before upgrade, normal conflict -> WRITE_CONFLICT + sticky poison.

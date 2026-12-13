@@ -522,9 +522,31 @@ impl Database {
         Ok(())
     }
 
-    /// Restores retired `__archived_*` declared field definitions and values during lossless `dump::load`.
-    /// Restores primary entities with exact `EntityKey`s and `SEQ_ENTITY_KEY` HWM during `dump::load`.
-    pub(crate) fn restore_loaded_entities(
+    /// Installs an already-compiled `CompiledSchema` on a fresh staging database during `dump::load`.
+    pub(crate) fn install_loaded_schema(
+        &self,
+        compiled: CompiledSchema,
+        diff: &elmdb_engine::SchemaDiff,
+    ) -> Result<()> {
+        let eng = self.enter_op()?;
+        self.require_writable()?;
+        self.forbid_inside_txn("install_loaded_schema")?;
+        eng.install_loaded_schema(compiled, diff)?;
+        let (seq, maint_seq, epoch) = retry_on_snapshot_expired(|| {
+            eng.with_read_pinned(|ro, ro_schema| {
+                let seq = read_commit_seq(ro, &eng.dbs())?;
+                let maint_seq = read_maint_seq(ro, &eng.dbs())?;
+                Ok((seq, maint_seq, ro_schema.epoch))
+            })
+        })?;
+        self.hub.notify_schema_change_with_maint(seq, epoch, maint_seq, self.watch_clock_ms());
+        self.query_engine.clear_cache();
+        Ok(())
+    }
+
+    /// Restores primary entities with exact `EntityKey`s, `SEQ_ENTITY_KEY` HWM, and strict
+    /// required-field enforcement during `dump::load`.
+    pub(crate) fn restore_loaded_entities_strict(
         &self,
         entities: &[elmdb_engine::LoadedEntitySpec],
         next_entity_key_hwm: u64,
@@ -532,7 +554,27 @@ impl Database {
         let eng = self.enter_op()?;
         self.require_writable()?;
         self.forbid_inside_txn("restore_loaded_entities")?;
-        eng.restore_loaded_entities(entities, next_entity_key_hwm)
+        eng.restore_loaded_entities_with_options(entities, next_entity_key_hwm, true)
+    }
+
+    /// Restores persisted per-type `SEQ_AUTO_ID_PREFIX` high-water marks during `dump::load`.
+    pub(crate) fn restore_loaded_auto_id_hwms(&self, hwms: &BTreeMap<String, u64>) -> Result<()> {
+        let eng = self.enter_op()?;
+        self.require_writable()?;
+        self.forbid_inside_txn("restore_loaded_auto_id_hwms")?;
+        eng.restore_loaded_auto_id_hwms(hwms)
+    }
+
+    /// Restores primary embeddings for both live and trashed entities during `dump::load`.
+    pub(crate) fn restore_loaded_embeddings_batch(&self, entries: &[(&str, &str, &[Vec<f32>])]) -> Result<()> {
+        let eng = self.enter_op()?;
+        self.require_writable()?;
+        self.forbid_inside_txn("restore_loaded_embeddings_batch")?;
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let _ = elmdb_vec::restore_loaded_embeddings_batch_by_ext_id(&eng, entries)?;
+        Ok(())
     }
 
     /// Restores primary relations with exact `RelKey`s and `SEQ_REL_KEY` HWM during `dump::load`.
@@ -547,21 +589,8 @@ impl Database {
         eng.restore_loaded_relations(relations, next_rel_key_hwm)
     }
 
-    /// Restores retired `__archived_*` declared field definitions, values, and per-field archived
-    /// flags on archived types during lossless `dump::load`.
-    pub(crate) fn restore_loaded_retired_fields(
-        &self,
-        retired_defs: &[(String, String, elmdb_engine::RawField)],
-        retired_values: &[(String, Vec<(String, CanonicalValue)>)],
-        archived_type_fields: &[(String, String)],
-    ) -> Result<()> {
-        let eng = self.enter_op()?;
-        self.require_writable()?;
-        self.forbid_inside_txn("restore_loaded_retired_fields")?;
-        eng.restore_loaded_retired_fields(retired_defs, retired_values, archived_type_fields)
-    }
-
     /// Restores persisted entity and relation timestamps during lossless `dump::load`.
+    #[cfg(test)]
     pub(crate) fn restore_loaded_timestamps(
         &self,
         entity_timestamps: &[(String, i64, i64, i64)],
@@ -648,6 +677,7 @@ impl Database {
                     .map(|c| (c.name, c.value.version, c.caught_up))
                     .collect();
                 let (next_entity_key, next_rel_key) = elmdb_engine::read_sequence_hwms_in_txn(ro, &dbs)?;
+                let auto_id_hwms = elmdb_engine::read_auto_id_hwms_in_txn(ro, schema, &dbs)?;
                 Ok(DumpSnapshot {
                     schema: Arc::clone(schema),
                     rows,
@@ -657,6 +687,7 @@ impl Database {
                     cursors,
                     next_entity_key,
                     next_rel_key,
+                    auto_id_hwms,
                 })
             })
         })

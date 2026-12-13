@@ -83,9 +83,8 @@ pub(super) fn run_ro_loop(
                 let txn = HardwoodSnapTxn::new(snap, registry, snap_seq);
                 reply.send(txn.is_integer_key(db));
             }
-            RoCmd::ChangedSince { types, position, upper_seq, limit, reply } => {
-                let refs: Vec<&str> = types.iter().map(String::as_str).collect();
-                reply.send(changed_since_snap(snap, &refs, &position, upper_seq, limit, trimmed_through));
+            RoCmd::ChangedSince { type_ids, position, upper_seq, limit, reply } => {
+                reply.send(changed_since_snap(snap, &type_ids, &position, upper_seq, limit, trimmed_through));
             }
             RoCmd::ReadCursor { name, reply } => {
                 reply.send(read_cursor_snap(snap, &name));
@@ -305,9 +304,8 @@ pub(super) fn run_write_loop(
             WriteCmd::AbortRoot => {
                 return Err(WriteLoopErr::AbortRoot);
             }
-            WriteCmd::ChangedSince { types, position, upper_seq, limit, reply } => {
-                let refs: Vec<&str> = types.iter().map(String::as_str).collect();
-                reply.send(changed_since_tx(tx, &refs, &position, upper_seq, limit, trimmed_through));
+            WriteCmd::ChangedSince { type_ids, position, upper_seq, limit, reply } => {
+                reply.send(changed_since_tx(tx, &type_ids, &position, upper_seq, limit, trimmed_through));
             }
             WriteCmd::ReadCursor { name, reply } => {
                 reply.send(read_cursor_tx(tx, &name));
@@ -636,9 +634,8 @@ pub(super) fn run_actor_thread(
             ActorCmd::AdoptReplacement { epoch, reply } => {
                 reply.send(store.adopt_replacement(epoch));
             }
-            ActorCmd::ChangedSince { types, position, limit, reply } => {
-                let refs: Vec<&str> = types.iter().map(String::as_str).collect();
-                reply.send(store.changed_since(&refs, &position, limit));
+            ActorCmd::ChangedSince { type_ids, position, limit, reply } => {
+                reply.send(store.changed_since(&type_ids, &position, limit));
             }
             ActorCmd::ReadCursor { name, reply } => {
                 let res = store.read(|snap| read_cursor_snap(snap, &name)).map(|(val, _)| val);

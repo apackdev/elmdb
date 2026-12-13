@@ -29,6 +29,10 @@ fn is_valid_type_name(name: &str) -> bool {
         && !name.starts_with("__deleted:")
 }
 
+pub(crate) fn is_valid_short_code(code: &str) -> bool {
+    is_valid_type_name(code)
+}
+
 fn is_valid_field_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_DECLARED_NAME_LEN
@@ -168,7 +172,7 @@ pub struct RawType {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(rename_all = "camelCase")]
 pub enum Cardinality {
     OneToOne,
     OneToMany,
@@ -798,6 +802,14 @@ impl CompiledSchema {
                 ));
                 continue;
             }
+            if let Some(ref sc) = raw_ty.short_code
+                && !is_valid_short_code(sc)
+            {
+                errors.push(format!(
+                    "types.{name}.shortCode: invalid shortCode (must be 1..={MAX_TYPE_NAME_LEN} chars, no '-' or NUL, not '__proto__' or '__deleted:*')"
+                ));
+                continue;
+            }
             if let Some(existing) = types.iter_mut().find(|t| t.name == *name) {
                 existing.archived = false;
                 existing.additional_fields = raw_ty.additional_fields;
@@ -826,6 +838,26 @@ impl CompiledSchema {
             }
         }
 
+        // Enforce `short_code` uniqueness across all active AND archived types so an active type
+        // cannot steal an archived type's `short_code` and prevent later revival.
+        {
+            let mut seen_short_codes: BTreeMap<&str, &str> = BTreeMap::new();
+            for td in &types {
+                if let Some(ref sc) = td.short_code
+                    && let Some(&first_owner) = seen_short_codes.get(sc.as_str())
+                {
+                    errors.push(format!(
+                        "types.{}.shortCode: duplicate shortCode '{sc}' (already used by type '{first_owner}')",
+                        td.name
+                    ));
+                } else if let Some(ref sc) = td.short_code {
+                    seen_short_codes.insert(sc.as_str(), td.name.as_str());
+                }
+            }
+        }
+
+        let active_type_ids: BTreeSet<TypeId> = type_name_to_id.values().copied().collect();
+
         // Pass 2: Compile fields per type (validating ref targets & onDelete rules).
         for (type_name, raw_ty) in &raw.types {
             let Some(&type_id) = type_name_to_id.get(type_name) else {
@@ -840,7 +872,7 @@ impl CompiledSchema {
                     errors.push(format!("types.{type_name}.fields.{fname}: invalid or reserved field name"));
                     continue;
                 }
-                let kind = match compile_field_kind(
+                let mut kind = match compile_field_kind(
                     &rfield.kind,
                     &type_name_to_id,
                     rfield.optional || rfield.nullable,
@@ -858,6 +890,7 @@ impl CompiledSchema {
                     .position(|f| !f.archived && f.name == *fname)
                     .or_else(|| tdef.fields.iter().rposition(|f| f.name == *fname));
                 if let Some(idx) = existing_idx {
+                    preserve_archived_ref_targets(&tdef.fields[idx].kind, &mut kind, &active_type_ids);
                     let compatible = field_kind_compatible(&tdef.fields[idx].kind, &kind);
                     if !tdef.fields[idx].archived && !compatible {
                         errors.push(format!(
@@ -954,6 +987,15 @@ impl CompiledSchema {
                 }
             }
             if let Some(existing) = relations.iter_mut().find(|r| r.name == *rname) {
+                if !endpoints.is_empty() {
+                    for &(src_tid, dst_tid) in &existing.endpoints {
+                        if (!active_type_ids.contains(&src_tid) || !active_type_ids.contains(&dst_tid))
+                            && !endpoints.contains(&(src_tid, dst_tid))
+                        {
+                            endpoints.push((src_tid, dst_tid));
+                        }
+                    }
+                }
                 existing.archived = false;
                 existing.cardinality = rrel.cardinality;
                 existing.acyclic = rrel.acyclic;
@@ -1425,7 +1467,220 @@ fn field_kind_compatible(old: &FieldKind, new: &FieldKind) -> bool {
     }
 }
 
-fn field_kind_to_raw(schema: &CompiledSchema, kind: &FieldKind) -> RawFieldKind {
+fn preserve_archived_ref_targets(old_kind: &FieldKind, new_kind: &mut FieldKind, active_type_ids: &BTreeSet<TypeId>) {
+    match (old_kind, new_kind) {
+        (FieldKind::Ref { to: old_to, .. }, FieldKind::Ref { to: new_to, .. }) => {
+            for &tid in old_to {
+                if !active_type_ids.contains(&tid) && !new_to.contains(&tid) {
+                    new_to.push(tid);
+                }
+            }
+        }
+        (FieldKind::List(old_inner), FieldKind::List(new_inner)) => {
+            preserve_archived_ref_targets(old_inner, new_inner, active_type_ids);
+        }
+        _ => {}
+    }
+}
+
+fn union_archived_raw_ref_targets(
+    active_kind: &mut RawFieldKind,
+    full_kind: &RawFieldKind,
+    is_archived_target: &dyn Fn(&str) -> bool,
+) {
+    match (active_kind, full_kind) {
+        (RawFieldKind::Ref { to: act_to, .. }, RawFieldKind::Ref { to: full_to, .. }) => {
+            for target in full_to {
+                if is_archived_target(target) && !act_to.contains(target) {
+                    act_to.push(target.clone());
+                }
+            }
+        }
+        (RawFieldKind::List { of: act_inner }, RawFieldKind::List { of: full_inner }) => {
+            union_archived_raw_ref_targets(act_inner, full_inner, is_archived_target);
+        }
+        _ => {}
+    }
+}
+
+impl CompiledSchema {
+    /// Assembles and compiles the exact `CompiledSchema` for `dump::load` directly from
+    /// `(active_raw, full_raw, archived_types, archived_type_fields, retired_defs)`, preserving
+    /// exact active AND archived constraints without any staging schema relaxation.
+    pub fn compile_loaded_dump(
+        active_raw: &RawSchema,
+        full_raw: &RawSchema,
+        archived_types: &[String],
+        archived_type_fields: &BTreeMap<String, Vec<String>>,
+        retired_defs: &[(String, String, RawField)],
+    ) -> Result<(Self, SchemaDiff)> {
+        // Every reachable valid active schema in `elmdb` is self-contained (active `Ref`s have
+        // >= 1 active target, active relations are either wildcard `[]` or have >= 1 active-to-active
+        // endpoint, and active indexes reference only active fields/relations). Validate `active_raw`
+        // standalone first so tampered dumps cannot reference archived `fullSchema` artifacts from
+        // active definitions.
+        let _ = Self::compile(active_raw, None)?;
+
+        for arch_tname in archived_types {
+            if active_raw.types.contains_key(arch_tname) || !full_raw.types.contains_key(arch_tname) {
+                return Err(ElmdbError::new(
+                    ErrorCode::InvalidSchema,
+                    format!("inconsistent archivedTypes entry '{arch_tname}' in dump"),
+                ));
+            }
+        }
+        for (tname, fname, _) in retired_defs {
+            if !fname.starts_with("__archived_")
+                || fname.len() > MAX_SYNTHETIC_ARCHIVED_NAME_LEN
+                || fname.contains('\0')
+            {
+                return Err(ElmdbError::new(
+                    ErrorCode::InvalidSchema,
+                    format!("invalid retired archived field name '{tname}.{fname}'"),
+                ));
+            }
+        }
+
+        let is_archived_target = |name: &str| !active_raw.types.contains_key(name);
+
+        let mut assembled_types = BTreeMap::new();
+        for (tname, full_ty) in &full_raw.types {
+            if let Some(act_ty) = active_raw.types.get(tname) {
+                let mut fields = BTreeMap::new();
+                for (fname, full_field) in &full_ty.fields {
+                    if !act_ty.fields.contains_key(fname) {
+                        fields.insert(fname.clone(), full_field.clone());
+                    }
+                }
+                for (fname, act_field) in &act_ty.fields {
+                    let mut kind = act_field.kind.clone();
+                    if let Some(full_field) = full_ty.fields.get(fname) {
+                        union_archived_raw_ref_targets(&mut kind, &full_field.kind, &is_archived_target);
+                    }
+                    fields.insert(
+                        fname.clone(),
+                        RawField { kind, optional: act_field.optional, nullable: act_field.nullable },
+                    );
+                }
+                assembled_types.insert(
+                    tname.clone(),
+                    RawType {
+                        fields,
+                        indexes: act_ty.indexes.clone(),
+                        additional_fields: act_ty.additional_fields,
+                        short_code: act_ty.short_code.clone(),
+                        change_order: act_ty.change_order,
+                        declared_by: act_ty.declared_by.clone(),
+                    },
+                );
+            } else {
+                let mut arch_ty = full_ty.clone();
+                arch_ty.indexes.clear();
+                assembled_types.insert(tname.clone(), arch_ty);
+            }
+        }
+        for (tname, act_ty) in &active_raw.types {
+            assembled_types.entry(tname.clone()).or_insert_with(|| act_ty.clone());
+        }
+
+        let mut assembled_relations = BTreeMap::new();
+        for (rname, full_rel) in &full_raw.relations {
+            if let Some(act_rel) = active_raw.relations.get(rname) {
+                let mut endpoints = act_rel.endpoints.clone();
+                if !endpoints.is_empty() {
+                    for ep in &full_rel.endpoints {
+                        if (is_archived_target(&ep.source) || is_archived_target(&ep.target)) && !endpoints.contains(ep)
+                        {
+                            endpoints.push(ep.clone());
+                        }
+                    }
+                }
+                assembled_relations.insert(
+                    rname.clone(),
+                    RawRelation {
+                        cardinality: act_rel.cardinality,
+                        acyclic: act_rel.acyclic,
+                        weighted: act_rel.weighted,
+                        endpoints,
+                        declared_by: act_rel.declared_by.clone(),
+                    },
+                );
+            } else {
+                assembled_relations.insert(rname.clone(), full_rel.clone());
+            }
+        }
+        for (rname, act_rel) in &active_raw.relations {
+            assembled_relations.entry(rname.clone()).or_insert_with(|| act_rel.clone());
+        }
+
+        let (mut compiled, diff) =
+            Self::compile(&RawSchema { types: assembled_types, relations: assembled_relations }, None)?;
+
+        let type_name_to_id: BTreeMap<String, TypeId> = compiled.types.iter().map(|t| (t.name.clone(), t.id)).collect();
+
+        for td in &mut compiled.types {
+            if let Some(act_ty) = active_raw.types.get(&td.name) {
+                for f in td.fields_mut() {
+                    if !act_ty.fields.contains_key(&f.name) {
+                        f.archived = true;
+                    }
+                }
+            } else {
+                td.archived = true;
+                if let Some(arch_fnames) = archived_type_fields.get(&td.name) {
+                    for f in td.fields_mut() {
+                        if arch_fnames.iter().any(|n| n == &f.name) {
+                            f.archived = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        for (type_name, retired_name, rfield) in retired_defs {
+            let td = compiled.types.iter_mut().find(|t| t.name == *type_name).ok_or_else(|| {
+                ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{type_name}' for retired field"))
+            })?;
+            if td.fields().iter().any(|f| f.name == *retired_name) {
+                continue;
+            }
+            let kind = compile_detached_field_kind(
+                &rfield.kind,
+                &type_name_to_id,
+                rfield.optional || rfield.nullable,
+                &format!("types.{type_name}.fields.{retired_name}"),
+            )?;
+            let fid = FieldId(td.next_field_id);
+            td.next_field_id = td
+                .next_field_id
+                .checked_add(1)
+                .ok_or_else(|| ElmdbError::new(ErrorCode::InvalidSchema, "FieldId u16 space exhausted"))?;
+            td.fields_mut().push(FieldDef {
+                id: fid,
+                name: retired_name.clone(),
+                kind,
+                optional: rfield.optional,
+                nullable: rfield.nullable,
+                archived: true,
+            });
+        }
+
+        for rd in &mut compiled.relations {
+            if !active_raw.relations.contains_key(&rd.name) {
+                rd.archived = true;
+            }
+        }
+
+        compiled.invalidate_lookup();
+        Ok((compiled, diff))
+    }
+}
+
+fn field_kind_to_raw_filtered(
+    schema: &CompiledSchema,
+    kind: &FieldKind,
+    keep_type: &dyn Fn(&TypeDef) -> bool,
+) -> RawFieldKind {
     match kind {
         FieldKind::String => RawFieldKind::String,
         FieldKind::Number => RawFieldKind::Number,
@@ -1436,10 +1691,15 @@ fn field_kind_to_raw(schema: &CompiledSchema, kind: &FieldKind) -> RawFieldKind 
         FieldKind::Timestamp => RawFieldKind::Timestamp,
         FieldKind::Enum(values) => RawFieldKind::Enum { values: values.clone() },
         FieldKind::Ref { to, on_delete } => RawFieldKind::Ref {
-            to: to.iter().filter_map(|tid| schema.type_by_id(*tid).map(|t| t.name.clone())).collect(),
+            to: to
+                .iter()
+                .filter_map(|tid| schema.type_by_id(*tid).filter(|t| keep_type(t)).map(|t| t.name.clone()))
+                .collect(),
             on_delete: *on_delete,
         },
-        FieldKind::List(inner) => RawFieldKind::List { of: Box::new(field_kind_to_raw(schema, inner)) },
+        FieldKind::List(inner) => {
+            RawFieldKind::List { of: Box::new(field_kind_to_raw_filtered(schema, inner, keep_type)) }
+        }
         FieldKind::Object => RawFieldKind::Object,
         FieldKind::Any => RawFieldKind::Any,
     }
@@ -1448,6 +1708,10 @@ fn field_kind_to_raw(schema: &CompiledSchema, kind: &FieldKind) -> RawFieldKind 
 impl CompiledSchema {
     /// Converts all active (non-archived) types, fields, indexes, and relations back into a portable `RawSchema`.
     pub fn to_raw_schema(&self) -> RawSchema {
+        self.to_raw_schema_filtered(&|t| !t.archived)
+    }
+
+    fn to_raw_schema_filtered(&self, keep_target_type: &dyn Fn(&TypeDef) -> bool) -> RawSchema {
         let mut types = BTreeMap::new();
         for td in &self.types {
             if td.archived {
@@ -1460,7 +1724,11 @@ impl CompiledSchema {
                 }
                 fields.insert(
                     fd.name.clone(),
-                    RawField { kind: field_kind_to_raw(self, &fd.kind), optional: fd.optional, nullable: fd.nullable },
+                    RawField {
+                        kind: field_kind_to_raw_filtered(self, &fd.kind, keep_target_type),
+                        optional: fd.optional,
+                        nullable: fd.nullable,
+                    },
                 );
             }
             let mut indexes = BTreeMap::new();
@@ -1527,10 +1795,12 @@ impl CompiledSchema {
                 .endpoints
                 .iter()
                 .filter_map(|(s, t)| {
-                    Some(RawEndpoint {
-                        source: self.type_by_id(*s)?.name.clone(),
-                        target: self.type_by_id(*t)?.name.clone(),
-                    })
+                    let src_td = self.type_by_id(*s)?;
+                    let dst_td = self.type_by_id(*t)?;
+                    if !keep_target_type(src_td) || !keep_target_type(dst_td) {
+                        return None;
+                    }
+                    Some(RawEndpoint { source: src_td.name.clone(), target: dst_td.name.clone() })
                 })
                 .collect();
             relations.insert(
@@ -1624,6 +1894,7 @@ fn check_archived_field_compatibility(
     td: &TypeDef,
     fname: &str,
     pfield: &RawField,
+    keep_target_type: &dyn Fn(&TypeDef) -> bool,
 ) -> Result<RawField> {
     if let Some(pos) = td.fields().iter().rposition(|f| (td.archived || f.archived) && f.name == fname) {
         let arch_fd = &td.fields()[pos];
@@ -1639,7 +1910,7 @@ fn check_archived_field_compatibility(
                 format!("cannot tighten archived nullable field '{type_name}.{fname}' to non-nullable in declare()"),
             ));
         }
-        let arch_raw_kind = field_kind_to_raw(base, &arch_fd.kind);
+        let arch_raw_kind = field_kind_to_raw_filtered(base, &arch_fd.kind, keep_target_type);
         let merged_kind = merge_raw_field_kind_additive(type_name, fname, &arch_raw_kind, &pfield.kind)?;
         return Ok(RawField { kind: merged_kind, optional: pfield.optional, nullable: pfield.nullable });
     }
@@ -1650,9 +1921,49 @@ fn check_archived_field_compatibility(
 /// fields, indexes, or relations. Incompatible re-declarations (including against previously
 /// archived types, fields, or relations) fail with `INVALID_SCHEMA`.
 pub fn merge_additive_schema(base: &CompiledSchema, partial: &RawSchema) -> Result<RawSchema> {
-    let mut merged = base.to_raw_schema();
+    let is_active_after = |t: &TypeDef| !t.archived || partial.types.contains_key(&t.name);
+    let mut merged = base.to_raw_schema_filtered(&is_active_after);
+    let mut partial_short_codes: BTreeMap<&str, &str> = BTreeMap::new();
 
     for (type_name, ptype) in &partial.types {
+        if let Some(ref sc) = ptype.short_code {
+            let sc_path = format!("types.{type_name}.shortCode");
+            if !is_valid_short_code(sc) {
+                return Err(ElmdbError::new(
+                    ErrorCode::InvalidSchema,
+                    format!(
+                        "{sc_path}: invalid shortCode '{sc}' (must be 1..={MAX_TYPE_NAME_LEN} chars, no '-' or NUL, not '__proto__' or '__deleted:*')"
+                    ),
+                )
+                .with_path(sc_path));
+            }
+            if let Some(owner_td) =
+                base.types.iter().find(|t| t.name != *type_name && t.short_code.as_deref() == Some(sc.as_str()))
+            {
+                let mut err = ElmdbError::new(
+                    ErrorCode::InvalidSchema,
+                    format!(
+                        "duplicate shortCode '{sc}' on type '{type_name}' (already used by type '{}')",
+                        owner_td.name
+                    ),
+                )
+                .with_path(sc_path);
+                if let Some(ref owner) = owner_td.declared_by {
+                    err = err.with_declared_by(owner.clone());
+                }
+                return Err(err);
+            }
+            if let Some(&first_partial) = partial_short_codes.get(sc.as_str()) {
+                return Err(ElmdbError::new(
+                    ErrorCode::InvalidSchema,
+                    format!(
+                        "duplicate shortCode '{sc}' on type '{type_name}' (already used by type '{first_partial}')"
+                    ),
+                )
+                .with_path(sc_path));
+            }
+            partial_short_codes.insert(sc.as_str(), type_name.as_str());
+        }
         match merged.types.get_mut(type_name) {
             None => {
                 // Validate against any archived type of the same name before reviving, preserving
@@ -1690,8 +2001,15 @@ pub fn merge_additive_schema(base: &CompiledSchema, partial: &RawSchema) -> Resu
                         revived.declared_by = Some(db.clone());
                     }
                     for (fname, pfield) in &ptype.fields {
-                        let merged_field = check_archived_field_compatibility(base, type_name, arch_td, fname, pfield)
-                            .map_err(|e| with_arch_meta(e, format!("types.{type_name}.fields.{fname}")))?;
+                        let merged_field = check_archived_field_compatibility(
+                            base,
+                            type_name,
+                            arch_td,
+                            fname,
+                            pfield,
+                            &is_active_after,
+                        )
+                        .map_err(|e| with_arch_meta(e, format!("types.{type_name}.fields.{fname}")))?;
                         revived.fields.insert(fname.clone(), merged_field);
                     }
                 }
@@ -1735,8 +2053,15 @@ pub fn merge_additive_schema(base: &CompiledSchema, partial: &RawSchema) -> Resu
                     match existing.fields.get_mut(fname) {
                         None => {
                             let merged_field = match active_td {
-                                Some(td) => check_archived_field_compatibility(base, type_name, td, fname, pfield)
-                                    .map_err(|e| with_type_meta(e, field_path.clone(), existing_owner.as_deref()))?,
+                                Some(td) => check_archived_field_compatibility(
+                                    base,
+                                    type_name,
+                                    td,
+                                    fname,
+                                    pfield,
+                                    &is_active_after,
+                                )
+                                .map_err(|e| with_type_meta(e, field_path.clone(), existing_owner.as_deref()))?,
                                 None => pfield.clone(),
                             };
                             existing.fields.insert(fname.clone(), merged_field);
@@ -1823,7 +2148,10 @@ pub fn merge_additive_schema(base: &CompiledSchema, partial: &RawSchema) -> Resu
                         revived.endpoints.clear();
                     } else {
                         for &(src_tid, dst_tid) in &arch_rd.endpoints {
-                            if let (Some(src_td), Some(dst_td)) = (base.type_by_id(src_tid), base.type_by_id(dst_tid)) {
+                            if let (Some(src_td), Some(dst_td)) = (base.type_by_id(src_tid), base.type_by_id(dst_tid))
+                                && is_active_after(src_td)
+                                && is_active_after(dst_td)
+                            {
                                 let ep = RawEndpoint { source: src_td.name.clone(), target: dst_td.name.clone() };
                                 if !revived.endpoints.contains(&ep) {
                                     revived.endpoints.push(ep);
@@ -2616,6 +2944,7 @@ mod capability_tests {
             &synthetic_td,
             "dup",
             &RawField { kind: RawFieldKind::Enum { values: vec!["y".into()] }, optional: false, nullable: false },
+            &|t| !t.archived,
         )
         .unwrap();
         assert_eq!(
@@ -3020,5 +3349,524 @@ mod capability_tests {
         assert_eq!(err.code, ErrorCode::InvalidSchema);
         assert_eq!(err.path.as_deref(), Some("types.Task.fields.title"));
         assert_eq!(err.declared_by.as_deref(), Some("core-pack"));
+    }
+
+    #[test]
+    fn stage_c_compile_loaded_dump_archived_targets_short_codes_and_tamper_guards() {
+        // 1. `is_valid_short_code` exact 64 vs 65 boundary + invalid patterns.
+        assert!(is_valid_short_code(&"X".repeat(MAX_TYPE_NAME_LEN)));
+        assert!(!is_valid_short_code(&"X".repeat(MAX_TYPE_NAME_LEN + 1)));
+        assert!(!is_valid_short_code(""));
+        assert!(!is_valid_short_code("A-B"));
+        assert!(!is_valid_short_code("A\0B"));
+        assert!(!is_valid_short_code("__proto__"));
+        assert!(!is_valid_short_code("__deleted:1"));
+
+        // 2. `merge_additive_schema` `partial_short_codes` duplicate detection + idempotent self-redeclare.
+        let (empty_sc, _) = CompiledSchema::compile(&RawSchema::default(), None).unwrap();
+        let dup_partial = RawSchema {
+            types: BTreeMap::from([
+                (
+                    "Note".into(),
+                    RawType {
+                        fields: BTreeMap::from([(
+                            "v".into(),
+                            RawField { kind: RawFieldKind::String, optional: false, nullable: false },
+                        )]),
+                        short_code: Some("NT".into()),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "Task".into(),
+                    RawType {
+                        fields: BTreeMap::from([(
+                            "v".into(),
+                            RawField { kind: RawFieldKind::String, optional: false, nullable: false },
+                        )]),
+                        short_code: Some("NT".into()),
+                        ..Default::default()
+                    },
+                ),
+            ]),
+            relations: BTreeMap::new(),
+        };
+        let dup_err = merge_additive_schema(&empty_sc, &dup_partial).unwrap_err();
+        assert_eq!(dup_err.code, ErrorCode::InvalidSchema);
+        assert_eq!(dup_err.path.as_deref(), Some("types.Task.shortCode"));
+
+        let note_partial = RawSchema {
+            types: BTreeMap::from([(
+                "Note".into(),
+                RawType {
+                    fields: BTreeMap::from([(
+                        "v".into(),
+                        RawField { kind: RawFieldKind::String, optional: false, nullable: false },
+                    )]),
+                    short_code: Some("NT".into()),
+                    ..Default::default()
+                },
+            )]),
+            relations: BTreeMap::new(),
+        };
+        let merged1 = merge_additive_schema(&empty_sc, &note_partial).unwrap();
+        let (sc_note, _) = CompiledSchema::compile(&merged1, None).unwrap();
+        let merged2 = merge_additive_schema(&sc_note, &note_partial).unwrap();
+        assert_eq!(merged2.types["Note"].short_code.as_deref(), Some("NT"));
+
+        // 3. `preserve_archived_ref_targets` (`Ref` + `List<Ref>`), symmetric archived endpoints
+        //    `[(TypeA, TypeB), (TypeB, TypeA)]`, active-to-active endpoint narrowing (`(TypeA, TypeC)`
+        //    dropped!), wildcard `endpoints: []` widening, and `compile_loaded_dump` roundtrip!
+        let v1_raw = RawSchema {
+            types: BTreeMap::from([
+                (
+                    "TypeA".into(),
+                    RawType {
+                        fields: BTreeMap::from([
+                            (
+                                "ref_single".into(),
+                                RawField {
+                                    kind: RawFieldKind::Ref {
+                                        to: vec!["TypeA".into(), "TypeB".into()],
+                                        on_delete: OnDeletePolicy::AllowDangling,
+                                    },
+                                    optional: true,
+                                    nullable: false,
+                                },
+                            ),
+                            (
+                                "ref_list".into(),
+                                RawField {
+                                    kind: RawFieldKind::List {
+                                        of: Box::new(RawFieldKind::Ref {
+                                            to: vec!["TypeA".into(), "TypeB".into()],
+                                            on_delete: OnDeletePolicy::AllowDangling,
+                                        }),
+                                    },
+                                    optional: true,
+                                    nullable: false,
+                                },
+                            ),
+                        ]),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "TypeB".into(),
+                    RawType {
+                        fields: BTreeMap::from([(
+                            "b".into(),
+                            RawField { kind: RawFieldKind::String, optional: true, nullable: false },
+                        )]),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "TypeC".into(),
+                    RawType {
+                        fields: BTreeMap::from([(
+                            "c".into(),
+                            RawField { kind: RawFieldKind::String, optional: true, nullable: false },
+                        )]),
+                        ..Default::default()
+                    },
+                ),
+            ]),
+            relations: BTreeMap::from([(
+                "Links".into(),
+                RawRelation {
+                    cardinality: Cardinality::ManyToMany,
+                    acyclic: false,
+                    weighted: false,
+                    endpoints: vec![
+                        RawEndpoint { source: "TypeA".into(), target: "TypeA".into() },
+                        RawEndpoint { source: "TypeA".into(), target: "TypeB".into() },
+                        RawEndpoint { source: "TypeB".into(), target: "TypeA".into() },
+                        RawEndpoint { source: "TypeA".into(), target: "TypeC".into() },
+                    ],
+                    declared_by: None,
+                },
+            )]),
+        };
+        let (sc1, _) = CompiledSchema::compile(&v1_raw, None).unwrap();
+        let tid_a = sc1.type_by_name("TypeA").unwrap().id;
+        let tid_b = sc1.type_by_name("TypeB").unwrap().id;
+        let tid_c = sc1.type_by_name("TypeC").unwrap().id;
+
+        // Narrowing `ref_single.to` from `["TypeA", "TypeB"]` to `["TypeA"]` while `TypeB` is STILL
+        // ACTIVE must be rejected with `InvalidSchema` (`preserve_archived_ref_targets` must not
+        // preserve active targets!).
+        let mut bad_active_narrow = v1_raw.clone();
+        bad_active_narrow.types.get_mut("TypeA").unwrap().fields.insert(
+            "ref_single".into(),
+            RawField {
+                kind: RawFieldKind::Ref { to: vec!["TypeA".into()], on_delete: OnDeletePolicy::AllowDangling },
+                optional: true,
+                nullable: false,
+            },
+        );
+        assert_eq!(CompiledSchema::compile(&bad_active_narrow, Some(&sc1)).unwrap_err().code, ErrorCode::InvalidSchema);
+
+        // Archive `TypeB` while keeping `TypeA` and `TypeC` active, and narrow `Links` from
+        // `(TypeA, TypeC)` down to `[(TypeA, TypeA)]`.
+        let v2_raw = RawSchema {
+            types: BTreeMap::from([
+                (
+                    "TypeA".into(),
+                    RawType {
+                        fields: BTreeMap::from([
+                            (
+                                "ref_single".into(),
+                                RawField {
+                                    kind: RawFieldKind::Ref {
+                                        to: vec!["TypeA".into()],
+                                        on_delete: OnDeletePolicy::AllowDangling,
+                                    },
+                                    optional: true,
+                                    nullable: false,
+                                },
+                            ),
+                            (
+                                "ref_list".into(),
+                                RawField {
+                                    kind: RawFieldKind::List {
+                                        of: Box::new(RawFieldKind::Ref {
+                                            to: vec!["TypeA".into()],
+                                            on_delete: OnDeletePolicy::AllowDangling,
+                                        }),
+                                    },
+                                    optional: true,
+                                    nullable: false,
+                                },
+                            ),
+                        ]),
+                        ..Default::default()
+                    },
+                ),
+                ("TypeC".into(), v1_raw.types["TypeC"].clone()),
+            ]),
+            relations: BTreeMap::from([(
+                "Links".into(),
+                RawRelation {
+                    cardinality: Cardinality::ManyToMany,
+                    acyclic: false,
+                    weighted: false,
+                    endpoints: vec![RawEndpoint { source: "TypeA".into(), target: "TypeA".into() }],
+                    declared_by: None,
+                },
+            )]),
+        };
+        let (sc2, _) = CompiledSchema::compile(&v2_raw, Some(&sc1)).unwrap();
+        let td_a = sc2.type_by_name("TypeA").unwrap();
+        assert_eq!(
+            td_a.field_by_name("ref_single").unwrap().kind,
+            FieldKind::Ref { to: vec![tid_a, tid_b], on_delete: OnDeletePolicy::AllowDangling }
+        );
+        assert_eq!(
+            td_a.field_by_name("ref_list").unwrap().kind,
+            FieldKind::List(Box::new(FieldKind::Ref {
+                to: vec![tid_a, tid_b],
+                on_delete: OnDeletePolicy::AllowDangling,
+            }))
+        );
+        let links2 = sc2.relation_by_name("Links").unwrap();
+        assert!(links2.endpoints.contains(&(tid_a, tid_a)));
+        assert!(links2.endpoints.contains(&(tid_a, tid_b)));
+        assert!(links2.endpoints.contains(&(tid_b, tid_a)));
+        assert!(
+            !links2.endpoints.contains(&(tid_a, tid_c)),
+            "active-to-active endpoint (TypeA, TypeC) must NOT be preserved when narrowed away"
+        );
+
+        // `to_raw_schema` (`include_archived: false`) filters out archived `TypeB`:
+        // Keep active `"TypeC"` (and duplicate archived `"TypeB"` / `(TypeA, TypeB)`) in `full_exported`
+        // so `compile_loaded_dump` verifies that ONLY archived targets/endpoints are unioned (and
+        // deduplicated) without re-adding narrowed-away active `"TypeC"`!
+        let active_exported = sc2.to_raw_schema();
+        let mut full_exported = v1_raw.clone();
+        if let RawFieldKind::Ref { to, .. } =
+            &mut full_exported.types.get_mut("TypeA").unwrap().fields.get_mut("ref_single").unwrap().kind
+        {
+            to.push("TypeB".into());
+            to.push("TypeC".into());
+        }
+        full_exported
+            .relations
+            .get_mut("Links")
+            .unwrap()
+            .endpoints
+            .push(RawEndpoint { source: "TypeA".into(), target: "TypeB".into() });
+        assert_eq!(
+            active_exported.relations["Links"].endpoints,
+            vec![RawEndpoint { source: "TypeA".into(), target: "TypeA".into() }]
+        );
+
+        // `compile_loaded_dump` re-assembles `[tid_a, tid_b]` on both `ref_single` and `ref_list`
+        // and `[(tid_a, tid_a), (tid_a, tid_b), (tid_b, tid_a)]` on `Links` (without `(tid_a, tid_c)`!),
+        // plus retired fields (including 156 B boundary, SetNull optional/nullable variants, and
+        // duplicate-name skip).
+        let ok_156 = format!("__archived_{}", "x".repeat(MAX_SYNTHETIC_ARCHIVED_NAME_LEN - "__archived_".len()));
+        assert_eq!(ok_156.len(), MAX_SYNTHETIC_ARCHIVED_NAME_LEN);
+        let retired_defs = vec![
+            (
+                "TypeA".into(),
+                ok_156.clone(),
+                RawField {
+                    kind: RawFieldKind::Ref { to: vec!["TypeB".into()], on_delete: OnDeletePolicy::SetNull },
+                    optional: true,
+                    nullable: false,
+                },
+            ),
+            (
+                "TypeA".into(),
+                "__archived_setnull_nullable".into(),
+                RawField {
+                    kind: RawFieldKind::Ref { to: vec!["TypeB".into()], on_delete: OnDeletePolicy::SetNull },
+                    optional: false,
+                    nullable: true,
+                },
+            ),
+            // Duplicate retired field name must be skipped without duplicating `FieldDef`:
+            (
+                "TypeA".into(),
+                "__archived_setnull_nullable".into(),
+                RawField {
+                    kind: RawFieldKind::Ref { to: vec!["TypeB".into()], on_delete: OnDeletePolicy::SetNull },
+                    optional: false,
+                    nullable: true,
+                },
+            ),
+        ];
+        let (reloaded, _) = CompiledSchema::compile_loaded_dump(
+            &active_exported,
+            &full_exported,
+            &["TypeB".into()],
+            &BTreeMap::from([("TypeB".into(), vec!["b".into()])]),
+            &retired_defs,
+        )
+        .unwrap();
+        let r_a = reloaded.type_by_name("TypeA").unwrap();
+        let r_b = reloaded.type_by_name_any("TypeB").unwrap();
+        assert!(r_b.archived);
+        assert!(r_b.fields().iter().find(|f| f.name == "b").unwrap().archived);
+        assert_eq!(
+            r_a.field_by_name("ref_single").unwrap().kind,
+            FieldKind::Ref { to: vec![r_a.id, r_b.id], on_delete: OnDeletePolicy::AllowDangling }
+        );
+        assert_eq!(
+            r_a.field_by_name("ref_list").unwrap().kind,
+            FieldKind::List(Box::new(FieldKind::Ref {
+                to: vec![r_a.id, r_b.id],
+                on_delete: OnDeletePolicy::AllowDangling,
+            }))
+        );
+        assert_eq!(r_a.fields().iter().filter(|f| f.name == "__archived_setnull_nullable").count(), 1);
+        let r_links = reloaded.relation_by_name("Links").unwrap();
+        assert_eq!(r_links.endpoints.len(), 3);
+
+        // Widening `Links` to wildcard `endpoints: []` must remain `[]` in both `compile` and `compile_loaded_dump`!
+        let mut wildcard_active = active_exported.clone();
+        wildcard_active.relations.get_mut("Links").unwrap().endpoints.clear();
+        let (sc_wild, _) = CompiledSchema::compile(&wildcard_active, Some(&sc2)).unwrap();
+        assert!(sc_wild.relation_by_name("Links").unwrap().endpoints.is_empty());
+        let (wild_loaded, _) = CompiledSchema::compile_loaded_dump(
+            &wildcard_active,
+            &full_exported,
+            &["TypeB".into()],
+            &BTreeMap::new(),
+            &[],
+        )
+        .unwrap();
+        assert!(wild_loaded.relation_by_name("Links").unwrap().endpoints.is_empty());
+
+        // 4. `compile_loaded_dump` validation guards (`HIGH-1` tampered `active_raw` + `archived_types` + `retired_defs`):
+        // (a) `archived_types` contains an active type or a ghost type missing from `full_raw`:
+        assert_eq!(
+            CompiledSchema::compile_loaded_dump(
+                &active_exported,
+                &full_exported,
+                &["TypeA".into()],
+                &BTreeMap::new(),
+                &[],
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::InvalidSchema
+        );
+        assert_eq!(
+            CompiledSchema::compile_loaded_dump(
+                &active_exported,
+                &full_exported,
+                &["Ghost".into()],
+                &BTreeMap::new(),
+                &[],
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::InvalidSchema
+        );
+        // (b) `retired_defs` invalid names, unknown type, and non-optional/non-nullable `SetNull`:
+        let too_long_157 = format!("{ok_156}y");
+        for bad_retired in ["not_archived", &too_long_157, "__archived_bad\0name"] {
+            assert_eq!(
+                CompiledSchema::compile_loaded_dump(
+                    &active_exported,
+                    &full_exported,
+                    &["TypeB".into()],
+                    &BTreeMap::new(),
+                    &[(
+                        "TypeA".into(),
+                        bad_retired.into(),
+                        RawField { kind: RawFieldKind::String, optional: true, nullable: false },
+                    )],
+                )
+                .unwrap_err()
+                .code,
+                ErrorCode::InvalidSchema
+            );
+        }
+        assert_eq!(
+            CompiledSchema::compile_loaded_dump(
+                &active_exported,
+                &full_exported,
+                &["TypeB".into()],
+                &BTreeMap::new(),
+                &[(
+                    "UnknownType".into(),
+                    "__archived_x".into(),
+                    RawField { kind: RawFieldKind::String, optional: true, nullable: false },
+                )],
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::UnknownType
+        );
+        assert_eq!(
+            CompiledSchema::compile_loaded_dump(
+                &active_exported,
+                &full_exported,
+                &["TypeB".into()],
+                &BTreeMap::new(),
+                &[(
+                    "TypeA".into(),
+                    "__archived_bad_setnull".into(),
+                    RawField {
+                        kind: RawFieldKind::Ref { to: vec!["TypeB".into()], on_delete: OnDeletePolicy::SetNull },
+                        optional: false,
+                        nullable: false,
+                    },
+                )],
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::InvalidSchema
+        );
+        // (c) `HIGH-1`: Tampered `active_raw` referencing archived `TypeB`, archived field, or archived relation!
+        let mut tampered_ref = active_exported.clone();
+        tampered_ref.types.get_mut("TypeA").unwrap().fields.insert(
+            "only_arch".into(),
+            RawField {
+                kind: RawFieldKind::Ref { to: vec!["TypeB".into()], on_delete: OnDeletePolicy::AllowDangling },
+                optional: true,
+                nullable: false,
+            },
+        );
+        assert_eq!(
+            CompiledSchema::compile_loaded_dump(
+                &tampered_ref,
+                &full_exported,
+                &["TypeB".into()],
+                &BTreeMap::new(),
+                &[]
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::InvalidSchema
+        );
+
+        let mut tampered_rel = active_exported.clone();
+        tampered_rel.relations.insert(
+            "OnlyArchRel".into(),
+            RawRelation {
+                cardinality: Cardinality::ManyToMany,
+                acyclic: false,
+                weighted: false,
+                endpoints: vec![RawEndpoint { source: "TypeA".into(), target: "TypeB".into() }],
+                declared_by: None,
+            },
+        );
+        assert_eq!(
+            CompiledSchema::compile_loaded_dump(
+                &tampered_rel,
+                &full_exported,
+                &["TypeB".into()],
+                &BTreeMap::new(),
+                &[]
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::InvalidSchema
+        );
+
+        let mut full_with_arch_artifacts = full_exported.clone();
+        full_with_arch_artifacts
+            .types
+            .get_mut("TypeA")
+            .unwrap()
+            .fields
+            .insert("arch_field".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: false });
+        full_with_arch_artifacts.relations.insert(
+            "ArchRel".into(),
+            RawRelation {
+                cardinality: Cardinality::ManyToMany,
+                acyclic: false,
+                weighted: false,
+                endpoints: vec![RawEndpoint { source: "TypeA".into(), target: "TypeA".into() }],
+                declared_by: None,
+            },
+        );
+        let mut tampered_idx = active_exported.clone();
+        tampered_idx.types.get_mut("TypeA").unwrap().indexes.insert(
+            "bad_idx".into(),
+            RawIndex {
+                kind: RawIndexKind::Value {
+                    fields: vec!["arch_field".into()],
+                    unique: false,
+                    store_ext_id: true,
+                    include: vec![],
+                    preview_field: None,
+                },
+            },
+        );
+        assert_eq!(
+            CompiledSchema::compile_loaded_dump(
+                &tampered_idx,
+                &full_with_arch_artifacts,
+                &["TypeB".into()],
+                &BTreeMap::new(),
+                &[],
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::InvalidSchema
+        );
+
+        let mut tampered_rank = active_exported.clone();
+        tampered_rank.types.get_mut("TypeA").unwrap().indexes.insert(
+            "bad_rank".into(),
+            RawIndex { kind: RawIndexKind::Rank { relations: vec!["ArchRel".into()], weighted: false } },
+        );
+        assert_eq!(
+            CompiledSchema::compile_loaded_dump(
+                &tampered_rank,
+                &full_with_arch_artifacts,
+                &["TypeB".into()],
+                &BTreeMap::new(),
+                &[],
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::InvalidSchema
+        );
     }
 }

@@ -1295,11 +1295,7 @@ mod store_unit_tests {
                     crate::feed::write_feed_entries_tx(
                         tx,
                         next_seq,
-                        &[crate::feed::FeedDeltaEntry {
-                            entity_id: "e1".to_owned(),
-                            type_name: "Item".to_owned(),
-                            destroyed: false,
-                        }],
+                        &[crate::feed::FeedDeltaEntry { entity_id: "e1".to_owned(), type_id: 1, destroyed: false }],
                     )?;
                     Ok::<_, HardwoodError>(())
                 })
@@ -1324,7 +1320,7 @@ mod store_unit_tests {
         // High #1: `changed_since` on `ReadOnly` must return complete feed entries without poisoning
         // `known_trimmed_through`.
         let page = ro
-            .changed_since(&["Item"], &crate::feed::ChangedPosition::at(Seq::NONE), 10)
+            .changed_since(&[1], &crate::feed::ChangedPosition::at(Seq::NONE), 10)
             .expect("changed_since on ReadOnly");
         assert!(page.complete, "changed_since on ReadOnly must report complete=true");
         assert_eq!(page.ids, vec!["e1".to_owned()]);

@@ -645,7 +645,7 @@ fn stage1c2b_list_cursors_for_dump_tracks_caught_up_behind_pass_reset_and_foreig
             .unwrap();
         hw.write_feed_entries_in_tx(
             c_behind.position.sequence,
-            vec![crate::feed::FeedDeltaEntry { entity_id: "e1".into(), type_name: "Doc".into(), destroyed: false }],
+            vec![crate::feed::FeedDeltaEntry { entity_id: "e1".into(), type_id: 1, destroyed: false }],
         )
         .unwrap();
         hw.advance_cursor_in_tx(
@@ -675,7 +675,7 @@ fn stage1c2b_list_cursors_for_dump_tracks_caught_up_behind_pass_reset_and_foreig
             .unwrap();
         hw.write_feed_entries_in_tx(
             c_caught.position.sequence,
-            vec![crate::feed::FeedDeltaEntry { entity_id: "e2".into(), type_name: "Doc".into(), destroyed: false }],
+            vec![crate::feed::FeedDeltaEntry { entity_id: "e2".into(), type_id: 1, destroyed: false }],
         )
         .unwrap();
         hw.advance_cursor_in_tx(

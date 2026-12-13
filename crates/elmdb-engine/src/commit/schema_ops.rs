@@ -83,17 +83,56 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
     /// O(1) metadata rename of a type (external IDs stay immutable by default; optional `rewrite_ids`
     /// rewrites `<old>-<suffix>` prefixes in `ext_id` and `PackedRow` headers only).
     pub fn rename_type(&self, old_type: &str, new_type: &str, rewrite_ids: bool) -> Result<Arc<CompiledSchema>> {
+        self.rename_type_with_before_commit(old_type, new_type, rewrite_ids, |_, _, _, _| Ok(()))
+    }
+
+    /// Like [`Self::rename_type`], invoking `before_commit(txn, commit_seq, type_id, &rewritten_pairs)`
+    /// inside the same atomic write transaction (after persisting `next` and before `txn.commit()`)
+    /// so `Database::rename_type` can emit `TREE_FEED` entries for rewritten `<old>-<suffix>` IDs.
+    pub fn rename_type_with_before_commit<F>(
+        &self,
+        old_type: &str,
+        new_type: &str,
+        rewrite_ids: bool,
+        before_commit: F,
+    ) -> Result<Arc<CompiledSchema>>
+    where
+        F: FnOnce(&mut S::RwTxn, u64, TypeId, &[(String, String)]) -> Result<()>,
+    {
         let (mut txn, _) = self.begin_write_with_fresh_schema()?;
         let cur_schema = load_schema(&*txn, &self.dbs)?;
-        let type_id = cur_schema
+        let cur_tdef = cur_schema
             .type_by_name(old_type)
-            .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{old_type}'")))?
-            .id;
+            .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{old_type}'")))?;
+        let type_id = cur_tdef.id;
         let next = cur_schema.rename_type(old_type, new_type)?;
         let seq = self.next_commit_seq(&*txn)?;
         let now_ms = self.clock.now_ms();
+        let mut rewritten_pairs: Vec<(String, String)> = Vec::new();
 
         if rewrite_ids {
+            // Only `Value { store_ext_id: true }` and `Order { store_ext_id: true }` inspect row
+            // fields when `changed_fields.is_empty() && !liveness_changed`; skip untouched > 4 KiB
+            // zstd blobs on all other fields so `rename_type(..., true)` does 0 unnecessary blob reads/zstd.
+            let mut unskippable = FieldMask::empty();
+            for idx in &next.indexes {
+                if idx.type_id != type_id {
+                    continue;
+                }
+                match &idx.kind {
+                    IndexKind::Value { fields, store_ext_id: true, include, .. } => {
+                        for &fid in fields {
+                            unskippable.insert(fid);
+                        }
+                        for &fid in include {
+                            unskippable.insert(fid);
+                        }
+                    }
+                    IndexKind::Order { field, store_ext_id: true, .. } => unskippable.insert(*field),
+                    _ => {}
+                }
+            }
+
             let prefix = format!("{old_type}-");
             let keys = scan_type_keys(&*txn, &self.dbs, type_id)?;
             let mut rewritten_deltas: Vec<EntityDelta> = Vec::new();
@@ -105,25 +144,35 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                 let (hdr, _) = decode_row_header(&raw)?;
                 if let Some(suffix) = hdr.ext_id.strip_prefix(&prefix) {
                     let new_ext = format!("{new_type}-{suffix}");
+                    let old_ext = hdr.ext_id;
                     if new_ext.len() > MAX_EXT_ID_BYTES {
                         return Err(ElmdbError::new(ErrorCode::InvalidArgument, "rewritten external ID > 256 B"));
                     }
-                    let before_row = decode_row(&raw, |fid| {
-                        Ok(txn.get(self.dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned))
-                    })?;
+                    let (before_row, preserved_blobs) = decode_row_skipping_blobs(
+                        &raw,
+                        |fid, orig_len| {
+                            orig_len > crate::row::INLINE_BLOB_THRESHOLD
+                                && !unskippable.contains(fid)
+                                && cur_tdef.field_by_id(fid).is_some_and(|fd| !fd.kind.contains_ref())
+                        },
+                        |fid| Ok(txn.get(self.dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned)),
+                    )?;
                     let mut row = before_row.clone();
-                    txn.del(self.dbs.ext_id, row.header.ext_id.as_bytes())?;
+                    txn.del(self.dbs.ext_id, old_ext.as_bytes())?;
                     if !txn.put_no_overwrite(self.dbs.ext_id, new_ext.as_bytes(), &key.0.to_le_bytes())? {
                         return Err(ElmdbError::new(
                             ErrorCode::EntityAlreadyExists,
                             format!("rewritten ID '{new_ext}' collides with an existing entity"),
                         ));
                     }
-                    row.header.ext_id = new_ext;
+                    row.header.ext_id = new_ext.clone();
                     row.header.updated_seq = seq;
                     row.header.updated_at_ms = now_ms;
-                    let enc = encode_row(&row)?;
+                    let enc =
+                        encode_row_with_reuse_preserving_blobs(&row, Some((&raw, &before_row)), &preserved_blobs)?;
+                    debug_assert!(enc.blobs.is_empty(), "header-only rename never mutates or spills blobs");
                     txn.put(self.dbs.entities, &key.to_ne_bytes(), &enc.row_bytes)?;
+                    rewritten_pairs.push((old_ext, new_ext));
                     rewritten_deltas.push(EntityDelta {
                         key,
                         type_id,
@@ -140,6 +189,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         }
 
         persist_schema(&mut *txn, &self.dbs, &next, seq)?;
+        before_commit(&mut *txn, seq, type_id, &rewritten_pairs)?;
         txn.commit()?;
 
         let arc = Arc::new(next);
@@ -366,11 +416,6 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                         return Err(err);
                     }
                 };
-                if let Err(err) = txn.mark_maintains() {
-                    drop(txn);
-                    cleanup_staging(&staging_name);
-                    return Err(err.into());
-                }
                 let cur_commit_seq = match read_commit_seq(&*txn, &self.dbs) {
                     Ok(s) => s,
                     Err(err) => {
@@ -450,6 +495,15 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                 }
 
                 if has_more {
+                    // Only intermediate staging chunks are invisible maintenance commits; the
+                    // final swap commit (`has_more == false`) flips active `tree_gen` and bumps
+                    // `schema.epoch` / `commit_seq` / `maint_seq`, so it must leave `maintains`
+                    // unset to wake sibling `changed_elsewhere()` / `on_found_elsewhere`.
+                    if let Err(err) = txn.mark_maintains() {
+                        drop(txn);
+                        cleanup_staging(&staging_name);
+                        return Err(err.into());
+                    }
                     after = batch.last().copied();
                     if let Err(err) = txn.commit() {
                         cleanup_staging(&staging_name);

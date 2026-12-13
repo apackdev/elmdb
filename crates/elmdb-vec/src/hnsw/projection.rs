@@ -204,8 +204,13 @@ impl<S: KvStore> ExternalProjection<S> for VectorProjection {
             let mut cur = txn.cursor(dbs.embeddings)?;
             let mut step = cur.seek_ge(&prefix)?;
             while let Some((k, v)) = step {
-                if k.len() != 16 || k[0..4] != prefix {
+                if !k.starts_with(&prefix) {
                     break;
+                }
+                if k.len() != 16 {
+                    orphans.push(k.to_vec());
+                    step = cur.next()?;
+                    continue;
                 }
                 let ek = EntityKey::from_be_bytes(k[4..12].try_into().expect("8"));
                 let chunk = u32::from_be_bytes(k[12..16].try_into().expect("4"));
@@ -259,19 +264,42 @@ impl<S: KvStore> ExternalProjection<S> for VectorProjection {
         };
         let Some(db) = db else {
             let prefix = def.id.0.to_be_bytes();
+            let mut reported_missing_subdb = false;
             let mut cur = txn.cursor(dbs.embeddings)?;
             let mut step = cur.seek_ge(&prefix)?;
             while let Some((k, _)) = step {
-                if k.len() != 16 || k[0..4] != prefix {
+                if !k.starts_with(&prefix) {
                     break;
                 }
-                let ek = EntityKey::from_be_bytes(k[4..12].try_into().expect("8"));
-                if let Some(row) = read_packed_row(txn, dbs, ek)?
-                    && !row.header.is_trashed()
-                    && row.header.type_id == def.type_id
-                {
-                    push_mismatch(&mut mismatches, "vector sub-DB missing".into());
+                if mismatches.len() == MAX_MISMATCHES {
                     break;
+                }
+                if k.len() != 16 {
+                    push_mismatch(&mut mismatches, format!("corrupt primary embedding key len {}", k.len()));
+                    step = cur.next()?;
+                    continue;
+                }
+                let ek = EntityKey::from_be_bytes(k[4..12].try_into().expect("8"));
+                match read_packed_row(txn, dbs, ek)? {
+                    None => {
+                        push_mismatch(&mut mismatches, format!("orphan primary embedding ({ek:?}): missing entity"));
+                    }
+                    Some(row) if row.header.type_id != def.type_id => {
+                        push_mismatch(
+                            &mut mismatches,
+                            format!(
+                                "orphan primary embedding ({ek:?}): wrong entity type {:?} != {:?}",
+                                row.header.type_id, def.type_id
+                            ),
+                        );
+                    }
+                    Some(row) if !row.header.is_trashed() => {
+                        if !reported_missing_subdb {
+                            reported_missing_subdb = true;
+                            push_mismatch(&mut mismatches, "vector sub-DB missing".into());
+                        }
+                    }
+                    Some(_) => {}
                 }
                 step = cur.next()?;
             }
@@ -313,8 +341,16 @@ impl<S: KvStore> ExternalProjection<S> for VectorProjection {
             let mut cur = txn.cursor(dbs.embeddings)?;
             let mut step = cur.seek_ge(&prefix)?;
             while let Some((k, v)) = step {
-                if k.len() != 16 || k[0..4] != prefix {
+                if !k.starts_with(&prefix) {
                     break;
+                }
+                if mismatches.len() == MAX_MISMATCHES {
+                    break;
+                }
+                if k.len() != 16 {
+                    push_mismatch(&mut mismatches, format!("corrupt primary embedding key len {}", k.len()));
+                    step = cur.next()?;
+                    continue;
                 }
                 let ek = EntityKey::from_be_bytes(k[4..12].try_into().expect("8"));
                 let chunk = u32::from_be_bytes(k[12..16].try_into().expect("4"));
@@ -325,18 +361,30 @@ impl<S: KvStore> ExternalProjection<S> for VectorProjection {
                             &mut mismatches,
                             format!("corrupt primary embedding ({ek:?}, {chunk}): {}", e.message),
                         );
-                        if mismatches.len() == MAX_MISMATCHES {
-                            return Ok(mismatches);
-                        }
                         step = cur.next()?;
                         continue;
                     }
                 };
-                if let Some(row) = read_packed_row(txn, dbs, ek)?
-                    && !row.header.is_trashed()
-                    && row.header.type_id == def.type_id
-                {
-                    primary.insert((ek, chunk), gen_id);
+                match read_packed_row(txn, dbs, ek)? {
+                    None => {
+                        push_mismatch(
+                            &mut mismatches,
+                            format!("orphan primary embedding ({ek:?}, {chunk}): missing entity"),
+                        );
+                    }
+                    Some(row) if row.header.type_id != def.type_id => {
+                        push_mismatch(
+                            &mut mismatches,
+                            format!(
+                                "orphan primary embedding ({ek:?}, {chunk}): entity type {:?} != index type {:?}",
+                                row.header.type_id, def.type_id
+                            ),
+                        );
+                    }
+                    Some(row) if !row.header.is_trashed() => {
+                        primary.insert((ek, chunk), gen_id);
+                    }
+                    Some(_) => {}
                 }
                 step = cur.next()?;
             }

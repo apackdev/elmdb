@@ -72,6 +72,10 @@ fn feed_same_commit_dedup_type_filter_pagination_and_bounded_scan() {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = HardwoodStore::open(dir.path()).expect("open");
 
+    const TYPE_NOTE: u16 = 1;
+    const TYPE_TASK: u16 = 2;
+    const TYPE_COLLECTION: u16 = 3;
+
     // Commit 1: two Notes (n2 updated then destroyed -> destroyed), plus n_recreate destroyed then
     // recreated in the same commit -> last-write-wins (changed, not destroyed), one Task, one Collection.
     let (_, c1) = store
@@ -81,13 +85,13 @@ fn feed_same_commit_dedup_type_filter_pagination_and_bounded_scan() {
                 tx,
                 seq,
                 &[
-                    FeedDeltaEntry { entity_id: "n1".into(), type_name: "Note".into(), destroyed: false },
-                    FeedDeltaEntry { entity_id: "n2".into(), type_name: "Note".into(), destroyed: false },
-                    FeedDeltaEntry { entity_id: "n2".into(), type_name: "Note".into(), destroyed: true },
-                    FeedDeltaEntry { entity_id: "n_re".into(), type_name: "Note".into(), destroyed: true },
-                    FeedDeltaEntry { entity_id: "n_re".into(), type_name: "Note".into(), destroyed: false },
-                    FeedDeltaEntry { entity_id: "t1".into(), type_name: "Task".into(), destroyed: false },
-                    FeedDeltaEntry { entity_id: "c1".into(), type_name: "Collection".into(), destroyed: false },
+                    FeedDeltaEntry { entity_id: "n1".into(), type_id: TYPE_NOTE, destroyed: false },
+                    FeedDeltaEntry { entity_id: "n2".into(), type_id: TYPE_NOTE, destroyed: false },
+                    FeedDeltaEntry { entity_id: "n2".into(), type_id: TYPE_NOTE, destroyed: true },
+                    FeedDeltaEntry { entity_id: "n_re".into(), type_id: TYPE_NOTE, destroyed: true },
+                    FeedDeltaEntry { entity_id: "n_re".into(), type_id: TYPE_NOTE, destroyed: false },
+                    FeedDeltaEntry { entity_id: "t1".into(), type_id: TYPE_TASK, destroyed: false },
+                    FeedDeltaEntry { entity_id: "c1".into(), type_id: TYPE_COLLECTION, destroyed: false },
                 ],
             )?;
             Ok::<_, HardwoodError>(())
@@ -102,8 +106,8 @@ fn feed_same_commit_dedup_type_filter_pagination_and_bounded_scan() {
                 tx,
                 seq,
                 &[
-                    FeedDeltaEntry { entity_id: "n3".into(), type_name: "Note".into(), destroyed: false },
-                    FeedDeltaEntry { entity_id: "n4".into(), type_name: "Note".into(), destroyed: false },
+                    FeedDeltaEntry { entity_id: "n3".into(), type_id: TYPE_NOTE, destroyed: false },
+                    FeedDeltaEntry { entity_id: "n4".into(), type_id: TYPE_NOTE, destroyed: false },
                 ],
             )?;
             Ok::<_, HardwoodError>(())
@@ -118,7 +122,7 @@ fn feed_same_commit_dedup_type_filter_pagination_and_bounded_scan() {
     let mut pages = 0usize;
 
     loop {
-        let page = store.changed_since(&["Note", "Task"], &pos, 2).expect("changed_since");
+        let page = store.changed_since(&[TYPE_NOTE, TYPE_TASK], &pos, 2).expect("changed_since");
         assert!(page.complete);
         assert_eq!(page.ids.len(), page.sequences.len());
         all_ids.extend(page.ids);
@@ -140,13 +144,13 @@ fn feed_same_commit_dedup_type_filter_pagination_and_bounded_scan() {
 
     // Future / post-recovery `position.sequence > snap_seq` must return `complete: false` without rewinding `next`.
     let future_pos = ChangedPosition::at(Seq::new(99, 1));
-    let future_page = store.changed_since(&["Note"], &future_pos, 10).expect("future changed_since");
+    let future_page = store.changed_since(&[TYPE_NOTE], &future_pos, 10).expect("future changed_since");
     assert!(!future_page.complete);
     assert_eq!(future_page.next, future_pos);
 
     // Bounded scan on Snap capped at `c1.seq` must strictly exclude `c2.seq`.
     let (bounded_snap, _) = store
-        .read(|snap| changed_since_snap(snap, &["Note"], &ChangedPosition::at(Seq::NONE), c1.seq, 10, None))
+        .read(|snap| changed_since_snap(snap, &[TYPE_NOTE], &ChangedPosition::at(Seq::NONE), c1.seq, 10, None))
         .expect("bounded snap");
     assert!(bounded_snap.complete && bounded_snap.done);
     assert_eq!(bounded_snap.ids, vec!["n1", "n_re"]);
@@ -161,9 +165,9 @@ fn feed_same_commit_dedup_type_filter_pagination_and_bounded_scan() {
             write_feed_entries_tx(
                 tx,
                 seq,
-                &[FeedDeltaEntry { entity_id: "n5".into(), type_name: "Note".into(), destroyed: false }],
+                &[FeedDeltaEntry { entity_id: "n5".into(), type_id: TYPE_NOTE, destroyed: false }],
             )?;
-            changed_since_tx(tx, &["Note"], &ChangedPosition::at(Seq::NONE), c1.seq, 10, None)
+            changed_since_tx(tx, &[TYPE_NOTE], &ChangedPosition::at(Seq::NONE), c1.seq, 10, None)
         })
         .expect("bounded tx");
     assert!(bounded_tx.complete && bounded_tx.done);
@@ -477,6 +481,8 @@ fn two_part_feed_pruning_exact_watermarks_and_maintains_flag() {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = HardwoodStore::open(dir.path()).expect("open");
 
+    const TYPE_NOTE: u16 = 1;
+
     // Write 4 commits with feed entries.
     let mut commits = Vec::new();
     for i in 1..=4 {
@@ -486,7 +492,7 @@ fn two_part_feed_pruning_exact_watermarks_and_maintains_flag() {
                 write_feed_entries_tx(
                     tx,
                     seq,
-                    &[FeedDeltaEntry { entity_id: format!("e{i}"), type_name: "Note".into(), destroyed: false }],
+                    &[FeedDeltaEntry { entity_id: format!("e{i}"), type_id: TYPE_NOTE, destroyed: false }],
                 )?;
                 Ok::<_, HardwoodError>(())
             })
@@ -526,15 +532,15 @@ fn two_part_feed_pruning_exact_watermarks_and_maintains_flag() {
     assert_eq!(watermark, commits[0]);
 
     // Exact `<` vs `<=` boundary check:
-    let from_zero = store.changed_since(&["Note"], &ChangedPosition::at(Seq::NONE), 10).expect("from zero");
+    let from_zero = store.changed_since(&[TYPE_NOTE], &ChangedPosition::at(Seq::NONE), 10).expect("from zero");
     assert!(!from_zero.complete);
 
     let mid_deleted = store
-        .changed_since(&["Note"], &ChangedPosition { sequence: commits[0], key: Some("e1".into()) }, 10)
+        .changed_since(&[TYPE_NOTE], &ChangedPosition { sequence: commits[0], key: Some("0001:e1".into()) }, 10)
         .expect("mid deleted");
     assert!(!mid_deleted.complete);
 
-    let after_deleted = store.changed_since(&["Note"], &ChangedPosition::at(commits[0]), 10).expect("after deleted");
+    let after_deleted = store.changed_since(&[TYPE_NOTE], &ChangedPosition::at(commits[0]), 10).expect("after deleted");
     assert!(after_deleted.complete);
     assert_eq!(after_deleted.ids, vec!["e2", "e3", "e4"]);
 
@@ -581,9 +587,9 @@ fn two_part_feed_pruning_exact_watermarks_and_maintains_flag() {
 
     // Verify replacement sets `feed_deleted_through` so pre-replacement positions return `complete: false`.
     let receipt = store.clear(&[], &[]).expect("clear");
-    let pre_replace = store.changed_since(&["Note"], &ChangedPosition::at(commits[3]), 10).expect("pre-replace");
+    let pre_replace = store.changed_since(&[TYPE_NOTE], &ChangedPosition::at(commits[3]), 10).expect("pre-replace");
     assert!(!pre_replace.complete);
-    let post_replace = store.changed_since(&["Note"], &ChangedPosition::at(receipt.seq), 10).expect("post-replace");
+    let post_replace = store.changed_since(&[TYPE_NOTE], &ChangedPosition::at(receipt.seq), 10).expect("post-replace");
     assert!(post_replace.complete && post_replace.ids.is_empty());
 
     store.close();

@@ -1655,8 +1655,18 @@ fn stage1c2_commit_log_prev_seq_chain_trash_flags_preservation_and_unlink_archiv
         ])
         .unwrap()
         .commit_seq;
-    // Pure counter commit between data commits must be skipped cleanly without breaking chain!
+    // Standalone counter commit bumps `meta["commit_seq"]` (emitting an empty delta summary),
+    // and a raw non-`commit_seq` non-entity/non-adj commit (`"blobs"`) is skipped cleanly without breaking chain!
     eng_j.next_counter("seq_counter").unwrap();
+    let c_counter = eng_j.with_read_pinned(|ro, _| read_commit_seq(ro, &eng_j.dbs())).unwrap();
+    assert!(c_counter > c1);
+    {
+        let mut w = store_j.begin_write().unwrap();
+        let blobs_db = w.open_subdb("blobs", DbFlags::DEFAULT).unwrap();
+        w.put(blobs_db, b"housekeeping", b"noop").unwrap();
+        w.del(blobs_db, b"housekeeping").unwrap();
+        w.commit().unwrap();
+    }
     let c2 = eng_j
         .execute_batch(&[WireOp::Patch {
             target: EntityTarget::ExternalId("j1".into()),
@@ -1682,22 +1692,25 @@ fn stage1c2_commit_log_prev_seq_chain_trash_flags_preservation_and_unlink_archiv
     let (_, _, got_tip, summaries_opt) = eng_j.read_cross_proc_catchup_snapshot(base_seq).unwrap();
     assert_eq!(got_tip, c_restore);
     let summaries = summaries_opt.expect("journal-derived summaries must succeed");
-    assert_eq!(summaries.len(), 5);
+    assert_eq!(summaries.len(), 6);
     assert_eq!(summaries[0].seq, c1);
     assert_eq!(summaries[0].prev_seq, base_seq);
     assert_eq!(summaries[0].touched_types, vec![doc_tid]);
     assert_eq!(summaries[0].touched_entities.as_ref().map(Vec::len), Some(2));
-    assert_eq!(summaries[1].seq, c2);
+    assert_eq!(summaries[1].seq, c_counter);
     assert_eq!(summaries[1].prev_seq, c1);
-    assert_eq!(summaries[1].touched_types, vec![doc_tid], "Patch must resolve TypeId via entity header");
-    assert_eq!(summaries[1].touched_entities.as_ref().map(Vec::len), Some(1));
-    assert_eq!(summaries[2].seq, c3);
-    assert_eq!(summaries[2].prev_seq, c2);
-    assert_eq!(summaries[2].touched_rel_kinds, vec![rel_kid]);
-    assert_eq!(summaries[3].seq, c_trash);
-    assert_eq!(summaries[3].touched_types, vec![doc_tid]);
-    assert_eq!(summaries[4].seq, c_restore);
+    assert!(summaries[1].touched_types.is_empty());
+    assert_eq!(summaries[2].seq, c2);
+    assert_eq!(summaries[2].prev_seq, c_counter);
+    assert_eq!(summaries[2].touched_types, vec![doc_tid], "Patch must resolve TypeId via entity header");
+    assert_eq!(summaries[2].touched_entities.as_ref().map(Vec::len), Some(1));
+    assert_eq!(summaries[3].seq, c3);
+    assert_eq!(summaries[3].prev_seq, c2);
+    assert_eq!(summaries[3].touched_rel_kinds, vec![rel_kid]);
+    assert_eq!(summaries[4].seq, c_trash);
     assert_eq!(summaries[4].touched_types, vec![doc_tid]);
+    assert_eq!(summaries[5].seq, c_restore);
+    assert_eq!(summaries[5].touched_types, vec![doc_tid]);
     // `read_commit_summaries_since` returns the exact same summaries.
     assert_eq!(eng_j.read_commit_summaries_since(base_seq).unwrap(), Some(summaries));
 
@@ -3131,4 +3144,480 @@ fn stage3a_partial_write_blob_skip_multi_op_deltas_hooks_and_index_guards() {
     }])
     .unwrap();
     assert!(blob_gets.load(Ordering::Relaxed) >= 1, "exact 4096 B forced-spill blob must be loaded, not skipped");
+
+    // 6. `rename_type(..., true)` skips untouched > 4 KiB blobs on non-`store_ext_id`/non-ref fields
+    //    while loading blobs when required by `Value { store_ext_id: true, fields, include, preview_field }`,
+    //    `Order { store_ext_id: true }`, `List<Ref>`, or forced-spilled `<= 4096 B` blobs!
+    let created_auto = eng
+        .execute_batch(&[WireOp::Create {
+            type_name: "Rec".into(),
+            external_id: None,
+            fields: vec![
+                ("counter".into(), CanonicalValue::Int(9)),
+                ("blob".into(), CanonicalValue::String("B".repeat(12_000))),
+            ],
+        }])
+        .unwrap()
+        .created_ids;
+    assert_eq!(created_auto.len(), 1);
+    let old_auto_id = &created_auto[0];
+    let suffix = old_auto_id.strip_prefix("Rec-").expect("Rec- prefix");
+    blob_gets.store(0, Ordering::Relaxed);
+    eng.rename_type("Rec", "RecRenamed", true).unwrap();
+    assert_eq!(
+        blob_gets.load(Ordering::Relaxed),
+        0,
+        "rename_type(..., true) must skip untouched >4 KiB blobs on non-store_ext_id fields even when sibling Other.blob shares FieldId"
+    );
+    let renamed_row = eng.get_row(&format!("RecRenamed-{suffix}")).unwrap().expect("renamed row");
+    assert_eq!(renamed_row.fields.get("blob"), Some(&CanonicalValue::String("B".repeat(12_000))));
+
+    // Expand `RecRenamed`'s `iv` index to include `inc_blob` (`preview_field: ("inc_blob", 32)`) so
+    // every `unskippable` arm (`fields`, `include`, `Order`, `List<Ref>`, and `== 4096 B`) is verified
+    // on auto-ID rows!
+    let mut schema = schema;
+    let mut rec_ty = schema.types.remove("Rec").unwrap();
+    rec_ty.fields.insert("inc_blob".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: false });
+    rec_ty.indexes.insert(
+        "iv".into(),
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["idx_val".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec!["inc_blob".into()],
+                preview_field: Some(("inc_blob".into(), 32)),
+            },
+        },
+    );
+    schema.types.insert("RecRenamed".into(), rec_ty);
+    eng.set_schema(&schema).unwrap();
+
+    // Helper: create one auto-ID row on `cur_name`, run `rename_type(cur_name, next_name, true)`,
+    // assert `blob_gets >= 1` for that row, and destroy it so each subsequent sub-case isolates its own field!
+    let mut cur_type = "RecRenamed".to_owned();
+    let many_refs = CanonicalValue::Array((0..900).map(|_| CanonicalValue::String("o1".into())).collect());
+    let cases: [(&str, Vec<(&str, CanonicalValue)>); 5] = [
+        ("RecVal", vec![("counter", CanonicalValue::Int(1)), ("idx_val", CanonicalValue::String("V".repeat(10_000)))]),
+        (
+            "RecInc",
+            vec![
+                ("counter", CanonicalValue::Int(1)),
+                ("idx_val", CanonicalValue::String("k".into())),
+                ("inc_blob", CanonicalValue::String("I".repeat(10_000))),
+            ],
+        ),
+        ("RecOrd", vec![("counter", CanonicalValue::Int(1)), ("idx_ord", CanonicalValue::String("O".repeat(10_000)))]),
+        ("RecRefs", vec![("counter", CanonicalValue::Int(1)), ("refs", many_refs)]),
+        (
+            "Rec4096",
+            vec![
+                ("counter", CanonicalValue::Int(1)),
+                ("blob", CanonicalValue::String("S".repeat(4091))),
+                ("p1", CanonicalValue::String("P".repeat(3800))),
+                ("p2", CanonicalValue::String("P".repeat(3800))),
+                ("p3", CanonicalValue::String("P".repeat(3800))),
+                ("p4", CanonicalValue::String("P".repeat(3800))),
+            ],
+        ),
+    ];
+    // Destroy the earlier `RecRenamed-<suffix>` row first so each case measures purely its own auto-ID row.
+    eng.execute_batch(&[WireOp::Destroy { target: EntityTarget::ExternalId(format!("RecRenamed-{suffix}")) }]).unwrap();
+    for (next_type, fields) in cases {
+        let created = eng
+            .execute_batch(&[WireOp::Create {
+                type_name: cur_type.clone(),
+                external_id: None,
+                fields: fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+            }])
+            .unwrap()
+            .created_ids;
+        let auto_suffix = created[0].strip_prefix(&format!("{cur_type}-")).unwrap().to_owned();
+        blob_gets.store(0, Ordering::Relaxed);
+        eng.rename_type(&cur_type, next_type, true).unwrap();
+        assert!(
+            blob_gets.load(Ordering::Relaxed) >= 1,
+            "rename_type({cur_type} -> {next_type}, true) must load unskippable/ref/<=4096B blob"
+        );
+        eng.execute_batch(&[WireOp::Destroy {
+            target: EntityTarget::ExternalId(format!("{next_type}-{auto_suffix}")),
+        }])
+        .unwrap();
+        cur_type = next_type.to_owned();
+    }
+}
+
+#[test]
+fn m1_primary_integrity_checks_adj_empty_values_and_embeddings_and_destroy_purges_embeddings() {
+    use crate::{RawIndex, RawIndexKind, RawRelation};
+
+    let store = SimKvStore::new(SimKvConfig::default());
+    // Open WITHOUT VectorProjection (`NoopProjectionSink`) to prove `WireOp::Destroy` directly
+    // cleans `dbs.embeddings` even if a vector projection is degraded/failed/unregistered!
+    let eng = Engine::open(store.clone(), SimClock::new(1_000)).unwrap();
+    eng.set_schema(&RawSchema {
+        types: BTreeMap::from([
+            (
+                "Doc".into(),
+                RawType {
+                    fields: BTreeMap::from([
+                        ("title".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false }),
+                        (
+                            "peer".into(),
+                            RawField {
+                                kind: RawFieldKind::Ref {
+                                    to: vec!["Doc".into()],
+                                    on_delete: OnDeletePolicy::AllowDangling,
+                                },
+                                optional: true,
+                                nullable: false,
+                            },
+                        ),
+                    ]),
+                    indexes: BTreeMap::from([(
+                        "vec_idx".into(),
+                        RawIndex {
+                            kind: RawIndexKind::Vector {
+                                fields: vec!["title".into()],
+                                dims: 2,
+                                quantization: "f32".into(),
+                            },
+                        },
+                    )]),
+                    ..Default::default()
+                },
+            ),
+            (
+                "Other".into(),
+                RawType {
+                    fields: BTreeMap::from([(
+                        "v".into(),
+                        RawField { kind: RawFieldKind::String, optional: false, nullable: false },
+                    )]),
+                    ..Default::default()
+                },
+            ),
+        ]),
+        relations: BTreeMap::from([(
+            "Rel".into(),
+            RawRelation {
+                cardinality: Cardinality::ManyToMany,
+                acyclic: false,
+                weighted: false,
+                endpoints: vec![],
+                declared_by: None,
+            },
+        )]),
+    })
+    .unwrap();
+
+    eng.execute_batch(&[
+        WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some("d1".into()),
+            fields: vec![("title".into(), CanonicalValue::String("one".into()))],
+        },
+        WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some("d2".into()),
+            fields: vec![
+                ("title".into(), CanonicalValue::String("two".into())),
+                ("peer".into(), CanonicalValue::String("d1".into())),
+            ],
+        },
+        WireOp::Create {
+            type_name: "Other".into(),
+            external_id: Some("o1".into()),
+            fields: vec![("v".into(), CanonicalValue::String("other".into()))],
+        },
+        WireOp::Link {
+            source: EntityTarget::ExternalId("d1".into()),
+            rel_kind: "Rel".into(),
+            target: EntityTarget::ExternalId("d2".into()),
+            weight: None,
+            info: None,
+        },
+    ])
+    .unwrap();
+
+    let d1_ek = eng.get_row("d1").unwrap().unwrap().key;
+    let d2_ek = eng.get_row("d2").unwrap().unwrap().key;
+    let o1_ek = eng.get_row("o1").unwrap().unwrap().key;
+    let sc = eng.schema();
+    let idx_id = sc.indexes[0].id;
+    let doc_tid = sc.type_by_name("Doc").unwrap().id;
+    let peer_fid = sc.type_by_name("Doc").unwrap().field_by_name("peer").unwrap().id;
+    let rel_id = sc.relation_by_name("Rel").unwrap().id;
+
+    let make_emb_payload = |gen_id: u64, dims: u32, vals: &[f32]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + vals.len() * 4);
+        out.extend_from_slice(&gen_id.to_le_bytes());
+        out.extend_from_slice(&dims.to_le_bytes());
+        for &f in vals {
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+        out
+    };
+    let make_emb_key = |iid: u32, ek: EntityKey, chunk: u32| -> [u8; 16] {
+        let mut k = [0u8; 16];
+        k[0..4].copy_from_slice(&iid.to_be_bytes());
+        k[4..12].copy_from_slice(&ek.to_be_bytes());
+        k[12..16].copy_from_slice(&chunk.to_be_bytes());
+        k
+    };
+
+    // Seed valid primary embeddings on `d1` AND `d2`, then `Destroy("d1")` and verify `d1`'s
+    // embeddings are purged while `d2`'s valid embedding passes `check_primary_integrity` cleanly!
+    eng.run_maintenance_write(|txn, _sc, dbs| {
+        txn.put(dbs.embeddings, &make_emb_key(idx_id.0, d1_ek, 0), &make_emb_payload(1, 2, &[1.0, 0.0]))?;
+        txn.put(dbs.embeddings, &make_emb_key(idx_id.0, d1_ek, 1), &make_emb_payload(2, 2, &[0.0, 1.0]))?;
+        txn.put(dbs.embeddings, &make_emb_key(idx_id.0, d2_ek, 0), &make_emb_payload(1, 2, &[0.6, 0.8]))?;
+        Ok(())
+    })
+    .unwrap();
+    eng.execute_batch(&[WireOp::Destroy { target: EntityTarget::ExternalId("d1".into()) }]).unwrap();
+    let clean_after_destroy = eng.with_read_pinned(|ro, sc| check_primary_integrity(ro, sc, &eng.dbs(), 32)).unwrap();
+    assert!(
+        clean_after_destroy.is_empty(),
+        "Destroy must purge d1 dbs.embeddings while valid d2 embedding passes cleanly: {clean_after_destroy:?}"
+    );
+
+    // Re-create `d1` + link + ref so we can corrupt non-empty values on `TAG_ADJ_BY_KIND`, `TAG_REF_IN`,
+    // and `TAG_TYPE_LIVE` plus corrupt/orphan `dbs.embeddings` rows!
+    eng.execute_batch(&[
+        WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some("d1".into()),
+            fields: vec![("title".into(), CanonicalValue::String("one-again".into()))],
+        },
+        WireOp::Patch {
+            target: EntityTarget::ExternalId("d2".into()),
+            fields: vec![("peer".into(), CanonicalValue::String("d1".into()))],
+        },
+        WireOp::Link {
+            source: EntityTarget::ExternalId("d1".into()),
+            rel_kind: "Rel".into(),
+            target: EntityTarget::ExternalId("d2".into()),
+            weight: None,
+            info: None,
+        },
+    ])
+    .unwrap();
+    let d1_new_ek = eng.get_row("d1").unwrap().unwrap().key;
+    let rel_rk = eng.relations_out("d1", None).unwrap()[0].key;
+
+    // 1. Test `payload_ok` sub-conditions individually on `d2` before adding other corruptions:
+    //    - wrong byte length (16 B instead of 20 B)
+    //    - wrong `dims` header (20 B with `dims = 99 != 2`, finite floats)
+    //    - non-finite float (`dims = 2`, 20 B, `NAN`)
+    for bad_payload in
+        [make_emb_payload(1, 2, &[1.0]), make_emb_payload(1, 99, &[1.0, 0.0]), make_emb_payload(1, 2, &[f32::NAN, 0.0])]
+    {
+        eng.run_maintenance_write(|txn, _sc, dbs| {
+            txn.put(dbs.embeddings, &make_emb_key(idx_id.0, d2_ek, 0), &bad_payload)?;
+            Ok(())
+        })
+        .unwrap();
+        let bad_rep = eng.with_read_pinned(|ro, sc| check_primary_integrity(ro, sc, &eng.dbs(), 32)).unwrap();
+        assert_eq!(bad_rep.len(), 1, "each corrupt payload shape must report 1 mismatch: {bad_rep:?}");
+        assert!(bad_rep[0].contains("corrupt payload"), "got {bad_rep:?}");
+    }
+
+    eng.run_maintenance_write(|txn, _sc, dbs| {
+        // Non-empty values on empty-valued `dbs.adj` entries:
+        txn.put(dbs.adj, &adj_by_kind_key(rel_id, rel_rk), b"bad")?;
+        txn.put(dbs.adj, &ref_in_key(d1_new_ek, d2_ek, peer_fid), b"bad")?;
+        txn.put(dbs.adj, &ops::type_membership_key(doc_tid, d2_ek, false), b"bad")?;
+        // Corrupt & orphan `dbs.embeddings` rows:
+        txn.put(dbs.embeddings, &[0xAA, 0xBB], b"x")?;
+        txn.put(dbs.embeddings, &make_emb_key(999, d2_ek, 0), &make_emb_payload(1, 2, &[1.0, 0.0]))?;
+        txn.put(dbs.embeddings, &make_emb_key(idx_id.0, EntityKey(88_888), 0), &make_emb_payload(1, 2, &[1.0, 0.0]))?;
+        txn.put(dbs.embeddings, &make_emb_key(idx_id.0, o1_ek, 0), &make_emb_payload(1, 2, &[1.0, 0.0]))?;
+        txn.put(dbs.embeddings, &make_emb_key(idx_id.0, d2_ek, 0), &make_emb_payload(1, 2, &[f32::NAN, 0.0]))?;
+        Ok(())
+    })
+    .unwrap();
+
+    let mismatches = eng.with_read_pinned(|ro, sc| check_primary_integrity(ro, sc, &eng.dbs(), 32)).unwrap();
+    assert!(mismatches.iter().any(|m| m.contains("corrupt adj_by_kind")), "got {mismatches:?}");
+    assert!(mismatches.iter().any(|m| m.contains("corrupt ref_in")), "got {mismatches:?}");
+    assert!(mismatches.iter().any(|m| m.contains("corrupt type_list")), "got {mismatches:?}");
+    assert!(mismatches.iter().any(|m| m.contains("primary(embeddings): invalid key len")), "got {mismatches:?}");
+    assert!(mismatches.iter().any(|m| m.contains("unknown/non-vector index")), "got {mismatches:?}");
+    assert!(mismatches.iter().any(|m| m.contains("missing entity")), "got {mismatches:?}");
+    assert!(mismatches.iter().any(|m| m.contains("wrong entity type")), "got {mismatches:?}");
+    assert!(mismatches.iter().any(|m| m.contains("corrupt payload")), "got {mismatches:?}");
+
+    // Also exercise `max_mismatches` exact cap inside the `dbs.embeddings` scan (`mismatches.len() == max_mismatches`).
+    let capped = eng.with_read_pinned(|ro, sc| check_primary_integrity(ro, sc, &eng.dbs(), 5)).unwrap();
+    assert_eq!(capped.len(), 5);
+}
+
+#[test]
+fn stage_c_restore_loaded_dangling_ref_and_auto_id_hwm_unit_tests() {
+    use crate::LoadedEntitySpec;
+
+    let store = SimKvStore::new(SimKvConfig::default());
+    let eng = Engine::open(store, SimClock::new(1_000)).unwrap();
+
+    let full_raw = RawSchema {
+        types: BTreeMap::from([
+            (
+                "Active".into(),
+                RawType {
+                    fields: BTreeMap::from([
+                        (
+                            "restrict_ref".into(),
+                            RawField {
+                                kind: RawFieldKind::Ref {
+                                    to: vec!["Active".into()],
+                                    on_delete: OnDeletePolicy::Restrict,
+                                },
+                                optional: true,
+                                nullable: false,
+                            },
+                        ),
+                        (
+                            "restrict_list".into(),
+                            RawField {
+                                kind: RawFieldKind::List {
+                                    of: Box::new(RawFieldKind::Ref {
+                                        to: vec!["Active".into()],
+                                        on_delete: OnDeletePolicy::Restrict,
+                                    }),
+                                },
+                                optional: true,
+                                nullable: false,
+                            },
+                        ),
+                        (
+                            "allow_list".into(),
+                            RawField {
+                                kind: RawFieldKind::List {
+                                    of: Box::new(RawFieldKind::Ref {
+                                        to: vec!["Active".into()],
+                                        on_delete: OnDeletePolicy::AllowDangling,
+                                    }),
+                                },
+                                optional: true,
+                                nullable: false,
+                            },
+                        ),
+                        (
+                            "arch_restrict_ref".into(),
+                            RawField {
+                                kind: RawFieldKind::Ref {
+                                    to: vec!["Active".into()],
+                                    on_delete: OnDeletePolicy::Restrict,
+                                },
+                                optional: true,
+                                nullable: false,
+                            },
+                        ),
+                    ]),
+                    ..Default::default()
+                },
+            ),
+            (
+                "ArchType".into(),
+                RawType {
+                    fields: BTreeMap::from([(
+                        "restrict_ref".into(),
+                        RawField {
+                            kind: RawFieldKind::Ref { to: vec!["Active".into()], on_delete: OnDeletePolicy::Restrict },
+                            optional: true,
+                            nullable: false,
+                        },
+                    )]),
+                    ..Default::default()
+                },
+            ),
+        ]),
+        relations: BTreeMap::new(),
+    };
+    let mut active_raw = full_raw.clone();
+    active_raw.types.remove("ArchType");
+    active_raw.types.get_mut("Active").unwrap().fields.remove("arch_restrict_ref");
+
+    let (compiled, diff) =
+        CompiledSchema::compile_loaded_dump(&active_raw, &full_raw, &["ArchType".into()], &BTreeMap::new(), &[])
+            .unwrap();
+    eng.install_loaded_schema(compiled, &diff).unwrap();
+
+    // 1. Active `Restrict` `Ref` and `List<Ref>` MUST reject `DanglingRef`:
+    let bad_single = [LoadedEntitySpec {
+        key: EntityKey(1),
+        id: "a1".into(),
+        type_name: "Active".into(),
+        fields: vec![("restrict_ref".into(), CanonicalValue::DanglingRef("gone".into()))],
+        extra: BTreeMap::new(),
+        trashed: false,
+        created_at_ms: 10,
+        updated_at_ms: 10,
+        trashed_at_ms: 0,
+    }];
+    assert_eq!(
+        eng.restore_loaded_entities_with_options(&bad_single, 1, true).unwrap_err().code,
+        ErrorCode::ValidationFailed
+    );
+
+    let bad_list = [LoadedEntitySpec {
+        key: EntityKey(1),
+        id: "a1".into(),
+        type_name: "Active".into(),
+        fields: vec![("restrict_list".into(), CanonicalValue::Array(vec![CanonicalValue::DanglingRef("gone".into())]))],
+        extra: BTreeMap::new(),
+        trashed: false,
+        created_at_ms: 10,
+        updated_at_ms: 10,
+        trashed_at_ms: 0,
+    }];
+    assert_eq!(
+        eng.restore_loaded_entities_with_options(&bad_list, 1, true).unwrap_err().code,
+        ErrorCode::ValidationFailed
+    );
+
+    // 2. Archived type (`tdef.archived`), archived field (`fdef.archived`), and active `AllowDangling List<Ref>`
+    //    MUST permit `DanglingRef`:
+    let valid_entities = [
+        LoadedEntitySpec {
+            key: EntityKey(1),
+            id: "a1".into(),
+            type_name: "Active".into(),
+            fields: vec![
+                ("allow_list".into(), CanonicalValue::Array(vec![CanonicalValue::DanglingRef("gone-1".into())])),
+                ("arch_restrict_ref".into(), CanonicalValue::DanglingRef("gone-2".into())),
+            ],
+            extra: BTreeMap::new(),
+            trashed: false,
+            created_at_ms: 10,
+            updated_at_ms: 10,
+            trashed_at_ms: 0,
+        },
+        LoadedEntitySpec {
+            key: EntityKey(2),
+            id: "arch-1".into(),
+            type_name: "ArchType".into(),
+            fields: vec![("restrict_ref".into(), CanonicalValue::DanglingRef("gone-3".into()))],
+            extra: BTreeMap::new(),
+            trashed: true,
+            created_at_ms: 10,
+            updated_at_ms: 20,
+            trashed_at_ms: 30,
+        },
+    ];
+    eng.restore_loaded_entities_with_options(&valid_entities, 2, true).unwrap();
+
+    // 3. `restore_loaded_auto_id_hwms` & `read_auto_id_hwms_in_txn` (`empty`, `UnknownType`, `cur.max(hwm)`):
+    eng.restore_loaded_auto_id_hwms(&BTreeMap::new()).unwrap();
+    assert_eq!(
+        eng.restore_loaded_auto_id_hwms(&BTreeMap::from([("NoSuch".into(), 5)])).unwrap_err().code,
+        ErrorCode::UnknownType
+    );
+    eng.restore_loaded_auto_id_hwms(&BTreeMap::from([("Active".into(), 10), ("ArchType".into(), 7)])).unwrap();
+    // Lower HWM (`Active: 3`) must NOT regress existing `10`:
+    eng.restore_loaded_auto_id_hwms(&BTreeMap::from([("Active".into(), 3)])).unwrap();
+    let hwms = eng.with_read_pinned(|ro, sc| read_auto_id_hwms_in_txn(ro, sc, &eng.dbs())).unwrap();
+    assert_eq!(hwms.get("Active"), Some(&10));
+    assert_eq!(hwms.get("ArchType"), Some(&7));
 }

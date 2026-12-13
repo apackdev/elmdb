@@ -29,7 +29,8 @@ pub const fn pack_sim_seq(epoch: u32, place: u32) -> u64 {
 #[inline]
 #[must_use]
 const fn unpack_sim_seq(seq: u64) -> (u32, u32) {
-    ((seq >> 32) as u32, seq as u32)
+    let b = seq.to_be_bytes();
+    (u32::from_be_bytes([b[0], b[1], b[2], b[3]]), u32::from_be_bytes([b[4], b[5], b[6], b[7]]))
 }
 
 /// Configuration for `SimKvStore` limits.
@@ -114,12 +115,6 @@ struct SimCommitWriteLog {
     catalog_changed: BTreeSet<String>,
     broad_trees: BTreeSet<String>,
     point_keys: Vec<(String, SimKey)>,
-}
-
-impl SimCommitWriteLog {
-    fn empty() -> Self {
-        Self { txnid: 0, catalog_changed: BTreeSet::new(), broad_trees: BTreeSet::new(), point_keys: Vec::new() }
-    }
 }
 
 #[derive(Debug, Default)]
@@ -214,7 +209,7 @@ impl KvSnapshot {
             pending_maintains: false,
             pending_broad_change: false,
             pending_point_keys: Vec::new(),
-            pending_write_log: SimCommitWriteLog::empty(),
+            pending_write_log: SimCommitWriteLog::default(),
         }
     }
 
@@ -1007,7 +1002,7 @@ impl SimRwTxn {
         rebased.pending_maintains = false;
         rebased.pending_broad_change = false;
         rebased.pending_point_keys.clear();
-        rebased.pending_write_log = SimCommitWriteLog::empty();
+        rebased.pending_write_log = SimCommitWriteLog::default();
         self.stack = vec![rebased; depth];
         self.reads_from = new_reads_from;
         self.pending_commit_seq = Some(next_seq);
@@ -1433,7 +1428,7 @@ impl KvStore for SimKvStore {
         let snap_gen = inner.min_live_snap_gen;
         let mut snap = (*inner.mem_snap).clone();
         snap.dirty = false;
-        snap.pending_write_log = SimCommitWriteLog::empty();
+        snap.pending_write_log = SimCommitWriteLog::default();
         drop(inner);
         Ok(SimRwTxn {
             inner: Arc::clone(&self.inner),
@@ -1458,7 +1453,7 @@ impl KvStore for SimKvStore {
         let snap_gen = inner.min_live_snap_gen;
         let mut snap = (*inner.mem_snap).clone();
         snap.dirty = false;
-        snap.pending_write_log = SimCommitWriteLog::empty();
+        snap.pending_write_log = SimCommitWriteLog::default();
         drop(inner);
         Ok(SimRwTxn {
             inner: Arc::clone(&self.inner),
@@ -2059,9 +2054,18 @@ mod tests {
         store.sync_seq(c1).unwrap();
 
         let ro = store.begin_read().unwrap();
+        assert!(store.is_foreign_non_empty(&ro), "non-empty SimKvStore must report is_foreign_non_empty == true");
+        {
+            let empty_store = SimKvStore::new(SimKvConfig::default());
+            let empty_ro = empty_store.begin_read().unwrap();
+            assert!(!empty_store.is_foreign_non_empty(&empty_ro));
+        }
+        assert_eq!(unpack_sim_seq(pack_sim_seq(7, 42)), (7, 42));
         assert_eq!(ro.count_in(h0, Bound::Included(b"a"), Bound::Excluded(b"c")).unwrap(), Some(2));
         assert_eq!(ro.count_in(h0, Bound::Included(b"c"), Bound::Excluded(b"a")).unwrap(), Some(0));
+        assert_eq!(ro.rank(h0, b"a").unwrap(), Some(0));
         assert_eq!(ro.rank(h0, b"b").unwrap(), Some(1));
+        assert_eq!(ro.rank(h0, b"c").unwrap(), Some(2));
         assert_eq!(ro.select(h0, 1).unwrap(), Some(Some((Cow::Borrowed(&b"b"[..]), Cow::Borrowed(&b"2"[..])))));
         assert_eq!(ro.select(h0, 99).unwrap(), Some(None));
         assert_eq!(
@@ -2152,9 +2156,15 @@ mod tests {
         assert_eq!(lazy_excl_hit.count_in(h0, Bound::Excluded(b"a"), Bound::Excluded(b"c")).unwrap(), Some(1));
         // `rank` on `SimRwTxn` (#373) records full-tree read (#240).
         assert_eq!(lazy_full_tree.rank(h0, b"a").unwrap(), Some(0));
+        assert_eq!(lazy_full_tree.rank(h0, b"b").unwrap(), Some(1));
+        assert_eq!(lazy_full_tree.rank(h0, b"c").unwrap(), Some(2));
         assert_eq!(
             lazy_full_tree.select(h0, 0).unwrap(),
             Some(Some((Cow::Borrowed(&b"a"[..]), Cow::Borrowed(&b"1"[..]))))
+        );
+        assert_eq!(
+            lazy_full_tree.select(h0, 1).unwrap(),
+            Some(Some((Cow::Borrowed(&b"b"[..]), Cow::Borrowed(&b"2"[..]))))
         );
         assert_eq!(
             lazy_full_tree.scan_range_bounded(h0, Bound::Included(b"a"), Bound::Excluded(b"b"), false, 5).unwrap(),
@@ -2196,13 +2206,25 @@ mod tests {
 
             let bytes_before = store.inner.lock().mem_snap.approx_bytes;
             let mut w_dr2 = store.begin_write().unwrap();
+            assert!(matches!(w_dr2.commit_savepoint(1), Err(StorageError::SavepointMismatch { .. })));
+            let sp_outer = w_dr2.begin_savepoint().unwrap();
+            let sp_inner = w_dr2.begin_savepoint().unwrap();
             let removed = w_dr2.delete_range(h_tmp, Bound::Included(b"k1"), Bound::Excluded(b"k3")).unwrap();
             assert_eq!(removed, 2, "delete_range [k1, k3) must remove k1 and k2");
             assert_eq!(w_dr2.get(h_tmp, b"k1").unwrap(), None);
             assert_eq!(w_dr2.get(h_tmp, b"k2").unwrap(), None);
             assert!(w_dr2.get(h_tmp, b"k3").unwrap().is_some());
+            assert!(matches!(w_dr2.commit_savepoint(sp_outer), Err(StorageError::SavepointMismatch { .. })));
+            w_dr2.commit_savepoint(sp_inner).unwrap();
+            assert_eq!(w_dr2.savepoint_depth(), 1);
+            w_dr2.commit_savepoint(sp_outer).unwrap();
+            assert_eq!(w_dr2.savepoint_depth(), 0);
             let _ = w_dr2.commit().unwrap();
-            assert!(store.inner.lock().mem_snap.approx_bytes < bytes_before, "delete_range must reclaim approx_bytes");
+            assert_eq!(
+                bytes_before - store.inner.lock().mem_snap.approx_bytes,
+                2 * (2 + 256),
+                "delete_range must reclaim exact key+value approx_bytes"
+            );
 
             assert!(matches!(lazy_on_tmp.ensure_write_upgraded(), Err(StorageError::WriteConflict(_))));
             lazy_on_tmp.abort();

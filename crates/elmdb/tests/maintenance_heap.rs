@@ -190,10 +190,10 @@ fn maintenance_heap_bounds() {
     drop(weighted);
 
     let ranked_fixtures = [Fixture::ranked_graph(5_000, 5), Fixture::ranked_graph(10_000, 5)];
-    ranked_fixtures[0].assert_graph_read("ranked");
     measure_growth_on("ranked", 16, [5_000, 10_000], &ranked_fixtures, |fixture| {
         black_box(fixture.db.execute_query_spec(&fixture.graph_read("ranked"), ExecBudgets::default()).unwrap());
     });
+    ranked_fixtures[0].assert_graph_read("ranked");
     drop(ranked_fixtures);
 
     // An open database must not retain heap proportional to entity or edge count (CommitRing is bounded).

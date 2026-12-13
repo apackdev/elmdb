@@ -1392,16 +1392,28 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
               }
             };
             const runStart = slowWatch !== undefined ? readMonotonic() : null;
-            const receipt = db.readTrackedWatch(entry.watchId, () => {
-              const value = read();
-              if (isThenable(value)) {
-                throw new EarsError(
-                  'ASYNC_CALLBACK_FORBIDDEN',
-                  'watch(read, heard) read callback must be synchronous and must not return a Promise or thenable',
-                );
+            let receipt: { value: unknown; readSeq: number };
+            for (let attempt = 0; ; attempt++) {
+              try {
+                receipt = db.readTrackedWatch(entry.watchId, () => {
+                  const value = read();
+                  if (isThenable(value)) {
+                    throw new EarsError(
+                      'ASYNC_CALLBACK_FORBIDDEN',
+                      'watch(read, heard) read callback must be synchronous and must not return a Promise or thenable',
+                    );
+                  }
+                  return value;
+                });
+                break;
+              } catch (readError) {
+                const mapped = toEarsError(readError);
+                if (mapped.code === 'SNAPSHOT_EXPIRED' && attempt < 4 && !entry.stopped && !closureWatchesClosed) {
+                  continue;
+                }
+                throw readError;
               }
-              return value;
-            });
+            }
             const commit = receipt.readSeq;
             entry.hasTracked = true;
             entry.lastCommit = commit;
@@ -1421,8 +1433,10 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
             }
             heard(receipt.value as T, commit);
           } catch (error) {
-            entry.dirty = false;
             const earsErr = toEarsError(error);
+            if (earsErr.code !== 'SNAPSHOT_EXPIRED') {
+              entry.dirty = false;
+            }
             if (isFatalHandleError(earsErr.code)) {
               entry.stopped = true;
               entry.timer.dispose();

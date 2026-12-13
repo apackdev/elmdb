@@ -47,6 +47,38 @@ elmdb_storage::locks::sync::thread_local! {
     /// `with_read()` fails fast with `InvalidArgument` instead of deadlocking or reading stale state.
     static ACTIVE_ACTOR_WRITES: std::cell::RefCell<HashMap<LockScopeId, Vec<Arc<Queue<WriteCmd>>>>> =
         std::cell::RefCell::new(HashMap::new());
+    #[allow(clippy::missing_const_for_thread_local)]
+    static CACHED_THREAD_ID: std::cell::Cell<Option<std::thread::ThreadId>> = std::cell::Cell::new(None);
+}
+
+/// Returns the current thread's `ThreadId` without panicking if invoked while TLS is tearing down
+/// during process/thread exit (`C3`).
+#[cfg(not(any(loom, shuttle)))]
+#[inline]
+pub(super) fn try_current_thread_id() -> Option<std::thread::ThreadId> {
+    CACHED_THREAD_ID
+        .try_with(|cell| match cell.get() {
+            Some(id) => id,
+            None => {
+                let id = std::thread::current().id();
+                cell.set(Some(id));
+                id
+            }
+        })
+        .ok()
+}
+
+#[cfg(any(loom, shuttle))]
+#[inline]
+pub(super) fn try_current_thread_id() -> Option<std::thread::ThreadId> {
+    Some(CACHED_THREAD_ID.with(|cell| match cell.get() {
+        Some(id) => id,
+        None => {
+            let id = std::thread::current().id();
+            cell.set(Some(id));
+            id
+        }
+    }))
 }
 
 #[cfg(not(any(loom, shuttle)))]

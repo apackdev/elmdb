@@ -470,8 +470,7 @@ impl KvRead for HardwoodActorReadTxn {
 pub struct HardwoodActorWriteTxn {
     pub(super) unit_queue: Arc<Queue<WriteCmd>>,
     pub(super) lock_scope: LockScopeId,
-    pub(super) reads_from: u64,
-    pub(super) commit_seq: Option<u64>,
+    pub(super) phase: elmdb_storage::UnitPhase,
     pub(super) savepoint_depth: u32,
     pub(super) finished: bool,
     pub(super) _not_send: std::marker::PhantomData<*const ()>,
@@ -479,13 +478,13 @@ pub struct HardwoodActorWriteTxn {
 
 impl HardwoodActorWriteTxn {
     pub(super) fn ensure_write_upgraded_hw(&mut self) -> Result<(), HardwoodError> {
-        if self.commit_seq.is_some() {
+        if matches!(self.phase, elmdb_storage::UnitPhase::Writing { .. }) {
             return Ok(());
         }
         let (tx, rx) = oneshot();
         self.unit_queue.send(WriteCmd::EnsureWriteUpgraded { reply: tx }).map_err(|_| HardwoodError::Closed)?;
-        let cseq = rx.recv().map_err(|_| HardwoodError::Closed)??;
-        self.commit_seq = Some(cseq);
+        let (reads_from, commit_seq) = rx.recv().map_err(|_| HardwoodError::Closed)??;
+        self.phase = elmdb_storage::UnitPhase::Writing { reads_from, commit_seq };
         Ok(())
     }
 
@@ -584,11 +583,8 @@ impl HardwoodActorWriteTxn {
         }
         let (tx, rx) = oneshot();
         self.unit_queue.send(WriteCmd::Holds { seq, reply: tx }).map_err(|_| HardwoodError::Closed)?;
-        let (held, rf, cseq) = rx.recv().map_err(|_| HardwoodError::Closed)??;
-        self.reads_from = rf;
-        if cseq != 0 {
-            self.commit_seq = Some(cseq);
-        }
+        let (held, reads_from, commit_seq) = rx.recv().map_err(|_| HardwoodError::Closed)??;
+        self.phase = elmdb_storage::UnitPhase::Writing { reads_from, commit_seq };
         Ok(held)
     }
 }
@@ -713,7 +709,7 @@ impl KvRead for HardwoodActorWriteTxn {
     }
 
     fn txnid(&self) -> u64 {
-        self.commit_seq.unwrap_or(self.reads_from)
+        self.phase.effective_seq()
     }
 
     fn open_subdb_existing(&self, name: &str, flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {
@@ -803,11 +799,11 @@ impl KvWrite for HardwoodActorWriteTxn {
     }
 
     fn reads_from_seq(&self) -> Option<u64> {
-        Some(self.reads_from)
+        Some(self.phase.reads_from())
     }
 
     fn commit_seq_override(&self) -> Option<u64> {
-        self.commit_seq
+        self.phase.pending_commit_seq()
     }
 
     fn ensure_write_upgraded(&mut self) -> Result<(), StorageError> {

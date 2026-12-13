@@ -8,15 +8,10 @@ impl Database {
     pub fn changed_since(&self, types: &[&str], position: &ChangedPosition, limit: usize) -> Result<ChangedEntities> {
         let _eng = self.enter_op()?;
         if self.has_active_txn() {
-            let read_seq = ACTIVE_TXNS.with(|m| {
-                m.borrow()
-                    .get(&self.id)
-                    .map(|s| s.read_seq)
-                    .ok_or_else(|| ElmdbError::new(ErrorCode::Internal, "expected active transaction"))
-            })?;
             return self.with_active_ctx(|ctx| {
+                let upper = u64_to_seq(ctx.phase().reads_from());
                 ctx.txn()
-                    .changed_since_in_tx(types, position, u64_to_seq(read_seq), limit)
+                    .changed_since_in_tx(types, position, upper, limit)
                     .map_err(|e| ElmdbError::from(StorageError::from(e)))
             });
         }
@@ -132,27 +127,39 @@ impl Database {
     /// (`hardwood::Db::read_tracked`) on the owner thread and records its exact read ranges under
     /// `watch_id` for O(1) commit-delta filtering via [`Self::tracked_watch_changed`].
     ///
-    /// Returns `(value, read_seq)` where `read_seq` is the exact `hardwood::Seq` of the snapshot.
-    /// Rejects invocations nested inside an active write transaction or outer `read_scoped`.
+    /// Executes `f` at most once (never silently re-running an already-executed JS callback on
+    /// mid-closure snapshot expiry). Returns `(value, read_seq)` where `read_seq` is the exact
+    /// `hardwood::Seq` of the snapshot. Rejects invocations nested inside an active write
+    /// transaction or outer `read_scoped`.
     pub fn read_tracked_watch<R>(
         &self,
         watch_id: u64,
-        mut f: impl FnMut(&ReadView<'_, '_>) -> Result<R>,
+        f: impl FnOnce(&ReadView<'_, '_>) -> Result<R>,
     ) -> Result<(R, u64)> {
         let eng = self.enter_op()?;
         self.forbid_inside_txn("readTrackedWatch")?;
         self.forbid_inside_read_scope("readTrackedWatch")?;
         let _read_scope = ReadScopeGuard::enter(self.id);
         self.forbid_same_path_other_handle_read("read")?;
-        let ((value, publish_schema), snap_seq, ranges) = retry_on_snapshot_expired(|| {
-            self.store.with_read_tracked(|ro| {
-                let (schema, needs_publish) = eng.resolve_schema_for_tracked_txn(ro)?;
-                let view = ReadView { db: self, eng: &eng, txn: ReadViewTxn::Direct(ro), schema: &schema };
-                let value = f(&view)?;
-                let to_publish = needs_publish.then_some(schema);
-                Ok((value, to_publish))
-            })
-        })?;
+        let tracked_res = self.store.with_read_tracked(|ro| {
+            let (schema, needs_publish) = eng.resolve_schema_for_tracked_txn(ro)?;
+            let view = ReadView { db: self, eng: &eng, txn: ReadViewTxn::Direct(ro), schema: &schema };
+            let value = f(&view)?;
+            let to_publish = needs_publish.then_some(schema);
+            Ok::<_, ElmdbError>((value, to_publish))
+        });
+        let ((value, publish_schema), snap_seq, ranges) = match tracked_res {
+            Ok(ok) => ok,
+            Err(err) => {
+                if err.code == ErrorCode::SnapshotExpired {
+                    let mut watches = self.tracked_watches.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(existing) = watches.get_mut(&watch_id) {
+                        existing.ranges = None;
+                    }
+                }
+                return Err(err);
+            }
+        };
         if let Some(schema) = publish_schema {
             eng.publish_schema_monotonic(schema);
         }

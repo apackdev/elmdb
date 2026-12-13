@@ -330,7 +330,7 @@ pub(super) enum WriteCmd {
         reply: ReplyTx<Result<(), HardwoodError>>,
     },
     EnsureWriteUpgraded {
-        reply: ReplyTx<Result<u64, HardwoodError>>,
+        reply: ReplyTx<Result<(u64, u64), HardwoodError>>,
     },
     CheckPoison {
         reply: ReplyTx<Option<StorageError>>,
@@ -347,8 +347,7 @@ pub(super) enum WriteCmd {
 }
 
 pub(super) struct WriteStartInfo {
-    pub(super) reads_from: u64,
-    pub(super) commit_seq: Option<u64>,
+    pub(super) phase: elmdb_storage::UnitPhase,
 }
 
 pub(super) type ReplaceSourceValidator = Box<dyn FnOnce(&mut hardwood::Snap<'_>) -> Result<(), HardwoodError> + Send>;
@@ -373,10 +372,6 @@ pub(super) enum ActorCmd {
     Durable {
         seq: Seq,
         reply: ReplyTx<Result<Durability, HardwoodError>>,
-    },
-    WaitDurableAsync {
-        seq: Seq,
-        cb: DurabilityCallback,
     },
     SyncCommitted {
         reply: ReplyTx<Result<(), StorageError>>,

@@ -178,7 +178,41 @@ fn value_part_decoders_and_skip_exact_boundaries() {
 #[test]
 fn probe_range_cardinality_and_scan_string_keys_guided_boundaries() {
     use elmdb_sim::{SimKvConfig, SimKvStore};
-    use elmdb_storage::{DbFlags, KvStore, KvWrite};
+    use elmdb_storage::{DbFlags, KvRead, KvStore, KvWrite};
+
+    struct UncountedReadTxn<'a, R: KvRead>(&'a R);
+    impl<R: KvRead> KvRead for UncountedReadTxn<'_, R> {
+        type Cursor<'c>
+            = R::Cursor<'c>
+        where
+            Self: 'c;
+        fn get(
+            &self,
+            db: elmdb_storage::SubDbHandle,
+            key: &[u8],
+        ) -> std::result::Result<Option<elmdb_storage::KvBytes<'_>>, elmdb_storage::StorageError> {
+            self.0.get(db, key)
+        }
+        fn cursor(
+            &self,
+            db: elmdb_storage::SubDbHandle,
+        ) -> std::result::Result<Self::Cursor<'_>, elmdb_storage::StorageError> {
+            self.0.cursor(db)
+        }
+        fn entries(&self, db: elmdb_storage::SubDbHandle) -> std::result::Result<u64, elmdb_storage::StorageError> {
+            self.0.entries(db)
+        }
+        fn txnid(&self) -> u64 {
+            self.0.txnid()
+        }
+        fn open_subdb_existing(
+            &self,
+            name: &str,
+            flags: DbFlags,
+        ) -> std::result::Result<Option<elmdb_storage::SubDbHandle>, elmdb_storage::StorageError> {
+            self.0.open_subdb_existing(name, flags)
+        }
+    }
 
     let store = SimKvStore::new(SimKvConfig::default());
     let mut rw = store.begin_write().unwrap();
@@ -209,11 +243,21 @@ fn probe_range_cardinality_and_scan_string_keys_guided_boundaries() {
         probe_range_cardinality(&ro, db, &[TAG_MAIN, PART_STRING], &[TAG_MAIN, PART_STRING + 1], 0).unwrap(),
         (0, false)
     );
-    // `max_probe_keys = 2` on 5 distinct keys must stop early (`exact == false`, kills `+=` -> `*=`).
+    // Counted backend (`SimKvStore::count_in`) returns exact `(5, true)` in O(log N) regardless of `max_probe_keys`.
+    assert_eq!(
+        probe_range_cardinality(&ro, db, &[TAG_MAIN, PART_STRING], &[TAG_MAIN, PART_STRING + 1], 2).unwrap(),
+        (5, true)
+    );
+    // Uncounted backend (`max_probe_keys = 2` on 5 distinct keys) must stop early (`exact == false`, kills `+=` -> `*=`).
+    let uncounted = UncountedReadTxn(&ro);
     let (count, exact) =
-        probe_range_cardinality(&ro, db, &[TAG_MAIN, PART_STRING], &[TAG_MAIN, PART_STRING + 1], 2).unwrap();
-    assert!(!exact, "probe must stop after max_probe_keys=2");
+        probe_range_cardinality(&uncounted, db, &[TAG_MAIN, PART_STRING], &[TAG_MAIN, PART_STRING + 1], 2).unwrap();
+    assert!(!exact, "uncounted probe must stop after max_probe_keys=2");
     assert_eq!(count, 2);
+    assert_eq!(
+        probe_range_cardinality(&uncounted, db, &[TAG_MAIN, PART_STRING], &[TAG_MAIN, PART_STRING + 1], 10).unwrap(),
+        (5, true)
+    );
 
     let hits = scan_string_keys_guided(&ro, db, |_s| Ok(GuidedAction::Accept(1.0))).unwrap();
     assert_eq!(hits.len(), 5, "DanglingRef partition must not be scanned as PART_STRING");
@@ -247,6 +291,7 @@ fn probe_range_cardinality_and_scan_string_keys_guided_boundaries() {
     rw2b.commit().unwrap();
     let ro2b = store.begin_read().unwrap();
     assert_eq!(count_without_keys(&ro2b, db2).unwrap(), 2);
+    assert_eq!(count_without_keys(&UncountedReadTxn(&ro2b), db2).unwrap(), 2);
     drop(ro2b);
 
     // Third sub-DB: corrupt 2-byte `[TAG_MAIN, PART_STRING]` key kills `< -> ==` and `< -> <=` at line 1534!

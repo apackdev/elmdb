@@ -99,10 +99,12 @@ pub(super) fn run_ro_loop(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_write_loop(
     tx: &mut Tx<'_>,
     registry: &RwLock<SubDbRegistry>,
     overlay: &mut WriteSubDbOverlay,
+    reads_from: u64,
     commit_seq: u64,
     trimmed_through: Option<Seq>,
     depth: u32,
@@ -246,7 +248,16 @@ pub(super) fn run_write_loop(
                 let next_depth = depth + 1;
                 match tx.unit(|inner_tx| {
                     reply.send(Ok(next_depth));
-                    run_write_loop(inner_tx, registry, overlay, commit_seq, trimmed_through, next_depth, queue)
+                    run_write_loop(
+                        inner_tx,
+                        registry,
+                        overlay,
+                        reads_from,
+                        commit_seq,
+                        trimmed_through,
+                        next_depth,
+                        queue,
+                    )
                 }) {
                     Ok(WriteLoopExit::CommitSavepoint(sp_reply)) => {
                         sp_reply.send(Ok(()));
@@ -317,7 +328,7 @@ pub(super) fn run_write_loop(
                 reply.send(tx.maintains().map_err(HardwoodError::from));
             }
             WriteCmd::EnsureWriteUpgraded { reply } => {
-                reply.send(Ok(commit_seq));
+                reply.send(Ok((reads_from, commit_seq)));
             }
             WriteCmd::CheckPoison { reply } => {
                 reply.send(None);
@@ -348,11 +359,11 @@ pub(super) struct ActorStartupInfo {
     pub(super) registry: Arc<RwLock<SubDbRegistry>>,
     pub(super) known_trimmed_through: Arc<Mutex<Option<Seq>>>,
     pub(super) durability_sync_count: Arc<AtomicU64>,
+    pub(super) durability_worker: Arc<Mutex<Option<crate::durability::DurabilityWorker>>>,
 }
 
 /// Ensures that any exit from `run_actor_thread` (normal shutdown OR panic unwind) marks
-/// `closed = true` and `cmd_queue` closed and explicitly settles every queued `WaitDurableAsync`
-/// callback with `HardwoodError::Closed` so N-API `JsDeferred` promises never leak or hang forever.
+/// `closed = true` and `cmd_queue` closed and signals `shutdown_done`.
 pub(super) struct ActorExitGuard {
     pub(super) cmd_queue: Arc<Queue<ActorCmd>>,
     pub(super) closed: Arc<AtomicBool>,
@@ -362,14 +373,7 @@ pub(super) struct ActorExitGuard {
 impl Drop for ActorExitGuard {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::Release);
-        let drained = self.cmd_queue.close_and_drain();
-        for cmd in drained {
-            if let ActorCmd::WaitDurableAsync { cb, .. } = cmd {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                    cb(Err(HardwoodError::Closed));
-                }));
-            }
-        }
+        let _ = self.cmd_queue.close_and_drain();
         let (mu, cv) = &*self.shutdown_done;
         let mut done = mu.lock().unwrap_or_else(|e| e.into_inner());
         *done = true;
@@ -449,6 +453,7 @@ pub(super) fn run_actor_thread(
         registry: Arc::clone(store.registry()),
         known_trimmed_through: store.known_trimmed_through_handle(),
         durability_sync_count: store.durability_sync_count_handle(),
+        durability_worker: store.durability_worker_handle(),
     };
     startup_reply.send(Ok(info));
 
@@ -507,9 +512,11 @@ pub(super) fn run_actor_thread(
                     let next = tx_commit_seq(tx)?;
                     let commit_seq = seq_to_js_safe(next)?;
                     if let Some(r) = start_reply.take() {
-                        r.send(Ok(WriteStartInfo { reads_from, commit_seq: Some(commit_seq) }));
+                        r.send(Ok(WriteStartInfo {
+                            phase: elmdb_storage::UnitPhase::Writing { reads_from, commit_seq },
+                        }));
                     }
-                    match run_write_loop(tx, registry, &mut overlay, commit_seq, trimmed, 0, &unit_queue)? {
+                    match run_write_loop(tx, registry, &mut overlay, reads_from, commit_seq, trimmed, 0, &unit_queue)? {
                         WriteLoopExit::CommitRoot(cr) => {
                             commit_reply_slot = Some(cr);
                             Ok(())
@@ -564,9 +571,6 @@ pub(super) fn run_actor_thread(
             }
             ActorCmd::Durable { seq, reply } => {
                 reply.send(store.durable(seq));
-            }
-            ActorCmd::WaitDurableAsync { seq, cb } => {
-                store.wait_durable_async(seq, cb);
             }
             ActorCmd::SyncCommitted { reply } => {
                 if read_only {
@@ -692,6 +696,7 @@ pub(super) struct HardwoodActorHandle {
     pub(super) registry: Arc<RwLock<SubDbRegistry>>,
     pub(super) known_trimmed_through: Arc<Mutex<Option<Seq>>>,
     pub(super) durability_sync_count: Arc<AtomicU64>,
+    pub(super) durability_worker: Arc<Mutex<Option<crate::durability::DurabilityWorker>>>,
     pub(super) canonical_dir: PathBuf,
     pub(super) open_report: HardwoodOpenReport,
     pub(super) was_fresh: bool,
@@ -701,6 +706,7 @@ pub(super) struct HardwoodActorHandle {
     pub(super) owner_thread: std::thread::ThreadId,
     pub(super) lock_scope: LockScopeId,
     pub(super) closed: Arc<AtomicBool>,
+    pub(super) bounded_shutdown_attempted: AtomicBool,
     pub(super) epoch_gen: Arc<AtomicU64>,
 }
 
@@ -709,31 +715,66 @@ impl HardwoodActorHandle {
         self.thread.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|h| !h.is_finished())
     }
 
+    /// Returns `true` iff the unjoined actor `JoinHandle` is still present (`Some`) and the OS
+    /// thread has already terminated (for example, forced OS thread teardown during Windows
+    /// `ExitProcess` where `ActorExitGuard` destructors do not run). Returns `false` once another
+    /// closer has taken `self.thread`, so concurrent `close()` callers wait on `*done`.
+    fn is_actor_os_terminated(&self) -> bool {
+        // mutant-skip: replace HardwoodActorHandle::is_actor_os_terminated -> bool with false
+        // `ActorExitGuard` always sets `*done = true` on normal exit and panic unwind; `is_finished() && !*done`
+        // is reachable only under OS-forced thread termination at process exit.
+        self.thread.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(std::thread::JoinHandle::is_finished)
+    }
+
     pub(super) fn shutdown(&self, timeout: Option<Duration>) {
+        if timeout.is_some() {
+            self.bounded_shutdown_attempted.store(true, Ordering::Release);
+        }
         self.closed.store(true, Ordering::Release);
         evict_thread_reader(self.lock_scope);
         end_active_actor_read_for_shutdown(self.lock_scope);
         end_active_actor_write_for_shutdown(self.lock_scope);
         let (tx, _rx) = oneshot();
-        // Atomically enqueue `Shutdown` AND close `cmd_queue` under the same mutex so no
-        // `WaitDurableAsync` can ever be queued behind `Shutdown`.
+        // Atomically enqueue `Shutdown` AND close `cmd_queue` under the same mutex.
         let _ = self.cmd_queue.send_and_close(ActorCmd::Shutdown { reply: tx });
+
+        if timeout.is_some() {
+            // Bounded `close_with_timeout(Some(_))` extracts queued `waitDurable` callbacks under
+            // the lock and fails them with `Closed` outside the mutex (`HIGH-R2-1`); graceful
+            // `shutdown(None)` lets `elmdb-hw-owner`'s `HardwoodStore::close()` run the final sync
+            // and join `DurabilityWorker` before signaling `shutdown_done`.
+            let aborted = self
+                .durability_worker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(crate::durability::DurabilityWorker::take_aborted_waiters);
+            if let Some(aborted) = aborted {
+                aborted.fail_closed();
+            }
+        }
 
         // Wait on `shutdown_done` (signaled by `ActorExitGuard::drop` strictly AFTER `HardwoodStore`
         // has dropped on the actor thread, even across panics or a prior timed-out close).
         let (mu, cv) = &*self.shutdown_done;
         let mut done = mu.lock().unwrap_or_else(|e| e.into_inner());
-        let finished = match timeout {
+        let deadline = timeout.and_then(|budget| std::time::Instant::now().checked_add(budget));
+        let finished = match deadline {
             None => {
                 while !*done {
+                    if self.is_actor_os_terminated() {
+                        break;
+                    }
                     done = cv.wait(done).unwrap_or_else(|e| e.into_inner());
                 }
                 true
             }
-            Some(budget) => {
-                let deadline = std::time::Instant::now() + budget;
+            Some(dl) => {
                 while !*done {
-                    let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    if self.is_actor_os_terminated() {
+                        break;
+                    }
+                    let Some(rem) = dl.checked_duration_since(std::time::Instant::now()) else {
                         break;
                     };
                     if rem.is_zero() {
@@ -745,7 +786,9 @@ impl HardwoodActorHandle {
                         break;
                     }
                 }
-                *done
+                // mutant-skip: replace \|\| with && in HardwoodActorHandle::shutdown
+                // As above: `ActorExitGuard` sets `*done = true` unless OS terminated background threads.
+                *done || self.is_actor_os_terminated()
             }
         };
         drop(done);
@@ -757,6 +800,16 @@ impl HardwoodActorHandle {
 
 impl Drop for HardwoodActorHandle {
     fn drop(&mut self) {
+        if self.bounded_shutdown_attempted.load(Ordering::Acquire) {
+            // mutant-skip: replace \|\| with && in <impl Drop for HardwoodActorHandle>::drop
+            // As above: `ActorExitGuard` sets `*done = true` unless OS terminated background threads.
+            if (*self.shutdown_done.0.lock().unwrap_or_else(|e| e.into_inner()) || self.is_actor_os_terminated())
+                && let Some(join) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take()
+            {
+                let _ = join.join();
+            }
+            return;
+        }
         self.shutdown(None);
     }
 }

@@ -239,25 +239,41 @@ impl Database {
             watches.clear();
         }
         let read_only = self.read_only;
+        let deadline = timeout.and_then(|d| std::time::Instant::now().checked_add(d));
+        let remaining_budget = || -> Option<Duration> {
+            #[cfg(not(any(loom, shuttle)))]
+            {
+                deadline.map(|dl| dl.saturating_duration_since(std::time::Instant::now()))
+            }
+            #[cfg(any(loom, shuttle))]
+            {
+                let _ = deadline;
+                timeout
+            }
+        };
         let mut closed_store = false;
         let close_res = self.lifecycle.close(
-            timeout,
+            remaining_budget(),
             propagate_sync_err,
             read_only,
             in_self_op,
             || self.hub.stop_watches(),
             |eng| {
                 // Skip unbounded `eng.sync()` when `close_at_exit` skipped draining active ops so
-                // `close_at_exit` remains strictly bounded by `timeout` (a clean `close_with_timeout`
-                // still shuts down the durability worker's final sync pass within budget).
+                // `close_at_exit` remains strictly bounded by `timeout` across all close phases.
                 let sync_res = if read_only || in_self_op {
                     Ok(())
                 } else if !propagate_sync_err {
-                    self.store.sync_at_exit(timeout.unwrap_or(Duration::from_secs(1))).map_err(ElmdbError::from)
+                    let sync_budget = remaining_budget().unwrap_or(Duration::from_secs(1));
+                    if sync_budget.is_zero() {
+                        Ok(())
+                    } else {
+                        self.store.sync_at_exit(sync_budget).map_err(ElmdbError::from)
+                    }
                 } else {
                     eng.sync()
                 };
-                self.store.close_with_timeout(if propagate_sync_err { None } else { timeout });
+                self.store.close_with_timeout(if propagate_sync_err { None } else { remaining_budget() });
                 closed_store = true;
                 drop(eng);
                 sync_res
@@ -266,9 +282,9 @@ impl Database {
         if !closed_store {
             // Even when active-op drain timed out (including `close_at_exit` / `Drop`, where
             // `lifecycle.close` returns `Ok(())` without invoking `on_drained_close`), close the
-            // underlying store within a small bounded budget so pending `waitDurable` waiters
-            // settle with `Closed`.
-            let fallback_budget = timeout.map_or(Duration::from_millis(50), |t| t.min(Duration::from_millis(50)));
+            // underlying store within the remaining budget so pending `waitDurable` waiters
+            // settle with `Closed` without exceeding `timeout`.
+            let fallback_budget = remaining_budget().unwrap_or(Duration::from_millis(50));
             self.store.close_with_timeout(Some(fallback_budget));
         }
         close_res

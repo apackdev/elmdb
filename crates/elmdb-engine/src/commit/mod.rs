@@ -443,10 +443,7 @@ pub struct TxnCtx<'a, S: KvStore, C: Clock> {
     _writer_guard: OrderedArcMutexGuard<()>,
     schema: Arc<CompiledSchema>,
     prev_commit_seq: u64,
-    commit_seq: u64,
-    /// `true` once the underlying write transaction has upgraded to a writer (always `true` for
-    /// eager backends; `false` until first write on lazy `hardwood::Unit` transactions).
-    write_upgraded: bool,
+    phase: elmdb_storage::UnitPhase,
     now_ms: i64,
     /// True once any entity, edge, counter, or external mutation was applied inside this transaction.
     dirty: bool,

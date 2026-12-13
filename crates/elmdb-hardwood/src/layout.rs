@@ -61,6 +61,11 @@ pub const META_TREE_MANIFEST: &[u8] = b"tree_manifest";
 /// Prefix in `TREE_META` for structured projection cursor envelopes (`cursor_env/<name>`).
 pub const META_CURSOR_ENV_PREFIX: &[u8] = b"cursor_env/";
 
+/// Lazily initialized 8-byte big-endian `u64` high-water mark for projection cursor `rev` IDs so
+/// `reset_cursor_tx` and whole-DB replacement can physically delete both `\0cursors[name]` and
+/// `cursor_env/<name>` while preserving global ABA CAS monotonicity across cursor re-creation.
+pub const META_CURSOR_REV_HWM: &[u8] = b"cursor_rev_hwm";
+
 /// Prefix for per-index named trees (`idx/<index_id>/<subtable>`).
 pub const INDEX_TREE_PREFIX: &[u8] = b"idx/";
 

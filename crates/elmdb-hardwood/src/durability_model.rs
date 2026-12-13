@@ -21,6 +21,8 @@ use crate::error::HardwoodError;
 struct MockState {
     committed: Seq,
     status: BTreeMap<Seq, Durability>,
+    unbegun_epoch: Option<u32>,
+    epoch_ends: BTreeMap<u32, u32>,
     fail_sync_with: Option<String>,
     sync_calls: usize,
 }
@@ -36,7 +38,35 @@ impl MockBackend {
         for &(s, d) in entries {
             status.insert(s, d);
         }
-        Self { state: Arc::new(Mutex::new(MockState { committed, status, fail_sync_with: None, sync_calls: 0 })) }
+        Self {
+            state: Arc::new(Mutex::new(MockState {
+                committed,
+                status,
+                unbegun_epoch: None,
+                epoch_ends: BTreeMap::new(),
+                fail_sync_with: None,
+                sync_calls: 0,
+            })),
+        }
+    }
+
+    fn new_post_recovery(recovered_head: Seq, next_epoch: u32) -> Self {
+        let mut epoch_ends = BTreeMap::new();
+        if recovered_head != Seq::NONE {
+            epoch_ends.insert(recovered_head.epoch(), recovered_head.place());
+        } else {
+            epoch_ends.insert(1, 0);
+        }
+        Self {
+            state: Arc::new(Mutex::new(MockState {
+                committed: recovered_head,
+                status: BTreeMap::new(),
+                unbegun_epoch: Some(next_epoch),
+                epoch_ends,
+                fail_sync_with: None,
+                sync_calls: 0,
+            })),
+        }
     }
 
     fn commit(&self, seq: Seq) {
@@ -71,6 +101,12 @@ impl DurabilityBackend for MockBackend {
             return Ok(Durability::Durable);
         }
         let st = self.state.lock().unwrap();
+        if st.unbegun_epoch.is_some() {
+            return Ok(Durability::NotYet);
+        }
+        if let Some(&end_place) = st.epoch_ends.get(&seq.epoch()) {
+            return Ok(if seq.place() <= end_place { Durability::Durable } else { Durability::Lost });
+        }
         if let Some(&d) = st.status.get(&seq) {
             return Ok(d);
         }
@@ -85,7 +121,15 @@ impl DurabilityBackend for MockBackend {
         if let Some(msg) = st.fail_sync_with.clone() {
             return Err(HardwoodError::Poisoned(msg));
         }
+        if let Some(next_ep) = st.unbegun_epoch.take() {
+            let seal = Seq::new(next_ep, 1);
+            st.committed = seal;
+            st.status.insert(seal, Durability::Durable);
+        }
         let head = st.committed;
+        if let Some(&end_place) = st.epoch_ends.get(&target.epoch()) {
+            return Ok(if target.place() <= end_place { Durability::Durable } else { Durability::Lost });
+        }
         // Model hardwood#370 faithfully: syncing an earlier-epoch sequence directly when a newer
         // epoch has begun unsynced does NOT sync the epoch boundary and leaves it NotYet.
         if target.epoch() < head.epoch() {
@@ -348,5 +392,50 @@ fn open_failure_and_panic_isolation_settle_all_waiters() {
         });
         assert!(matches!(h_unwound.wait(), Err(HardwoodError::DurabilityUnknown(_))));
         assert!(shared.state.lock().unwrap().closed);
+    });
+}
+
+/// Model 2f (H2): Post-recovery unbegun epoch seals on first waitDurable so wiped pre-crash
+/// commits (`seq > recovered_head`) settle to `Lost`, durable pre-crash commits settle to `Durable`,
+/// and genuinely future uncommitted sequences settle to `DurabilityNotYet`.
+#[test]
+fn post_recovery_unbegun_epoch_settles_lost_and_durable_waiters_before_first_write() {
+    explore(|| {
+        let kept = Seq::new(1, 3);
+        let wiped = Seq::new(1, 5);
+        let future = Seq::new(99, 1);
+        let backend = MockBackend::new_post_recovery(kept, 2);
+        let sync_count = Arc::new(AtomicU64::new(0));
+        let b_open = backend.clone();
+        let worker = Arc::new(Mutex::new(
+            DurabilityWorker::spawn_with_backend(move || Ok(b_open), Arc::clone(&sync_count)).unwrap(),
+        ));
+
+        let t_wiped = {
+            let worker = Arc::clone(&worker);
+            thread::spawn(move || {
+                let h = enqueue_wait(&worker.lock().unwrap(), wiped);
+                h.wait().unwrap()
+            })
+        };
+        let t_kept = {
+            let worker = Arc::clone(&worker);
+            thread::spawn(move || {
+                let h = enqueue_wait(&worker.lock().unwrap(), kept);
+                h.wait().unwrap()
+            })
+        };
+        let t_future = {
+            let worker = Arc::clone(&worker);
+            thread::spawn(move || {
+                let h = enqueue_wait(&worker.lock().unwrap(), future);
+                h.wait()
+            })
+        };
+
+        assert_eq!(t_wiped.join().unwrap(), WaitDurableOutcome::Lost);
+        assert_eq!(t_kept.join().unwrap(), WaitDurableOutcome::Durable { durable_seq: kept });
+        assert!(matches!(t_future.join().unwrap(), Err(HardwoodError::DurabilityNotYet { seq }) if seq == future));
+        worker.lock().unwrap().shutdown();
     });
 }

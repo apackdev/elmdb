@@ -155,7 +155,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                 tdef.id,
                 declared.len() as u16,
                 ext_id.clone(),
-                self.commit_seq,
+                self.commit_seq(),
                 self.now_ms,
                 self.now_ms,
                 0,
@@ -240,7 +240,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                 ));
             }
         }
-        next.header.updated_seq = self.commit_seq;
+        next.header.updated_seq = self.commit_seq();
         next.header.updated_at_ms = self.now_ms;
         next.header.field_count = (next.fields.len() + preserved_blobs.len()) as u16;
 
@@ -360,7 +360,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                         }
                     }
                 }
-                next.header.updated_seq = self.commit_seq;
+                next.header.updated_seq = self.commit_seq();
                 next.header.updated_at_ms = self.now_ms;
                 next.header.field_count = (next.fields.len() + preserved_blobs.len()) as u16;
 
@@ -381,7 +381,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                 }
                 let mut next = old_row.clone();
                 next.header.trashed_at_ms = self.now_ms;
-                next.header.updated_seq = self.commit_seq;
+                next.header.updated_seq = self.commit_seq();
                 next.header.updated_at_ms = self.now_ms;
 
                 apply_entity_trash_state(
@@ -407,7 +407,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                 }
                 let mut next = old_row.clone();
                 next.header.trashed_at_ms = 0;
-                next.header.updated_seq = self.commit_seq;
+                next.header.updated_seq = self.commit_seq();
                 next.header.updated_at_ms = self.now_ms;
 
                 apply_entity_trash_state(

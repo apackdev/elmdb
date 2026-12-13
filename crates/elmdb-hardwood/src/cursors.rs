@@ -10,24 +10,29 @@
 //! - While `pass` is active (multi-chunk full rebuild), pins `\0cursors[name]` at `pass` rather
 //!   than the walking `position`, and enforces CAS on both `(native_pin, rev)` so concurrent
 //!   updates that keep `pin_seq` unchanged never overwrite each other.
-//! - Isolates `reset_cursor_tx` and whole-DB replacement (`tombstone_all_cursors_for_replacement_tx`)
-//!   behind soft-reset tombstones on `82f2845` until stage-5 native cursor delete lands
-//!   (`docs/v3/seam.md` §4.1 Ask 4).
+//! - Physically deletes both `hardwood`'s native `\0cursors[name]` (`Tx::end_cursor`) and
+//!   `TREE_META` `cursor_env/<name>` on `reset_cursor_tx` and whole-DB replacement
+//!   (`end_all_cursors_for_replacement_tx`), releasing journal retention pins immediately with zero
+//!   per-cursor tombstones while preserving global ABA CAS monotonicity via a single lazy 8-byte
+//!   `META_CURSOR_REV_HWM` counter.
 
 use std::ops::Bound;
 
-use hardwood::{Row, Seq, Snap, Tx};
+use hardwood::{Seq, Snap, Tx};
 
 use crate::error::HardwoodError;
 use crate::feed::{ChangedPosition, prune_feed_below_tx};
-use crate::layout::{META_CURSOR_ENV_PREFIX, TREE_META, seq_from_be_bytes, seq_to_be_bytes};
+use crate::layout::{
+    META_CURSOR_ENV_PREFIX, META_CURSOR_REV_HWM, TREE_META, decode_meta_u64, encode_meta_u64, seq_from_be_bytes,
+    seq_to_be_bytes,
+};
 
 const ENVELOPE_FORMAT_V1: u8 = 1;
 const ENV_FLAG_HAS_POS_KEY: u8 = 0x01;
 const ENV_FLAG_HAS_PASS: u8 = 0x02;
 const ENV_FLAG_HAS_NATIVE_PIN: u8 = 0x04;
-const ENV_FLAG_ACTIVE: u8 = 0x08;
-const ENV_FLAGS_KNOWN_MASK: u8 = ENV_FLAG_HAS_POS_KEY | ENV_FLAG_HAS_PASS | ENV_FLAG_HAS_NATIVE_PIN | ENV_FLAG_ACTIVE;
+const ENV_FLAGS_KNOWN_MASK: u8 = 0b0000_0111;
+const _: () = assert!(ENV_FLAGS_KNOWN_MASK == (ENV_FLAG_HAS_POS_KEY | ENV_FLAG_HAS_PASS | ENV_FLAG_HAS_NATIVE_PIN));
 const MAX_CURSOR_NAME_BYTES: usize = 256;
 
 /// Persisted value of a named projection cursor (`api-decisions.md` §14 `CursorValue`).
@@ -71,7 +76,6 @@ pub struct CursorAdvanceSpec {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CursorEnvelope {
-    active: bool,
     rev: u64,
     version: u32,
     position: ChangedPosition,
@@ -112,9 +116,6 @@ fn encode_envelope(env: &CursorEnvelope) -> Result<Vec<u8>, HardwoodError> {
     }
     if env.native_pin.is_some() {
         flags |= ENV_FLAG_HAS_NATIVE_PIN;
-    }
-    if env.active {
-        flags |= ENV_FLAG_ACTIVE;
     }
 
     let mut buf = Vec::with_capacity(40);
@@ -198,14 +199,21 @@ fn decode_envelope(raw: &[u8]) -> Result<CursorEnvelope, HardwoodError> {
         return Err(HardwoodError::Corrupted(format!("trailing bytes in cursor envelope ({} vs {})", raw.len(), off)));
     }
 
-    Ok(CursorEnvelope {
-        active: (flags & ENV_FLAG_ACTIVE) != 0,
-        rev,
-        version,
-        position: ChangedPosition { sequence: pos_seq, key: pos_key },
-        pass,
-        native_pin,
-    })
+    Ok(CursorEnvelope { rev, version, position: ChangedPosition { sequence: pos_seq, key: pos_key }, pass, native_pin })
+}
+
+fn read_cursor_rev_hwm_tx(tx: &mut Tx<'_>) -> Result<Option<u64>, HardwoodError> {
+    match tx.get(TREE_META, META_CURSOR_REV_HWM)? {
+        Some(raw) => Ok(Some(decode_meta_u64(&raw, "cursor_rev_hwm")?)),
+        None => Ok(None),
+    }
+}
+
+fn next_cursor_rev_tx(tx: &mut Tx<'_>, floor: u64) -> Result<u64, HardwoodError> {
+    let base = read_cursor_rev_hwm_tx(tx)?.unwrap_or(0).max(floor);
+    let next = base.checked_add(1).ok_or_else(|| HardwoodError::Corrupted("cursor rev u64 overflow".to_owned()))?;
+    tx.put(TREE_META, META_CURSOR_REV_HWM, &encode_meta_u64(next))?;
+    Ok(next)
 }
 
 /// Reads the active projection cursor `name` from a `Snap`, verifying consistency with `hardwood`'s
@@ -217,9 +225,6 @@ pub fn read_cursor_snap(snap: &mut Snap<'_>, name: &str) -> Result<Option<Stored
         return Ok(None);
     };
     let env = decode_envelope(&raw_env)?;
-    if !env.active {
-        return Ok(None);
-    }
     let expected_pin = env.native_pin.unwrap_or(env.position.sequence);
     if native != Some(expected_pin) {
         return Err(HardwoodError::Corrupted(format!(
@@ -235,17 +240,13 @@ pub fn read_cursor_snap(snap: &mut Snap<'_>, name: &str) -> Result<Option<Stored
     }))
 }
 
-/// Reads the active projection cursor `name` inside an open `Tx` (using the `TREE_META` envelope
-/// until stage-5 `Tx::cursor(name)` lands).
+/// Reads the active projection cursor `name` inside an open `Tx`.
 pub fn read_cursor_tx(tx: &mut Tx<'_>, name: &str) -> Result<Option<StoredCursorValue>, HardwoodError> {
     validate_cursor_name(name)?;
     let Some(raw_env) = tx.get(TREE_META, &cursor_env_key(name))? else {
         return Ok(None);
     };
     let env = decode_envelope(&raw_env)?;
-    if !env.active {
-        return Ok(None);
-    }
     let pin = env.native_pin.unwrap_or(env.position.sequence);
     Ok(Some(StoredCursorValue {
         position: env.position,
@@ -293,38 +294,24 @@ pub fn advance_cursor_tx(
     // `pass` so journal segments from `pass` onward remain protected across full-pass chunks.
     let pin_seq = pass.unwrap_or(position.sequence);
 
-    // Enforce envelope `(active, native_pin, rev)` CAS alongside native `Tx::advance` CAS
-    // (catches concurrent updates that keep `pin_seq` unchanged AND bridges soft-reset tombstones).
+    // Enforce envelope `(native_pin, rev)` CAS alongside native `Tx::advance` CAS
+    // (catches concurrent updates that keep `pin_seq` unchanged and prevents ABA collisions across
+    // delete/recreate via `META_CURSOR_REV_HWM`).
     let env_key = cursor_env_key(name);
     let existing_env = match tx.get(TREE_META, &env_key)? {
         Some(raw) => Some(decode_envelope(&raw)?),
         None => None,
     };
-    let (native_after, next_rev) = match expected {
+    let (native_after, rev_floor) = match expected {
         Some(exp) => match &existing_env {
-            Some(env)
-                if env.active
-                    && env.rev == exp.rev
-                    && env.native_pin.unwrap_or(env.position.sequence) == exp.native_pin =>
-            {
-                let rev = env
-                    .rev
-                    .checked_add(1)
-                    .ok_or_else(|| HardwoodError::Corrupted(format!("cursor '{name}' rev u64 overflow")))?;
-                (Some(exp.native_pin), rev)
+            Some(env) if env.rev == exp.rev && env.native_pin.unwrap_or(env.position.sequence) == exp.native_pin => {
+                (Some(exp.native_pin), env.rev)
             }
             _ => return Err(HardwoodError::CursorMoved),
         },
         None => match &existing_env {
-            Some(env) if env.active => return Err(HardwoodError::CursorMoved),
-            Some(env) => {
-                let rev = env
-                    .rev
-                    .checked_add(1)
-                    .ok_or_else(|| HardwoodError::Corrupted(format!("cursor '{name}' rev u64 overflow")))?;
-                (env.native_pin, rev)
-            }
-            None => (None, 1),
+            Some(_) => return Err(HardwoodError::CursorMoved),
+            None => (None, 0),
         },
     };
 
@@ -335,9 +322,9 @@ pub fn advance_cursor_tx(
     }
 
     tx.advance(name.as_bytes(), native_after, pin_seq)?;
+    let next_rev = next_cursor_rev_tx(tx, rev_floor)?;
 
     let env = CursorEnvelope {
-        active: true,
         rev: next_rev,
         version: spec.version,
         position: position.clone(),
@@ -349,48 +336,34 @@ pub fn advance_cursor_tx(
     Ok(StoredCursorValue { position, pass, version: spec.version, native_pin: pin_seq, rev: next_rev })
 }
 
-/// Resets (removes) projection cursor `name` inside an open `Tx` without read-modify-advance.
-///
-/// On `82f2845` (before stage-5 native `\0cursors` delete lands), marks the envelope inactive,
-/// increments `rev`, and advances `\0cursors[name]` to the current commit sequence so old journal
-/// segments are unpinned immediately while preserving the tombstone pin for future CAS re-create.
+/// Resets (removes) projection cursor `name` inside an open `Tx` without read-modify-advance,
+/// physically deleting both `hardwood`'s native `\0cursors[name]` (`Tx::end_cursor`) and the
+/// `TREE_META` `cursor_env/<name>` entry so journal retention pins and metadata rows are released
+/// immediately.
 pub fn reset_cursor_tx(tx: &mut Tx<'_>, name: &str) -> Result<bool, HardwoodError> {
     validate_cursor_name(name)?;
     let env_key = cursor_env_key(name);
     let Some(raw) = tx.get(TREE_META, &env_key)? else {
         return Ok(false);
     };
-    let mut env = decode_envelope(&raw)?;
-    if !env.active {
-        return Ok(false);
-    }
-    let this_commit = crate::store::tx_commit_seq(tx)?;
-    tx.advance(name.as_bytes(), env.native_pin, this_commit)?;
-    env.active = false;
-    env.rev =
-        env.rev.checked_add(1).ok_or_else(|| HardwoodError::Corrupted(format!("cursor '{name}' rev u64 overflow")))?;
-    env.native_pin = Some(this_commit);
-    tx.put(TREE_META, &env_key, &encode_envelope(&env)?)?;
+    let env = decode_envelope(&raw)?;
+    let old_pin = env.native_pin.unwrap_or(env.position.sequence);
+    // `META_CURSOR_REV_HWM` (>= `env.rev`) was already persisted atomically by `advance_cursor_tx`,
+    // so deleting `cursor_env/<name>` preserves monotonic ABA revision numbers on future re-creates.
+    tx.end_cursor(name.as_bytes(), old_pin)?;
+    let _ = tx.delete(TREE_META, &env_key)?;
     Ok(true)
 }
 
-/// Tombstones every existing projection cursor in the target database inside a whole-DB
-/// replacement commit (`replace_with_*` / `clear` / `reset`) BEFORE `TREE_META` is replaced:
-///
-/// 1. Scans all `cursor_env/*` entries (both active cursors and prior soft-reset tombstones) from
-///    the target's pre-replacement `TREE_META`.
-/// 2. Advances each corresponding native `\0cursors[name]` from its recorded `native_pin` to
-///    `replace_seq` (immediately unpinning pre-replacement journal segments).
-/// 3. Returns fresh inactive tombstone rows (`TREE_META` `(key, value)` pairs) to be planted into
-///    the replacement `TREE_META` so `read_cursor_*` returns `None` and future creates of those
-///    cursor names CAS-advance cleanly against `replace_seq` (until stage-5 native cursor delete).
-pub(crate) fn tombstone_all_cursors_for_replacement_tx(
-    tx: &mut Tx<'_>,
-    replace_seq: Seq,
-) -> Result<Vec<Row>, HardwoodError> {
+/// Ends every existing native `\0cursors[name]` entry in the target database inside a whole-DB
+/// replacement commit (`replace_with_*` / `clear` / `reset`) BEFORE `TREE_META` is replaced, and
+/// returns the preserved `META_CURSOR_REV_HWM` (if any cursors ever existed) so future cursor
+/// creates remain strictly ABA-monotonic while leaving zero `cursor_env/*` tombstones or native
+/// cursor pins behind.
+pub(crate) fn end_all_cursors_for_replacement_tx(tx: &mut Tx<'_>) -> Result<Option<u64>, HardwoodError> {
+    let mut max_rev = read_cursor_rev_hwm_tx(tx)?;
     let range = (Bound::Included(META_CURSOR_ENV_PREFIX.to_vec()), Bound::Excluded(cursor_env_upper_bound()));
     let mut lower = range.0;
-    let mut tombstones = Vec::new();
     loop {
         let rows = tx.scan(TREE_META, &(lower, range.1.clone()), false, 64)?;
         let got = rows.len();
@@ -403,26 +376,16 @@ pub(crate) fn tombstone_all_cursors_for_replacement_tx(
                 continue;
             };
             let env = decode_envelope(&raw_v)?;
-            if let Some(old_pin) = env.native_pin {
-                tx.advance(name_bytes, Some(old_pin), replace_seq)?;
-                let next_rev = env.rev.saturating_add(1);
-                let tombstone = CursorEnvelope {
-                    active: false,
-                    rev: next_rev,
-                    version: 0,
-                    position: ChangedPosition::at(Seq::NONE),
-                    pass: None,
-                    native_pin: Some(replace_seq),
-                };
-                tombstones.push((raw_k, encode_envelope(&tombstone)?));
-            }
+            max_rev = Some(max_rev.unwrap_or(0).max(env.rev));
+            let old_pin = env.native_pin.unwrap_or(env.position.sequence);
+            tx.end_cursor(name_bytes, old_pin)?;
         }
         if got < 64 {
             break;
         }
         lower = Bound::Excluded(last_k);
     }
-    Ok(tombstones)
+    Ok(max_rev)
 }
 
 /// Returns the minimum `native_pin` across all active projection cursors in a `Snap`.
@@ -439,13 +402,11 @@ pub fn min_active_cursor_pin_snap(snap: &mut Snap<'_>) -> Result<Option<Seq>, Ha
         let last_k = rows[got - 1].0.clone();
         for (_, raw_v) in rows {
             let env = decode_envelope(&raw_v)?;
-            if env.active {
-                let pin = env.native_pin.unwrap_or(env.position.sequence);
-                min_pin = Some(match min_pin {
-                    Some(cur) => cur.min(pin),
-                    None => pin,
-                });
-            }
+            let pin = env.native_pin.unwrap_or(env.position.sequence);
+            min_pin = Some(match min_pin {
+                Some(cur) => cur.min(pin),
+                None => pin,
+            });
         }
         if got < 64 {
             break;
@@ -469,13 +430,11 @@ pub fn min_active_cursor_pin_tx(tx: &mut Tx<'_>) -> Result<Option<Seq>, Hardwood
         let last_k = rows[got - 1].0.clone();
         for (_, raw_v) in rows {
             let env = decode_envelope(&raw_v)?;
-            if env.active {
-                let pin = env.native_pin.unwrap_or(env.position.sequence);
-                min_pin = Some(match min_pin {
-                    Some(cur) => cur.min(pin),
-                    None => pin,
-                });
-            }
+            let pin = env.native_pin.unwrap_or(env.position.sequence);
+            min_pin = Some(match min_pin {
+                Some(cur) => cur.min(pin),
+                None => pin,
+            });
         }
         if got < 64 {
             break;
@@ -511,9 +470,6 @@ pub fn list_cursors_for_dump_snap(snap: &mut Snap<'_>) -> Result<Vec<DumpCursorE
                 continue;
             };
             let env = decode_envelope(&raw_v)?;
-            if !env.active {
-                continue;
-            }
             let name = std::str::from_utf8(name_bytes)
                 .map_err(|e| HardwoodError::Corrupted(format!("invalid UTF-8 cursor name in TREE_META: {e}")))?
                 .to_owned();

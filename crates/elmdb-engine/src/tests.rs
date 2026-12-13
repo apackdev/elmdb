@@ -136,6 +136,9 @@ fn stage1a_txn_ctx_abort_savepoint_breaks_on_underlying_error() {
         fn page_size(&self) -> usize {
             self.inner.page_size()
         }
+        fn is_foreign_non_empty(&self, ro: &Self::DirectRoTxn<'_>) -> bool {
+            self.inner.is_foreign_non_empty(ro)
+        }
     }
 
     let fail_abort = Arc::new(AtomicBool::new(false));

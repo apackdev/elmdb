@@ -129,9 +129,7 @@ impl Database {
                 )
             })?;
             let out = f(ctx);
-            if slot.commit_seq.is_none() {
-                slot.commit_seq = ctx.pending_commit_seq();
-            }
+            slot.phase = ctx.phase();
             out
         })
     }
@@ -181,6 +179,9 @@ impl Database {
                 None => {
                     let durable = if read_seq == 0 {
                         true
+                    } else if opts.wait_durable {
+                        self.store.sync_seq(read_seq)?;
+                        true
                     } else {
                         self.store.durable(u64_to_seq(read_seq)).map_err(|e| ElmdbError::from(StorageError::from(e)))?
                             == Durability::Durable
@@ -203,7 +204,7 @@ impl Database {
         f: impl FnOnce() -> Result<R>,
     ) -> Result<(R, u64, Option<ScopedCommitMeta>)> {
         if self.has_active_txn() {
-            let (sp_depth, outer_read_seq) = ACTIVE_TXNS.with(|m| -> Result<(u32, u64)> {
+            let sp_depth = ACTIVE_TXNS.with(|m| -> Result<u32> {
                 let mut map = m.try_borrow_mut().map_err(|_| {
                     ElmdbError::new(
                         ErrorCode::InvalidArgument,
@@ -213,7 +214,6 @@ impl Database {
                 let slot = map
                     .get_mut(&self.id)
                     .ok_or_else(|| ElmdbError::new(ErrorCode::Internal, "expected active transaction"))?;
-                let outer_read_seq = slot.read_seq;
                 let ctx = slot.ctx.as_mut().ok_or_else(|| {
                     ElmdbError::new(
                         ErrorCode::InvalidArgument,
@@ -221,9 +221,10 @@ impl Database {
                     )
                 })?;
                 let depth = ctx.push_savepoint()?;
+                slot.phase = ctx.phase();
                 let prev_touched = slot.cursors_touched;
                 slot.cursors_touched_stack.push(prev_touched);
-                Ok((depth, outer_read_seq))
+                Ok(depth)
             })?;
 
             struct NestedGuard {
@@ -240,6 +241,7 @@ impl Database {
                             {
                                 if let Some(ctx) = slot.ctx.as_mut() {
                                     ctx.abort_savepoint(self.sp_depth);
+                                    slot.phase = ctx.phase();
                                 }
                                 if let Some(prev) = slot.cursors_touched_stack.pop() {
                                     slot.cursors_touched = prev;
@@ -255,25 +257,31 @@ impl Database {
             guard.armed = false;
             return match res {
                 Ok(val) => {
-                    let commit_res = ACTIVE_TXNS.with(|m| -> Result<()> {
+                    let read_seq = ACTIVE_TXNS.with(|m| -> Result<u64> {
                         let mut map = m.borrow_mut();
                         let Some(slot) = map.get_mut(&self.id) else {
                             return Err(ElmdbError::new(ErrorCode::Closed, "active transaction was aborted"));
                         };
-                        let commit_res = match slot.ctx.as_mut() {
-                            Some(ctx) => ctx.commit_savepoint(sp_depth),
-                            None => {
-                                Err(ElmdbError::new(ErrorCode::Internal, "active txn ctx missing on savepoint commit"))
+                        let (commit_res, read_seq) = match slot.ctx.as_mut() {
+                            Some(ctx) => {
+                                let res = ctx.commit_savepoint(sp_depth);
+                                let phase = ctx.phase();
+                                slot.phase = phase;
+                                (res, phase.reads_from())
                             }
+                            None => (
+                                Err(ElmdbError::new(ErrorCode::Internal, "active txn ctx missing on savepoint commit")),
+                                slot.phase.reads_from(),
+                            ),
                         };
                         if let Some(prev) = slot.cursors_touched_stack.pop()
                             && commit_res.is_err()
                         {
                             slot.cursors_touched = prev;
                         }
-                        commit_res
-                    });
-                    commit_res.map(|()| (val, outer_read_seq, None))
+                        commit_res.map(|()| read_seq)
+                    })?;
+                    Ok((val, read_seq, None))
                 }
                 Err(err) => {
                     ACTIVE_TXNS.with(|m| {
@@ -281,6 +289,7 @@ impl Database {
                         if let Some(slot) = map.get_mut(&self.id) {
                             if let Some(ctx) = slot.ctx.as_mut() {
                                 ctx.abort_savepoint(sp_depth);
+                                slot.phase = ctx.phase();
                             }
                             if let Some(prev) = slot.cursors_touched_stack.pop() {
                                 slot.cursors_touched = prev;
@@ -295,6 +304,9 @@ impl Database {
         let mut ctx = eng.arc().begin_owned_txn()?;
         if let Some(req_seq) = opts.holds {
             let target = js_safe_to_seq(req_seq).map_err(|e| ElmdbError::from(StorageError::from(e)))?;
+            if target != Seq::NONE {
+                ctx.ensure_write_ready()?;
+            }
             let held = ctx.txn_mut_clean().holds_in_tx(target).map_err(|e| ElmdbError::from(StorageError::from(e)))?;
             if !held {
                 return Err(ElmdbError::new(
@@ -303,8 +315,7 @@ impl Database {
                 ));
             }
         }
-        let commit_seq = ctx.pending_commit_seq();
-        let read_seq = ctx.txn().reads_from_seq().unwrap_or_else(|| commit_seq.unwrap_or(0).saturating_sub(1));
+        let phase = ctx.phase();
         ACTIVE_TXNS.with(|m| -> Result<()> {
             let mut map = m.try_borrow_mut().map_err(|_| {
                 ElmdbError::new(
@@ -317,8 +328,7 @@ impl Database {
                 ActiveTxnSlot {
                     canonical_dir: self.canonical_dir.clone(),
                     ctx: Some(ctx),
-                    commit_seq,
-                    read_seq,
+                    phase,
                     cursors_touched: false,
                     cursors_touched_stack: Vec::new(),
                 },
@@ -357,6 +367,7 @@ impl Database {
             slot.ctx.ok_or_else(|| ElmdbError::new(ErrorCode::Internal, "active txn ctx missing on commit"))?;
         let committed_schema = Arc::clone(ctx.schema());
         finalize_hardwood_feed_and_cursors(&mut ctx, slot.cursors_touched)?;
+        let final_read_seq = ctx.phase().reads_from();
         let committed = ctx.finish_and_commit_with_sync(true, opts.wait_durable)?;
         let out_meta = match committed {
             Some(outcome) => {
@@ -367,7 +378,7 @@ impl Database {
             }
             None => None,
         };
-        Ok((value, read_seq, out_meta))
+        Ok((value, final_read_seq, out_meta))
     }
 
     pub(super) fn run_combined_hook_cascade(&self, eng: &EngineHandle) -> Result<()> {
@@ -760,10 +771,12 @@ pub(super) fn finalize_hardwood_feed_and_cursors(
 impl Drop for RestoreCtxGuard {
     fn drop(&mut self) {
         if let Some(ctx) = self.ctx.take() {
+            let phase = ctx.phase();
             let _ = try_with_active_txns(|m| {
                 if let Ok(mut map) = m.try_borrow_mut()
                     && let Some(slot) = map.get_mut(&self.db_id)
                 {
+                    slot.phase = phase;
                     slot.ctx = Some(ctx);
                 }
             });

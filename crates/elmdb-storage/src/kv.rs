@@ -52,6 +52,52 @@ pub struct CommitReceipt {
     pub txnid: u64,
 }
 
+/// Canonical lifecycle phase of a write or lazy read-to-write unit (`C1`, `M7`).
+///
+/// Centralizes `(reads_from, pending_commit_seq)` in one state machine so lazy-unit upgrades,
+/// `{ holds }` checks, rolled-back savepoints, in-transaction `changedSince`, `lastCommit`, and
+/// post-commit receipts can never drift out of sync.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnitPhase {
+    /// Optimistic tracked read phase before acquiring the writer lock.
+    Reading { read_seq: u64 },
+    /// Active writer phase reading from `reads_from` and scheduled to publish `commit_seq`.
+    Writing { reads_from: u64, commit_seq: u64 },
+}
+
+impl UnitPhase {
+    /// Committed storage sequence this unit reads from (`read_seq` before upgrade, `reads_from` after).
+    #[inline]
+    #[must_use]
+    pub const fn reads_from(self) -> u64 {
+        match self {
+            Self::Reading { read_seq } => read_seq,
+            Self::Writing { reads_from, .. } => reads_from,
+        }
+    }
+
+    /// Assigned pending commit sequence if upgraded to a writer, or `None` while still reading.
+    #[inline]
+    #[must_use]
+    pub const fn pending_commit_seq(self) -> Option<u64> {
+        match self {
+            Self::Reading { .. } => None,
+            Self::Writing { commit_seq, .. } => Some(commit_seq),
+        }
+    }
+
+    /// Effective sequence visible to `KvRead::txnid()` and `TxnCtx::commit_seq()` (never `0` on
+    /// un-upgraded lazy units).
+    #[inline]
+    #[must_use]
+    pub const fn effective_seq(self) -> u64 {
+        match self {
+            Self::Reading { read_seq } => read_seq,
+            Self::Writing { commit_seq, .. } => commit_seq,
+        }
+    }
+}
+
 /// Borrowed (Sim zero-copy) or owned (Hardwood) byte slice returned by KV reads.
 pub type KvBytes<'a> = Cow<'a, [u8]>;
 
@@ -1083,5 +1129,18 @@ mod kv_read_default_tests {
             }),
             Err(StorageError::Corrupted(_))
         ));
+    }
+
+    #[test]
+    fn unit_phase_accessors_cover_reading_and_writing_transitions() {
+        let reading = UnitPhase::Reading { read_seq: 42 };
+        assert_eq!(reading.reads_from(), 42);
+        assert_eq!(reading.pending_commit_seq(), None);
+        assert_eq!(reading.effective_seq(), 42);
+
+        let writing = UnitPhase::Writing { reads_from: 50, commit_seq: 51 };
+        assert_eq!(writing.reads_from(), 50);
+        assert_eq!(writing.pending_commit_seq(), Some(51));
+        assert_eq!(writing.effective_seq(), 51);
     }
 }

@@ -123,6 +123,7 @@ impl HardwoodKvStore {
         let worker_shutdown_done = Arc::clone(&shutdown_done);
         let epoch_gen = Arc::new(AtomicU64::new(0));
         let worker_epoch_gen = Arc::clone(&epoch_gen);
+        let _ = thread_reader::try_current_thread_id();
         let owner_thread = owner_thread.unwrap_or_else(|| std::thread::current().id());
         let (startup_tx, startup_rx) = oneshot();
 
@@ -153,6 +154,7 @@ impl HardwoodKvStore {
                     registry: info.registry,
                     known_trimmed_through: info.known_trimmed_through,
                     durability_sync_count: info.durability_sync_count,
+                    durability_worker: info.durability_worker,
                     canonical_dir: info.canonical_dir,
                     open_report: info.open_report,
                     was_fresh: info.was_fresh,
@@ -162,6 +164,7 @@ impl HardwoodKvStore {
                     owner_thread,
                     lock_scope: LockScopeId::fresh(),
                     closed,
+                    bounded_shutdown_attempted: AtomicBool::new(false),
                     epoch_gen,
                 }),
             }),
@@ -202,6 +205,10 @@ impl HardwoodKvStore {
 
     /// Gracefully stops the owner thread (running the durability worker's final sync pass and
     /// closing `hardwood::Db` cleanly). Idempotent.
+    ///
+    /// When invoked from a thread other than `owner_thread`, marks the owner thread's cached TLS
+    /// reader closed immediately so it is reclaimed cooperatively on the owner thread's next TLS
+    /// touch or thread exit (`M5d`).
     pub fn close(&self) {
         self.actor.shutdown(None);
     }
@@ -255,11 +262,32 @@ impl HardwoodKvStore {
                 return res;
             }
         }
-        let store = HardwoodStore::open_existing_with_test_no_sync(&self.actor.canonical_dir, self.actor.test_no_sync)
-            .map_err(StorageError::from)?;
-        let res = store.committed().and_then(|seq| store.wait_durable_strict(seq)).map_err(StorageError::from);
-        store.close();
-        res
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let store =
+                HardwoodStore::open_existing_with_test_no_sync(&self.actor.canonical_dir, self.actor.test_no_sync)
+                    .map_err(StorageError::from)?;
+            let res = store.committed().and_then(|seq| store.wait_durable_strict(seq)).map_err(StorageError::from);
+            store.close();
+            res
+        }))
+        .unwrap_or(Err(StorageError::Closed))
+    }
+
+    fn refresh_owner_readonly_if_expired(
+        &self,
+        guard: &mut thread_reader::ThreadReaderGuard,
+    ) -> Result<(), HardwoodError> {
+        let reader = guard.reader.as_mut().expect("reader present");
+        if let ThreadReaderHandle::ReadOnly(ro) = &mut reader.handle
+            && matches!(ro.read(|_| Ok::<_, hardwood::Error>(())), Err(hardwood::Error::Expired))
+        {
+            **ro = hardwood::ReadOnly::open(&self.actor.canonical_dir)?;
+            if self.ensure_not_in_actor_read().is_ok() {
+                let _ = self.actor.cmd_queue.call(|reply| ActorCmd::RefreshReadOnly { reply });
+            }
+            reader.epoch_gen = self.actor.epoch_gen.load(Ordering::Acquire);
+        }
+        Ok(())
     }
 
     fn ensure_not_in_actor_write(&self) -> Result<(), HardwoodError> {
@@ -275,6 +303,15 @@ impl HardwoodKvStore {
     pub fn committed(&self) -> Result<Seq, HardwoodError> {
         self.ensure_not_in_actor_read()?;
         self.ensure_not_in_actor_write()?;
+        if thread_reader::try_current_thread_id() == Some(self.actor.owner_thread)
+            && let Ok(mut guard) = self.acquire_owner_reader_hw()
+        {
+            self.refresh_owner_readonly_if_expired(&mut guard)?;
+            return match &guard.reader.as_ref().expect("reader present").handle {
+                ThreadReaderHandle::ReadWrite(db) => Ok(db.committed()),
+                ThreadReaderHandle::ReadOnly(ro) => Ok(ro.seq()),
+            };
+        }
         let (tx, rx) = oneshot();
         self.actor.cmd_queue.send(ActorCmd::Committed { reply: tx }).map_err(|_| HardwoodError::Closed)?;
         rx.recv().map_err(|_| HardwoodError::Closed)?
@@ -282,26 +319,96 @@ impl HardwoodKvStore {
 
     pub fn durable(&self, seq: Seq) -> Result<Durability, HardwoodError> {
         self.ensure_not_in_actor_read()?;
+        if self.actor.closed.load(Ordering::Acquire) {
+            return Err(HardwoodError::Closed);
+        }
+        if seq == Seq::NONE {
+            return Ok(Durability::Durable);
+        }
+        if self.actor.read_only {
+            return Ok(Durability::NotYet);
+        }
+        if thread_reader::try_current_thread_id() == Some(self.actor.owner_thread)
+            && let Ok(guard) = self.acquire_owner_reader_hw()
+            && let ThreadReaderHandle::ReadWrite(db) = &guard.reader.as_ref().expect("reader present").handle
+        {
+            return Ok(db.durable(seq)?);
+        }
         let (tx, rx) = oneshot();
         self.actor.cmd_queue.send(ActorCmd::Durable { seq, reply: tx }).map_err(|_| HardwoodError::Closed)?;
         rx.recv().map_err(|_| HardwoodError::Closed)?
     }
 
+    /// Enqueues an asynchronous durability wait directly on the shared `DurabilityWorker` in **0
+    /// actor hops** (`H4`), never blocking on `elmdb-hw-owner`'s `cmd_queue` even while an active
+    /// read or write transaction holds the actor thread.
     pub fn wait_durable_async(&self, seq: Seq, cb: DurabilityCallback) {
-        // Check closed state cleanly before moving `cb` so closed handles ALWAYS invoke `cb(Err(Closed))`.
-        let closed = {
-            let mut guard = self.actor.cmd_queue.state.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.closed {
-                true
-            } else {
-                guard.items.push_back(ActorCmd::WaitDurableAsync { seq, cb });
-                crate::op_counts::record_actor_hop();
-                self.actor.cmd_queue.cv.notify_one();
+        if self.actor.closed.load(Ordering::Acquire) {
+            cb(Err(HardwoodError::Closed));
+            return;
+        }
+        if seq == Seq::NONE {
+            cb(Ok(crate::durability::WaitDurableOutcome::Durable { durable_seq: Seq::NONE }));
+            return;
+        }
+        if self.actor.read_only {
+            cb(Err(HardwoodError::ReadOnly));
+            return;
+        }
+        // Owner-thread 0-wakeup fast path when `seq` is already settled (`Durable` or `Lost`).
+        if thread_reader::try_current_thread_id() == Some(self.actor.owner_thread)
+            && !self.is_in_actor_read()
+            && !self.is_in_actor_write()
+            && let Ok(guard) = self.acquire_owner_reader_hw()
+            && let ThreadReaderHandle::ReadWrite(db) = &guard.reader.as_ref().expect("reader present").handle
+        {
+            match db.durable(seq) {
+                Ok(Durability::Durable) => {
+                    let head = db.committed();
+                    let proven = matches!(db.durable(head), Ok(Durability::Durable)).then_some(head);
+                    let durable_seq = crate::durability::durable_watermark_for(seq, proven);
+                    drop(guard);
+                    cb(Ok(crate::durability::WaitDurableOutcome::Durable { durable_seq }));
+                    return;
+                }
+                Ok(Durability::Lost) => {
+                    drop(guard);
+                    cb(Ok(crate::durability::WaitDurableOutcome::Lost));
+                    return;
+                }
+                Ok(Durability::NotYet) => {}
+                Err(err) => {
+                    drop(guard);
+                    cb(Err(HardwoodError::from(err)));
+                    return;
+                }
+            }
+        }
+        let rejected = {
+            let mut slot = self.actor.durability_worker.lock().unwrap_or_else(|e| e.into_inner());
+            if self.actor.closed.load(Ordering::Acquire) {
+                drop(slot);
+                cb(Err(HardwoodError::Closed));
                 return;
             }
+            if slot.is_none() {
+                match crate::durability::DurabilityWorker::spawn(
+                    self.actor.canonical_dir.clone(),
+                    self.actor.test_no_sync,
+                    Arc::clone(&self.actor.durability_sync_count),
+                ) {
+                    Ok(worker) => *slot = Some(worker),
+                    Err(err) => {
+                        drop(slot);
+                        cb(Err(err));
+                        return;
+                    }
+                }
+            }
+            slot.as_ref().expect("worker initialized").try_enqueue(seq, cb).err()
         };
-        if closed {
-            cb(Err(HardwoodError::Closed));
+        if let Some((cb, err)) = rejected {
+            cb(Err(err));
         }
     }
 
@@ -552,20 +659,17 @@ impl HardwoodKvStore {
         })
     }
 
-    /// Acquires the owner thread's cached `ThreadReaderGuard` after enforcing closed, active-write
-    /// re-entrancy, and on-disk database existence invariants.
-    fn acquire_owner_reader(&self) -> Result<ThreadReaderGuard, StorageError> {
+    fn acquire_owner_reader_hw(&self) -> Result<ThreadReaderGuard, HardwoodError> {
         if self.actor.closed.load(Ordering::Acquire) {
-            return Err(StorageError::Closed);
+            return Err(HardwoodError::Closed);
         }
         if self.is_in_actor_write() {
-            return Err(StorageError::InvalidArgument(
+            return Err(HardwoodError::InvalidArgument(
                 "cannot begin read snapshot on a thread holding an active write transaction on the same database"
                     .to_owned(),
             ));
         }
-        // H1: respect same-thread active write re-entrancy guard before touching `hardwood::Db`.
-        crate::store::check_path_not_in_write(&self.actor.canonical_dir).map_err(StorageError::from)?;
+        crate::store::check_path_not_in_write(&self.actor.canonical_dir)?;
 
         let scope = self.actor.lock_scope;
         let cur_epoch = self.actor.epoch_gen.load(Ordering::Acquire);
@@ -581,28 +685,19 @@ impl HardwoodKvStore {
         let reader = match cached {
             Some(entry) => entry,
             None => {
-                // H1: never let `hardwood::Db::open_with` recreate a deleted database directory on
-                // read (especially on `read_only: true` handles).
                 let data_path = self.actor.canonical_dir.join("data");
                 match std::fs::metadata(&data_path) {
                     Ok(meta) if meta.is_file() => {}
                     Ok(_) => {
-                        return Err(StorageError::NotADatabase(format!(
+                        return Err(HardwoodError::NotADatabase(format!(
                             "'{}' exists and is not a regular file",
                             data_path.display()
                         )));
                     }
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        return Err(StorageError::NoDatabase(format!(
-                            "database file '{}' does not exist",
-                            data_path.display()
-                        )));
-                    }
-                    Err(err) => return Err(StorageError::Io(err)),
+                    Err(err) => return Err(HardwoodError::Io(err)),
                 }
                 let handle = if self.actor.read_only {
-                    let ro = hardwood::ReadOnly::open(&self.actor.canonical_dir)
-                        .map_err(|e| StorageError::from(HardwoodError::from(e)))?;
+                    let ro = hardwood::ReadOnly::open(&self.actor.canonical_dir)?;
                     ThreadReaderHandle::ReadOnly(Box::new(ro))
                 } else {
                     let mut hw_options = hardwood::Options::default();
@@ -612,13 +707,12 @@ impl HardwoodKvStore {
                     if self.actor.test_no_sync {
                         hw_options = hw_options.test_no_sync();
                     }
-                    let db = hardwood::Db::open_with(&self.actor.canonical_dir, hw_options)
-                        .map_err(|e| StorageError::from(HardwoodError::from(e)))?;
+                    let db = hardwood::Db::open_with(&self.actor.canonical_dir, hw_options)?;
                     ThreadReaderHandle::ReadWrite(db)
                 };
                 if self.actor.closed.load(Ordering::Acquire) {
                     drop(handle);
-                    return Err(StorageError::Closed);
+                    return Err(HardwoodError::Closed);
                 }
                 ThreadReader { handle, closed: Arc::clone(&self.actor.closed), epoch_gen: cur_epoch }
             }
@@ -631,6 +725,18 @@ impl HardwoodKvStore {
         })
     }
 
+    /// Acquires the owner thread's cached `ThreadReaderGuard` after enforcing closed, active-write
+    /// re-entrancy, and on-disk database existence invariants.
+    fn acquire_owner_reader(&self) -> Result<ThreadReaderGuard, StorageError> {
+        self.acquire_owner_reader_hw().map_err(|err| match err {
+            HardwoodError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => StorageError::NoDatabase(format!(
+                "database file '{}' does not exist",
+                self.actor.canonical_dir.join("data").display()
+            )),
+            other => StorageError::from(other),
+        })
+    }
+
     fn with_read_inner<R, E, F>(&self, kept: bool, f: F) -> Result<R, E>
     where
         E: From<StorageError>,
@@ -639,7 +745,7 @@ impl HardwoodKvStore {
         // Two-case reader policy (C2): ONLY the owner thread caches a direct `hardwood::Db`
         // handle in TLS (0 actor hops); every other thread routes through the actor thread so
         // foreign worker threads never leak `hardwood::Db` handles, mmaps, or `own-*` files.
-        if std::thread::current().id() != self.actor.owner_thread {
+        if thread_reader::try_current_thread_id() != Some(self.actor.owner_thread) {
             if self.actor.closed.load(Ordering::Acquire) {
                 return Err(E::from(StorageError::Closed));
             }
@@ -659,6 +765,9 @@ impl HardwoodKvStore {
         }
 
         let mut guard = self.acquire_owner_reader().map_err(E::from)?;
+        // H6: pre-flight 0-page probe on cached `ReadOnly` handles so an already-expired snapshot
+        // refreshes transparently before invoking the caller's closure (keeping `epoch_gen` in sync).
+        self.refresh_owner_readonly_if_expired(&mut guard).map_err(|e| E::from(StorageError::from(e)))?;
         let registry = &self.actor.registry;
         let trimmed = *self.actor.known_trimmed_through.lock().unwrap_or_else(|e| e.into_inner());
         let run_body = |snap: &mut Snap<'_>| -> Result<R, DirectReadErrAdapter<E>> {
@@ -709,7 +818,7 @@ impl HardwoodKvStore {
         E: From<StorageError>,
         F: for<'a> FnOnce(&HardwoodDirectReadTxn<'a>) -> Result<R, E>,
     {
-        if self.actor.read_only || std::thread::current().id() != self.actor.owner_thread {
+        if self.actor.read_only || thread_reader::try_current_thread_id() != Some(self.actor.owner_thread) {
             return self.with_read(|ro| {
                 let seq = crate::layout::u64_to_seq(ro.txnid());
                 let out = f(ro)?;
@@ -829,8 +938,7 @@ impl KvStore for HardwoodKvStore {
         Ok(HardwoodActorWriteTxn {
             unit_queue,
             lock_scope: self.actor.lock_scope,
-            reads_from: info.reads_from,
-            commit_seq: info.commit_seq,
+            phase: info.phase,
             savepoint_depth: 0,
             finished: false,
             _not_send: std::marker::PhantomData,
@@ -850,8 +958,7 @@ impl KvStore for HardwoodKvStore {
         Ok(HardwoodActorWriteTxn {
             unit_queue,
             lock_scope: self.actor.lock_scope,
-            reads_from: info.reads_from,
-            commit_seq: info.commit_seq,
+            phase: info.phase,
             savepoint_depth: 0,
             finished: false,
             _not_send: std::marker::PhantomData,

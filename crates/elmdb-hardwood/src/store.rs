@@ -73,9 +73,10 @@ enum HardwoodHandle {
 /// Note: `hardwood::Db` and `hardwood::ReadOnly` are single-threaded (`!Send`, `!Sync`) by design;
 /// cross-thread callers share a database via `HardwoodKvStore` (`docs/v3/seam.md`).
 pub struct HardwoodStore {
-    /// Lazily spawned per-DB background durability worker; declared BEFORE `handle` so drop order
-    /// always joins the worker and drops its handle before the primary `Db` closes cleanly.
-    durability_worker: RefCell<Option<DurabilityWorker>>,
+    /// Lazily spawned per-DB background durability worker (`Send + Sync`, shared with
+    /// `HardwoodActorHandle` for 0-hop `wait_durable_async`); declared BEFORE `handle` so drop
+    /// order always joins the worker and drops its handle before the primary `Db` closes cleanly.
+    durability_worker: elmdb_storage::locks::sync::Arc<elmdb_storage::locks::sync::Mutex<Option<DurabilityWorker>>>,
     durability_sync_count: elmdb_storage::locks::sync::Arc<elmdb_storage::locks::sync::AtomicU64>,
     /// Lazily spawned cancellable cross-process wake pump; declared BEFORE `handle` so drop order
     /// always stops and joins the wake thread before the primary `Db` closes cleanly.
@@ -115,8 +116,17 @@ elmdb_storage::locks::sync::thread_local! {
     static ACTIVE_WRITES: RefCell<HashSet<PathBuf>> = RefCell::new(HashSet::new());
 }
 
+#[inline]
+fn try_with_active_writes<R>(f: impl FnOnce(&RefCell<HashSet<PathBuf>>) -> R) -> Option<R> {
+    #[cfg(not(any(loom, shuttle)))]
+    return ACTIVE_WRITES.try_with(f).ok();
+    #[cfg(any(loom, shuttle))]
+    Some(ACTIVE_WRITES.with(f))
+}
+
 pub(crate) fn check_path_not_in_write(canonical_dir: &Path) -> Result<(), HardwoodError> {
-    let active = ACTIVE_WRITES.with(|set| set.borrow().contains(canonical_dir));
+    let active =
+        try_with_active_writes(|set| set.try_borrow().map_or(true, |b| b.contains(canonical_dir))).unwrap_or(false);
     if active {
         return Err(HardwoodError::InvalidArgument(format!(
             "re-entrant operation on HardwoodStore '{}' inside an active write",
@@ -132,7 +142,9 @@ struct WriteActiveGuard(PathBuf);
 impl WriteActiveGuard {
     fn enter(canonical_dir: &Path) -> Result<Self, HardwoodError> {
         let dir = canonical_dir.to_path_buf();
-        let inserted = ACTIVE_WRITES.with(|set| set.borrow_mut().insert(dir.clone()));
+        let inserted = try_with_active_writes(|set| set.try_borrow_mut().ok().map(|mut b| b.insert(dir.clone())))
+            .flatten()
+            .unwrap_or(true);
         if !inserted {
             return Err(HardwoodError::InvalidArgument(format!(
                 "re-entrant write on HardwoodStore '{}' inside an active write",
@@ -145,8 +157,10 @@ impl WriteActiveGuard {
 
 impl Drop for WriteActiveGuard {
     fn drop(&mut self) {
-        ACTIVE_WRITES.with(|set| {
-            set.borrow_mut().remove(&self.0);
+        let _ = try_with_active_writes(|set| {
+            if let Ok(mut b) = set.try_borrow_mut() {
+                b.remove(&self.0);
+            }
         });
     }
 }
@@ -274,10 +288,15 @@ fn inspect_entry(path: &Path) -> Result<Option<std::fs::Metadata>, HardwoodError
 /// - Distinguishes legacy v2 LMDB (`data.mdb` -> `WrongFormat`), unsupported hardwood version
 ///   (`WrongFormat`), corrupt/truncated/bad-page-size `data` header (`Corrupted`), foreign file
 ///   (`NotADatabase`), and crash-interrupted `Store::create` (`NotYetMade`, allowed in `OpenOrCreate`).
-fn preflight_open_dir(dir: &Path, mode: OpenMode, expected_test_no_sync: bool) -> Result<bool, HardwoodError> {
+fn preflight_open_dir(
+    dir: &Path,
+    mode: OpenMode,
+    expected_test_no_sync: Option<bool>,
+) -> Result<(bool, bool), HardwoodError> {
+    let fallback_no_sync = expected_test_no_sync.unwrap_or(false);
     let Some(dir_meta) = inspect_entry(dir)? else {
         return match mode {
-            OpenMode::OpenOrCreate => Ok(false),
+            OpenMode::OpenOrCreate => Ok((false, fallback_no_sync)),
             OpenMode::CreateEmpty => {
                 if let Some(parent) = dir.parent()
                     && !parent.as_os_str().is_empty()
@@ -285,7 +304,7 @@ fn preflight_open_dir(dir: &Path, mode: OpenMode, expected_test_no_sync: bool) -
                     std::fs::create_dir_all(parent)?;
                 }
                 match std::fs::create_dir(dir) {
-                    Ok(()) => Ok(true),
+                    Ok(()) => Ok((true, fallback_no_sync)),
                     Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(HardwoodError::InvalidArgument(
                         format!("target directory '{}' already exists", dir.display()),
                     )),
@@ -307,7 +326,7 @@ fn preflight_open_dir(dir: &Path, mode: OpenMode, expected_test_no_sync: bool) -
         if entries.next().transpose()?.is_some() {
             return Err(HardwoodError::InvalidArgument(format!("target directory '{}' is not empty", dir.display())));
         }
-        return Ok(false);
+        return Ok((false, fallback_no_sync));
     }
 
     let data_path = dir.join("data");
@@ -323,7 +342,7 @@ fn preflight_open_dir(dir: &Path, mode: OpenMode, expected_test_no_sync: bool) -
                 )));
             }
             match mode {
-                OpenMode::OpenOrCreate => Ok(false),
+                OpenMode::OpenOrCreate => Ok((false, fallback_no_sync)),
                 OpenMode::OpenExisting => Err(HardwoodError::NotADatabase(format!(
                     "directory '{}' does not contain a hardwood database",
                     dir.display()
@@ -341,7 +360,9 @@ fn preflight_open_dir(dir: &Path, mode: OpenMode, expected_test_no_sync: bool) -
             let prefix = read_header_prefix(&data_path)?;
             match validate_hardwood_data_header(&prefix) {
                 HeaderCheck::Valid { db_id, test_no_sync } => {
-                    if test_no_sync != expected_test_no_sync {
+                    if let Some(expected) = expected_test_no_sync
+                        && test_no_sync != expected
+                    {
                         return Err(HardwoodError::WrongFormat(if test_no_sync {
                             format!(
                                 "'{}' was created with unsafeTestNoSync (hardtest) and cannot be opened without unsafeTestNoSync",
@@ -355,7 +376,7 @@ fn preflight_open_dir(dir: &Path, mode: OpenMode, expected_test_no_sync: bool) -
                         }));
                     }
                     preflight_journal_segments(dir, db_id)?;
-                    Ok(false)
+                    Ok((false, test_no_sync))
                 }
                 HeaderCheck::NotYetMade => {
                     if inspect_entry(&lmdb_path)?.is_some() {
@@ -367,7 +388,7 @@ fn preflight_open_dir(dir: &Path, mode: OpenMode, expected_test_no_sync: bool) -
                     match mode {
                         // Crash-interrupted `Store::create` or concurrent fresh `open_or_create`:
                         // let `hardwood`'s `Lock::Recovery` handle `NotYetMade` safely.
-                        OpenMode::OpenOrCreate => Ok(false),
+                        OpenMode::OpenOrCreate => Ok((false, fallback_no_sync)),
                         OpenMode::OpenExisting => Err(HardwoodError::NotADatabase(format!(
                             "'{}' is uninitialized (not yet made)",
                             data_path.display()
@@ -421,11 +442,21 @@ impl HardwoodStore {
     /// Opens an existing `hardwood` database in `dir` strictly read-only (`hardwood::ReadOnly`),
     /// writing zero files, creating no `own-*` session files, and succeeding on real EROFS mounts.
     pub fn open_read_only(dir: impl AsRef<Path>) -> Result<Self, HardwoodError> {
+        Self::open_read_only_with_no_sync(dir, false)
+    }
+
+    /// Opens an existing `hardwood` database strictly read-only (`hardwood::ReadOnly`) while
+    /// enforcing that its sync-mode header (`hardwood` vs `hardtest`) matches `expected_test_no_sync`.
+    pub(crate) fn open_read_only_with_no_sync(
+        dir: impl AsRef<Path>,
+        expected_test_no_sync: bool,
+    ) -> Result<Self, HardwoodError> {
         let dir_path = dir.as_ref();
         if let Ok(canon) = std::fs::canonicalize(dir_path) {
             check_path_not_in_write(&canon)?;
         }
-        let _ = preflight_open_dir(dir_path, OpenMode::OpenExisting, false)?;
+        let (_, actual_test_no_sync) =
+            preflight_open_dir(dir_path, OpenMode::OpenExisting, Some(expected_test_no_sync))?;
 
         let canonical_dir = std::fs::canonicalize(dir_path)?;
         let (ro, initial_head, epoch) = {
@@ -447,12 +478,12 @@ impl HardwoodStore {
         };
 
         Ok(Self {
-            durability_worker: RefCell::new(None),
+            durability_worker: elmdb_storage::locks::sync::Arc::new(elmdb_storage::locks::sync::Mutex::new(None)),
             durability_sync_count: elmdb_storage::locks::sync::Arc::new(elmdb_storage::locks::sync::AtomicU64::new(0)),
             wake_pump: RefCell::new(ExternalChangePump::new(initial_head)),
             handle: HardwoodHandle::ReadOnly(Box::new(RefCell::new(ro))),
             dir: canonical_dir,
-            test_no_sync: false,
+            test_no_sync: actual_test_no_sync,
             open_report: HardwoodOpenReport { restored: None },
             known_replacement_epoch: Cell::new(epoch),
             known_trimmed_through: elmdb_storage::locks::sync::Arc::new(elmdb_storage::locks::sync::Mutex::new(None)),
@@ -467,6 +498,12 @@ impl HardwoodStore {
     #[must_use]
     pub fn is_read_only(&self) -> bool {
         matches!(self.handle, HardwoodHandle::ReadOnly(_))
+    }
+
+    /// Returns `true` when this store was opened in `test_no_sync` (`hardtest`) mode.
+    #[must_use]
+    pub(crate) fn is_test_no_sync(&self) -> bool {
+        self.test_no_sync
     }
 
     /// Reopens the underlying `hardwood::ReadOnly` handle at the newest checkpoint/journal head.
@@ -519,7 +556,7 @@ impl HardwoodStore {
         if let Ok(canon) = std::fs::canonicalize(dir_path) {
             check_path_not_in_write(&canon)?;
         }
-        let created_dir = preflight_open_dir(dir_path, mode, test_no_sync)?;
+        let (created_dir, _) = preflight_open_dir(dir_path, mode, Some(test_no_sync))?;
 
         let db = match Db::open_with(dir_path, options) {
             Ok(db) => db,
@@ -547,7 +584,7 @@ impl HardwoodStore {
         let initial_head = db.committed();
 
         Ok(Self {
-            durability_worker: RefCell::new(None),
+            durability_worker: elmdb_storage::locks::sync::Arc::new(elmdb_storage::locks::sync::Mutex::new(None)),
             durability_sync_count: elmdb_storage::locks::sync::Arc::new(elmdb_storage::locks::sync::AtomicU64::new(0)),
             wake_pump: RefCell::new(ExternalChangePump::new(initial_head)),
             handle: HardwoodHandle::ReadWrite(db),
@@ -570,9 +607,9 @@ impl HardwoodStore {
         }
     }
 
-    /// Runs `f` against a `ReadOnly` handle, transparently refreshing the handle on
-    /// `hardwood::Error::Expired` before returning `HardwoodError::SnapshotExpired` so retry loops
-    /// immediately observe the newest checkpoint on their next attempt.
+    /// Runs `f` against a `ReadOnly` handle, pre-flight refreshing an already-expired handle via a
+    /// 0-page check before invoking `f`, and also refreshing on mid-closure `Expired` so retry
+    /// loops immediately observe the newest checkpoint on their next attempt.
     fn run_read_only_snap<T, E>(
         &self,
         cell: &RefCell<ReadOnly>,
@@ -584,6 +621,9 @@ impl HardwoodStore {
         let mut ro = cell.try_borrow_mut().map_err(|_| {
             E::from(HardwoodError::InvalidArgument("re-entrant read on ReadOnly HardwoodStore".to_owned()))
         })?;
+        if matches!(ro.read(|_| Ok::<_, hardwood::Error>(())), Err(hardwood::Error::Expired)) {
+            *ro = ReadOnly::open(&self.dir).map_err(|e| E::from(HardwoodError::from(e)))?;
+        }
         let res = ro.read(|snap| f(snap).map_err(ReadErrAdapter::Inner));
         match res {
             Ok((val, seq)) => {
@@ -882,7 +922,7 @@ impl HardwoodStore {
             }
         }
         let rejected = {
-            let mut slot = self.durability_worker.borrow_mut();
+            let mut slot = self.durability_worker.lock().unwrap_or_else(|e| e.into_inner());
             if slot.is_none() {
                 match DurabilityWorker::spawn(
                     self.dir.clone(),
@@ -899,7 +939,7 @@ impl HardwoodStore {
             }
             slot.as_ref().expect("worker initialized").try_enqueue(seq, on_settled).err()
         };
-        // Invoke synchronous rejection strictly AFTER `slot` borrow is dropped.
+        // Invoke synchronous rejection strictly AFTER `slot` lock is dropped.
         if let Some((cb, err)) = rejected {
             cb(Err(err));
         }
@@ -929,13 +969,20 @@ impl HardwoodStore {
         elmdb_storage::locks::sync::Arc::clone(&self.durability_sync_count)
     }
 
+    pub(crate) fn durability_worker_handle(
+        &self,
+    ) -> elmdb_storage::locks::sync::Arc<elmdb_storage::locks::sync::Mutex<Option<DurabilityWorker>>> {
+        elmdb_storage::locks::sync::Arc::clone(&self.durability_worker)
+    }
+
     /// Shuts down the lazy durability worker (running one final sync covering queued waiters,
     /// rejecting any leftovers with [`HardwoodError::Closed`], and joining the worker thread).
     ///
     /// Idempotent; safe to call before closing or dropping the store.
     pub fn shutdown_durability_worker(&self) {
         self.closed.set(true);
-        if let Some(mut worker) = self.durability_worker.borrow_mut().take() {
+        let taken = self.durability_worker.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(mut worker) = taken {
             worker.shutdown();
         }
     }
@@ -1030,7 +1077,11 @@ impl HardwoodStore {
         if seq == Seq::NONE {
             return Ok(Durability::Durable);
         }
-        Ok(self.require_rw()?.wait_durable(seq)?)
+        let db = self.require_rw()?;
+        let head = db.committed();
+        let sync_target = crate::durability::effective_sync_target(seq, head);
+        let outcome = db.wait_durable(sync_target)?;
+        if sync_target == seq { Ok(outcome) } else { Ok(db.durable(seq)?) }
     }
 
     /// Waits until `seq` is durable, failing with [`HardwoodError::DurabilityLost`] if lost or
@@ -1051,9 +1102,12 @@ impl HardwoodStore {
         match &self.handle {
             HardwoodHandle::ReadWrite(db) => Ok(db.committed()),
             HardwoodHandle::ReadOnly(cell) => {
-                let ro = cell.try_borrow().map_err(|_| {
+                let mut ro = cell.try_borrow_mut().map_err(|_| {
                     HardwoodError::InvalidArgument("re-entrant committed() on ReadOnly HardwoodStore".to_owned())
                 })?;
+                if matches!(ro.read(|_| Ok::<_, hardwood::Error>(())), Err(hardwood::Error::Expired)) {
+                    *ro = hardwood::ReadOnly::open(&self.dir)?;
+                }
                 Ok(ro.seq())
             }
         }
@@ -1345,16 +1399,38 @@ mod store_unit_tests {
             last_seq = c.seq;
             rw_adv.close();
         }
-        let exp_err = ro
-            .read(|s| Ok::<_, HardwoodError>(s.get(crate::layout::TREE_ENTITIES, b"a")?))
-            .expect_err("2 clean-close checkpoints must expire ReadOnly snapshot");
-        assert!(matches!(exp_err, HardwoodError::SnapshotExpired(_)), "expected SnapshotExpired, got {exp_err:?}");
+        // H6: pre-flight expired `ReadOnly` refreshes transparently in 1 call before invoking the
+        // closure, while 2 checkpoints occurring *inside* the closure return `SnapshotExpired` and
+        // refresh cleanly on the next call.
         let (v_after, seq_after) = ro
             .read(|s| Ok::<_, HardwoodError>(s.get(crate::layout::TREE_ENTITIES, b"cp-1")?))
-            .expect("retry after expire");
+            .expect("pre-flight expired ReadOnly refreshes transparently");
         assert_eq!(v_after.as_deref(), Some(&b"ok"[..]));
         assert!(seq_after >= last_seq, "refreshed ReadOnly must see latest checkpoint/commits");
         assert_eq!(ro.committed().expect("committed after expire"), seq_after);
+
+        let mid_exp_err = ro
+            .read(|s| {
+                let _ = s.get(crate::layout::TREE_ENTITIES, b"a")?;
+                for step in 2u8..4 {
+                    let rw_adv = HardwoodStore::open(dir.path()).expect("open checkpoint writer mid-snap");
+                    let key = format!("cp-{step}");
+                    rw_adv
+                        .write(|tx| {
+                            tx.put(crate::layout::TREE_ENTITIES, key.as_bytes(), b"mid")?;
+                            Ok::<_, HardwoodError>(())
+                        })
+                        .expect("write mid checkpoint row");
+                    rw_adv.close();
+                }
+                Ok::<_, HardwoodError>(())
+            })
+            .expect_err("2 clean-close checkpoints inside closure must return SnapshotExpired");
+        assert!(matches!(mid_exp_err, HardwoodError::SnapshotExpired(_)), "got {mid_exp_err:?}");
+        let (v_mid, _) = ro
+            .read(|s| Ok::<_, HardwoodError>(s.get(crate::layout::TREE_ENTITIES, b"cp-3")?))
+            .expect("read after mid-closure expire");
+        assert_eq!(v_mid.as_deref(), Some(&b"mid"[..]));
 
         // Low #7: closed ReadOnly wait_durable_async returns Err(Closed).
         ro.shutdown_workers();

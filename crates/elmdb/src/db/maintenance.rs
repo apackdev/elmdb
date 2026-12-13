@@ -281,16 +281,17 @@ impl Database {
     pub fn check(&self, index_name: Option<&str>) -> Result<CheckReport> {
         let eng = self.enter_op()?;
         self.forbid_inside_txn("check")?;
-        let schema = self.fresh_schema(&eng)?;
+        let schema = retry_on_snapshot_expired(|| self.fresh_schema(&eng))?;
         let idx_id = match index_name {
             Some(name) => Some(resolve_unique_index_id(&schema, name)?),
             None => None,
         };
-        let proj_report = self.registry.check(&eng, idx_id)?;
+        let proj_report = retry_on_snapshot_expired(|| self.registry.check(&eng, idx_id))?;
         let mut report = CheckReport::from_proj(proj_report);
         if idx_id.is_none() {
-            let primary_mismatches =
-                eng.with_read_pinned_kept(|ro, ro_schema| check_primary_integrity(ro, ro_schema, &eng.dbs(), 16))?;
+            let primary_mismatches = retry_on_snapshot_expired(|| {
+                eng.with_read_pinned_kept(|ro, ro_schema| check_primary_integrity(ro, ro_schema, &eng.dbs(), 16))
+            })?;
             if !primary_mismatches.is_empty() {
                 report.clean = false;
                 report.mismatches.extend(primary_mismatches);
@@ -601,60 +602,62 @@ impl Database {
     pub(crate) fn snapshot_for_dump(&self) -> Result<DumpSnapshot> {
         let eng = self.enter_op()?;
         self.forbid_inside_txn("dump")?;
-        eng.with_read_pinned_kept(|ro, schema| {
-            let dbs = eng.dbs();
+        retry_on_snapshot_expired(|| {
+            eng.with_read_pinned_kept(|ro, schema| {
+                let dbs = eng.dbs();
 
-            let mut rows = Vec::new();
-            {
-                let mut cur = ro.cursor(dbs.entities)?;
-                let mut item = cur.first()?;
-                while let Some((k, _)) = item {
-                    if k.len() == 8 {
-                        let ek = EntityKey::from_ne_bytes(k.as_ref().try_into().expect("8"));
-                        if let Some(row_and_extra) = elmdb_engine::read_raw_dump_row(ro, schema, &dbs, ek)? {
-                            rows.push(row_and_extra);
+                let mut rows = Vec::new();
+                {
+                    let mut cur = ro.cursor(dbs.entities)?;
+                    let mut item = cur.first()?;
+                    while let Some((k, _)) = item {
+                        if k.len() == 8 {
+                            let ek = EntityKey::from_ne_bytes(k.as_ref().try_into().expect("8"));
+                            if let Some(row_and_extra) = elmdb_engine::read_raw_dump_row(ro, schema, &dbs, ek)? {
+                                rows.push(row_and_extra);
+                            }
                         }
-                    }
-                    item = cur.next()?;
-                }
-            }
-
-            let mut edges = Vec::new();
-            for (r, _) in &rows {
-                edges.extend(read_relations_out_in_txn(ro, schema, &dbs, &r.id, None)?);
-            }
-
-            let mut embeddings = Vec::new();
-            for def in &schema.indexes {
-                if let IndexKind::Vector { dims, .. } = &def.kind {
-                    for (r, _) in &rows {
-                        if r.type_id != def.type_id {
-                            continue;
-                        }
-                        let vecs = read_entity_embeddings(ro, &dbs, def.id, r.key, *dims as usize)?;
-                        if !vecs.is_empty() {
-                            embeddings.push((def.name.clone(), r.id.clone(), vecs));
-                        }
+                        item = cur.next()?;
                     }
                 }
-            }
-            let counters = list_counters_in_txn(ro, &dbs)?;
-            let cursors = ro
-                .list_cursors_for_dump()
-                .map_err(|e| ElmdbError::from(StorageError::from(e)))?
-                .into_iter()
-                .map(|c| (c.name, c.value.version, c.caught_up))
-                .collect();
-            let (next_entity_key, next_rel_key) = elmdb_engine::read_sequence_hwms_in_txn(ro, &dbs)?;
-            Ok(DumpSnapshot {
-                schema: Arc::clone(schema),
-                rows,
-                edges,
-                embeddings,
-                counters,
-                cursors,
-                next_entity_key,
-                next_rel_key,
+
+                let mut edges = Vec::new();
+                for (r, _) in &rows {
+                    edges.extend(read_relations_out_in_txn(ro, schema, &dbs, &r.id, None)?);
+                }
+
+                let mut embeddings = Vec::new();
+                for def in &schema.indexes {
+                    if let IndexKind::Vector { dims, .. } = &def.kind {
+                        for (r, _) in &rows {
+                            if r.type_id != def.type_id {
+                                continue;
+                            }
+                            let vecs = read_entity_embeddings(ro, &dbs, def.id, r.key, *dims as usize)?;
+                            if !vecs.is_empty() {
+                                embeddings.push((def.name.clone(), r.id.clone(), vecs));
+                            }
+                        }
+                    }
+                }
+                let counters = list_counters_in_txn(ro, &dbs)?;
+                let cursors = ro
+                    .list_cursors_for_dump()
+                    .map_err(|e| ElmdbError::from(StorageError::from(e)))?
+                    .into_iter()
+                    .map(|c| (c.name, c.value.version, c.caught_up))
+                    .collect();
+                let (next_entity_key, next_rel_key) = elmdb_engine::read_sequence_hwms_in_txn(ro, &dbs)?;
+                Ok(DumpSnapshot {
+                    schema: Arc::clone(schema),
+                    rows,
+                    edges,
+                    embeddings,
+                    counters,
+                    cursors,
+                    next_entity_key,
+                    next_rel_key,
+                })
             })
         })
     }

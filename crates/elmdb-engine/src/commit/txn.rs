@@ -175,6 +175,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         let (txn, _writer_guard) = txn.into_parts();
         let prev_commit_seq = read_commit_seq(&txn, &self.dbs)?;
         let commit_seq = self.next_commit_seq(&txn)?;
+        let reads_from = txn.reads_from_seq().unwrap_or(prev_commit_seq);
         let now_ms = self.clock.now_ms();
 
         let mut ctx = TxnCtx {
@@ -183,8 +184,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
             _writer_guard,
             schema,
             prev_commit_seq,
-            commit_seq,
-            write_upgraded: true,
+            phase: elmdb_storage::UnitPhase::Writing { reads_from, commit_seq },
             now_ms,
             dirty: false,
             total_deltas: DeltaBatch::new(),
@@ -232,13 +232,13 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
     {
         let (txn, schema) = self.begin_write_with_fresh_schema_mode(true)?;
         let (txn, _writer_guard) = txn.into_parts();
-        let is_lazy = txn.reads_from_seq().is_some() && txn.commit_seq_override().is_none();
-        let (prev_commit_seq, commit_seq, write_upgraded) = if is_lazy {
-            (0, 0, false)
-        } else {
-            let prev = read_commit_seq(&txn, &self.dbs)?;
-            let next = self.next_commit_seq(&txn)?;
-            (prev, next, true)
+        let (prev_commit_seq, phase) = match (txn.reads_from_seq(), txn.commit_seq_override()) {
+            (Some(read_seq), None) => (0, elmdb_storage::UnitPhase::Reading { read_seq }),
+            (rf_opt, _) => {
+                let prev = read_commit_seq(&txn, &self.dbs)?;
+                let next = self.next_commit_seq(&txn)?;
+                (prev, elmdb_storage::UnitPhase::Writing { reads_from: rf_opt.unwrap_or(prev), commit_seq: next })
+            }
         };
         let now_ms = self.clock.now_ms();
         Ok(TxnCtx {
@@ -247,8 +247,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
             _writer_guard,
             schema,
             prev_commit_seq,
-            commit_seq,
-            write_upgraded,
+            phase,
             now_ms,
             dirty: false,
             total_deltas: DeltaBatch::new(),
@@ -274,6 +273,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         let (txn, _writer_guard) = txn.into_parts();
         let prev_commit_seq = read_commit_seq(&txn, &self.dbs)?;
         let commit_seq = self.next_commit_seq(&txn)?;
+        let reads_from = txn.reads_from_seq().unwrap_or(prev_commit_seq);
         let now_ms = self.clock.now_ms();
 
         let mut ctx = TxnCtx {
@@ -282,8 +282,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
             _writer_guard,
             schema,
             prev_commit_seq,
-            commit_seq,
-            write_upgraded: true,
+            phase: elmdb_storage::UnitPhase::Writing { reads_from, commit_seq },
             now_ms,
             dirty: false,
             total_deltas: DeltaBatch::new(),
@@ -339,28 +338,37 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
         Ok(Some(decode_row_header(&raw)?.0.ext_id))
     }
 
-    /// Pending monotonic commit sequence number assigned to this write transaction.
+    /// Current [`elmdb_storage::UnitPhase`] of this transaction (`Reading` vs `Writing`).
+    pub fn phase(&self) -> elmdb_storage::UnitPhase {
+        self.phase
+    }
+
+    /// Effective sequence number of this unit (`commit_seq` once upgraded, or `read_seq` while reading).
     pub fn commit_seq(&self) -> u64 {
-        self.commit_seq
+        self.phase.effective_seq()
     }
 
     /// Pending monotonic commit sequence number, or `None` if this lazy unit has not yet upgraded
     /// to a writer.
     pub fn pending_commit_seq(&self) -> Option<u64> {
-        if self.write_upgraded { Some(self.commit_seq) } else { None }
+        self.phase.pending_commit_seq()
     }
 
     /// Upgrades a lazy read-to-write unit into a writer transaction on its first write, verifying
-    /// tracked read ranges and capturing `prev_commit_seq` + `commit_seq` under the writer lock.
-    /// No-op once already upgraded or on eager storage backends.
+    /// tracked read ranges and capturing `(reads_from, prev_commit_seq, commit_seq)` under the
+    /// writer lock. No-op once already upgraded or on eager storage backends.
     pub fn ensure_write_ready(&mut self) -> Result<()> {
-        if self.write_upgraded {
+        if matches!(self.phase, elmdb_storage::UnitPhase::Writing { .. }) {
             return Ok(());
         }
+        // `begin_write_with_fresh_schema_mode(true)` always reads `meta["schema_epoch"]` into the
+        // lazy unit's tracked MVCC read set, so any concurrent schema-epoch change causes
+        // `ensure_write_upgraded()` below to fail with `WriteConflict`.
         self.txn.ensure_write_upgraded()?;
         self.prev_commit_seq = read_commit_seq(&self.txn, &self.engine.dbs)?;
-        self.commit_seq = self.engine.next_commit_seq(&self.txn)?;
-        self.write_upgraded = true;
+        let commit_seq = self.engine.next_commit_seq(&self.txn)?;
+        let reads_from = self.txn.reads_from_seq().unwrap_or(self.prev_commit_seq);
+        self.phase = elmdb_storage::UnitPhase::Writing { reads_from, commit_seq };
         Ok(())
     }
 
@@ -655,7 +663,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
         let entity_deltas: Vec<EntityDelta> = deltas.entities.values().cloned().collect();
         let edge_deltas: Vec<EdgeDelta> = deltas.edges.values().cloned().collect();
         self.active_hook_deltas = Some(deltas);
-        Ok(Some(HookRoundSnapshot { commit_seq: self.commit_seq, touched_types, entity_deltas, edge_deltas }))
+        Ok(Some(HookRoundSnapshot { commit_seq: self.commit_seq(), touched_types, entity_deltas, edge_deltas }))
     }
 
     /// Runs registered Rust `Engine` `beforeCommit` hooks matching `touched_types` for the current round.
@@ -713,8 +721,8 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
         }
         self.ensure_write_ready()?;
         self.total_deltas.recompute_touched();
-        self.txn.put(self.engine.dbs.meta, META_COMMIT_SEQ_KEY, &self.commit_seq.to_le_bytes())?;
-        let commit_seq = self.commit_seq;
+        let commit_seq = self.commit_seq();
+        self.txn.put(self.engine.dbs.meta, META_COMMIT_SEQ_KEY, &commit_seq.to_le_bytes())?;
         let (receipt, durable, summary) = self.commit_with_summary_and_sync(want_summary, force_sync)?;
         Ok(Some(TxnCommitOutcome { commit_seq, receipt, durable, summary }))
     }
@@ -923,8 +931,9 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
         }
         let durable = force_sync;
         self.engine.record_verified_schema_seq(self.schema.epoch, receipt.txnid);
+        let commit_seq = self.phase.effective_seq();
         let summary = want_summary.then(|| CommitDeltaSummary {
-            seq: self.commit_seq,
+            seq: commit_seq,
             prev_seq: self.prev_commit_seq,
             maint_seq,
             schema_epoch: self.schema.epoch,

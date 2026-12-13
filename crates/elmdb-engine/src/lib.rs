@@ -31,6 +31,7 @@ pub use commit::{
     scan_live_type_keys_in_range, scan_type_keys, scan_type_keys_in_range, set_counter_in_txn,
     visit_adj_in_with_cursor, visit_adj_out_with_cursor,
 };
+pub use elmdb_storage::UnitPhase;
 pub use ids::{EntityKey, FieldId, FieldMask, IndexId, RelKey, RelKindId, RoleId, TypeId, TypeMask};
 pub use row::{
     DecodedFieldRef, INLINE_BLOB_THRESHOLD, MAX_EXT_ID_BYTES, MAX_INLINE_ROW_BYTES, PackedEdge, PackedRow,

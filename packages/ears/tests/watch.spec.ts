@@ -1894,5 +1894,44 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
     e3.watches.flushSync(10_000);
     expect(delivered).toEqual([0]);
     cw3.stop();
+
+    // 3. Transient `SNAPSHOT_EXPIRED` from `db.readTrackedWatch` retries transparently before
+    //    `heard()` runs without dropping the watch update, resolving `caughtUp()` early, or firing `onWatchError`.
+    const h4 = temps.open({ schema: watchSchema });
+    const c4 = createFakeClock(20_000);
+    let expireRemaining = 2;
+    const proxyDb4 = new Proxy(h4.database, {
+      get(target, prop) {
+        if (prop === 'readTrackedWatch') {
+          return (watchId: number, cb: () => unknown) => {
+            if (expireRemaining > 0) {
+              expireRemaining -= 1;
+              cb();
+              throw new EarsError('SNAPSHOT_EXPIRED', 'simulated mid-closure snapshot expiry');
+            }
+            return target.readTrackedWatch(watchId, cb);
+          };
+        }
+        const val = Reflect.get(target, prop, target);
+        return typeof val === 'function' ? val.bind(target) : val;
+      },
+    });
+    const errors4: EarsError[] = [];
+    const e4 = createEarsEngine({ database: proxyDb4, clock: c4, onWatchError: (err) => errors4.push(err) });
+    const heard4: number[] = [];
+    const cw4 = e4.watch(
+      () => e4.query.of('Task').count(),
+      (n) => heard4.push(n),
+    );
+    e4.watches.flushSync(20_000);
+    expect(heard4).toEqual([0]);
+    expect(errors4).toEqual([]);
+
+    expireRemaining = 2;
+    e4.create('Task', { title: 'after-expiry', done: false });
+    e4.watches.flushSync(20_100);
+    expect(heard4).toEqual([0, 1]);
+    expect(errors4).toEqual([]);
+    cw4.stop();
   });
 });

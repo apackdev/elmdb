@@ -87,37 +87,6 @@ pub(super) fn values_equal(a: &CanonicalValue, b: &CanonicalValue) -> bool {
     a == b
 }
 
-pub(super) fn compare_values(a: &CanonicalValue, b: &CanonicalValue) -> Option<Ordering> {
-    if let Some(ord) = compare_numeric(a, b) {
-        return Some(ord);
-    }
-    match (a, b) {
-        (CanonicalValue::Bool(x), CanonicalValue::Bool(y)) => Some(x.cmp(y)),
-        (CanonicalValue::Timestamp { ms: m1, ns: n1 }, CanonicalValue::Timestamp { ms: m2, ns: n2 }) => {
-            Some(m1.cmp(m2).then_with(|| n1.cmp(n2)))
-        }
-        (CanonicalValue::EntityRef(x), CanonicalValue::EntityRef(y)) => Some(x.cmp(y)),
-        (CanonicalValue::String(x), CanonicalValue::String(y)) => Some(x.cmp(y)),
-        (CanonicalValue::DanglingRef(x), CanonicalValue::DanglingRef(y)) => Some(x.cmp(y)),
-        _ => None,
-    }
-}
-
-pub(super) fn type_rank(v: &CanonicalValue) -> u8 {
-    match v {
-        CanonicalValue::Null => 0,
-        CanonicalValue::Bool(_) => 1,
-        CanonicalValue::Int(_) | CanonicalValue::Float(_) => 2,
-        CanonicalValue::Timestamp { .. } => 3,
-        CanonicalValue::EntityRef(_) => 4,
-        CanonicalValue::String(_) => 5,
-        CanonicalValue::DanglingRef(_) => 6,
-        CanonicalValue::Bytes(_) => 7,
-        CanonicalValue::Array(_) => 8,
-        CanonicalValue::Object(_) => 9,
-    }
-}
-
 pub(super) fn cached_levenshtein_builder(dist: u8) -> &'static LevenshteinAutomatonBuilder {
     static B0: OnceLock<LevenshteinAutomatonBuilder> = OnceLock::new();
     static B1: OnceLock<LevenshteinAutomatonBuilder> = OnceLock::new();
@@ -127,49 +96,6 @@ pub(super) fn cached_levenshtein_builder(dist: u8) -> &'static LevenshteinAutoma
         1 => B1.get_or_init(|| LevenshteinAutomatonBuilder::new(1, true)),
         _ => B2.get_or_init(|| LevenshteinAutomatonBuilder::new(2, true)),
     }
-}
-
-pub fn compare_values_total(a: &CanonicalValue, b: &CanonicalValue) -> Ordering {
-    if let Some(ord) = compare_values(a, b) {
-        return ord;
-    }
-    type_rank(a).cmp(&type_rank(b)).then_with(|| match (a, b) {
-        (CanonicalValue::Float(x), CanonicalValue::Float(y)) => x.total_cmp(y),
-        (CanonicalValue::Int(_), CanonicalValue::Float(y)) => {
-            if y.is_sign_negative() {
-                Ordering::Greater
-            } else {
-                Ordering::Less
-            }
-        }
-        (CanonicalValue::Float(x), CanonicalValue::Int(_)) => {
-            if x.is_sign_negative() {
-                Ordering::Less
-            } else {
-                Ordering::Greater
-            }
-        }
-        (CanonicalValue::Bytes(x), CanonicalValue::Bytes(y)) => x.cmp(y),
-        (CanonicalValue::Array(xs), CanonicalValue::Array(ys)) => {
-            for (x, y) in xs.iter().zip(ys.iter()) {
-                let ord = compare_values_total(x, y);
-                if ord != Ordering::Equal {
-                    return ord;
-                }
-            }
-            xs.len().cmp(&ys.len())
-        }
-        (CanonicalValue::Object(xs), CanonicalValue::Object(ys)) => {
-            for ((kx, vx), (ky, vy)) in xs.iter().zip(ys.iter()) {
-                let ord = kx.cmp(ky).then_with(|| compare_values_total(vx, vy));
-                if ord != Ordering::Equal {
-                    return ord;
-                }
-            }
-            xs.len().cmp(&ys.len())
-        }
-        _ => Ordering::Equal,
-    })
 }
 
 pub(super) fn encode_canonical_value_key(val: &CanonicalValue, out: &mut Vec<u8>) {
@@ -239,16 +165,7 @@ pub(super) fn encode_canonical_value_key(val: &CanonicalValue, out: &mut Vec<u8>
 
 pub(super) fn canonical_group_key(val: &CanonicalValue) -> Vec<u8> {
     let mut out = Vec::new();
-    match value::encode_compound_values(&[val]) {
-        ValueKeyClass::Indexed(bytes) => {
-            out.push(1);
-            out.extend_from_slice(&bytes);
-        }
-        ValueKeyClass::Long | ValueKeyClass::Without | ValueKeyClass::Unordered => {
-            out.push(2);
-            encode_canonical_value_key(val, &mut out);
-        }
-    }
+    encode_canonical_value_key(val, &mut out);
     out
 }
 
@@ -266,26 +183,15 @@ pub(super) fn compare_with_collator(
 }
 
 /// Stable 64-bit value hash for Tier-1 `IndexedEq(IndexId, ValueHash64)` read tracking!
-/// Uses `encode_compound_values` so `Int(5)` and `Float(5.0)` hash identically (both top-level and nested)!
+/// Hashes the full untruncated `encode_canonical_value_key` stream so `Int(5)` and `Float(5.0)`
+/// hash identically at every nesting depth and `> 240 B` values never collide on prefix alone.
 pub fn hash_canonical_value(val: &CanonicalValue) -> u64 {
+    let mut enc = Vec::new();
+    encode_canonical_value_key(val, &mut enc);
     let mut h = 0xcbf2_9ce4_8422_2325u64;
-    let mut mix = |bytes: &[u8]| {
-        for &b in bytes {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x0000_0100_0000_01B3);
-        }
-    };
-    match value::encode_compound_values(&[val]) {
-        ValueKeyClass::Indexed(bytes) => {
-            mix(&[1]);
-            mix(&bytes);
-        }
-        ValueKeyClass::Long | ValueKeyClass::Without | ValueKeyClass::Unordered => {
-            let mut enc = Vec::new();
-            encode_canonical_value_key(val, &mut enc);
-            mix(&[2]);
-            mix(&enc);
-        }
+    for &b in &enc {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
     }
     h
 }

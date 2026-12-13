@@ -203,16 +203,13 @@ fn estimate_conjunct_cost_covers_all_filter_variants() {
         u64::MAX / 4
     );
 
-    // In: empty -> 0, indexed -> sum (5), unindexable/Null element -> u64::MAX / 4, unindexed -> u64::MAX / 4.
+    // In: empty -> 0, indexed -> sum (5), indexed Null element -> exact TAG_MAIN PART_NULL count (0), unindexed -> u64::MAX / 4.
     assert_eq!(estimate_conjunct_cost(&ctx, tid, &FilterExpr::In(fk, vec![])).unwrap(), 0);
     assert_eq!(
         estimate_conjunct_cost(&ctx, tid, &FilterExpr::In(fk, vec![CanonicalValue::String("hit".into())])).unwrap(),
         5
     );
-    assert_eq!(
-        estimate_conjunct_cost(&ctx, tid, &FilterExpr::In(fk, vec![CanonicalValue::Null])).unwrap(),
-        u64::MAX / 4
-    );
+    assert_eq!(estimate_conjunct_cost(&ctx, tid, &FilterExpr::In(fk, vec![CanonicalValue::Null])).unwrap(), 0);
     assert_eq!(
         estimate_conjunct_cost(&ctx, tid, &FilterExpr::In(fu, vec![CanonicalValue::String("hit".into())])).unwrap(),
         u64::MAX / 4
@@ -250,6 +247,18 @@ fn estimate_conjunct_cost_covers_all_filter_variants() {
         estimate_conjunct_cost(&ctx, tid, &FilterExpr::Range { field: fk, low: None, high: None }).unwrap(),
         u64::MAX / 2
     );
+    // One-hot uncomparable `Null` and cross-type `Range` bounds fold to cost `0` (kills `!lo_comp || !hi_comp || pair_comp`):
+    for expr in [
+        FilterExpr::Range { field: fu, low: Some((CanonicalValue::Null, true)), high: None },
+        FilterExpr::Range { field: fu, low: None, high: Some((CanonicalValue::Null, true)) },
+        FilterExpr::Range {
+            field: fu,
+            low: Some((CanonicalValue::Int(1), true)),
+            high: Some((CanonicalValue::String("z".into()), true)),
+        },
+    ] {
+        assert_eq!(estimate_conjunct_cost(&ctx, tid, &expr).unwrap(), 0);
+    }
 
     // StartsWith indexed vs unindexed.
     assert_eq!(estimate_conjunct_cost(&ctx, tid, &FilterExpr::StartsWith(fk, "hi".into())).unwrap(), 5);
@@ -429,9 +438,9 @@ fn stack3_cached_strategy_cursor_prefix_hits_and_bounds() {
         ctx.order_plan_consumed = false;
         assert!(matches!(bind_order_plan(&mut ctx, src_n, ord_s, None, Some(3), 3).unwrap(), BoundOrderPlan::TopKHeap));
     }
-    // Mismatched ValueIndexScan / ValueKeyset / CompoundValueOrder / ScoreLimit / TopKHeap defense-in-depth:
+    // Mismatched ValueIndex / CompoundValueOrder / ScoreLimit / TopKHeap defense-in-depth:
     let strat_val =
-        crate::cache::CachedStrategy { order_plan: Some(OrderPlan::ValueIndexScan(id_of("val_b"))), ..strat.clone() };
+        crate::cache::CachedStrategy { order_plan: Some(OrderPlan::ValueIndex(id_of("val_b"))), ..strat.clone() };
     ctx.cached_strategy = Some(&strat_val);
     let val_ord_ok = OrderSpec::Field { field: fk, dir: OrderDir::Asc, locale: None };
     let val_ord_bad = OrderSpec::Field { field: f_other, dir: OrderDir::Asc, locale: None };
@@ -439,9 +448,6 @@ fn stack3_cached_strategy_cursor_prefix_hits_and_bounds() {
         ctx.order_plan_consumed = false;
         assert!(matches!(bind_order_plan(&mut ctx, src_n, ord_s, None, Some(3), 3).unwrap(), BoundOrderPlan::TopKHeap));
     }
-    let strat_ks =
-        crate::cache::CachedStrategy { order_plan: Some(OrderPlan::ValueKeyset(id_of("val_b"))), ..strat.clone() };
-    ctx.cached_strategy = Some(&strat_ks);
     let cur = Cursor::Field { value: CanonicalValue::String("a".into()), key: EntityKey(1) };
     for (src_n, ord_s) in [(&bad_type_src, &val_ord_ok), (&ord_src, &val_ord_bad)] {
         ctx.order_plan_consumed = false;
@@ -797,12 +803,11 @@ fn order_plan_aux_spillover_fallback_topk_cache_split_and_nested_order() {
     use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
     use elmdb_wire::WireOp;
 
-    // Verify `OrderPlan::order_index_id()` across all 8 variants.
+    // Verify `OrderPlan::order_index_id()` across all variants.
     let sample_id = IndexId(7);
     assert_eq!(OrderPlan::TypeKeyOrder.order_index_id(), None);
     assert_eq!(OrderPlan::OrderIndex(sample_id).order_index_id(), Some(sample_id));
-    assert_eq!(OrderPlan::ValueIndexScan(sample_id).order_index_id(), Some(sample_id));
-    assert_eq!(OrderPlan::ValueKeyset(sample_id).order_index_id(), Some(sample_id));
+    assert_eq!(OrderPlan::ValueIndex(sample_id).order_index_id(), Some(sample_id));
     assert_eq!(OrderPlan::CompoundValueOrder(sample_id).order_index_id(), Some(sample_id));
     assert_eq!(OrderPlan::ScoreLimit { top_k_heap: true }.order_index_id(), None);
     assert_eq!(OrderPlan::ScoreLimit { top_k_heap: false }.order_index_id(), None);
@@ -895,8 +900,8 @@ fn order_plan_aux_spillover_fallback_topk_cache_split_and_nested_order() {
     let qe = QueryEngine::default();
     let src = || LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false });
 
-    // 1. Single-field `ValueIndexScan`, `ValueKeyset`, and `CompoundValueOrder` all fall back to `TopKHeap`
-    //    when `TAG_LONG` aux spillover is present, and MUST report `explain.order_pushdown == None`!
+    // 1. Single-field `ValueIndex` (with & without `after`) and `CompoundValueOrder` all remain
+    //    pushed down in the presence of > 240 B `cut` strings and match `ForceUnoptimizedScan`!
     let scan_plan = LogicalPlan::new(LogicalNode::Terminal {
         input: Box::new(LogicalNode::OrderSlice {
             input: Box::new(src()),
@@ -910,8 +915,7 @@ fn order_plan_aux_spillover_fallback_topk_cache_split_and_nested_order() {
     let scan_raw =
         qe.execute_with_mode(&eng, &scan_plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
     assert_eq!(scan_opt.result, scan_raw.result);
-    assert_eq!(scan_opt.explain.order_pushdown, None, "aux-spillover fallback must leave order_pushdown None");
-    assert!(scan_opt.explain.pushed_filters.iter().any(|s| s == "TopKHeap"));
+    assert_eq!(scan_opt.explain.order_pushdown.as_deref(), Some("idx_b"));
 
     let keyset_plan = LogicalPlan::new(LogicalNode::Terminal {
         input: Box::new(LogicalNode::OrderSlice {
@@ -926,7 +930,7 @@ fn order_plan_aux_spillover_fallback_topk_cache_split_and_nested_order() {
     let ks_raw =
         qe.execute_with_mode(&eng, &keyset_plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
     assert_eq!(ks_opt.result, ks_raw.result);
-    assert_eq!(ks_opt.explain.order_pushdown, None, "aux-spillover keyset fallback must leave order_pushdown None");
+    assert_eq!(ks_opt.explain.order_pushdown.as_deref(), Some("idx_b"));
 
     let comp_plan = LogicalPlan::new(LogicalNode::Terminal {
         input: Box::new(LogicalNode::OrderSlice {
@@ -944,10 +948,7 @@ fn order_plan_aux_spillover_fallback_topk_cache_split_and_nested_order() {
     let comp_raw =
         qe.execute_with_mode(&eng, &comp_plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
     assert_eq!(comp_opt.result, comp_raw.result);
-    assert_eq!(
-        comp_opt.explain.order_pushdown, None,
-        "aux-spillover compound-order fallback must leave order_pushdown None"
-    );
+    assert_eq!(comp_opt.explain.order_pushdown.as_deref(), Some("idx_ab"));
 
     // 2. PlanCache distinguishes `limit <= TOP_K_HEAP_THRESHOLD` (`TopKHeap`) vs `limit > TOP_K_HEAP_THRESHOLD` (`FullSort`)!
     let mk_unindexed = |lim: Option<u64>| {
@@ -1161,16 +1162,14 @@ fn plan_cache_range_and_compound_overflow_cursor_chosen_index_and_covering_reuse
     let fc = td.field_by_name("c").unwrap().id;
     let f_extra = td.field_by_name("extra").unwrap().id;
     let idx_ab_id = sc.indexes.iter().find(|i| i.name == "idx_ab").unwrap().id;
-    let idx_ac_id = sc.indexes.iter().find(|i| i.name == "idx_ac").unwrap().id;
-    let idx_b_id = sc.indexes.iter().find(|i| i.name == "idx_b").unwrap().id;
     let src = || LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false });
 
     let (ro, _) = eng.begin_read_pinned().unwrap();
     let collators = CollatorCache::default();
     let cache = PlanCache::new(64);
 
-    // 1. Unindexable `Range` bound (> 448 B) MUST NOT poison PlanCache for a normal `Range` query,
-    //    and cross-type `Range` must produce a distinct PlanShapeKey from same-type `Range`.
+    // 1. Long `Range` bound (> 240 B) IS now indexable (sharing PlanShapeKey with short String Range),
+    //    whereas uncomparable `Null` Range bound and cross-type `Range` produce distinct PlanShapeKeys!
     let long_str = "z".repeat(460);
     let range_long_lo = LogicalPlan::new(LogicalNode::Terminal {
         input: Box::new(LogicalNode::Filter {
@@ -1190,10 +1189,10 @@ fn plan_cache_range_and_compound_overflow_cursor_chosen_index_and_covering_reuse
         }),
         terminal: TerminalSpec::Ids,
     });
-    let range_long_hi = LogicalPlan::new(LogicalNode::Terminal {
+    let range_null_lo = LogicalPlan::new(LogicalNode::Terminal {
         input: Box::new(LogicalNode::Filter {
             input: Box::new(src()),
-            expr: FilterExpr::Range { field: fb, low: None, high: Some((CanonicalValue::String(long_str), true)) },
+            expr: FilterExpr::Range { field: fb, low: Some((CanonicalValue::Null, true)), high: None },
         }),
         terminal: TerminalSpec::Ids,
     });
@@ -1201,6 +1200,20 @@ fn plan_cache_range_and_compound_overflow_cursor_chosen_index_and_covering_reuse
         input: Box::new(LogicalNode::Filter {
             input: Box::new(src()),
             expr: FilterExpr::Range { field: fb, low: None, high: Some((CanonicalValue::String("z".into()), true)) },
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    let range_long_hi = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Filter {
+            input: Box::new(src()),
+            expr: FilterExpr::Range { field: fb, low: None, high: Some((CanonicalValue::String(long_str), true)) },
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    let range_null_hi = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Filter {
+            input: Box::new(src()),
+            expr: FilterExpr::Range { field: fb, low: None, high: Some((CanonicalValue::Null, true)) },
         }),
         terminal: TerminalSpec::Ids,
     });
@@ -1228,6 +1241,11 @@ fn plan_cache_range_and_compound_overflow_cursor_chosen_index_and_covering_reuse
     });
     assert_ne!(
         PlanShapeKey::from_plan(LockScopeId::DEFAULT, 1, 0, &range_long_lo),
+        PlanShapeKey::from_plan(LockScopeId::DEFAULT, 1, 0, &range_short_lo),
+        "cut Range bound must keep distinct PlanShapeKey so O1CountPushdown is never mixed"
+    );
+    assert_ne!(
+        PlanShapeKey::from_plan(LockScopeId::DEFAULT, 1, 0, &range_null_lo),
         PlanShapeKey::from_plan(LockScopeId::DEFAULT, 1, 0, &range_short_lo)
     );
     assert_ne!(
@@ -1235,29 +1253,25 @@ fn plan_cache_range_and_compound_overflow_cursor_chosen_index_and_covering_reuse
         PlanShapeKey::from_plan(LockScopeId::DEFAULT, 1, 0, &range_short_hi)
     );
     assert_ne!(
+        PlanShapeKey::from_plan(LockScopeId::DEFAULT, 1, 0, &range_null_hi),
+        PlanShapeKey::from_plan(LockScopeId::DEFAULT, 1, 0, &range_short_hi)
+    );
+    assert_ne!(
         PlanShapeKey::from_plan(LockScopeId::DEFAULT, 1, 0, &range_cross),
         PlanShapeKey::from_plan(LockScopeId::DEFAULT, 1, 0, &range_same)
     );
 
-    // Direct check of `is_indexable_field_cursor` (kills `-> true` mutant).
-    assert!(!crate::cache::is_indexable_field_cursor(None));
-    assert!(!crate::cache::is_indexable_field_cursor(Some(&Cursor::Field {
-        value: CanonicalValue::Null,
-        key: EntityKey(1),
-    })));
-    assert!(crate::cache::is_indexable_field_cursor(Some(&Cursor::Field {
-        value: CanonicalValue::Int(1),
-        key: EntityKey(1),
-    })));
-
-    let (_, hit1) = optimize_plan(&ro, &eng.dbs(), &sc, &collators, &range_long_lo, Some(&cache)).unwrap();
+    let (_, hit1) = optimize_plan(&ro, &eng.dbs(), &sc, &collators, &range_null_lo, Some(&cache)).unwrap();
     assert!(!hit1);
     let (strat_short, hit2) = optimize_plan(&ro, &eng.dbs(), &sc, &collators, &range_short_lo, Some(&cache)).unwrap();
-    assert!(!hit2, "unindexable Range must not poison normal Range shape");
+    assert!(!hit2, "uncomparable Null Range must not poison normal Range shape");
     assert!(strat_short.chosen_index.is_some());
+    let (strat_long, hit3) = optimize_plan(&ro, &eng.dbs(), &sc, &collators, &range_long_lo, Some(&cache)).unwrap();
+    assert!(!hit3, "cut String Range has distinct PlanShapeKey and still pushes down to chosen_index");
+    assert_eq!(strat_long.chosen_index, strat_short.chosen_index);
 
-    // 2. Compound `> 502 B` overflow (`Eq(a, 300B) AND Eq(b, 300B)`) bypasses `PlanCache::put` so
-    //    normal short `Eq(a) AND Eq(b)` of the identical PlanShapeKey is never poisoned!
+    // 2. Compound `> 240 B` `cut` columns (`Eq(a, 300B) AND Eq(b, 300B)`) no longer overflow:
+    //    both `ov_plan` and `ok_plan` bind `CompoundValueOrder(idx_ab)` and share warm `PlanCache`!
     let ov_plan = LogicalPlan::new(LogicalNode::Terminal {
         input: Box::new(LogicalNode::OrderSlice {
             input: Box::new(LogicalNode::Filter {
@@ -1288,45 +1302,22 @@ fn plan_cache_range_and_compound_overflow_cursor_chosen_index_and_covering_reuse
         }),
         terminal: TerminalSpec::Ids,
     });
-    assert_eq!(
+    assert_ne!(
         PlanShapeKey::from_plan(LockScopeId::DEFAULT, 1, 0, &ov_plan),
-        PlanShapeKey::from_plan(LockScopeId::DEFAULT, 1, 0, &ok_plan)
+        PlanShapeKey::from_plan(LockScopeId::DEFAULT, 1, 0, &ok_plan),
+        "cut Eq keeps distinct PlanShapeKey so O1CountPushdown is never mixed"
     );
     let (ov_strat, ov_hit) = optimize_plan(&ro, &eng.dbs(), &sc, &collators, &ov_plan, Some(&cache)).unwrap();
     assert!(!ov_hit);
-    assert_eq!(ov_strat.order_plan, Some(OrderPlan::CompoundValueOrder(idx_b_id)));
+    assert_eq!(ov_strat.order_plan, Some(OrderPlan::CompoundValueOrder(idx_ab_id)));
+    let (_, ov_hit2) = optimize_plan(&ro, &eng.dbs(), &sc, &collators, &ov_plan, Some(&cache)).unwrap();
+    assert!(ov_hit2);
     let (ok_strat, ok_hit) = optimize_plan(&ro, &eng.dbs(), &sc, &collators, &ok_plan, Some(&cache)).unwrap();
-    assert!(!ok_hit, "compound overflow must skip PlanCache::put so short queries are not poisoned");
+    assert!(!ok_hit);
     assert_eq!(ok_strat.order_plan, Some(OrderPlan::CompoundValueOrder(idx_ab_id)));
 
-    // Also verify Filter-only compound overflow skips PlanCache::put (kills `compound_overflow |= overflow` on Filter).
-    let ov_filt_only = LogicalPlan::new(LogicalNode::Terminal {
-        input: Box::new(LogicalNode::Filter {
-            input: Box::new(src()),
-            expr: FilterExpr::And(vec![
-                FilterExpr::Eq(fa, CanonicalValue::String("a".repeat(300))),
-                FilterExpr::Eq(fc, CanonicalValue::String("c".repeat(300))),
-            ]),
-        }),
-        terminal: TerminalSpec::Ids,
-    });
-    let ok_filt_only = LogicalPlan::new(LogicalNode::Terminal {
-        input: Box::new(LogicalNode::Filter {
-            input: Box::new(src()),
-            expr: FilterExpr::And(vec![
-                FilterExpr::Eq(fa, CanonicalValue::String("x".into())),
-                FilterExpr::Eq(fc, CanonicalValue::String("y".into())),
-            ]),
-        }),
-        terminal: TerminalSpec::Ids,
-    });
-    let _ = optimize_plan(&ro, &eng.dbs(), &sc, &collators, &ov_filt_only, Some(&cache)).unwrap();
-    let (ok_f_strat, ok_f_hit) = optimize_plan(&ro, &eng.dbs(), &sc, &collators, &ok_filt_only, Some(&cache)).unwrap();
-    assert!(!ok_f_hit, "filter-only compound overflow must skip PlanCache::put");
-    assert_eq!(ok_f_strat.chosen_index, Some(idx_ac_id));
-
-    // 3. `after.is_some()` on `OrderSlice(Filter(Eq(a) AND Eq(c)), Field(b))` MUST choose 2-column
-    //    filter index `idx_ac` (NOT 1-column `idx_ab`!), whereas `after: None` chooses `CompoundValueOrder(idx_ab)`.
+    // 3. Both `after: None` AND `after: Some(...)` on `OrderSlice(Filter(Eq(a) AND Eq(c)), Field(b))`
+    //    bind `CompoundValueOrder(idx_ab)` (keyset tightening now works natively on `CompoundValueOrder`!).
     let filter_ac = || LogicalNode::Filter {
         input: Box::new(src()),
         expr: FilterExpr::And(vec![
@@ -1356,27 +1347,223 @@ fn plan_cache_range_and_compound_overflow_cursor_chosen_index_and_covering_reuse
     assert_eq!(s_no_after.order_plan, Some(OrderPlan::CompoundValueOrder(idx_ab_id)));
     assert_eq!(s_no_after.chosen_index, Some(idx_ab_id));
     let (s_with_after, _) = optimize_plan(&ro, &eng.dbs(), &sc, &collators, &with_after_plan, None).unwrap();
-    assert_eq!(s_with_after.order_plan, Some(OrderPlan::TopKHeap));
-    assert_eq!(
-        s_with_after.chosen_index,
-        Some(idx_ac_id),
-        "after.is_some() must choose 2-col filter index idx_ac instead of unusable order_aligned idx_ab"
-    );
+    assert_eq!(s_with_after.order_plan, Some(OrderPlan::CompoundValueOrder(idx_ab_id)));
+    assert_eq!(s_with_after.chosen_index, Some(idx_ab_id));
     drop(ro);
 
-    // Warm-cache overflow parity: once `ok_plan` warms `CompoundValueOrder(idx_ab)` in PlanCache,
-    // executing `ov_plan` hits the warm cache AND `bind_order_plan` falls back to narrower `idx_b`
-    // (matching cold cache and `try_covering_rows` instead of dropping to `TopKHeap`).
     let qe_warm = QueryEngine::default();
     let warm_ok = qe_warm.execute(&eng, &ok_plan, ExecBudgets::default()).unwrap();
     assert_eq!(warm_ok.explain.order_pushdown.as_deref(), Some("idx_ab"));
     let warm_ov = qe_warm.execute(&eng, &ov_plan, ExecBudgets::default()).unwrap();
-    assert!(warm_ov.explain.plan_cache_hit, "same PlanShapeKey must hit warm cache");
-    assert_eq!(
-        warm_ov.explain.order_pushdown.as_deref(),
-        Some("idx_b"),
-        "warm-cache compound overflow in bind_order_plan must fall back to narrower order-aligned idx_b"
+    assert!(!warm_ov.explain.plan_cache_hit);
+    assert_eq!(warm_ov.explain.order_pushdown.as_deref(), Some("idx_ab"));
+    let warm_ov2 = qe_warm.execute(&eng, &ov_plan, ExecBudgets::default()).unwrap();
+    assert!(warm_ov2.explain.plan_cache_hit, "second cut-Eq execution must hit warm cache");
+
+    // HIGH-1 regression: `FilterShape::StartsWith` must include `is_cut` (> 240 B) so a cut
+    // `StartsWith` + `Cursor::Offset(1)` (`OrderPlan::FullSort`) never poisons a <= 240 B
+    // `StartsWith` + `Cursor::Offset(1)` (`OrderPlan::CompoundValueOrder`), and vice versa!
+    let mk_sw_offset = |prefix: String| {
+        LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(LogicalNode::Filter {
+                    input: Box::new(src()),
+                    expr: FilterExpr::StartsWith(fb, prefix),
+                }),
+                order: OrderSpec::Field { field: fb, dir: OrderDir::Asc, locale: None },
+                after: Some(Cursor::Offset(1)),
+                limit: Some(2),
+            }),
+            terminal: TerminalSpec::Ids,
+        })
+    };
+    let sw_241 = mk_sw_offset("b".repeat(241));
+    let sw_240 = mk_sw_offset("b".repeat(240));
+    assert_ne!(
+        PlanShapeKey::from_plan(LockScopeId::DEFAULT, 1, 0, &sw_241),
+        PlanShapeKey::from_plan(LockScopeId::DEFAULT, 1, 0, &sw_240),
+        "StartsWith 240 B vs 241 B must produce distinct PlanShapeKeys"
     );
+    let qe_sw1 = QueryEngine::default();
+    let out_sw_cut = qe_sw1.execute(&eng, &sw_241, ExecBudgets::default()).unwrap();
+    assert_eq!(out_sw_cut.explain.order_pushdown, None);
+    let out_sw_short = qe_sw1.execute(&eng, &sw_240, ExecBudgets::default()).unwrap();
+    assert!(!out_sw_short.explain.plan_cache_hit);
+    assert_eq!(out_sw_short.explain.order_pushdown.as_deref(), Some("idx_b"));
+
+    let qe_sw2 = QueryEngine::default();
+    let out_sw_short_first = qe_sw2.execute(&eng, &sw_240, ExecBudgets::default()).unwrap();
+    assert_eq!(out_sw_short_first.explain.order_pushdown.as_deref(), Some("idx_b"));
+    let out_sw_cut_second = qe_sw2.execute(&eng, &sw_241, ExecBudgets::default()).unwrap();
+    assert!(!out_sw_cut_second.explain.plan_cache_hit);
+    assert_eq!(out_sw_cut_second.explain.order_pushdown, None);
+
+    // Multi-conjunct Path B (`try_pushdown_conjunct`) one-hot `Null` and cross-type `Range` bounds on `fb`
+    // (combined with `Eq(fc, "y")` when a `b = Null, c = "y"` row exists) must fold to empty `Ids`:
+    eng.execute_batch(&[WireOp::Create {
+        type_name: "Doc".into(),
+        external_id: Some("doc-null-b".into()),
+        fields: vec![
+            ("a".into(), CanonicalValue::String("x".into())),
+            ("b".into(), CanonicalValue::Null),
+            ("c".into(), CanonicalValue::String("y".into())),
+        ],
+    }])
+    .unwrap();
+    let qe_mc = QueryEngine::default();
+    for bad_range in [
+        FilterExpr::Range { field: fb, low: Some((CanonicalValue::Null, true)), high: None },
+        FilterExpr::Range { field: fb, low: None, high: Some((CanonicalValue::Null, true)) },
+        FilterExpr::Range {
+            field: fb,
+            low: Some((CanonicalValue::Int(1), true)),
+            high: Some((CanonicalValue::String("z".into()), true)),
+        },
+    ] {
+        let p_mc = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Filter {
+                input: Box::new(src()),
+                expr: FilterExpr::And(vec![FilterExpr::Eq(fc, CanonicalValue::String("y".into())), bad_range]),
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        assert_eq!(qe_mc.execute(&eng, &p_mc, ExecBudgets::default()).unwrap().result, QueryResult::Ids(vec![]));
+    }
+
+    // HIGH-2 coverage:
+    // (a) Full-arity `const_order_val` keyset pagination (`Eq(a) AND Eq(b)` + `OrderSlice(b)` + `afterCursor`)
+    //     across non-cut and `cut` (> 240 B) values on both `Ids` (`CompoundValueOrder`) and `CoveringRows`,
+    //     matching `ForceUnoptimizedScan` across `<`, `==`, `>`, `EntityKey(0)`, and `EntityKey(u64::MAX)`!
+    // (b) Compound `(a, b)` where `a` is `> 240 B` `cut` (`Eq(a, long_a1) AND Range(b > "b0")`, plus
+    //     `Eq(a, long_a1) ORDER BY b` paginated with `afterCursor`) when sibling `long_a2` shares the 240 B prefix!
+    let long_a1 = format!("{}1", "A".repeat(250));
+    let long_a2 = format!("{}2", "A".repeat(250));
+    let long_b1 = format!("{}1", "B".repeat(250));
+    eng.execute_batch(&[
+        WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some("ca-1".into()),
+            fields: vec![
+                ("a".into(), CanonicalValue::String(long_a1.clone())),
+                ("b".into(), CanonicalValue::String("m1".into())),
+            ],
+        },
+        WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some("ca-2".into()),
+            fields: vec![
+                ("a".into(), CanonicalValue::String(long_a2)),
+                ("b".into(), CanonicalValue::String("m0".into())),
+            ],
+        },
+        WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some("ca-3".into()),
+            fields: vec![
+                ("a".into(), CanonicalValue::String(long_a1.clone())),
+                ("b".into(), CanonicalValue::String(long_b1.clone())),
+            ],
+        },
+        WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some("ca-4".into()),
+            fields: vec![
+                ("a".into(), CanonicalValue::String(long_a1.clone())),
+                ("b".into(), CanonicalValue::String(long_b1.clone())),
+            ],
+        },
+    ])
+    .unwrap();
+    let k_ca1 = eng.get_row("ca-1").unwrap().unwrap().key;
+    let k_ca3 = eng.get_row("ca-3").unwrap().unwrap().key;
+    let mut cov_ab_fm = FieldMask::empty();
+    cov_ab_fm.insert(fa);
+    cov_ab_fm.insert(fb);
+    let qe = QueryEngine::default();
+
+    // Compound `(long_a1, b)` range filter + ordered keyset pagination (Ids & CoveringRows):
+    let comp_cut_range = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Filter {
+            input: Box::new(src()),
+            expr: FilterExpr::And(vec![
+                FilterExpr::Eq(fa, CanonicalValue::String(long_a1.clone())),
+                FilterExpr::Range { field: fb, low: Some((CanonicalValue::String("m0".into()), false)), high: None },
+            ]),
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    assert_eq!(
+        qe.execute(&eng, &comp_cut_range, ExecBudgets::default()).unwrap().result,
+        qe.execute_with_mode(&eng, &comp_cut_range, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan)
+            .unwrap()
+            .result
+    );
+
+    for dir in [OrderDir::Asc, OrderDir::Desc] {
+        for after_cur in [
+            None,
+            Some(Cursor::Field { value: CanonicalValue::String("m1".into()), key: k_ca1 }),
+            Some(Cursor::Field { value: CanonicalValue::String(long_b1.clone()), key: k_ca3 }),
+        ] {
+            let p_ord = LogicalPlan::new(LogicalNode::Terminal {
+                input: Box::new(LogicalNode::OrderSlice {
+                    input: Box::new(LogicalNode::Filter {
+                        input: Box::new(src()),
+                        expr: FilterExpr::Eq(fa, CanonicalValue::String(long_a1.clone())),
+                    }),
+                    order: OrderSpec::Field { field: fb, dir, locale: None },
+                    after: after_cur,
+                    limit: Some(2),
+                }),
+                terminal: TerminalSpec::Ids,
+            });
+            assert_eq!(
+                qe.execute(&eng, &p_ord, ExecBudgets::default()).unwrap().result,
+                qe.execute_with_mode(&eng, &p_ord, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan)
+                    .unwrap()
+                    .result
+            );
+        }
+
+        // Full-arity `const_order_val` keyset probes across non-cut (`("x", "b1")`) and cut (`(long_a1, long_b1)`):
+        for (eq_a, eq_b) in [("x", "b1"), (long_a1.as_str(), long_b1.as_str())] {
+            for cur in [
+                Cursor::Field { value: CanonicalValue::String("a".into()), key: k_ca1 },
+                Cursor::Field { value: CanonicalValue::String(eq_b.into()), key: EntityKey(0) },
+                Cursor::Field { value: CanonicalValue::String(eq_b.into()), key: k_ca3 },
+                Cursor::Field { value: CanonicalValue::String(eq_b.into()), key: EntityKey(u64::MAX) },
+                Cursor::Field { value: CanonicalValue::String("zzz".into()), key: k_ca1 },
+            ] {
+                for term in [
+                    TerminalSpec::Ids,
+                    TerminalSpec::Rows { fields: Some(cov_ab_fm.clone()), preview_fields: Default::default() },
+                ] {
+                    let p_const = LogicalPlan::new(LogicalNode::Terminal {
+                        input: Box::new(LogicalNode::OrderSlice {
+                            input: Box::new(LogicalNode::Filter {
+                                input: Box::new(src()),
+                                expr: FilterExpr::And(vec![
+                                    FilterExpr::Eq(fa, CanonicalValue::String(eq_a.into())),
+                                    FilterExpr::Eq(fb, CanonicalValue::String(eq_b.into())),
+                                ]),
+                            }),
+                            order: OrderSpec::Field { field: fb, dir, locale: None },
+                            after: Some(cur.clone()),
+                            limit: Some(2),
+                        }),
+                        terminal: term,
+                    });
+                    assert_eq!(
+                        qe.execute(&eng, &p_const, ExecBudgets::default()).unwrap().result,
+                        qe.execute_with_mode(&eng, &p_const, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan)
+                            .unwrap()
+                            .result,
+                        "const_order_val mismatch for dir={dir:?} eq=({eq_a}, {eq_b}) cur={cur:?}"
+                    );
+                }
+            }
+        }
+    }
 
     // 4. Covering rows with `cached_strategy.order_plan` (`ValueIndexScan` and `CompoundValueOrder`)
     //    hit CoveringRows, while non-covered `f_extra` falls back cleanly before opening the sub-DB.
@@ -3494,6 +3681,43 @@ fn stage3a_covering_preview_zero_primary_gets_and_untruncated_order_cursor() {
     let QueryResult::Rows(r2) = p2.result else { panic!("expected Rows") };
     assert_eq!(r2.len(), 1);
     assert_eq!(r2[0].id, "d2");
+    drop(ro);
+
+    // `> 240 B` `cut` order field ALSO in `preview_fields` (`decode_compound_column_for_cursor` returns `None`,
+    // exercising `else if !preview_fields.contains_key(&of)` in `CoveringRows`) MUST keep `next_cursor` untruncated!
+    let cut_k = "z".repeat(260);
+    eng.execute_batch(&[WireOp::Create {
+        type_name: "Doc".into(),
+        external_id: Some("d-cut-k".into()),
+        fields: vec![
+            ("k".into(), CanonicalValue::String(cut_k.clone())),
+            ("text".into(), CanonicalValue::String("body".into())),
+        ],
+    }])
+    .unwrap();
+    let (ro_ck, sc_ck) = eng.begin_read_pinned().unwrap();
+    let mut fm_ck = FieldMask::empty();
+    fm_ck.insert(f_k);
+    let mut prev_ck = BTreeMap::new();
+    prev_ck.insert(f_k, 5);
+    let cut_prev_plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td.id, include_trashed: false })),
+            order: OrderSpec::Field { field: f_k, dir: OrderDir::Desc, locale: None },
+            after: None,
+            limit: Some(1),
+        }),
+        terminal: TerminalSpec::Rows { fields: Some(fm_ck), preview_fields: prev_ck },
+    });
+    let out_ck =
+        qe.execute_in_txn(&eng, &ro_ck, &sc_ck, &cut_prev_plan, ExecBudgets::default(), &mut NoopReadRecorder).unwrap();
+    let QueryResult::Rows(r_ck) = &out_ck.result else { panic!("expected Rows") };
+    assert_eq!(r_ck[0].fields.get(&f_k), Some(&CanonicalValue::String("zzzzz".into())));
+    assert_eq!(
+        out_ck.next_cursor,
+        Some(Cursor::Field { value: CanonicalValue::String(cut_k), key: r_ck[0].key }),
+        "cut order field with preview_fields must keep full 260 B string in next_cursor"
+    );
 }
 
 #[test]
@@ -3722,15 +3946,16 @@ fn stage3b_covering_minmax_types_merge_isnull_and_topk_refund() {
         QueryResult::MinMax { min: Some(CanonicalValue::Int(-10)), max: Some(CanonicalValue::Int(42)) }
     );
 
-    // 3. String index with a TAG_LONG entry (>448 B) falls back safely to scan and returns exact long max.
+    // 3. String index with a >240 B `cut` entry STAYS on `CoveringMinMax` and resolves exact long max!
     let plan_s = LogicalPlan::new(LogicalNode::Terminal {
         input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td_m.id, include_trashed: false })),
         terminal: TerminalSpec::MinMax(f_s),
     });
     let out_s = qe.execute_in_txn(&eng, &ro, &sc, &plan_s, ExecBudgets::default(), &mut NoopReadRecorder).unwrap();
     assert!(
-        !out_s.explain.pushed_filters.iter().any(|s| s == "CoveringMinMax"),
-        "TAG_LONG must disqualify CoveringMinMax (kills && -> ||)"
+        out_s.explain.pushed_filters.iter().any(|s| s == "CoveringMinMax"),
+        "CoveringMinMax must stay active even when >240 B cut strings exist: {:?}",
+        out_s.explain
     );
     assert_eq!(
         out_s.result,
@@ -3740,6 +3965,51 @@ fn stage3b_covering_minmax_types_merge_isnull_and_topk_refund() {
         }
     );
 
+    // Multi-row `> 240 B` `cut` tie groups at BOTH `min` and `max` boundaries in `CoveringMinMax`
+    // (kills `== -> !=` on `compare_values_total(&v, b) == target_ord`!):
+    drop(ro);
+    let min_cut_hi = format!("\0{}-2", "A".repeat(250));
+    let min_cut_lo = format!("\0{}-1", "A".repeat(250));
+    let max_cut_hi = format!("{}-z", long_s);
+    eng.execute_batch(&[
+        WireOp::Create {
+            type_name: "M".into(),
+            external_id: Some("m-min-cut-2".into()),
+            fields: vec![("s".into(), CanonicalValue::String(min_cut_hi))],
+        },
+        WireOp::Create {
+            type_name: "M".into(),
+            external_id: Some("m-min-cut-1".into()),
+            fields: vec![("s".into(), CanonicalValue::String(min_cut_lo.clone()))],
+        },
+        WireOp::Create {
+            type_name: "M".into(),
+            external_id: Some("m-max-cut-2".into()),
+            fields: vec![("s".into(), CanonicalValue::String(max_cut_hi.clone()))],
+        },
+    ])
+    .unwrap();
+    let (ro_mm, sc_mm) = eng.begin_read_pinned().unwrap();
+    let out_s2 =
+        qe.execute_in_txn(&eng, &ro_mm, &sc_mm, &plan_s, ExecBudgets::default(), &mut NoopReadRecorder).unwrap();
+    assert!(out_s2.explain.pushed_filters.iter().any(|s| s == "CoveringMinMax"));
+    assert_eq!(
+        out_s2.result,
+        QueryResult::MinMax {
+            min: Some(CanonicalValue::String(min_cut_lo)),
+            max: Some(CanonicalValue::String(max_cut_hi)),
+        }
+    );
+    drop(ro_mm);
+    // Clean up the 3 extra `M` rows so downstream assertions on `M` see the original 4 rows:
+    eng.execute_batch(&[
+        WireOp::Destroy { target: elmdb_wire::EntityTarget::ExternalId("m-min-cut-2".into()) },
+        WireOp::Destroy { target: elmdb_wire::EntityTarget::ExternalId("m-min-cut-1".into()) },
+        WireOp::Destroy { target: elmdb_wire::EntityTarget::ExternalId("m-max-cut-2".into()) },
+    ])
+    .unwrap();
+    let (ro, sc) = eng.begin_read_pinned().unwrap();
+
     // 4. Heterogeneous `Any` field does NOT use CoveringMinMax (falls back to scan cleanly).
     let plan_a = LogicalPlan::new(LogicalNode::Terminal {
         input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td_m.id, include_trashed: false })),
@@ -3748,7 +4018,7 @@ fn stage3b_covering_minmax_types_merge_isnull_and_topk_refund() {
     let out_a = qe.execute_in_txn(&eng, &ro, &sc, &plan_a, ExecBudgets::default(), &mut NoopReadRecorder).unwrap();
     assert!(!out_a.explain.pushed_filters.iter().any(|s| s == "CoveringMinMax"));
 
-    // 5. `IsNull` and `Eq(Null)` both push down to `by_n` (`TAG_WITHOUT`) and return `m-null`.
+    // 5. `IsNull` and `Eq(Null)` both push down directly to `by_n` (`TAG_MAIN` `PART_NULL`) and return `m-null`.
     let m_null_key = eng.get_row("m-null").unwrap().unwrap().key;
     for expr in [FilterExpr::IsNull(f_n), FilterExpr::Eq(f_n, CanonicalValue::Null)] {
         let plan = LogicalPlan::new(LogicalNode::Terminal {
@@ -3760,8 +4030,11 @@ fn stage3b_covering_minmax_types_merge_isnull_and_topk_refund() {
         });
         let out = qe.execute_in_txn(&eng, &ro, &sc, &plan, ExecBudgets::default(), &mut NoopReadRecorder).unwrap();
         assert!(
-            out.explain.pushed_filters.iter().any(|s| s == "ValueIsNull(by_n)"),
-            "expected ValueIsNull(by_n) pushdown, got {:?}",
+            out.explain
+                .pushed_filters
+                .iter()
+                .any(|s| s == "ValueStream(by_n)" || s == "ValueIsNull(by_n)" || s == "CompoundValue(by_n)"),
+            "expected TAG_MAIN PART_NULL pushdown on by_n, got {:?}",
             out.explain.pushed_filters
         );
         let QueryResult::Ids(ids) = out.result else { panic!("expected Ids") };

@@ -3,7 +3,7 @@ use super::*;
 /// Pull-based batched physical stream operator (L1-resident 256-key batches with `demand` clamping).
 pub(super) struct TypeMergeLeg {
     pub(super) type_id: TypeId,
-    pub(super) after: Option<EntityKey>,
+    pub(super) boundary: Option<EntityKey>,
     pub(super) pending: Vec<EntityKey>,
     pub(super) pending_pos: usize,
     pub(super) done: bool,
@@ -14,7 +14,8 @@ pub(super) enum StreamOp {
     TypeScan {
         type_id: TypeId,
         include_trashed: bool,
-        after: Option<EntityKey>,
+        reverse: bool,
+        boundary: Option<EntityKey>,
         pending: Vec<EntityKey>,
         pending_pos: usize,
         done: bool,
@@ -22,6 +23,7 @@ pub(super) enum StreamOp {
     TypesMerge {
         legs: Vec<TypeMergeLeg>,
         include_trashed: bool,
+        reverse: bool,
         last_emitted: Option<EntityKey>,
     },
     OrderIndex {
@@ -42,7 +44,7 @@ pub(super) enum StreamOp {
         /// Optional `(field_id, column_index, decode_hint)` for the order field when this stream
         /// directly drives an `OrderSlice`, so `compute_next_cursor` decodes the boundary value
         /// from the index key with zero primary-row reads without risking cross-field mismatch.
-        order_col: Option<(FieldId, usize, ValueDecodeHint)>,
+        order_col: Option<(FieldId, usize, Option<ValueDecodeHint>)>,
     },
     Filter {
         input: Box<StreamOp>,
@@ -90,7 +92,7 @@ impl StreamOp {
         let cap = (demand as usize).clamp(1, BATCH_SIZE);
         match self {
             Self::Vec(v) => v.next_batch(ctx, demand, out),
-            Self::TypeScan { type_id, include_trashed, after, pending, pending_pos, done } => {
+            Self::TypeScan { type_id, include_trashed, reverse, boundary, pending, pending_pos, done } => {
                 while (out.len as usize) < cap {
                     if *pending_pos < pending.len() {
                         let ek = pending[*pending_pos];
@@ -112,9 +114,9 @@ impl StreamOp {
                     }
                     ctx.check_cancel()?;
                     let keys = if *include_trashed || ctx.force_unoptimized {
-                        scan_type_keys_in_range(ctx.txn, &ctx.dbs, *type_id, *after, None, cap)?
+                        scan_all_type_keys_directed(ctx.txn, &ctx.dbs, *type_id, *boundary, *reverse, cap)?
                     } else {
-                        scan_live_type_keys_in_range(ctx.txn, &ctx.dbs, *type_id, *after, None, cap)?
+                        scan_live_type_keys_directed(ctx.txn, &ctx.dbs, *type_id, *boundary, *reverse, cap)?
                     };
                     if keys.is_empty() {
                         *done = true;
@@ -125,7 +127,7 @@ impl StreamOp {
                     if keys.len() < cap {
                         *done = true;
                     }
-                    *after = keys.last().copied();
+                    *boundary = keys.last().copied();
                     *pending = keys;
                     *pending_pos = 0;
                 }
@@ -136,7 +138,7 @@ impl StreamOp {
                     Ok(true)
                 }
             }
-            Self::TypesMerge { legs, include_trashed, last_emitted } => {
+            Self::TypesMerge { legs, include_trashed, reverse, last_emitted } => {
                 while (out.len as usize) < cap {
                     let mut best: Option<(usize, EntityKey)> = None;
                     for (idx, leg) in legs.iter_mut().enumerate() {
@@ -157,9 +159,23 @@ impl StreamOp {
                             }
                             ctx.check_cancel()?;
                             let keys = if *include_trashed || ctx.force_unoptimized {
-                                scan_type_keys_in_range(ctx.txn, &ctx.dbs, leg.type_id, leg.after, None, cap)?
+                                scan_all_type_keys_directed(
+                                    ctx.txn,
+                                    &ctx.dbs,
+                                    leg.type_id,
+                                    leg.boundary,
+                                    *reverse,
+                                    cap,
+                                )?
                             } else {
-                                scan_live_type_keys_in_range(ctx.txn, &ctx.dbs, leg.type_id, leg.after, None, cap)?
+                                scan_live_type_keys_directed(
+                                    ctx.txn,
+                                    &ctx.dbs,
+                                    leg.type_id,
+                                    leg.boundary,
+                                    *reverse,
+                                    cap,
+                                )?
                             };
                             if keys.is_empty() {
                                 leg.done = true;
@@ -170,15 +186,15 @@ impl StreamOp {
                             if keys.len() < cap {
                                 leg.done = true;
                             }
-                            leg.after = keys.last().copied();
+                            leg.boundary = keys.last().copied();
                             leg.pending = keys;
                             leg.pending_pos = 0;
                         }
                         if leg.pending_pos < leg.pending.len() {
                             let ek = leg.pending[leg.pending_pos];
-                            // mutant-skip: replace < with <= in StreamOp::next_batch
-                            // Equivalent: `type_ids` are deduplicated so distinct types never share an `EntityKey`.
-                            if best.is_none_or(|(_, b)| ek < b) {
+                            let target = if *reverse { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less };
+                            let better = best.is_none_or(|(_, b)| ek.cmp(&b) == target);
+                            if better {
                                 best = Some((idx, ek));
                             }
                         }
@@ -277,7 +293,7 @@ impl StreamOp {
                 }
                 if let Some((field_id, col_idx, hint)) = *order_col
                     && let Some((last_ek, payload)) = cursor.last_entry()
-                    && let Some(val) = value::decode_compound_column(payload, col_idx, hint)?
+                    && let Some(val) = value::decode_compound_column_for_cursor(payload, col_idx, hint)?
                 {
                     ctx.last_cursor_field_value = Some((last_ek, field_id, val));
                 }
@@ -479,7 +495,8 @@ pub(super) fn eval_source<R: KvRead>(
             let op = StreamOp::TypeScan {
                 type_id: *type_id,
                 include_trashed: *include_trashed,
-                after: None,
+                reverse: false,
+                boundary: None,
                 pending: Vec::new(),
                 pending_pos: 0,
                 done: false,
@@ -493,9 +510,16 @@ pub(super) fn eval_source<R: KvRead>(
             let mut legs = Vec::with_capacity(uniq_types.len());
             for tid in uniq_types {
                 ctx.recorder.record_type_scan(tid);
-                legs.push(TypeMergeLeg { type_id: tid, after: None, pending: Vec::new(), pending_pos: 0, done: false });
+                legs.push(TypeMergeLeg {
+                    type_id: tid,
+                    boundary: None,
+                    pending: Vec::new(),
+                    pending_pos: 0,
+                    done: false,
+                });
             }
-            let op = StreamOp::TypesMerge { legs, include_trashed: *include_trashed, last_emitted: None };
+            let op =
+                StreamOp::TypesMerge { legs, include_trashed: *include_trashed, reverse: false, last_emitted: None };
             Ok(op.with_limit(limit_hint))
         }
         SourceSpec::AllEntities { include_trashed } => {

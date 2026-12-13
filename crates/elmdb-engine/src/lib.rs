@@ -28,8 +28,9 @@ pub use commit::{
     read_raw_stored_row, read_relations_in_filtered_in_txn, read_relations_in_in_txn,
     read_relations_out_filtered_in_txn, read_relations_out_in_txn, read_row_header, read_schema_epoch,
     read_sequence_hwms_in_txn, read_single_field, read_stored_row, scan_adj_in_raw, scan_adj_out_raw,
-    scan_edges_by_kind, scan_live_type_keys_by_offset, scan_live_type_keys_in_range, scan_type_keys,
-    scan_type_keys_in_range, set_counter_in_txn, visit_adj_in_with_cursor, visit_adj_out_with_cursor,
+    scan_all_type_keys_directed, scan_edges_by_kind, scan_live_type_keys_by_offset, scan_live_type_keys_directed,
+    scan_live_type_keys_in_range, scan_type_keys, scan_type_keys_in_range, set_counter_in_txn,
+    visit_adj_in_with_cursor, visit_adj_out_with_cursor,
 };
 pub use elmdb_storage::UnitPhase;
 pub use ids::{EntityKey, FieldId, FieldMask, IndexId, RelKey, RelKindId, RoleId, TypeId, TypeMask};

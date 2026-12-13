@@ -9,11 +9,13 @@ fn decode_compound_columns_roundtrips_all_scalar_hints() {
         CanonicalValue::EntityRef(0x0102_0304_0506_0708),
         CanonicalValue::String("a\0b\0c".into()),
         CanonicalValue::DanglingRef("ext-99".into()),
+        CanonicalValue::Bytes(vec![0x00, 0x01, 0xFF, 0x00]),
     ];
     let refs: Vec<&CanonicalValue> = vals.iter().collect();
-    let ValueKeyClass::Indexed(payload) = encode_compound_values(&refs) else {
-        panic!("expected Indexed");
-    };
+    let enc = encode_compound_values(&refs);
+    assert!(!enc.has_null);
+    assert!(!enc.is_cut);
+    let payload = enc.payload;
 
     assert_eq!(decode_compound_column(&payload, 0, ValueDecodeHint::Bool).unwrap(), Some(vals[0].clone()));
     assert_eq!(decode_compound_column(&payload, 1, ValueDecodeHint::Int).unwrap(), Some(vals[1].clone()));
@@ -21,12 +23,46 @@ fn decode_compound_columns_roundtrips_all_scalar_hints() {
     assert_eq!(decode_compound_column(&payload, 3, ValueDecodeHint::Ref).unwrap(), Some(vals[3].clone()));
     assert_eq!(decode_compound_column(&payload, 4, ValueDecodeHint::String).unwrap(), Some(vals[4].clone()));
     assert_eq!(decode_compound_column(&payload, 5, ValueDecodeHint::Ref).unwrap(), Some(vals[5].clone()));
-    // Hint mismatch returns Ok(None) cleanly without error.
+    assert_eq!(decode_compound_column(&payload, 6, ValueDecodeHint::Bytes).unwrap(), Some(vals[6].clone()));
+    // Hint mismatch returns Ok(None) cleanly without error (`DecodedKeyColumn::Mismatch`).
     assert_eq!(decode_compound_column(&payload, 0, ValueDecodeHint::Int).unwrap(), None);
+    assert_eq!(decode_compound_column_state(&payload, 0, ValueDecodeHint::Int).unwrap(), DecodedKeyColumn::Mismatch);
     // Numeric pair decoder round-trips exact i64 > 2^53.
     let (hi, delta) = decode_compound_numeric_pair(&payload, 1).unwrap().unwrap();
     assert_eq!((hi as i128) + i128::from(delta), i128::from(i64::MIN + 3));
     assert_eq!(decode_compound_numeric_pair(&payload, 0).unwrap(), None);
+
+    // Direct coverage of `decode_compound_column_for_cursor` across all 7 columns + `Bool(false)` +
+    // untyped numeric (`None` hint) + `Array` (`None`) + `col_idx` after a `cut` column (`None`):
+    assert_eq!(decode_compound_column_for_cursor(&payload, 0, None).unwrap(), Some(vals[0].clone()));
+    assert_eq!(
+        decode_compound_column_for_cursor(&encode_compound_values(&[&CanonicalValue::Bool(false)]).payload, 0, None,)
+            .unwrap(),
+        Some(CanonicalValue::Bool(false))
+    );
+    assert_eq!(
+        decode_compound_column_for_cursor(&payload, 1, Some(ValueDecodeHint::Int)).unwrap(),
+        Some(vals[1].clone())
+    );
+    assert_eq!(decode_compound_column_for_cursor(&payload, 1, None).unwrap(), None);
+    assert_eq!(decode_compound_column_for_cursor(&payload, 2, None).unwrap(), Some(vals[2].clone()));
+    let pos_ts = CanonicalValue::Timestamp { ms: 1_700_000_000_000, ns: 7 };
+    assert_eq!(
+        decode_compound_column_for_cursor(&encode_compound_values(&[&pos_ts]).payload, 0, None).unwrap(),
+        Some(pos_ts)
+    );
+    assert_eq!(decode_compound_column_for_cursor(&payload, 3, None).unwrap(), Some(vals[3].clone()));
+    assert_eq!(decode_compound_column_for_cursor(&payload, 4, None).unwrap(), Some(vals[4].clone()));
+    assert_eq!(decode_compound_column_for_cursor(&payload, 5, None).unwrap(), Some(vals[5].clone()));
+    assert_eq!(decode_compound_column_for_cursor(&payload, 6, None).unwrap(), Some(vals[6].clone()));
+    assert_eq!(
+        decode_compound_column_for_cursor(&encode_compound_values(&[&CanonicalValue::Array(vec![])]).payload, 0, None,)
+            .unwrap(),
+        None
+    );
+    let cut_pair = encode_compound_values(&[&CanonicalValue::String("z".repeat(250)), &CanonicalValue::Int(1)]).payload;
+    assert_eq!(decode_compound_column_for_cursor(&cut_pair, 0, Some(ValueDecodeHint::String)).unwrap(), None);
+    assert_eq!(decode_compound_column_for_cursor(&cut_pair, 1, Some(ValueDecodeHint::Int)).unwrap(), None);
 }
 
 #[test]
@@ -35,144 +71,160 @@ fn compute_compound_bounds_handles_ranges_prefixes_and_empty_cases() {
     let lo = CanonicalValue::Int(10);
     let hi = CanonicalValue::Int(20);
 
-    let CompoundBounds::Range(s1, e1) =
+    let CompoundBounds::Range { start_inc: s1, end_exc: e1, has_cut_bound: cut1 } =
         compute_compound_bounds(&[&p0], TrailingBound::Range { low: Some((&lo, true)), high: Some((&hi, false)) })
     else {
         panic!("expected Range");
     };
     assert!(s1 < e1);
+    assert!(!cut1);
 
     // Inverted range is Empty.
     assert_eq!(
         compute_compound_bounds(&[&p0], TrailingBound::Range { low: Some((&hi, true)), high: Some((&lo, true)) }),
         CompoundBounds::Empty
     );
-    // Exclusive equal bounds are Empty.
+    // Exclusive equal non-cut bounds and `high < Null` (`start_inc == end_exc`) are Empty.
     assert_eq!(
         compute_compound_bounds(&[&p0], TrailingBound::Range { low: Some((&lo, false)), high: Some((&lo, true)) }),
         CompoundBounds::Empty
     );
-    // Cross-type bounds (Int vs String -> distinct PART_* tags) are Empty.
+    assert_eq!(
+        compute_compound_bounds(&[], TrailingBound::Range { low: None, high: Some((&CanonicalValue::Null, false)) }),
+        CompoundBounds::Empty
+    );
+    // Cross-type bounds (Int vs String -> distinct PART_* tags): Range semantics remain domain-matched.
     let s_hi = CanonicalValue::String("z".into());
     assert_eq!(
         compute_compound_bounds(&[&p0], TrailingBound::Range { low: Some((&lo, true)), high: Some((&s_hi, true)) }),
         CompoundBounds::Empty
     );
-    // Null prefix is Unindexable.
-    assert_eq!(compute_compound_bounds(&[&CanonicalValue::Null], TrailingBound::None), CompoundBounds::Unindexable);
+    // Null prefix is NOW natively indexable in `TAG_MAIN` (`PART_NULL = 0x00`)!
+    let CompoundBounds::Range { start_inc: ns, end_exc: ne, has_cut_bound: ncut } =
+        compute_compound_bounds(&[&CanonicalValue::Null], TrailingBound::None)
+    else {
+        panic!("expected Null prefix Range in TAG_MAIN");
+    };
+    assert_eq!(ns, vec![TAG_MAIN, PART_NULL]);
+    assert_eq!(ne, vec![TAG_MAIN, PART_NULL + 1]);
+    assert!(!ncut);
+
     // StartsWith with NUL byte produces valid non-empty range with exact 0x00 0xFF escaping.
-    let CompoundBounds::Range(sp_s, sp_e) = compute_compound_bounds(&[], TrailingBound::StartsWith("a\0b")) else {
+    let CompoundBounds::Range { start_inc: sp_s, end_exc: sp_e, has_cut_bound: sp_cut } =
+        compute_compound_bounds(&[], TrailingBound::StartsWith("a\0b"))
+    else {
         panic!("expected StartsWith Range");
     };
     assert_eq!(sp_s, vec![TAG_MAIN, PART_STRING, b'a', 0x00, 0xFF, b'b']);
     assert!(sp_s < sp_e);
+    assert!(!sp_cut);
 
-    // Exact boundary: `prefix.len() + high_buf.len() == 503` must remain Range (not Unindexable).
-    let p400 = CanonicalValue::String("p".repeat(400)); // prefix len = 1 + (1 + 400 + 2) = 404
-    let h96 = CanonicalValue::String("h".repeat(96)); // buf len = 1 + 96 + 2 = 99 -> 404 + 99 = 503
+    // Long (> 240 B) prefix and trailing range bounds remain indexable with `has_cut_bound: true`!
+    let p400 = CanonicalValue::String("p".repeat(400));
+    let h96 = CanonicalValue::String("h".repeat(96));
     assert!(matches!(
         compute_compound_bounds(&[&p400], TrailingBound::Range { low: None, high: Some((&h96, true)) }),
-        CompoundBounds::Range(_, _)
+        CompoundBounds::Range { has_cut_bound: true, .. }
     ));
-
-    // Exact boundary: `StartsWith` of length `MAX_INDEXED_STRING` must remain Range (not Empty).
-    let max_prefix = "x".repeat(MAX_INDEXED_STRING);
+    let long_prefix = "x".repeat(MAX_VALUE_PART_BYTES + 25);
     assert!(matches!(
-        compute_compound_bounds(&[], TrailingBound::StartsWith(&max_prefix)),
-        CompoundBounds::Range(_, _)
+        compute_compound_bounds(&[], TrailingBound::StartsWith(&long_prefix)),
+        CompoundBounds::Range { has_cut_bound: true, .. }
+    ));
+    let exact_prefix = "x".repeat(MAX_VALUE_PART_BYTES);
+    assert!(matches!(
+        compute_compound_bounds(&[], TrailingBound::StartsWith(&exact_prefix)),
+        CompoundBounds::Range { has_cut_bound: false, .. }
     ));
 }
 
 #[test]
-fn value_part_decoders_and_skip_exact_boundaries() {
-    // `i = 1`: `i + 2 = 3 != i * 2 = 2`.
-    assert_eq!(decode_order_preserving_bytes(b"a\0\0").unwrap(), (b"a".to_vec(), 3));
+fn value_part_decoders_and_inspect_exact_boundaries() {
+    assert_eq!(decode_capped_order_bytes(b"a\0\0").unwrap(), (b"a".to_vec(), false, 3));
+    assert_eq!(decode_capped_order_bytes(b"a\0\x01").unwrap(), (b"a".to_vec(), true, 3));
+    assert_eq!(decode_capped_order_bytes(b"a\0\xFFb\0\0").unwrap(), (b"a\0b".to_vec(), false, 6));
 
-    // Exact-length and truncated checks for `skip_value_part`.
+    // Exact-length and truncated checks for `inspect_value_part`.
+    assert_eq!(inspect_value_part(&[PART_NULL]).unwrap(), PartInfo { len: 1, is_null: true, is_cut: false });
     let num_exact = [PART_NUMERIC; 1 + NUMERIC_INDEX_KEY_LEN];
-    assert_eq!(skip_value_part(&num_exact).unwrap(), 1 + NUMERIC_INDEX_KEY_LEN);
-    assert!(skip_value_part(&num_exact[..NUMERIC_INDEX_KEY_LEN]).is_err());
+    assert_eq!(
+        inspect_value_part(&num_exact).unwrap(),
+        PartInfo { len: 1 + NUMERIC_INDEX_KEY_LEN, is_null: false, is_cut: false }
+    );
+    assert!(inspect_value_part(&num_exact[..NUMERIC_INDEX_KEY_LEN]).is_err());
 
     let ts_exact = [PART_TIMESTAMP; 13];
-    assert_eq!(skip_value_part(&ts_exact).unwrap(), 13);
-    assert!(skip_value_part(&ts_exact[..12]).is_err());
+    assert_eq!(inspect_value_part(&ts_exact).unwrap(), PartInfo { len: 13, is_null: false, is_cut: false });
+    assert!(inspect_value_part(&ts_exact[..12]).is_err());
 
     let ref_exact = [PART_ENTITY_REF; 9];
-    assert_eq!(skip_value_part(&ref_exact).unwrap(), 9);
-    assert!(skip_value_part(&ref_exact[..7]).is_err());
+    assert_eq!(inspect_value_part(&ref_exact).unwrap(), PartInfo { len: 9, is_null: false, is_cut: false });
+    assert!(inspect_value_part(&ref_exact[..7]).is_err());
 
-    // Exact-length and truncated checks for `decode_value_part_with_hint`.
+    // Exact-length and truncated checks for `decode_compound_column_state` and `decode_compound_column_for_cursor`.
     assert_eq!(
-        decode_value_part_with_hint(&[PART_BOOL, 1], ValueDecodeHint::Bool).unwrap(),
-        (Some(CanonicalValue::Bool(true)), 2)
+        decode_compound_column_state(&[PART_BOOL, 1], 0, ValueDecodeHint::Bool).unwrap(),
+        DecodedKeyColumn::Value(CanonicalValue::Bool(true))
+    );
+    assert_eq!(decode_compound_column_state(&[PART_NULL], 0, ValueDecodeHint::Int).unwrap(), DecodedKeyColumn::Null);
+    assert_eq!(
+        decode_compound_column_for_cursor(&[PART_NULL], 0, Some(ValueDecodeHint::Int)).unwrap(),
+        Some(CanonicalValue::Null)
     );
     let mut num_buf = Vec::new();
-    assert_eq!(encode_value_part(&CanonicalValue::Int(42), &mut num_buf), ValuePartStatus::Ok);
     assert_eq!(
-        decode_value_part_with_hint(&num_buf, ValueDecodeHint::Int).unwrap(),
-        (Some(CanonicalValue::Int(42)), 1 + NUMERIC_INDEX_KEY_LEN)
+        encode_value_part(&CanonicalValue::Int(42), &mut num_buf),
+        EncodedValuePart { is_null: false, is_cut: false }
     );
-    assert!(decode_value_part_with_hint(&[PART_TIMESTAMP, 0, 0, 0, 0], ValueDecodeHint::Timestamp).is_err());
-    // Exact 13-byte positive timestamp roundtrip (kills `<` -> `<=` at line 239 and `^` -> `|` at line 243).
+    assert_eq!(
+        decode_compound_column_state(&num_buf, 0, ValueDecodeHint::Int).unwrap(),
+        DecodedKeyColumn::Value(CanonicalValue::Int(42))
+    );
+    assert!(decode_compound_column_state(&[PART_TIMESTAMP, 0, 0, 0, 0], 0, ValueDecodeHint::Timestamp).is_err());
     let mut ts_buf = Vec::new();
     let ts_val = CanonicalValue::Timestamp { ms: 1_700_000_000_000, ns: 42 };
-    assert_eq!(encode_value_part(&ts_val, &mut ts_buf), ValuePartStatus::Ok);
+    assert_eq!(encode_value_part(&ts_val, &mut ts_buf), EncodedValuePart { is_null: false, is_cut: false });
     assert_eq!(ts_buf.len(), 13);
-    assert_eq!(decode_value_part_with_hint(&ts_buf, ValueDecodeHint::Timestamp).unwrap(), (Some(ts_val), 13));
+    assert_eq!(
+        decode_compound_column_state(&ts_buf, 0, ValueDecodeHint::Timestamp).unwrap(),
+        DecodedKeyColumn::Value(ts_val)
+    );
 
-    // Exact-length, truncated, and consumed-length checks (kills lines 132, 163, 188, 190, 232, 248, 258, 264, 294).
-    assert!(decode_order_preserving_bytes(&[b'a', 0x00]).is_err());
-    assert!(skip_value_part(&[PART_BOOL]).is_err());
-    assert_eq!(skip_value_part(&[PART_BOOL, 1]).unwrap(), 2);
-    assert!(skip_value_part(&[PART_STRING, b'a']).is_err());
-    assert!(skip_value_part(&[PART_STRING, b'a', 0x00]).is_err());
-    assert!(decode_value_part_with_hint(&[PART_NUMERIC; 10], ValueDecodeHint::Int).is_err());
+    assert!(decode_capped_order_bytes(&[b'a', 0x00]).is_err());
+    assert!(decode_capped_order_bytes(&[b'a', 0x00, 0x02]).is_err());
+    assert!(inspect_value_part(&[]).is_err());
+    assert!(inspect_value_part(&[0xFE]).is_err());
+    assert!(inspect_value_part(&[PART_BOOL]).is_err());
+    assert_eq!(inspect_value_part(&[PART_BOOL, 1]).unwrap(), PartInfo { len: 2, is_null: false, is_cut: false });
+    assert!(inspect_value_part(&[PART_STRING, b'a']).is_err());
+    assert!(inspect_value_part(&[PART_STRING, b'a', 0x00]).is_err());
+    assert!(inspect_value_part(&[PART_STRING, b'a', 0x00, 0x02]).is_err());
+    assert!(decode_compound_column_state(&[PART_NUMERIC; 10], 0, ValueDecodeHint::Int).is_err());
     assert!(decode_compound_numeric_pair(&[PART_NUMERIC; 10], 0).is_err());
-    assert!(decode_value_part_with_hint(&[PART_ENTITY_REF; 8], ValueDecodeHint::Ref).is_err());
+    assert!(decode_compound_column_state(&[PART_ENTITY_REF; 8], 0, ValueDecodeHint::Ref).is_err());
     let ref_9 = [PART_ENTITY_REF, 0, 0, 0, 0, 0, 0, 0, 7];
     assert_eq!(
-        decode_value_part_with_hint(&ref_9, ValueDecodeHint::Ref).unwrap(),
-        (Some(CanonicalValue::EntityRef(7)), 9)
+        decode_compound_column_state(&ref_9, 0, ValueDecodeHint::Ref).unwrap(),
+        DecodedKeyColumn::Value(CanonicalValue::EntityRef(7))
     );
     let mut s_buf = Vec::new();
-    assert_eq!(encode_value_part(&CanonicalValue::String("abc".into()), &mut s_buf), ValuePartStatus::Ok);
     assert_eq!(
-        decode_value_part_with_hint(&s_buf, ValueDecodeHint::String).unwrap(),
-        (Some(CanonicalValue::String("abc".into())), 6)
+        encode_value_part(&CanonicalValue::String("abc".into()), &mut s_buf),
+        EncodedValuePart { is_null: false, is_cut: false }
+    );
+    assert_eq!(
+        decode_compound_column_state(&s_buf, 0, ValueDecodeHint::String).unwrap(),
+        DecodedKeyColumn::Value(CanonicalValue::String("abc".into()))
     );
     let mut dr_buf = Vec::new();
-    assert_eq!(encode_value_part(&CanonicalValue::DanglingRef("abc".into()), &mut dr_buf), ValuePartStatus::Ok);
     assert_eq!(
-        decode_value_part_with_hint(&dr_buf, ValueDecodeHint::Ref).unwrap(),
-        (Some(CanonicalValue::DanglingRef("abc".into())), 6)
-    );
-
-    // `compute_compound_bounds` exact 503-byte boundaries (kills lines 1087, 1105, 1115, 1184).
-    let s246 = CanonicalValue::String("a".repeat(246));
-    let s250 = CanonicalValue::String("b".repeat(250));
-    let s260 = CanonicalValue::String("c".repeat(260));
-    let s300 = CanonicalValue::String("d".repeat(300));
-    // `prefix.len() = 1 + (1+250+2) + (1+246+2) = 503` exact -> Range; `> 503` -> Unindexable.
-    assert!(matches!(compute_compound_bounds(&[&s250, &s246], TrailingBound::None), CompoundBounds::Range(_, _)));
-    assert_eq!(compute_compound_bounds(&[&s300, &s300], TrailingBound::None), CompoundBounds::Unindexable);
-    // Trailing Range `low`/`high`: `254 + 249 = 503` exact -> Range; `> 503` -> Unindexable.
-    assert!(matches!(
-        compute_compound_bounds(&[&s250], TrailingBound::Range { low: Some((&s246, true)), high: Some((&s246, true)) }),
-        CompoundBounds::Range(_, _)
-    ));
-    assert_eq!(
-        compute_compound_bounds(&[&s260], TrailingBound::Range { low: Some((&s260, true)), high: None }),
-        CompoundBounds::Unindexable
+        encode_value_part(&CanonicalValue::DanglingRef("abc".into()), &mut dr_buf),
+        EncodedValuePart { is_null: false, is_cut: false }
     );
     assert_eq!(
-        compute_compound_bounds(&[&s260], TrailingBound::Range { low: None, high: Some((&s260, true)) }),
-        CompoundBounds::Unindexable
+        decode_compound_column_state(&dr_buf, 0, ValueDecodeHint::Ref).unwrap(),
+        DecodedKeyColumn::Value(CanonicalValue::DanglingRef("abc".into()))
     );
-    // Trailing StartsWith: `254 + 1 + 248 = 503` exact -> Range; `> 503` -> Empty.
-    let p248 = "e".repeat(248);
-    let p260 = "f".repeat(260);
-    assert!(matches!(compute_compound_bounds(&[&s250], TrailingBound::StartsWith(&p248)), CompoundBounds::Range(_, _)));
-    assert_eq!(compute_compound_bounds(&[&s260], TrailingBound::StartsWith(&p260)), CompoundBounds::Empty);
 }
 
 #[test]
@@ -218,23 +270,17 @@ fn probe_range_cardinality_and_scan_string_keys_guided_boundaries() {
     let mut rw = store.begin_write().unwrap();
     let db = rw.open_subdb("vidx_probe_test", DbFlags::DEFAULT).unwrap();
     for i in 0u64..5 {
-        let ValueKeyClass::Indexed(p) = encode_compound_values(&[&CanonicalValue::String(format!("s{i}"))]) else {
-            panic!("indexed");
-        };
+        let p = encode_compound_values(&[&CanonicalValue::String(format!("s{i}"))]).payload;
         insert_posting(&mut rw, db, &p, EntityKey(i + 1), format!("e{i}").as_bytes(), false, "vidx_probe_test")
             .unwrap();
     }
-    // Add a `PART_DANGLING_REF` entry (`[TAG_MAIN, 0x06, ...]`) directly after `PART_STRING` (`0x05`)
+    // Add a `PART_DANGLING_REF` entry directly after `PART_STRING`
     // to test `k[0] == TAG_MAIN && k[1] != PART_STRING` (kills second `|| -> &&` in `scan_string_keys_guided`).
-    let ValueKeyClass::Indexed(dr) = encode_compound_values(&[&CanonicalValue::DanglingRef("dangling".into())]) else {
-        panic!("indexed");
-    };
+    let dr = encode_compound_values(&[&CanonicalValue::DanglingRef("dangling".into())]).payload;
     insert_posting(&mut rw, db, &dr, EntityKey(99), b"e99", false, "vidx_probe_test").unwrap();
     rw.commit().unwrap();
 
     let ro = store.begin_read().unwrap();
-    // Empty range (`start_inc >= end_exc`) with `max_probe_keys > 0` returns `(0, true)`,
-    // while valid range with `max_probe_keys == 0` returns `(0, false)` (kills 1486 `|| -> &&` & 1487 `>= -> <`).
     assert_eq!(
         probe_range_cardinality(&ro, db, &[TAG_MAIN, PART_STRING], &[TAG_MAIN, PART_STRING], 4).unwrap(),
         (0, true)
@@ -243,12 +289,10 @@ fn probe_range_cardinality_and_scan_string_keys_guided_boundaries() {
         probe_range_cardinality(&ro, db, &[TAG_MAIN, PART_STRING], &[TAG_MAIN, PART_STRING + 1], 0).unwrap(),
         (0, false)
     );
-    // Counted backend (`SimKvStore::count_in`) returns exact `(5, true)` in O(log N) regardless of `max_probe_keys`.
     assert_eq!(
         probe_range_cardinality(&ro, db, &[TAG_MAIN, PART_STRING], &[TAG_MAIN, PART_STRING + 1], 2).unwrap(),
         (5, true)
     );
-    // Uncounted backend (`max_probe_keys = 2` on 5 distinct keys) must stop early (`exact == false`, kills `+=` -> `*=`).
     let uncounted = UncountedReadTxn(&ro);
     let (count, exact) =
         probe_range_cardinality(&uncounted, db, &[TAG_MAIN, PART_STRING], &[TAG_MAIN, PART_STRING + 1], 2).unwrap();
@@ -267,9 +311,7 @@ fn probe_range_cardinality_and_scan_string_keys_guided_boundaries() {
     // so `k[0] != TAG_MAIN && k[1] == PART_STRING` kills first `|| -> &&` in `scan_string_keys_guided`!
     let mut rw2 = store.begin_write().unwrap();
     let db2 = rw2.open_subdb("vidx_probe_test2", DbFlags::DEFAULT).unwrap();
-    let ValueKeyClass::Indexed(p0) = encode_compound_values(&[&CanonicalValue::String("only".into())]) else {
-        panic!("indexed");
-    };
+    let p0 = encode_compound_values(&[&CanonicalValue::String("only".into())]).payload;
     insert_posting(&mut rw2, db2, &p0, EntityKey(1), b"only-1", false, "vidx_probe_test2").unwrap();
     rw2.put(db2, &[0x05, PART_STRING, 0xFF, 0x00, 0x00], &[0u8; 4]).unwrap();
     rw2.commit().unwrap();
@@ -277,24 +319,21 @@ fn probe_range_cardinality_and_scan_string_keys_guided_boundaries() {
     let ro2 = store.begin_read().unwrap();
     let hits2 = scan_string_keys_guided(&ro2, db2, |_s| Ok(GuidedAction::Accept(1.0))).unwrap();
     assert_eq!(hits2, vec![(EntityKey(1), 1.0)]);
-    assert_eq!(count_without_keys(&ro2, db2).unwrap(), 0);
+    assert_eq!(count_eq(&ro2, db2, &[&CanonicalValue::Null]).unwrap(), 0);
     drop(ro2);
 
-    // `count_without_keys` with 2 TAG_WITHOUT keys + 1 TAG_MAIN key (kills lines 835, 842, 845).
+    // `count_eq(&[&Null])` with 2 `TAG_MAIN` `PART_NULL` keys + 1 `PART_STRING` key (counted & uncounted).
     let mut rw2b = store.begin_write().unwrap();
-    let mut wk1 = vec![TAG_WITHOUT];
-    wk1.extend_from_slice(&EntityKey(10).to_be_bytes());
-    let mut wk2 = vec![TAG_WITHOUT];
-    wk2.extend_from_slice(&EntityKey(20).to_be_bytes());
-    rw2b.put(db2, &wk1, &[]).unwrap();
-    rw2b.put(db2, &wk2, &[]).unwrap();
+    let p_null = encode_compound_values(&[&CanonicalValue::Null]).payload;
+    insert_posting(&mut rw2b, db2, &p_null, EntityKey(10), b"n10", false, "vidx_probe_test2").unwrap();
+    insert_posting(&mut rw2b, db2, &p_null, EntityKey(20), b"n20", false, "vidx_probe_test2").unwrap();
     rw2b.commit().unwrap();
     let ro2b = store.begin_read().unwrap();
-    assert_eq!(count_without_keys(&ro2b, db2).unwrap(), 2);
-    assert_eq!(count_without_keys(&UncountedReadTxn(&ro2b), db2).unwrap(), 2);
+    assert_eq!(count_eq(&ro2b, db2, &[&CanonicalValue::Null]).unwrap(), 2);
+    assert_eq!(count_eq(&UncountedReadTxn(&ro2b), db2, &[&CanonicalValue::Null]).unwrap(), 2);
     drop(ro2b);
 
-    // Third sub-DB: corrupt 2-byte `[TAG_MAIN, PART_STRING]` key kills `< -> ==` and `< -> <=` at line 1534!
+    // Third sub-DB: corrupt 2-byte `[TAG_MAIN, PART_STRING]` key fails closed with `Corrupted`.
     let mut rw3 = store.begin_write().unwrap();
     let db3 = rw3.open_subdb("vidx_probe_test3", DbFlags::DEFAULT).unwrap();
     rw3.put(db3, &[TAG_MAIN, PART_STRING], &[0u8; 4]).unwrap();
@@ -307,31 +346,42 @@ fn probe_range_cardinality_and_scan_string_keys_guided_boundaries() {
     drop(ro3);
 
     // Fourth sub-DB: `GuidedAction::SeekTo` forward jump (skipping `"ab"`), embedded NUL (`"b\0c"`),
-    // backward seek (`"a"` -> `cur.next()`), and >503-byte target truncation (kills 1553, 1559, 1565)!
+    // backward seek (`"a"` -> `cur.next()`), >240-byte target cap, and `cut` candidate collection!
     let mut rw4 = store.begin_write().unwrap();
     let db4 = rw4.open_subdb("vidx_probe_test4", DbFlags::DEFAULT).unwrap();
-    for (i, s) in ["aa", "ab", "az", "b\0c", "zz"].into_iter().enumerate() {
-        let ValueKeyClass::Indexed(p) = encode_compound_values(&[&CanonicalValue::String(s.into())]) else {
-            panic!("indexed");
-        };
+    let exact_z = "z".repeat(MAX_VALUE_PART_BYTES);
+    let long_z = "z".repeat(MAX_VALUE_PART_BYTES + 20);
+    for (i, s) in ["aa", "ab", "az", "b\0c", "zz", exact_z.as_str(), long_z.as_str()].into_iter().enumerate() {
+        let p = encode_compound_values(&[&CanonicalValue::String(s.into())]).payload;
         insert_posting(&mut rw4, db4, &p, EntityKey((i + 1) as u64), b"", false, "vidx_probe_test4").unwrap();
     }
     rw4.commit().unwrap();
     let ro4 = store.begin_read().unwrap();
     let mut visited = Vec::new();
-    let hits4 = scan_string_keys_guided(&ro4, db4, |s| {
+    let (hits4, cut_cands) = scan_string_keys_guided_with_cut_candidates(&ro4, db4, |s| {
         visited.push(s.to_string());
-        match s {
-            "aa" => Ok(GuidedAction::SeekTo(b"az".to_vec())),
-            "az" => Ok(GuidedAction::SeekTo(b"b\0c".to_vec())),
-            "b\0c" => Ok(GuidedAction::SeekTo(b"a".to_vec())), // backward -> must use cur.next() to "zz"
-            "zz" => Ok(GuidedAction::SeekTo(vec![b'z'; 600])), // >503 bytes -> breaks cleanly at cap
-            _ => Ok(GuidedAction::Accept(1.0)),
+        if s == "aa" {
+            Ok(GuidedAction::SeekTo(b"az".to_vec()))
+        } else if s == "az" {
+            Ok(GuidedAction::SeekTo(b"b\0c".to_vec()))
+        } else if s == "b\0c" {
+            Ok(GuidedAction::SeekTo(b"a".to_vec())) // backward -> must use cur.next() to "zz"
+        } else if s == "zz" {
+            Ok(GuidedAction::SeekTo(vec![b'z'; MAX_VALUE_PART_BYTES])) // exact 240 B -> lands on exact_z!
+        } else if s == exact_z {
+            Ok(GuidedAction::SeekTo(vec![b'z'; MAX_VALUE_PART_BYTES + 1])) // 241 B -> caps to cut prefix of long_z!
+        } else {
+            Ok(GuidedAction::Accept(1.0))
         }
     })
     .unwrap();
     assert!(hits4.is_empty());
-    assert_eq!(visited, vec!["aa", "az", "b\0c", "zz"], "SeekTo must skip \"ab\", handle NUL, and advance cleanly");
+    assert_eq!(
+        visited,
+        vec!["aa".to_string(), "az".into(), "b\0c".into(), "zz".into(), exact_z],
+        "SeekTo must skip \"ab\", handle NUL, land on exact 240 B, and cap 241 B cleanly"
+    );
+    assert_eq!(cut_cands, vec![EntityKey(7)], "cut (> 240 B) string must be routed to cut_candidates");
 }
 
 #[test]
@@ -342,9 +392,7 @@ fn value_index_chunk_cursor_next_covered_tracks_buf_pos_and_is_done() {
     let store = SimKvStore::new(SimKvConfig::default());
     let mut rw = store.begin_write().unwrap();
     let db = rw.open_subdb("vidx_cov_test", DbFlags::DEFAULT).unwrap();
-    let ValueKeyClass::Indexed(payload) = encode_compound_values(&[&CanonicalValue::Int(7)]) else {
-        panic!("indexed");
-    };
+    let payload = encode_compound_values(&[&CanonicalValue::Int(7)]).payload;
     for k in 1u64..=3 {
         insert_posting(&mut rw, db, &payload, EntityKey(k), format!("ext-{k}").as_bytes(), false, "vidx_cov_test")
             .unwrap();
@@ -564,9 +612,7 @@ fn value_index_chunk_cursor_keyset_seek_inline_and_bucketed_asc_desc() {
     txn.commit().unwrap();
 
     let rtxn = store.begin_read().unwrap();
-    let ValueKeyClass::Indexed(enc20) = encode_compound_values(&[&CanonicalValue::Int(20)]) else {
-        panic!("expected indexed");
-    };
+    let enc20 = encode_compound_values(&[&CanonicalValue::Int(20)]).payload;
     assert_eq!(
         rtxn.get(db, &main_entity_key(&enc20, EntityKey(10))).unwrap().as_deref(),
         Some(b"b10".as_slice()),
@@ -574,10 +620,13 @@ fn value_index_chunk_cursor_keyset_seek_inline_and_bucketed_asc_desc() {
     );
 
     let drain_after = |val: i64, after_ek: EntityKey, reverse: bool| -> Vec<EntityKey> {
-        let ValueKeyClass::Indexed(enc) = encode_compound_values(&[&CanonicalValue::Int(val)]) else {
-            panic!("expected indexed");
+        let cv = CanonicalValue::Int(val);
+        let ValueKeysetBounds::Range { start_inc, end_exc, cut_filter } =
+            tighten_value_keyset_bounds(RANGE_MAIN.0, RANGE_MAIN.1, &[], None, &cv, after_ek, reverse)
+        else {
+            return Vec::new();
         };
-        let mut cur = ValueIndexChunkCursor::new_after_value(&enc, after_ek, reverse);
+        let mut cur = ValueIndexChunkCursor::with_order(start_inc, end_exc, reverse, dbs, vec![fid], cut_filter);
         let mut out = Vec::new();
         let mut tmp = Vec::new();
         while cur.next_keys(&rtxn, db, 17, &mut tmp).unwrap() > 0 {
@@ -633,60 +682,344 @@ fn value_index_chunk_cursor_keyset_seek_inline_and_bucketed_asc_desc() {
 }
 
 #[test]
-fn is_single_value_indexable_matches_encode_compound_values_exactly() {
-    let mut s_448_51_nuls = "a".repeat(448 - 51);
-    s_448_51_nuls.push_str(&"\0".repeat(51)); // 448 + 51 + 3 = 502 (exact fit!)
-    let mut s_448_52_nuls = "a".repeat(448 - 52);
-    s_448_52_nuls.push_str(&"\0".repeat(52)); // 448 + 52 + 3 = 503 (overflow!)
+fn single_partition_total_order_isomorphism_and_cut_null_invariants() {
     let samples: Vec<CanonicalValue> = vec![
         CanonicalValue::Null,
         CanonicalValue::Bool(false),
         CanonicalValue::Bool(true),
-        CanonicalValue::Int(-1),
-        CanonicalValue::Int(i64::MAX),
-        CanonicalValue::Float(0.0),
-        CanonicalValue::Float(f64::NAN),
-        CanonicalValue::Float(f64::INFINITY),
         CanonicalValue::Float(f64::NEG_INFINITY),
+        CanonicalValue::Int(i64::MIN),
+        CanonicalValue::Int(-1),
+        CanonicalValue::Float(-0.0),
+        CanonicalValue::Int(0),
+        CanonicalValue::Float(0.0),
+        CanonicalValue::Int(1),
+        CanonicalValue::Int((1i64 << 53) + 1),
+        CanonicalValue::Int((1i64 << 53) + 2),
+        CanonicalValue::Int(i64::MAX),
+        CanonicalValue::Float(f64::INFINITY),
+        CanonicalValue::Float(f64::NAN),
+        CanonicalValue::Float(f64::from_bits(0x7ff8_0000_0000_0007)),
+        CanonicalValue::Timestamp { ms: -1_000, ns: 0 },
         CanonicalValue::Timestamp { ms: 1_000, ns: 99 },
+        CanonicalValue::EntityRef(0),
         CanonicalValue::EntityRef(42),
-        CanonicalValue::Bytes(vec![1, 2, 3]),
+        CanonicalValue::String(String::new()),
+        CanonicalValue::String("\0".into()),
+        CanonicalValue::String("a".into()),
+        CanonicalValue::String("a".repeat(MAX_VALUE_PART_BYTES - 1)),
+        CanonicalValue::String("a".repeat(MAX_VALUE_PART_BYTES)),
+        CanonicalValue::String(format!("{}a", "a".repeat(MAX_VALUE_PART_BYTES))),
+        CanonicalValue::String(format!("{}z", "a".repeat(MAX_VALUE_PART_BYTES))),
+        CanonicalValue::String("b".into()),
+        CanonicalValue::DanglingRef("a".repeat(MAX_VALUE_PART_BYTES)),
+        CanonicalValue::DanglingRef("a".repeat(MAX_VALUE_PART_BYTES + 1)),
+        CanonicalValue::Bytes(vec![]),
+        CanonicalValue::Bytes(vec![0x00]),
+        CanonicalValue::Bytes(vec![0x01; MAX_VALUE_PART_BYTES]),
+        CanonicalValue::Bytes(vec![0x01; MAX_VALUE_PART_BYTES + 1]),
         CanonicalValue::Array(vec![]),
-        CanonicalValue::Object(Default::default()),
-        CanonicalValue::String("".into()),
-        CanonicalValue::String("x".repeat(MAX_INDEXED_STRING)),
-        CanonicalValue::String("x".repeat(MAX_INDEXED_STRING + 1)),
-        CanonicalValue::String("\0".repeat(249)), // 249 + 249 + 3 = 501 <= 502
-        CanonicalValue::String("\0".repeat(250)), // 250 + 250 + 3 = 503 > 502
-        CanonicalValue::String(s_448_51_nuls.clone()),
-        CanonicalValue::String(s_448_52_nuls.clone()),
-        CanonicalValue::DanglingRef("x".repeat(MAX_INDEXED_STRING)),
-        CanonicalValue::DanglingRef("x".repeat(MAX_INDEXED_STRING + 1)),
-        CanonicalValue::DanglingRef(s_448_51_nuls),
-        CanonicalValue::DanglingRef(s_448_52_nuls),
+        CanonicalValue::Array(vec![CanonicalValue::Null]),
+        CanonicalValue::Array(vec![CanonicalValue::Int(1), CanonicalValue::String("x".into())]),
+        CanonicalValue::Array(vec![CanonicalValue::String("m".repeat(300))]),
+        CanonicalValue::Object(vec![]),
+        CanonicalValue::Object(vec![("a".into(), CanonicalValue::Int(1))]),
+        CanonicalValue::Object(vec![("a".into(), CanonicalValue::Int(2))]),
+        CanonicalValue::Object(vec![("b".into(), CanonicalValue::String("w".repeat(300)))]),
     ];
-    for v in &samples {
-        let expected = matches!(encode_compound_values(&[v]), ValueKeyClass::Indexed(_));
-        assert_eq!(is_single_value_indexable(v), expected, "mismatch for {v:?}");
+
+    // Exact 240 B vs 241 B `is_cut` boundary check across String, DanglingRef, and Bytes.
+    assert!(!encode_compound_values(&[&CanonicalValue::String("a".repeat(MAX_VALUE_PART_BYTES))]).is_cut);
+    assert!(encode_compound_values(&[&CanonicalValue::String("a".repeat(MAX_VALUE_PART_BYTES + 1))]).is_cut);
+    assert!(!encode_compound_values(&[&CanonicalValue::DanglingRef("a".repeat(MAX_VALUE_PART_BYTES))]).is_cut);
+    assert!(encode_compound_values(&[&CanonicalValue::DanglingRef("a".repeat(MAX_VALUE_PART_BYTES + 1))]).is_cut);
+    assert!(!encode_compound_values(&[&CanonicalValue::Bytes(vec![7; MAX_VALUE_PART_BYTES])]).is_cut);
+    assert!(encode_compound_values(&[&CanonicalValue::Bytes(vec![7; MAX_VALUE_PART_BYTES + 1])]).is_cut);
+
+    // Pairwise total-order isomorphism: whenever `!ea.is_cut || !eb.is_cut`, byte order MUST match
+    // `compare_values_total(a, b)` (and when both are `cut`, byte order is `<=` or `>=` consistently).
+    for a in &samples {
+        let ea = encode_compound_values(&[a]);
+        assert_eq!(ea.has_null, matches!(a, CanonicalValue::Null));
+        assert_eq!(payload_is_cut(&ea.payload, 1).unwrap(), ea.is_cut);
+        for b in &samples {
+            let eb = encode_compound_values(&[b]);
+            let expected = compare_values_total(a, b);
+            let actual = ea.payload.cmp(&eb.payload);
+            if !(ea.is_cut && eb.is_cut) {
+                assert_eq!(actual, expected, "order mismatch for {a:?} vs {b:?}");
+            } else if actual != std::cmp::Ordering::Equal {
+                assert_eq!(actual, expected, "distinct cut prefixes must match total order for {a:?} vs {b:?}");
+            }
+        }
     }
 
-    // Exact `classify_row` boundary at `MAX_VALUE_INDEX_PAYLOAD_BYTES` (502 ok, 503 & 504 Long):
-    // kills `buf.len() > MAX_VALUE_INDEX_PAYLOAD_BYTES` (`>` -> `>=` and `>` -> `==`).
-    let mk_pair_row = |a_len: usize, b_len: usize| {
-        let mut fields = std::collections::BTreeMap::new();
-        fields.insert(FieldId(1), CanonicalValue::String("a".repeat(a_len)));
-        fields.insert(FieldId(2), CanonicalValue::String("b".repeat(b_len)));
-        PackedRow {
-            header: elmdb_engine::RowHeader::new(elmdb_engine::TypeId(1), 2, "r".into(), 1, 1, 1, 0),
+    // Column-order-independent `has_null` even when an earlier column is `cut` (`(Long, Null)` vs `(Null, Long)`),
+    // and compound byte truncation immediately at the first `cut` column.
+    let long_s = CanonicalValue::String("L".repeat(300));
+    let enc_ln = encode_compound_values(&[&long_s, &CanonicalValue::Null]);
+    let enc_li = encode_compound_values(&[&long_s, &CanonicalValue::Int(99)]);
+    let enc_nl = encode_compound_values(&[&CanonicalValue::Null, &long_s]);
+    assert!(enc_ln.is_cut && enc_ln.has_null);
+    assert!(enc_li.is_cut && !enc_li.has_null);
+    assert!(enc_nl.is_cut && enc_nl.has_null);
+    assert_eq!(enc_ln.payload, enc_li.payload, "bytes after first cut column must be omitted for contiguous tie group");
+    assert!(payload_is_cut(&enc_ln.payload, 2).unwrap());
+    assert!(payload_has_null_or_cut(&enc_ln.payload).unwrap());
+    assert!(!payload_has_null_or_cut(&encode_compound_values(&[&CanonicalValue::Int(7)]).payload).unwrap());
+    // `payload_is_cut` false-positive guards when non-cut `EntityRef(1)` ends in `[0x00, 0x01]`:
+    assert!(!payload_is_cut(&encode_compound_values(&[&CanonicalValue::EntityRef(1)]).payload, 1).unwrap());
+    assert!(payload_is_cut(&encode_compound_values(&[&CanonicalValue::Bytes(vec![1; 241])]).payload, 1).unwrap());
+    assert!(
+        !payload_is_cut(
+            &encode_compound_values(&[&CanonicalValue::String("ok".into()), &CanonicalValue::EntityRef(1)]).payload,
+            2,
+        )
+        .unwrap()
+    );
+    assert!(
+        payload_is_cut(
+            &encode_compound_values(&[&CanonicalValue::Int(1), &CanonicalValue::String("z".repeat(241))]).payload,
+            2,
+        )
+        .unwrap()
+    );
+    // `decode_main_entry_key` exact length/tag boundary checks:
+    assert!(decode_main_entry_key(&[TAG_MAIN; 9]).is_err());
+    assert!(decode_main_entry_key(&[0x99; 10]).is_err());
+    assert_eq!(
+        decode_main_entry_key(&[TAG_MAIN, PART_NULL, 0, 0, 0, 0, 0, 0, 0, 7]).unwrap(),
+        ([PART_NULL].as_slice(), EntityKey(7))
+    );
+
+    // MEDIUM-1 regression: `scan_range` & `scan_range_with_ext_ids` must return empty on cross-type
+    // `(Some(low), Some(high))` bounds (never bleeding across intermediate `PART_*` tags!) and on
+    // inverted / exclusive-equal `> 240 B` `cut` bounds.
+    use elmdb_sim::{SimKvConfig, SimKvStore};
+    use elmdb_storage::{DbFlags, KvStore, KvWrite};
+    let store = SimKvStore::new(SimKvConfig::default());
+    let mut rw = store.begin_write().unwrap();
+    let db = rw.open_subdb("vidx_scan_range_bounds", DbFlags::DEFAULT).unwrap();
+    let ts_p = encode_compound_values(&[&CanonicalValue::Timestamp { ms: 0, ns: 0 }]).payload;
+    insert_posting(&mut rw, db, &ts_p, EntityKey(1), b"ts-1", false, "vidx_scan_range_bounds").unwrap();
+    let cut_m = CanonicalValue::String(format!("{}m", "P".repeat(MAX_VALUE_PART_BYTES)));
+    let cut_p = encode_compound_values(&[&cut_m]).payload;
+    insert_posting(&mut rw, db, &cut_p, EntityKey(2), b"cut-m", false, "vidx_scan_range_bounds").unwrap();
+    rw.commit().unwrap();
+
+    let ro = store.begin_read().unwrap();
+    assert!(
+        scan_range(
+            &ro,
+            db,
+            Some((&[&CanonicalValue::Int(5)], true)),
+            Some((&[&CanonicalValue::String("z".into())], true)),
+            false,
+            None,
+        )
+        .unwrap()
+        .is_empty(),
+        "cross-type Int..String scan_range must return empty without bleeding across Timestamp"
+    );
+    let cut_hi = CanonicalValue::String(format!("{}a", "P".repeat(MAX_VALUE_PART_BYTES)));
+    let cut_lo = CanonicalValue::String(format!("{}z", "P".repeat(MAX_VALUE_PART_BYTES)));
+    assert!(
+        scan_range(&ro, db, Some((&[&cut_lo], true)), Some((&[&cut_hi], true)), false, None).unwrap().is_empty(),
+        "inverted cut bounds must return empty without scanning cut tie group"
+    );
+    assert!(
+        scan_range_with_ext_ids(&ro, db, Some((&[&cut_m], false)), Some((&[&cut_m], true)), false, None, false)
+            .unwrap()
+            .is_empty(),
+        "exclusive-equal cut bounds must return empty"
+    );
+
+    // Nested `Array`/`Object` end-markers + `BoundedOrderSink::extend` 240-byte overflow + outer 240 B `is_cut` boundary:
+    let nested_a1 = CanonicalValue::Array(vec![
+        CanonicalValue::Array(vec![CanonicalValue::Int(1)]),
+        CanonicalValue::Array(vec![CanonicalValue::Int(2)]),
+    ]);
+    let nested_a2 =
+        CanonicalValue::Array(vec![CanonicalValue::Array(vec![CanonicalValue::Int(1), CanonicalValue::Int(2)])]);
+    assert_eq!(
+        encode_compound_values(&[&nested_a1]).payload.cmp(&encode_compound_values(&[&nested_a2]).payload),
+        compare_values_total(&nested_a1, &nested_a2),
+        "nested Array end-marker must distinguish [[1],[2]] from [[1,2]]"
+    );
+    let nested_o1 = CanonicalValue::Object(vec![
+        ("m".into(), CanonicalValue::Object(vec![("a".into(), CanonicalValue::Int(1))])),
+        ("n".into(), CanonicalValue::Int(2)),
+    ]);
+    let nested_o2 = CanonicalValue::Object(vec![(
+        "m".into(),
+        CanonicalValue::Object(vec![("a".into(), CanonicalValue::Int(1)), ("b".into(), CanonicalValue::Int(2))]),
+    )]);
+    assert_eq!(
+        encode_compound_values(&[&nested_o1]).payload.cmp(&encode_compound_values(&[&nested_o2]).payload),
+        compare_values_total(&nested_o1, &nested_o2),
+        "nested Object end-marker must distinguish [{{a:1}}, n:2] from [{{a:1,b:2}}]"
+    );
+    // 20 Int elements = 20 * 12 + 1 = 241 > 240 (`BoundedOrderSink::extend` partial numeric slice overflow!),
+    // whereas 19 Int elements = 19 * 12 + 1 = 229 <= 240 (`!is_cut`).
+    let ints_19 = CanonicalValue::Array((0..19).map(CanonicalValue::Int).collect());
+    let ints_20 = CanonicalValue::Array((0..20).map(CanonicalValue::Int).collect());
+    assert!(!encode_compound_values(&[&ints_19]).is_cut);
+    assert!(encode_compound_values(&[&ints_20]).is_cut);
+    // Partial numeric slice inside `BoundedOrderSink::extend` (`0 < rem < 10`, `rem = 4`):
+    let ext_a = CanonicalValue::Array(vec![CanonicalValue::String("a".repeat(230)), CanonicalValue::Int(-1)]);
+    let ext_b = CanonicalValue::Array(vec![CanonicalValue::String("a".repeat(230)), CanonicalValue::Int(1)]);
+    let enc_ext_a = encode_compound_values(&[&ext_a]);
+    let enc_ext_b = encode_compound_values(&[&ext_b]);
+    assert!(enc_ext_a.is_cut && enc_ext_b.is_cut);
+    assert!(enc_ext_a.payload < enc_ext_b.payload, "partial numeric prefix in extend must preserve sign order");
+    // Outer `Array([String(235)])` = 1 (item) + 1 (PART_STRING) + 235 + 2 (00 00) + 1 (end) = 240 (`!is_cut`),
+    // while `Array([String(236)])` = 241 (`is_cut`).
+    let arr_240 = CanonicalValue::Array(vec![CanonicalValue::String("a".repeat(235))]);
+    let arr_241 = CanonicalValue::Array(vec![CanonicalValue::String("a".repeat(236))]);
+    assert!(!encode_compound_values(&[&arr_240]).is_cut);
+    assert!(encode_compound_values(&[&arr_241]).is_cut);
+    // Compound unique `(a, b)` `encode_row_values` with `(Long, Null)` (exempt) vs `(LongA, Short1)`/`(LongA, Short2)`:
+    let mut txn_u = store.begin_write().unwrap();
+    let dbs_u = elmdb_engine::SystemDbs::open_or_create(&mut txn_u).unwrap();
+    let db_u = txn_u.open_subdb("vidx_comp_cut_uniq", DbFlags::DEFAULT).unwrap();
+    let fids_u = [FieldId(1), FieldId(2)];
+    let spec_u = ValueIndexSpec {
+        db: db_u,
+        index_name: "u_ab",
+        fields: &fids_u,
+        unique: true,
+        store_ext_id: true,
+        include: &[],
+        preview_field: None,
+    };
+    let put_u = |txn: &mut <SimKvStore as KvStore>::RwTxn,
+                 ek: EntityKey,
+                 ext: &str,
+                 a: CanonicalValue,
+                 b: Option<CanonicalValue>| {
+        let mut fields = std::collections::BTreeMap::from([(FieldId(1), a)]);
+        if let Some(bv) = b {
+            fields.insert(FieldId(2), bv);
+        }
+        let row = PackedRow {
+            header: elmdb_engine::RowHeader::new(elmdb_engine::TypeId(1), fields.len() as u16, ext.into(), 1, 1, 1, 0),
             fields,
             extra: Default::default(),
-        }
+        };
+        let enc = elmdb_engine::row::encode_row(&row).unwrap();
+        txn.put(dbs_u.entities, &ek.to_ne_bytes(), &enc.row_bytes).unwrap();
+        row
     };
-    let fids = [FieldId(1), FieldId(2)];
-    // Each ASCII string encodes as `1 + len + 2 = len + 3`, so 2 fields = a_len + b_len + 6.
-    assert!(matches!(classify_row(&mk_pair_row(248, 248), &fids), ValueKeyClass::Indexed(b) if b.len() == 502));
-    assert_eq!(classify_row(&mk_pair_row(248, 249), &fids), ValueKeyClass::Long);
-    assert_eq!(classify_row(&mk_pair_row(249, 249), &fids), ValueKeyClass::Long);
+    let long_a = CanonicalValue::String("L".repeat(300));
+    let r_ln1 = put_u(&mut txn_u, EntityKey(10), "ln1", long_a.clone(), Some(CanonicalValue::Null));
+    let r_ln2 = put_u(&mut txn_u, EntityKey(11), "ln2", long_a.clone(), None);
+    insert_row(&mut txn_u, &dbs_u, spec_u, EntityKey(10), Some(&r_ln1)).unwrap();
+    insert_row(&mut txn_u, &dbs_u, spec_u, EntityKey(11), Some(&r_ln2)).unwrap();
+    let r_ls1 = put_u(&mut txn_u, EntityKey(12), "ls1", long_a.clone(), Some(CanonicalValue::Int(1)));
+    let r_ls2 = put_u(&mut txn_u, EntityKey(13), "ls2", long_a.clone(), Some(CanonicalValue::Int(2)));
+    let r_ls1_dup = put_u(&mut txn_u, EntityKey(14), "ls1d", long_a, Some(CanonicalValue::Int(1)));
+    insert_row(&mut txn_u, &dbs_u, spec_u, EntityKey(12), Some(&r_ls1)).unwrap();
+    insert_row(&mut txn_u, &dbs_u, spec_u, EntityKey(13), Some(&r_ls2)).unwrap();
+    assert_eq!(
+        insert_row(&mut txn_u, &dbs_u, spec_u, EntityKey(14), Some(&r_ls1_dup)).unwrap_err().code,
+        ErrorCode::UniqueViolation
+    );
+    // `apply_delta` updating `EntityKey(12)` (`("L"*300, Int(1))`) to a distinct `> 240 B` string sharing
+    // the 240 B prefix (`o == n && n.is_cut`!) that collides with `EntityKey(15)` must fail `UniqueViolation`:
+    let long_a_sib = CanonicalValue::String(format!("{}{}", "L".repeat(250), "X".repeat(50)));
+    let r_ls1_sib = put_u(&mut txn_u, EntityKey(15), "ls1s", long_a_sib.clone(), Some(CanonicalValue::Int(1)));
+    insert_row(&mut txn_u, &dbs_u, spec_u, EntityKey(15), Some(&r_ls1_sib)).unwrap();
+    let r_12_collide = put_u(&mut txn_u, EntityKey(12), "ls1", long_a_sib, Some(CanonicalValue::Int(1)));
+    assert_eq!(
+        apply_delta(&mut txn_u, &dbs_u, spec_u, EntityKey(12), Some(&r_ls1), Some(&r_12_collide)).unwrap_err().code,
+        ErrorCode::UniqueViolation
+    );
+    drop(txn_u);
+
+    // Direct `tighten_value_keyset_bounds` `start_inc == end_exc` & `start_inc > end_exc` checks across all 4 branches
+    // + singleton `> 240 B` `cut` tie group with `afterCursor` (`Asc` & `Desc`):
+    let v10 = CanonicalValue::Int(10);
+    assert_eq!(
+        tighten_value_keyset_bounds(&[0x01, 0x05], &[0x01, 0x05], &[], None, &v10, EntityKey(1), false),
+        ValueKeysetBounds::Empty
+    );
+    assert_eq!(
+        tighten_value_keyset_bounds(&[0x01, 0x06], &[0x01, 0x05], &[], None, &v10, EntityKey(1), false),
+        ValueKeysetBounds::Empty
+    );
+    let p10 = encode_compound_values(&[&v10]).payload;
+    let cur_lo_10 = main_entity_key(&p10, EntityKey(2));
+    assert_eq!(
+        tighten_value_keyset_bounds(RANGE_MAIN.0, &cur_lo_10, &[&v10], Some(&v10), &v10, EntityKey(1), false),
+        ValueKeysetBounds::Empty
+    );
+    assert_eq!(
+        tighten_value_keyset_bounds(
+            RANGE_MAIN.0,
+            &main_entity_key(&p10, EntityKey(1)),
+            &[&v10],
+            Some(&v10),
+            &v10,
+            EntityKey(1),
+            false
+        ),
+        ValueKeysetBounds::Empty
+    );
+    assert_eq!(
+        tighten_value_keyset_bounds(RANGE_MAIN.0, &cur_lo_10, &[], None, &v10, EntityKey(1), false),
+        ValueKeysetBounds::Empty
+    );
+    assert_eq!(
+        tighten_value_keyset_bounds(
+            RANGE_MAIN.0,
+            &main_entity_key(&p10, EntityKey(1)),
+            &[],
+            None,
+            &v10,
+            EntityKey(1),
+            false
+        ),
+        ValueKeysetBounds::Empty
+    );
+    let cut_z = CanonicalValue::String("z".repeat(300));
+    let cut_z_pref = main_key_prefix(&encode_compound_values(&[&cut_z]).payload);
+    assert_eq!(
+        tighten_value_keyset_bounds(RANGE_MAIN.0, &cut_z_pref, &[], None, &cut_z, EntityKey(1), false),
+        ValueKeysetBounds::Empty
+    );
+    assert_eq!(
+        tighten_value_keyset_bounds(RANGE_MAIN.0, &[TAG_MAIN, PART_BOOL], &[], None, &cut_z, EntityKey(1), false),
+        ValueKeysetBounds::Empty
+    );
+
+    // Singleton `cut` row (`EntityKey(2)` with `cut_m` in `vidx_scan_range_bounds`): `afterCursor` on `cut_m` must NOT re-emit `EntityKey(2)`!
+    let mut txn_solo = store.begin_write().unwrap();
+    let dbs_solo = elmdb_engine::SystemDbs::open_or_create(&mut txn_solo).unwrap();
+    let solo_row = PackedRow {
+        header: elmdb_engine::RowHeader::new(elmdb_engine::TypeId(1), 1, "cut-m".into(), 1, 1, 1, 0),
+        fields: std::collections::BTreeMap::from([(FieldId(1), cut_m.clone())]),
+        extra: Default::default(),
+    };
+    txn_solo
+        .put(
+            dbs_solo.entities,
+            &EntityKey(2).to_ne_bytes(),
+            &elmdb_engine::row::encode_row(&solo_row).unwrap().row_bytes,
+        )
+        .unwrap();
+    txn_solo.commit().unwrap();
+    let ro_solo = store.begin_read().unwrap();
+    for rev in [false, true] {
+        let ValueKeysetBounds::Range { start_inc, end_exc, cut_filter } =
+            tighten_value_keyset_bounds(RANGE_MAIN.0, RANGE_MAIN.1, &[], None, &cut_m, EntityKey(2), rev)
+        else {
+            panic!("expected range");
+        };
+        let mut c = ValueIndexChunkCursor::with_order(start_inc, end_exc, rev, dbs_solo, vec![FieldId(1)], cut_filter);
+        let mut got = Vec::new();
+        let _ = c.next_keys(&ro_solo, db, 10, &mut got).unwrap();
+        assert!(!got.contains(&EntityKey(2)), "singleton cut row must not re-emit after its own cursor (rev={rev})");
+    }
 }
 
 #[test]
@@ -956,14 +1289,21 @@ fn stage3b_check_unique_duplicates_caps_and_non_duplicate_hash_group() {
             mk_entity(EntityKey(7), "e7", "hash-dup");
             mk_entity(EntityKey(8), "e8", "hash-dup");
 
-            // Two corrupt 8-byte `TAG_MAIN` keys (no payload, len == 8): must be skipped by `k.len() > 8`!
+            // Two corrupt 8-byte `TAG_MAIN` keys (no payload, len == 8): must be skipped by `k.len() >= 10`!
             rw.put(db, &[TAG_MAIN, 0, 0, 0, 0, 0, 0, 1], &[])?;
             rw.put(db, &[TAG_MAIN, 0, 0, 0, 0, 0, 0, 2], &[])?;
-            // 3 identical `TAG_MAIN` prefixes (2 duplicate pairs).
-            let ValueKeyClass::Indexed(payload) = encode_compound_values(&[&CanonicalValue::String("dup".into())])
-            else {
-                panic!("expected Indexed");
-            };
+            // Two `PART_NULL` keys and two `cut` (> 240 B) `TAG_MAIN` keys sharing a prefix:
+            // NEITHER may produce a `TAG_MAIN` duplicate mismatch!
+            let null_payload = encode_compound_values(&[&CanonicalValue::Null]).payload;
+            for ek in [EntityKey(90), EntityKey(91)] {
+                rw.put(db, &main_entity_key(&null_payload, ek), &[])?;
+            }
+            let cut_payload = encode_compound_values(&[&CanonicalValue::String("Q".repeat(300))]).payload;
+            for ek in [EntityKey(92), EntityKey(93)] {
+                rw.put(db, &main_entity_key(&cut_payload, ek), &[])?;
+            }
+            // 3 identical exact `TAG_MAIN` prefixes (2 duplicate pairs).
+            let payload = encode_compound_values(&[&CanonicalValue::String("dup".into())]).payload;
             for ek in [EntityKey(1), EntityKey(2), EntityKey(3)] {
                 let mut k = Vec::with_capacity(1 + payload.len() + 8);
                 k.push(TAG_MAIN);

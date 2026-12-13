@@ -537,8 +537,16 @@ enum OrderChunkPhase {
 
 /// Resumable, pull-based chunked cursor over an ICU-collated `Order` index (`TAG_ORDER` + `TAG_MISSING`).
 ///
-/// Supports O(log N) `rank`/`select` offset jumps on counted B-trees, reverse scans, exact cut-key
-/// (>240 B) tie resolution, and bounded O(batch) heap even on unbounded `ORDER BY` queries.
+/// Keyset continuation boundary `(cursor_value, after_key)` for O(log N + page) `Order` index scans.
+#[derive(Debug, Clone)]
+pub struct OrderKeyset {
+    pub value: CanonicalValue,
+    pub after_key: EntityKey,
+}
+
+/// Supports O(log N) `rank`/`select` offset jumps on counted B-trees, O(log N + page) keyset
+/// pagination (`afterCursor`), reverse scans, exact cut-key (>240 B) tie resolution, and bounded
+/// O(batch) heap even on unbounded `ORDER BY` queries.
 pub struct OrderIndexChunkCursor {
     db: SubDbHandle,
     field: FieldId,
@@ -546,8 +554,17 @@ pub struct OrderIndexChunkCursor {
     reverse: bool,
     decode_ext_ids: bool,
     phase: OrderChunkPhase,
-    /// Exact key to seek to on the next chunk (`None` = start of current phase).
-    resume_key: Option<Vec<u8>>,
+    missing_start: Vec<u8>,
+    missing_end: Vec<u8>,
+    order_start: Vec<u8>,
+    order_end: Vec<u8>,
+    /// Optional initial `Bound::Included` key set by O(log N) `rank`/`select` offset jump.
+    select_override: Option<Vec<u8>>,
+    /// Last raw B-tree key consumed in the current phase (`None` = start of current phase).
+    last_raw_key: Option<Vec<u8>>,
+    /// Active ONLY when `afterCursor` landed on a `cut` (>240 B sort key) string:
+    /// `(escaped_sort_key_prefix_without_tag, cursor_string, after_key)`.
+    cut_cursor_filter: Option<(Vec<u8>, String, EntityKey)>,
     /// Remaining entries to skip before emitting (used only on non-counted backends or cut-key straddles).
     skip_remaining: usize,
     /// Overflow entries from a resolved cut-key tie group larger than the caller's chunk demand.
@@ -574,12 +591,110 @@ impl OrderIndexChunkCursor {
         offset: u64,
         decode_ext_ids: bool,
     ) -> Result<Self> {
+        Self::new_with_after(txn, db, collator, field, reverse, offset, None, decode_ext_ids)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_after<R: KvRead>(
+        txn: &R,
+        db: SubDbHandle,
+        collator: std::sync::Arc<CachedCollator>,
+        field: FieldId,
+        reverse: bool,
+        offset: u64,
+        after: Option<OrderKeyset>,
+        decode_ext_ids: bool,
+    ) -> Result<Self> {
         ensure_stamp_matches(txn, db, &collator)?;
         let mut phase = if reverse { OrderChunkPhase::Ordered } else { OrderChunkPhase::Missing };
-        let mut resume_key: Option<Vec<u8>> = None;
+        let mut missing_start = vec![TAG_MISSING];
+        let mut missing_end = vec![TAG_MISSING + 1];
+        let mut order_start = vec![TAG_ORDER];
+        let mut order_end = vec![TAG_ORDER + 1];
+        let mut select_override: Option<Vec<u8>> = None;
+        let mut cut_cursor_filter: Option<(Vec<u8>, String, EntityKey)> = None;
         let mut skip_remaining: usize = 0;
 
-        if offset != 0 {
+        if let Some(ks) = after {
+            match ks.value {
+                CanonicalValue::Null => {
+                    if !reverse {
+                        match ks.after_key.0.checked_add(1) {
+                            Some(next_ek) => {
+                                phase = OrderChunkPhase::Missing;
+                                missing_start = missing_key(EntityKey(next_ek)).to_vec();
+                            }
+                            None => {
+                                phase = OrderChunkPhase::Ordered;
+                            }
+                        }
+                    } else if ks.after_key.0 == 0 {
+                        phase = OrderChunkPhase::Done;
+                    } else {
+                        phase = OrderChunkPhase::Missing;
+                        missing_end = missing_key(ks.after_key).to_vec();
+                    }
+                }
+                CanonicalValue::String(s) => {
+                    let sk = sort_key(&collator.collator, &s, MAX_SORT_KEY_BYTES);
+                    let mut sk_prefix = Vec::with_capacity(1 + sk.bytes.len() + 3);
+                    sk_prefix.push(TAG_ORDER);
+                    encode_order_preserving_bytes(&sk.bytes, &mut sk_prefix);
+                    if !sk.cut {
+                        if !reverse {
+                            phase = OrderChunkPhase::Ordered;
+                            order_start = match ks.after_key.0.checked_add(1) {
+                                Some(next_ek) => {
+                                    let mut k = sk_prefix;
+                                    k.push(0);
+                                    k.extend_from_slice(&next_ek.to_be_bytes());
+                                    k
+                                }
+                                None => {
+                                    let mut k = sk_prefix;
+                                    k.push(1);
+                                    k
+                                }
+                            };
+                        } else {
+                            phase = OrderChunkPhase::Ordered;
+                            let mut k = sk_prefix;
+                            k.push(0);
+                            k.extend_from_slice(&ks.after_key.to_be_bytes());
+                            order_end = k;
+                        }
+                    } else {
+                        let cut_prefix_no_tag = sk_prefix[1..].to_vec();
+                        if !reverse {
+                            phase = OrderChunkPhase::Ordered;
+                            let mut k = sk_prefix;
+                            k.push(1);
+                            order_start = k;
+                        } else {
+                            phase = OrderChunkPhase::Ordered;
+                            let mut k = sk_prefix;
+                            k.push(2);
+                            order_end = k;
+                        }
+                        cut_cursor_filter = Some((cut_prefix_no_tag, s, ks.after_key));
+                    }
+                }
+                CanonicalValue::Bool(_)
+                | CanonicalValue::Int(_)
+                | CanonicalValue::Float(_)
+                | CanonicalValue::Timestamp { .. }
+                | CanonicalValue::EntityRef(_) => {
+                    phase = if reverse { OrderChunkPhase::Missing } else { OrderChunkPhase::Ordered };
+                }
+                CanonicalValue::DanglingRef(_)
+                | CanonicalValue::Bytes(_)
+                | CanonicalValue::Array(_)
+                | CanonicalValue::Object(_) => {
+                    phase = if reverse { OrderChunkPhase::Ordered } else { OrderChunkPhase::Done };
+                }
+            }
+            skip_remaining = offset.min(usize::MAX as u64) as usize;
+        } else if offset != 0 {
             if !reverse {
                 match count_missing_keys(txn, db)? {
                     Some(missing_cnt) if offset >= missing_cnt => {
@@ -590,7 +705,7 @@ impl OrderIndexChunkCursor {
                             false,
                             offset - missing_cnt,
                             &mut phase,
-                            &mut resume_key,
+                            &mut select_override,
                             &mut skip_remaining,
                         )?;
                     }
@@ -601,7 +716,7 @@ impl OrderIndexChunkCursor {
                             false,
                             offset,
                             &mut phase,
-                            &mut resume_key,
+                            &mut select_override,
                             &mut skip_remaining,
                         )?;
                     }
@@ -619,7 +734,7 @@ impl OrderIndexChunkCursor {
                             true,
                             offset - order_cnt,
                             &mut phase,
-                            &mut resume_key,
+                            &mut select_override,
                             &mut skip_remaining,
                         )?;
                     }
@@ -630,7 +745,7 @@ impl OrderIndexChunkCursor {
                             true,
                             offset,
                             &mut phase,
-                            &mut resume_key,
+                            &mut select_override,
                             &mut skip_remaining,
                         )?;
                     }
@@ -648,7 +763,13 @@ impl OrderIndexChunkCursor {
             reverse,
             decode_ext_ids,
             phase,
-            resume_key,
+            missing_start,
+            missing_end,
+            order_start,
+            order_end,
+            select_override,
+            last_raw_key: None,
+            cut_cursor_filter,
             skip_remaining,
             buffered: std::collections::VecDeque::new(),
         })
@@ -660,7 +781,7 @@ impl OrderIndexChunkCursor {
         reverse: bool,
         offset: u64,
         phase: &mut OrderChunkPhase,
-        resume_key: &mut Option<Vec<u8>>,
+        select_override: &mut Option<Vec<u8>>,
         skip_remaining: &mut usize,
     ) -> Result<()> {
         if offset == 0 {
@@ -674,7 +795,7 @@ impl OrderIndexChunkCursor {
             }
             let target_rank = if !reverse { base_rank + offset } else { end_rank - 1 - offset };
             match txn.select(db, target_rank)? {
-                Some(Some((sel_k, _))) => *resume_key = Some(sel_k.into_owned()),
+                Some(Some((sel_k, _))) => *select_override = Some(sel_k.into_owned()),
                 _ => *phase = if reverse { OrderChunkPhase::Done } else { OrderChunkPhase::Ordered },
             }
         } else {
@@ -689,7 +810,7 @@ impl OrderIndexChunkCursor {
         reverse: bool,
         offset: u64,
         phase: &mut OrderChunkPhase,
-        resume_key: &mut Option<Vec<u8>>,
+        select_override: &mut Option<Vec<u8>>,
         skip_remaining: &mut usize,
     ) -> Result<()> {
         if offset == 0 {
@@ -711,7 +832,7 @@ impl OrderIndexChunkCursor {
             }
             let sel_cut = is_cut_order_key(&sel_k);
             if !sel_cut {
-                *resume_key = Some(sel_k.into_owned());
+                *select_override = Some(sel_k.into_owned());
             } else {
                 let sel_prefix = sel_k[1..sel_k.len() - 9].to_vec();
                 let mut cur = txn.cursor(db)?;
@@ -732,7 +853,7 @@ impl OrderIndexChunkCursor {
                     group_start = pk.into_owned();
                 }
                 *skip_remaining = back_steps;
-                *resume_key = Some(group_start);
+                *select_override = Some(group_start);
             }
         } else {
             *skip_remaining = offset.min(usize::MAX as u64) as usize;
@@ -741,12 +862,53 @@ impl OrderIndexChunkCursor {
     }
 
     fn advance_phase(&mut self) {
-        self.resume_key = None;
+        self.last_raw_key = None;
+        self.select_override = None;
         self.phase = match (self.phase, self.reverse) {
             (OrderChunkPhase::Missing, false) => OrderChunkPhase::Ordered,
             (OrderChunkPhase::Ordered, true) => OrderChunkPhase::Missing,
             _ => OrderChunkPhase::Done,
         };
+    }
+
+    fn fetch_phase_batch<R: KvRead>(
+        &self,
+        txn: &R,
+        start_inc: &[u8],
+        end_exc: &[u8],
+        raw_want: usize,
+    ) -> Result<(Vec<elmdb_storage::OwnedKvEntry>, bool)> {
+        let (start_b, end_b) = if let Some(ref lk) = self.last_raw_key {
+            if !self.reverse {
+                (Bound::Excluded(lk.as_slice()), Bound::Excluded(end_exc))
+            } else {
+                (Bound::Included(start_inc), Bound::Excluded(lk.as_slice()))
+            }
+        } else if let Some(ref sk) = self.select_override {
+            if !self.reverse {
+                (Bound::Included(sk.as_slice()), Bound::Excluded(end_exc))
+            } else {
+                (Bound::Included(start_inc), Bound::Included(sk.as_slice()))
+            }
+        } else {
+            (Bound::Included(start_inc), Bound::Excluded(end_exc))
+        };
+
+        if let Some(rows) = txn.scan_range_bounded(self.db, start_b, end_b, self.reverse, raw_want)? {
+            let exhausted = rows.len() < raw_want;
+            return Ok((rows, exhausted));
+        }
+
+        let mut rows = Vec::new();
+        let broke = txn.scan_with(self.db, start_b, end_b, self.reverse, |k, v| -> Result<_> {
+            rows.push((k.to_vec(), v.to_vec()));
+            if rows.len() == raw_want {
+                Ok(std::ops::ControlFlow::Break(()))
+            } else {
+                Ok(std::ops::ControlFlow::Continue(()))
+            }
+        })?;
+        Ok((rows, broke.is_none()))
     }
 
     /// Pulls up to `want` `(EntityKey, Option<ext_id>)` items into `out`. Returns number appended.
@@ -769,30 +931,14 @@ impl OrderIndexChunkCursor {
             match self.phase {
                 OrderChunkPhase::Done => break,
                 OrderChunkPhase::Missing => {
-                    let mut cur = txn.cursor(self.db)?;
-                    let mut step = if let Some(ref rk) = self.resume_key {
-                        cur.seek_ge(rk)?
-                    } else if !self.reverse {
-                        cur.seek_ge(&[TAG_MISSING])?
-                    } else {
-                        match cur.seek_ge(&[TAG_MISSING + 1])? {
-                            Some(_) => cur.prev()?,
-                            None => cur.last()?,
-                        }
-                    };
-                    let mut exhausted = true;
-                    while let Some((k, v)) = step {
-                        if k.first() != Some(&TAG_MISSING) {
-                            break;
-                        }
+                    let raw_want = (want - (out.len() - start_len)).saturating_add(self.skip_remaining);
+                    let (rows, exhausted) =
+                        self.fetch_phase_batch(txn, &self.missing_start, &self.missing_end, raw_want)?;
+                    for (k, v) in rows {
                         if k.len() != 9 {
                             return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated order missing key"));
                         }
-                        if out.len() - start_len == want {
-                            self.resume_key = Some(k.into_owned());
-                            exhausted = false;
-                            break;
-                        }
+                        self.last_raw_key = Some(k.clone());
                         if self.skip_remaining > 0 {
                             self.skip_remaining -= 1;
                         } else {
@@ -800,72 +946,93 @@ impl OrderIndexChunkCursor {
                             let ext_id = if self.decode_ext_ids { decode_optional_ext_id(&v)? } else { None };
                             out.push((ek, ext_id));
                         }
-                        step = if self.reverse { cur.prev()? } else { cur.next()? };
                     }
                     if exhausted {
                         self.advance_phase();
                     }
                 }
                 OrderChunkPhase::Ordered => {
-                    let mut cur = txn.cursor(self.db)?;
-                    let mut step = if let Some(ref rk) = self.resume_key {
-                        cur.seek_ge(rk)?
-                    } else if !self.reverse {
-                        cur.seek_ge(&[TAG_ORDER])?
-                    } else {
-                        match cur.seek_ge(&[TAG_ORDER + 1])? {
-                            Some(_) => cur.prev()?,
-                            None => cur.last()?,
-                        }
-                    };
-                    let mut exhausted = true;
-                    while let Some((k, v)) = step {
-                        if k.first() != Some(&TAG_ORDER) {
-                            break;
-                        }
-                        if !is_valid_order_key(&k) {
+                    let raw_want = (want - (out.len() - start_len)).saturating_add(self.skip_remaining);
+                    let (mut rows, mut exhausted) =
+                        self.fetch_phase_batch(txn, &self.order_start, &self.order_end, raw_want)?;
+                    if rows.is_empty() {
+                        self.advance_phase();
+                        continue;
+                    }
+                    for (k, _) in &rows {
+                        if !is_valid_order_key(k) {
                             return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated order index key"));
                         }
-                        if out.len() - start_len == want {
-                            self.resume_key = Some(k.into_owned());
-                            exhausted = false;
-                            break;
-                        }
-                        let ek = EntityKey::from_be_bytes(k[k.len() - 8..].try_into().expect("8"));
-                        let cut = is_cut_order_key(&k);
-                        let ext_id = if self.decode_ext_ids { decode_optional_ext_id(&v)? } else { None };
-                        if !cut {
-                            if self.skip_remaining > 0 {
-                                self.skip_remaining -= 1;
-                            } else {
-                                out.push((ek, ext_id));
-                            }
-                            step = if self.reverse { cur.prev()? } else { cur.next()? };
-                            continue;
-                        }
-                        // Collect the full adjacent >240 B cut-key tie group and resolve via full collator.
-                        let prefix = k[1..k.len() - 9].to_vec();
-                        let mut group: Vec<(EntityKey, Option<String>)> = vec![(ek, ext_id)];
-                        let mut next_step = if self.reverse { cur.prev()? } else { cur.next()? };
-                        while let Some((nk, nv)) = next_step {
+                    }
+                    self.last_raw_key = Some(rows.last().expect("non-empty").0.clone());
+
+                    // If the final entry of a full batch is a >240 B cut sort key, drain the rest
+                    // of its adjacent cut tie group so a tie group is never split across batches!
+                    if !exhausted && is_cut_order_key(&rows.last().expect("non-empty").0) {
+                        let last_k = rows.last().expect("non-empty").0.clone();
+                        let prefix = &last_k[1..last_k.len() - 9];
+                        let mut cur = txn.cursor(self.db)?;
+                        let _ = cur.seek_ge(&last_k)?;
+                        loop {
+                            let next_step = if self.reverse { cur.prev()? } else { cur.next()? };
+                            let Some((nk, nv)) = next_step else {
+                                exhausted = true;
+                                break;
+                            };
                             if nk.first() != Some(&TAG_ORDER) {
-                                next_step = None;
                                 break;
                             }
                             if !is_valid_order_key(&nk) {
                                 return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated order index key"));
                             }
-                            let n_cut = is_cut_order_key(&nk);
-                            if !n_cut || nk[1..nk.len() - 9] != prefix[..] {
-                                next_step = Some((nk, nv));
+                            if !is_cut_order_key(&nk) || &nk[1..nk.len() - 9] != prefix {
+                                break;
+                            }
+                            let nk_owned = nk.into_owned();
+                            self.last_raw_key = Some(nk_owned.clone());
+                            rows.push((nk_owned, nv.into_owned()));
+                        }
+                    }
+
+                    let mut idx = 0usize;
+                    while idx < rows.len() {
+                        let k0 = &rows[idx].0;
+                        let ek0 = EntityKey::from_be_bytes(k0[k0.len() - 8..].try_into().expect("8"));
+                        let ext0 = if self.decode_ext_ids { decode_optional_ext_id(&rows[idx].1)? } else { None };
+                        if !is_cut_order_key(k0) {
+                            idx += 1;
+                            if self.skip_remaining > 0 {
+                                self.skip_remaining -= 1;
+                            } else if out.len() - start_len < want {
+                                out.push((ek0, ext0));
+                            } else {
+                                self.buffered.push_back((ek0, ext0));
+                            }
+                            continue;
+                        }
+
+                        // Collect contiguous >240 B cut-key tie group and resolve via full collator.
+                        let prefix = k0[1..k0.len() - 9].to_vec();
+                        let mut group: Vec<(EntityKey, Option<String>)> = vec![(ek0, ext0)];
+                        idx += 1;
+                        while idx < rows.len() {
+                            let nk = &rows[idx].0;
+                            if !is_cut_order_key(nk) || nk[1..nk.len() - 9] != prefix[..] {
                                 break;
                             }
                             let nek = EntityKey::from_be_bytes(nk[nk.len() - 8..].try_into().expect("8"));
-                            let next_ext = if self.decode_ext_ids { decode_optional_ext_id(&nv)? } else { None };
+                            let next_ext =
+                                if self.decode_ext_ids { decode_optional_ext_id(&rows[idx].1)? } else { None };
                             group.push((nek, next_ext));
-                            next_step = if self.reverse { cur.prev()? } else { cur.next()? };
+                            idx += 1;
                         }
-                        let emit_group: Vec<(EntityKey, Option<String>)> = if group.len() == 1 {
+
+                        let matches_cut_filter = self
+                            .cut_cursor_filter
+                            .as_ref()
+                            .is_some_and(|(cp, _, _)| cp.as_slice() == prefix.as_slice());
+
+                        let emit_group: Vec<(EntityKey, Option<String>)> = if group.len() == 1 && !matches_cut_filter {
                             group
                         } else {
                             let mut with_str: Vec<(EntityKey, Option<String>, String)> =
@@ -874,6 +1041,19 @@ impl OrderIndexChunkCursor {
                                 let s = read_packed_row(txn, dbs, gk)?
                                     .and_then(|r| extract_str(&r, self.field).map(ToOwned::to_owned))
                                     .unwrap_or_default();
+                                if matches_cut_filter {
+                                    let (_, ref cur_s, after_key) = *self.cut_cursor_filter.as_ref().expect("checked");
+                                    let ord =
+                                        self.collator.collator.compare(&s, cur_s).then_with(|| gk.cmp(&after_key));
+                                    let keep = if self.reverse {
+                                        ord == std::cmp::Ordering::Less
+                                    } else {
+                                        ord == std::cmp::Ordering::Greater
+                                    };
+                                    if !keep {
+                                        continue;
+                                    }
+                                }
                                 with_str.push((gk, gext, s));
                             }
                             with_str.sort_by(|(ka, _, sa), (kb, _, sb)| {
@@ -894,7 +1074,6 @@ impl OrderIndexChunkCursor {
                                 self.buffered.push_back(item);
                             }
                         }
-                        step = next_step;
                     }
                     if exhausted {
                         self.advance_phase();
@@ -1240,7 +1419,135 @@ mod stage3b_chunk_cursor_tests {
                     }
                     assert_eq!(cnt_suffix, expected, "counted reverse={reverse} offset={offset}");
                 }
+
+                // Exhaustive `new_with_after` verification across every entry (including `TAG_MISSING` nulls
+                // and both `> 256 B` `cut` tie groups) combined with `offset in 0..=2`, plus boundary cursors!
+                for (pos, &(ek, _)) in all.iter().enumerate() {
+                    let row = elmdb_engine::row::decode_row(
+                        &ro.get(dbs.entities, &ek.to_ne_bytes())?.expect("row"),
+                        |_| Ok(None),
+                    )?;
+                    let cval = row.fields.get(&fid).cloned().unwrap_or(CanonicalValue::Null);
+                    for extra_off in 0..=2usize {
+                        let start_idx = (pos + 1 + extra_off).min(all.len());
+                        let expected_after = &all[start_idx..];
+                        for use_uncounted in [false, true] {
+                            let mut got_after = Vec::new();
+                            if use_uncounted {
+                                let mut ac = OrderIndexChunkCursor::new_with_after(
+                                    &uncounted,
+                                    db,
+                                    Arc::clone(&coll),
+                                    fid,
+                                    reverse,
+                                    extra_off as u64,
+                                    Some(OrderKeyset { value: cval.clone(), after_key: ek }),
+                                    true,
+                                )?;
+                                while ac.next_chunk(&uncounted, &dbs, 2, &mut got_after)? > 0 {}
+                            } else {
+                                let mut ac = OrderIndexChunkCursor::new_with_after(
+                                    &counted,
+                                    db,
+                                    Arc::clone(&coll),
+                                    fid,
+                                    reverse,
+                                    extra_off as u64,
+                                    Some(OrderKeyset { value: cval.clone(), after_key: ek }),
+                                    true,
+                                )?;
+                                while ac.next_chunk(&counted, &dbs, 2, &mut got_after)? > 0 {}
+                            }
+                            assert_eq!(
+                                got_after, expected_after,
+                                "new_with_after mismatch reverse={reverse} pos={pos} extra_off={extra_off} uncounted={use_uncounted}"
+                            );
+                        }
+                    }
+                }
+
+                // Boundary cursors: `Null` with `EntityKey(0)` / `EntityKey(u64::MAX)`, non-cut `String` with
+                // `EntityKey(u64::MAX)`, and synthetic `Int(1)` (`rank < 5`) / `Bytes` (`rank > 5`).
+                let drain_ks = |ks: OrderKeyset| -> Result<Vec<(EntityKey, Option<String>)>> {
+                    let mut c =
+                        OrderIndexChunkCursor::new_with_after(ro, db, Arc::clone(&coll), fid, reverse, 0, Some(ks), true)?;
+                    let mut out = Vec::new();
+                    while c.next_chunk(ro, &dbs, 4, &mut out)? > 0 {}
+                    Ok(out)
+                };
+                if !reverse {
+                    assert_eq!(drain_ks(OrderKeyset { value: CanonicalValue::Null, after_key: EntityKey(0) })?, all);
+                    assert_eq!(
+                        drain_ks(OrderKeyset { value: CanonicalValue::Null, after_key: EntityKey(u64::MAX) })?,
+                        &all[2..]
+                    );
+                    assert_eq!(
+                        drain_ks(OrderKeyset {
+                            value: CanonicalValue::String("alpha".into()),
+                            after_key: EntityKey(u64::MAX),
+                        })?,
+                        &all[4..]
+                    );
+                    assert_eq!(drain_ks(OrderKeyset { value: CanonicalValue::Int(1), after_key: EntityKey(1) })?, &all[2..]);
+                    assert!(drain_ks(OrderKeyset { value: CanonicalValue::Bytes(vec![1]), after_key: EntityKey(1) })?.is_empty());
+                } else {
+                    assert!(drain_ks(OrderKeyset { value: CanonicalValue::Null, after_key: EntityKey(0) })?.is_empty());
+                    assert_eq!(
+                        drain_ks(OrderKeyset { value: CanonicalValue::Null, after_key: EntityKey(u64::MAX) })?,
+                        &all[8..]
+                    );
+                    assert_eq!(drain_ks(OrderKeyset { value: CanonicalValue::Int(1), after_key: EntityKey(1) })?, &all[8..]);
+                    assert_eq!(
+                        drain_ks(OrderKeyset { value: CanonicalValue::Bytes(vec![1]), after_key: EntityKey(1) })?,
+                        all
+                    );
+                }
             }
+            Ok(())
+        })
+        .unwrap();
+
+        // Singleton `> 256 B` `cut` tie-group with `afterCursor` (`Asc` & `Desc`, kills `delete !` on `!matches_cut_filter`!):
+        let solo_title = "p".repeat(265);
+        eng.execute_batch(&[WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some("d-cut-solo".into()),
+            fields: vec![("title".into(), CanonicalValue::String(solo_title.clone()))],
+        }])
+        .unwrap();
+        let k_solo = eng.get_row("d-cut-solo").unwrap().unwrap().key;
+        eng.with_read_pinned(|ro, schema| {
+            let db = ro.open_subdb_existing(&schema.indexes[0].tree_name(), DbFlags::DEFAULT)?.expect("order subdb");
+            let fid = schema.types[0].fields()[0].id;
+            let mut c_asc = OrderIndexChunkCursor::new_with_after(
+                ro,
+                db,
+                Arc::clone(&coll),
+                fid,
+                false,
+                0,
+                Some(OrderKeyset { value: CanonicalValue::String(solo_title.clone()), after_key: k_solo }),
+                true,
+            )?;
+            let mut out_asc = Vec::new();
+            while c_asc.next_chunk(ro, &dbs, 4, &mut out_asc)? > 0 {}
+            assert_eq!(out_asc.len(), 1);
+            assert_eq!(out_asc[0].1.as_deref(), Some("d-z"));
+
+            let mut c_desc = OrderIndexChunkCursor::new_with_after(
+                ro,
+                db,
+                Arc::clone(&coll),
+                fid,
+                true,
+                0,
+                Some(OrderKeyset { value: CanonicalValue::String(solo_title.clone()), after_key: k_solo }),
+                true,
+            )?;
+            let mut out_desc = Vec::new();
+            while c_desc.next_chunk(ro, &dbs, 4, &mut out_desc)? > 0 {}
+            assert!(!out_desc.iter().any(|(ek, _)| *ek == k_solo), "singleton cut cursor row itself must not re-emit");
+            assert_eq!(out_desc[0].1.as_deref(), Some("d-cut2-b"));
             Ok(())
         })
         .unwrap();

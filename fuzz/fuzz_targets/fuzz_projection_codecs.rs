@@ -17,12 +17,19 @@ fuzz_target!(|data: &[u8]| {
         value::ValueDecodeHint::Timestamp,
         value::ValueDecodeHint::Ref,
         value::ValueDecodeHint::String,
+        value::ValueDecodeHint::Bytes,
     ] {
-        let _ = value::decode_value_part_with_hint(data, hint);
+        let _ = value::decode_compound_column_state(data, 0, hint);
+        let _ = value::decode_compound_column_for_cursor(data, 0, Some(hint));
         let _ = value::decode_compound_column(data, 0, hint);
         let _ = value::decode_compound_column(data, 1, hint);
     }
+    let _ = value::decode_compound_column_for_cursor(data, 0, None);
     let _ = value::decode_compound_numeric_pair(data, 0);
+    let _ = value::payload_is_cut(data, 1);
+    let _ = value::payload_is_cut(data, 2);
+    let _ = value::payload_has_null_or_cut(data);
+    let _ = value::decode_main_entry_key(data);
 
     // 2. Opaque pagination cursor decoder.
     let _ = fuzz_decode_opaque_cursor(data);

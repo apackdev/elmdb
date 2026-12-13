@@ -1458,7 +1458,17 @@ fn review_regression_compound_value_count_cache_and_cross_type_ranges() {
     assert!(o_int.explain.count_pushdown);
     let o_arr = qe.execute(&engine, &cnt_arr, ExecBudgets::default()).unwrap();
     assert_eq!(o_arr.result, QueryResult::Count(1));
-    assert!(!o_arr.explain.count_pushdown);
+    assert!(o_arr.explain.count_pushdown, "non-cut Array Eq must use O(log N) TAG_MAIN count_pushdown");
+    let cnt_cut_arr = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Filter {
+            input: Box::new(src()),
+            expr: FilterExpr::Eq(ids.score, CanonicalValue::Array(vec![CanonicalValue::String("z".repeat(300))])),
+        }),
+        terminal: TerminalSpec::Count,
+    });
+    let o_cut_arr = qe.execute(&engine, &cnt_cut_arr, ExecBudgets::default()).unwrap();
+    assert_eq!(o_cut_arr.result, QueryResult::Count(0));
+    assert!(!o_cut_arr.explain.count_pushdown, "cut (>240 B) Eq must disable count_pushdown");
 }
 
 #[test]
@@ -3622,41 +3632,87 @@ fn phase2_fast_path_telemetry_and_mutant_boundaries() {
             ],
         }])
         .unwrap();
-    // Binding only `a` on `idx_ab (a, c)` now has `TAG_WITHOUT` -> cannot claim CoveringRows!
+    // Single-partition `TAG_MAIN` keeps `CoveringRows`, `CoveringSum`, and `CoveringGroupBy` active
+    // even when `Null`, `Array`, and `> 240 B` `cut` strings exist, matching `ForceUnoptimizedScan`!
     let cov_ab_spill = qe.execute(&engine, &cov_of, ExecBudgets::default()).unwrap();
-    assert!(!cov_ab_spill.explain.pushed_filters.iter().any(|s| s == "CoveringRows"));
-    // Binding BOTH `a` and `c` (`binds_all_columns() == true`) STILL claims CoveringRows!
+    let cov_ab_raw =
+        qe.execute_with_mode(&engine, &cov_of, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+    assert!(cov_ab_spill.explain.pushed_filters.iter().any(|s| s == "CoveringRows"));
+    assert_eq!(cov_ab_spill.result, cov_ab_raw.result);
+
     let cov_ab_all = qe.execute(&engine, &cov_budget_plan, ExecBudgets::default()).unwrap();
     assert!(cov_ab_all.explain.pushed_filters.iter().any(|s| s == "CoveringRows"));
-    // OrderSlice(Source, `fi`) now has `TAG_WITHOUT` (row missing `i`) -> cannot claim CoveringRows!
+
     let cov_ord_spill = qe.execute(&engine, &cov_order, ExecBudgets::default()).unwrap();
-    assert!(!cov_ord_spill.explain.pushed_filters.iter().any(|s| s == "CoveringRows"));
-    // CoveringSum on `ff` now has `TAG_UNORDERED` (`NaN`) -> cannot claim CoveringSum!
+    let cov_ord_raw =
+        qe.execute_with_mode(&engine, &cov_order, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+    assert!(cov_ord_spill.explain.pushed_filters.iter().any(|s| s == "CoveringRows"));
+    assert_eq!(cov_ord_spill.result, cov_ord_raw.result);
+
     let sum_ff = LogicalPlan::new(LogicalNode::Terminal {
         input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
         terminal: TerminalSpec::Sum(ff),
     });
-    assert!(
-        !qe.execute(&engine, &sum_ff, ExecBudgets::default())
-            .unwrap()
-            .explain
-            .pushed_filters
-            .iter()
-            .any(|s| s == "CoveringSum")
-    );
-    // CoveringGroupBy on `fs` now has `TAG_LONG` (460B string) -> cannot claim CoveringGroupBy!
+    let sum_opt = qe.execute(&engine, &sum_ff, ExecBudgets::default()).unwrap();
+    let sum_raw =
+        qe.execute_with_mode(&engine, &sum_ff, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+    assert!(sum_opt.explain.pushed_filters.iter().any(|s| s == "CoveringSum"));
+    assert_eq!(sum_opt.result, sum_raw.result);
+
     let gb_fs = LogicalPlan::new(LogicalNode::Terminal {
         input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
         terminal: TerminalSpec::GroupBy { field: fs, counts_only: true },
     });
-    assert!(
-        !qe.execute(&engine, &gb_fs, ExecBudgets::default())
-            .unwrap()
-            .explain
-            .pushed_filters
-            .iter()
-            .any(|s| s == "CoveringGroupBy")
-    );
+    let gb_opt = qe.execute(&engine, &gb_fs, ExecBudgets::default()).unwrap();
+    let gb_raw = qe.execute_with_mode(&engine, &gb_fs, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+    assert!(gb_opt.explain.pushed_filters.iter().any(|s| s == "CoveringGroupBy"));
+    assert_eq!(gb_opt.result, gb_raw.result);
+
+    // Multi-row `> 240 B` `cut` tie group in `CoveringGroupBy` (duplicate `cut` value `*c += 1` + sibling
+    // `cut` value sharing 240 B prefix + exact `max_heap_bytes` peak check!):
+    engine
+        .execute_batch(&[
+            WireOp::Create {
+                type_name: "Rec".into(),
+                external_id: Some("cut_dup".into()),
+                fields: vec![
+                    ("a".into(), CanonicalValue::Int(100)),
+                    ("s".into(), CanonicalValue::String("x".repeat(460))),
+                ],
+            },
+            WireOp::Create {
+                type_name: "Rec".into(),
+                external_id: Some("cut_sib".into()),
+                fields: vec![
+                    ("a".into(), CanonicalValue::Int(101)),
+                    ("s".into(), CanonicalValue::String(format!("{}y", "x".repeat(459)))),
+                ],
+            },
+        ])
+        .unwrap();
+    let gb_cut_opt = qe.execute(&engine, &gb_fs, ExecBudgets::default()).unwrap();
+    let gb_cut_raw =
+        qe.execute_with_mode(&engine, &gb_fs, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+    assert!(gb_cut_opt.explain.pushed_filters.iter().any(|s| s == "CoveringGroupBy"));
+    assert_eq!(gb_cut_opt.result, gb_cut_raw.result);
+    let (mut lo, mut hi) = (1usize, 1_000_000usize);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if qe.execute(&engine, &gb_fs, ExecBudgets { max_heap_bytes: mid, ..ExecBudgets::default() }).is_ok() {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    assert_eq!(lo, 44_118, "exact CoveringGroupBy heap peak must equal 44,118 B (kills arithmetic mutants)");
+    assert!(qe.execute(&engine, &gb_fs, ExecBudgets { max_heap_bytes: lo, ..ExecBudgets::default() }).is_ok());
+    assert!(qe.execute(&engine, &gb_fs, ExecBudgets { max_heap_bytes: lo - 1, ..ExecBudgets::default() }).is_err());
+    engine
+        .execute_batch(&[
+            WireOp::Destroy { target: EntityTarget::ExternalId("cut_dup".into()) },
+            WireOp::Destroy { target: EntityTarget::ExternalId("cut_sib".into()) },
+        ])
+        .unwrap();
     // CompoundValue with `TAG_WITHOUT` on partial columns exercises `scan_without_keys` + `scan_unordered_keys`.
     let comp_partial_spill = LogicalPlan::new(LogicalNode::Terminal {
         input: Box::new(LogicalNode::Filter {
@@ -3952,9 +4008,51 @@ fn phase2_round2_mutant_kill_coverage() {
         let (ro, _) = engine.begin_read_pinned().unwrap();
         let dbs = engine.dbs();
         // Line 198 (`lo_ok && hi_ok`): `idx_ba` is the ONLY index starting on `b` (no `idx_b`!).
-        // With `lo_ok=true` and `hi_ok=false`, `&&` keeps `idx_ba` with `trailing_conjunct: None`,
-        // whereas `||` tries to compute bounds with an unindexable 480B string and skips `idx_ba` completely!
-        let m_unidx = find_best_compound_value_index(
+        // Uncomparable `Null` upper bound is provably empty (`trailing_conjunct: Some(1), byte_range: None`),
+        // unbounded `(None, None)` leaves `trailing_conjunct: None`, and 480 B String upper bound sets `has_cut_bound`!
+        // One-hot `!lo_comp`, `!hi_comp`, and `pair_comp` in `find_best_compound_value_index` (kills `|| -> &&`):
+        for empty_range in [
+            FilterExpr::Range { field: fa, low: Some((CanonicalValue::Null, true)), high: None },
+            FilterExpr::Range { field: fa, low: None, high: Some((CanonicalValue::Null, true)) },
+            FilterExpr::Range {
+                field: fa,
+                low: Some((CanonicalValue::Int(1), true)),
+                high: Some((CanonicalValue::String("z".into()), true)),
+            },
+        ] {
+            let m_empty = find_best_compound_value_index(
+                &ro,
+                &dbs,
+                &schema,
+                tid,
+                &[FilterExpr::Eq(fb, CanonicalValue::Int(1)), empty_range],
+                None,
+            )
+            .unwrap()
+            .expect("idx_ba must match and fold empty Range bound");
+            assert_eq!(m_empty.index_name, "idx_ba");
+            assert_eq!(m_empty.trailing_conjunct, Some(1));
+            assert!(
+                m_empty.byte_range.is_none(),
+                "one-hot uncomparable/cross-type Range must fold to empty byte_range"
+            );
+        }
+
+        let m_unbounded = find_best_compound_value_index(
+            &ro,
+            &dbs,
+            &schema,
+            tid,
+            &[FilterExpr::Eq(fb, CanonicalValue::Int(1)), FilterExpr::Range { field: fa, low: None, high: None }],
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(m_unbounded.index_name, "idx_ba");
+        assert!(m_unbounded.trailing_conjunct.is_none());
+        assert!(m_unbounded.byte_range.is_some());
+
+        let m_cut_hi = find_best_compound_value_index(
             &ro,
             &dbs,
             &schema,
@@ -3970,9 +4068,10 @@ fn phase2_round2_mutant_kill_coverage() {
             None,
         )
         .unwrap()
-        .expect("idx_ba must still be chosen when trailing range is unindexable");
-        assert_eq!(m_unidx.index_name, "idx_ba");
-        assert!(m_unidx.trailing_conjunct.is_none(), "unindexable upper bound must not produce trailing_conjunct");
+        .unwrap();
+        assert_eq!(m_cut_hi.index_name, "idx_ba");
+        assert_eq!(m_cut_hi.trailing_conjunct, Some(1));
+        assert!(m_cut_hi.has_cut_bound);
 
         // Line 207 (`StartsWith(field, prefix) if *field == trail_fid`):
         let m_sw = find_best_compound_value_index(
@@ -4021,8 +4120,9 @@ fn phase2_round2_mutant_kill_coverage() {
         .unwrap();
         assert_eq!(m_tie.index_name, "idx_ab", "first-defined tied index must win with strict >");
 
-        // Line 669 (`after.is_none() && m.order_aligned`): cursor present must disable `use_index_order`!
-        let plan_with_cursor = LogicalPlan::new(LogicalNode::Terminal {
+        // `Cursor::Field` on `CompoundValueOrder` now pushes down directly, whereas non-matching
+        // `Cursor::EntityKey` on `OrderSpec::Field` disables `use_index_order` (`TopKHeap`)!
+        let plan_with_field_cursor = LogicalPlan::new(LogicalNode::Terminal {
             input: Box::new(LogicalNode::OrderSlice {
                 input: Box::new(LogicalNode::Filter {
                     input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
@@ -4035,8 +4135,23 @@ fn phase2_round2_mutant_kill_coverage() {
             terminal: TerminalSpec::Ids,
         });
         let collators = elmdb_projections::CollatorCache::default();
-        let (strat, _) = optimize_plan(&ro, &dbs, &schema, &collators, &plan_with_cursor, None).unwrap();
-        assert!(strat.order_index_id().is_none(), "cursor present must not pick index-order pushdown");
+        let (strat_fc, _) = optimize_plan(&ro, &dbs, &schema, &collators, &plan_with_field_cursor, None).unwrap();
+        assert!(strat_fc.order_index_id().is_some(), "Cursor::Field must use CompoundValueOrder keyset pushdown");
+
+        let plan_with_ek_cursor = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(LogicalNode::Filter {
+                    input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+                    expr: FilterExpr::Eq(fa, CanonicalValue::String("g1".into())),
+                }),
+                order: OrderSpec::Field { field: fb, dir: OrderDir::Asc, locale: None },
+                after: Some(Cursor::EntityKey(k0)),
+                limit: Some(5),
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        let (strat, _) = optimize_plan(&ro, &dbs, &schema, &collators, &plan_with_ek_cursor, None).unwrap();
+        assert!(strat.order_index_id().is_none(), "incompatible Cursor::EntityKey must not pick index-order pushdown");
         assert_eq!(strat.order_plan, Some(elmdb_query::OrderPlan::TopKHeap));
     }
 
@@ -4145,8 +4260,8 @@ fn phase2_round2_mutant_kill_coverage() {
     });
     let pa_out = qe.execute(&engine, &part_aux_plan, ExecBudgets::default()).unwrap();
     assert!(
-        pa_out.explain.pushed_filters.iter().any(|s| s == "CompoundValue(idx_bdc)"),
-        "partial prefix on idx_bdc must use CompoundValue(idx_bdc), got {:?}",
+        pa_out.explain.pushed_filters.iter().any(|s| s == "ValueStream(idx_bdc)"),
+        "Eq + IsNull on idx_bdc must stream directly via ValueStream(idx_bdc), got {:?}",
         pa_out.explain.pushed_filters
     );
     assert_eq!(pa_out.result, QueryResult::Ids(vec![k_bdc_null]));
@@ -4537,7 +4652,7 @@ fn phase4_topk_watermark_recording_and_covering_paths() {
     assert_eq!(ids.len(), 270);
 
     // 2. `eval_order_slice` partial (`limit = 400`), unbounded (`limit = None`), and huge (`limit = 20_000`):
-    //    ALL MUST omit TopKWatermark and record `[0x01, 0x05)`!
+    //    ALL MUST omit TopKWatermark and record `RANGE_MAIN` `[0x01, 0x02)`!
     for lim in [Some(400u64), None, Some(20_000)] {
         let p = LogicalPlan::new(LogicalNode::Terminal {
             input: Box::new(LogicalNode::OrderSlice {
@@ -4551,14 +4666,14 @@ fn phase4_topk_watermark_recording_and_covering_paths() {
         let mut r = TopKRec::default();
         qe.execute_in_txn(&engine, &ro, &schema, &p, ExecBudgets::default(), &mut r).unwrap();
         assert!(r.watermarks.is_empty(), "limit={lim:?} must not emit TopKWatermark");
-        assert!(r.ranges.iter().any(|(_, lo, hi)| lo == &[0x01] && hi == &[0x05]));
+        assert!(r.ranges.iter().any(|(_, lo, hi)| lo == &[0x01] && hi == &[0x02]));
     }
 
     // 3. `try_covering_rows` (`Rows { fields: Some(seq_mask) }`):
     //    - full `limit = Some(5)` -> TopKWatermark at seq=276 (Desc), 0 ranges!
-    //    - partial `limit = Some(400)` -> 0 watermarks, `[0x01, 0x05)` range!
-    //    - `limit = Some(0)` -> 0 rows, 0 watermarks, `[0x01, 0x05)` range!
-    //    - unbounded `limit = None` & huge `limit = Some(20_000)` -> 0 watermarks, `[0x01, 0x05)` range!
+    //    - partial `limit = Some(400)` -> 0 watermarks, `[0x01, 0x02)` range!
+    //    - `limit = Some(0)` -> 0 rows, 0 watermarks, `[0x01, 0x02)` range!
+    //    - unbounded `limit = None` & huge `limit = Some(20_000)` -> 0 watermarks, `[0x01, 0x02)` range!
     let cov_full = LogicalPlan::new(LogicalNode::Terminal {
         input: Box::new(LogicalNode::OrderSlice {
             input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
@@ -4588,11 +4703,11 @@ fn phase4_topk_watermark_recording_and_covering_paths() {
         let mut r = TopKRec::default();
         qe.execute_in_txn(&engine, &ro, &schema, &p, ExecBudgets::default(), &mut r).unwrap();
         assert!(r.watermarks.is_empty(), "covering limit={lim:?} must not emit TopKWatermark");
-        assert!(r.ranges.iter().any(|(_, lo, hi)| lo == &[0x01] && hi == &[0x05]));
+        assert!(r.ranges.iter().any(|(_, lo, hi)| lo == &[0x01] && hi == &[0x02]));
     }
 
     // 4. Filtered covering rows (`Filter(Eq(tag, "even"))` WITH `OrderSlice(tag, Asc)` so
-    //    `conjuncts.is_empty() == false && order_field.is_some() == true`!) records tight range (NOT `[0x01, 0x05)`!)
+    //    `conjuncts.is_empty() == false && order_field.is_some() == true`!) records tight range (NOT `[0x01, 0x02)`!)
     let cov_filt = LogicalPlan::new(LogicalNode::Terminal {
         input: Box::new(LogicalNode::OrderSlice {
             input: Box::new(LogicalNode::Filter {
@@ -4610,20 +4725,19 @@ fn phase4_topk_watermark_recording_and_covering_paths() {
     assert!(out_filt.explain.pushed_filters.iter().any(|s| s == "CoveringRows"));
     assert!(r_filt.watermarks.is_empty());
     assert!(
-        !r_filt.ranges.iter().any(|(_, lo, hi)| lo == &[0x01] && hi == &[0x05]),
-        "filtered covering rows must record tight equality prefix, not full [0x01, 0x05)"
+        !r_filt.ranges.iter().any(|(_, lo, hi)| lo == &[0x01] && hi == &[0x02]),
+        "filtered covering rows must record tight equality prefix, not full [0x01, 0x02)"
     );
     drop(ro);
 
-    // 5. `TAG_LONG` spillover on `by_tag`: `eval_order_slice` on `tag` must NOT use ValueIndex TopK fast path!
+    // 5. > 240 B `cut` string on `by_tag`: `eval_order_slice` on `tag` STAYS on `ValueIndex` TopK fast path
+    //    and records an exact `TopKWatermark`!
+    let long_tag = "a".repeat(480);
     engine
         .execute_batch(&[WireOp::Create {
             type_name: "Item".into(),
             external_id: Some("it-long".into()),
-            fields: vec![
-                ("seq".into(), CanonicalValue::Int(999)),
-                ("tag".into(), CanonicalValue::String("a".repeat(480))),
-            ],
+            fields: vec![("seq".into(), CanonicalValue::Int(999)), ("tag".into(), CanonicalValue::String(long_tag))],
         }])
         .unwrap();
     let (ro2, _) = engine.begin_read_pinned().unwrap();
@@ -4638,7 +4752,8 @@ fn phase4_topk_watermark_recording_and_covering_paths() {
     });
     let mut r_long = TopKRec::default();
     let out_long = qe.execute_in_txn(&engine, &ro2, &schema, &long_ord, ExecBudgets::default(), &mut r_long).unwrap();
-    assert!(r_long.watermarks.is_empty(), "TAG_LONG spillover must fall back to TopKHeap without ValueIndex TopK");
+    assert_eq!(out_long.explain.order_pushdown.as_deref(), Some("by_tag"));
+    assert_eq!(r_long.watermarks.len(), 1, "ValueIndex TopK must stay active even with > 240 B cut string");
     let QueryResult::Ids(long_ids) = out_long.result else { panic!("expected Ids") };
     drop(ro2);
     assert_eq!(long_ids[0], engine.get_row("it-long").unwrap().unwrap().key);
@@ -5398,7 +5513,7 @@ fn keyset_cursor_index_seeks_match_unoptimized_and_stay_bounded_with_watch_sound
             .result
     );
 
-    // 4. Watch recording soundness: keyset field order records full subdb range `[0x01, 0x05)` (not top-K watermark).
+    // 4. Watch recording soundness: keyset field order records tightened subdb range inside `TAG_MAIN` (`[0x01, ..)..[0x02)`).
     #[derive(Default)]
     struct KeysetRec {
         subdb_ranges: Vec<(IndexId, Vec<u8>, Vec<u8>)>,
@@ -5436,8 +5551,8 @@ fn keyset_cursor_index_seeks_match_unoptimized_and_stay_bounded_with_watch_sound
     let score_idx_id = engine.schema().indexes.iter().find(|i| i.name == "note_score").unwrap().id;
     assert_eq!(rec.topks, 0, "keyset page must not record a top-K watermark");
     assert!(
-        rec.subdb_ranges.iter().any(|(s, a, b)| *s == score_idx_id && a == &[0x01] && b == &[0x05]),
-        "keyset page must record full [0x01, 0x05) range on note_score slot, got {:?}",
+        rec.subdb_ranges.iter().any(|(s, a, b)| *s == score_idx_id && a.starts_with(&[0x01]) && b == &[0x02]),
+        "keyset page must record tightened TAG_MAIN range [0x01.., 0x02) on note_score slot, got {:?}",
         rec.subdb_ranges
     );
 }
@@ -5806,26 +5921,24 @@ mod keyset_seek_proptest {
             })
         };
 
-        // 1. Unindexable `Null` cursor first, then indexable `Int(5)` on the SAME QueryEngine (warm PlanCache).
+        // 1. Both `Null` AND `Int(5)` cursors now push down directly to `ValueIndex` (`ValueKeysetOrder`)
+        //    and share a unified `OrderPlan::ValueIndex` entry in `PlanCache`!
         let qe1 = QueryEngine::default();
         let null_out = qe1.execute(&engine, &mk_plan(CanonicalValue::Null), ExecBudgets::default()).unwrap();
-        assert_eq!(null_out.explain.order_pushdown, None, "Null cursor must not report index order pushdown");
+        assert!(null_out.explain.order_pushdown.is_some(), "Null cursor must push down to TAG_MAIN PART_NULL");
+        assert!(null_out.explain.pushed_filters.iter().any(|s| s.starts_with("ValueKeysetOrder(")));
         let int_out = qe1.execute(&engine, &mk_plan(CanonicalValue::Int(5)), ExecBudgets::default()).unwrap();
-        assert!(
-            int_out.explain.order_pushdown.is_some(),
-            "indexable cursor after Null cursor must not hit stale None plan-cache entry"
-        );
+        assert!(int_out.explain.order_pushdown.is_some());
+        assert!(int_out.explain.plan_cache_hit, "unified OrderPlan::ValueIndex must hit warm PlanCache");
         assert!(int_out.explain.pushed_filters.iter().any(|s| s.starts_with("ValueKeysetOrder(")));
 
-        // 2. Reverse order on a fresh QueryEngine: indexable `Int(5)` first, then unindexable `Null`.
+        // 2. Reverse call sequence (`Int(5)` first, then `Null`) also pushes down and matches `ForceUnoptimizedScan`!
         let qe2 = QueryEngine::default();
         let int_first = qe2.execute(&engine, &mk_plan(CanonicalValue::Int(5)), ExecBudgets::default()).unwrap();
         assert!(int_first.explain.order_pushdown.is_some());
         let null_second = qe2.execute(&engine, &mk_plan(CanonicalValue::Null), ExecBudgets::default()).unwrap();
-        assert_eq!(
-            null_second.explain.order_pushdown, None,
-            "Null cursor after indexable cursor must not hit stale Some plan-cache entry"
-        );
+        assert!(null_second.explain.order_pushdown.is_some());
+        assert!(null_second.explain.plan_cache_hit);
         let null_raw = qe2
             .execute_with_mode(
                 &engine,

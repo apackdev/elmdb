@@ -129,7 +129,7 @@ use std::hint::black_box;
 #[cfg(target_os = "linux")]
 use elmdb::{CanonicalValue, EntityTarget, ExecBudgets, QueryAnswer, QuerySpec, WireOp};
 #[cfg(target_os = "linux")]
-use elmdb_projections::value::{ValueKeyClass, encode_compound_values};
+use elmdb_projections::value::{EncodedValueTuple, encode_compound_values};
 #[cfg(target_os = "linux")]
 use gungraun::{library_benchmark, library_benchmark_group, main};
 
@@ -155,12 +155,12 @@ fn key_parts(size: usize) -> [CanonicalValue; 3] {
     ]
 }
 
-// Sizes aligned with Criterion `maintenance.rs`: 16 and 128 encode order-preserving keys; 1024 exceeds
-// `MAX_INDEXED_STRING` (448) and measures the `ValueKeyClass::Long` fast-reject classification path.
+// Sizes aligned with Criterion `maintenance.rs`: 16 and 128 encode exact keys; 1024 exceeds
+// `MAX_VALUE_PART_BYTES` (240) and measures the `cut`-capped prefix encoding path.
 #[cfg(target_os = "linux")]
 #[library_benchmark]
 #[benches::bytes(args = [16, 128, 1024], setup = key_parts)]
-fn key_encode(parts: [CanonicalValue; 3]) -> ValueKeyClass {
+fn key_encode(parts: [CanonicalValue; 3]) -> EncodedValueTuple {
     let refs = [&parts[0], &parts[1], &parts[2]];
     black_box(encode_compound_values(black_box(&refs)))
 }

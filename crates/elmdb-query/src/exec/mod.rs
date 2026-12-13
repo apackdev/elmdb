@@ -13,17 +13,19 @@ use elmdb_engine::{
     count_type_keys, read_commit_seq, read_maint_seq, read_packed_field, read_packed_row, read_packed_row_projected,
     read_row_header,
     row::{blob_key, decode_row, decode_row_header, decode_row_header_ref, decode_row_projected, decode_single_field},
-    scan_adj_in_raw, scan_adj_out_raw, scan_live_type_keys_by_offset, scan_live_type_keys_in_range,
-    scan_type_keys_in_range,
+    scan_adj_in_raw, scan_adj_out_raw, scan_all_type_keys_directed, scan_live_type_keys_by_offset,
+    scan_live_type_keys_directed,
 };
 use elmdb_projections::{
     CollatorCache, order, rank, text, trigram,
-    value::{self, GuidedAction, ValueDecodeHint, ValueIndexChunkCursor, ValueKeyClass},
+    value::{self, GuidedAction, ValueDecodeHint, ValueIndexChunkCursor},
 };
 use elmdb_storage::locks::sync::RwLock as SyncRwLock;
 use elmdb_storage::{Clock, DbFlags, KvBytes, KvCursor, KvRead, KvStore, LockScopeId, SubDbHandle};
 use elmdb_vec::{SearchNearOpts, search_like, search_near};
-use elmdb_wire::{CanonicalValue, ElmdbError, ErrorCode, Result, compare_numeric, value::compare_int_float};
+use elmdb_wire::{
+    CanonicalValue, ElmdbError, ErrorCode, Result, compare_numeric, compare_values, value::compare_int_float,
+};
 use levenshtein_automata::{DFA, Distance, LevenshteinAutomatonBuilder, SINK_STATE};
 use regex::Regex;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -43,10 +45,10 @@ use crate::ir::{
 #[cfg(test)]
 use crate::optimizer::optimize_plan;
 use crate::optimizer::{
-    CompoundIndexMatch, CompoundMatchOutcome, ExplainPlan, SnapshotMetaCache, extract_regex_trigrams,
+    CompoundIndexMatch, ExplainPlan, SnapshotMetaCache, extract_regex_trigrams,
     find_best_compound_value_index_with_meta, find_ready_trigram_index_with_meta, find_ready_value_index_with_meta,
     flatten_and, is_index_ready_cached, is_no_after, leapfrog_intersect, match_compound_value_index_def,
-    match_compound_value_index_def_outcome, optimize_plan_with_meta, plan_order_slice,
+    optimize_plan_with_meta, plan_order_slice,
 };
 
 mod covering;
@@ -73,8 +75,9 @@ use self::score::*;
 use self::stream::*;
 use self::terminal::*;
 use self::traverse::*;
+pub use self::values::hash_canonical_value;
 use self::values::*;
-pub use self::values::{compare_values_total, hash_canonical_value};
+pub use elmdb_wire::compare_values_total;
 
 /// L1-cache-resident working batch (`256 * 8 B = 2 KiB` keys + `256 * 8 B = 2 KiB` scores).
 pub const BATCH_SIZE: usize = 256;
@@ -461,19 +464,24 @@ impl QueryEngine {
         };
         ctx.check_cancel()?;
 
-        // Fast path: O(1) exact Count pushdown without reading a single row!
+        // Fast path: O(log N) exact Count pushdown without reading a single row!
         // Defense in depth: verify `Source(Type { include_trashed: false })`, exact index `(type_id, [field])`
-        // binding, AND `ValueKeyClass::Indexed`.
+        // binding, AND `!is_cut`.
         if let Some(strategy) = &strategy_opt
             && strategy.use_count_pushdown
             && let LogicalNode::Terminal { input, terminal: TerminalSpec::Count } = &plan.root
-            && let LogicalNode::Filter { input: src, expr: FilterExpr::Eq(field, val) } = input.as_ref()
+            && let LogicalNode::Filter { input: src, expr } = input.as_ref()
+            && let Some((field, val)) = (match expr {
+                FilterExpr::Eq(f, v) => Some((*f, v)),
+                FilterExpr::IsNull(f) => Some((*f, &CanonicalValue::Null)),
+                _ => None,
+            })
             && let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) = src.as_ref()
-            && matches!(value::encode_compound_values(&[val]), ValueKeyClass::Indexed(_))
+            && !value::encode_compound_values(&[val]).is_cut
             && let Some(idx_id) = strategy.chosen_index
             && let Some(def) = schema.index_by_id(idx_id)
             && def.type_id == *type_id
-            && matches!(&def.kind, IndexKind::Value { fields, .. } if fields.as_slice() == [*field])
+            && matches!(&def.kind, IndexKind::Value { fields, .. } if fields.as_slice() == [field])
             && let Some(db) = ctx.open_index_ro(idx_id)?
         {
             let h = hash_canonical_value(val);

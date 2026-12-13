@@ -236,8 +236,10 @@ pub enum FieldKind {
 /// index projections, and the query optimizer/executor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FieldCapabilities {
-    /// Whether values of this field encode into ordered `Value` index keys (`TAG_MAIN`)
-    /// rather than `TAG_UNORDERED` (+ `TAG_UNIQUE_HASH` when unique).
+    /// Whether non-null values of this field inhabit a single domain-comparable scalar rank
+    /// (`Bool`, `Numeric`, `Timestamp`, `Ref`, `String`) supporting `FilterExpr::Range` bounds
+    /// (`false` on `Bytes`, `List`, `Object`, and heterogeneous `Any`, though all `FieldKind`s
+    /// encode into total-ordered `TAG_MAIN` keys for `Eq`, `In`, `IsNull`, and `OrderSlice`).
     pub ordered_value_key: bool,
     /// Whether this field can be used in an ICU `Order` index.
     pub order_index: bool,

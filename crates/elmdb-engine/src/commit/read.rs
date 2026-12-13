@@ -783,13 +783,13 @@ pub fn count_type_keys<R: KvRead>(
     Ok(Some(live.saturating_add(trashed)))
 }
 
-pub(super) fn scan_type_keys_for_tag<R: KvRead>(
+pub(super) fn scan_type_keys_for_tag_directed<R: KvRead>(
     txn: &R,
     dbs: &SystemDbs,
-    tag: u8,
-    type_id: TypeId,
-    after_exclusive: Option<EntityKey>,
+    (tag, type_id): (u8, TypeId),
+    boundary_exclusive: Option<EntityKey>,
     max_inclusive: Option<EntityKey>,
+    reverse: bool,
     limit: usize,
 ) -> Result<Vec<EntityKey>> {
     if limit == 0 {
@@ -798,33 +798,69 @@ pub(super) fn scan_type_keys_for_tag<R: KvRead>(
     let mut prefix = [0u8; 3];
     prefix[0] = tag;
     prefix[1..3].copy_from_slice(&type_id.0.to_be_bytes());
-    let mut start = [0u8; 11];
-    start[0..3].copy_from_slice(&prefix);
-    if let Some(after) = after_exclusive {
+
+    let mut lo = [0u8; 11];
+    lo[0..3].copy_from_slice(&prefix);
+    if !reverse && let Some(after) = boundary_exclusive {
         let Some(next_k) = after.0.checked_add(1) else {
             return Ok(Vec::new());
         };
-        start[3..11].copy_from_slice(&next_k.to_be_bytes());
+        lo[3..11].copy_from_slice(&next_k.to_be_bytes());
     }
-    let mut cur = txn.cursor(dbs.adj)?;
+
+    let hi_key_buf: [u8; 11];
+    let hi_prefix_buf: [u8; 3];
+    let hi_bound: std::ops::Bound<&[u8]> = if reverse && let Some(before) = boundary_exclusive {
+        if before.0 == 0 {
+            return Ok(Vec::new());
+        }
+        let mut h = [0u8; 11];
+        h[0..3].copy_from_slice(&prefix);
+        h[3..11].copy_from_slice(&before.to_be_bytes());
+        hi_key_buf = h;
+        std::ops::Bound::Excluded(&hi_key_buf)
+    } else if let Some(max_k) = max_inclusive {
+        let mut h = [0u8; 11];
+        h[0..3].copy_from_slice(&prefix);
+        h[3..11].copy_from_slice(&max_k.to_be_bytes());
+        if lo > h {
+            return Ok(Vec::new());
+        }
+        hi_key_buf = h;
+        std::ops::Bound::Included(&hi_key_buf)
+    } else {
+        match type_id.0.checked_add(1) {
+            Some(next_tid) => {
+                let nbe = next_tid.to_be_bytes();
+                hi_prefix_buf = [tag, nbe[0], nbe[1]];
+                std::ops::Bound::Excluded(&hi_prefix_buf)
+            }
+            None => {
+                hi_prefix_buf = [tag + 1, 0, 0];
+                std::ops::Bound::Excluded(&hi_prefix_buf[..1])
+            }
+        }
+    };
+
+    if let Some(rows) = txn.scan_range_bounded(dbs.adj, std::ops::Bound::Included(&lo), hi_bound, reverse, limit)? {
+        let mut keys = Vec::with_capacity(rows.len());
+        for (k, _) in rows {
+            if k.len() != 11 || k[0..3] != prefix {
+                return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt type membership key in adj"));
+            }
+            keys.push(EntityKey::from_be_bytes(k[3..11].try_into().expect("8")));
+        }
+        return Ok(keys);
+    }
+
     let mut keys = Vec::new();
-    let mut entry = cur.seek_ge(&start)?;
-    while let Some((k, _)) = entry {
+    txn.scan_with(dbs.adj, std::ops::Bound::Included(&lo), hi_bound, reverse, |k, _| -> Result<_> {
         if k.len() != 11 || k[0..3] != prefix {
-            break;
+            return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt type membership key in adj"));
         }
-        let ek = EntityKey::from_be_bytes(k[3..11].try_into().expect("8"));
-        if let Some(max_k) = max_inclusive
-            && ek > max_k
-        {
-            break;
-        }
-        keys.push(ek);
-        if keys.len() >= limit {
-            break;
-        }
-        entry = cur.next()?;
-    }
+        keys.push(EntityKey::from_be_bytes(k[3..11].try_into().expect("8")));
+        if keys.len() == limit { Ok(std::ops::ControlFlow::Break(())) } else { Ok(std::ops::ControlFlow::Continue(())) }
+    })?;
     Ok(keys)
 }
 
@@ -838,7 +874,20 @@ pub fn scan_live_type_keys_in_range<R: KvRead>(
     max_inclusive: Option<EntityKey>,
     limit: usize,
 ) -> Result<Vec<EntityKey>> {
-    scan_type_keys_for_tag(txn, dbs, TAG_TYPE_LIVE, type_id, after_exclusive, max_inclusive, limit)
+    scan_type_keys_for_tag_directed(txn, dbs, (TAG_TYPE_LIVE, type_id), after_exclusive, max_inclusive, false, limit)
+}
+
+/// Scans ONLY live (non-trashed) `EntityKey`s of `type_id` in ascending (`reverse = false`,
+/// `ek > boundary_exclusive`) or descending (`reverse = true`, `ek < boundary_exclusive`) order.
+pub fn scan_live_type_keys_directed<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    type_id: TypeId,
+    boundary_exclusive: Option<EntityKey>,
+    reverse: bool,
+    limit: usize,
+) -> Result<Vec<EntityKey>> {
+    scan_type_keys_for_tag_directed(txn, dbs, (TAG_TYPE_LIVE, type_id), boundary_exclusive, None, reverse, limit)
 }
 
 /// Scans up to `limit` live (non-trashed) `EntityKey`s of `type_id` starting at 0-based `offset`
@@ -920,11 +969,52 @@ pub fn scan_type_keys_in_range<R: KvRead>(
     max_inclusive: Option<EntityKey>,
     limit: usize,
 ) -> Result<Vec<EntityKey>> {
+    scan_all_type_keys_merged(txn, dbs, type_id, after_exclusive, max_inclusive, false, limit)
+}
+
+/// Scans all (live + trashed) `EntityKey`s of `type_id` in ascending (`reverse = false`,
+/// `ek > boundary_exclusive`) or descending (`reverse = true`, `ek < boundary_exclusive`) order.
+pub fn scan_all_type_keys_directed<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    type_id: TypeId,
+    boundary_exclusive: Option<EntityKey>,
+    reverse: bool,
+    limit: usize,
+) -> Result<Vec<EntityKey>> {
+    scan_all_type_keys_merged(txn, dbs, type_id, boundary_exclusive, None, reverse, limit)
+}
+
+fn scan_all_type_keys_merged<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    type_id: TypeId,
+    boundary_exclusive: Option<EntityKey>,
+    max_inclusive: Option<EntityKey>,
+    reverse: bool,
+    limit: usize,
+) -> Result<Vec<EntityKey>> {
     if limit == 0 {
         return Ok(Vec::new());
     }
-    let live = scan_type_keys_for_tag(txn, dbs, TAG_TYPE_LIVE, type_id, after_exclusive, max_inclusive, limit)?;
-    let trashed = scan_type_keys_for_tag(txn, dbs, TAG_TYPE_TRASHED, type_id, after_exclusive, max_inclusive, limit)?;
+    let live = scan_type_keys_for_tag_directed(
+        txn,
+        dbs,
+        (TAG_TYPE_LIVE, type_id),
+        boundary_exclusive,
+        max_inclusive,
+        reverse,
+        limit,
+    )?;
+    let trashed = scan_type_keys_for_tag_directed(
+        txn,
+        dbs,
+        (TAG_TYPE_TRASHED, type_id),
+        boundary_exclusive,
+        max_inclusive,
+        reverse,
+        limit,
+    )?;
     if trashed.is_empty() {
         return Ok(live);
     }
@@ -936,19 +1026,21 @@ pub fn scan_type_keys_in_range<R: KvRead>(
     let (mut i, mut j) = (0usize, 0usize);
     while merged.len() < limit {
         match (live.get(i), trashed.get(j)) {
-            (Some(&a), Some(&b)) => {
-                if a < b {
+            (Some(&a), Some(&b)) => match if reverse { b.cmp(&a) } else { a.cmp(&b) } {
+                std::cmp::Ordering::Less => {
                     merged.push(a);
                     i += 1;
-                } else if b < a {
+                }
+                std::cmp::Ordering::Greater => {
                     merged.push(b);
                     j += 1;
-                } else {
+                }
+                std::cmp::Ordering::Equal => {
                     merged.push(a);
                     i += 1;
                     j += 1;
                 }
-            }
+            },
             (Some(&a), None) => {
                 merged.push(a);
                 i += 1;

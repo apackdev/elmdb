@@ -9,7 +9,7 @@ use elmdb_engine::{
     CommitDeltaSummary, CompiledSchema, CrossProcCommitSummary, EdgeDelta, Engine, EntityKey, FieldId, IndexId,
     IndexKind, PackedRow, RelKindId, TypeId,
 };
-use elmdb_projections::value::{self, ValueKeyClass};
+use elmdb_projections::value;
 use elmdb_query::{EdgeDir, OrderDir, compare_values_total, hash_canonical_value};
 use elmdb_storage::{Clock, KvStore};
 use elmdb_wire::{CanonicalValue, Result};
@@ -1518,29 +1518,8 @@ fn edge_endpoints(ed: &EdgeDelta) -> (Option<EntityKey>, Option<EntityKey>) {
 
 /// Computes the exact byte key written by `value::apply_delta` for `row` in a Value index sub-DB.
 fn value_index_stab_key(row: &PackedRow, fields: &[elmdb_engine::FieldId], ek: EntityKey) -> Vec<u8> {
-    let vals: Vec<&CanonicalValue> =
-        fields.iter().map(|fid| row.fields.get(fid).unwrap_or(&CanonicalValue::Null)).collect();
-    let mut k = Vec::new();
-    match value::encode_compound_values(&vals) {
-        ValueKeyClass::Indexed(encoded) => {
-            k.push(value::TAG_MAIN);
-            k.extend_from_slice(&encoded);
-            k.extend_from_slice(&ek.to_be_bytes());
-        }
-        ValueKeyClass::Without => {
-            k.push(value::TAG_WITHOUT);
-            k.extend_from_slice(&ek.to_be_bytes());
-        }
-        ValueKeyClass::Unordered => {
-            k.push(value::TAG_UNORDERED);
-            k.extend_from_slice(&ek.to_be_bytes());
-        }
-        ValueKeyClass::Long => {
-            k.push(value::TAG_LONG);
-            k.extend_from_slice(&ek.to_be_bytes());
-        }
-    }
-    k
+    let enc = value::encode_row_values(row, fields);
+    value::main_entity_key(&enc.payload, ek)
 }
 
 fn range_contains_key(r: &CoalescedRange, key: &[u8]) -> bool {

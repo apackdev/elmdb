@@ -402,8 +402,8 @@ pub(super) fn eval_score_signal<R: KvRead>(
             }
 
             // Fast path: DFA-guided B+Tree seek over a Ready single-field `Value` index!
-            // Skips entire dead subtrees in O(seeks) without touching primary entity rows (plus
-            // exact `TAG_LONG` fallback for strings > 448 B).
+            // Skips entire dead subtrees in O(seeks) without touching primary entity rows, collecting
+            // any `> 240 B` `cut` string candidates in the same pass with zero extra seeks.
             if !ctx.force_unoptimized
                 && candidates.is_none_or(|c| c.len() > 256)
                 && let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) = input
@@ -412,27 +412,26 @@ pub(super) fn eval_score_signal<R: KvRead>(
                 && let Some(db) = ctx.open_index_ro(idx.id)?
             {
                 ctx.recorder.record_subdb_range(idx.id, value::RANGE_MAIN.0, value::RANGE_MAIN.1);
-                ctx.recorder.record_subdb_range(idx.id, value::RANGE_LONG.0, value::RANGE_LONG.1);
                 let max_ext_len = q_low.len().saturating_add(3);
                 let cancel = ctx.budgets.cancel;
-                let mut hits = value::scan_string_keys_guided(ctx.txn, db, |s| {
-                    if let Some(flag) = cancel
-                        && flag.load(AtomicOrd::Relaxed)
-                    {
-                        return Err(ElmdbError::new(ErrorCode::Cancelled, "query cancelled"));
-                    }
-                    Ok(guide_fuzzy_dfa_key(&dfa, max_ext_len, s))
-                })?;
+                let (mut hits, cut_candidates) =
+                    value::scan_string_keys_guided_with_cut_candidates(ctx.txn, db, |s| {
+                        if let Some(flag) = cancel
+                            && flag.load(AtomicOrd::Relaxed)
+                        {
+                            return Err(ElmdbError::new(ErrorCode::Cancelled, "query cancelled"));
+                        }
+                        Ok(guide_fuzzy_dfa_key(&dfa, max_ext_len, s))
+                    })?;
                 ctx.charge_heap(hits.len().saturating_mul(16))?;
                 if let Some(allowed) = candidates {
                     hits.retain(|(ek, _)| allowed.contains(ek));
                 }
 
-                // Exact `TAG_LONG` fallback for strings > 448 B (typically empty -> O(1) seek check!).
-                if value::has_long_keys(ctx.txn, db)? {
+                if !cut_candidates.is_empty() {
                     let mut fmask = FieldMask::empty();
                     fmask.insert(*field);
-                    for ek in value::scan_long_keys(ctx.txn, db)? {
+                    for ek in cut_candidates {
                         ctx.check_cancel()?;
                         if let Some(allowed) = candidates
                             && !allowed.contains(&ek)

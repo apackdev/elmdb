@@ -1188,7 +1188,8 @@ fn phase2_adversarial_review_regressions() {
     let idx_abc = schema.indexes.iter().find(|i| i.name == "by_abc").unwrap();
     let qe = QueryEngine::default();
 
-    // Verify P0-1: `WHERE a = "same" AND b = 2` records `[0x02, 0x04)` on `by_abc` even though `TAG_LONG` is non-empty!
+    // Verify P0-1: `WHERE a = "same" AND b = 2` records a prefix sub-DB range inside `TAG_MAIN`
+    // (`[0x01, ...]..[0x01, ...]`) on `by_abc` that encloses `(a = "same", b = 2, c = Null)`!
     let p0_plan = LogicalPlan::new(LogicalNode::Terminal {
         input: Box::new(LogicalNode::Filter {
             input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td.id, include_trashed: false })),
@@ -1204,11 +1205,20 @@ fn phase2_adversarial_review_regressions() {
     let unopt =
         qe.execute_with_mode(&engine, &p0_plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
     assert_eq!(out.result, unopt.result);
+    let null_c_key = elmdb_projections::value::main_entity_key(
+        &elmdb_projections::value::encode_compound_values(&[
+            &CanonicalValue::String("same".into()),
+            &CanonicalValue::Int(2),
+            &CanonicalValue::Null,
+        ])
+        .payload,
+        EntityKey(1),
+    );
     assert!(
         spy.0.iter().any(|(idx_id, lo, hi)| *idx_id == idx_abc.id
-            && lo.as_slice() <= [0x02].as_slice()
-            && hi.as_slice() >= [0x04].as_slice()),
-        "must record TAG_WITHOUT/TAG_UNORDERED [0x02, 0x04) even when TAG_LONG is non-empty; got {:?}",
+            && lo.as_slice() <= null_c_key.as_slice()
+            && null_c_key.as_slice() < hi.as_slice()),
+        "prefix range on by_abc must enclose (a='same', b=2, c=Null) in TAG_MAIN; got {:?}",
         spy.0
     );
 

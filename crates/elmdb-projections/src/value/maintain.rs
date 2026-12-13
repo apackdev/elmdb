@@ -1,22 +1,15 @@
 use super::*;
 
-pub(super) fn aux_key(tag: u8, key: EntityKey) -> [u8; 9] {
-    let mut k = [0u8; 9];
-    k[0] = tag;
-    k[1..9].copy_from_slice(&key.to_be_bytes());
-    k
-}
-
 pub(super) fn insert_posting<W: KvMut>(
     txn: &mut W,
     db: SubDbHandle,
     payload: &[u8],
     key: EntityKey,
     val_bytes: &[u8],
-    unique: bool,
+    check_main_unique: bool,
     index_name: &str,
 ) -> Result<()> {
-    if unique {
+    if check_main_unique {
         let prefix = main_key_prefix(payload);
         let expected_len = prefix.len() + 8;
         let conflict = {
@@ -84,24 +77,10 @@ pub fn remove_row<W: KvMut>(
     let Some(row) = before else {
         return Ok(());
     };
-    let old = classify_row(row, spec.fields);
-    match old {
-        ValueKeyClass::Indexed(p) => remove_posting(txn, spec.db, &p, key)?,
-        ValueKeyClass::Without => {
-            txn.del(spec.db, &aux_key(TAG_WITHOUT, key))?;
-        }
-        ValueKeyClass::Unordered => {
-            txn.del(spec.db, &aux_key(TAG_UNORDERED, key))?;
-            if spec.unique {
-                remove_unique_hash(txn, spec.db, spec.fields, key, row)?;
-            }
-        }
-        ValueKeyClass::Long => {
-            txn.del(spec.db, &aux_key(TAG_LONG, key))?;
-            if spec.unique {
-                remove_unique_hash(txn, spec.db, spec.fields, key, row)?;
-            }
-        }
+    let old = encode_row_values(row, spec.fields);
+    remove_posting(txn, spec.db, &old.payload, key)?;
+    if spec.unique && !old.has_null && old.is_cut {
+        remove_unique_hash(txn, spec.db, spec.fields, key, row)?;
     }
     Ok(())
 }
@@ -117,29 +96,14 @@ pub fn insert_row<W: KvMut>(
     let Some(row) = after else {
         return Ok(());
     };
-    let new = classify_row(row, spec.fields);
-    match new {
-        ValueKeyClass::Indexed(p) => {
-            let val_bytes = encode_main_value(spec, row);
-            insert_posting(txn, spec.db, &p, key, &val_bytes, spec.unique, spec.index_name)?
-        }
-        ValueKeyClass::Without => {
-            txn.put(spec.db, &aux_key(TAG_WITHOUT, key), &[])?;
-        }
-        ValueKeyClass::Unordered => {
-            if spec.unique {
-                check_and_insert_unique_hash(txn, dbs, spec.db, spec.index_name, spec.fields, key, row)?;
-            }
-            txn.put(spec.db, &aux_key(TAG_UNORDERED, key), &[])?;
-        }
-        ValueKeyClass::Long => {
-            if spec.unique {
-                check_and_insert_unique_hash(txn, dbs, spec.db, spec.index_name, spec.fields, key, row)?;
-            }
-            txn.put(spec.db, &aux_key(TAG_LONG, key), &[])?;
-        }
+    let new = encode_row_values(row, spec.fields);
+    let check_main_unique = spec.unique && !new.has_null && !new.is_cut;
+    let needs_unique_hash = spec.unique && !new.has_null && new.is_cut;
+    if needs_unique_hash {
+        check_and_insert_unique_hash(txn, dbs, spec.db, spec.index_name, spec.fields, key, row)?;
     }
-    Ok(())
+    let val_bytes = encode_main_value(spec, row);
+    insert_posting(txn, spec.db, &new.payload, key, &val_bytes, check_main_unique, spec.index_name)
 }
 
 /// Applies an incremental `(before, after)` live-row delta to a Value/Unique (optionally covering) index.
@@ -151,27 +115,24 @@ pub fn apply_delta<W: KvMut>(
     before: Option<&PackedRow>,
     after: Option<&PackedRow>,
 ) -> Result<()> {
-    let old_cls = before.map(|r| classify_row(r, spec.fields));
-    let new_cls = after.map(|r| classify_row(r, spec.fields));
-    if old_cls == new_cls && !(spec.unique && matches!(new_cls, Some(ValueKeyClass::Long | ValueKeyClass::Unordered))) {
-        if !spec.include.is_empty() {
-            if let (Some(ValueKeyClass::Indexed(p)), Some(b), Some(a)) = (&new_cls, before, after) {
+    let old_enc = before.map(|r| encode_row_values(r, spec.fields));
+    let new_enc = after.map(|r| encode_row_values(r, spec.fields));
+    let can_update_in_place = match (&old_enc, &new_enc) {
+        (None, None) => true,
+        (Some(o), Some(n)) => o == n && !n.is_cut,
+        _ => false,
+    };
+    if can_update_in_place {
+        if let (Some(n), Some(b), Some(a)) = (&new_enc, before, after) {
+            if !spec.include.is_empty() {
                 let old_val = encode_covering_value(b, spec.include, spec.preview_field);
                 let new_val = encode_covering_value(a, spec.include, spec.preview_field);
                 if old_val != new_val {
-                    txn.put(spec.db, &main_entity_key(p, key), &new_val)?;
+                    txn.put(spec.db, &main_entity_key(&n.payload, key), &new_val)?;
                 }
+            } else if spec.store_ext_id && b.header.ext_id != a.header.ext_id {
+                txn.put(spec.db, &main_entity_key(&n.payload, key), a.header.ext_id.as_bytes())?;
             }
-            return Ok(());
-        }
-        let ext_id_changed =
-            spec.store_ext_id && before.map(|r| r.header.ext_id.as_str()) != after.map(|r| r.header.ext_id.as_str());
-        if !ext_id_changed {
-            return Ok(());
-        }
-        if let (Some(ValueKeyClass::Indexed(p)), Some(a)) = (&new_cls, after) {
-            txn.put(spec.db, &main_entity_key(p, key), a.header.ext_id.as_bytes())?;
-            return Ok(());
         }
         return Ok(());
     }
@@ -197,7 +158,6 @@ pub(super) fn hash_canonical_value_for_unique(hasher: &mut Sha256, val: &Canonic
                 hasher.update([0x02]);
                 hasher.update(nk);
             } else {
-                // Non-finite floats (rejected at write boundaries) canonicalize to a single hash tag.
                 hasher.update([0x03]);
             }
         }
@@ -271,9 +231,8 @@ pub(super) fn remove_unique_hash<W: KvMut>(
     Ok(())
 }
 
-/// O(1)-amortized uniqueness check & index insertion for `Unordered` (`Bytes`/`List`/`Object`)
-/// and `Long` (strings > 448 B / compound keys > 502 B) values, backed by exact primary-row
-/// equality verification so hash collisions can never cause false conflicts.
+/// O(1)-amortized uniqueness check & index insertion for non-null `cut` (`> 240 B`) tuples,
+/// backed by exact primary-row equality verification so hash collisions never cause false conflicts.
 pub(super) fn check_and_insert_unique_hash<W: KvMut>(
     txn: &mut W,
     dbs: &SystemDbs,
@@ -315,8 +274,8 @@ pub(super) fn check_and_insert_unique_hash<W: KvMut>(
 
 /// O(1)-RAM streaming uniqueness verifier for a unique `Value` index sub-DB.
 ///
-/// Scans `TAG_MAIN` for adjacent identical value prefixes and `TAG_UNIQUE_HASH` for hash groups
-/// containing colliding primary rows, reporting violations as `IndexMismatch` without aborting.
+/// Scans `TAG_MAIN` for adjacent identical non-null, non-cut payload prefixes and `TAG_UNIQUE_HASH`
+/// for hash groups containing colliding primary rows, reporting violations as `IndexMismatch`.
 pub fn check_unique_duplicates<R: KvRead>(
     txn: &R,
     dbs: &SystemDbs,
@@ -331,25 +290,31 @@ pub fn check_unique_duplicates<R: KvRead>(
         return Ok(mismatches);
     }
 
-    // 1. Scan `TAG_MAIN` for adjacent identical payload prefixes (keys are `TAG_MAIN || payload || ek(8B)`).
+    // 1. Scan `TAG_MAIN` for adjacent identical non-null, non-cut payload prefixes.
     {
         let mut cur = txn.cursor(db)?;
         let mut prev_prefix: Option<Vec<u8>> = None;
         let mut step = cur.seek_ge(&[TAG_MAIN])?;
         while let Some((k, _)) = step {
-            if k.first() != Some(&TAG_MAIN) || mismatches.len() == max_mismatches {
+            if k.first() != Some(&TAG_MAIN) {
                 break;
             }
-            if k.len() > 8 {
-                let prefix = &k[..k.len() - 8];
-                if prev_prefix.as_deref() == Some(prefix) {
-                    mismatches.push(crate::IndexMismatch {
-                        index_id,
-                        index_name: index_name.to_owned(),
-                        detail: "duplicate unique key in TAG_MAIN".into(),
-                    });
-                } else {
-                    prev_prefix = Some(prefix.to_vec());
+            if mismatches.len() == max_mismatches {
+                break;
+            }
+            if k.len() >= 10 {
+                let payload = &k[1..k.len() - 8];
+                if !payload_has_null_or_cut(payload)? {
+                    let prefix = &k[..k.len() - 8];
+                    if prev_prefix.as_deref() == Some(prefix) {
+                        mismatches.push(crate::IndexMismatch {
+                            index_id,
+                            index_name: index_name.to_owned(),
+                            detail: "duplicate unique key in TAG_MAIN".into(),
+                        });
+                    } else {
+                        prev_prefix = Some(prefix.to_vec());
+                    }
                 }
             }
             step = cur.next()?;
@@ -395,7 +360,10 @@ pub fn check_unique_duplicates<R: KvRead>(
 
         let mut step = cur.seek_ge(&[TAG_UNIQUE_HASH])?;
         while let Some((k, _)) = step {
-            if k.first() != Some(&TAG_UNIQUE_HASH) || mismatches.len() == max_mismatches {
+            if k.first() != Some(&TAG_UNIQUE_HASH) {
+                break;
+            }
+            if mismatches.len() == max_mismatches {
                 break;
             }
             if k.len() == 41 {

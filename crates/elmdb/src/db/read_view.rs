@@ -212,17 +212,11 @@ impl<'a, 's> ReadView<'a, 's> {
                     lookup_ext_id_in_txn(ro, &dbs, ext_id)
                 };
                 let plan = compile_query_spec(self.schema, spec, &mut lookup_ext)?;
-                let mut out =
-                    self.db.query_engine.execute_in_txn(self.eng, ro, self.schema, &plan, budgets, &mut noop)?;
-                if let Some(seed_map) = seed_ext_ids {
-                    for (k, v) in seed_map {
-                        out.resolved_ext_ids.entry(k).or_insert(v);
-                    }
-                }
-                prefetch_unresolved_ext_ids_in_txn(ro, &dbs, &out.result, &mut out.resolved_ext_ids)?;
+                let out = self.db.query_engine.execute_in_txn(self.eng, ro, self.schema, &plan, budgets, &mut noop)?;
+                let mut prefetched =
+                    prefetch_unresolved_ext_ids_in_txn(ro, &dbs, &out.result, out.resolved_ext_ids, seed_ext_ids)?;
                 let explain = spec.explain.then_some(&out.explain);
-                let resolved_ext_ids = &out.resolved_ext_ids;
-                let mut lookup_key = |ek: EntityKey| Ok(resolved_ext_ids.get(&ek).cloned());
+                let mut lookup_key = |ek: EntityKey| Ok(prefetched.resolve(ek));
                 materialize_query_answer(
                     self.schema,
                     &plan,
@@ -247,17 +241,11 @@ impl<'a, 's> ReadView<'a, 's> {
                     lookup_ext_id_in_txn(tx, &dbs, ext_id)
                 };
                 let plan = compile_query_spec(self.schema, spec, &mut lookup_ext)?;
-                let mut out =
-                    self.db.query_engine.execute_in_txn(self.eng, tx, self.schema, &plan, budgets, &mut noop)?;
-                if let Some(seed_map) = seed_ext_ids {
-                    for (k, v) in seed_map {
-                        out.resolved_ext_ids.entry(k).or_insert(v);
-                    }
-                }
-                prefetch_unresolved_ext_ids_in_txn(tx, &dbs, &out.result, &mut out.resolved_ext_ids)?;
+                let out = self.db.query_engine.execute_in_txn(self.eng, tx, self.schema, &plan, budgets, &mut noop)?;
+                let mut prefetched =
+                    prefetch_unresolved_ext_ids_in_txn(tx, &dbs, &out.result, out.resolved_ext_ids, seed_ext_ids)?;
                 let explain = spec.explain.then_some(&out.explain);
-                let resolved_ext_ids = &out.resolved_ext_ids;
-                let mut lookup_key = |ek: EntityKey| Ok(resolved_ext_ids.get(&ek).cloned());
+                let mut lookup_key = |ek: EntityKey| Ok(prefetched.resolve(ek));
                 materialize_query_answer(
                     self.schema,
                     &plan,
@@ -294,17 +282,11 @@ impl<'a, 's> ReadView<'a, 's> {
                     lookup_ext_id_in_txn(ro, &dbs, ext_id)
                 };
                 let plan = compile_query_spec_canonical(self.schema, spec, &mut lookup_ext)?;
-                let mut out =
-                    self.db.query_engine.execute_in_txn(self.eng, ro, self.schema, &plan, budgets, &mut noop)?;
-                if let Some(seed_map) = seed_ext_ids {
-                    for (k, v) in seed_map {
-                        out.resolved_ext_ids.entry(k).or_insert(v);
-                    }
-                }
-                prefetch_unresolved_ext_ids_in_txn(ro, &dbs, &out.result, &mut out.resolved_ext_ids)?;
+                let out = self.db.query_engine.execute_in_txn(self.eng, ro, self.schema, &plan, budgets, &mut noop)?;
+                let mut prefetched =
+                    prefetch_unresolved_ext_ids_in_txn(ro, &dbs, &out.result, out.resolved_ext_ids, seed_ext_ids)?;
                 let explain = spec.spec.explain.then_some(&out.explain);
-                let resolved_ext_ids = &out.resolved_ext_ids;
-                let mut lookup_key = |ek: EntityKey| Ok(resolved_ext_ids.get(&ek).cloned());
+                let mut lookup_key = |ek: EntityKey| Ok(prefetched.resolve(ek));
                 materialize_query_answer_canonical(
                     self.schema,
                     &plan,
@@ -329,17 +311,11 @@ impl<'a, 's> ReadView<'a, 's> {
                     lookup_ext_id_in_txn(tx, &dbs, ext_id)
                 };
                 let plan = compile_query_spec_canonical(self.schema, spec, &mut lookup_ext)?;
-                let mut out =
-                    self.db.query_engine.execute_in_txn(self.eng, tx, self.schema, &plan, budgets, &mut noop)?;
-                if let Some(seed_map) = seed_ext_ids {
-                    for (k, v) in seed_map {
-                        out.resolved_ext_ids.entry(k).or_insert(v);
-                    }
-                }
-                prefetch_unresolved_ext_ids_in_txn(tx, &dbs, &out.result, &mut out.resolved_ext_ids)?;
+                let out = self.db.query_engine.execute_in_txn(self.eng, tx, self.schema, &plan, budgets, &mut noop)?;
+                let mut prefetched =
+                    prefetch_unresolved_ext_ids_in_txn(tx, &dbs, &out.result, out.resolved_ext_ids, seed_ext_ids)?;
                 let explain = spec.spec.explain.then_some(&out.explain);
-                let resolved_ext_ids = &out.resolved_ext_ids;
-                let mut lookup_key = |ek: EntityKey| Ok(resolved_ext_ids.get(&ek).cloned());
+                let mut lookup_key = |ek: EntityKey| Ok(prefetched.resolve(ek));
                 materialize_query_answer_canonical(
                     self.schema,
                     &plan,

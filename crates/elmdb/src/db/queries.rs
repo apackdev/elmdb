@@ -55,16 +55,11 @@ impl Database {
                 };
                 let plan = compile(schema, &mut lookup_ext)?;
                 let mut noop = elmdb_query::NoopReadRecorder;
-                let mut out = self.query_engine.execute_in_txn(&eng, txn, schema, &plan, budgets, &mut noop)?;
-                if let Some(seed_map) = seed_ext_ids {
-                    for (k, v) in seed_map {
-                        out.resolved_ext_ids.entry(k).or_insert(v);
-                    }
-                }
-                prefetch_unresolved_ext_ids_in_txn(txn, &dbs, &out.result, &mut out.resolved_ext_ids)?;
+                let out = self.query_engine.execute_in_txn(&eng, txn, schema, &plan, budgets, &mut noop)?;
+                let mut prefetched =
+                    prefetch_unresolved_ext_ids_in_txn(txn, &dbs, &out.result, out.resolved_ext_ids, seed_ext_ids)?;
                 let explain = want_explain.then_some(&out.explain);
-                let resolved_ext_ids = &out.resolved_ext_ids;
-                let mut lookup_key = |ek: EntityKey| Ok(resolved_ext_ids.get(&ek).cloned());
+                let mut lookup_key = |ek: EntityKey| Ok(prefetched.resolve(ek));
                 materialize(schema, &plan, out.result, explain, out.next_cursor.as_ref(), &mut lookup_key)
             });
         }
@@ -87,16 +82,11 @@ impl Database {
                 };
                 let plan = compile(schema, &mut lookup_ext)?;
                 let mut noop = elmdb_query::NoopReadRecorder;
-                let mut out = self.query_engine.execute_in_txn(&eng, ro, schema, &plan, budgets, &mut noop)?;
-                if let Some(seed_map) = seed_ext_ids {
-                    for (k, v) in seed_map {
-                        out.resolved_ext_ids.entry(k).or_insert(v);
-                    }
-                }
-                prefetch_unresolved_ext_ids_in_txn(ro, &dbs, &out.result, &mut out.resolved_ext_ids)?;
+                let out = self.query_engine.execute_in_txn(&eng, ro, schema, &plan, budgets, &mut noop)?;
+                let mut prefetched =
+                    prefetch_unresolved_ext_ids_in_txn(ro, &dbs, &out.result, out.resolved_ext_ids, seed_ext_ids)?;
                 let explain = want_explain.then_some(&out.explain);
-                let resolved_ext_ids = &out.resolved_ext_ids;
-                let mut lookup_key = |ek: EntityKey| Ok(resolved_ext_ids.get(&ek).cloned());
+                let mut lookup_key = |ek: EntityKey| Ok(prefetched.resolve(ek));
                 materialize(schema, &plan, out.result, explain, out.next_cursor.as_ref(), &mut lookup_key)
             })
         })

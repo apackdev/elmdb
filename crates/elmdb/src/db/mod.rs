@@ -429,14 +429,15 @@ fn pre_resolve_source_ids_in_txn<'s, R: KvRead>(
     Ok(Some((id_to_key, key_to_ext_id)))
 }
 
+fn push_unresolved_key(ek: EntityKey, resolved: &FxHashMap<EntityKey, String>, out: &mut Vec<EntityKey>) {
+    if !resolved.contains_key(&ek) {
+        out.push(ek);
+    }
+}
+
 fn collect_value_entity_refs(v: &CanonicalValue, resolved: &FxHashMap<EntityKey, String>, out: &mut Vec<EntityKey>) {
     match v {
-        CanonicalValue::EntityRef(k) => {
-            let ek = EntityKey(*k);
-            if !resolved.contains_key(&ek) {
-                out.push(ek);
-            }
-        }
+        CanonicalValue::EntityRef(k) => push_unresolved_key(EntityKey(*k), resolved, out),
         CanonicalValue::Array(xs) => {
             for x in xs {
                 collect_value_entity_refs(x, resolved, out);
@@ -471,39 +472,72 @@ fn collect_projected_row_refs(
     }
 }
 
-/// Batch-resolves every `EntityKey` referenced in `result` not yet in `resolved` via a single
-/// sorted `get_many_with(dbs.entities, ...)` header read so materialization never performs
-/// single-key storage calls.
+pub(super) struct PrefetchedExtIds {
+    from_plan: FxHashMap<EntityKey, String>,
+    sorted: Vec<(EntityKey, Option<String>)>,
+    take_once: bool,
+}
+
+impl PrefetchedExtIds {
+    pub(super) fn resolve(&mut self, ek: EntityKey) -> Option<String> {
+        if self.take_once {
+            if let Some(s) = self.from_plan.remove(&ek) {
+                return Some(s);
+            }
+            if let Ok(idx) = self.sorted.binary_search_by_key(&ek, |&(k, _)| k) {
+                return self.sorted[idx].1.take();
+            }
+            None
+        } else {
+            if let Some(s) = self.from_plan.get(&ek) {
+                return Some(s.clone());
+            }
+            if let Ok(idx) = self.sorted.binary_search_by_key(&ek, |&(k, _)| k) {
+                return self.sorted[idx].1.clone();
+            }
+            None
+        }
+    }
+}
+
+/// Batch-resolves every `EntityKey` referenced in `result` not yet in `from_plan` via a single
+/// sorted `get_many_with(dbs.entities, ...)` header read into a compact sorted `Vec` so
+/// materialization neither allocates a duplicate `FxHashMap` nor performs single-key storage calls.
 fn prefetch_unresolved_ext_ids_in_txn<R: KvRead>(
     ro: &R,
     dbs: &elmdb_engine::SystemDbs,
     result: &elmdb_query::QueryResult,
-    resolved: &mut FxHashMap<EntityKey, String>,
-) -> Result<()> {
-    let mut missing: Vec<EntityKey> = Vec::new();
-    let mut push_if_missing = |ek: EntityKey| {
-        if !resolved.contains_key(&ek) {
-            missing.push(ek);
+    mut from_plan: FxHashMap<EntityKey, String>,
+    seed_ext_ids: Option<FxHashMap<EntityKey, String>>,
+) -> Result<PrefetchedExtIds> {
+    if let Some(seed_map) = seed_ext_ids {
+        for (k, v) in seed_map {
+            from_plan.entry(k).or_insert(v);
         }
-    };
+    }
+    let take_once = matches!(
+        result,
+        elmdb_query::QueryResult::GraphPpr(_)
+            | elmdb_query::QueryResult::GraphTopo(_)
+            | elmdb_query::QueryResult::GraphGroups(_)
+    );
+    let mut missing: Vec<EntityKey> = Vec::new();
     match result {
         elmdb_query::QueryResult::Ids(keys) => {
             for &k in keys {
-                push_if_missing(k);
+                push_unresolved_key(k, &from_plan, &mut missing);
             }
         }
         elmdb_query::QueryResult::Rows(rows) => {
             for r in rows {
-                collect_projected_row_refs(r, resolved, &mut missing);
+                collect_projected_row_refs(r, &from_plan, &mut missing);
             }
         }
         elmdb_query::QueryResult::Hits(hits) => {
             for h in hits {
-                if !resolved.contains_key(&h.key) {
-                    missing.push(h.key);
-                }
+                push_unresolved_key(h.key, &from_plan, &mut missing);
                 if let Some(r) = &h.row {
-                    collect_projected_row_refs(r, resolved, &mut missing);
+                    collect_projected_row_refs(r, &from_plan, &mut missing);
                 }
             }
         }
@@ -511,65 +545,64 @@ fn prefetch_unresolved_ext_ids_in_txn<R: KvRead>(
         }
         elmdb_query::QueryResult::MinMax { min, max } => {
             if let Some(v) = min {
-                collect_value_entity_refs(v, resolved, &mut missing);
+                collect_value_entity_refs(v, &from_plan, &mut missing);
             }
             if let Some(v) = max {
-                collect_value_entity_refs(v, resolved, &mut missing);
+                collect_value_entity_refs(v, &from_plan, &mut missing);
             }
         }
         elmdb_query::QueryResult::GroupCounts(gc) => {
             for (v, _) in gc {
-                collect_value_entity_refs(v, resolved, &mut missing);
+                collect_value_entity_refs(v, &from_plan, &mut missing);
             }
         }
         elmdb_query::QueryResult::Groups(gs) => {
             for (v, ks) in gs {
-                collect_value_entity_refs(v, resolved, &mut missing);
+                collect_value_entity_refs(v, &from_plan, &mut missing);
                 for &k in ks {
-                    if !resolved.contains_key(&k) {
-                        missing.push(k);
-                    }
+                    push_unresolved_key(k, &from_plan, &mut missing);
                 }
             }
         }
         elmdb_query::QueryResult::Degrees(ds) => {
             for &(k, _) in ds {
-                push_if_missing(k);
+                push_unresolved_key(k, &from_plan, &mut missing);
             }
         }
         elmdb_query::QueryResult::GraphGroups(gs) => {
             for g in gs {
                 for &k in g {
-                    push_if_missing(k);
+                    push_unresolved_key(k, &from_plan, &mut missing);
                 }
             }
         }
         elmdb_query::QueryResult::GraphTopo(t) => {
             for &k in &t.order {
-                push_if_missing(k);
+                push_unresolved_key(k, &from_plan, &mut missing);
             }
         }
         elmdb_query::QueryResult::GraphPpr(p) => {
             for &(k, _) in &p.scores {
-                push_if_missing(k);
+                push_unresolved_key(k, &from_plan, &mut missing);
             }
         }
     }
-    if missing.is_empty() {
-        return Ok(());
+    let mut sorted: Vec<(EntityKey, Option<String>)> = Vec::new();
+    if !missing.is_empty() {
+        missing.sort_unstable();
+        missing.dedup();
+        sorted.reserve_exact(missing.len());
+        let ne_keys: Vec<[u8; 8]> = missing.iter().map(|ek| ek.to_ne_bytes()).collect();
+        ro.get_many_with(dbs.entities, &ne_keys, |idx, opt_raw| -> Result<()> {
+            if let Some(raw) = opt_raw {
+                let ek = missing[idx];
+                let (hdr, _) = decode_row_header_ref(raw)?;
+                sorted.push((ek, Some(hdr.ext_id.to_owned())));
+            }
+            Ok(())
+        })?;
     }
-    missing.sort_unstable();
-    missing.dedup();
-    let ne_keys: Vec<[u8; 8]> = missing.iter().map(|ek| ek.to_ne_bytes()).collect();
-    ro.get_many_with(dbs.entities, &ne_keys, |idx, opt_raw| -> Result<()> {
-        if let Some(raw) = opt_raw {
-            let ek = missing[idx];
-            let (hdr, _) = decode_row_header_ref(raw)?;
-            resolved.insert(ek, hdr.ext_id.to_owned());
-        }
-        Ok(())
-    })?;
-    Ok(())
+    Ok(PrefetchedExtIds { from_plan, sorted, take_once })
 }
 
 fn is_stale_index_race(eng: &EngineHandle, snap_epoch: u64, err: &ElmdbError) -> bool {

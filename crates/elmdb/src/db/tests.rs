@@ -2262,6 +2262,95 @@ fn pre_resolve_source_ids_batches_multi_id_sources_and_skips_singleton_or_type()
         assert_eq!(id_map.get("missing"), Some(&None));
         assert_eq!(key_map.get(&k1).map(String::as_str), Some("d1"));
         assert_eq!(key_map.get(&k2).map(String::as_str), Some("d2"));
+
+        // Direct unit coverage for `prefetch_unresolved_ext_ids_in_txn` & `PrefetchedExtIds::resolve`
+        // across `take_once` (`GraphPpr`, `GraphTopo`, `GraphGroups`) vs shared (`Ids`), `from_plan`,
+        // `seed_ext_ids` (`or_insert` non-overwriting), `sorted` binary search, and missing keys!
+        for graph_res in [
+            elmdb_query::QueryResult::GraphPpr(elmdb_query::PprResult {
+                scores: vec![(k1, 0.5), (k2, 0.5), (EntityKey(999_999), 0.0)],
+                converged: true,
+                iterations: 1,
+            }),
+            elmdb_query::QueryResult::GraphTopo(elmdb_query::TopoResult {
+                order: vec![k1, k2, EntityKey(999_999)],
+                cycles: 0,
+            }),
+            elmdb_query::QueryResult::GraphGroups(vec![vec![k1], vec![k2, EntityKey(999_999)]]),
+        ] {
+            let mut from_plan = FxHashMap::default();
+            from_plan.insert(k1, "from-plan-d1".into());
+            let mut seed = FxHashMap::default();
+            seed.insert(k1, "from-seed-ignored".into());
+            let mut pref = super::prefetch_unresolved_ext_ids_in_txn(ro, &dbs, &graph_res, from_plan, Some(seed))?;
+            assert_eq!(pref.resolve(k1).as_deref(), Some("from-plan-d1"));
+            assert_eq!(pref.resolve(k1), None, "take_once must move from_plan entry on first resolve");
+            assert_eq!(pref.resolve(k2).as_deref(), Some("d2"));
+            assert_eq!(pref.resolve(k2), None, "take_once must move sorted entry on first resolve");
+            assert_eq!(pref.resolve(EntityKey(999_999)), None);
+        }
+
+        let ids_res = elmdb_query::QueryResult::Ids(vec![k1, k2, k1, k2, EntityKey(999_999)]);
+        let mut seed_only = FxHashMap::default();
+        seed_only.insert(k1, "seeded-d1".into());
+        let mut pref_shared =
+            super::prefetch_unresolved_ext_ids_in_txn(ro, &dbs, &ids_res, FxHashMap::default(), Some(seed_only))?;
+        assert_eq!(pref_shared.resolve(k1).as_deref(), Some("seeded-d1"));
+        assert_eq!(pref_shared.resolve(k1).as_deref(), Some("seeded-d1"), "shared Ids must clone repeatedly");
+        assert_eq!(pref_shared.resolve(k2).as_deref(), Some("d2"));
+        assert_eq!(pref_shared.resolve(k2).as_deref(), Some("d2"), "shared Ids must clone sorted entry repeatedly");
+        assert_eq!(pref_shared.resolve(EntityKey(999_999)), None);
+
+        // Cover every remaining `QueryResult` arm (`Rows` fields+extra, `Hits` key+row, `MinMax` min+max,
+        // `GroupCounts`, `Groups` key+member, `Degrees`, and nested `Array`/`Object` `EntityRef`s)!
+        let make_proj_row = |ref_k: EntityKey, extra_k: EntityKey| elmdb_query::ProjectedRow {
+            key: k1,
+            id: "d1".into(),
+            type_id: elmdb_engine::TypeId(1),
+            trashed: false,
+            fields: BTreeMap::from([(
+                elmdb_engine::FieldId(1),
+                CanonicalValue::Array(vec![CanonicalValue::EntityRef(ref_k.0)]),
+            )]),
+            extra: BTreeMap::from([(
+                "extRef".into(),
+                CanonicalValue::Object(vec![("nested".into(), CanonicalValue::EntityRef(extra_k.0))]),
+            )]),
+        };
+        for (res_arm, expected_k1, expected_k2) in [
+            (elmdb_query::QueryResult::Rows(vec![make_proj_row(k1, k2)]), Some("d1"), Some("d2")),
+            (
+                elmdb_query::QueryResult::Hits(vec![elmdb_query::HitOutput {
+                    key: k1,
+                    score: 1.0,
+                    row: Some(make_proj_row(k2, k2)),
+                    highlights: None,
+                }]),
+                Some("d1"),
+                Some("d2"),
+            ),
+            (
+                elmdb_query::QueryResult::MinMax {
+                    min: Some(CanonicalValue::EntityRef(k1.0)),
+                    max: Some(CanonicalValue::EntityRef(k2.0)),
+                },
+                Some("d1"),
+                Some("d2"),
+            ),
+            (elmdb_query::QueryResult::GroupCounts(vec![(CanonicalValue::EntityRef(k2.0), 3)]), None, Some("d2")),
+            (
+                elmdb_query::QueryResult::Groups(vec![(CanonicalValue::EntityRef(k1.0), vec![k2])]),
+                Some("d1"),
+                Some("d2"),
+            ),
+            (elmdb_query::QueryResult::Degrees(vec![(k2, 4)]), None, Some("d2")),
+        ] {
+            let mut pref_arm =
+                super::prefetch_unresolved_ext_ids_in_txn(ro, &dbs, &res_arm, FxHashMap::default(), None)?;
+            assert_eq!(pref_arm.resolve(k1).as_deref(), expected_k1);
+            assert_eq!(pref_arm.resolve(k2).as_deref(), expected_k2);
+            assert_eq!(pref_arm.resolve(k2).as_deref(), expected_k2);
+        }
         Ok(())
     })
     .unwrap();

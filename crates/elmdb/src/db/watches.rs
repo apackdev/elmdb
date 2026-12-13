@@ -271,22 +271,17 @@ impl Database {
                         }
                         Ok(found)
                     })?;
-                    let mut out = exec(&plan)?;
-                    if let Some(seed_map) = seed_ext_ids {
-                        for (k, v) in seed_map {
-                            out.resolved_ext_ids.entry(k).or_insert(v);
-                        }
-                    }
-                    prefetch_unresolved_ext_ids_in_txn(ro, &dbs, &out.result, &mut out.resolved_ext_ids)?;
+                    let out = exec(&plan)?;
+                    let mut prefetched =
+                        prefetch_unresolved_ext_ids_in_txn(ro, &dbs, &out.result, out.resolved_ext_ids, seed_ext_ids)?;
                     let explain = spec.spec.explain.then_some(&out.explain);
-                    let resolved_ext_ids = &out.resolved_ext_ids;
                     let ans = materialize_query_answer_canonical(
                         schema,
                         &plan,
                         out.result,
                         explain,
                         out.next_cursor.as_ref(),
-                        |ek| Ok(resolved_ext_ids.get(&ek).cloned()),
+                        |ek| Ok(prefetched.resolve(ek)),
                     )?;
                     let h = ans.watch_hash_128();
                     Ok((ans, Some(h)))
@@ -351,22 +346,17 @@ impl Database {
                         }
                         Ok(found)
                     })?;
-                    let mut out = exec(&plan)?;
-                    if let Some(seed_map) = seed_ext_ids {
-                        for (k, v) in seed_map {
-                            out.resolved_ext_ids.entry(k).or_insert(v);
-                        }
-                    }
-                    prefetch_unresolved_ext_ids_in_txn(ro, &dbs, &out.result, &mut out.resolved_ext_ids)?;
+                    let out = exec(&plan)?;
+                    let mut prefetched =
+                        prefetch_unresolved_ext_ids_in_txn(ro, &dbs, &out.result, out.resolved_ext_ids, seed_ext_ids)?;
                     let explain = spec.spec.explain.then_some(&out.explain);
-                    let resolved_ext_ids = &out.resolved_ext_ids;
                     let ans = materialize_query_answer_canonical(
                         schema,
                         &plan,
                         out.result,
                         explain,
                         out.next_cursor.as_ref(),
-                        |ek| Ok(resolved_ext_ids.get(&ek).cloned()),
+                        |ek| Ok(prefetched.resolve(ek)),
                     )?;
                     let h = ans.watch_hash_128();
                     Ok((ans, Some(h)))

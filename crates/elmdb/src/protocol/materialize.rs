@@ -2,8 +2,7 @@ use super::*;
 
 /// Converts an internal integer-ID `QueryResult` directly into an external string-ID `QueryAnswer`
 /// in a single pass (moving `String`s and resolving `EntityRef`s without allocating an intermediate
-/// `CanonicalQueryAnswer`), using a per-response `EntityKey -> ext_id` cache so repeated lookups
-/// do 1 LMDB read instead of N.
+/// `CanonicalQueryAnswer` or duplicate lookup map).
 pub fn materialize_query_answer<F>(
     schema: &CompiledSchema,
     plan: &LogicalPlan,
@@ -15,15 +14,8 @@ pub fn materialize_query_answer<F>(
 where
     F: FnMut(EntityKey) -> Result<Option<String>>,
 {
-    let mut key_cache: rustc_hash::FxHashMap<EntityKey, String> = rustc_hash::FxHashMap::default();
-    let mut lookup = |k: EntityKey| -> Result<String> {
-        if let Some(s) = key_cache.get(&k) {
-            return Ok(s.clone());
-        }
-        let ext = resolve_key(k)?.unwrap_or_else(|| format!("__deleted:{}", k.0));
-        key_cache.insert(k, ext.clone());
-        Ok(ext)
-    };
+    let mut lookup =
+        |k: EntityKey| -> Result<String> { Ok(resolve_key(k)?.unwrap_or_else(|| format!("__deleted:{}", k.0))) };
 
     let body = match result {
         QueryResult::Ids(keys) => {
@@ -130,15 +122,8 @@ pub fn materialize_query_answer_canonical<F>(
 where
     F: FnMut(EntityKey) -> Result<Option<String>>,
 {
-    let mut key_cache: rustc_hash::FxHashMap<EntityKey, String> = rustc_hash::FxHashMap::default();
-    let mut lookup = |k: EntityKey| -> Result<String> {
-        if let Some(s) = key_cache.get(&k) {
-            return Ok(s.clone());
-        }
-        let ext = resolve_key(k)?.unwrap_or_else(|| format!("__deleted:{}", k.0));
-        key_cache.insert(k, ext.clone());
-        Ok(ext)
-    };
+    let mut lookup =
+        |k: EntityKey| -> Result<String> { Ok(resolve_key(k)?.unwrap_or_else(|| format!("__deleted:{}", k.0))) };
 
     let body = match result {
         QueryResult::Ids(keys) => {

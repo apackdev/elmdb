@@ -9,10 +9,34 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
     /// Atomically increments named transactional counter `name` by 1 iff the resulting value is
     /// `<= max_value` (never mutating or committing storage if the bound would be exceeded).
     pub fn next_counter_bounded(&self, name: &str, max_value: u64) -> Result<u64> {
-        let mut txn = self.begin_write_txn()?;
+        Ok(self.next_counter_bounded_with_summary(name, max_value)?.0)
+    }
+
+    /// Like [`Self::next_counter_bounded`], also returning the pinned `(CompiledSchema, CommitDeltaSummary)`
+    /// so `Database::next_counter_bounded` keeps `LiveQueryHub`'s commit sequence chain contiguous.
+    pub fn next_counter_bounded_with_summary(
+        &self,
+        name: &str,
+        max_value: u64,
+    ) -> Result<(u64, Arc<CompiledSchema>, CommitDeltaSummary)> {
+        let (mut txn, schema) = self.begin_write_with_fresh_schema()?;
+        let prev_seq = read_commit_seq(&*txn, &self.dbs)?;
+        let maint_seq = read_maint_seq(&*txn, &self.dbs)?;
         let next = next_counter_bounded_in_txn(&mut *txn, &self.dbs, name, max_value)?;
+        let seq = self.next_commit_seq(&*txn)?;
+        txn.put(self.dbs.meta, META_COMMIT_SEQ_KEY, &seq.to_le_bytes())?;
         txn.commit()?;
-        Ok(next)
+        let summary = CommitDeltaSummary {
+            seq,
+            prev_seq,
+            maint_seq,
+            schema_epoch: schema.epoch,
+            touched_types: TypeMask::empty(),
+            touched_rel_kinds: Vec::new(),
+            entity_deltas: Vec::new(),
+            edge_deltas: Vec::new(),
+        };
+        Ok((next, schema, summary))
     }
 
     /// Reads the current value of named counter `name` (`0` if never incremented).
@@ -22,10 +46,35 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
 
     /// Sets named transactional counter `name` to `value`.
     pub fn set_counter(&self, name: &str, value: u64) -> Result<()> {
-        let mut txn = self.begin_write_txn()?;
-        set_counter_in_txn(&mut *txn, &self.dbs, name, value)?;
-        txn.commit()?;
+        let _ = self.set_counter_with_summary(name, value)?;
         Ok(())
+    }
+
+    /// Like [`Self::set_counter`], also returning `(CompiledSchema, CommitDeltaSummary)` so
+    /// `Database::set_counter` keeps `LiveQueryHub`'s commit sequence chain contiguous.
+    pub fn set_counter_with_summary(
+        &self,
+        name: &str,
+        value: u64,
+    ) -> Result<(Arc<CompiledSchema>, CommitDeltaSummary)> {
+        let (mut txn, schema) = self.begin_write_with_fresh_schema()?;
+        let prev_seq = read_commit_seq(&*txn, &self.dbs)?;
+        let maint_seq = read_maint_seq(&*txn, &self.dbs)?;
+        set_counter_in_txn(&mut *txn, &self.dbs, name, value)?;
+        let seq = self.next_commit_seq(&*txn)?;
+        txn.put(self.dbs.meta, META_COMMIT_SEQ_KEY, &seq.to_le_bytes())?;
+        txn.commit()?;
+        let summary = CommitDeltaSummary {
+            seq,
+            prev_seq,
+            maint_seq,
+            schema_epoch: schema.epoch,
+            touched_types: TypeMask::empty(),
+            touched_rel_kinds: Vec::new(),
+            entity_deltas: Vec::new(),
+            edge_deltas: Vec::new(),
+        };
+        Ok((schema, summary))
     }
 
     /// Lists all named counters (for lossless `dump()`).

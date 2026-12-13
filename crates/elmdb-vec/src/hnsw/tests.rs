@@ -1912,3 +1912,276 @@ fn set_entity_embeddings_batch_by_ext_id_commits_atomically_and_rolls_back_on_er
         .unwrap();
     assert!(mismatches.is_empty(), "check_index must be clean after batch embeddings: {mismatches:?}");
 }
+
+#[test]
+fn m1_vector_check_index_reports_corrupt_key_len_without_early_break_and_flags_orphan_rows() {
+    use elmdb_engine::{RawField, RawFieldKind, RawIndex, RawIndexKind, RawSchema, RawType};
+    use elmdb_wire::{CanonicalValue, WireOp};
+
+    let store = SimKvStore::new(SimKvConfig::default());
+    let eng = Engine::open(store, elmdb_sim::SimClock::new(1_000)).unwrap();
+    eng.set_schema(&RawSchema {
+        types: BTreeMap::from([
+            (
+                "Doc".into(),
+                RawType {
+                    fields: BTreeMap::from([(
+                        "title".into(),
+                        RawField { kind: RawFieldKind::String, optional: false, nullable: false },
+                    )]),
+                    indexes: BTreeMap::from([(
+                        "emb".into(),
+                        RawIndex {
+                            kind: RawIndexKind::Vector {
+                                fields: vec!["title".into()],
+                                dims: 4,
+                                quantization: "f32".into(),
+                            },
+                        },
+                    )]),
+                    ..Default::default()
+                },
+            ),
+            (
+                "Other".into(),
+                RawType {
+                    fields: BTreeMap::from([(
+                        "v".into(),
+                        RawField { kind: RawFieldKind::String, optional: false, nullable: false },
+                    )]),
+                    ..Default::default()
+                },
+            ),
+        ]),
+        relations: BTreeMap::new(),
+    })
+    .unwrap();
+    eng.execute_batch(&[
+        WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some("d1".into()),
+            fields: vec![("title".into(), CanonicalValue::String("one".into()))],
+        },
+        WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some("d_trashed".into()),
+            fields: vec![("title".into(), CanonicalValue::String("trashed-doc".into()))],
+        },
+        WireOp::Create {
+            type_name: "Other".into(),
+            external_id: Some("o1".into()),
+            fields: vec![("v".into(), CanonicalValue::String("wrong-type".into()))],
+        },
+    ])
+    .unwrap();
+    // Trash `d_trashed` and restore its retained primary embeddings via
+    // `restore_loaded_embeddings_batch_by_ext_id` (exercising empty + 2-chunk live + 2-chunk trashed
+    // + shrinking trashed chunk overwrite + `touched` + `pending_nodes` in `--lib`):
+    assert_eq!(restore_loaded_embeddings_batch_by_ext_id(&eng, &[]).unwrap().0, Vec::<IndexId>::new());
+    eng.execute_batch(&[WireOp::Trash { target: elmdb_wire::EntityTarget::ExternalId("d_trashed".into()) }]).unwrap();
+    let idx_id = eng.schema().indexes[0].id;
+    let d1_ek = eng.get_row("d1").unwrap().unwrap().key;
+    let trashed_ek = eng.get_row("d_trashed").unwrap().unwrap().key;
+
+    let (touched, _) = restore_loaded_embeddings_batch_by_ext_id(
+        &eng,
+        &[
+            ("emb", "d1", &[vec![0.0, 1.0, 0.0, 0.0], vec![0.0, 0.0, 1.0, 0.0]]),
+            ("emb", "d_trashed", &[vec![1.0, 0.0, 0.0, 0.0], vec![0.0, 0.0, 0.0, 1.0]]),
+        ],
+    )
+    .unwrap();
+    assert_eq!(touched, vec![idx_id]);
+    assert_eq!(stats(&eng, idx_id).unwrap().pending_count, 2, "only live d1's 2 chunks may enter TAG_PENDING");
+    let embs_2 = eng.with_read_pinned(|ro, _| read_entity_embeddings(ro, &eng.dbs(), idx_id, trashed_ek, 4)).unwrap();
+    assert_eq!(embs_2, vec![vec![1.0, 0.0, 0.0, 0.0], vec![0.0, 0.0, 0.0, 1.0]]);
+
+    // Overwriting trashed `d_trashed` with 1 chunk must purge trailing chunk 1!
+    let (touched2, _) =
+        restore_loaded_embeddings_batch_by_ext_id(&eng, &[("emb", "d_trashed", &[vec![1.0, 0.0, 0.0, 0.0]])]).unwrap();
+    assert_eq!(touched2, vec![idx_id]);
+    let (d1_embs, trashed_embs) = eng
+        .with_read_pinned(|ro, _| {
+            Ok((
+                read_entity_embeddings(ro, &eng.dbs(), idx_id, d1_ek, 4)?,
+                read_entity_embeddings(ro, &eng.dbs(), idx_id, trashed_ek, 4)?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(d1_embs, vec![vec![0.0, 1.0, 0.0, 0.0], vec![0.0, 0.0, 1.0, 0.0]]);
+    assert_eq!(trashed_embs, vec![vec![1.0, 0.0, 0.0, 0.0]]);
+
+    // Also verify `HnswMeta::next_vec_gen` overflow (`u64::MAX`) returns `StorageFull` on trashed restore:
+    eng.run_maintenance_write(|txn, sc, _| {
+        let db = txn.open_subdb(&sc.indexes[0].tree_name(), DbFlags::DEFAULT)?;
+        let mut meta = load_meta_or_init(txn, db, &sc.indexes[0])?;
+        let saved = meta.next_vec_gen;
+        meta.next_vec_gen = u64::MAX;
+        txn.put(db, &[TAG_META], &meta.encode())?;
+        Ok(saved)
+    })
+    .unwrap();
+    assert_eq!(
+        restore_loaded_embeddings_batch_by_ext_id(&eng, &[("emb", "d_trashed", &[vec![1.0, 0.0, 0.0, 0.0]])])
+            .unwrap_err()
+            .code,
+        ErrorCode::StorageFull
+    );
+    eng.run_maintenance_write(|txn, sc, _| {
+        let db = txn.open_subdb(&sc.indexes[0].tree_name(), DbFlags::DEFAULT)?;
+        let mut meta = load_meta_or_init(txn, db, &sc.indexes[0])?;
+        meta.next_vec_gen = 10;
+        txn.put(db, &[TAG_META], &meta.encode())?;
+        Ok(())
+    })
+    .unwrap();
+
+    let vproj = VectorProjection;
+    let clean_with_trashed = eng
+        .with_read_pinned(|ro, sc| {
+            let db = ro.open_subdb_existing(&sc.indexes[0].tree_name(), DbFlags::DEFAULT)?;
+            <VectorProjection as ExternalProjection<SimKvStore>>::check_index(
+                &vproj,
+                ro,
+                sc,
+                &eng.dbs(),
+                &sc.indexes[0],
+                db,
+            )
+        })
+        .unwrap();
+    assert!(
+        clean_with_trashed.is_empty(),
+        "trashed entity with retained primary embedding must not produce false orphan mismatches: {clean_with_trashed:?}"
+    );
+
+    let other_ek = eng.get_row("o1").unwrap().unwrap().key;
+    let prefix = idx_id.0.to_be_bytes();
+
+    // Inject into `dbs.embeddings` under `idx_id`:
+    // 1. A short 8-byte corrupt key (`[prefix, 0, 0, 0, 0]`) sorting strictly BEFORE all 16-byte keys!
+    // 2. An orphan 16-byte key pointing to wrong-type entity `other_ek`.
+    // 3. An orphan 16-byte key pointing to non-existent `EntityKey(99_999)`.
+    let valid_payload = encode_primary_emb(1, &[1.0, 0.0, 0.0, 0.0]);
+    eng.run_maintenance_write(|txn, _sc, dbs| {
+        let mut short_key = Vec::from(prefix);
+        short_key.extend_from_slice(&[0, 0, 0, 0]);
+        txn.put(dbs.embeddings, &short_key, &valid_payload)?;
+        txn.put(dbs.embeddings, &primary_emb_key(idx_id, other_ek, 0), &valid_payload)?;
+        txn.put(dbs.embeddings, &primary_emb_key(idx_id, EntityKey(99_999), 0), &valid_payload)?;
+        Ok(())
+    })
+    .unwrap();
+
+    let mismatches = eng
+        .with_read_pinned(|ro, sc| {
+            let db = ro.open_subdb_existing(&sc.indexes[0].tree_name(), DbFlags::DEFAULT)?;
+            <VectorProjection as ExternalProjection<SimKvStore>>::check_index(
+                &vproj,
+                ro,
+                sc,
+                &eng.dbs(),
+                &sc.indexes[0],
+                db,
+            )
+        })
+        .unwrap();
+    assert!(
+        mismatches.iter().any(|m| m.detail.contains("corrupt primary embedding key len")),
+        "must report corrupt key len: {mismatches:?}"
+    );
+    assert!(
+        mismatches.iter().any(|m| m.detail.contains("missing entity")),
+        "must continue past short key and report missing-entity orphan: {mismatches:?}"
+    );
+    assert!(
+        mismatches.iter().any(|m| m.detail.contains("entity type")),
+        "must report wrong-type entity orphan: {mismatches:?}"
+    );
+
+    // Also verify `db == None` branch reports corrupt key length and orphan embeddings without breaking early.
+    let mismatches_no_db = eng
+        .with_read_pinned(|ro, sc| {
+            <VectorProjection as ExternalProjection<SimKvStore>>::check_index(
+                &vproj,
+                ro,
+                sc,
+                &eng.dbs(),
+                &sc.indexes[0],
+                None,
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        mismatches_no_db.iter().filter(|m| m.detail.contains("vector sub-DB missing")).count(),
+        1,
+        "db == None must emit 'vector sub-DB missing' exactly once even with 2 live chunks: {mismatches_no_db:?}"
+    );
+    assert!(mismatches_no_db.iter().any(|m| m.detail.contains("corrupt primary embedding key len")));
+    assert!(mismatches_no_db.iter().any(|m| m.detail.contains("missing entity")));
+    assert!(mismatches_no_db.iter().any(|m| m.detail.contains("wrong entity type")));
+
+    // Verify `rebuild_index` cleans up short corrupt keys and orphan embeddings without breaking early!
+    eng.run_maintenance_write(|txn, sc, dbs| {
+        let db = txn.open_subdb(&sc.indexes[0].tree_name(), DbFlags::DEFAULT)?;
+        <VectorProjection as ExternalProjection<SimKvStore>>::rebuild_index(&vproj, txn, sc, dbs, &sc.indexes[0], db)
+    })
+    .unwrap();
+    let clean_after_rebuild = eng
+        .with_read_pinned(|ro, sc| {
+            let db = ro.open_subdb_existing(&sc.indexes[0].tree_name(), DbFlags::DEFAULT)?;
+            <VectorProjection as ExternalProjection<SimKvStore>>::check_index(
+                &vproj,
+                ro,
+                sc,
+                &eng.dbs(),
+                &sc.indexes[0],
+                db,
+            )
+        })
+        .unwrap();
+    assert!(
+        clean_after_rebuild.is_empty(),
+        "rebuild_index must purge short corrupt & orphan keys: {clean_after_rebuild:?}"
+    );
+    assert_eq!(stats(&eng, idx_id).unwrap().live_nodes, 2, "rebuild_index must index d1's 2 chunks past short key");
+
+    // Inject 18 corrupt short keys so both `Some(db)` and `None` branches hit `MAX_MISMATCHES` (`16`)
+    // and stop at exactly 16 mismatches (killing `mismatches.len() == MAX_MISMATCHES` `== -> !=`!).
+    eng.run_maintenance_write(|txn, _sc, dbs| {
+        for b in 1u8..=18 {
+            let mut sk = Vec::from(prefix);
+            sk.extend_from_slice(&[0, 0, 0, 0, b]);
+            txn.put(dbs.embeddings, &sk, &valid_payload)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let capped_some = eng
+        .with_read_pinned(|ro, sc| {
+            let db = ro.open_subdb_existing(&sc.indexes[0].tree_name(), DbFlags::DEFAULT)?;
+            <VectorProjection as ExternalProjection<SimKvStore>>::check_index(
+                &vproj,
+                ro,
+                sc,
+                &eng.dbs(),
+                &sc.indexes[0],
+                db,
+            )
+        })
+        .unwrap();
+    assert_eq!(capped_some.len(), 16);
+    let capped_none = eng
+        .with_read_pinned(|ro, sc| {
+            <VectorProjection as ExternalProjection<SimKvStore>>::check_index(
+                &vproj,
+                ro,
+                sc,
+                &eng.dbs(),
+                &sc.indexes[0],
+                None,
+            )
+        })
+        .unwrap();
+    assert_eq!(capped_none.len(), 16);
+}

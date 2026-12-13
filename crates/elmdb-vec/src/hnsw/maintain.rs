@@ -249,6 +249,59 @@ pub fn set_entity_embeddings_batch_by_ext_id<S: KvStore, C: Clock>(
     })
 }
 
+/// Restores primary embeddings during `dump::load` for both live entities (enqueuing `TAG_LIVE_MAP`
+/// and `TAG_PENDING`) and trashed entities (writing `dbs.embeddings` directly without `TAG_LIVE_MAP`
+/// or `TAG_PENDING` so `Restore` can re-enqueue them later without needing a staging `WireOp::Trash`).
+pub fn restore_loaded_embeddings_batch_by_ext_id<S: KvStore, C: Clock>(
+    engine: &Engine<S, C>,
+    entries: &[(&str, &str, &[Vec<f32>])],
+) -> Result<(Vec<IndexId>, MaintReceipt)> {
+    engine.run_maintenance_write(|txn, schema, dbs| {
+        let mut metas: BTreeMap<IndexId, (SubDbHandle, HnswMeta)> = BTreeMap::new();
+        for &(index_name, ext_id, chunks) in entries {
+            let entity = elmdb_engine::lookup_ext_id_in_txn(txn, dbs, ext_id)?
+                .ok_or_else(|| ElmdbError::new(ErrorCode::EntityNotFound, format!("entity '{ext_id}' not found")))?;
+            let row = read_packed_row(txn, dbs, entity)?
+                .ok_or_else(|| ElmdbError::new(ErrorCode::EntityNotFound, format!("entity '{ext_id}' not found")))?;
+            let (def, dims) = resolve_vector_index_for_entity(schema, row.header.type_id, ext_id, index_name)?;
+            for c in chunks {
+                validate_vector(c, dims)?;
+            }
+            let (db, meta) = match metas.entry(def.id) {
+                std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
+                std::collections::btree_map::Entry::Vacant(v) => {
+                    let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
+                    let meta = load_meta_or_init(txn, db, def)?;
+                    v.insert((db, meta))
+                }
+            };
+            if row.header.is_trashed() {
+                purge_primary_embeddings_for_entity(txn, dbs, def.id, entity)?;
+                for (chunk_idx, vec) in chunks.iter().enumerate() {
+                    let chunk = chunk_idx as u32;
+                    let vec_gen = meta.next_vec_gen;
+                    meta.next_vec_gen = meta.next_vec_gen.checked_add(1).ok_or_else(|| {
+                        ElmdbError::new(ErrorCode::StorageFull, "vector generation counter exhausted")
+                    })?;
+                    txn.put(
+                        dbs.embeddings,
+                        &primary_emb_key(def.id, entity, chunk),
+                        &encode_primary_emb(vec_gen, vec),
+                    )?;
+                }
+            } else {
+                upsert_entity_chunks_with_meta(txn, dbs, def.id, *db, entity, chunks, meta)?;
+            }
+        }
+        let mut touched = Vec::with_capacity(metas.len());
+        for (index_id, (db, meta)) in metas {
+            txn.put(db, &[TAG_META], &meta.encode())?;
+            touched.push(index_id);
+        }
+        Ok(touched)
+    })
+}
+
 /// Removes all embeddings for `entity` in `index_id` cleanly (both primary and derived).
 pub fn delete_entity_embeddings<S: KvStore, C: Clock>(
     engine: &Engine<S, C>,
@@ -332,27 +385,37 @@ pub(super) fn remove_all_chunks_for_entity<W: KvMut>(
     }
     if delete_primary {
         // Also purge any primary embeddings preserved while entity was trashed!
-        let mut prefix = [0u8; 12];
-        prefix[0..4].copy_from_slice(&def.id.0.to_be_bytes());
-        prefix[4..12].copy_from_slice(&entity.to_be_bytes());
-        let mut to_del = Vec::new();
-        {
-            let mut cur = txn.cursor(dbs.embeddings)?;
-            let mut step = cur.seek_ge(&prefix)?;
-            while let Some((k, _)) = step {
-                if k.len() != 16 || !k.starts_with(&prefix) {
-                    break;
-                }
-                to_del.push(k.to_vec());
-                step = cur.next()?;
-            }
-        }
-        for k in to_del {
-            txn.del(dbs.embeddings, &k)?;
-        }
+        purge_primary_embeddings_for_entity(txn, dbs, def.id, entity)?;
     }
     if touched {
         txn.put(db, &[TAG_META], &meta.encode())?;
+    }
+    Ok(())
+}
+
+fn purge_primary_embeddings_for_entity<W: KvMut>(
+    txn: &mut W,
+    dbs: &SystemDbs,
+    index_id: IndexId,
+    entity: EntityKey,
+) -> Result<()> {
+    let mut prefix = [0u8; 12];
+    prefix[0..4].copy_from_slice(&index_id.0.to_be_bytes());
+    prefix[4..12].copy_from_slice(&entity.to_be_bytes());
+    let mut to_del = Vec::new();
+    {
+        let mut cur = txn.cursor(dbs.embeddings)?;
+        let mut step = cur.seek_ge(&prefix)?;
+        while let Some((k, _)) = step {
+            if !k.starts_with(&prefix) {
+                break;
+            }
+            to_del.push(k.to_vec());
+            step = cur.next()?;
+        }
+    }
+    for k in to_del {
+        txn.del(dbs.embeddings, &k)?;
     }
     Ok(())
 }

@@ -158,13 +158,15 @@ impl<'a, 's> ReadView<'a, 's> {
 
     /// Reads bounded entity deltas from `TREE_FEED` pinned strictly to this snapshot's `read_seq`.
     pub fn changed_since(&self, types: &[&str], position: &ChangedPosition, limit: usize) -> Result<ChangedEntities> {
+        let type_ids: Vec<u16> =
+            types.iter().filter_map(|name| self.schema.type_by_name_any(name).map(|td| td.id.0)).collect();
         let upper = u64_to_seq(self.read_seq());
         match self.txn {
             ReadViewTxn::Direct(ro) => {
-                ro.changed_since(types, position, upper, limit).map_err(|e| ElmdbError::from(StorageError::from(e)))
+                ro.changed_since(&type_ids, position, upper, limit).map_err(|e| ElmdbError::from(StorageError::from(e)))
             }
             ReadViewTxn::Active(tx) => tx
-                .changed_since_in_tx(types, position, upper, limit)
+                .changed_since_in_tx(&type_ids, position, upper, limit)
                 .map_err(|e| ElmdbError::from(StorageError::from(e))),
         }
     }

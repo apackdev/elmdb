@@ -115,14 +115,37 @@ where
     }
 }
 
+fn kind_forbids_dangling_ref(kind: &FieldKind) -> bool {
+    match kind {
+        FieldKind::Ref { on_delete, .. } => *on_delete != OnDeletePolicy::AllowDangling,
+        FieldKind::List(inner) => kind_forbids_dangling_ref(inner),
+        _ => false,
+    }
+}
+
+fn value_contains_dangling_ref(val: &CanonicalValue) -> bool {
+    match val {
+        CanonicalValue::DanglingRef(_) => true,
+        CanonicalValue::Array(items) => items.iter().any(value_contains_dangling_ref),
+        _ => false,
+    }
+}
+
 pub(super) fn validate_and_resolve_loaded_field<R: KvRead>(
     txn: &R,
     dbs: &SystemDbs,
     kind: &FieldKind,
     val: &CanonicalValue,
     path: &str,
+    allow_dangling: bool,
 ) -> Result<CanonicalValue> {
-    validate_field_kind_with_resolver(kind, val, path, true, &mut |to, ext_id| {
+    if !allow_dangling && value_contains_dangling_ref(val) {
+        return Err(ElmdbError::new(
+            ErrorCode::ValidationFailed,
+            format!("field '{path}' does not permit dangling references"),
+        ));
+    }
+    validate_field_kind_with_resolver(kind, val, path, allow_dangling, &mut |to, ext_id| {
         let target_key = lookup_ext_id_in_txn(txn, dbs, ext_id)?.ok_or_else(|| {
             ElmdbError::new(ErrorCode::EntityNotFound, format!("loaded ref target '{ext_id}' not found"))
         })?;
@@ -153,13 +176,89 @@ pub fn read_sequence_hwms_in_txn<R: KvRead>(txn: &R, dbs: &SystemDbs) -> Result<
     Ok((entity_hwm, rel_hwm))
 }
 
+/// Reads all non-zero per-type `SEQ_AUTO_ID_PREFIX` high-water marks keyed by `TypeDef.name`.
+pub fn read_auto_id_hwms_in_txn<R: KvRead>(
+    txn: &R,
+    schema: &CompiledSchema,
+    dbs: &SystemDbs,
+) -> Result<BTreeMap<String, u64>> {
+    let mut out = BTreeMap::new();
+    let mut cur = txn.cursor(dbs.sequences)?;
+    let mut step = cur.seek_ge(&[SEQ_AUTO_ID_PREFIX])?;
+    while let Some((k, v)) = step {
+        if k.first() != Some(&SEQ_AUTO_ID_PREFIX) {
+            break;
+        }
+        if k.len() == 3 {
+            let tid = TypeId(u16::from_be_bytes([k[1], k[2]]));
+            let hwm = decode_u64_le(&v, "SEQ_AUTO_ID")?;
+            if let Some(td) = schema.type_by_id(tid) {
+                out.insert(td.name.clone(), hwm);
+            }
+        }
+        step = cur.next()?;
+    }
+    Ok(out)
+}
+
 impl<S: KvStore, C: Clock> Engine<S, C> {
+    /// Atomically installs an already-compiled `CompiledSchema` on a fresh staging database
+    /// during `dump::load`, pre-opening active index trees and initializing empty projections.
+    pub fn install_loaded_schema(&self, compiled: CompiledSchema, diff: &SchemaDiff) -> Result<()> {
+        let (mut txn, _) = self.begin_write_with_fresh_schema()?;
+        for def in &compiled.indexes {
+            let _ = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
+        }
+        self.projections.on_schema_change(&mut *txn, &compiled, &self.dbs, diff)?;
+        let seq = self.next_commit_seq(&*txn)?;
+        persist_schema(&mut *txn, &self.dbs, &compiled, seq)?;
+        txn.commit()?;
+        self.publish_schema_monotonic(Arc::new(compiled));
+        Ok(())
+    }
+
+    /// Restores persisted per-type `SEQ_AUTO_ID_PREFIX` high-water marks during `dump::load`.
+    pub fn restore_loaded_auto_id_hwms(&self, hwms: &BTreeMap<String, u64>) -> Result<()> {
+        if hwms.is_empty() {
+            return Ok(());
+        }
+        let (_, _) = self.run_maintenance_write(|txn, schema, dbs| {
+            for (type_name, &hwm) in hwms {
+                let tdef = schema.type_by_name_any(type_name).ok_or_else(|| {
+                    ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{type_name}' in autoIdHwms"))
+                })?;
+                let mut seq_key = [0u8; 3];
+                seq_key[0] = SEQ_AUTO_ID_PREFIX;
+                seq_key[1..3].copy_from_slice(&tdef.id.0.to_be_bytes());
+                let cur = match txn.get(dbs.sequences, &seq_key)? {
+                    Some(bytes) => decode_u64_le(&bytes, "SEQ_AUTO_ID")?,
+                    None => 0,
+                };
+                let final_hwm = cur.max(hwm);
+                txn.put(dbs.sequences, &seq_key, &final_hwm.to_le_bytes())?;
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     /// Restores primary entities with their exact `EntityKey`s, `SEQ_ENTITY_KEY` high-water mark,
     /// `ext_id`, `type_list`, live `EntityRef`s, preserved `DanglingRef`s (never re-bound to reused IDs),
     /// `ref_in`, `extra`, trashed flags, and timestamps.
     ///
     /// Used exclusively by `dump::load` (which subsequently runs `db.rebuild(None)`).
     pub fn restore_loaded_entities(&self, entities: &[LoadedEntitySpec], next_entity_key_hwm: u64) -> Result<()> {
+        self.restore_loaded_entities_with_options(entities, next_entity_key_hwm, false)
+    }
+
+    /// Like [`Self::restore_loaded_entities`], optionally enforcing `!fdef.archived && !fdef.optional`
+    /// required-field presence across both active and archived types (`enforce_required = true` in `dump::load`).
+    pub fn restore_loaded_entities_with_options(
+        &self,
+        entities: &[LoadedEntitySpec],
+        next_entity_key_hwm: u64,
+        enforce_required: bool,
+    ) -> Result<()> {
         for e in entities {
             validate_external_id(&e.id)?;
             if e.key.0 == 0 {
@@ -249,6 +348,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                                 format!("unknown field '{fname}' on type '{}'", e.type_name),
                             )
                         })?;
+                    let allow_dangling = tdef.archived || fdef.archived || !kind_forbids_dangling_ref(&fdef.kind);
                     let resolved = if matches!(raw_val, CanonicalValue::Null) {
                         if !fdef.nullable {
                             return Err(ElmdbError::new(
@@ -258,7 +358,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                         }
                         CanonicalValue::Null
                     } else {
-                        validate_and_resolve_loaded_field(txn, dbs, &fdef.kind, raw_val, fname)?
+                        validate_and_resolve_loaded_field(txn, dbs, &fdef.kind, raw_val, fname, allow_dangling)?
                     };
                     let mut refs = FxHashSet::default();
                     collect_entity_refs(&resolved, fdef.id, &mut refs);
@@ -266,6 +366,19 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                         txn.put(dbs.adj, &ref_in_key(target_key, e.key, fid), &[])?;
                     }
                     declared.insert(fdef.id, resolved);
+                }
+                if enforce_required {
+                    for fdef in tdef.fields() {
+                        if !fdef.archived && !fdef.optional && !declared.contains_key(&fdef.id) {
+                            return Err(ElmdbError::new(
+                                ErrorCode::ValidationFailed,
+                                format!(
+                                    "missing required field '{}.{}' on loaded entity '{}'",
+                                    e.type_name, fdef.name, e.id
+                                ),
+                            ));
+                        }
+                    }
                 }
                 let mut row = PackedRow {
                     header: RowHeader::new(
@@ -497,7 +610,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                 let resolved = if matches!(raw_val, CanonicalValue::Null) {
                     CanonicalValue::Null
                 } else {
-                    validate_and_resolve_loaded_field(&*txn, &self.dbs, &fdef.kind, raw_val, fname)?
+                    validate_and_resolve_loaded_field(&*txn, &self.dbs, &fdef.kind, raw_val, fname, true)?
                 };
                 let mut refs = FxHashSet::default();
                 collect_entity_refs(&resolved, fdef.id, &mut refs);

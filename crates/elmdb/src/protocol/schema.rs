@@ -336,7 +336,7 @@ pub fn compiled_to_protocol_schema(schema: &CompiledSchema, include_archived: bo
             fields.insert(
                 fd.name.clone(),
                 FieldDefinition {
-                    kind: field_kind_to_spec(schema, &fd.kind),
+                    kind: field_kind_to_spec(schema, &fd.kind, include_archived),
                     optional: fd.optional,
                     nullable: fd.nullable,
                 },
@@ -409,10 +409,12 @@ pub fn compiled_to_protocol_schema(schema: &CompiledSchema, include_archived: bo
             .endpoints
             .iter()
             .filter_map(|(s, t)| {
-                Some(RelationEndpoint {
-                    source: schema.type_by_id(*s)?.name.clone(),
-                    target: schema.type_by_id(*t)?.name.clone(),
-                })
+                let src_td = schema.type_by_id(*s)?;
+                let dst_td = schema.type_by_id(*t)?;
+                if !include_archived && (src_td.archived || dst_td.archived) {
+                    return None;
+                }
+                Some(RelationEndpoint { source: src_td.name.clone(), target: dst_td.name.clone() })
             })
             .collect();
         let cardinality = match rd.cardinality {
@@ -436,7 +438,7 @@ pub fn compiled_to_protocol_schema(schema: &CompiledSchema, include_archived: bo
     Schema { dollar_schema: Some(SCHEMA_LANGUAGE.to_owned()), types, relations }
 }
 
-pub(crate) fn field_kind_to_spec(schema: &CompiledSchema, kind: &FieldKind) -> FieldSpec {
+pub(crate) fn field_kind_to_spec(schema: &CompiledSchema, kind: &FieldKind, include_archived: bool) -> FieldSpec {
     match kind {
         FieldKind::String => FieldSpec::String,
         FieldKind::Number => FieldSpec::Number,
@@ -447,10 +449,15 @@ pub(crate) fn field_kind_to_spec(schema: &CompiledSchema, kind: &FieldKind) -> F
         FieldKind::Timestamp => FieldSpec::Timestamp,
         FieldKind::Enum(values) => FieldSpec::Enum { values: values.clone() },
         FieldKind::Ref { to, on_delete } => FieldSpec::Ref {
-            to: to.iter().filter_map(|tid| schema.type_by_id(*tid).map(|t| t.name.clone())).collect(),
+            to: to
+                .iter()
+                .filter_map(|tid| {
+                    schema.type_by_id(*tid).filter(|t| include_archived || !t.archived).map(|t| t.name.clone())
+                })
+                .collect(),
             on_delete: (*on_delete).into(),
         },
-        FieldKind::List(of) => FieldSpec::List { of: Box::new(field_kind_to_spec(schema, of)) },
+        FieldKind::List(of) => FieldSpec::List { of: Box::new(field_kind_to_spec(schema, of, include_archived)) },
         FieldKind::Object => FieldSpec::Object,
         FieldKind::Any => FieldSpec::Any,
     }

@@ -33,6 +33,7 @@ impl Database {
                 entry.last_seq = Seq::NONE;
             }
         }
+        self.registry.clear_all_build_failures();
         // Transfer hooks LAST so any fallible step above cannot strip `old_engine`'s hooks on error.
         new_engine.take_hooks_from(old_engine);
         Ok((new_engine, commit_seq, maint_seq, schema_epoch))

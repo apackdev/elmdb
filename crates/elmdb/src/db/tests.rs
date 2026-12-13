@@ -2155,3 +2155,61 @@ fn set_embeddings_batch_notifies_watches_and_enforces_scope_guards() {
     assert!(db.check(None).unwrap().is_clean());
     db.close().unwrap();
 }
+
+#[test]
+fn replace_with_and_clear_reset_projection_build_failure_counters() {
+    use elmdb_storage::{DbFlags, KvMut, KvStore};
+
+    let make_building_corrupt_db = |path: &std::path::Path| {
+        let d = Database::open(path, OpenOptions::default()).unwrap();
+        let s1: Schema = serde_json::from_value(serde_json::json!({
+            "types": { "Doc": { "fields": { "title": { "type": "string" } } } }
+        }))
+        .unwrap();
+        d.set_schema(&s1).unwrap();
+        d.execute_batch(&[WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some("d1".into()),
+            fields: vec![("title".into(), CanonicalValue::String("ok".into()))],
+        }])
+        .unwrap();
+        // Add deferred index (`BuildPolicy::DeferredWatermark` default -> `BuildState::Building`).
+        let s2: Schema = serde_json::from_value(serde_json::json!({
+            "types": {
+                "Doc": {
+                    "fields": { "title": { "type": "string" } },
+                    "indexes": { "by_title": { "kind": "value", "fields": ["title"] } }
+                }
+            }
+        }))
+        .unwrap();
+        d.set_schema(&s2).unwrap();
+        // Corrupt `EntityKey(1)` in `entities` so `drive_background_work` hits non-deterministic `ErrorCode::Corrupted`.
+        let mut w = d.store.begin_write().unwrap();
+        let ent_db = w.open_subdb("entities", DbFlags::INTEGER_KEY).unwrap();
+        w.put(ent_db, &1u64.to_ne_bytes(), b"bad").unwrap();
+        w.commit().unwrap();
+        d
+    };
+
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let db_a = make_building_corrupt_db(dir_a.path());
+    let db_b = make_building_corrupt_db(dir_b.path());
+    db_b.close().unwrap();
+
+    // Two strikes on `db_a` (`IndexId(1)` at `built_up_to = EntityKey(0)`): both return `Err(Corrupted)`.
+    assert_eq!(db_a.drive_background_work(10).unwrap_err().code, ErrorCode::Corrupted);
+    assert_eq!(db_a.drive_background_work(10).unwrap_err().code, ErrorCode::Corrupted);
+
+    // Replace `db_a` with `dir_b` (which ALSO has `IndexId(1)` at `built_up_to = EntityKey(0)`):
+    // `rebuild_engine_after_replacement` MUST clear `build_failures` so strike 1 on the replaced DB
+    // returns `Err(Corrupted)` rather than prematurely degrading on stale strike 3!
+    db_a.replace_with(dir_b.path()).unwrap();
+    assert_eq!(
+        db_a.drive_background_work(10).unwrap_err().code,
+        ErrorCode::Corrupted,
+        "replace_with must reset non-deterministic build failure strikes"
+    );
+    db_a.close().unwrap();
+}

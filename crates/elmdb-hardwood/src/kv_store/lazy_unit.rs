@@ -412,8 +412,7 @@ pub(super) fn run_lazy_unit_loop(
                     reply.send(state.overlay.resolve_arc_with_registry(registry, db).map(|(_, f)| f.integer_key));
                 }
             }
-            WriteCmd::ChangedSince { types, position, upper_seq, limit, reply } => {
-                let refs: Vec<&str> = types.iter().map(String::as_str).collect();
+            WriteCmd::ChangedSince { type_ids, position, upper_seq, limit, reply } => {
                 if let Some(ref p) = state.poison {
                     reply.send(Err(p.to_hardwood_error()));
                     continue;
@@ -423,7 +422,7 @@ pub(super) fn run_lazy_unit_loop(
                     continue;
                 };
                 let res = match u.read(|snap| {
-                    changed_since_snap(snap, &refs, &position, upper_seq, limit, trimmed_through)
+                    changed_since_snap(snap, &type_ids, &position, upper_seq, limit, trimmed_through)
                         .map_err(LazyDoorErr::Inner)
                 }) {
                     Ok(page) => Ok(page),

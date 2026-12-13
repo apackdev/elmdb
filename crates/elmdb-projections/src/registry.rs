@@ -124,6 +124,12 @@ impl<S: KvStore> ProjectionRegistry<S> {
         self.build_failures.lock().retain(|&(id, _), _| id != index_id);
     }
 
+    /// Clears all cached non-deterministic build retry counters (invoked across whole-database
+    /// `replace_with` / `clear` / `reset` / `adopt_replacement` so recycled `IndexId`s get fresh retries).
+    pub fn clear_all_build_failures(&self) {
+        self.build_failures.lock().clear();
+    }
+
     fn record_non_deterministic_failure(&self, index_id: IndexId, cursor: EntityKey) -> u8 {
         let mut map = self.build_failures.lock();
         let entry = map.entry((index_id, cursor)).or_insert(0);
@@ -993,10 +999,14 @@ impl<S: KvStore> ProjectionSink<S> for ProjectionRegistry<S> {
         dbs: &SystemDbs,
         diff: &SchemaDiff,
     ) -> Result<()> {
-        // Remove persisted build states for dropped indexes.
+        // Remove persisted build states and in-memory retry counters for dropped indexes.
+        for &removed in &diff.removed_indexes {
+            self.clear_build_failures(removed);
+        }
         let persisted = list_persisted_state_ids(txn, dbs)?;
         for id in persisted {
             if schema.index_by_id(id).is_none() {
+                self.clear_build_failures(id);
                 delete_build_state(txn, dbs, id)?;
             }
         }
@@ -1422,5 +1432,79 @@ mod streaming_check_tests {
         .unwrap();
         let rep_capped = reg.check(&eng, Some(idx_def.id)).unwrap();
         assert_eq!(rep_capped.mismatches.len(), 16, "total mismatches must cap at 16: {:?}", rep_capped.mismatches);
+    }
+
+    #[test]
+    fn m7c_on_schema_change_clears_build_failures_for_removed_indexes() {
+        use std::collections::BTreeMap;
+
+        use elmdb_engine::{Engine, RawField, RawFieldKind, RawIndex, RawIndexKind, RawSchema, RawType};
+        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
+
+        let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::DeferredWatermark));
+        let eng = Engine::open_with_projections(
+            SimKvStore::new(SimKvConfig::default()),
+            SimClock::new(100),
+            Arc::clone(&reg) as _,
+        )
+        .unwrap();
+
+        let with_idx = RawSchema {
+            types: BTreeMap::from([(
+                "Doc".into(),
+                RawType {
+                    fields: BTreeMap::from([(
+                        "code".into(),
+                        RawField { kind: RawFieldKind::String, optional: false, nullable: false },
+                    )]),
+                    indexes: BTreeMap::from([(
+                        "by_code".into(),
+                        RawIndex {
+                            kind: RawIndexKind::Value {
+                                fields: vec!["code".into()],
+                                unique: false,
+                                store_ext_id: true,
+                                include: vec![],
+                                preview_field: None,
+                            },
+                        },
+                    )]),
+                    ..Default::default()
+                },
+            )]),
+            relations: BTreeMap::new(),
+        };
+        eng.set_schema(&with_idx).unwrap();
+        let idx_id = eng.schema().indexes[0].id;
+        assert_eq!(reg.record_non_deterministic_failure(idx_id, EntityKey(0)), 1);
+        assert_eq!(reg.record_non_deterministic_failure(idx_id, EntityKey(0)), 2);
+
+        // Dropping `by_code` via `set_schema` must clear `build_failures` for `idx_id`!
+        let without_idx = RawSchema {
+            types: BTreeMap::from([(
+                "Doc".into(),
+                RawType {
+                    fields: BTreeMap::from([(
+                        "code".into(),
+                        RawField { kind: RawFieldKind::String, optional: false, nullable: false },
+                    )]),
+                    ..Default::default()
+                },
+            )]),
+            relations: BTreeMap::new(),
+        };
+        eng.set_schema(&without_idx).unwrap();
+        assert!(
+            !reg.build_failures.lock().contains_key(&(idx_id, EntityKey(0))),
+            "dropping an index must purge stale non-deterministic build_failures entries"
+        );
+
+        // Also exercise `clear_all_build_failures()` directly in `--lib` unit tests.
+        assert_eq!(reg.record_non_deterministic_failure(idx_id, EntityKey(99)), 1);
+        reg.clear_all_build_failures();
+        assert!(
+            reg.build_failures.lock().is_empty(),
+            "clear_all_build_failures must wipe all cached build failure entries"
+        );
     }
 }

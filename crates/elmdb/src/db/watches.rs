@@ -6,18 +6,23 @@ impl Database {
     /// Inside an active unit, strictly bounds the scan at `<= BE(read_seq)` and never calls
     /// `Db::changes()`.
     pub fn changed_since(&self, types: &[&str], position: &ChangedPosition, limit: usize) -> Result<ChangedEntities> {
-        let _eng = self.enter_op()?;
+        let eng = self.enter_op()?;
         if self.has_active_txn() {
             return self.with_active_ctx(|ctx| {
+                let type_ids: Vec<u16> =
+                    types.iter().filter_map(|name| ctx.schema().type_by_name_any(name).map(|td| td.id.0)).collect();
                 let upper = u64_to_seq(ctx.phase().reads_from());
                 ctx.txn()
-                    .changed_since_in_tx(types, position, upper, limit)
+                    .changed_since_in_tx(&type_ids, position, upper, limit)
                     .map_err(|e| ElmdbError::from(StorageError::from(e)))
             });
         }
         self.forbid_same_path_other_handle_read("changedSince")?;
+        let schema = retry_on_snapshot_expired(|| eng.with_read_pinned(|_ro, s| Ok(Arc::clone(s))))?;
+        let type_ids: Vec<u16> =
+            types.iter().filter_map(|name| schema.type_by_name_any(name).map(|td| td.id.0)).collect();
         retry_on_snapshot_expired(|| {
-            self.store.changed_since(types, position, limit).map_err(|e| ElmdbError::from(StorageError::from(e)))
+            self.store.changed_since(&type_ids, position, limit).map_err(|e| ElmdbError::from(StorageError::from(e)))
         })
     }
 

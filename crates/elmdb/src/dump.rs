@@ -12,16 +12,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use elmdb_engine::EntityKey;
+use elmdb_engine::{CompiledSchema, EntityKey, RawSchema};
 use elmdb_hardwood::{CursorAdvanceSpec, CursorPassTarget, CursorPositionTarget};
-use elmdb_wire::{CanonicalValue, ElmdbError, EntityTarget, ErrorCode, Result, WireOp};
+use elmdb_wire::{CanonicalValue, ElmdbError, ErrorCode, Result};
+#[cfg(test)]
+use elmdb_wire::{EntityTarget, WireOp};
 use serde::{Deserialize, Serialize};
 
 use crate::db::{Database, OpenOptions, TransactOptions};
-use crate::protocol::{
-    DumpReport, FieldDefinition, FieldSpec, IndexDefinition, ProtocolCardinality, ProtocolOnDelete, Schema,
-    compiled_to_protocol_schema, field_kind_to_spec,
-};
+use crate::protocol::{DumpReport, FieldDefinition, Schema, compiled_to_protocol_schema, field_kind_to_spec};
+#[cfg(test)]
+use crate::protocol::{FieldSpec, ProtocolCardinality};
 
 const DUMP_FORMAT_VERSION: u32 = 3;
 
@@ -108,24 +109,6 @@ impl DumpValue {
     }
 }
 
-fn field_spec_contains_ref(spec: &FieldSpec) -> bool {
-    match spec {
-        FieldSpec::Ref { .. } => true,
-        FieldSpec::List { of } => field_spec_contains_ref(of),
-        _ => false,
-    }
-}
-
-fn relax_field_spec_for_staging(spec: &mut FieldSpec) {
-    match spec {
-        FieldSpec::Ref { on_delete, .. } => {
-            *on_delete = ProtocolOnDelete::AllowDangling;
-        }
-        FieldSpec::List { of } => relax_field_spec_for_staging(of),
-        _ => {}
-    }
-}
-
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DumpEntity {
@@ -189,6 +172,8 @@ struct DumpPayload {
     archived_types: Vec<String>,
     next_entity_key: u64,
     next_rel_key: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    auto_id_hwms: BTreeMap<String, u64>,
     entities: Vec<DumpEntity>,
     relations: Vec<DumpRelation>,
     embeddings: Vec<DumpEmbedding>,
@@ -247,7 +232,7 @@ pub fn dump(db: &Database, target: impl AsRef<Path>) -> Result<DumpReport> {
                 retired_archived_fields.entry(td.name.clone()).or_default().insert(
                     fd.name.clone(),
                     FieldDefinition {
-                        kind: field_kind_to_spec(&snap.schema, &fd.kind),
+                        kind: field_kind_to_spec(&snap.schema, &fd.kind, true),
                         optional: fd.optional,
                         nullable: fd.nullable,
                     },
@@ -312,6 +297,7 @@ pub fn dump(db: &Database, target: impl AsRef<Path>) -> Result<DumpReport> {
         archived_types,
         next_entity_key: snap.next_entity_key,
         next_rel_key: snap.next_rel_key,
+        auto_id_hwms: snap.auto_id_hwms,
         entities,
         relations,
         embeddings,
@@ -395,67 +381,45 @@ pub fn load(dump_file: impl AsRef<Path>, target_dir: impl AsRef<Path>) -> Result
     let staging = parent.join(format!(".elmdb-load-tmp-{}-{nonce}", std::process::id()));
     let mut cleanup = DirCleanupGuard(Some(staging.clone()));
 
+    // Assemble and compile the exact target `CompiledSchema` once up front — preserving both
+    // active constraints from `payload.schema` and exact archived type/field/relation constraints
+    // (including retired `__archived_*` definitions) from `payload.full_schema` without any staging
+    // relaxation!
+    let mut retired_defs = Vec::new();
+    for (tname, fdefs) in &payload.retired_archived_fields {
+        for (fname, fdef) in fdefs {
+            retired_defs.push((
+                tname.clone(),
+                fname.clone(),
+                elmdb_engine::RawField {
+                    kind: elmdb_engine::RawFieldKind::from(&fdef.kind),
+                    optional: fdef.optional,
+                    nullable: fdef.nullable,
+                },
+            ));
+        }
+    }
+    let active_raw = RawSchema::from(&payload.schema);
+    let full_raw = RawSchema::from(&payload.full_schema);
+    let (compiled_schema, schema_diff) = CompiledSchema::compile_loaded_dump(
+        &active_raw,
+        &full_raw,
+        &payload.archived_types,
+        &payload.archived_type_fields,
+        &retired_defs,
+    )?;
+
     let db = Database::open(&staging, OpenOptions::default())?;
+    db.install_loaded_schema(compiled_schema, &schema_diff)?;
 
-    // Build a staging schema so every type/field/relation catalog entry (including archived ones)
-    // exists before Pass 1 restores exact EntityKeys, RelKeys, live/dangling refs, and extras.
-    // Active field nullability and active relation constraints (`cardinality`, `acyclic`,
-    // `weighted`, `endpoints`) are preserved from `payload.schema` so tampered dumps cannot bypass
-    // schema invariants during Pass 1 / Pass 2.
-    let mut staging_schema = payload.full_schema.clone();
-    for (tname, tdef) in &mut staging_schema.types {
-        tdef.additional_fields = true;
-        let active_type = payload.schema.types.get(tname);
-        for (fname, fdef) in &mut tdef.fields {
-            fdef.optional = true;
-            let active_nullable = active_type.and_then(|at| at.fields.get(fname)).map(|af| af.nullable);
-            fdef.nullable = active_nullable.unwrap_or(true);
-            if field_spec_contains_ref(&fdef.kind) {
-                relax_field_spec_for_staging(&mut fdef.kind);
-            }
-        }
-        // Keep only Vector indexes in staging (needed by Pass 3 `set_embeddings`); all other indexes
-        // are installed cleanly by Pass 5 (`set_schema(&payload.schema)`) and built in Pass 7!
-        let is_archived_type = payload.archived_types.iter().any(|a| a == tname);
-        if is_archived_type {
-            tdef.indexes.clear();
-        } else {
-            tdef.indexes.retain(|_, idx| matches!(idx, IndexDefinition::Vector { .. }));
-        }
-    }
-    for (rname, rdef) in &mut staging_schema.relations {
-        if let Some(active_rel) = payload.schema.relations.get(rname) {
-            rdef.cardinality = active_rel.cardinality;
-            rdef.acyclic = active_rel.acyclic;
-            rdef.weighted = active_rel.weighted;
-            rdef.endpoints = active_rel.endpoints.clone();
-        } else {
-            rdef.cardinality = ProtocolCardinality::ManyToMany;
-            rdef.acyclic = false;
-            rdef.weighted = true;
-            rdef.endpoints.clear();
-        }
-    }
-    db.set_schema(&staging_schema)?;
-
-    // Pass 1: Restore all primary entities with exact `EntityKey`s, `SEQ_ENTITY_KEY` HWM, live
-    // `EntityRef`s vs preserved `DanglingRef`s (never re-bound to reused IDs), `extra`, and timestamps!
-    // Load initially with `trashed: false` so Pass 3 can restore embeddings for trashed entities too.
+    // Pass 1: Restore all primary entities (including archived, trashed, and `__archived_*` fields)
+    // with exact `EntityKey`s, `SEQ_ENTITY_KEY` HWM, live `EntityRef`s vs preserved `DanglingRef`s,
+    // `extra`, timestamps, and strict required/non-null/onDelete validation!
     let mut loaded_entities = Vec::with_capacity(payload.entities.len());
-    let mut retired_values: Vec<(String, Vec<(String, CanonicalValue)>)> = Vec::new();
-    let mut trashed_ids = Vec::new();
-    let mut trashed_timestamps = Vec::new();
-
     for e in &payload.entities {
-        let mut fields = Vec::new();
-        let mut ent_retired = Vec::new();
+        let mut fields = Vec::with_capacity(e.fields.len());
         for (k, v) in &e.fields {
-            let cv = v.to_canonical()?;
-            if k.starts_with("__archived_") {
-                ent_retired.push((k.clone(), cv));
-            } else {
-                fields.push((k.clone(), cv));
-            }
+            fields.push((k.clone(), v.to_canonical()?));
         }
         let mut extra = BTreeMap::new();
         for (k, v) in &e.extra {
@@ -468,24 +432,18 @@ pub fn load(dump_file: impl AsRef<Path>, target_dir: impl AsRef<Path>) -> Result
             key: EntityKey(e.key),
             id: e.id.clone(),
             type_name: e.type_name.clone(),
-            trashed: false,
+            trashed: e.trashed,
             created_at_ms,
             updated_at_ms,
-            trashed_at_ms: 0,
+            trashed_at_ms,
             fields,
             extra,
         });
-        if !ent_retired.is_empty() {
-            retired_values.push((e.id.clone(), ent_retired));
-        }
-        if e.trashed {
-            trashed_ids.push(e.id.clone());
-            trashed_timestamps.push((e.id.clone(), created_at_ms, updated_at_ms, trashed_at_ms));
-        }
     }
-    db.restore_loaded_entities(&loaded_entities, payload.next_entity_key)?;
+    db.restore_loaded_entities_strict(&loaded_entities, payload.next_entity_key)?;
 
-    // Pass 2: Restore all primary relations with exact `RelKey`s, `SEQ_REL_KEY` HWM, and timestamps.
+    // Pass 2: Restore all primary relations with exact `RelKey`s, `SEQ_REL_KEY` HWM, timestamps,
+    // and full active + archived cardinality / acyclicity / weighted / endpoint validation.
     let mut loaded_relations = Vec::with_capacity(payload.relations.len());
     for rel in &payload.relations {
         let info = match &rel.info {
@@ -504,13 +462,14 @@ pub fn load(dump_file: impl AsRef<Path>, target_dir: impl AsRef<Path>) -> Result
     }
     db.restore_loaded_relations(&loaded_relations, payload.next_rel_key)?;
 
-    // Pass 3: Restore primary embeddings (before trashing entities so trashed entities keep their embeddings!)
-    // in bounded batches of 500, and batch all named transactional counters into a single unit.
+    // Pass 3: Restore primary embeddings (live entities enqueue `TAG_PENDING`; trashed entities
+    // write `dbs.embeddings` directly), per-type `SEQ_AUTO_ID_PREFIX` HWMs, and named counters.
     for chunk in payload.embeddings.chunks(500) {
         let batch: Vec<(&str, &str, &[Vec<f32>])> =
             chunk.iter().map(|emb| (emb.index.as_str(), emb.id.as_str(), emb.vectors.as_slice())).collect();
-        db.set_embeddings_batch(&batch)?;
+        db.restore_loaded_embeddings_batch(&batch)?;
     }
+    db.restore_loaded_auto_id_hwms(&payload.auto_id_hwms)?;
     if !payload.counters.is_empty() {
         db.transact_scoped(TransactOptions::default(), || {
             for (name, &val) in &payload.counters {
@@ -520,47 +479,7 @@ pub fn load(dump_file: impl AsRef<Path>, target_dir: impl AsRef<Path>) -> Result
         })?;
     }
 
-    // Pass 4: Trash entities that were trashed in the dump (also retiring their live HNSW entries)
-    // and restore their exact `created_at_ms`/`updated_at_ms`/`trashed_at_ms` timestamps.
-    if !trashed_ids.is_empty() {
-        let trash_ops: Vec<WireOp> =
-            trashed_ids.into_iter().map(|id| WireOp::Trash { target: EntityTarget::ExternalId(id) }).collect();
-        db.execute_batch(&trash_ops)?;
-        db.restore_loaded_timestamps(&trashed_timestamps, &[])?;
-    }
-
-    // Pass 5: Apply the active schema directly. Pass 1's staging schema already created catalog
-    // entries for every archived type/field/relation, so applying `payload.schema` restores exact
-    // active constraints (required, non-null, strict onDelete, unique indexes, relation rules)
-    // and archives inactive types/fields/relations without falsely tightening archived fields.
-    db.set_schema(&payload.schema)?;
-
-    // Pass 6: Restore retired `__archived_*` declared field definitions/values AND exact per-field
-    // `archived: true` flags on archived types losslessly (`restore_loaded_retired_fields` is a no-op
-    // when all three inputs are empty).
-    let mut archived_type_fields_flat = Vec::new();
-    for (tname, fnames) in &payload.archived_type_fields {
-        for fname in fnames {
-            archived_type_fields_flat.push((tname.clone(), fname.clone()));
-        }
-    }
-    let mut retired_defs = Vec::new();
-    for (tname, fdefs) in &payload.retired_archived_fields {
-        for (fname, fdef) in fdefs {
-            retired_defs.push((
-                tname.clone(),
-                fname.clone(),
-                elmdb_engine::RawField {
-                    kind: elmdb_engine::RawFieldKind::from(&fdef.kind),
-                    optional: fdef.optional,
-                    nullable: fdef.nullable,
-                },
-            ));
-        }
-    }
-    db.restore_loaded_retired_fields(&retired_defs, &retired_values, &archived_type_fields_flat)?;
-
-    // Pass 7: Rebuild all derived projections cleanly, restore caught-up v3 projection cursors
+    // Pass 4: Rebuild all derived projections cleanly, restore caught-up v3 projection cursors
     // at the final loaded commit sequence, and flush + fsync durability!
     db.rebuild(None)?;
     let caught_up_cursors: Vec<&DumpCursor> = payload.cursors.iter().filter(|c| c.caught_up).collect();

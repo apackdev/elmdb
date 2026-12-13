@@ -505,9 +505,11 @@ pub fn load(dump_file: impl AsRef<Path>, target_dir: impl AsRef<Path>) -> Result
     db.restore_loaded_relations(&loaded_relations, payload.next_rel_key)?;
 
     // Pass 3: Restore primary embeddings (before trashing entities so trashed entities keep their embeddings!)
-    // and batch all named transactional counters into a single unit.
-    for emb in &payload.embeddings {
-        db.set_embeddings(&emb.index, &emb.id, &emb.vectors)?;
+    // in bounded batches of 500, and batch all named transactional counters into a single unit.
+    for chunk in payload.embeddings.chunks(500) {
+        let batch: Vec<(&str, &str, &[Vec<f32>])> =
+            chunk.iter().map(|emb| (emb.index.as_str(), emb.id.as_str(), emb.vectors.as_slice())).collect();
+        db.set_embeddings_batch(&batch)?;
     }
     if !payload.counters.is_empty() {
         db.transact_scoped(TransactOptions::default(), || {

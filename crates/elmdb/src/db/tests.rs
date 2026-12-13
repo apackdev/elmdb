@@ -2070,3 +2070,88 @@ fn db_split_accessors_watch_lifecycle_close_at_exit_and_host_hook_ops() {
         "close_at_exit inside read_scoped must not wait for 5s drain timeout"
     );
 }
+
+#[test]
+fn set_embeddings_batch_notifies_watches_and_enforces_scope_guards() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions { unsafe_test_no_sync: true, ..Default::default() }).unwrap();
+    let schema: Schema = serde_json::from_value(serde_json::json!({
+        "types": {
+            "Doc": {
+                "fields": { "body": { "type": "string" } },
+                "indexes": { "emb": { "kind": "vector", "fields": ["body"], "dims": 4 } }
+            }
+        }
+    }))
+    .unwrap();
+    db.set_schema(&schema).unwrap();
+    db.execute_batch(&[
+        WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some("d1".into()),
+            fields: vec![("body".into(), CanonicalValue::String("a".into()))],
+        },
+        WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some("d2".into()),
+            fields: vec![("body".into(), CanonicalValue::String("b".into()))],
+        },
+    ])
+    .unwrap();
+
+    // Empty batch is a clean no-op after scope checks.
+    let seq_before = db.store.committed().unwrap();
+    db.set_embeddings_batch(&[]).unwrap();
+    assert_eq!(db.store.committed().unwrap(), seq_before, "empty batch must not execute a maintenance commit");
+
+    // Refused inside active transact_scoped or read_scoped.
+    let v1 = [vec![1.0f32, 0.0, 0.0, 0.0]];
+    let v2 = [vec![0.0f32, 1.0, 0.0, 0.0]];
+    db.transact_scoped(TransactOptions::default(), || {
+        assert_eq!(db.set_embeddings_batch(&[("emb", "d1", &v1)]).unwrap_err().code, ErrorCode::InvalidArgument);
+        Ok(())
+    })
+    .unwrap();
+    db.read_scoped(|_| {
+        assert_eq!(db.set_embeddings_batch(&[("emb", "d1", &v1)]).unwrap_err().code, ErrorCode::ReadOnly);
+        Ok(())
+    })
+    .unwrap();
+
+    // Register a vector query watch and verify `set_embeddings_batch` wakes it in 1 maintenance commit!
+    let q_vec = QuerySpec {
+        source: crate::protocol::QuerySource::Type { type_name: "Doc".into(), include_trashed: false },
+        steps: vec![crate::protocol::QueryStep::Score {
+            spec: crate::protocol::QueryScore::VectorNear {
+                index: "emb".into(),
+                vector: vec![1.0, 0.0, 0.0, 0.0],
+                top_k: 5,
+            },
+        }],
+        terminal: Some(crate::protocol::QueryTerminal::Ids),
+        explain: false,
+    };
+    let (wid, init_ans) = db.register_query_watch(&q_vec, WatchPolicy::default(), db.watch_clock_ms()).unwrap();
+    assert!(matches!(init_ans.body, crate::protocol::QueryAnswerBody::Ids { ref ids } if ids.is_empty()));
+    assert!(db.watches_settled());
+
+    db.set_embeddings_batch(&[("emb", "d1", &v1), ("emb", "d2", &v2)]).unwrap();
+    assert_eq!(
+        db.store.committed().unwrap().place(),
+        seq_before.place() + 1,
+        "batch must execute as a single maintenance write"
+    );
+    assert!(!db.watches_settled());
+    let due_at = db.watch_clock_ms() + 1_000;
+    assert_eq!(
+        db.next_due_watch(due_at, 0).watch_id,
+        Some(wid),
+        "vector watch must become due after set_embeddings_batch"
+    );
+    let (rerun_ans, changed) = db.rerun_query_watch(wid, &q_vec, due_at, 1).unwrap();
+    assert!(changed);
+    assert!(matches!(rerun_ans.body, crate::protocol::QueryAnswerBody::Ids { ref ids } if ids.len() == 2));
+    assert!(db.watches_settled());
+    assert!(db.check(None).unwrap().is_clean());
+    db.close().unwrap();
+}

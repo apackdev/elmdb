@@ -29,8 +29,8 @@ use std::time::{Duration, Instant};
 use elmdb_hardwood::{Durability, HardwoodError, HardwoodStore, Seq, TREE_ENTITIES, seq_to_u64, u64_to_seq};
 use tempfile::tempdir;
 
-/// `hardwood-kernel` lockfile layout constants (`crates/kernel/src/lockfile.rs` @ `eb8bb89a`, W4 membership-word).
-const LOCKFILE_LAYOUT_V4: u64 = u64::from_le_bytes(*b"hwlock\x04\x00");
+/// `hardwood-kernel` lockfile layout constants (`crates/kernel/src/lockfile.rs` @ `2af00e21`).
+const LOCKFILE_LAYOUT_V5: u64 = u64::from_le_bytes(*b"hwlock\x05\x00");
 const LOCKFILE_GENERATION_WORD: u64 = 3;
 const LOCKFILE_POISONED_BIT: u64 = 1u64 << 63;
 
@@ -84,7 +84,7 @@ fn read_lockfile_generation(dir: &Path) -> (u64, bool) {
     file.read_exact(&mut header).expect("read lockfile words 0..4");
     let layout = u64::from_ne_bytes(header[0..8].try_into().unwrap());
     assert_eq!(
-        layout, LOCKFILE_LAYOUT_V4,
+        layout, LOCKFILE_LAYOUT_V5,
         "unexpected hardwood lockfile layout word {layout:#x}; update lockfile constants for newer hardwood format"
     );
     let gen_word = u64::from_ne_bytes(header[24..32].try_into().unwrap());
@@ -101,7 +101,7 @@ fn poison_lockfile(dir: &Path) -> u64 {
     file.read_exact(&mut header).expect("read lockfile words 0..4");
     let layout = u64::from_ne_bytes(header[0..8].try_into().unwrap());
     assert_eq!(
-        layout, LOCKFILE_LAYOUT_V4,
+        layout, LOCKFILE_LAYOUT_V5,
         "unexpected hardwood lockfile layout word {layout:#x}; update lockfile constants for newer hardwood format"
     );
     let current = u64::from_ne_bytes(header[24..32].try_into().unwrap());

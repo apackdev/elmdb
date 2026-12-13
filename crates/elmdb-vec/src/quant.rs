@@ -199,7 +199,12 @@ impl QuantVec {
                 }
                 Self::F16(out)
             }
-            Quantization::F32 => Self::F32(vec.iter().map(|&v| if v.is_finite() { v } else { 0.0 }).collect()),
+            Quantization::F32 => {
+                if vec.iter().any(|x| !x.is_finite()) {
+                    return Self::F32(vec![0.0; vec.len()]);
+                }
+                Self::F32(vec.to_vec())
+            }
         }
     }
 
@@ -1071,14 +1076,9 @@ pub fn f16_to_f32(h: u16) -> f32 {
         if mant == 0 {
             return f32::from_bits(sign);
         }
-        let mut m = mant;
-        let mut e = -14i32;
-        while (m & 0x0400) == 0 {
-            m <<= 1;
-            e -= 1;
-        }
-        m &= 0x03FF;
-        let f_exp = ((e + 127) as u32) << 23;
+        let shift = mant.leading_zeros() - 21;
+        let m = (mant << shift) & 0x03FF;
+        let f_exp = ((113 - (shift as i32)) as u32) << 23;
         return f32::from_bits(sign | f_exp | (m << 13));
     }
     if exp == 0x1F {
@@ -1256,7 +1256,7 @@ mod tests {
         let q4_nan = QuantVec::from_f32(&[f32::NAN, 1.0, 0.0, 0.0], Quantization::Sq4);
         assert_eq!(q4_nan.to_f32(), vec![0.0; 4]);
         let q32_nan = QuantVec::from_f32(&[f32::NAN, 1.0, f32::INFINITY, 2.0], Quantization::F32);
-        assert_eq!(q32_nan.to_f32(), vec![0.0, 1.0, 0.0, 2.0]);
+        assert_eq!(q32_nan.to_f32(), vec![0.0; 4]);
 
         // 3. `QuantVecRef::decode` SQ4 corruption checks: truncated, NaN min, negative scale, dims mismatch.
         let mut pos = 0;
@@ -1425,5 +1425,59 @@ mod tests {
             (sim_prep_cancel - 5e-9).abs() < 1e-10,
             "prepared large nb_s (> 1e20) must use exact f64 fallback, got {sim_prep_cancel}"
         );
+    }
+
+    #[test]
+    fn f16_exhaustive_all_65536_patterns_and_nonfinite_consistency() {
+        // 1. Exact IEEE-754 subnormal values (`exp == 0`, `1 <= mant <= 0x03FF`, both signs):
+        //    value == (-1)^sign * mant * 2^-24, and round-trip `f32_to_f16(f16_to_f32(bits)) == bits`.
+        assert_eq!(f16_to_f32(0x0001).to_bits(), (2.0f32.powi(-24)).to_bits());
+        assert_eq!(f16_to_f32(0x0200).to_bits(), (2.0f32.powi(-15)).to_bits());
+        assert_eq!(f16_to_f32(0x03FF).to_bits(), (1023.0f32 * 2.0f32.powi(-24)).to_bits());
+        assert_eq!(f16_to_f32(0x8001).to_bits(), (-2.0f32.powi(-24)).to_bits());
+        assert_eq!(f16_to_f32(0x83FF).to_bits(), (-1023.0f32 * 2.0f32.powi(-24)).to_bits());
+
+        for bits in 0u16..=u16::MAX {
+            let exp = (bits >> 10) & 0x1F;
+            let mant = bits & 0x03FF;
+            let sign = if (bits & 0x8000) != 0 { -1.0f32 } else { 1.0f32 };
+            let val = f16_to_f32(bits);
+            if exp == 0x1F && mant != 0 {
+                assert!(val.is_nan(), "expected NaN for 0x{bits:04X}, got {val}");
+                continue;
+            }
+            if exp == 0x1F {
+                assert!(val.is_infinite() && val.signum() == sign, "expected signed Inf for 0x{bits:04X}");
+                assert_eq!(f32_to_f16(val), bits);
+                continue;
+            }
+            if exp == 0 && mant == 0 {
+                assert_eq!(val.to_bits(), ((bits as u32) & 0x8000) << 16, "signed zero mismatch for 0x{bits:04X}");
+                assert_eq!(f32_to_f16(val), bits);
+                continue;
+            }
+            if exp == 0 {
+                let expected = sign * (mant as f32) * 2.0f32.powi(-24);
+                assert_eq!(val.to_bits(), expected.to_bits(), "subnormal 0x{bits:04X} mismatch: {val} vs {expected}");
+            } else {
+                let expected = sign * (1.0 + (mant as f32) / 1024.0) * 2.0f32.powi((exp as i32) - 15);
+                assert_eq!(val.to_bits(), expected.to_bits(), "normal 0x{bits:04X} mismatch: {val} vs {expected}");
+            }
+            assert_eq!(f32_to_f16(val), bits, "lossless f16->f32->f16 failed for 0x{bits:04X}");
+        }
+
+        // 2. Non-finite input vectors must produce a uniform zero-vector representation across ALL 4 modes
+        //    (including `Quantization::F32`, which previously zeroed only the NaN lane and left `[0.0, 1.0]`).
+        for bad in [[f32::NAN, 1.0, 0.0, 0.0], [f32::INFINITY, 1.0, 0.0, 0.0], [f32::NEG_INFINITY, 1.0, 0.0, 0.0]] {
+            let probe = [0.0f32, 1.0, 0.0, 0.0];
+            for mode in [Quantization::Sq8, Quantization::Sq4, Quantization::F16, Quantization::F32] {
+                let q = QuantVec::from_f32(&bad, mode);
+                assert_eq!(
+                    cosine_distance_query_vs_quant(&probe, 1.0, &q),
+                    1.0,
+                    "non-finite vector in {mode:?} must zero the entire vector (got non-zero similarity)"
+                );
+            }
+        }
     }
 }

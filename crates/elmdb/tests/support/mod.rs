@@ -220,9 +220,18 @@ impl Fixture {
             })
             .collect();
         seed_in_chunks(&db, &ops);
-        for i in 0..rows {
-            let vector: Vec<f32> = (0..dims).map(|d| ((i * dims + d) as f32 * 0.618).sin()).collect();
-            db.set_embeddings("meaning", &format!("Doc-{i:08}"), &[vector]).unwrap();
+        const EMB_BATCH: usize = 500;
+        for chunk_start in (0..rows).step_by(EMB_BATCH) {
+            let chunk_end = (chunk_start + EMB_BATCH).min(rows);
+            let owned: Vec<(String, [Vec<f32>; 1])> = (chunk_start..chunk_end)
+                .map(|i| {
+                    let vector: Vec<f32> = (0..dims).map(|d| ((i * dims + d) as f32 * 0.618).sin()).collect();
+                    (format!("Doc-{i:08}"), [vector])
+                })
+                .collect();
+            let batch: Vec<(&str, &str, &[Vec<f32>])> =
+                owned.iter().map(|(id, vecs)| ("meaning", id.as_str(), vecs.as_slice())).collect();
+            db.set_embeddings_batch(&batch).unwrap();
         }
         Self { db, directory, rows }
     }

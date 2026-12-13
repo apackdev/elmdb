@@ -1262,3 +1262,344 @@ fn test_no_sync_open_reopen_mismatch_and_not_in_history_error() {
     let mapped = StorageError::from(HardwoodError::NotInHistory { seq: Seq::from_be_bytes(1u64.to_be_bytes()) });
     assert!(matches!(mapped, StorageError::NotInHistory(_)), "expected NotInHistory, got {mapped:?}");
 }
+
+#[test]
+fn hardwood_borrowed_reads_get_with_get_many_with_and_scan_with_across_all_txn_kinds() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = HardwoodKvStore::open_with_options(dir.path(), false, None, true, None).unwrap();
+
+    // Seed 50 byte-key entries and 50 INTEGER_KEY entries (exercising both <= 32 stack and > 32 heap paths,
+    // plus > 32 chunk boundary in `actor_scan_with`), and test `HardwoodStore::write_kv` (`HardwoodWriteTxn`) directly!
+    let (h_bytes, h_int) = {
+        let mut rw = store.begin_write().unwrap();
+        let hb = rw.open_subdb("bytes_t", DbFlags::DEFAULT).unwrap();
+        let hi = rw.open_subdb("entities", DbFlags::INTEGER_KEY).unwrap();
+        for i in 0u64..50 {
+            let k = format!("k-{i:03}");
+            let v = format!("v-{i:03}");
+            rw.put(hb, k.as_bytes(), v.as_bytes()).unwrap();
+            // Include boundary values 255 vs 256 (LE byte inversion) via `i * 100`.
+            let ik = i * 100 + 55;
+            rw.put(hi, &ik.to_ne_bytes(), v.as_bytes()).unwrap();
+        }
+
+        // RYOW inside `HardwoodActorWriteTxn` (eager write): `get_with`, `get_many_with` (> 32 keys), `scan_with` (> 32 rows).
+        assert_eq!(rw.get_with::<_, StorageError>(hb, b"k-010", |v| Ok(v.to_vec())).unwrap(), Some(b"v-010".to_vec()));
+        assert_eq!(rw.get_with::<_, StorageError>(hb, b"missing", |v| Ok(v.to_vec())).unwrap(), None);
+        let int_keys: Vec<[u8; 8]> = (0u64..40).map(|i| (i * 100 + 55).to_ne_bytes()).collect();
+        let mut rw_many = Vec::new();
+        rw.get_many_with::<_, StorageError>(hi, &int_keys, |idx, opt_v| {
+            rw_many.push((idx, opt_v.unwrap().to_vec()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(rw_many.len(), 40);
+        assert_eq!(rw_many[39], (39, b"v-039".to_vec()));
+
+        let mut rw_rev = Vec::new();
+        let _: Option<()> = rw
+            .scan_with(
+                hi,
+                Bound::Included(&(55u64.to_ne_bytes())[..]),
+                Bound::Included(&(3955u64.to_ne_bytes())[..]),
+                true,
+                |k, v| {
+                    let n = u64::from_ne_bytes(k.try_into().unwrap());
+                    rw_rev.push((n, v.to_vec()));
+                    Ok::<_, StorageError>(ControlFlow::Continue(()))
+                },
+            )
+            .unwrap();
+        assert_eq!(rw_rev.len(), 40);
+        assert_eq!(rw_rev[0].0, 3955);
+        assert_eq!(rw_rev[39].0, 55);
+        rw.commit().unwrap();
+        (hb, hi)
+    };
+
+    // 1. Owner-thread `with_read` (`HardwoodDirectReadTxn::Snap` — 0 actor hops!).
+    store
+        .with_read(|ro| -> Result<(), StorageError> {
+            assert_eq!(ro.get_with::<_, StorageError>(h_bytes, b"k-049", |v| Ok(v.to_vec()))?, Some(b"v-049".to_vec()));
+            assert_eq!(
+                ro.get_with::<_, StorageError>(h_int, &255u64.to_ne_bytes(), |v| Ok(v.to_vec()))?,
+                Some(b"v-002".to_vec())
+            );
+
+            // Stack path (<= 32) with duplicates and missing keys on both byte and INTEGER_KEY trees.
+            let mut b_got = Vec::new();
+            ro.get_many_with::<_, StorageError>(
+                h_bytes,
+                &[&b"k-000"[..], &b"k-000"[..], &b"k-001z"[..], &b"k-002"[..]],
+                |idx, v| {
+                    b_got.push((idx, v.map(<[u8]>::to_vec)));
+                    Ok(())
+                },
+            )?;
+            assert_eq!(
+                b_got,
+                vec![
+                    (0, Some(b"v-000".to_vec())),
+                    (1, Some(b"v-000".to_vec())),
+                    (2, None),
+                    (3, Some(b"v-002".to_vec()))
+                ]
+            );
+
+            // Heap path (> 32) on both byte and INTEGER_KEY trees.
+            let b_keys: Vec<Vec<u8>> = (0..40).map(|i| format!("k-{i:03}").into_bytes()).collect();
+            let mut count_b = 0usize;
+            ro.get_many_with::<_, StorageError>(h_bytes, &b_keys, |idx, v| {
+                assert_eq!(v, Some(format!("v-{idx:03}").as_bytes()));
+                count_b += 1;
+                Ok(())
+            })?;
+            assert_eq!(count_b, 40);
+
+            let i_keys: Vec<[u8; 8]> = (0u64..40).map(|i| (i * 100 + 55).to_ne_bytes()).collect();
+            let mut count_i = 0usize;
+            ro.get_many_with::<_, StorageError>(h_int, &i_keys, |idx, v| {
+                assert_eq!(v, Some(format!("v-{idx:03}").as_bytes()));
+                count_i += 1;
+                Ok(())
+            })?;
+            assert_eq!(count_i, 40);
+
+            // Out-of-order rejection -> InvalidArgument without calling closure.
+            let mut called = 0usize;
+            assert!(matches!(
+                ro.get_many_with::<_, StorageError>(h_bytes, &[&b"k-002"[..], &b"k-001"[..]], |_, _| {
+                    called += 1;
+                    Ok(())
+                }),
+                Err(StorageError::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                ro.get_many_with::<_, StorageError>(h_int, &[255u64.to_ne_bytes(), 155u64.to_ne_bytes()], |_, _| {
+                    called += 1;
+                    Ok(())
+                }),
+                Err(StorageError::InvalidArgument(_))
+            ));
+            assert_eq!(called, 0);
+
+            // Forward & reverse `scan_with` with early Break and closure Err propagation.
+            let broke = ro.scan_with::<Vec<u8>, StorageError>(
+                h_int,
+                Bound::Included(&155u64.to_ne_bytes()),
+                Bound::Excluded(&555u64.to_ne_bytes()),
+                false,
+                |k, v| {
+                    if u64::from_ne_bytes(k.try_into().unwrap()) == 355 {
+                        Ok(ControlFlow::Break(v.to_vec()))
+                    } else {
+                        Ok(ControlFlow::Continue(()))
+                    }
+                },
+            )?;
+            assert_eq!(broke, Some(b"v-003".to_vec()));
+
+            let custom_err = ro
+                .scan_with::<(), StorageError>(h_bytes, Bound::Unbounded, Bound::Unbounded, true, |_, _| {
+                    Err(StorageError::NotFound)
+                })
+                .unwrap_err();
+            assert!(matches!(custom_err, StorageError::NotFound));
+            Ok(())
+        })
+        .unwrap();
+
+    // 2. Foreign-thread `with_read` (`HardwoodDirectReadTxn::Actor` / `HardwoodActorReadTxn`):
+    //    `get_many_with` of 40 keys batches into ONE `RoCmd::GetMany`, and `scan_with` streams > 32 rows cleanly.
+    let store_worker = store.clone();
+    std::thread::spawn(move || {
+        store_worker
+            .with_read(|ro| -> Result<(), StorageError> {
+                assert!(matches!(ro, HardwoodDirectReadTxn::Actor(_)));
+                assert_eq!(
+                    ro.get_with::<_, StorageError>(h_bytes, b"k-012", |v| Ok(v.to_vec()))?,
+                    Some(b"v-012".to_vec())
+                );
+                let i_keys: Vec<[u8; 8]> = (0u64..40).map(|i| (i * 100 + 55).to_ne_bytes()).collect();
+                let mut got = 0usize;
+                ro.get_many_with::<_, StorageError>(h_int, &i_keys, |idx, v| {
+                    assert_eq!(v, Some(format!("v-{idx:03}").as_bytes()));
+                    got += 1;
+                    Ok(())
+                })?;
+                assert_eq!(got, 40);
+
+                // Forward `actor_scan_with` across > 32 rows (`chunk` boundary) + early `Break`.
+                let mut fwd = Vec::new();
+                let _: Option<()> = ro.scan_with(h_bytes, Bound::Unbounded, Bound::Unbounded, false, |k, _| {
+                    fwd.push(k.to_vec());
+                    Ok::<_, StorageError>(ControlFlow::Continue(()))
+                })?;
+                assert_eq!(fwd.len(), 50);
+                assert_eq!(fwd[0], b"k-000");
+                assert_eq!(fwd[49], b"k-049");
+
+                let broke_fwd = ro.scan_with::<Vec<u8>, StorageError>(
+                    h_bytes,
+                    Bound::Unbounded,
+                    Bound::Unbounded,
+                    false,
+                    |k, v| {
+                        if k == b"k-035" { Ok(ControlFlow::Break(v.to_vec())) } else { Ok(ControlFlow::Continue(())) }
+                    },
+                )?;
+                assert_eq!(broke_fwd, Some(b"v-035".to_vec()));
+
+                let mut rev = Vec::new();
+                let _: Option<()> = ro.scan_with(h_bytes, Bound::Unbounded, Bound::Unbounded, true, |k, _| {
+                    rev.push(k.to_vec());
+                    Ok::<_, StorageError>(ControlFlow::Continue(()))
+                })?;
+                assert_eq!(rev.len(), 50);
+                assert_eq!(rev[0], b"k-049");
+                assert_eq!(rev[49], b"k-000");
+                Ok(())
+            })
+            .unwrap();
+    })
+    .join()
+    .unwrap();
+
+    // 3. Lazy unit (`begin_lazy_write`): bounded `scan_with` on `k-000..k-005` MUST NOT overshoot into `k-040..`,
+    //    so a concurrent commit touching `k-045` does NOT trigger a spurious `WriteConflict` on upgrade!
+    let mut lazy = store.begin_lazy_write().unwrap();
+    let mut prefix_rows = Vec::new();
+    let _: Option<()> = lazy
+        .scan_with(h_bytes, Bound::Included(&b"k-000"[..]), Bound::Excluded(&b"k-005"[..]), false, |k, _| {
+            prefix_rows.push(k.to_vec());
+            Ok::<_, StorageError>(ControlFlow::Continue(()))
+        })
+        .unwrap();
+    assert_eq!(prefix_rows.len(), 5);
+    let mut lazy_many = Vec::new();
+    lazy.get_many_with::<_, StorageError>(h_bytes, &[&b"k-001"[..], &b"k-002"[..]], |_, v| {
+        lazy_many.push(v.unwrap().to_vec());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(lazy_many.len(), 2);
+
+    // Concurrent handle commits on disjoint key `k-045`.
+    let store2 = HardwoodKvStore::open_with_options(dir.path(), false, None, true, None).unwrap();
+    {
+        let mut w2 = store2.begin_write().unwrap();
+        let hb2 = w2.open_subdb_existing("bytes_t", DbFlags::DEFAULT).unwrap().unwrap();
+        w2.put(hb2, b"k-045", b"updated-elsewhere").unwrap();
+        w2.commit().unwrap();
+    }
+    store2.close();
+
+    // Lazy unit upgrades on `k-000` with ZERO spurious conflict, and observes post-upgrade RYOW!
+    lazy.put(h_bytes, b"k-000", b"updated-here").unwrap();
+    assert_eq!(
+        lazy.get_with::<_, StorageError>(h_bytes, b"k-000", |v| Ok(v.to_vec())).unwrap(),
+        Some(b"updated-here".to_vec())
+    );
+    let mut ryow_many = Vec::new();
+    lazy.get_many_with::<_, StorageError>(h_bytes, &[&b"k-000"[..], &b"k-045"[..]], |_, v| {
+        ryow_many.push(v.unwrap().to_vec());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(ryow_many, vec![b"updated-here".to_vec(), b"updated-elsewhere".to_vec()]);
+    let ryow_first = lazy
+        .scan_with::<Vec<u8>, StorageError>(h_bytes, Bound::Unbounded, Bound::Unbounded, false, |_, v| {
+            Ok(ControlFlow::Break(v.to_vec()))
+        })
+        .unwrap();
+    assert_eq!(ryow_first, Some(b"updated-here".to_vec()));
+    lazy.commit().unwrap();
+    store.close();
+
+    // 4. Direct `HardwoodStore::write_kv` exercises `HardwoodWriteTxn::{get_with, get_many_with, scan_with}`
+    //    across BOTH `DbFlags::DEFAULT` and `DbFlags::INTEGER_KEY`, `<= 32` and `> 32` keys, `None`, `Continue`, and closure `Err`.
+    let hw = HardwoodStore::open_with_mode_options_and_no_sync(
+        dir.path(),
+        OpenMode::OpenExisting,
+        hardwood::Options::default().test_no_sync(),
+        true,
+    )
+    .unwrap();
+    let hb_direct = hw.registry().write().unwrap().register("bytes_t", DbFlags::DEFAULT).unwrap();
+    let hi_direct = hw.registry().write().unwrap().register("entities", DbFlags::INTEGER_KEY).unwrap();
+    hw.write_kv(|w| -> Result<(), StorageError> {
+        assert_eq!(
+            w.get_with::<_, StorageError>(hb_direct, b"k-000", |v| Ok(v.to_vec()))?,
+            Some(b"updated-here".to_vec())
+        );
+        assert_eq!(w.get_with::<_, StorageError>(hb_direct, b"absent", |v| Ok(v.to_vec()))?, None);
+        assert_eq!(
+            w.get_with::<_, StorageError>(hi_direct, &55u64.to_ne_bytes(), |v| Ok(v.to_vec()))?,
+            Some(b"v-000".to_vec())
+        );
+        assert!(matches!(
+            w.get_with::<(), StorageError>(hb_direct, b"k-000", |_| Err(StorageError::NotFound)),
+            Err(StorageError::NotFound)
+        ));
+
+        let small_keys = [55u64.to_ne_bytes(), 155u64.to_ne_bytes()];
+        let mut c = 0usize;
+        w.get_many_with::<_, StorageError>(hi_direct, &small_keys, |_, _| {
+            c += 1;
+            Ok(())
+        })?;
+        assert_eq!(c, 2);
+
+        let large_int_keys: Vec<[u8; 8]> = (0u64..40).map(|i| (i * 100 + 55).to_ne_bytes()).collect();
+        let mut ci = 0usize;
+        w.get_many_with::<_, StorageError>(hi_direct, &large_int_keys, |_, v| {
+            assert!(v.is_some());
+            ci += 1;
+            Ok(())
+        })?;
+        assert_eq!(ci, 40);
+
+        let large_byte_keys: Vec<Vec<u8>> = (0..40).map(|i| format!("k-{i:03}").into_bytes()).collect();
+        let mut cb = 0usize;
+        w.get_many_with::<_, StorageError>(hb_direct, &large_byte_keys, |_, v| {
+            assert!(v.is_some());
+            cb += 1;
+            Ok(())
+        })?;
+        assert_eq!(cb, 40);
+        assert!(matches!(
+            w.get_many_with::<_, StorageError>(hb_direct, &[&b"k-000"[..], &b"k-001"[..]], |_, _| {
+                Err(StorageError::NotFound)
+            }),
+            Err(StorageError::NotFound)
+        ));
+
+        let mut scanned_bytes = 0usize;
+        let exhausted = w.scan_with::<(), StorageError>(
+            hb_direct,
+            Bound::Included(&b"k-000"[..]),
+            Bound::Excluded(&b"k-003"[..]),
+            false,
+            |_, _| {
+                scanned_bytes += 1;
+                Ok(ControlFlow::Continue(()))
+            },
+        )?;
+        assert_eq!(exhausted, None);
+        assert_eq!(scanned_bytes, 3);
+        assert!(matches!(
+            w.scan_with::<(), StorageError>(hb_direct, Bound::Unbounded, Bound::Unbounded, false, |_, _| {
+                Err(StorageError::NotFound)
+            }),
+            Err(StorageError::NotFound)
+        ));
+
+        let b = w.scan_with::<u64, StorageError>(hi_direct, Bound::Unbounded, Bound::Unbounded, false, |k, _| {
+            Ok(ControlFlow::Break(u64::from_ne_bytes(k.try_into().unwrap())))
+        })?;
+        assert_eq!(b, Some(55));
+        Ok(())
+    })
+    .unwrap();
+    hw.close();
+}

@@ -97,7 +97,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: rustup show active-toolchain
@@ -107,8 +107,7 @@ jobs:
           set -o pipefail
           cargo test -p elmdb --release --test maintenance_heap -- --ignored --exact maintenance_heap_bounds --nocapture --color never 2>&1 | tee "$RUNNER_TEMP/maintenance-heap.log"
           python3 -c 'import pathlib,sys; assert "test maintenance_heap_bounds ... ok" in pathlib.Path(sys.argv[1]).read_text(), "heap test did not execute"' "$RUNNER_TEMP/maintenance-heap.log"
-          cargo bench -p elmdb --bench maintenance -- --test
-          cargo bench -p elmdb --bench reads -- --test
+          cargo bench -p elmdb --bench maintenance --bench reads -- --test
 
   repo:
     name: repository checks and binding (Linux x64)

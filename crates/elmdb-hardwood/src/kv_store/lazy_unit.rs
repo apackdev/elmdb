@@ -262,6 +262,19 @@ pub(super) fn run_lazy_unit_loop(
                 });
                 reply.send(res);
             }
+            WriteCmd::GetMany { db, keys, reply } => {
+                let seq = state.snap_seq;
+                let res = state.run_read(|snap, ov| {
+                    let txn = HardwoodSnapTxn::new_with_overlay(snap, registry, ov, seq);
+                    let mut out: Vec<Option<Vec<u8>>> = vec![None; keys.len()];
+                    txn.get_many_with::<_, StorageError>(db, &keys, |idx, opt_v| {
+                        out[idx] = opt_v.map(<[u8]>::to_vec);
+                        Ok(())
+                    })?;
+                    Ok(out)
+                });
+                reply.send(res);
+            }
             WriteCmd::HwGet { tree, key, reply } => {
                 let res = state.run_read(|snap, _ov| {
                     crate::op_counts::record_hw_get(&tree);

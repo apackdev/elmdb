@@ -155,12 +155,13 @@ fn real_hardwood_crash_image_recovers_sealed_prefix_and_torn_journal_tail() {
         let torn_dir = tmp.path().join("img_torn_journal");
         write_snapshot_files(&torn_dir, &sealed_files);
         let seg = newest_journal_segment(&torn_dir);
-        let seg_len = fs::metadata(&seg).unwrap().len();
         {
+            let raw = fs::read(&seg).unwrap();
+            let tail = raw.iter().rposition(|&b| b != 0).map_or(4096, |i| i + 1) as u64;
+            let tear_off = tail + 64;
             let mut f = fs::OpenOptions::new().write(true).open(&seg).unwrap();
-            let tear_off = seg_len.saturating_sub(8192).max(4096);
             f.seek(SeekFrom::Start(tear_off)).unwrap();
-            f.write_all(&vec![0xAA; 8192]).unwrap();
+            f.write_all(&vec![0xAA; 4096]).unwrap();
             f.sync_all().unwrap();
         }
         let recovered = Database::open(

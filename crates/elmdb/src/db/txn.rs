@@ -620,6 +620,24 @@ impl Database {
         );
         Ok(())
     }
+
+    /// Atomically sets primary vector embeddings for a batch of `(index_name, ext_id, vectors)`
+    /// tuples inside a single maintenance write transaction and notifies live vector watches once
+    /// per touched index.
+    pub fn set_embeddings_batch(&self, entries: &[(&str, &str, &[Vec<f32>])]) -> Result<()> {
+        let eng = self.enter_op()?;
+        self.require_writable()?;
+        self.forbid_inside_txn("setEmbeddings")?;
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let (touched, mr) = elmdb_vec::set_entity_embeddings_batch_by_ext_id(&eng, entries)?;
+        let now_ms = self.watch_clock_ms();
+        for idx_id in touched {
+            self.hub.notify_subdb_write_with_maint(mr.seq, mr.schema_epoch, mr.maint_seq, idx_id, &[0x01], now_ms);
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn build_host_hook_delta(

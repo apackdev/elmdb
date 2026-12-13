@@ -6,14 +6,47 @@ pub(super) const CURSOR_KIND_SCORE: u8 = 2;
 pub(super) const CURSOR_KIND_FIELD: u8 = 3;
 pub(super) const CURSOR_KIND_OFFSET: u8 = 4;
 
-pub(super) fn plan_cursor_fingerprint(input: &LogicalNode, order: &OrderSpec) -> [u8; 16] {
+pub(super) fn plan_cursor_fingerprint(schema: &CompiledSchema, input: &LogicalNode, order: &OrderSpec) -> [u8; 16] {
     use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(b"elmdb-cursor-v1");
-    h.update(format!("{input:?}").as_bytes());
-    h.update(b"\x00");
-    h.update(format!("{order:?}").as_bytes());
-    let digest = h.finalize();
+    use std::fmt::Write;
+
+    struct Sha256FmtWriter(Sha256);
+    impl Write for Sha256FmtWriter {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0.update(s.as_bytes());
+            Ok(())
+        }
+    }
+
+    let mut w = Sha256FmtWriter(Sha256::new());
+    w.0.update(b"elmdb-cursor-v1");
+    // Hash all logical schema definitions (`types`, `fields`, `relations`, and logical `indexes`)
+    // while omitting physical `idx.tree_gen` and `schema.epoch` so ping-pong maintenance swaps
+    // (`rebuild`, HNSW `compact_now`) preserve in-flight cursors while any logical schema mutation
+    // (`declare_schema` / `set_schema`) invalidates stale cursors immediately.
+    for t in &schema.types {
+        let _ = write!(
+            &mut w,
+            "T({:?},{:?},{},{},{:?},{},{:?},{:?});",
+            t.id,
+            t.name,
+            t.archived,
+            t.additional_fields,
+            t.short_code,
+            t.change_order,
+            t.declared_by,
+            t.fields()
+        );
+    }
+    let _ = write!(&mut w, "R({:?});", schema.relations);
+    for idx in &schema.indexes {
+        let _ = write!(&mut w, "I({:?},{:?},{:?},{:?});", idx.id, idx.name, idx.type_id, idx.kind);
+    }
+    w.0.update(b"\x00");
+    let _ = write!(&mut w, "{input:?}");
+    w.0.update(b"\x00");
+    let _ = write!(&mut w, "{order:?}");
+    let digest = w.0.finalize();
     let mut out = [0u8; 16];
     out.copy_from_slice(&digest[..16]);
     out
@@ -125,7 +158,11 @@ pub(super) fn decode_opaque_cursor(
     }
 }
 
-pub(super) fn encode_plan_next_cursor(root: &LogicalNode, cursor: Option<&Cursor>) -> Option<String> {
+pub(super) fn encode_plan_next_cursor(
+    schema: &CompiledSchema,
+    root: &LogicalNode,
+    cursor: Option<&Cursor>,
+) -> Option<String> {
     let cursor = cursor?;
     let order_node = match root {
         LogicalNode::Terminal { input, .. } => input.as_ref(),
@@ -134,6 +171,6 @@ pub(super) fn encode_plan_next_cursor(root: &LogicalNode, cursor: Option<&Cursor
     let LogicalNode::OrderSlice { input, order, .. } = order_node else {
         return None;
     };
-    let hash = plan_cursor_fingerprint(input, order);
+    let hash = plan_cursor_fingerprint(schema, input, order);
     Some(encode_opaque_cursor(&hash, cursor))
 }

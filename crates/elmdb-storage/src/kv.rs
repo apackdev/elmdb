@@ -117,6 +117,17 @@ pub trait KvCursor<'txn> {
     fn prev(&mut self) -> Result<Option<KvEntry<'txn>>, StorageError>;
 }
 
+/// Outcome of [`KvRead::scan_bounded_with`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoundedScanStop<B> {
+    /// Range `(start, end)` finished after `< limit` entries.
+    Exhausted(usize),
+    /// Stopped after visiting `limit` entries (`each` returned `Continue` on the `limit`-th entry).
+    ReachedLimit,
+    /// `each` returned `ControlFlow::Break(b)`.
+    Break(B),
+}
+
 /// Read interface shared by read-only and read-write transactions across Hardwood and Sim.
 pub trait KvRead {
     type Cursor<'a>: KvCursor<'a>
@@ -225,6 +236,45 @@ pub trait KvRead {
     fn select(&self, _db: SubDbHandle, _n: u64) -> Result<Option<Option<KvEntry<'_>>>, StorageError> {
         Ok(None)
     }
+    /// Zero-copy bounded range scan visiting at most `limit` `(key, value)` entries in `(start, end)`:
+    /// - Zero-copy in-place B-tree leaf traversal on direct readers/writers (`0` `Vec<u8>` allocations),
+    /// - Single `ScanRangeBounded(..., limit)` message on actor readers/writers (`1` actor hop, `0` overshoot).
+    fn scan_bounded_with<B, E>(
+        &self,
+        db: SubDbHandle,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        reverse: bool,
+        limit: usize,
+        mut each: impl FnMut(&[u8], &[u8]) -> Result<ControlFlow<B>, E>,
+    ) -> Result<BoundedScanStop<B>, E>
+    where
+        E: From<StorageError>,
+    {
+        if limit == 0 {
+            let _ = self.is_integer_key(db).map_err(E::from)?;
+            return Ok(BoundedScanStop::ReachedLimit);
+        }
+        enum InnerStop<U> {
+            Limit,
+            User(U),
+        }
+        let mut count = 0usize;
+        let res = self.scan_with(db, start, end, reverse, |k, v| -> Result<ControlFlow<InnerStop<B>>, E> {
+            match each(k, v)? {
+                ControlFlow::Break(b) => return Ok(ControlFlow::Break(InnerStop::User(b))),
+                ControlFlow::Continue(()) => {}
+            }
+            count += 1;
+            if count == limit { Ok(ControlFlow::Break(InnerStop::Limit)) } else { Ok(ControlFlow::Continue(())) }
+        })?;
+        Ok(match res {
+            None => BoundedScanStop::Exhausted(count),
+            Some(InnerStop::Limit) => BoundedScanStop::ReachedLimit,
+            Some(InnerStop::User(b)) => BoundedScanStop::Break(b),
+        })
+    }
+
     /// Optional single-call bounded range scan returning up to `limit` `(key, value)` entries inside
     /// `(start, end)` in ascending (`reverse = false`) or descending (`reverse = true`) order without
     /// geometric cursor prefetch ramp or overshoot past `end` (`Some(rows)` on Hardwood; `None` on Sim).
@@ -771,7 +821,10 @@ mod kv_read_default_tests {
         fn open_subdb_existing(&self, name: &str, _flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {
             if name == "missing" { Ok(None) } else { Ok(Some(SubDbHandle::from_raw(1))) }
         }
-        fn is_integer_key(&self, _db: SubDbHandle) -> Result<bool, StorageError> {
+        fn is_integer_key(&self, db: SubDbHandle) -> Result<bool, StorageError> {
+            if db.raw() == 99 {
+                return Err(StorageError::InvalidArgument("invalid handle".into()));
+            }
             Ok(self.int_key)
         }
     }
@@ -1142,5 +1195,63 @@ mod kv_read_default_tests {
         assert_eq!(writing.reads_from(), 50);
         assert_eq!(writing.pending_commit_seq(), Some(51));
         assert_eq!(writing.effective_seq(), 51);
+    }
+
+    #[test]
+    fn scan_bounded_with_covers_zero_limit_invalid_handle_limit_exhausted_and_break() {
+        let mut mr = MemRw::empty();
+        mr.map.insert(b"a".to_vec(), b"1".to_vec());
+        mr.map.insert(b"b".to_vec(), b"2".to_vec());
+        mr.map.insert(b"c".to_vec(), b"3".to_vec());
+        let sub = SubDbHandle::from_raw(1);
+
+        // `limit == 0` validates `db` handle via `is_integer_key` and returns `ReachedLimit` without calling closure.
+        assert!(matches!(
+            mr.scan_bounded_with::<(), StorageError>(
+                SubDbHandle::from_raw(99),
+                Bound::Unbounded,
+                Bound::Unbounded,
+                false,
+                0,
+                |_, _| {
+                    panic!("closure must not run on invalid handle");
+                }
+            ),
+            Err(StorageError::InvalidArgument(_))
+        ));
+        assert_eq!(
+            mr.scan_bounded_with::<(), StorageError>(sub, Bound::Unbounded, Bound::Unbounded, false, 0, |_, _| {
+                panic!("closure must not run when limit == 0");
+            })
+            .unwrap(),
+            BoundedScanStop::ReachedLimit
+        );
+
+        let mut got = Vec::new();
+        let stop_lim = mr
+            .scan_bounded_with::<(), StorageError>(sub, Bound::Unbounded, Bound::Unbounded, false, 2, |k, v| {
+                got.push((k.to_vec(), v.to_vec()));
+                Ok(ControlFlow::Continue(()))
+            })
+            .unwrap();
+        assert_eq!(stop_lim, BoundedScanStop::ReachedLimit);
+        assert_eq!(got, vec![(b"a".to_vec(), b"1".to_vec()), (b"b".to_vec(), b"2".to_vec())]);
+
+        let mut got_all = Vec::new();
+        let stop_exh = mr
+            .scan_bounded_with::<(), StorageError>(sub, Bound::Unbounded, Bound::Unbounded, true, 5, |k, _| {
+                got_all.push(k.to_vec());
+                Ok(ControlFlow::Continue(()))
+            })
+            .unwrap();
+        assert_eq!(stop_exh, BoundedScanStop::Exhausted(3));
+        assert_eq!(got_all, vec![b"c".to_vec(), b"b".to_vec(), b"a".to_vec()]);
+
+        let stop_brk = mr
+            .scan_bounded_with::<Vec<u8>, StorageError>(sub, Bound::Unbounded, Bound::Unbounded, false, 3, |k, v| {
+                if k == b"b" { Ok(ControlFlow::Break(v.to_vec())) } else { Ok(ControlFlow::Continue(())) }
+            })
+            .unwrap();
+        assert_eq!(stop_brk, BoundedScanStop::Break(b"2".to_vec()));
     }
 }

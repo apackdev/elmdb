@@ -52,28 +52,34 @@ pub fn prefix_terms<R: KvRead>(
     }
 
     let key_prefix = dict_key(prefix);
-    let mut cur = txn.cursor(db)?;
+    let end_key = crate::value::next_prefix(&key_prefix);
+    let end_b = match &end_key {
+        Some(ek) => std::ops::Bound::Excluded(ek.as_slice()),
+        None => std::ops::Bound::Unbounded,
+    };
     let mut heap: std::collections::BinaryHeap<WorstFirst> = std::collections::BinaryHeap::with_capacity(limit + 1);
-    let mut step = cur.seek_ge(&key_prefix)?;
-    while let Some((k, v)) = step {
-        if !k.starts_with(&key_prefix) {
-            break;
-        }
-        let entry = TermDictEntry::decode(&v)?;
-        let term_str =
-            std::str::from_utf8(&k[1..]).map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "non-utf8 dict key"))?;
-        if heap.len() < limit {
-            heap.push(WorstFirst(term_str.to_owned(), entry));
-        } else if let Some(worst) = heap.peek() {
-            let better = entry.doc_freq > worst.1.doc_freq
-                || (entry.doc_freq == worst.1.doc_freq && term_str < worst.0.as_str());
-            if better {
-                heap.pop();
+    txn.scan_with(
+        db,
+        std::ops::Bound::Included(key_prefix.as_slice()),
+        end_b,
+        false,
+        |k, v| -> Result<std::ops::ControlFlow<()>> {
+            let entry = TermDictEntry::decode(v)?;
+            let term_str =
+                std::str::from_utf8(&k[1..]).map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "non-utf8 dict key"))?;
+            if heap.len() < limit {
                 heap.push(WorstFirst(term_str.to_owned(), entry));
+            } else if let Some(worst) = heap.peek() {
+                let better = entry.doc_freq > worst.1.doc_freq
+                    || (entry.doc_freq == worst.1.doc_freq && term_str < worst.0.as_str());
+                if better {
+                    heap.pop();
+                    heap.push(WorstFirst(term_str.to_owned(), entry));
+                }
             }
-        }
-        step = cur.next()?;
-    }
+            Ok(std::ops::ControlFlow::Continue(()))
+        },
+    )?;
     let mut matches: Vec<(String, TermDictEntry)> = heap.into_iter().map(|w| (w.0, w.1)).collect();
     matches.sort_by(|a, b| b.1.doc_freq.cmp(&a.1.doc_freq).then_with(|| a.0.cmp(&b.0)));
     Ok(matches)
@@ -162,10 +168,10 @@ impl<'a> PhraseVerifier<'a> {
             let idx = if let Some(&existing) = index_by_term.get(term.as_str()) {
                 existing
             } else {
-                let Some(raw) = txn.get(db, &dict_key(term))? else {
+                let Some(entry) = txn.get_with(db, &dict_key(term), TermDictEntry::decode)? else {
                     return Ok(None);
                 };
-                if TermDictEntry::decode(&raw)?.doc_freq == 0 {
+                if entry.doc_freq == 0 {
                     return Ok(None);
                 }
                 let idx = unique_terms.len();
@@ -316,187 +322,357 @@ pub(super) const MAX_VALID_BUCKET: u64 = 1u64 << (64 - BLOCK_SHIFT);
 /// Maximum number of dictionary terms expanded per query token when `prefix: true`.
 pub const MAX_PREFIX_EXPANSIONS: usize = 64;
 
-/// Block-Max WAND cursor over a single term's BP128 posting blocks.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct BlockMeta {
+    pub(super) bucket: u64,
+    pub(super) max_tf: u32,
+    pub(super) min_len: u64,
+    pub(super) max_off: u8,
+}
+
+/// Lazy Block-Max WAND cursor over a single term's BP128 posting blocks:
+/// never scans all `TAG_BLOCK` headers upfront — seeks directly to `target_bucket` on demand
+/// and accounts for skipped blocks in O(log B) via `KvRead::count_in`.
 pub(super) struct BmwTermCursor {
-    /// Reusable LMDB lookup key buffer `[TAG_BLOCK, term..., 0x00, bucket(8B BE)]` (zero alloc per block!).
+    pub(super) prefix_len: usize,
+    /// Reusable lookup key buffer `[TAG_BLOCK, term..., 0x00, bucket(8B BE)]`.
     pub(super) key_buf: Vec<u8>,
+    /// Inclusive upper-bound key `[TAG_BLOCK, term..., 0x00, 0xFF; 8]`.
+    pub(super) max_key: Vec<u8>,
     pub(super) idf: f64,
     pub(super) term_ub: f64,
-    /// `(bucket, max_weighted_tf, min_weighted_doc_len, max_doc_offset)` — raw BP128 frames are fetched lazily!
-    pub(super) blocks: Vec<(u64, u32, u64, u8)>,
-    pub(super) block_idx: usize,
-    pub(super) decoded_block_idx: Option<usize>,
+    pub(super) cur_block: Option<BlockMeta>,
+    /// Cached 2-block header lookahead `(queried_bucket, first_ge_block, second_ge_bucket)` shared
+    /// across `block_ub_at` and `block_end_covering` at the same WAND pivot.
+    pub(super) probe: Option<(u64, Option<BlockMeta>, Option<u64>)>,
     pub(super) decoded: Vec<Posting>,
     pub(super) post_idx: usize,
     pub(super) cur_doc: Option<EntityKey>,
     pub(super) cur_posting: Option<Posting>,
+    pub(super) eof: bool,
     /// Count of posting blocks skipped by BMW upper-bound pruning (telemetry for tests/EXPLAIN).
     pub(super) blocks_pruned: usize,
 }
 
 impl BmwTermCursor {
-    pub(super) fn open<R: KvRead>(txn: &R, db: SubDbHandle, term: &str, stats: &TextStats) -> Result<Option<Self>> {
-        let Some(dict_raw) = txn.get(db, &dict_key(term))? else {
-            return Ok(None);
-        };
-        let dict = TermDictEntry::decode(&dict_raw)?;
+    pub(super) fn open_from_dict<R: KvRead>(
+        txn: &R,
+        db: SubDbHandle,
+        term: &str,
+        dict: TermDictEntry,
+        stats: &TextStats,
+        initial_target: EntityKey,
+    ) -> Result<(Option<Self>, usize)> {
         if dict.doc_freq == 0 {
-            return Ok(None);
+            return Ok((None, 0));
         }
         let avgdl = (stats.total_weighted_len as f64 / stats.doc_count.max(1) as f64).max(1.0);
         let idf = bm25_idf(stats.doc_count, dict.doc_freq);
         let term_ub = bm25_term_score(idf, dict.max_weighted_tf, dict.min_weighted_doc_len, avgdl);
 
-        let mut prefix = Vec::with_capacity(2 + term.len());
-        prefix.push(TAG_BLOCK);
-        prefix.extend_from_slice(term.as_bytes());
-        prefix.push(0x00);
-
-        let mut blocks = Vec::new();
-        {
-            let mut cur = txn.cursor(db)?;
-            let mut step = cur.seek_ge(&prefix)?;
-            while let Some((k, v)) = step {
-                if k.len() != prefix.len() + 8 || !k.starts_with(&prefix) {
-                    break;
-                }
-                let bucket = u64::from_be_bytes(k[prefix.len()..prefix.len() + 8].try_into().expect("8"));
-                if bucket >= MAX_VALID_BUCKET {
-                    return Err(ElmdbError::new(ErrorCode::Corrupted, "posting block bucket out of u64 key range"));
-                }
-                let (max_tf, min_len, max_doc_offset, _) = PostingBlock::decode_header(&v)?;
-                blocks.push((bucket, max_tf, min_len, max_doc_offset));
-                step = cur.next()?;
-            }
-        }
-        if blocks.is_empty() {
-            return Ok(None);
-        }
-        let mut key_buf = Vec::with_capacity(prefix.len() + 8);
-        key_buf.extend_from_slice(&prefix);
+        let prefix_len = 2 + term.len();
+        let mut key_buf = Vec::with_capacity(prefix_len + 8);
+        key_buf.push(TAG_BLOCK);
+        key_buf.extend_from_slice(term.as_bytes());
+        key_buf.push(0x00);
         key_buf.extend_from_slice(&0u64.to_be_bytes());
+
+        let mut max_key = Vec::with_capacity(prefix_len + 8);
+        max_key.extend_from_slice(&key_buf[..prefix_len]);
+        max_key.extend_from_slice(&u64::MAX.to_be_bytes());
+
         let mut c = Self {
+            prefix_len,
             key_buf,
+            max_key,
             idf,
             term_ub,
-            blocks,
-            block_idx: 0,
-            decoded_block_idx: None,
+            cur_block: None,
+            probe: None,
             decoded: Vec::with_capacity(128),
             post_idx: 0,
             cur_doc: None,
             cur_posting: None,
+            eof: false,
             blocks_pruned: 0,
         };
-        c.advance_to(txn, db, EntityKey(0))?;
-        Ok(Some(c))
+        c.advance_to(txn, db, initial_target)?;
+        if c.cur_doc.is_none() {
+            return Ok((None, c.blocks_pruned));
+        }
+        Ok((Some(c), 0))
     }
 
-    pub(super) fn exhaust(&mut self) {
-        if self.block_idx < self.blocks.len() {
-            let remaining =
-                self.blocks.len() - self.block_idx - usize::from(self.decoded_block_idx == Some(self.block_idx));
-            self.blocks_pruned += remaining;
+    fn write_bucket_key(&mut self, bucket: u64) {
+        let off = self.prefix_len;
+        self.key_buf[off..off + 8].copy_from_slice(&bucket.to_be_bytes());
+    }
+
+    fn parse_block_entry(&self, k: &[u8], v: &[u8]) -> Result<BlockMeta> {
+        if k.len() != self.prefix_len + 8 || !k.starts_with(&self.key_buf[..self.prefix_len]) {
+            return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt posting block key"));
         }
-        self.block_idx = self.blocks.len();
-        self.decoded_block_idx = None;
+        let bucket = u64::from_be_bytes(k[self.prefix_len..self.prefix_len + 8].try_into().expect("8"));
+        if bucket >= MAX_VALID_BUCKET {
+            return Err(ElmdbError::new(ErrorCode::Corrupted, "posting block bucket out of u64 key range"));
+        }
+        let (max_tf, min_len, max_off, _) = PostingBlock::decode_header(v)?;
+        Ok(BlockMeta { bucket, max_tf, min_len, max_off })
+    }
+
+    /// Counts posting blocks in the half-open bucket interval `[lo_inc, hi_exc)`.
+    fn count_blocks_half_open<R: KvRead>(
+        &mut self,
+        txn: &R,
+        db: SubDbHandle,
+        lo_inc: u64,
+        hi_exc: u64,
+    ) -> Result<usize> {
+        let mut lo_key = self.key_buf.clone();
+        lo_key[self.prefix_len..].copy_from_slice(&lo_inc.to_be_bytes());
+        let mut hi_key = self.key_buf.clone();
+        hi_key[self.prefix_len..].copy_from_slice(&hi_exc.to_be_bytes());
+        let start_b = std::ops::Bound::Included(lo_key.as_slice());
+        let end_b = std::ops::Bound::Excluded(hi_key.as_slice());
+        if let Some(n) = txn.count_in(db, start_b, end_b)? {
+            return Ok(n as usize);
+        }
+        let mut n = 0usize;
+        txn.scan_with(db, start_b, end_b, false, |k, v| -> Result<std::ops::ControlFlow<()>> {
+            let _ = self.parse_block_entry(k, v)?;
+            n += 1;
+            Ok(std::ops::ControlFlow::Continue(()))
+        })?;
+        Ok(n)
+    }
+
+    fn probe_ge<R: KvRead>(
+        &mut self,
+        txn: &R,
+        db: SubDbHandle,
+        target_bucket: u64,
+    ) -> Result<(Option<BlockMeta>, Option<u64>)> {
+        if let Some((qb, first, second)) = self.probe
+            && qb == target_bucket
+        {
+            return Ok((first, second));
+        }
+        self.write_bucket_key(target_bucket);
+        let mut first: Option<BlockMeta> = None;
+        let mut second: Option<u64> = None;
+        txn.scan_with(
+            db,
+            std::ops::Bound::Included(self.key_buf.as_slice()),
+            std::ops::Bound::Included(self.max_key.as_slice()),
+            false,
+            |k, v| -> Result<std::ops::ControlFlow<()>> {
+                let meta = self.parse_block_entry(k, v)?;
+                if first.is_none() {
+                    first = Some(meta);
+                    Ok(std::ops::ControlFlow::Continue(()))
+                } else {
+                    second = Some(meta.bucket);
+                    Ok(std::ops::ControlFlow::Break(()))
+                }
+            },
+        )?;
+        self.probe = Some((target_bucket, first, second));
+        Ok((first, second))
+    }
+
+    pub(super) fn exhaust<R: KvRead>(&mut self, txn: &R, db: SubDbHandle) -> Result<()> {
+        if !self.eof {
+            if let Some(cb) = self.cur_block {
+                let rem = self.count_blocks_half_open(txn, db, cb.bucket + 1, MAX_VALID_BUCKET)?;
+                self.blocks_pruned += rem;
+            }
+            self.eof = true;
+        }
+        self.cur_block = None;
+        self.probe = None;
         self.cur_doc = None;
         self.cur_posting = None;
+        Ok(())
     }
 
-    pub(super) fn block_ub_at(&self, target: EntityKey, avgdl: f64) -> f64 {
-        let target_bucket = target.0 >> BLOCK_SHIFT;
-        let idx = self.blocks[self.block_idx..].partition_point(|(b, _, _, _)| *b < target_bucket) + self.block_idx;
-        if idx >= self.blocks.len() || self.blocks[idx].0 != target_bucket {
-            return 0.0;
+    pub(super) fn block_ub_at<R: KvRead>(
+        &mut self,
+        txn: &R,
+        db: SubDbHandle,
+        target: EntityKey,
+        avgdl: f64,
+    ) -> Result<f64> {
+        if self.eof {
+            return Ok(0.0);
         }
-        let (_, max_tf, min_len, _) = self.blocks[idx];
-        bm25_term_score(self.idf, max_tf, min_len, avgdl)
+        let target_bucket = target.0 >> BLOCK_SHIFT;
+        if let Some(cb) = self.cur_block {
+            match cb.bucket.cmp(&target_bucket) {
+                Ordering::Equal => return Ok(bm25_term_score(self.idf, cb.max_tf, cb.min_len, avgdl)),
+                Ordering::Greater => return Ok(0.0),
+                Ordering::Less => {}
+            }
+        }
+        let (first, _) = self.probe_ge(txn, db, target_bucket)?;
+        match first {
+            Some(b) if b.bucket == target_bucket => Ok(bm25_term_score(self.idf, b.max_tf, b.min_len, avgdl)),
+            _ => Ok(0.0),
+        }
     }
 
-    pub(super) fn block_end_covering(&self, target: EntityKey) -> u64 {
-        let target_bucket = target.0 >> BLOCK_SHIFT;
-        let idx = self.blocks[self.block_idx..].partition_point(|(b, _, _, _)| *b < target_bucket) + self.block_idx;
-        if idx >= self.blocks.len() {
-            return u64::MAX;
+    pub(super) fn block_end_covering<R: KvRead>(&mut self, txn: &R, db: SubDbHandle, target: EntityKey) -> Result<u64> {
+        if self.eof {
+            return Ok(u64::MAX);
         }
-        let (b, _, _, max_off) = self.blocks[idx];
-        if b == target_bucket {
-            let end_in_block = (b << BLOCK_SHIFT) | (max_off as u64);
+        let target_bucket = target.0 >> BLOCK_SHIFT;
+        if let Some(cb) = self.cur_block {
+            match cb.bucket.cmp(&target_bucket) {
+                Ordering::Equal => {
+                    let end_in_block = (cb.bucket << BLOCK_SHIFT) | (cb.max_off as u64);
+                    if end_in_block >= target.0 {
+                        return Ok(end_in_block);
+                    }
+                }
+                Ordering::Greater => return Ok((cb.bucket << BLOCK_SHIFT).saturating_sub(1)),
+                Ordering::Less => {}
+            }
+        }
+        let (first, second) = self.probe_ge(txn, db, target_bucket)?;
+        let Some(b) = first else {
+            return Ok(u64::MAX);
+        };
+        if b.bucket == target_bucket {
+            let end_in_block = (b.bucket << BLOCK_SHIFT) | (b.max_off as u64);
             if end_in_block >= target.0 {
-                end_in_block
-            } else if idx + 1 < self.blocks.len() {
-                (self.blocks[idx + 1].0 << BLOCK_SHIFT).saturating_sub(1)
+                Ok(end_in_block)
+            } else if let Some(next_b) = second {
+                Ok((next_b << BLOCK_SHIFT).saturating_sub(1))
             } else {
-                u64::MAX
+                Ok(u64::MAX)
             }
         } else {
-            // Next block starts strictly after target_bucket; safe to jump to start of that block - 1.
-            (b << BLOCK_SHIFT).saturating_sub(1)
+            Ok((b.bucket << BLOCK_SHIFT).saturating_sub(1))
         }
     }
 
-    /// Advances cursor to the smallest `EntityKey >= target`, skipping entire BP128 blocks without decoding them.
+    /// Advances cursor to the smallest `EntityKey >= target`, skipping entire BP128 blocks in O(log B).
     pub(super) fn advance_to<R: KvRead>(&mut self, txn: &R, db: SubDbHandle, target: EntityKey) -> Result<()> {
         if let Some(cur) = self.cur_doc
             && cur >= target
         {
             return Ok(());
         }
-        let target_bucket = target.0 >> BLOCK_SHIFT;
-        if self.block_idx < self.blocks.len() && self.blocks[self.block_idx].0 < target_bucket {
-            let new_idx =
-                self.blocks[self.block_idx..].partition_point(|(b, _, _, _)| *b < target_bucket) + self.block_idx;
-            if new_idx > self.block_idx {
-                let skipped = new_idx - self.block_idx - usize::from(self.decoded_block_idx == Some(self.block_idx));
-                self.blocks_pruned += skipped;
-            }
-            self.block_idx = new_idx;
-            self.decoded_block_idx = None;
-            self.post_idx = 0;
+        if self.eof {
+            return Ok(());
         }
+        let target_bucket = target.0 >> BLOCK_SHIFT;
 
-        while self.block_idx < self.blocks.len() {
-            let (bucket, _, _, max_off) = self.blocks[self.block_idx];
-            if bucket == target_bucket && ((bucket << BLOCK_SHIFT) | (max_off as u64)) < target.0 {
-                // Header `max_doc_offset` proves no doc >= target exists in this block — skip without decoding!
-                if self.decoded_block_idx != Some(self.block_idx) {
-                    self.blocks_pruned += 1;
-                }
-                self.block_idx += 1;
-                self.decoded_block_idx = None;
-                self.post_idx = 0;
-                continue;
-            }
-            if self.decoded_block_idx != Some(self.block_idx) {
-                let klen = self.key_buf.len();
-                self.key_buf[klen - 8..].copy_from_slice(&bucket.to_be_bytes());
-                let raw = txn
-                    .get(db, &self.key_buf)?
-                    .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "missing posting block during BMW scan"))?;
-                PostingBlock::decode_into(&raw, &mut self.decoded)?;
-                self.decoded_block_idx = Some(self.block_idx);
-                self.post_idx = 0;
-            }
-            let base = bucket << BLOCK_SHIFT;
-            if bucket == target_bucket {
+        // Fast intra-block advance (`0` KV calls when `target` falls inside the already-decoded block).
+        if let Some(cb) = self.cur_block
+            && cb.bucket == target_bucket
+        {
+            let end_in_block = (cb.bucket << BLOCK_SHIFT) | (cb.max_off as u64);
+            if end_in_block >= target.0 {
                 let target_off = (target.0 & ((1u64 << BLOCK_SHIFT) - 1)) as u8;
                 let idx = self.decoded[self.post_idx..].partition_point(|p| p.offset < target_off) + self.post_idx;
                 self.post_idx = idx;
+                if self.post_idx < self.decoded.len() {
+                    let p = self.decoded[self.post_idx];
+                    self.cur_doc = Some(EntityKey((cb.bucket << BLOCK_SHIFT) | (p.offset as u64)));
+                    self.cur_posting = Some(p);
+                    return Ok(());
+                }
             }
-            if self.post_idx < self.decoded.len() {
-                let p = self.decoded[self.post_idx];
-                let ek = EntityKey(base | (p.offset as u64));
-                self.cur_doc = Some(ek);
-                self.cur_posting = Some(p);
-                return Ok(());
-            }
-            self.block_idx += 1;
-            self.decoded_block_idx = None;
-            self.post_idx = 0;
         }
-        self.cur_doc = None;
-        self.cur_posting = None;
+
+        let seek_bucket = match self.cur_block {
+            None => {
+                if target_bucket > 0 {
+                    let skipped = self.count_blocks_half_open(txn, db, 0, target_bucket)?;
+                    self.blocks_pruned += skipped;
+                }
+                target_bucket
+            }
+            Some(cb) if cb.bucket < target_bucket => {
+                if cb.bucket + 1 < target_bucket {
+                    let skipped = self.count_blocks_half_open(txn, db, cb.bucket + 1, target_bucket)?;
+                    self.blocks_pruned += skipped;
+                }
+                target_bucket
+            }
+            Some(cb) => match cb.bucket.checked_add(1) {
+                Some(next_b) if next_b < MAX_VALID_BUCKET => next_b,
+                _ => {
+                    self.eof = true;
+                    self.cur_block = None;
+                    self.cur_doc = None;
+                    self.cur_posting = None;
+                    return Ok(());
+                }
+            },
+        };
+
+        self.write_bucket_key(seek_bucket);
+        let mut landed = false;
+        let mut extra_pruned = 0usize;
+        let mut next_block: Option<BlockMeta> = None;
+        let mut next_doc: Option<EntityKey> = None;
+        let mut next_posting: Option<Posting> = None;
+        let mut next_post_idx = 0usize;
+
+        let prefix_len = self.prefix_len;
+        let prefix_bytes = self.key_buf[..prefix_len].to_vec();
+        txn.scan_with(
+            db,
+            std::ops::Bound::Included(self.key_buf.as_slice()),
+            std::ops::Bound::Included(self.max_key.as_slice()),
+            false,
+            |k, v| -> Result<std::ops::ControlFlow<()>> {
+                if k.len() != prefix_len + 8 || !k.starts_with(&prefix_bytes) {
+                    return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt posting block key"));
+                }
+                let bucket = u64::from_be_bytes(k[prefix_len..prefix_len + 8].try_into().expect("8"));
+                if bucket >= MAX_VALID_BUCKET {
+                    return Err(ElmdbError::new(ErrorCode::Corrupted, "posting block bucket out of u64 key range"));
+                }
+                let (max_tf, min_len, max_off, _) = PostingBlock::decode_header(v)?;
+                if bucket == target_bucket && ((bucket << BLOCK_SHIFT) | (max_off as u64)) < target.0 {
+                    extra_pruned += 1;
+                    return Ok(std::ops::ControlFlow::Continue(()));
+                }
+                PostingBlock::decode_into(v, &mut self.decoded)?;
+                let pidx = if bucket == target_bucket {
+                    let target_off = (target.0 & ((1u64 << BLOCK_SHIFT) - 1)) as u8;
+                    self.decoded.partition_point(|p| p.offset < target_off)
+                } else {
+                    0
+                };
+                if pidx < self.decoded.len() {
+                    let p = self.decoded[pidx];
+                    next_block = Some(BlockMeta { bucket, max_tf, min_len, max_off });
+                    next_doc = Some(EntityKey((bucket << BLOCK_SHIFT) | (p.offset as u64)));
+                    next_posting = Some(p);
+                    next_post_idx = pidx;
+                    landed = true;
+                    return Ok(std::ops::ControlFlow::Break(()));
+                }
+                Ok(std::ops::ControlFlow::Continue(()))
+            },
+        )?;
+
+        self.blocks_pruned += extra_pruned;
+        self.probe = None;
+        if landed {
+            self.cur_block = next_block;
+            self.post_idx = next_post_idx;
+            self.cur_doc = next_doc;
+            self.cur_posting = next_posting;
+        } else {
+            self.eof = true;
+            self.cur_block = None;
+            self.cur_doc = None;
+            self.cur_posting = None;
+        }
         Ok(())
     }
 }
@@ -525,53 +701,74 @@ pub fn expanded_prefix_terms<R: KvRead>(
     let mut expanded = prefix_terms(txn, db, prefix, MAX_PREFIX_EXPANSIONS)?;
     // Guarantee the exact term itself is never dropped by top-N truncation.
     if !expanded.iter().any(|(t, _)| t == prefix)
-        && let Some(raw) = txn.get(db, &dict_key(prefix))?
+        && let Some(entry) = txn.get_with(db, &dict_key(prefix), TermDictEntry::decode)?
+        && entry.doc_freq > 0
     {
-        let entry = TermDictEntry::decode(&raw)?;
-        if entry.doc_freq > 0 {
-            expanded.push((prefix.to_owned(), entry));
-        }
+        expanded.push((prefix.to_owned(), entry));
     }
     Ok(expanded)
 }
 
 impl PrefixGroupCursor {
-    pub(super) fn open<R: KvRead>(txn: &R, db: SubDbHandle, prefix: &str, stats: &TextStats) -> Result<Option<Self>> {
-        let expanded = expanded_prefix_terms(txn, db, prefix)?;
+    pub(super) fn open_from_expanded<R: KvRead>(
+        txn: &R,
+        db: SubDbHandle,
+        expanded: Vec<(String, TermDictEntry)>,
+        stats: &TextStats,
+        initial_target: EntityKey,
+    ) -> Result<(Option<Self>, usize)> {
         if expanded.is_empty() {
-            return Ok(None);
+            return Ok((None, 0));
         }
         let mut children = Vec::with_capacity(expanded.len());
         let mut term_ub = 0.0f64;
-        for (term, _) in expanded {
-            if let Some(c) = BmwTermCursor::open(txn, db, &term, stats)? {
+        let mut blocks_pruned = 0usize;
+        for (term, dict) in expanded {
+            let (opt_c, eof_pruned) = BmwTermCursor::open_from_dict(txn, db, &term, dict, stats, initial_target)?;
+            blocks_pruned += eof_pruned;
+            if let Some(c) = opt_c {
                 term_ub = term_ub.max(c.term_ub);
                 children.push(c);
             }
         }
         if children.is_empty() {
-            return Ok(None);
+            return Ok((None, blocks_pruned));
         }
         let cur_doc = children.iter().filter_map(|c| c.cur_doc).min();
-        Ok(Some(Self { children, term_ub, cur_doc, blocks_pruned: 0 }))
+        Ok((Some(Self { children, term_ub, cur_doc, blocks_pruned }), 0))
     }
 
-    pub(super) fn exhaust(&mut self) {
+    pub(super) fn exhaust<R: KvRead>(&mut self, txn: &R, db: SubDbHandle) -> Result<()> {
         for c in &mut self.children {
-            c.exhaust();
+            c.exhaust(txn, db)?;
             self.blocks_pruned += c.blocks_pruned;
             c.blocks_pruned = 0;
         }
         self.children.clear();
         self.cur_doc = None;
+        Ok(())
     }
 
-    pub(super) fn block_ub_at(&self, target: EntityKey, avgdl: f64) -> f64 {
-        self.children.iter().map(|c| c.block_ub_at(target, avgdl)).fold(0.0f64, f64::max)
+    pub(super) fn block_ub_at<R: KvRead>(
+        &mut self,
+        txn: &R,
+        db: SubDbHandle,
+        target: EntityKey,
+        avgdl: f64,
+    ) -> Result<f64> {
+        let mut best = 0.0f64;
+        for c in &mut self.children {
+            best = best.max(c.block_ub_at(txn, db, target, avgdl)?);
+        }
+        Ok(best)
     }
 
-    pub(super) fn block_end_covering(&self, target: EntityKey) -> u64 {
-        self.children.iter().map(|c| c.block_end_covering(target)).min().unwrap_or(u64::MAX)
+    pub(super) fn block_end_covering<R: KvRead>(&mut self, txn: &R, db: SubDbHandle, target: EntityKey) -> Result<u64> {
+        let mut min_end = u64::MAX;
+        for c in &mut self.children {
+            min_end = min_end.min(c.block_end_covering(txn, db, target)?);
+        }
+        Ok(min_end)
     }
 
     pub(super) fn score_at(&self, doc: EntityKey, avgdl: f64) -> f64 {
@@ -644,24 +841,30 @@ impl QueryTermCursor {
         }
     }
 
-    pub(super) fn exhaust(&mut self) {
+    pub(super) fn exhaust<R: KvRead>(&mut self, txn: &R, db: SubDbHandle) -> Result<()> {
         match self {
-            Self::Single(c) => c.exhaust(),
-            Self::Prefix(g) => g.exhaust(),
+            Self::Single(c) => c.exhaust(txn, db),
+            Self::Prefix(g) => g.exhaust(txn, db),
         }
     }
 
-    pub(super) fn block_ub_at(&self, target: EntityKey, avgdl: f64) -> f64 {
+    pub(super) fn block_ub_at<R: KvRead>(
+        &mut self,
+        txn: &R,
+        db: SubDbHandle,
+        target: EntityKey,
+        avgdl: f64,
+    ) -> Result<f64> {
         match self {
-            Self::Single(c) => c.block_ub_at(target, avgdl),
-            Self::Prefix(g) => g.block_ub_at(target, avgdl),
+            Self::Single(c) => c.block_ub_at(txn, db, target, avgdl),
+            Self::Prefix(g) => g.block_ub_at(txn, db, target, avgdl),
         }
     }
 
-    pub(super) fn block_end_covering(&self, target: EntityKey) -> u64 {
+    pub(super) fn block_end_covering<R: KvRead>(&mut self, txn: &R, db: SubDbHandle, target: EntityKey) -> Result<u64> {
         match self {
-            Self::Single(c) => c.block_end_covering(target),
-            Self::Prefix(g) => g.block_end_covering(target),
+            Self::Single(c) => c.block_end_covering(txn, db, target),
+            Self::Prefix(g) => g.block_end_covering(txn, db, target),
         }
     }
 
@@ -745,13 +948,38 @@ pub fn search_bmw_full<R: KvRead>(
     phrase: Option<&[(String, u32)]>,
     candidates: Option<&FxHashSet<EntityKey>>,
 ) -> Result<(Vec<TextHit>, BmwSearchStats)> {
+    search_bmw_full_budgeted(
+        txn,
+        db,
+        query,
+        top_k,
+        require_all,
+        prefix,
+        phrase,
+        candidates,
+        &mut crate::ScanBudget::unbounded(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn search_bmw_full_budgeted<R: KvRead>(
+    txn: &R,
+    db: SubDbHandle,
+    query: &str,
+    top_k: usize,
+    require_all: bool,
+    prefix: bool,
+    phrase: Option<&[(String, u32)]>,
+    candidates: Option<&FxHashSet<EntityKey>>,
+    budget: &mut crate::ScanBudget<'_>,
+) -> Result<(Vec<TextHit>, BmwSearchStats)> {
     if top_k == 0 {
         return Ok((Vec::new(), BmwSearchStats::default()));
     }
-    let Some(stats_raw) = txn.get(db, &[TAG_STATS])? else {
+    budget.check_cancel()?;
+    let Some(stats) = txn.get_with(db, &[TAG_STATS], TextStats::decode)? else {
         return Ok((Vec::new(), BmwSearchStats::default()));
     };
-    let stats = TextStats::decode(&stats_raw)?;
     if stats.doc_count == 0 {
         return Ok((Vec::new(), BmwSearchStats::default()));
     }
@@ -778,37 +1006,108 @@ pub fn search_bmw_full<R: KvRead>(
         return Ok((Vec::new(), BmwSearchStats::default()));
     }
 
-    let mut cursors: Vec<(usize, QueryTermCursor)> = Vec::with_capacity(terms.len());
+    enum PlannedTerm {
+        Single { term: String, dict: TermDictEntry },
+        Prefix { expanded: Vec<(String, TermDictEntry)> },
+    }
+
+    // Phase 1: pre-check dictionary metadata (`TAG_DICT`) BEFORE opening any `TAG_BLOCK` cursor!
+    // In `require_all` (`AND`) mode, a single 0-df term exits immediately with 0 `TAG_BLOCK` scans.
+    let mut planned: Vec<(usize, u64, PlannedTerm)> = Vec::with_capacity(terms.len());
     for (qidx, t) in terms.iter().enumerate() {
-        let opened = if prefix {
-            PrefixGroupCursor::open(txn, db, t, &stats)?.map(|mut g| {
-                if g.children.len() == 1 {
-                    QueryTermCursor::Single(g.children.pop().expect("len 1"))
-                } else {
-                    QueryTermCursor::Prefix(g)
-                }
-            })
-        } else {
-            BmwTermCursor::open(txn, db, t, &stats)?.map(QueryTermCursor::Single)
-        };
-        match opened {
-            Some(c) => cursors.push((qidx, c)),
-            None => {
+        if prefix {
+            let expanded = expanded_prefix_terms(txn, db, t)?;
+            let sum_df: u64 = expanded.iter().map(|(_, d)| u64::from(d.doc_freq)).sum();
+            if expanded.is_empty() || sum_df == 0 {
                 if require_all {
                     return Ok((Vec::new(), BmwSearchStats::default()));
+                }
+                continue;
+            }
+            planned.push((qidx, sum_df, PlannedTerm::Prefix { expanded }));
+        } else {
+            let Some(dict) = txn.get_with(db, &dict_key(t), TermDictEntry::decode)? else {
+                if require_all {
+                    return Ok((Vec::new(), BmwSearchStats::default()));
+                }
+                continue;
+            };
+            if dict.doc_freq == 0 {
+                if require_all {
+                    return Ok((Vec::new(), BmwSearchStats::default()));
+                }
+                continue;
+            }
+            planned.push((qidx, u64::from(dict.doc_freq), PlannedTerm::Single { term: t.clone(), dict }));
+        }
+    }
+    if planned.is_empty() {
+        return Ok((Vec::new(), BmwSearchStats::default()));
+    }
+
+    // Sort surviving terms ascending by effective `doc_freq` so `require_all` opens the rarest
+    // term first and seeks common terms directly to `lead_doc`!
+    planned.sort_by_key(|&(qidx, df, _)| (df, qidx));
+
+    let mut search_stats = BmwSearchStats::default();
+    let mut cursors: Vec<(usize, QueryTermCursor)> = Vec::with_capacity(planned.len());
+    let mut lead_doc = EntityKey(0);
+    for (qidx, _, spec) in planned {
+        let initial_target = if require_all { lead_doc } else { EntityKey(0) };
+        let (opened, eof_pruned) = match spec {
+            PlannedTerm::Single { term, dict } => {
+                let (opt, pruned) = BmwTermCursor::open_from_dict(txn, db, &term, dict, &stats, initial_target)?;
+                (opt.map(QueryTermCursor::Single), pruned)
+            }
+            PlannedTerm::Prefix { expanded } => {
+                let (opt, pruned) = PrefixGroupCursor::open_from_expanded(txn, db, expanded, &stats, initial_target)?;
+                (
+                    opt.map(|mut g| {
+                        if g.children.len() == 1 {
+                            let mut child = g.children.pop().expect("len 1");
+                            child.blocks_pruned += g.blocks_pruned;
+                            QueryTermCursor::Single(child)
+                        } else {
+                            QueryTermCursor::Prefix(g)
+                        }
+                    }),
+                    pruned,
+                )
+            }
+        };
+        search_stats.blocks_pruned += eof_pruned;
+        match opened {
+            Some(c) => {
+                if require_all && let Some(d) = c.cur_doc() {
+                    lead_doc = lead_doc.max(d);
+                }
+                cursors.push((qidx, c));
+            }
+            None => {
+                if require_all {
+                    for (_, mut c) in cursors {
+                        c.exhaust(txn, db)?;
+                        search_stats.blocks_pruned += c.total_blocks_pruned();
+                    }
+                    return Ok((Vec::new(), search_stats));
                 }
             }
         }
     }
     if cursors.is_empty() {
-        return Ok((Vec::new(), BmwSearchStats::default()));
+        return Ok((Vec::new(), search_stats));
     }
 
+    let init_heap_cap = top_k.min(stats.doc_count as usize).min(64);
     let mut term_scores: Vec<f64> = vec![0.0; terms.len()];
-    let mut heap: BinaryHeap<HeapHit> = BinaryHeap::with_capacity(top_k.min(4096));
-    let mut search_stats = BmwSearchStats::default();
+    let mut heap: BinaryHeap<HeapHit> = BinaryHeap::with_capacity(init_heap_cap);
+    let mut steps: usize = 0;
 
     loop {
+        steps = steps.wrapping_add(1);
+        if (steps & 255) == 0 {
+            budget.check_cancel()?;
+        }
         // Drop exhausted cursors (accounting for their pruned blocks before dropping!).
         if require_all && cursors.iter().any(|(_, c)| c.cur_doc().is_none()) {
             break;
@@ -865,16 +1164,16 @@ pub fn search_bmw_full<R: KvRead>(
         // Block-Max upper-bound check before scoring or aligning!
         if heap.len() == top_k {
             let mut block_sum = 0.0;
-            for (_, c) in &cursors[..=pivot_idx] {
-                block_sum += c.block_ub_at(pivot_doc, avgdl);
+            for (_, c) in &mut cursors[..=pivot_idx] {
+                block_sum += c.block_ub_at(txn, db, pivot_doc, avgdl)?;
             }
             if block_sum + eps < threshold {
                 // Skip safely past the shallowest block boundary covering `pivot_doc`, clamped by the
                 // next cursor strictly after `pivot_doc` in OR mode so we never skip a doc where
                 // trailing terms enter and combine to beat `threshold`!
                 let mut next_target = u64::MAX;
-                for (_, c) in &cursors[..=pivot_idx] {
-                    next_target = next_target.min(c.block_end_covering(pivot_doc));
+                for (_, c) in &mut cursors[..=pivot_idx] {
+                    next_target = next_target.min(c.block_end_covering(txn, db, pivot_doc)?);
                 }
                 let next_after_block = next_target.checked_add(1);
                 let next_after_pivot = pivot_doc.0.checked_add(1);
@@ -900,7 +1199,7 @@ pub fn search_bmw_full<R: KvRead>(
                         }
                         None => {
                             for (_, c) in &mut cursors {
-                                c.exhaust();
+                                c.exhaust(txn, db)?;
                             }
                         }
                     }
@@ -912,7 +1211,7 @@ pub fn search_bmw_full<R: KvRead>(
                         .map_or(0, |(idx, _)| idx);
                     match jump_opt {
                         Some(j) => cursors[target_cursor].1.advance_to(txn, db, EntityKey(j))?,
-                        None => cursors[target_cursor].1.exhaust(),
+                        None => cursors[target_cursor].1.exhaust(txn, db)?,
                     }
                 }
                 continue;
@@ -950,6 +1249,7 @@ pub fn search_bmw_full<R: KvRead>(
                     search_stats.docs_scored += 1;
                     let candidate = HeapHit { score, key: pivot_doc };
                     if heap.len() < top_k {
+                        budget.charge(16)?;
                         heap.push(candidate);
                     } else if candidate.cmp(heap.peek().unwrap()) == Ordering::Less {
                         heap.pop();
@@ -966,7 +1266,7 @@ pub fn search_bmw_full<R: KvRead>(
                     }
                 } else {
                     for (_, c) in &mut cursors {
-                        c.exhaust();
+                        c.exhaust(txn, db)?;
                     }
                 }
             } else {
@@ -979,7 +1279,7 @@ pub fn search_bmw_full<R: KvRead>(
                     }
                     None => {
                         for (_, c) in &mut cursors[..=pivot_idx] {
-                            c.exhaust();
+                            c.exhaust(txn, db)?;
                         }
                     }
                 }
@@ -995,7 +1295,7 @@ pub fn search_bmw_full<R: KvRead>(
     }
 
     for (_, c) in &mut cursors {
-        c.exhaust();
+        c.exhaust(txn, db)?;
         search_stats.blocks_pruned += c.total_blocks_pruned();
     }
 

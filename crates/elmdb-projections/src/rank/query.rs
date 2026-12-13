@@ -54,41 +54,60 @@ pub fn scan_ranked<R: KvRead>(
     reverse: bool,
     limit: Option<usize>,
 ) -> Result<Vec<(EntityKey, f64)>> {
+    scan_ranked_budgeted(txn, db, reverse, limit, &mut crate::ScanBudget::unbounded())
+}
+
+/// Streams top-`k` entities from `TAG_ORDER` under an explicit [`crate::ScanBudget`].
+pub fn scan_ranked_budgeted<R: KvRead>(
+    txn: &R,
+    db: SubDbHandle,
+    reverse: bool,
+    limit: Option<usize>,
+    budget: &mut crate::ScanBudget<'_>,
+) -> Result<Vec<(EntityKey, f64)>> {
     let cap = limit.unwrap_or(usize::MAX);
     if cap == 0 {
         return Ok(Vec::new());
     }
-    let mut cur = txn.cursor(db)?;
+    budget.check_cancel()?;
     let mut out = Vec::new();
-    let mut step = if !reverse {
-        cur.seek_ge(&[TAG_ORDER])?
-    } else {
-        match cur.seek_ge(&[TAG_ORDER + 1])? {
-            Some(_) => cur.prev()?,
-            None => cur.last()?,
-        }
-    };
-    while let Some((k, _)) = step {
-        if k.first() != Some(&TAG_ORDER) {
-            break;
-        }
-        if k.len() != 17 {
-            return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt rank order key"));
-        }
-        let x = decode_inv_sortable_f64(k[1..9].try_into().expect("8"))?;
-        let ek = EntityKey::from_be_bytes(k[9..17].try_into().expect("8"));
-        out.push((ek, x));
-        if out.len() >= cap {
-            break;
-        }
-        step = if reverse { cur.prev()? } else { cur.next()? };
-    }
+    txn.scan_bounded_with(
+        db,
+        std::ops::Bound::Included(&[TAG_ORDER][..]),
+        std::ops::Bound::Excluded(&[TAG_ORDER + 1][..]),
+        reverse,
+        cap,
+        |k, _| -> Result<std::ops::ControlFlow<()>> {
+            if k.len() != 17 {
+                return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt rank order key"));
+            }
+            let x = decode_inv_sortable_f64(k[1..9].try_into().expect("8"))?;
+            let ek = EntityKey::from_be_bytes(k[9..17].try_into().expect("8"));
+            budget.charge(16)?;
+            out.push((ek, x));
+            Ok(std::ops::ControlFlow::Continue(()))
+        },
+    )?;
     Ok(out)
 }
 
 /// Returns a single entity's current PageRank score `x` (or `None` if not in the rank index).
 pub fn rank_of<R: KvRead>(txn: &R, db: SubDbHandle, key: EntityKey) -> Result<Option<f64>> {
     Ok(load_node(txn, db, key)?.map(|n| n.x))
+}
+
+/// Returns a single entity's exact 0-based ordinal position in `TAG_ORDER` (`(PageRank DESC, EntityKey ASC)`)
+/// in O(log N) via `KvRead::count_in`:
+/// - `Ok(None)` if `key` is not present in `TAG_NODES`,
+/// - `Ok(Some(Some(rank_0)))` when the underlying store supports `count_in`,
+/// - `Ok(Some(None))` when `count_in` is unsupported (`UncountedRead`).
+pub fn ordinal_rank_of<R: KvRead>(txn: &R, db: SubDbHandle, key: EntityKey) -> Result<Option<Option<u64>>> {
+    let Some(node) = load_node(txn, db, key)? else {
+        return Ok(None);
+    };
+    let ok = order_key(node.x, key);
+    let cnt = txn.count_in(db, std::ops::Bound::Included(&[TAG_ORDER][..]), std::ops::Bound::Excluded(&ok[..]))?;
+    Ok(Some(cnt))
 }
 
 /// Verifies every invariant of a Push PageRank index:
@@ -108,17 +127,12 @@ pub fn check_rank<R: KvRead>(
     let weighted = spec.weighted;
     let mut mismatches = Vec::new();
     let Some(db) = db else {
-        for ek in scan_type_keys(txn, dbs, type_id)? {
-            if let Some(row) = read_packed_row(txn, dbs, ek)?
-                && !row.header.is_trashed()
-            {
-                mismatches.push(IndexMismatch {
-                    index_id,
-                    index_name: index_name.to_owned(),
-                    detail: "rank sub-DB missing".into(),
-                });
-                break;
-            }
+        if !scan_live_type_keys_in_range(txn, dbs, type_id, None, None, 1)?.is_empty() {
+            mismatches.push(IndexMismatch {
+                index_id,
+                index_name: index_name.to_owned(),
+                detail: "rank sub-DB missing".into(),
+            });
         }
         return Ok(mismatches);
     };
@@ -174,14 +188,8 @@ pub fn check_rank<R: KvRead>(
         }
     }
 
-    let mut primary_live = BTreeSet::new();
-    for ek in scan_type_keys(txn, dbs, type_id)? {
-        if let Some(row) = read_packed_row(txn, dbs, ek)?
-            && !row.header.is_trashed()
-        {
-            primary_live.insert(ek);
-        }
-    }
+    let primary_live: BTreeSet<EntityKey> =
+        scan_live_type_keys_in_range(txn, dbs, type_id, None, None, usize::MAX)?.into_iter().collect();
     if nodes.len() != primary_live.len() || nodes.keys().any(|k| !primary_live.contains(k)) {
         mismatches.push(IndexMismatch {
             index_id,

@@ -8,16 +8,16 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrd};
 use std::sync::{Arc, OnceLock};
 
 use elmdb_engine::{
-    Cardinality, CompiledSchema, DecodedFieldRef, Engine, EntityKey, FieldId, FieldKind, FieldMask, IndexDef, IndexId,
-    IndexKind, PackedRow, PackedRowLayout, PackedRowRef, RelKindId, RowHeader, ScalarRef, SystemDbs, TypeId,
-    count_type_keys, read_commit_seq, read_maint_seq, read_packed_field, read_packed_row, read_packed_row_projected,
-    read_row_header,
-    row::{blob_key, decode_row, decode_row_header, decode_row_header_ref, decode_row_projected, decode_single_field},
+    Cardinality, CompiledSchema, DecodedFieldRef, EXTRA_BLOB_FIELD_ID, Engine, EntityKey, FieldDirProbe, FieldId,
+    FieldKind, FieldMask, IndexDef, IndexId, IndexKind, PackedRow, PackedRowLayout, PackedRowRef, RelKindId, ScalarRef,
+    SystemDbs, TypeId, count_type_keys, decode_spilled_blob_value, decode_spilled_extra_blob_into, read_commit_seq,
+    read_maint_seq, read_packed_field,
+    row::{blob_key, decode_row_header_ref},
     scan_adj_in_raw, scan_adj_out_raw, scan_all_type_keys_directed, scan_live_type_keys_by_offset,
-    scan_live_type_keys_directed,
+    scan_live_type_keys_directed, visit_adj_in_with_cursor, visit_adj_out_with_cursor,
 };
 use elmdb_projections::{
-    CollatorCache, order, rank, text, trigram,
+    CollatorCache, ScanBudget, order, rank, text, trigram,
     value::{self, GuidedAction, ValueDecodeHint, ValueIndexChunkCursor},
 };
 use elmdb_storage::locks::sync::RwLock as SyncRwLock;
@@ -61,6 +61,8 @@ mod stream;
 mod terminal;
 mod traverse;
 mod values;
+
+pub(crate) use self::terminal::value_has_only_finite_floats;
 
 #[cfg(test)]
 #[path = "tests.rs"]
@@ -454,7 +456,6 @@ impl QueryEngine {
             raw_row_cache: FxHashMap::default(),
             visibility_cache: FxHashMap::default(),
             resolved_ext_ids: FxHashMap::default(),
-            resolved_ext_ids_bytes: 0,
             collect_ext_ids: plan_benefits_from_ext_ids(&plan.root),
             cache_raw_rows: plan_benefits_from_raw_cache(&plan.root),
             regex_cache,
@@ -477,6 +478,7 @@ impl QueryEngine {
                 _ => None,
             })
             && let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) = src.as_ref()
+            && terminal::value_has_only_finite_floats(val)
             && !value::encode_compound_values(&[val]).is_cut
             && let Some(idx_id) = strategy.chosen_index
             && let Some(def) = schema.index_by_id(idx_id)

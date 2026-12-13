@@ -19,7 +19,6 @@ pub(super) struct ExecCtx<'a, R: KvRead> {
     pub(super) raw_row_cache: FxHashMap<EntityKey, Vec<u8>>,
     pub(super) visibility_cache: FxHashMap<EntityKey, Option<bool>>,
     pub(super) resolved_ext_ids: FxHashMap<EntityKey, String>,
-    pub(super) resolved_ext_ids_bytes: usize,
     pub(super) collect_ext_ids: bool,
     pub(super) cache_raw_rows: bool,
     pub(super) regex_cache: FxHashMap<String, Regex>,
@@ -132,28 +131,21 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
         find_ready_trigram_index_with_meta(self.txn, &self.dbs, self.meta_cache, self.schema, type_id, field)
     }
 
-    /// Records an `ext_id` read directly from an index posting (`store_ext_id: true`) under its
-    /// own modest opportunistic memory cap (never starving operator `heap_used` / `max_heap_bytes`).
-    pub(super) fn record_resolved_ext_id(&mut self, key: EntityKey, ext_id: Option<String>) {
-        const MAX_RESOLVED_EXT_IDS_ENTRIES: usize = 16_384;
-        const MAX_RESOLVED_EXT_IDS_BYTES: usize = 256 * 1024;
+    /// Records an `ext_id` read directly from an index posting (`store_ext_id: true`), charging
+    /// its memory footprint against the query's `ExecBudgets::max_heap_bytes` (`64 MiB` default).
+    pub(super) fn record_resolved_ext_id(&mut self, key: EntityKey, ext_id: Option<String>) -> Result<()> {
         if !self.collect_ext_ids {
-            return;
+            return Ok(());
         }
         let Some(s) = ext_id else {
-            return;
+            return Ok(());
         };
         if self.resolved_ext_ids.contains_key(&key) {
-            return;
+            return Ok(());
         }
-        let approx = s.len().saturating_add(48);
-        let cap_bytes = MAX_RESOLVED_EXT_IDS_BYTES.min(self.budgets.max_heap_bytes / 4);
-        if self.resolved_ext_ids.len() < MAX_RESOLVED_EXT_IDS_ENTRIES
-            && self.resolved_ext_ids_bytes.saturating_add(approx) <= cap_bytes
-        {
-            self.resolved_ext_ids_bytes = self.resolved_ext_ids_bytes.saturating_add(approx);
-            self.resolved_ext_ids.insert(key, s);
-        }
+        self.charge_heap(s.len().saturating_add(48))?;
+        self.resolved_ext_ids.insert(key, s);
+        Ok(())
     }
 
     /// Stores raw entity row bytes in the bounded per-query `raw_row_cache` so downstream
@@ -181,32 +173,6 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
         Some(raw)
     }
 
-    /// Reads ONLY the `RowHeader` without populating `raw_row_cache` (used by `try_covering_rows`
-    /// so dead unprojected row bytes never consume `max_heap_bytes`).
-    pub(super) fn read_header_uncached(&self, key: EntityKey) -> Result<Option<RowHeader>> {
-        if let Some(cached) = self.row_cache.get(&key) {
-            return Ok(Some(cached.header.clone()));
-        }
-        if let Some(raw) = self.raw_row_cache.get(&key) {
-            return Ok(Some(decode_row_header(raw)?.0));
-        }
-        read_row_header(self.txn, &self.dbs, key)
-    }
-
-    pub(super) fn decode_row_from_raw(
-        &self,
-        key: EntityKey,
-        raw: &[u8],
-        fields: Option<&FieldMask>,
-    ) -> Result<PackedRow> {
-        let blob_reader =
-            |fid: FieldId| Ok(self.txn.get(self.dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned));
-        match fields {
-            Some(fm) => decode_row_projected(raw, |fid| fm.contains(fid), blob_reader),
-            None => decode_row(raw, blob_reader),
-        }
-    }
-
     /// Reads ONLY `(type_id, is_trashed)` from `row_cache`, `raw_row_cache`, or primary storage
     /// without allocating `ext_id: String` or decompressing fields.
     pub(super) fn read_header_meta(&mut self, key: EntityKey) -> Result<Option<(TypeId, bool)>> {
@@ -216,6 +182,12 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
         if let Some(raw) = self.raw_row_cache.get(&key) {
             let (hdr, _) = decode_row_header_ref(raw)?;
             return Ok(Some((hdr.type_id, hdr.is_trashed())));
+        }
+        if !self.cache_raw_rows {
+            return self.txn.get_with(self.dbs.entities, &key.to_ne_bytes(), |raw| {
+                let (hdr, _) = decode_row_header_ref(raw)?;
+                Ok((hdr.type_id, hdr.is_trashed()))
+            });
         }
         let Some(raw) = self.txn.get(self.dbs.entities, &key.to_ne_bytes())? else {
             return Ok(None);
@@ -244,13 +216,65 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
         if let Some(raw) = self.raw_row_cache.get(&key) {
             let row_ref = PackedRowRef::parse(raw)?;
             self.explain.rows_scanned += 1;
-            let val_opt =
-                row_ref.get_field_ref(field, |fid| Ok(self.txn.get(self.dbs.blobs, &blob_key(key, fid))?))?;
-            let view = val_opt.as_ref().map(|d| match d {
-                DecodedFieldRef::Borrowed(vr) => ValueView::Ref(*vr),
-                DecodedFieldRef::Owned(cv) => ValueView::Canon(cv),
-            });
-            return Ok(Some(eval(view)?));
+            return match row_ref.probe_field_dir(field)? {
+                None => Ok(Some(eval(None)?)),
+                Some(FieldDirProbe::Inline { fflags, val_off }) => {
+                    let dec = row_ref.decode_inline_dir_hit(fflags, val_off)?;
+                    let view = match &dec {
+                        DecodedFieldRef::Borrowed(vr) => ValueView::Ref(*vr),
+                        DecodedFieldRef::Owned(cv) => ValueView::Canon(cv),
+                    };
+                    Ok(Some(eval(Some(view))?))
+                }
+                Some(FieldDirProbe::SpilledBlob { expected_len }) => {
+                    let v = self
+                        .txn
+                        .get_with(self.dbs.blobs, &blob_key(key, field), |b| {
+                            decode_spilled_blob_value(expected_len, b)
+                        })?
+                        .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, format!("missing blob for {field:?}")))?;
+                    Ok(Some(eval(Some(ValueView::Canon(&v)))?))
+                }
+            };
+        }
+        if !self.cache_raw_rows {
+            enum ProbeOut<U> {
+                Done(U),
+                Spilled(usize),
+            }
+            let mut eval_opt = Some(eval);
+            let Some(probe) =
+                self.txn.get_with(self.dbs.entities, &key.to_ne_bytes(), |raw| -> Result<ProbeOut<T>> {
+                    let row_ref = PackedRowRef::parse(raw)?;
+                    match row_ref.probe_field_dir(field)? {
+                        None => Ok(ProbeOut::Done((eval_opt.take().expect("once"))(None)?)),
+                        Some(FieldDirProbe::Inline { fflags, val_off }) => {
+                            let dec = row_ref.decode_inline_dir_hit(fflags, val_off)?;
+                            let view = match &dec {
+                                DecodedFieldRef::Borrowed(vr) => ValueView::Ref(*vr),
+                                DecodedFieldRef::Owned(cv) => ValueView::Canon(cv),
+                            };
+                            Ok(ProbeOut::Done((eval_opt.take().expect("once"))(Some(view))?))
+                        }
+                        Some(FieldDirProbe::SpilledBlob { expected_len }) => Ok(ProbeOut::Spilled(expected_len)),
+                    }
+                })?
+            else {
+                return Ok(None);
+            };
+            self.explain.rows_scanned += 1;
+            return match probe {
+                ProbeOut::Done(v) => Ok(Some(v)),
+                ProbeOut::Spilled(expected_len) => {
+                    let cv = self
+                        .txn
+                        .get_with(self.dbs.blobs, &blob_key(key, field), |b| {
+                            decode_spilled_blob_value(expected_len, b)
+                        })?
+                        .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, format!("missing blob for {field:?}")))?;
+                    Ok(Some((eval_opt.take().expect("once"))(Some(ValueView::Canon(&cv)))?))
+                }
+            };
         }
         let Some(raw) = self.txn.get(self.dbs.entities, &key.to_ne_bytes())? else {
             return Ok(None);
@@ -258,13 +282,26 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
         let out = {
             let row_ref = PackedRowRef::parse(&raw)?;
             self.explain.rows_scanned += 1;
-            let val_opt =
-                row_ref.get_field_ref(field, |fid| Ok(self.txn.get(self.dbs.blobs, &blob_key(key, fid))?))?;
-            let view = val_opt.as_ref().map(|d| match d {
-                DecodedFieldRef::Borrowed(vr) => ValueView::Ref(*vr),
-                DecodedFieldRef::Owned(cv) => ValueView::Canon(cv),
-            });
-            eval(view)?
+            match row_ref.probe_field_dir(field)? {
+                None => eval(None)?,
+                Some(FieldDirProbe::Inline { fflags, val_off }) => {
+                    let dec = row_ref.decode_inline_dir_hit(fflags, val_off)?;
+                    let view = match &dec {
+                        DecodedFieldRef::Borrowed(vr) => ValueView::Ref(*vr),
+                        DecodedFieldRef::Owned(cv) => ValueView::Canon(cv),
+                    };
+                    eval(Some(view))?
+                }
+                Some(FieldDirProbe::SpilledBlob { expected_len }) => {
+                    let cv = self
+                        .txn
+                        .get_with(self.dbs.blobs, &blob_key(key, field), |b| {
+                            decode_spilled_blob_value(expected_len, b)
+                        })?
+                        .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, format!("missing blob for {field:?}")))?;
+                    eval(Some(ValueView::Canon(&cv)))?
+                }
+            }
         };
         self.cache_raw_row(key, raw);
         Ok(Some(out))
@@ -277,19 +314,48 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
             return Ok(Some(cached.fields.get(&field).cloned()));
         }
         if let Some(raw) = self.raw_row_cache.get(&key) {
-            let val = decode_single_field(raw, field, |fid| {
-                Ok(self.txn.get(self.dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned))
-            })?;
+            let row_ref = PackedRowRef::parse(raw)?;
             self.explain.rows_scanned += 1;
-            return Ok(Some(val));
+            return match row_ref.probe_field_dir(field)? {
+                None => Ok(Some(None)),
+                Some(FieldDirProbe::Inline { fflags, val_off }) => {
+                    Ok(Some(Some(row_ref.decode_inline_dir_hit(fflags, val_off)?.into_owned())))
+                }
+                Some(FieldDirProbe::SpilledBlob { expected_len }) => {
+                    let cv = self
+                        .txn
+                        .get_with(self.dbs.blobs, &blob_key(key, field), |b| {
+                            decode_spilled_blob_value(expected_len, b)
+                        })?
+                        .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, format!("missing blob for {field:?}")))?;
+                    Ok(Some(Some(cv)))
+                }
+            };
         }
         if self.cache_raw_rows {
             let Some(raw) = self.txn.get(self.dbs.entities, &key.to_ne_bytes())? else {
                 return Ok(None);
             };
-            let val = decode_single_field(&raw, field, |fid| {
-                Ok(self.txn.get(self.dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned))
-            })?;
+            let val = {
+                let row_ref = PackedRowRef::parse(&raw)?;
+                match row_ref.probe_field_dir(field)? {
+                    None => None,
+                    Some(FieldDirProbe::Inline { fflags, val_off }) => {
+                        Some(row_ref.decode_inline_dir_hit(fflags, val_off)?.into_owned())
+                    }
+                    Some(FieldDirProbe::SpilledBlob { expected_len }) => {
+                        let cv = self
+                            .txn
+                            .get_with(self.dbs.blobs, &blob_key(key, field), |b| {
+                                decode_spilled_blob_value(expected_len, b)
+                            })?
+                            .ok_or_else(|| {
+                                ElmdbError::new(ErrorCode::Corrupted, format!("missing blob for {field:?}"))
+                            })?;
+                        Some(cv)
+                    }
+                }
+            };
             self.explain.rows_scanned += 1;
             self.cache_raw_row(key, raw);
             return Ok(Some(val));
@@ -315,16 +381,22 @@ pub(super) fn plan_benefits_from_raw_cache(root: &LogicalNode) -> bool {
 }
 
 pub(super) fn plan_benefits_from_ext_ids(root: &LogicalNode) -> bool {
-    matches!(
-        root,
-        LogicalNode::Terminal {
-            terminal: TerminalSpec::Ids
+    match root {
+        LogicalNode::Terminal { terminal, .. } => matches!(
+            terminal,
+            TerminalSpec::Ids
                 | TerminalSpec::Hits { .. }
                 | TerminalSpec::GroupBy { counts_only: false, .. }
-                | TerminalSpec::Degrees { .. },
-            ..
-        }
-    )
+                | TerminalSpec::Degrees { .. }
+        ),
+        LogicalNode::Source(_)
+        | LogicalNode::Filter { .. }
+        | LogicalNode::Score { .. }
+        | LogicalNode::Traverse { .. }
+        | LogicalNode::GraphAnalyze { .. }
+        | LogicalNode::Distinct { .. }
+        | LogicalNode::OrderSlice { .. } => true,
+    }
 }
 
 pub(super) fn estimate_value_bytes(v: &CanonicalValue) -> usize {

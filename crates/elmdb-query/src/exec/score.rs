@@ -10,14 +10,84 @@ pub(super) fn score_index_id(spec: &ScoreSpec) -> Option<IndexId> {
     }
 }
 
+/// Returns `Ok(true)` iff `spec` is a `ScoreSpec::Fuse` whose active (`weight > 0.0`) legs are ALL
+/// index-ID-backed (`Bm25f`, `VectorNear`, `VectorLike`, `RankIndex`, or nested `Fuse` thereof —
+/// never `FuzzyLabel` or `RecencyDecay`) and belong exclusively to `type_id`.
+/// Returns `Err(UnknownIndex)` if any referenced `IndexId` does not exist in `schema`.
+pub(super) fn fuse_all_index_id_for_type(schema: &CompiledSchema, type_id: TypeId, spec: &ScoreSpec) -> Result<bool> {
+    let ScoreSpec::Fuse { inputs, .. } = spec else {
+        return Ok(false);
+    };
+    let mut saw_active = false;
+    for (sub, _) in inputs.iter().filter(|(_, w)| *w > 0.0) {
+        saw_active = true;
+        if let Some(idx_id) = score_index_id(sub) {
+            let def = schema
+                .index_by_id(idx_id)
+                .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index {}", idx_id.0)))?;
+            if def.type_id != type_id {
+                return Ok(false);
+            }
+        } else if !fuse_all_index_id_for_type(schema, type_id, sub)? {
+            return Ok(false);
+        }
+    }
+    Ok(saw_active)
+}
+
+pub(super) fn score_leg_uses_limit_hint(spec: &ScoreSpec, has_candidates: bool) -> bool {
+    match spec {
+        ScoreSpec::Bm25f { top_k: None, .. } => true,
+        ScoreSpec::RankIndex { .. } => !has_candidates,
+        ScoreSpec::Fuse { inputs, method: FuseMethod::Rrf { .. } } => {
+            inputs.iter().any(|(s, w)| *w > 0.0 && score_leg_uses_limit_hint(s, has_candidates))
+        }
+        ScoreSpec::Bm25f { top_k: Some(_), .. }
+        | ScoreSpec::VectorNear { .. }
+        | ScoreSpec::VectorLike { .. }
+        | ScoreSpec::FuzzyLabel { .. }
+        | ScoreSpec::RecencyDecay { .. }
+        | ScoreSpec::Fuse { method: FuseMethod::LinearNormalized, .. } => false,
+    }
+}
+
+pub(super) fn ctx_retained_cache_bytes<R: KvRead>(ctx: &ExecCtx<'_, R>) -> usize {
+    let raw_bytes: usize = ctx.raw_row_cache.values().map(|b| b.len().saturating_add(48)).sum();
+    let ext_bytes: usize = ctx.resolved_ext_ids.values().map(|s| s.len().saturating_add(48)).sum();
+    raw_bytes.saturating_add(ext_bytes)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct WorstFirstPair(pub(super) EntityKey, pub(super) f64);
+
+impl PartialEq for WorstFirstPair {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for WorstFirstPair {}
+
+impl PartialOrd for WorstFirstPair {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for WorstFirstPair {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other.1.total_cmp(&self.1).then_with(|| self.0.cmp(&other.0))
+    }
+}
+
 pub(super) fn eval_score<R: KvRead>(
     ctx: &mut ExecCtx<'_, R>,
     input: &LogicalNode,
     spec: &ScoreSpec,
     limit_hint: Option<u64>,
 ) -> Result<StreamOp> {
-    // Allow direct index-driven BMW/HNSW/Rank/FuzzyLabel ONLY when `input` is an unfiltered live
-    // single-type Source AND the target index belongs to that exact `type_id` (preventing cross-type leaks!).
+    // Allow direct index-driven BMW/HNSW/Rank/FuzzyLabel/Fuse ONLY when `input` is an unfiltered live
+    // single-type Source AND the target index(es) belong to that exact `type_id` (preventing cross-type leaks!).
     let cand_set: Option<FxHashSet<EntityKey>> = match input {
         LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) if score_index_id(spec).is_some() => {
             let idx_id = score_index_id(spec).expect("checked");
@@ -28,6 +98,11 @@ pub(super) fn eval_score<R: KvRead>(
             if def.type_id != *type_id {
                 return Ok(StreamOp::empty());
             }
+            None
+        }
+        LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false })
+            if !ctx.force_unoptimized && fuse_all_index_id_for_type(ctx.schema, *type_id, spec)? =>
+        {
             None
         }
         LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false })
@@ -248,20 +323,39 @@ pub(super) fn eval_score_signal<R: KvRead>(
 
                 // Single-pass BMW with inline zero-zstd `TAG_POS` phrase verification (zero widening retries!).
                 ctx.check_cancel()?;
-                let (hits, _) = text::search_bmw_full(
-                    ctx.txn,
-                    db,
-                    effective_query,
-                    k,
-                    effective_require_all,
-                    effective_prefix,
-                    Some(&phrase_terms),
-                    candidates,
-                )?;
+                let mut bmw_charge = 0usize;
+                let (hits, _) = {
+                    let mut budget = ScanBudget::new(&mut bmw_charge, ctx.remaining_heap(), ctx.budgets.cancel);
+                    text::search_bmw_full_budgeted(
+                        ctx.txn,
+                        db,
+                        effective_query,
+                        k,
+                        effective_require_all,
+                        effective_prefix,
+                        Some(&phrase_terms),
+                        candidates,
+                        &mut budget,
+                    )?
+                };
                 ctx.charge_heap(hits.len().saturating_mul(16))?;
                 Ok(hits.into_iter().map(|h| (h.key, h.score)).collect())
             } else {
-                let (hits, _) = text::search_bmw_with_prefix(ctx.txn, db, query, k, *require_all, *prefix, candidates)?;
+                let mut bmw_charge = 0usize;
+                let (hits, _) = {
+                    let mut budget = ScanBudget::new(&mut bmw_charge, ctx.remaining_heap(), ctx.budgets.cancel);
+                    text::search_bmw_full_budgeted(
+                        ctx.txn,
+                        db,
+                        query,
+                        k,
+                        *require_all,
+                        *prefix,
+                        None,
+                        candidates,
+                        &mut budget,
+                    )?
+                };
                 ctx.charge_heap(hits.len().saturating_mul(16))?;
                 Ok(hits.into_iter().map(|h| (h.key, h.score)).collect())
             }
@@ -341,7 +435,11 @@ pub(super) fn eval_score_signal<R: KvRead>(
             match candidates {
                 None => {
                     let lim = limit_hint.map(|l| l.min(usize::MAX as u64) as usize);
-                    let out = rank::scan_ranked(ctx.txn, db, false, lim)?;
+                    let mut rank_charge = 0usize;
+                    let out = {
+                        let mut budget = ScanBudget::new(&mut rank_charge, ctx.remaining_heap(), ctx.budgets.cancel);
+                        rank::scan_ranked_budgeted(ctx.txn, db, false, lim, &mut budget)?
+                    };
                     ctx.charge_heap(out.len().saturating_mul(16))?;
                     Ok(out)
                 }
@@ -356,7 +454,11 @@ pub(super) fn eval_score_signal<R: KvRead>(
                     }
                     out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                     if let Some(l) = limit_hint {
-                        out.truncate(l.min(usize::MAX as u64) as usize);
+                        let cap = l.min(usize::MAX as u64) as usize;
+                        if out.len() > cap {
+                            ctx.heap_used = ctx.heap_used.saturating_sub((out.len() - cap).saturating_mul(16));
+                            out.truncate(cap);
+                        }
                     }
                     Ok(out)
                 }
@@ -413,19 +515,44 @@ pub(super) fn eval_score_signal<R: KvRead>(
             {
                 ctx.recorder.record_subdb_range(idx.id, value::RANGE_MAIN.0, value::RANGE_MAIN.1);
                 let max_ext_len = q_low.len().saturating_add(3);
-                let cancel = ctx.budgets.cancel;
-                let (mut hits, cut_candidates) =
-                    value::scan_string_keys_guided_with_cut_candidates(ctx.txn, db, |s| {
-                        if let Some(flag) = cancel
-                            && flag.load(AtomicOrd::Relaxed)
-                        {
-                            return Err(ElmdbError::new(ErrorCode::Cancelled, "query cancelled"));
-                        }
-                        Ok(guide_fuzzy_dfa_key(&dfa, max_ext_len, s))
-                    })?;
-                ctx.charge_heap(hits.len().saturating_mul(16))?;
-                if let Some(allowed) = candidates {
-                    hits.retain(|(ek, _)| allowed.contains(ek));
+                let is_covering = index_is_covering(idx);
+                let mut scan_charge = 0usize;
+                let (raw_hits, cut_candidates) = {
+                    let mut budget = ScanBudget::new(&mut scan_charge, ctx.remaining_heap(), ctx.budgets.cancel);
+                    value::scan_string_keys_guided_with_ext_ids(
+                        ctx.txn,
+                        db,
+                        is_covering,
+                        ctx.collect_ext_ids,
+                        &mut budget,
+                        |s, is_cut| {
+                            if is_cut {
+                                let folded = elmdb_projections::trigram::fold_case(s);
+                                let mut st = dfa.initial_state();
+                                for &b in folded.as_bytes() {
+                                    st = dfa.transition(st, b);
+                                    if st == SINK_STATE {
+                                        break;
+                                    }
+                                }
+                                if st != SINK_STATE {
+                                    return Ok(GuidedAction::CheckPrimary);
+                                }
+                            }
+                            Ok(guide_fuzzy_dfa_key(&dfa, max_ext_len, s))
+                        },
+                    )?
+                };
+                let mut hits: Vec<(EntityKey, f64)> = Vec::with_capacity(raw_hits.len());
+                for (ek, score, ext_id) in raw_hits {
+                    if let Some(allowed) = candidates
+                        && !allowed.contains(&ek)
+                    {
+                        continue;
+                    }
+                    ctx.charge_heap(16)?;
+                    ctx.record_resolved_ext_id(ek, ext_id)?;
+                    hits.push((ek, score));
                 }
 
                 if !cut_candidates.is_empty() {
@@ -533,6 +660,198 @@ pub(super) fn eval_score_signal<R: KvRead>(
                     if !k.is_finite() || k <= 0.0 {
                         return Err(ElmdbError::new(ErrorCode::InvalidArgument, "RRF k must be > 0"));
                     }
+                    // Progressive Fagin Threshold-Algorithm (TA) windowing when bounded by `limit_hint`:
+                    // pulls small sorted windows (`max(16 * lim, 256)`) from index legs, resolves any
+                    // `RankIndex` point ranks for Top-`lim` contenders in O(log N) via `ordinal_rank_of`,
+                    // and stops as soon as the `lim`-th exact score strictly dominates all outside upper bounds!
+                    if !ctx.force_unoptimized
+                        && let Some(lim_u64) = limit_hint
+                    {
+                        let lim = lim_u64.min(usize::MAX as u64) as usize;
+                        let active: Vec<(&ScoreSpec, f64)> =
+                            inputs.iter().filter(|(_, w)| *w > 0.0).map(|(s, w)| (s, *w)).collect();
+                        if active.is_empty() {
+                            return Ok(Vec::new());
+                        }
+                        if lim == 0 {
+                            for &(sub_spec, _) in &active {
+                                let _ = eval_score_signal(ctx, input, sub_spec, candidates, Some(0))?;
+                            }
+                            return Ok(Vec::new());
+                        }
+                        let has_candidates = candidates.is_some();
+                        if active.iter().any(|(s, _)| score_leg_uses_limit_hint(s, has_candidates)) {
+                            let mut window: usize =
+                                if active.len() == 1 { lim } else { lim.saturating_mul(16).max(256) };
+                            let mut leg_hits: Vec<Vec<(EntityKey, f64)>> = vec![Vec::new(); active.len()];
+                            let mut leg_charged: Vec<usize> = vec![0; active.len()];
+                            let mut leg_exhausted: Vec<bool> = vec![false; active.len()];
+                            let mut rank_point_cache: Vec<FxHashMap<EntityKey, Option<u64>>> =
+                                vec![FxHashMap::default(); active.len()];
+
+                            loop {
+                                ctx.check_cancel()?;
+                                for (i, &(sub_spec, _)) in active.iter().enumerate() {
+                                    if leg_exhausted[i] {
+                                        continue;
+                                    }
+                                    let uses_hint = score_leg_uses_limit_hint(sub_spec, has_candidates);
+                                    let hint = if uses_hint { Some(window as u64) } else { None };
+                                    leg_hits[i] = Vec::new();
+                                    ctx.heap_used = ctx.heap_used.saturating_sub(leg_charged[i]);
+                                    leg_charged[i] = 0;
+                                    let transient_before = ctx.heap_used.saturating_sub(ctx_retained_cache_bytes(ctx));
+                                    let mut sub = eval_score_signal(ctx, input, sub_spec, candidates, hint)?;
+                                    let transient_after = ctx.heap_used.saturating_sub(ctx_retained_cache_bytes(ctx));
+                                    leg_charged[i] = transient_after.saturating_sub(transient_before);
+                                    sub.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                                    if !uses_hint || sub.len() < window {
+                                        leg_exhausted[i] = true;
+                                    }
+                                    leg_hits[i] = sub;
+                                }
+
+                                let mut rank_maps: Vec<FxHashMap<EntityKey, usize>> = Vec::with_capacity(active.len());
+                                let mut seen_keys: Vec<EntityKey> = Vec::new();
+                                for sub in &leg_hits {
+                                    let mut rmap: FxHashMap<EntityKey, usize> =
+                                        FxHashMap::with_capacity_and_hasher(sub.len(), Default::default());
+                                    for (r0, &(ek, _)) in sub.iter().enumerate() {
+                                        rmap.insert(ek, r0);
+                                        seen_keys.push(ek);
+                                    }
+                                    rank_maps.push(rmap);
+                                }
+                                seen_keys.sort_unstable();
+                                seen_keys.dedup();
+
+                                if leg_exhausted.iter().all(|&e| e) {
+                                    let out_len = seen_keys.len().min(lim);
+                                    ctx.charge_heap(out_len.saturating_mul(16))?;
+                                    let mut out: Vec<(EntityKey, f64)> = Vec::with_capacity(seen_keys.len());
+                                    for ek in seen_keys {
+                                        let mut s = 0.0;
+                                        for (i, &(_, w)) in active.iter().enumerate() {
+                                            if let Some(&r0) = rank_maps[i].get(&ek) {
+                                                s += w / (k + (r0 as f64) + 1.0);
+                                            }
+                                        }
+                                        out.push((ek, s));
+                                    }
+                                    out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                                    out.truncate(lim);
+                                    for &c in &leg_charged {
+                                        ctx.heap_used = ctx.heap_used.saturating_sub(c);
+                                    }
+                                    return Ok(out);
+                                }
+
+                                let ub_leg: Vec<f64> = active
+                                    .iter()
+                                    .enumerate()
+                                    .map(
+                                        |(i, &(_, w))| {
+                                            if leg_exhausted[i] { 0.0 } else { w / (k + (window as f64) + 1.0) }
+                                        },
+                                    )
+                                    .collect();
+                                let threshold_unseen: f64 = ub_leg.iter().sum();
+
+                                let compute_bounds = |ek: EntityKey,
+                                                      rank_maps: &[FxHashMap<EntityKey, usize>],
+                                                      point_cache: &[FxHashMap<EntityKey, Option<u64>>]|
+                                 -> (f64, f64) {
+                                    let mut known = 0.0;
+                                    let mut miss = 0.0;
+                                    for (i, &(_, w)) in active.iter().enumerate() {
+                                        if let Some(&r0) = rank_maps[i].get(&ek) {
+                                            known += w / (k + (r0 as f64) + 1.0);
+                                        } else if let Some(&opt_r0) = point_cache[i].get(&ek) {
+                                            if let Some(r0) = opt_r0 {
+                                                known += w / (k + (r0 as f64) + 1.0);
+                                            }
+                                        } else {
+                                            miss += ub_leg[i];
+                                        }
+                                    }
+                                    (known, miss)
+                                };
+
+                                // O(log N) `RankIndex` ordinal rank resolution for Top-`lim` contenders.
+                                let mut prelim: Vec<(EntityKey, f64, f64)> = seen_keys
+                                    .iter()
+                                    .map(|&ek| {
+                                        let (kn, ms) = compute_bounds(ek, &rank_maps, &rank_point_cache);
+                                        (ek, kn, ms)
+                                    })
+                                    .collect();
+                                prelim.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                                let floor_known = prelim[lim - 1].1;
+                                // mutant-skip: replace > with >= in eval_score_signal
+                                // Heuristic gate for O(log N) point rank resolution; strict final domination check below holds exactness either way.
+                                if floor_known > threshold_unseen {
+                                    for (i, &(sub_spec, _)) in active.iter().enumerate() {
+                                        // mutant-skip: delete ! in eval_score_signal
+                                        // Optimization skip: an exhausted RankIndex leg already has all ranked keys in `rank_maps[i]`.
+                                        if !leg_exhausted[i]
+                                            && let ScoreSpec::RankIndex { index_id } = sub_spec
+                                        {
+                                            let contenders: Vec<EntityKey> = prelim
+                                                .iter()
+                                                .filter(|&&(_, kn, ms)| kn + ms >= floor_known)
+                                                .map(|&(ek, _, _)| ek)
+                                                .filter(|ek| !rank_maps[i].contains_key(ek))
+                                                .filter(|ek| !rank_point_cache[i].contains_key(ek))
+                                                .collect();
+                                            if contenders.len() <= 64
+                                                && let Some(rdb) = ctx.open_index_ro(*index_id)?
+                                            {
+                                                for ek in contenders {
+                                                    match rank::ordinal_rank_of(ctx.txn, rdb, ek)? {
+                                                        None => {
+                                                            rank_point_cache[i].insert(ek, None);
+                                                        }
+                                                        Some(Some(r0)) => {
+                                                            rank_point_cache[i].insert(ek, Some(r0));
+                                                        }
+                                                        Some(None) => break,
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                let mut cands: Vec<(EntityKey, f64, f64)> = seen_keys
+                                    .iter()
+                                    .map(|&ek| {
+                                        let (kn, ms) = compute_bounds(ek, &rank_maps, &rank_point_cache);
+                                        (ek, kn, ms)
+                                    })
+                                    .collect();
+                                cands.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+                                if cands.len() >= lim {
+                                    let top_exact = cands[..lim].iter().all(|&(_, _, ms)| ms == 0.0);
+                                    let kth_score = cands[lim - 1].1;
+                                    if top_exact
+                                        && kth_score > threshold_unseen
+                                        && cands[lim..].iter().all(|&(_, kn, ms)| kth_score > kn + ms)
+                                    {
+                                        ctx.charge_heap(lim.saturating_mul(16))?;
+                                        let out = cands.into_iter().take(lim).map(|(ek, kn, _)| (ek, kn)).collect();
+                                        for &c in &leg_charged {
+                                            ctx.heap_used = ctx.heap_used.saturating_sub(c);
+                                        }
+                                        return Ok(out);
+                                    }
+                                }
+
+                                window = window.saturating_mul(2);
+                            }
+                        }
+                    }
+
                     for (sub_spec, weight) in inputs {
                         ctx.check_cancel()?;
                         if *weight == 0.0 {
@@ -602,12 +921,31 @@ pub(super) fn eval_score_signal<R: KvRead>(
                     }
                 }
             }
-            let mut out: Vec<(EntityKey, f64)> = fused.into_iter().collect();
-            out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             if let Some(lim) = limit_hint {
-                out.truncate(lim.min(usize::MAX as u64) as usize);
+                let cap = lim.min(usize::MAX as u64) as usize;
+                if cap == 0 {
+                    return Ok(Vec::new());
+                }
+                let mut heap: BinaryHeap<WorstFirstPair> = BinaryHeap::with_capacity(cap.min(1024));
+                for (ek, score) in fused {
+                    let item = WorstFirstPair(ek, score);
+                    if heap.len() < cap {
+                        heap.push(item);
+                    } else if let Some(worst) = heap.peek()
+                        && item.cmp(worst).is_lt()
+                    {
+                        heap.pop();
+                        heap.push(item);
+                    }
+                }
+                let mut out: Vec<(EntityKey, f64)> = heap.into_iter().map(|WorstFirstPair(k, s)| (k, s)).collect();
+                out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                Ok(out)
+            } else {
+                let mut out: Vec<(EntityKey, f64)> = fused.into_iter().collect();
+                out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                Ok(out)
             }
-            Ok(out)
         }
     }
 }

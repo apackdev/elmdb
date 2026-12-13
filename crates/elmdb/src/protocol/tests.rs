@@ -60,10 +60,21 @@ fn stack3_protocol_cursor_codec_index_status_and_bounds() {
     let ord_sc = OrderSpec::Score(OrderDir::Desc);
     let ord_f = OrderSpec::Field { field: FieldId(1), dir: OrderDir::Asc, locale: None };
 
-    let h_ek = plan_cursor_fingerprint(&src, &ord_ek);
-    let h_sc = plan_cursor_fingerprint(&src, &ord_sc);
-    let h_f = plan_cursor_fingerprint(&src, &ord_f);
+    let h_ek = plan_cursor_fingerprint(&schema, &src, &ord_ek);
+    let h_sc = plan_cursor_fingerprint(&schema, &src, &ord_sc);
+    let h_f = plan_cursor_fingerprint(&schema, &src, &ord_f);
     assert_ne!(h_ek, h_sc);
+    // Physical `tree_gen` / `epoch` ping-pong maintenance bump preserves the cursor fingerprint,
+    // whereas any logical schema mutation changes it!
+    let mut maint_schema = schema.clone();
+    maint_schema.epoch += 1;
+    if let Some(idx0) = maint_schema.indexes.first_mut() {
+        idx0.tree_gen += 1;
+    }
+    assert_eq!(h_ek, plan_cursor_fingerprint(&maint_schema, &src, &ord_ek));
+    let mut mutated_schema = schema.clone();
+    mutated_schema.types[0].additional_fields = !mutated_schema.types[0].additional_fields;
+    assert_ne!(h_ek, plan_cursor_fingerprint(&mutated_schema, &src, &ord_ek));
 
     let t_ek = encode_opaque_cursor(&h_ek, &Cursor::EntityKey(EntityKey(42)));
     assert_eq!(decode_opaque_cursor(&t_ek, &h_ek, &ord_ek).unwrap(), Cursor::EntityKey(EntityKey(42)));
@@ -102,10 +113,10 @@ fn stack3_protocol_cursor_codec_index_status_and_bounds() {
         LogicalNode::OrderSlice { input: Box::new(src.clone()), order: ord_ek.clone(), after: None, limit: Some(5) };
     let term_os = LogicalNode::Terminal { input: Box::new(bare_os.clone()), terminal: TerminalSpec::Ids };
     let c = Cursor::EntityKey(EntityKey(5));
-    assert!(encode_plan_next_cursor(&term_os, Some(&c)).is_some());
-    assert!(encode_plan_next_cursor(&bare_os, Some(&c)).is_some());
-    assert!(encode_plan_next_cursor(&src, Some(&c)).is_none());
-    assert!(encode_plan_next_cursor(&term_os, None).is_none());
+    assert!(encode_plan_next_cursor(&schema, &term_os, Some(&c)).is_some());
+    assert!(encode_plan_next_cursor(&schema, &bare_os, Some(&c)).is_some());
+    assert!(encode_plan_next_cursor(&schema, &src, Some(&c)).is_none());
+    assert!(encode_plan_next_cursor(&schema, &term_os, None).is_none());
 
     // 3. `compile_query_spec`: afterCursor combined with afterId / afterScore / afterValue rejected,
     //    and exact boundary `iterations == 10_000` accepted!

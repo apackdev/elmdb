@@ -35,6 +35,10 @@ pub(super) enum StreamOp {
         after_key: Option<EntityKey>,
         done: bool,
     },
+    LiteralKeys {
+        keys: Vec<EntityKey>,
+        pos: usize,
+    },
     ValueIndex {
         db: SubDbHandle,
         cursor: Box<ValueIndexChunkCursor>,
@@ -222,11 +226,57 @@ impl StreamOp {
                     return Ok(false);
                 }
                 for (ek, ext_id) in tmp.drain(..) {
-                    ctx.record_resolved_ext_id(ek, ext_id);
+                    ctx.record_resolved_ext_id(ek, ext_id)?;
                     out.push(ek, 0.0);
                 }
                 ctx.explain.batches_pulled += 1;
                 Ok(true)
+            }
+            Self::LiteralKeys { keys, pos } => {
+                let empty_mask = FieldMask::empty();
+                loop {
+                    let rem = cap - (out.len as usize);
+                    let tail = &keys[*pos..];
+                    let win_len = rem.min(tail.len()).min(BATCH_SIZE);
+                    if win_len == 0 {
+                        break;
+                    }
+                    ctx.check_cancel()?;
+                    let window = &tail[..win_len];
+
+                    let mut fetch_eks: Vec<EntityKey> =
+                        window.iter().copied().filter(|ek| !ctx.raw_row_cache.contains_key(ek)).collect();
+                    fetch_eks.sort_unstable();
+                    fetch_eks.dedup();
+
+                    let mut present_in_window: FxHashSet<EntityKey> = FxHashSet::default();
+                    let ne_keys: Vec<[u8; 8]> = fetch_eks.iter().map(|ek| ek.to_ne_bytes()).collect();
+                    ctx.txn.get_many_with(ctx.dbs.entities, &ne_keys, |idx, opt_raw| -> Result<()> {
+                        if let Some(raw) = opt_raw {
+                            let ek = fetch_eks[idx];
+                            present_in_window.insert(ek);
+                            ctx.cache_raw_row(ek, std::borrow::Cow::Borrowed(raw));
+                        }
+                        Ok(())
+                    })?;
+
+                    for &ek in window {
+                        *pos += 1;
+                        // Record existence dependency even when absent so creating/destroying `ek` invalidates watches!
+                        ctx.recorder.record_point_entity(ek, &empty_mask);
+                        let exists = present_in_window.contains(&ek) || ctx.raw_row_cache.contains_key(&ek);
+                        if exists {
+                            ctx.charge_heap(16)?;
+                            out.push(ek, 0.0);
+                        }
+                    }
+                }
+                if out.is_empty() {
+                    Ok(false)
+                } else {
+                    ctx.explain.batches_pulled += 1;
+                    Ok(true)
+                }
             }
             Self::AllEntities { include_trashed, after_key, done } => {
                 if *done {
@@ -288,7 +338,7 @@ impl StreamOp {
                     return Ok(false);
                 }
                 for (ek, ext_id) in tmp.drain(..) {
-                    ctx.record_resolved_ext_id(ek, ext_id);
+                    ctx.record_resolved_ext_id(ek, ext_id)?;
                     out.push(ek, 0.0);
                 }
                 if let Some((field_id, col_idx, hint)) = *order_col
@@ -528,30 +578,8 @@ pub(super) fn eval_source<R: KvRead>(
             Ok(op.with_limit(limit_hint))
         }
         SourceSpec::LiteralKeys(keys) => {
-            let cap = limit_hint.unwrap_or(u64::MAX).min(usize::MAX as u64) as usize;
-            let mut out = Vec::new();
-            let empty_mask = FieldMask::empty();
-            for &ek in keys {
-                ctx.check_cancel()?;
-                // Record existence dependency even when absent so creating/destroying `ek` invalidates watches!
-                ctx.recorder.record_point_entity(ek, &empty_mask);
-                let exists = if ctx.row_cache.contains_key(&ek) || ctx.raw_row_cache.contains_key(&ek) {
-                    true
-                } else if let Some(raw) = ctx.txn.get(ctx.dbs.entities, &ek.to_ne_bytes())? {
-                    ctx.cache_raw_row(ek, raw);
-                    true
-                } else {
-                    false
-                };
-                if exists {
-                    ctx.charge_heap(16)?;
-                    out.push((ek, 0.0));
-                    if out.len() >= cap {
-                        break;
-                    }
-                }
-            }
-            Ok(StreamOp::from_vec(out))
+            let op = StreamOp::LiteralKeys { keys: keys.clone(), pos: 0 };
+            Ok(op.with_limit(limit_hint))
         }
     }
 }

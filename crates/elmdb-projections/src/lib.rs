@@ -25,3 +25,82 @@ pub use value::{
     COVERING_INLINE_LIMIT, CoveringFieldValue, DecodedCoveringValue, EncodedValueTuple, MAX_VALUE_PART_BYTES,
     truncate_utf8_prefix,
 };
+
+/// Cooperative query heap-budget and cancellation sink threaded through projection scans so
+/// `ExecBudgets::max_heap_bytes` (64 MiB default) and `cancel` cannot be bypassed before
+/// materializing intermediate posting vectors.
+pub struct ScanBudget<'a> {
+    heap_used: Option<&'a mut usize>,
+    max_heap_bytes: usize,
+    cancel: Option<&'a std::sync::atomic::AtomicBool>,
+}
+
+impl<'a> ScanBudget<'a> {
+    #[inline]
+    pub const fn unbounded() -> Self {
+        Self { heap_used: None, max_heap_bytes: usize::MAX, cancel: None }
+    }
+
+    #[inline]
+    pub fn new(
+        heap_used: &'a mut usize,
+        max_heap_bytes: usize,
+        cancel: Option<&'a std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        Self { heap_used: Some(heap_used), max_heap_bytes, cancel }
+    }
+
+    #[inline]
+    pub fn check_cancel(&self) -> elmdb_wire::Result<()> {
+        if let Some(flag) = self.cancel
+            && flag.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(elmdb_wire::ElmdbError::new(elmdb_wire::ErrorCode::Cancelled, "query cancelled"));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn charge(&mut self, bytes: usize) -> elmdb_wire::Result<()> {
+        self.check_cancel()?;
+        if let Some(used) = self.heap_used.as_deref_mut() {
+            let next = used.saturating_add(bytes);
+            if next > self.max_heap_bytes {
+                return Err(elmdb_wire::ElmdbError::new(
+                    elmdb_wire::ErrorCode::ResourceLimit,
+                    format!("query exceeded heap budget ({} B)", self.max_heap_bytes),
+                ));
+            }
+            *used = next;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod scan_budget_tests {
+    use super::ScanBudget;
+    use elmdb_wire::ErrorCode;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn scan_budget_enforces_exact_boundary_and_cancellation() {
+        let mut unb = ScanBudget::unbounded();
+        unb.charge(usize::MAX).unwrap();
+
+        let mut used = 0usize;
+        let flag = AtomicBool::new(false);
+        {
+            let mut b = ScanBudget::new(&mut used, 32, Some(&flag));
+            b.charge(16).unwrap();
+            b.charge(16).unwrap();
+            assert_eq!(b.charge(1).unwrap_err().code, ErrorCode::ResourceLimit);
+        }
+        assert_eq!(used, 32, "exact max_heap_bytes boundary must succeed without mutating on subsequent overflow");
+
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut b2 = ScanBudget::new(&mut used, 64, Some(&flag));
+        assert_eq!(b2.check_cancel().unwrap_err().code, ErrorCode::Cancelled);
+        assert_eq!(b2.charge(0).unwrap_err().code, ErrorCode::Cancelled);
+    }
+}

@@ -264,6 +264,12 @@ fn probe_range_cardinality_and_scan_string_keys_guided_boundaries() {
         ) -> std::result::Result<Option<elmdb_storage::SubDbHandle>, elmdb_storage::StorageError> {
             self.0.open_subdb_existing(name, flags)
         }
+        fn is_integer_key(
+            &self,
+            db: elmdb_storage::SubDbHandle,
+        ) -> std::result::Result<bool, elmdb_storage::StorageError> {
+            self.0.is_integer_key(db)
+        }
     }
 
     let store = SimKvStore::new(SimKvConfig::default());
@@ -1378,4 +1384,35 @@ fn stage3b_check_unique_duplicates_caps_and_non_duplicate_hash_group() {
         Ok(())
     })
     .unwrap();
+}
+
+#[test]
+fn guided_string_scan_routes_cut_accept_to_cut_candidates_for_soundness() {
+    use elmdb_sim::{SimKvConfig, SimKvStore};
+    use elmdb_storage::{DbFlags, KvStore, KvWrite};
+
+    let store = SimKvStore::new(SimKvConfig::default());
+    let mut w = store.begin_write().unwrap();
+    let db = w.open_subdb("idx/1/0", DbFlags::DEFAULT).unwrap();
+    let short_val = CanonicalValue::String("alpha".into());
+    let long_val = CanonicalValue::String("z".repeat(300));
+    let enc_short = encode_compound_values(&[&short_val]);
+    let enc_long = encode_compound_values(&[&long_val]);
+    insert_posting(&mut w, db, &enc_short.payload, EntityKey(1), b"e-short", false, "idx").unwrap();
+    insert_posting(&mut w, db, &enc_long.payload, EntityKey(2), b"e-long", false, "idx").unwrap();
+    insert_posting(&mut w, db, &enc_long.payload, EntityKey(3), b"e-long-2", false, "idx").unwrap();
+    w.commit().unwrap();
+
+    let ro = store.begin_read().unwrap();
+    let mut budget = crate::ScanBudget::unbounded();
+    let (hits, cut_cands) = scan_string_keys_guided_with_ext_ids(&ro, db, false, true, &mut budget, |_s, _is_cut| {
+        Ok(GuidedAction::Accept(1.0))
+    })
+    .unwrap();
+    assert_eq!(hits, vec![(EntityKey(1), 1.0, Some("e-short".to_string()))]);
+    assert_eq!(
+        cut_cands,
+        vec![EntityKey(2), EntityKey(3)],
+        "> 240 B cut keys returning GuidedAction::Accept must be routed to cut_candidates"
+    );
 }

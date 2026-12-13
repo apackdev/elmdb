@@ -2054,6 +2054,8 @@ fn stage3b_query_check_cache_napi_count_assertions() {
         assert_eq!(ans_cnt.body, QueryAnswerBody::Count { count: 5 });
         assert_eq!(c_cnt.entity_gets, 0, "{label} count() must do 0 entity_gets: {c_cnt:?}");
         assert_eq!(c_cnt.hw_scan_rows, 0, "{label} count() must use O(log N) count_in (0 scanned rows): {c_cnt:?}");
+        assert_eq!(c_cnt.hw_scans, 0, "{label} count() must do 0 hw_scans: {c_cnt:?}");
+        assert!(c_cnt.hw_counts >= 1, "{label} count() must call count_in: {c_cnt:?}");
     }
 
     // 3. Streaming `TypesMerge`: `Exists` & `LIMIT 2` across 300 rows (150 Alpha + 150 Beta) stop early!
@@ -3055,6 +3057,395 @@ fn stage_d1_single_partition_value_and_keyset_bounds_counts() {
     }
 
     let report = db.check(None).expect("db.check(None) must succeed");
+    assert!(report.clean, "db.check(None) report must be clean: {report:?}");
+    db.close().expect("close");
+}
+
+#[test]
+fn stage_d2_zerocopy_counts_bmw_and_budgets() {
+    let _serial = COUNT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Database::open(dir.path(), OpenOptions::default()).expect("open");
+
+    let schema_v1: Schema = serde_json::from_value(json!({
+        "types": {
+            "Doc": {
+                "additionalFields": true,
+                "fields": {
+                    "label": { "type": "string" },
+                    "group": { "type": "string" },
+                    "score": { "type": "integer" },
+                    "optNum": { "type": "integer", "optional": true, "nullable": true },
+                    "bigBlob": { "type": "string", "optional": true },
+                    "archivedSmall": { "type": "string", "optional": true },
+                    "body": { "type": "string" }
+                },
+                "indexes": {
+                    "by_label": { "kind": "value", "fields": ["label"] },
+                    "by_score": { "kind": "value", "fields": ["score"] },
+                    "by_opt": { "kind": "value", "fields": ["optNum"] },
+                    "by_group_score": { "kind": "value", "fields": ["group", "score"] },
+                    "fts": { "kind": "text", "fields": [["body", 1]] },
+                    "pr": { "kind": "rank", "relations": ["LINKS"] }
+                }
+            },
+            "Bulk": {
+                "fields": {
+                    "k": { "type": "integer" }
+                },
+                "indexes": {
+                    "by_k": { "kind": "value", "fields": ["k"] }
+                }
+            },
+            "RankNode": {
+                "fields": {
+                    "blob": { "type": "string" }
+                }
+            }
+        },
+        "relations": {
+            "LINKS": { "from": "Doc", "to": "Doc" },
+            "EDGES": { "from": "RankNode", "to": "RankNode" }
+        }
+    }))
+    .expect("schema_v1");
+    db.set_schema(&schema_v1).expect("set_schema");
+
+    // Seed 320 `Doc` rows (spanning 3 BP128 blocks of 128 postings in `fts`), including:
+    // - `doc-0000` with a 12 KiB spilled `bigBlob`, `archivedSmall = "arch-val"`, and `extraSmall = "extra-val"`
+    // - 6 `> 240 B` `cut`-collision rows (`doc-0314..0319`) sharing a 250 B prefix on `label`
+    let big_blob = "B".repeat(12_000);
+    let cut_prefix = "P".repeat(250);
+    let mut ops = Vec::with_capacity(700);
+    for i in 0..320usize {
+        let label = if i < 314 {
+            format!("pre-{i:04}")
+        } else if i < 317 {
+            format!("{cut_prefix}-hit")
+        } else {
+            format!("{cut_prefix}-miss-{}", i - 317)
+        };
+        let group = if i % 2 == 0 { "g0" } else { "g1" };
+        let body = if i == 295 { format!("common needle295 docbody {i}") } else { format!("common docbody {i}") };
+        let mut fields = vec![
+            ("label".into(), CanonicalValue::String(label)),
+            ("group".into(), CanonicalValue::String(group.into())),
+            ("score".into(), CanonicalValue::Int(i as i64)),
+            ("body".into(), CanonicalValue::String(body)),
+        ];
+        if i < 10 {
+            fields.push(("optNum".into(), CanonicalValue::Null));
+        } else if i >= 20 {
+            fields.push(("optNum".into(), CanonicalValue::Int(i as i64)));
+        }
+        if i == 0 {
+            fields.push(("bigBlob".into(), CanonicalValue::String(big_blob.clone())));
+            fields.push(("archivedSmall".into(), CanonicalValue::String("arch-val".into())));
+            fields.push(("extraSmall".into(), CanonicalValue::String("extra-val".into())));
+        }
+        ops.push(WireOp::Create { type_name: "Doc".into(), external_id: Some(format!("doc-{i:04}")), fields });
+    }
+    for i in 0..50usize {
+        ops.push(WireOp::Link {
+            source: elmdb::EntityTarget::ExternalId(format!("doc-{i:04}")),
+            rel_kind: "LINKS".into(),
+            target: elmdb::EntityTarget::ExternalId(format!("doc-{:04}", (i + 1) % 50)),
+            weight: None,
+            info: None,
+        });
+    }
+    // Seed 30 `RankNode` rows each holding a 10 KiB spilled blob so adding a Rank index later
+    // proves `rank::rebuild_in_txn` touches 0 entity rows and 0 spilled blobs (`M8`).
+    let rank_blob = "R".repeat(10_000);
+    for i in 0..30usize {
+        ops.push(WireOp::Create {
+            type_name: "RankNode".into(),
+            external_id: Some(format!("rn-{i:02}")),
+            fields: vec![("blob".into(), CanonicalValue::String(rank_blob.clone()))],
+        });
+    }
+    db.execute_batch(&ops).expect("seed docs & rank nodes");
+
+    // Archive `archivedSmall` via `set_schema` (omitting `archivedSmall`) so `doc-0000` retains it as an archived field!
+    let mut schema_arch = schema_v1.clone();
+    schema_arch.types.get_mut("Doc").unwrap().fields.remove("archivedSmall");
+    db.set_schema(&schema_arch).expect("archive archivedSmall");
+
+    // Warm reader handle & schema cache.
+    let _ = db.get_row("doc-0001").expect("warm reader");
+
+    // -----------------------------------------------------------------------
+    // 1. `H11.1`: `getField` on `extra`, archived, and missing fields must do 0 `blob_gets`
+    //    even when the row owns a 12 KiB spilled declared `bigBlob`!
+    // -----------------------------------------------------------------------
+    let (v_extra, c_gf_extra) = measure(|| db.get_field("doc-0000", "extraSmall").expect("get_field extra"));
+    log_counts("stage_d2_get_field_extra_with_spilled_sibling", c_gf_extra);
+    assert_eq!(v_extra, Some(CanonicalValue::String("extra-val".into())));
+    assert_eq!(c_gf_extra.blob_gets, 0, "get_field(extra) must read 0 sibling blobs: {c_gf_extra:?}");
+    assert_eq!(c_gf_extra.entity_gets, 1, "get_field(extra) must read 1 entity row: {c_gf_extra:?}");
+
+    let (v_arch, c_gf_arch) = measure(|| db.get_field("doc-0000", "archivedSmall").expect("get_field archived"));
+    log_counts("stage_d2_get_field_archived_with_spilled_sibling", c_gf_arch);
+    assert_eq!(v_arch, Some(CanonicalValue::String("arch-val".into())));
+    assert_eq!(c_gf_arch.blob_gets, 0, "get_field(archived) must read 0 sibling blobs: {c_gf_arch:?}");
+
+    let (v_miss, c_gf_miss) = measure(|| db.get_field("doc-0000", "noSuchField").expect("get_field missing"));
+    log_counts("stage_d2_get_field_missing_with_spilled_sibling", c_gf_miss);
+    assert_eq!(v_miss, None);
+    assert_eq!(c_gf_miss.blob_gets, 0, "get_field(missing) must read 0 sibling blobs: {c_gf_miss:?}");
+
+    // -----------------------------------------------------------------------
+    // 2. `H11.2a`: `terminal: None` vs `Some(QueryTerminal::Ids)` parity (0 `entity_gets`)
+    // -----------------------------------------------------------------------
+    let q_term_none = spec(json!({
+        "source": { "kind": "type", "typeName": "Doc" },
+        "steps": [
+            { "kind": "filter", "expr": { "op": "range", "field": "score", "low": [10, true], "high": [30, false] } }
+        ]
+    }));
+    let (ans_none, c_term_none) =
+        measure(|| db.execute_query_spec(&q_term_none, ExecBudgets::default()).expect("terminal None"));
+    log_counts("stage_d2_terminal_none_ids", c_term_none);
+    let QueryAnswerBody::Ids { ids: ids_none } = ans_none.body else { panic!("expected Ids") };
+    assert_eq!(ids_none.len(), 20);
+    assert_eq!(c_term_none.entity_gets, 0, "terminal: None over Value index must do 0 entity_gets: {c_term_none:?}");
+
+    // -----------------------------------------------------------------------
+    // 3. `H11.2d`: `FuzzyLabel` `.ids()` and `.hits()` (no fields) do 0 `entity_gets` on non-cut hits
+    // -----------------------------------------------------------------------
+    let q_fuzzy_ids = spec(json!({
+        "source": { "kind": "type", "typeName": "Doc" },
+        "steps": [
+            { "kind": "score", "spec": { "kind": "fuzzyLabel", "field": "label", "query": "pre-0042", "maxDistance": 1 } },
+            { "kind": "orderSlice", "by": "score", "dir": "desc", "limit": 5 }
+        ],
+        "terminal": { "kind": "ids" }
+    }));
+    let (ans_fz_ids, c_fz_ids) =
+        measure(|| db.execute_query_spec(&q_fuzzy_ids, ExecBudgets::default()).expect("fuzzy ids"));
+    log_counts("stage_d2_fuzzy_label_ids", c_fz_ids);
+    let QueryAnswerBody::Ids { ids: fz_ids } = ans_fz_ids.body else { panic!("expected Ids") };
+    assert!(!fz_ids.is_empty() && fz_ids[0] == "doc-0042");
+    assert_eq!(c_fz_ids.entity_gets, 0, "FuzzyLabel ids() must do 0 entity_gets via TAG_MAIN ext_id: {c_fz_ids:?}");
+
+    let q_fuzzy_hits = spec(json!({
+        "source": { "kind": "type", "typeName": "Doc" },
+        "steps": [
+            { "kind": "score", "spec": { "kind": "fuzzyLabel", "field": "label", "query": "pre-0042", "maxDistance": 1 } },
+            { "kind": "orderSlice", "by": "score", "dir": "desc", "limit": 5 }
+        ],
+        "terminal": { "kind": "hits" }
+    }));
+    let (ans_fz_hits, c_fz_hits) =
+        measure(|| db.execute_query_spec(&q_fuzzy_hits, ExecBudgets::default()).expect("fuzzy hits"));
+    log_counts("stage_d2_fuzzy_label_hits_no_fields", c_fz_hits);
+    assert!(matches!(ans_fz_hits.body, QueryAnswerBody::Hits { ref hits } if !hits.is_empty()));
+    assert_eq!(c_fz_hits.entity_gets, 0, "FuzzyLabel hits() with no fields must do 0 entity_gets: {c_fz_hits:?}");
+
+    // -----------------------------------------------------------------------
+    // 4. `H11.4`: Pure single-index `Of(T).where(...).count()` in O(log N) (`0` `hw_scan_rows`, `0` `entity_gets`)
+    // -----------------------------------------------------------------------
+    let count_cases: Vec<(&str, serde_json::Value, u64)> = vec![
+        ("range", json!({ "op": "range", "field": "score", "low": [100, true], "high": [250, false] }), 150),
+        ("starts_with", json!({ "op": "startsWith", "field": "label", "prefix": "pre-01" }), 100),
+        ("is_null", json!({ "op": "isNull", "field": "optNum" }), 20),
+        ("in", json!({ "op": "in", "field": "label", "values": ["pre-0001", "pre-0050", "pre-0099", "pre-0050"] }), 3),
+        ("is_present", json!({ "op": "isPresent", "field": "optNum" }), 300),
+        ("ne", json!({ "op": "ne", "field": "label", "value": "pre-0001" }), 319),
+        (
+            "compound_eq_range",
+            json!({
+                "op": "and",
+                "filters": [
+                    { "op": "eq", "field": "group", "value": "g1" },
+                    { "op": "range", "field": "score", "low": [100, true], "high": [200, false] }
+                ]
+            }),
+            50,
+        ),
+    ];
+    for (name, expr, expected_cnt) in count_cases {
+        let q_cnt = spec(json!({
+            "source": { "kind": "type", "typeName": "Doc" },
+            "steps": [{ "kind": "filter", "expr": expr }],
+            "terminal": { "kind": "count" }
+        }));
+        let (ans_c, c_cnt) = measure(|| db.execute_query_spec(&q_cnt, ExecBudgets::default()).expect("indexed count"));
+        log_counts(&format!("stage_d2_count_{name}"), c_cnt);
+        assert_eq!(ans_c.body, QueryAnswerBody::Count { count: expected_cnt }, "count mismatch on {name}");
+        assert_eq!(c_cnt.entity_gets, 0, "count({name}) must do 0 entity_gets: {c_cnt:?}");
+        assert_eq!(c_cnt.hw_scan_rows, 0, "count({name}) must do 0 hw_scan_rows via count_in: {c_cnt:?}");
+        assert_eq!(c_cnt.hw_scans, 0, "count({name}) must do 0 hw_scans via count_in: {c_cnt:?}");
+        assert!(c_cnt.hw_counts >= 1, "count({name}) must use >= 1 hw_counts: {c_cnt:?}");
+    }
+
+    // Soundness guard on `> 240 B` `cut` bound: `Eq(label, "{cut_prefix}-hit")` must verify primary rows
+    // and return exact count `3` (excluding the 3 `{cut_prefix}-miss-*` siblings sharing the 240 B prefix)!
+    let q_cut_cnt = spec(json!({
+        "source": { "kind": "type", "typeName": "Doc" },
+        "steps": [{ "kind": "filter", "expr": { "op": "eq", "field": "label", "value": format!("{cut_prefix}-hit") } }],
+        "terminal": { "kind": "count" }
+    }));
+    let ans_cut_cnt = db.execute_query_spec(&q_cut_cnt, ExecBudgets::default()).expect("cut count");
+    assert_eq!(ans_cut_cnt.body, QueryAnswerBody::Count { count: 3 }, "cut-bound count must exclude >240B collisions");
+
+    // -----------------------------------------------------------------------
+    // 5. `H11.5`: Lazy `BmwTermCursor` (0 block scans on 0-df AND term; lazy block seek on rare AND term)
+    // -----------------------------------------------------------------------
+    let q_bmw_zero_df = spec(json!({
+        "source": { "kind": "type", "typeName": "Doc" },
+        "steps": [
+            { "kind": "score", "spec": { "kind": "bm25f", "index": "fts", "query": "common nonexistentxyz", "requireAll": true } },
+            { "kind": "orderSlice", "by": "score", "dir": "desc", "limit": 10 }
+        ],
+        "terminal": { "kind": "ids" }
+    }));
+    let (ans_bmw0, c_bmw0) =
+        measure(|| db.execute_query_spec(&q_bmw_zero_df, ExecBudgets::default()).expect("bmw 0-df"));
+    log_counts("stage_d2_bmw_require_all_zero_df", c_bmw0);
+    assert_eq!(ans_bmw0.body, QueryAnswerBody::Ids { ids: vec![] });
+    assert_eq!(c_bmw0.hw_scans, 0, "BM25 requireAll with 0-df term must open 0 TAG_BLOCK scans: {c_bmw0:?}");
+    assert_eq!(c_bmw0.hw_scan_rows, 0, "BM25 requireAll with 0-df term must scan 0 rows: {c_bmw0:?}");
+
+    let q_bmw_rare = spec(json!({
+        "source": { "kind": "type", "typeName": "Doc" },
+        "steps": [
+            { "kind": "score", "spec": { "kind": "bm25f", "index": "fts", "query": "common needle295", "requireAll": true } },
+            { "kind": "orderSlice", "by": "score", "dir": "desc", "limit": 10 }
+        ],
+        "terminal": { "kind": "ids" }
+    }));
+    let (ans_bmwr, c_bmwr) = measure(|| db.execute_query_spec(&q_bmw_rare, ExecBudgets::default()).expect("bmw rare"));
+    log_counts("stage_d2_bmw_require_all_rare_block_seek", c_bmwr);
+    assert_eq!(ans_bmwr.body, QueryAnswerBody::Ids { ids: vec!["doc-0295".into()] });
+    assert!(
+        c_bmwr.hw_scan_rows <= 4,
+        "lazy BmwTermCursor must seek directly to target bucket instead of scanning all blocks: {c_bmwr:?}"
+    );
+
+    // -----------------------------------------------------------------------
+    // 6. `H11.5`: Bounded `ScoreSpec::Fuse` (`cand_set = None` for index-ID legs + bounded Fagin TA window)
+    // -----------------------------------------------------------------------
+    let q_fuse = spec(json!({
+        "source": { "kind": "type", "typeName": "Doc" },
+        "steps": [
+            {
+                "kind": "score",
+                "spec": {
+                    "kind": "fuse",
+                    "method": "rrf",
+                    "inputs": [
+                        [{ "kind": "bm25f", "index": "fts", "query": "common" }, 1.0],
+                        [{ "kind": "rankIndex", "index": "pr" }, 1.0]
+                    ]
+                }
+            },
+            { "kind": "orderSlice", "by": "score", "dir": "desc", "limit": 5 }
+        ],
+        "terminal": { "kind": "ids" }
+    }));
+    let (ans_fuse, c_fuse) = measure(|| db.execute_query_spec(&q_fuse, ExecBudgets::default()).expect("fuse rrf"));
+    log_counts("stage_d2_fuse_rrf_limit5", c_fuse);
+    let QueryAnswerBody::Ids { ids: fuse_ids } = ans_fuse.body else { panic!("expected Ids") };
+    assert_eq!(fuse_ids.len(), 5);
+    assert!(c_fuse.entity_gets <= 5, "Fuse(Bm25f, RankIndex) limit 5 must resolve <= 5 entity headers: {c_fuse:?}");
+    assert!(
+        c_fuse.hw_scan_rows < 300,
+        "Fuse over index-ID-backed legs must skip 320-row TAG_TYPE_LIVE cand_set scan: {c_fuse:?}"
+    );
+
+    // -----------------------------------------------------------------------
+    // 7. `M8`: Adding a `Rank` index via `declare_schema` uses `scan_live_type_keys_in_range`
+    //    (`0` `entity_gets` and `0` `blob_gets` across 30 `RankNode` rows with 10 KiB spilled blobs!)
+    // -----------------------------------------------------------------------
+    let add_rank_frag: Schema = serde_json::from_value(json!({
+        "types": {
+            "RankNode": {
+                "fields": { "blob": { "type": "string" } },
+                "indexes": {
+                    "rn_pr": { "kind": "rank", "relations": ["EDGES"] }
+                }
+            }
+        }
+    }))
+    .expect("add_rank_frag");
+    let (_, c_add_rank) = measure(|| db.declare_schema(&add_rank_frag).expect("declare_schema add rank"));
+    log_counts("stage_d2_declare_schema_add_rank_index", c_add_rank);
+    assert_eq!(c_add_rank.blob_gets, 0, "rank::rebuild_in_txn must read 0 spilled blobs: {c_add_rank:?}");
+    assert_eq!(c_add_rank.entity_gets, 0, "rank::rebuild_in_txn must read 0 primary entity rows: {c_add_rank:?}");
+
+    // -----------------------------------------------------------------------
+    // 8. `M2`: `plan_cursor_fingerprint` includes `schema.epoch` (rejects cursor across schema mutation)
+    // -----------------------------------------------------------------------
+    let q_p1 = spec(json!({
+        "source": { "kind": "type", "typeName": "Doc" },
+        "steps": [{ "kind": "orderSlice", "by": "field", "field": "score", "dir": "asc", "limit": 5 }],
+        "terminal": { "kind": "ids" }
+    }));
+    let ans_p1 = db.execute_query_spec(&q_p1, ExecBudgets::default()).expect("page 1");
+    let stale_tok = ans_p1.next_cursor.expect("next_cursor");
+    let bump_epoch_frag: Schema = serde_json::from_value(json!({
+        "types": {
+            "Doc": {
+                "additionalFields": true,
+                "fields": {
+                    "addedAfterPage1": { "type": "string", "optional": true }
+                }
+            }
+        }
+    }))
+    .expect("bump_epoch_frag");
+    db.declare_schema(&bump_epoch_frag).expect("declare_schema bump epoch");
+    let q_p2_stale = spec(json!({
+        "source": { "kind": "type", "typeName": "Doc" },
+        "steps": [{
+            "kind": "orderSlice",
+            "by": "field",
+            "field": "score",
+            "dir": "asc",
+            "afterCursor": stale_tok,
+            "limit": 5
+        }],
+        "terminal": { "kind": "ids" }
+    }));
+    let err_stale = db
+        .execute_query_spec(&q_p2_stale, ExecBudgets::default())
+        .expect_err("stale cursor across schema.epoch bump must be rejected");
+    assert_eq!(err_stale.code, elmdb::ErrorCode::InvalidArgument);
+
+    // -----------------------------------------------------------------------
+    // 9. `H11.2b`: `> 16,384` `ids()` uses real `64 MiB` `ExecCtx::charge_heap` (`0` `entity_gets`!)
+    // -----------------------------------------------------------------------
+    let mut bulk_ops = Vec::with_capacity(4_250);
+    for chunk_start in (0..17_000i64).step_by(4_250) {
+        bulk_ops.clear();
+        for k in chunk_start..(chunk_start + 4_250) {
+            bulk_ops.push(WireOp::Create {
+                type_name: "Bulk".into(),
+                external_id: Some(format!("bulk-{k:05}")),
+                fields: vec![("k".into(), CanonicalValue::Int(k))],
+            });
+        }
+        db.execute_batch(&bulk_ops).expect("seed bulk chunk");
+    }
+    let _ = db.get_row("bulk-00000").expect("warm reader after bulk");
+    let q_bulk_ids = spec(json!({
+        "source": { "kind": "type", "typeName": "Bulk" },
+        "steps": [
+            { "kind": "filter", "expr": { "op": "range", "field": "k", "low": [0, true], "high": [17000, false] } }
+        ],
+        "terminal": { "kind": "ids" }
+    }));
+    let (ans_bulk, c_bulk) = measure(|| db.execute_query_spec(&q_bulk_ids, ExecBudgets::default()).expect("17k ids"));
+    log_counts("stage_d2_17000_ids_no_256kib_cap", c_bulk);
+    let QueryAnswerBody::Ids { ids: bulk_ids } = ans_bulk.body else { panic!("expected Ids") };
+    assert_eq!(bulk_ids.len(), 17_000);
+    assert_eq!(
+        c_bulk.entity_gets, 0,
+        "17,000 ids() must do 0 entity_gets under 64 MiB ExecCtx heap budget (no 16,384/256 KiB cap): {c_bulk:?}"
+    );
+
+    let report = db.check(None).expect("db.check(None)");
     assert!(report.clean, "db.check(None) report must be clean: {report:?}");
     db.close().expect("close");
 }

@@ -179,7 +179,6 @@ fn estimate_conjunct_cost_covers_all_filter_variants() {
         raw_row_cache: FxHashMap::default(),
         visibility_cache: FxHashMap::default(),
         resolved_ext_ids: FxHashMap::default(),
-        resolved_ext_ids_bytes: 0,
         collect_ext_ids: false,
         cache_raw_rows: false,
         regex_cache: FxHashMap::default(),
@@ -276,7 +275,16 @@ fn estimate_conjunct_cost_covers_all_filter_variants() {
     );
     assert_eq!(estimate_conjunct_cost(&ctx, tid, &FilterExpr::Contains(fk, "hi".into())).unwrap(), 512);
     assert_eq!(estimate_conjunct_cost(&ctx, tid, &FilterExpr::Regex(fk, "hi".into())).unwrap(), 512);
-    assert_eq!(estimate_conjunct_cost(&ctx, tid, &FilterExpr::IsPresent(fk)).unwrap(), u64::MAX / 2);
+    assert_eq!(estimate_conjunct_cost(&ctx, tid, &FilterExpr::IsPresent(fk)).unwrap(), 5);
+    assert_eq!(estimate_conjunct_cost(&ctx, tid, &FilterExpr::IsPresent(fu)).unwrap(), u64::MAX / 2);
+    assert_eq!(
+        estimate_conjunct_cost(&ctx, tid, &FilterExpr::Ne(fk, CanonicalValue::String("missing".into()))).unwrap(),
+        5
+    );
+    assert_eq!(
+        estimate_conjunct_cost(&ctx, tid, &FilterExpr::Ne(fu, CanonicalValue::String("missing".into()))).unwrap(),
+        u64::MAX / 2
+    );
 
     // Exact row-bytes estimator test (covering ext_id, declared fields, and extra fields).
     let mut f = BTreeMap::new();
@@ -284,7 +292,8 @@ fn estimate_conjunct_cost_covers_all_filter_variants() {
     f.insert(FieldId(2), CanonicalValue::Int(7)); // 16 + 16 = 32
     let mut ex = BTreeMap::new();
     ex.insert("ex".into(), CanonicalValue::String("123".into())); // 24 + 2 + (24 + 3) = 53
-    let sample_row = PackedRow { header: RowHeader::new(tid, 2, "id123".into(), 1, 1, 1, 0), fields: f, extra: ex };
+    let sample_row =
+        PackedRow { header: elmdb_engine::RowHeader::new(tid, 2, "id123".into(), 1, 1, 1, 0), fields: f, extra: ex };
     assert_eq!(
         estimate_projected_row_bytes(&sample_row.header.ext_id, &sample_row.fields, &sample_row.extra),
         64 + 5 + 44 + 32 + 53
@@ -394,7 +403,6 @@ fn stack3_cached_strategy_cursor_prefix_hits_and_bounds() {
         raw_row_cache: FxHashMap::default(),
         visibility_cache: FxHashMap::default(),
         resolved_ext_ids: FxHashMap::default(),
-        resolved_ext_ids_bytes: 0,
         collect_ext_ids: false,
         cache_raw_rows: false,
         regex_cache: FxHashMap::default(),
@@ -2291,7 +2299,6 @@ fn try_bind_filtered_value_order_selects_matching_single_field_index() {
         raw_row_cache: FxHashMap::default(),
         visibility_cache: FxHashMap::default(),
         resolved_ext_ids: FxHashMap::default(),
-        resolved_ext_ids_bytes: 0,
         collect_ext_ids: false,
         cache_raw_rows: false,
         regex_cache: FxHashMap::default(),
@@ -2819,7 +2826,6 @@ fn read_header_meta_caches_live_rows_and_skips_caching_trashed_rows() {
         raw_row_cache: FxHashMap::default(),
         visibility_cache: FxHashMap::default(),
         resolved_ext_ids: FxHashMap::default(),
-        resolved_ext_ids_bytes: 0,
         collect_ext_ids: false,
         cache_raw_rows: true,
         regex_cache: FxHashMap::default(),
@@ -3031,7 +3037,6 @@ fn eval_terminal_batch_fetch_cursor_field_fuzzy_dfa_and_rank_not_ready() {
         last_cursor_field_value: None,
         collect_ext_ids: false,
         resolved_ext_ids: FxHashMap::default(),
-        resolved_ext_ids_bytes: 0,
     };
     let _ = eval_terminal(
         &mut ctx_cur,
@@ -3079,6 +3084,9 @@ fn eval_terminal_batch_fetch_cursor_field_fuzzy_dfa_and_rank_not_ready() {
         ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
             self.inner.open_subdb_existing(name, flags)
         }
+        fn is_integer_key(&self, db: SubDbHandle) -> std::result::Result<bool, StorageError> {
+            self.inner.is_integer_key(db)
+        }
     }
 
     let desc_node = LogicalNode::OrderSlice {
@@ -3113,7 +3121,6 @@ fn eval_terminal_batch_fetch_cursor_field_fuzzy_dfa_and_rank_not_ready() {
         last_cursor_field_value: None,
         collect_ext_ids: false,
         resolved_ext_ids: FxHashMap::default(),
-        resolved_ext_ids_bytes: 0,
     };
     let _ = eval_terminal(
         &mut ctx_spy,
@@ -3156,7 +3163,6 @@ fn eval_terminal_batch_fetch_cursor_field_fuzzy_dfa_and_rank_not_ready() {
         last_cursor_field_value: None,
         collect_ext_ids: false,
         resolved_ext_ids: FxHashMap::default(),
-        resolved_ext_ids_bytes: 0,
     };
     let _ = eval_terminal(
         &mut ctx_tight,
@@ -3193,7 +3199,6 @@ fn eval_terminal_batch_fetch_cursor_field_fuzzy_dfa_and_rank_not_ready() {
         last_cursor_field_value: None,
         collect_ext_ids: false,
         resolved_ext_ids: FxHashMap::default(),
-        resolved_ext_ids_bytes: 0,
     };
     let fuzzy = ScoreSpec::FuzzyLabel { field: title_fid, query: "alpha".into(), max_distance: 1 };
     let stream = eval_score(&mut ctx, &note_src, &fuzzy, None).unwrap();
@@ -3245,7 +3250,6 @@ fn eval_terminal_batch_fetch_cursor_field_fuzzy_dfa_and_rank_not_ready() {
         last_cursor_field_value: None,
         collect_ext_ids: false,
         resolved_ext_ids: FxHashMap::default(),
-        resolved_ext_ids_bytes: 0,
     };
     let ready_hits =
         eval_score_signal(&mut ctx2, &note_src, &ScoreSpec::RankIndex { index_id: other_rank_id }, None, None).unwrap();
@@ -3504,6 +3508,9 @@ fn stage3a_covering_preview_zero_primary_gets_and_untruncated_order_cursor() {
         }
         fn txnid(&self) -> u64 {
             self.inner.txnid()
+        }
+        fn is_integer_key(&self, db: SubDbHandle) -> std::result::Result<bool, elmdb_storage::StorageError> {
+            self.inner.is_integer_key(db)
         }
     }
 
@@ -4408,7 +4415,8 @@ fn stage3b_covering_minmax_types_merge_isnull_and_topk_refund() {
     assert_eq!(hl_hits.len(), 1);
     let spans = hl_hits[0].highlights.as_ref().unwrap().get("lines").unwrap();
     assert_eq!(spans, &vec![(0, 0, 16), (0, 17, 21), (1, 0, 10)]);
-    // Find exact heap peak by verifying tight pass/fail bounds around `hl_bytes = 109 B` (exact peak = 402 B):
+    // Find exact heap peak by verifying tight pass/fail bounds around `hl_bytes = 109 B`
+    // (exact peak = 370 B once index-ID `Fuse([Bm25f, Bm25f])` skips full-table `cand_set`!):
     let mut peak = 300usize;
     while qe
         .execute_in_txn(
@@ -4424,7 +4432,7 @@ fn stage3b_covering_minmax_types_merge_isnull_and_topk_refund() {
         peak += 1;
         assert!(peak < 600, "unexpectedly high highlight heap peak");
     }
-    assert_eq!(peak, 402, "exact highlight peak must equal 402 B (kills hl_bytes arithmetic mutants)");
+    assert_eq!(peak, 370, "exact highlight peak must equal 370 B (kills hl_bytes arithmetic mutants)");
     assert!(
         qe.execute_in_txn(
             &eng,
@@ -4436,4 +4444,1370 @@ fn stage3b_covering_minmax_types_merge_isnull_and_topk_refund() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn stage_d2_scan_budgets_count_pushdown_and_rrf_ta_exactness() {
+    use elmdb_engine::catalog::{
+        Cardinality, RawEndpoint, RawField, RawFieldKind, RawIndex, RawIndexKind, RawRelation, RawSchema, RawType,
+    };
+    use elmdb_engine::commit::Engine;
+    use elmdb_projections::registry::{BuildPolicy, ProjectionRegistry};
+    use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
+    use elmdb_wire::WireOp;
+
+    let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+    let eng = Engine::open_with_projections(
+        SimKvStore::new(SimKvConfig::default()),
+        SimClock::new(1_000),
+        Arc::clone(&reg) as _,
+    )
+    .unwrap();
+
+    let mut fields = BTreeMap::new();
+    fields.insert("tag".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: true });
+    fields.insert("num".into(), RawField { kind: RawFieldKind::Any, optional: true, nullable: true });
+    fields.insert("body".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
+
+    let mut indexes = BTreeMap::new();
+    indexes.insert(
+        "aa_tag_num".into(),
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["tag".into(), "num".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
+        },
+    );
+    indexes.insert(
+        "by_tag".into(),
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["tag".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
+        },
+    );
+    indexes.insert(
+        "zz_tag_num".into(),
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["tag".into(), "num".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
+        },
+    );
+    indexes.insert("tri_body".into(), RawIndex { kind: RawIndexKind::Trigram { fields: vec!["body".into()] } });
+    indexes.insert("txt_body".into(), RawIndex { kind: RawIndexKind::Text { fields: vec![("body".into(), 1)] } });
+    indexes.insert(
+        "rk".into(),
+        RawIndex { kind: RawIndexKind::Rank { relations: vec!["CITES".into()], weighted: false } },
+    );
+
+    let mut relations = BTreeMap::new();
+    relations.insert(
+        "CITES".into(),
+        RawRelation {
+            cardinality: Cardinality::ManyToMany,
+            endpoints: vec![RawEndpoint { source: "Node".into(), target: "Node".into() }],
+            ..Default::default()
+        },
+    );
+
+    let mut types = BTreeMap::new();
+    types.insert("Node".into(), RawType { fields, indexes, ..Default::default() });
+    eng.set_schema(&RawSchema { types, relations }).unwrap();
+
+    let mut ops = Vec::new();
+    for i in 0..80u32 {
+        let tag_val = match i % 4 {
+            0 => CanonicalValue::Null,
+            1 => CanonicalValue::String("alpha".into()),
+            2 => CanonicalValue::String("beta".into()),
+            _ => CanonicalValue::String("gamma".into()),
+        };
+        let num_val = if i % 2 == 0 {
+            CanonicalValue::Int((i % 10) as i64)
+        } else {
+            CanonicalValue::float((i % 10) as f64).unwrap()
+        };
+        let body =
+            if i < 6 { format!("rareneedle commonword item-{i:03}") } else { format!("commonword filler-{i:03}") };
+        ops.push(WireOp::Create {
+            type_name: "Node".into(),
+            external_id: Some(format!("n-{i:03}")),
+            fields: vec![
+                ("tag".into(), tag_val),
+                ("num".into(), num_val),
+                ("body".into(), CanonicalValue::String(body)),
+            ],
+        });
+    }
+    // Fan-out + diamond graph for `eval_shortest_path_bidir` budget test.
+    for i in 1..40u32 {
+        ops.push(WireOp::Link {
+            rel_kind: "CITES".into(),
+            source: elmdb_wire::EntityTarget::ExternalId("n-000".into()),
+            target: elmdb_wire::EntityTarget::ExternalId(format!("n-{i:03}")),
+            weight: None,
+            info: None,
+        });
+        ops.push(WireOp::Link {
+            rel_kind: "CITES".into(),
+            source: elmdb_wire::EntityTarget::ExternalId(format!("n-{i:03}")),
+            target: elmdb_wire::EntityTarget::ExternalId("n-079".into()),
+            weight: None,
+            info: None,
+        });
+    }
+    eng.execute_batch(&ops).unwrap();
+
+    let sc = eng.schema();
+    let tdef = sc.type_by_name("Node").unwrap();
+    let tid = tdef.id;
+    let f_tag = tdef.field_by_name("tag").unwrap().id;
+    let f_num = tdef.field_by_name("num").unwrap().id;
+    let f_body = tdef.field_by_name("body").unwrap().id;
+    let rel_cites = sc.relation_by_name("CITES").unwrap().id;
+    let idx_txt = sc.indexes.iter().find(|d| d.name == "txt_body").unwrap().id;
+    let idx_rk = sc.indexes.iter().find(|d| d.name == "rk").unwrap().id;
+    let k0 = eng.get_row("n-000").unwrap().unwrap().key;
+    let k79 = eng.get_row("n-079").unwrap().unwrap().key;
+
+    let qe = QueryEngine::default();
+    let src = || LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false });
+
+    // 1. Exact O(log N) single-index Count pushdown equivalence with ForceUnoptimizedScan across
+    //    `IsPresent`, `Ne`, `In` (including duplicate Int(4) == Float(4.0)), and compound `Eq + Ne` / `Eq + In`!
+    let count_exprs = vec![
+        FilterExpr::IsPresent(f_tag),
+        FilterExpr::Ne(f_tag, CanonicalValue::String("alpha".into())),
+        FilterExpr::Ne(f_tag, CanonicalValue::Null),
+        FilterExpr::In(
+            f_tag,
+            vec![
+                CanonicalValue::String("alpha".into()),
+                CanonicalValue::String("gamma".into()),
+                CanonicalValue::String("alpha".into()),
+            ],
+        ),
+        FilterExpr::And(vec![
+            FilterExpr::Eq(f_tag, CanonicalValue::String("alpha".into())),
+            FilterExpr::In(
+                f_num,
+                vec![CanonicalValue::Int(1), CanonicalValue::float(1.0).unwrap(), CanonicalValue::Int(5)],
+            ),
+        ]),
+        FilterExpr::And(vec![
+            FilterExpr::Eq(f_tag, CanonicalValue::String("beta".into())),
+            FilterExpr::Ne(f_num, CanonicalValue::Int(2)),
+        ]),
+        FilterExpr::And(vec![FilterExpr::IsNull(f_tag), FilterExpr::IsPresent(f_num)]),
+    ];
+    for expr in count_exprs {
+        let plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Filter { input: Box::new(src()), expr: expr.clone() }),
+            terminal: TerminalSpec::Count,
+        });
+        let opt = qe.execute_with_mode(&eng, &plan, ExecBudgets::default(), ExecMode::Optimized).unwrap();
+        let unopt = qe.execute_with_mode(&eng, &plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+        assert_eq!(opt.result, unopt.result, "Count pushdown mismatch on {expr:?}");
+        assert!(opt.explain.count_pushdown, "expected count_pushdown=true on {expr:?}");
+        assert_eq!(opt.explain.rows_scanned, 0, "expected 0 rows_scanned on {expr:?}");
+    }
+
+    // Verify narrower `by_tag` (`arity = 1`) wins over both preceding `aa_tag_num` (`arity = 2`) and
+    // trailing `zz_tag_num` (`arity = 2`) in `try_eval_indexed_count`, and verify non-pushable / `> 240 B`
+    // cut predicates fall back cleanly (`count_pushdown == false`) while matching `ForceUnoptimizedScan`.
+    let idx_by_tag = sc.indexes.iter().find(|d| d.name == "by_tag").unwrap().id;
+    {
+        struct SubDbRecorder(Vec<IndexId>);
+        impl QueryReadRecorder for SubDbRecorder {
+            fn record_indexed_eq(&mut self, id: IndexId, _: u64) {
+                self.0.push(id);
+            }
+            fn record_subdb_range(&mut self, id: IndexId, _: &[u8], _: &[u8]) {
+                self.0.push(id);
+            }
+        }
+        let is_pres_plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Filter { input: Box::new(src()), expr: FilterExpr::IsPresent(f_tag) }),
+            terminal: TerminalSpec::Count,
+        });
+        let mut rec = SubDbRecorder(Vec::new());
+        eng.with_read_pinned(|ro, sc_ro| {
+            let out = qe.execute_in_txn(&eng, ro, sc_ro, &is_pres_plan, ExecBudgets::default(), &mut rec)?;
+            assert!(out.explain.count_pushdown);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(rec.0, vec![idx_by_tag], "narrower arity=1 by_tag must win over arity=2 aa_tag_num and zz_tag_num");
+    }
+    let long_s = CanonicalValue::String("L".repeat(300));
+    for non_push in [
+        FilterExpr::And(vec![
+            FilterExpr::Ne(f_tag, CanonicalValue::String("alpha".into())),
+            FilterExpr::Ne(f_num, CanonicalValue::Int(2)),
+        ]),
+        FilterExpr::Eq(f_tag, long_s.clone()),
+        FilterExpr::Ne(f_tag, long_s.clone()),
+        FilterExpr::In(f_tag, vec![CanonicalValue::String("alpha".into()), long_s.clone()]),
+        FilterExpr::And(vec![FilterExpr::Eq(f_tag, long_s), FilterExpr::In(f_num, vec![CanonicalValue::Int(1)])]),
+    ] {
+        let np_plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Filter { input: Box::new(src()), expr: non_push.clone() }),
+            terminal: TerminalSpec::Count,
+        });
+        let opt = qe.execute_with_mode(&eng, &np_plan, ExecBudgets::default(), ExecMode::Optimized).unwrap();
+        let unopt =
+            qe.execute_with_mode(&eng, &np_plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+        assert!(!opt.explain.count_pushdown, "cut / multi-Ne filter must not push down: {non_push:?}");
+        assert_eq!(opt.result, unopt.result);
+    }
+
+    // 2. Tight `max_heap_bytes` `ResourceLimit` enforcement on `trigram`, `rank`, `value`, and `eval_shortest_path_bidir`.
+    let tiny = ExecBudgets { max_heap_bytes: 32, ..ExecBudgets::default() };
+
+    let tri_plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Filter {
+            input: Box::new(src()),
+            expr: FilterExpr::Contains(f_body, "commonword".into()),
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    assert_eq!(qe.execute(&eng, &tri_plan, tiny).unwrap_err().code, ErrorCode::ResourceLimit);
+
+    let val_plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Filter {
+            input: Box::new(src()),
+            expr: FilterExpr::And(vec![
+                FilterExpr::Eq(f_tag, CanonicalValue::String("alpha".into())),
+                FilterExpr::Range { field: f_num, low: Some((CanonicalValue::Int(0), true)), high: None },
+            ]),
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    assert_eq!(qe.execute(&eng, &val_plan, tiny).unwrap_err().code, ErrorCode::ResourceLimit);
+
+    let rank_plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Score { input: Box::new(src()), spec: ScoreSpec::RankIndex { index_id: idx_rk } }),
+        terminal: TerminalSpec::Ids,
+    });
+    assert_eq!(qe.execute(&eng, &rank_plan, tiny).unwrap_err().code, ErrorCode::ResourceLimit);
+
+    let sp_plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Traverse {
+            input: Box::new(LogicalNode::Source(SourceSpec::LiteralKeys(vec![k0]))),
+            spec: TraverseSpec::ShortestPath {
+                rel_kinds: vec![rel_cites],
+                dir: EdgeDir::Out,
+                target: k79,
+                max_hops: 4,
+            },
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    assert_eq!(
+        qe.execute(&eng, &sp_plan, ExecBudgets { max_heap_bytes: 256, ..ExecBudgets::default() }).unwrap_err().code,
+        ErrorCode::ResourceLimit
+    );
+
+    // 3. Fagin TA RRF Fuse([Bm25f, RankIndex]) with `limit: 5` produces bit-identical `Hits` (scores & keys) to `ForceUnoptimizedScan`!
+    let fuse_plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Score {
+                input: Box::new(src()),
+                spec: ScoreSpec::Fuse {
+                    inputs: vec![
+                        (
+                            ScoreSpec::Bm25f {
+                                index_id: idx_txt,
+                                query: "rareneedle".into(),
+                                require_all: true,
+                                prefix: false,
+                                phrase: None,
+                                top_k: None,
+                            },
+                            1.0,
+                        ),
+                        (ScoreSpec::RankIndex { index_id: idx_rk }, 0.5),
+                    ],
+                    method: FuseMethod::Rrf { k: 60.0 },
+                },
+            }),
+            order: OrderSpec::Score(OrderDir::Desc),
+            after: None,
+            limit: Some(5),
+        }),
+        terminal: TerminalSpec::Hits { fields: None, highlights: false },
+    });
+    let fuse_opt = qe.execute_with_mode(&eng, &fuse_plan, ExecBudgets::default(), ExecMode::Optimized).unwrap();
+    let fuse_unopt =
+        qe.execute_with_mode(&eng, &fuse_plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+    assert_eq!(fuse_opt.result, fuse_unopt.result, "Fagin TA RRF must match exhaustive RRF to the exact bit");
+
+    // 4. H2 regression: nested `Fuse` Fagin TA RRF + `Rows` terminal must refund intermediate `leg_hits`
+    //    rather than leaking phantom heap charges across outer `Fuse` and `Rows` materialization.
+    let nested_fuse_plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Score {
+                input: Box::new(src()),
+                spec: ScoreSpec::Fuse {
+                    inputs: vec![
+                        (
+                            ScoreSpec::Fuse {
+                                inputs: vec![
+                                    (
+                                        ScoreSpec::Bm25f {
+                                            index_id: idx_txt,
+                                            query: "commonword".into(),
+                                            require_all: true,
+                                            prefix: false,
+                                            phrase: None,
+                                            top_k: None,
+                                        },
+                                        1.0,
+                                    ),
+                                    (ScoreSpec::RankIndex { index_id: idx_rk }, 0.5),
+                                ],
+                                method: FuseMethod::Rrf { k: 60.0 },
+                            },
+                            1.0,
+                        ),
+                        (
+                            ScoreSpec::Bm25f {
+                                index_id: idx_txt,
+                                query: "rareneedle".into(),
+                                require_all: true,
+                                prefix: false,
+                                phrase: None,
+                                top_k: None,
+                            },
+                            0.5,
+                        ),
+                    ],
+                    method: FuseMethod::Rrf { k: 60.0 },
+                },
+            }),
+            order: OrderSpec::Score(OrderDir::Desc),
+            after: None,
+            limit: Some(5),
+        }),
+        terminal: TerminalSpec::Rows { fields: None, preview_fields: std::collections::BTreeMap::new() },
+    });
+    let nested_budget = ExecBudgets { max_heap_bytes: 5_500, ..ExecBudgets::default() };
+    let nested_opt = qe
+        .execute_with_mode(&eng, &nested_fuse_plan, nested_budget, ExecMode::Optimized)
+        .expect("nested Fuse TA must refund dropped leg_hits and succeed within 5.5 KiB");
+    let nested_unopt =
+        qe.execute_with_mode(&eng, &nested_fuse_plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+    assert_eq!(nested_opt.result, nested_unopt.result);
+
+    // 5. H1 regression: filtered `Fuse([RankIndex, Bm25f])` with `|allowed| > 256` must NOT treat
+    //    `RankIndex(Some(allowed))` as progressive or leak `(allowed.len() - window) * 16` per TA round.
+    let mut more_ops = Vec::with_capacity(520 * 2);
+    for i in 80..600usize {
+        let body = if i >= 598 { format!("latehit commonword filler {i}") } else { format!("commonword filler {i}") };
+        more_ops.push(WireOp::Create {
+            type_name: "Node".into(),
+            external_id: Some(format!("n-{i:04}")),
+            fields: vec![
+                ("tag".into(), CanonicalValue::String("delta".into())),
+                ("num".into(), CanonicalValue::Int(i as i64)),
+                ("body".into(), CanonicalValue::String(body)),
+            ],
+        });
+        more_ops.push(WireOp::Link {
+            rel_kind: "CITES".into(),
+            source: elmdb_wire::EntityTarget::ExternalId(format!("n-{i:04}")),
+            target: elmdb_wire::EntityTarget::ExternalId("n-000".into()),
+            weight: None,
+            info: None,
+        });
+    }
+    eng.execute_batch(&more_ops).unwrap();
+
+    let filtered_fuse_plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Score {
+                input: Box::new(LogicalNode::Filter {
+                    input: Box::new(src()),
+                    expr: FilterExpr::Eq(f_tag, CanonicalValue::String("delta".into())),
+                }),
+                spec: ScoreSpec::Fuse {
+                    inputs: vec![
+                        (ScoreSpec::RankIndex { index_id: idx_rk }, 1.0),
+                        (
+                            ScoreSpec::Bm25f {
+                                index_id: idx_txt,
+                                query: "commonword".into(),
+                                require_all: true,
+                                prefix: false,
+                                phrase: None,
+                                top_k: None,
+                            },
+                            0.5,
+                        ),
+                    ],
+                    method: FuseMethod::Rrf { k: 60.0 },
+                },
+            }),
+            order: OrderSpec::Score(OrderDir::Desc),
+            after: None,
+            limit: Some(5),
+        }),
+        terminal: TerminalSpec::Rows { fields: None, preview_fields: std::collections::BTreeMap::new() },
+    });
+    let h1_budget = ExecBudgets { max_heap_bytes: 44_000, ..ExecBudgets::default() };
+    let h1_unopt = qe
+        .execute_with_mode(&eng, &filtered_fuse_plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan)
+        .unwrap();
+    let h1_opt = qe
+        .execute_with_mode(&eng, &filtered_fuse_plan, h1_budget, ExecMode::Optimized)
+        .expect("Optimized TA RRF with filtered RankIndex must not leak truncated charges across rounds");
+    assert_eq!(h1_opt.result, h1_unopt.result);
+
+    // Direct filtered `RankIndex` with `limit: 15` also refunds truncated `(allowed.len() - 15) * 16` charges!
+    let filtered_rank_rows = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Score {
+                input: Box::new(LogicalNode::Filter {
+                    input: Box::new(src()),
+                    expr: FilterExpr::Eq(f_tag, CanonicalValue::String("delta".into())),
+                }),
+                spec: ScoreSpec::RankIndex { index_id: idx_rk },
+            }),
+            order: OrderSpec::Score(OrderDir::Desc),
+            after: None,
+            limit: Some(15),
+        }),
+        terminal: TerminalSpec::Rows { fields: None, preview_fields: std::collections::BTreeMap::new() },
+    });
+    let fr_opt = qe
+        .execute_with_mode(
+            &eng,
+            &filtered_rank_rows,
+            ExecBudgets { max_heap_bytes: 34_500, ..ExecBudgets::default() },
+            ExecMode::Optimized,
+        )
+        .expect("filtered RankIndex truncation must refund unreturned entries before Rows materialization");
+    let fr_unopt = qe
+        .execute_with_mode(&eng, &filtered_rank_rows, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan)
+        .unwrap();
+    assert_eq!(fr_opt.result, fr_unopt.result);
+
+    // 6. `B7` unit coverage: `WorstFirstPair::eq`, `merge_disjoint_intervals`, `NaN` count-pushdown guards,
+    //    and `estimate_conjunct_cost` across `In`, `Ne` (including `> 240 B` cut), and `UncountedRead`.
+    assert_eq!(score::WorstFirstPair(EntityKey(1), 0.5), score::WorstFirstPair(EntityKey(1), 0.5));
+    assert_ne!(score::WorstFirstPair(EntityKey(1), 0.5), score::WorstFirstPair(EntityKey(2), 0.5));
+
+    let merged = terminal::merge_disjoint_intervals(vec![
+        (b"b".to_vec(), b"b".to_vec()),
+        (b"a".to_vec(), b"b".to_vec()),
+        (b"b".to_vec(), b"d".to_vec()),
+        (b"b".to_vec(), b"c".to_vec()),
+        (b"e".to_vec(), b"f".to_vec()),
+    ]);
+    assert_eq!(merged, vec![(b"a".to_vec(), b"d".to_vec()), (b"e".to_vec(), b"f".to_vec())]);
+
+    let nan_val = CanonicalValue::Float(f64::NAN);
+    let nan_exprs = [
+        FilterExpr::Eq(f_tag, nan_val.clone()),
+        FilterExpr::Ne(f_tag, nan_val.clone()),
+        FilterExpr::In(f_tag, vec![CanonicalValue::String("alpha".into()), nan_val.clone()]),
+        FilterExpr::Range { field: f_tag, low: Some((nan_val.clone(), true)), high: None },
+        FilterExpr::Range {
+            field: f_tag,
+            low: Some((CanonicalValue::String("a".into()), true)),
+            high: Some((nan_val.clone(), true)),
+        },
+        FilterExpr::Eq(f_tag, CanonicalValue::Array(vec![nan_val.clone()])),
+        FilterExpr::Eq(f_tag, CanonicalValue::Object(vec![("k".into(), nan_val.clone())])),
+    ];
+    for nexpr in nan_exprs {
+        let nplan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Filter { input: Box::new(src()), expr: nexpr.clone() }),
+            terminal: TerminalSpec::Count,
+        });
+        let nout = qe.execute_with_mode(&eng, &nplan, ExecBudgets::default(), ExecMode::Optimized).unwrap();
+        assert!(!nout.explain.count_pushdown, "NaN filter must never push down to index count: {nexpr:?}");
+    }
+
+    use elmdb_storage::{DbFlags, KvBytes, StorageError, SubDbHandle};
+    struct UncountedWrap<'a, R: KvRead>(&'a R);
+    impl<R: KvRead> KvRead for UncountedWrap<'_, R> {
+        type Cursor<'c>
+            = R::Cursor<'c>
+        where
+            Self: 'c;
+        fn get(&self, db: SubDbHandle, key: &[u8]) -> std::result::Result<Option<KvBytes<'_>>, StorageError> {
+            self.0.get(db, key)
+        }
+        fn cursor(&self, db: SubDbHandle) -> std::result::Result<Self::Cursor<'_>, StorageError> {
+            self.0.cursor(db)
+        }
+        fn entries(&self, db: SubDbHandle) -> std::result::Result<u64, StorageError> {
+            self.0.entries(db)
+        }
+        fn txnid(&self) -> u64 {
+            self.0.txnid()
+        }
+        fn open_subdb_existing(
+            &self,
+            name: &str,
+            flags: DbFlags,
+        ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
+            self.0.open_subdb_existing(name, flags)
+        }
+        fn is_integer_key(&self, db: SubDbHandle) -> std::result::Result<bool, StorageError> {
+            self.0.is_integer_key(db)
+        }
+        fn count_in(
+            &self,
+            _db: SubDbHandle,
+            _start: Bound<&[u8]>,
+            _end: Bound<&[u8]>,
+        ) -> std::result::Result<Option<u64>, StorageError> {
+            Ok(None)
+        }
+    }
+
+    let dbs = eng.dbs();
+    let collators = CollatorCache::default();
+    eng.with_read_pinned(|ro, sc_ro| {
+        let mut noop = NoopReadRecorder;
+        let ctx_c = ExecCtx {
+            scope: None,
+            txn: ro,
+            schema: sc_ro,
+            dbs,
+            collators: &collators,
+            csr_cache: None,
+            meta_cache: None,
+            cached_strategy: None,
+            order_plan_consumed: false,
+            budgets: ExecBudgets::default(),
+            recorder: &mut noop,
+            explain: ExplainPlan::default(),
+            heap_used: 0,
+            row_cache: FxHashMap::default(),
+            raw_row_cache: FxHashMap::default(),
+            visibility_cache: FxHashMap::default(),
+            resolved_ext_ids: FxHashMap::default(),
+            collect_ext_ids: false,
+            cache_raw_rows: false,
+            regex_cache: FxHashMap::default(),
+            force_unoptimized: false,
+            last_emitted_pair: None,
+            last_cursor_field_value: None,
+        };
+        assert_eq!(
+            filter::estimate_conjunct_cost(
+                &ctx_c,
+                tid,
+                &FilterExpr::In(
+                    f_tag,
+                    vec![CanonicalValue::String("alpha".into()), CanonicalValue::String("alpha".into())],
+                ),
+            )
+            .unwrap(),
+            20
+        );
+        assert_eq!(
+            filter::estimate_conjunct_cost(&ctx_c, tid, &FilterExpr::Ne(f_tag, CanonicalValue::String("alpha".into())))
+                .unwrap(),
+            580
+        );
+        assert_eq!(
+            filter::estimate_conjunct_cost(
+                &ctx_c,
+                tid,
+                &FilterExpr::Ne(f_tag, CanonicalValue::String("x".repeat(300))),
+            )
+            .unwrap(),
+            u64::MAX / 2
+        );
+
+        assert_eq!(filter::estimate_conjunct_cost(&ctx_c, tid, &FilterExpr::IsPresent(f_tag)).unwrap(), 580);
+        assert_eq!(
+            filter::estimate_conjunct_cost(&ctx_c, tid, &FilterExpr::Ne(f_tag, nan_val.clone())).unwrap(),
+            u64::MAX / 2
+        );
+
+        let mut ctx_ret = ctx_c;
+        ctx_ret.raw_row_cache.insert(EntityKey(1), vec![0u8; 10]);
+        ctx_ret.resolved_ext_ids.insert(EntityKey(2), "abc".into());
+        assert_eq!(score::ctx_retained_cache_bytes(&ctx_ret), (10 + 48) + (3 + 48));
+
+        let unc = UncountedWrap(ro);
+        let mut noop2 = NoopReadRecorder;
+        let ctx_u = ExecCtx {
+            scope: None,
+            txn: &unc,
+            schema: sc_ro,
+            dbs,
+            collators: &collators,
+            csr_cache: None,
+            meta_cache: None,
+            cached_strategy: None,
+            order_plan_consumed: false,
+            budgets: ExecBudgets::default(),
+            recorder: &mut noop2,
+            explain: ExplainPlan::default(),
+            heap_used: 0,
+            row_cache: FxHashMap::default(),
+            raw_row_cache: FxHashMap::default(),
+            visibility_cache: FxHashMap::default(),
+            resolved_ext_ids: FxHashMap::default(),
+            collect_ext_ids: false,
+            cache_raw_rows: false,
+            regex_cache: FxHashMap::default(),
+            force_unoptimized: false,
+            last_emitted_pair: None,
+            last_cursor_field_value: None,
+        };
+        assert_eq!(filter::estimate_conjunct_cost(&ctx_u, tid, &FilterExpr::IsPresent(f_tag)).unwrap(), u64::MAX / 2);
+        assert_eq!(
+            filter::estimate_conjunct_cost(&ctx_u, tid, &FilterExpr::Ne(f_tag, CanonicalValue::String("alpha".into())))
+                .unwrap(),
+            u64::MAX / 2
+        );
+        assert_eq!(
+            filter::estimate_conjunct_cost(&ctx_u, tid, &FilterExpr::StartsWith(f_tag, "zzz_none".into())).unwrap(),
+            0
+        );
+        assert_eq!(
+            filter::estimate_conjunct_cost(&ctx_u, tid, &FilterExpr::StartsWith(f_tag, "del".into())).unwrap(),
+            256
+        );
+        assert_eq!(
+            filter::estimate_conjunct_cost(
+                &ctx_u,
+                tid,
+                &FilterExpr::Range {
+                    field: f_tag,
+                    low: Some((CanonicalValue::String("alpha".into()), true)),
+                    high: Some((CanonicalValue::String("alphb".into()), false)),
+                },
+            )
+            .unwrap(),
+            256
+        );
+        assert_eq!(
+            filter::estimate_conjunct_cost(
+                &ctx_u,
+                tid,
+                &FilterExpr::Range {
+                    field: f_tag,
+                    low: Some((CanonicalValue::String("zzz".into()), true)),
+                    high: None,
+                },
+            )
+            .unwrap(),
+            0
+        );
+        Ok(())
+    })
+    .unwrap();
+
+    // 7. `E5` + `U3`: direct `fuse_all_index_id_for_type` / `score_leg_uses_limit_hint` checks AND
+    //    600-row (> 256) Fagin TA RRF threshold stop (`ordinal_rank_of`), 1-leg windowing, `0.0` weight skip,
+    //    and `!uses_hint` single-pass filtered `RankIndex` exhaustion!
+    let sc_now = eng.schema();
+    let bm25_spec = ScoreSpec::Bm25f {
+        index_id: idx_txt,
+        query: "latehit".into(),
+        require_all: true,
+        prefix: false,
+        phrase: None,
+        top_k: None,
+    };
+    let bm25_topk_spec = ScoreSpec::Bm25f {
+        index_id: idx_txt,
+        query: "latehit".into(),
+        require_all: true,
+        prefix: false,
+        phrase: None,
+        top_k: Some(10),
+    };
+    let rk_spec = ScoreSpec::RankIndex { index_id: idx_rk };
+    let fuzzy_spec = ScoreSpec::FuzzyLabel { field: f_tag, query: "alpha".into(), max_distance: 1 };
+    assert!(!score::fuse_all_index_id_for_type(&sc_now, tid, &rk_spec).unwrap());
+    assert!(
+        !score::fuse_all_index_id_for_type(
+            &sc_now,
+            tid,
+            &ScoreSpec::Fuse { inputs: vec![(rk_spec.clone(), 0.0)], method: FuseMethod::Rrf { k: 60.0 } }
+        )
+        .unwrap()
+    );
+    assert!(
+        score::fuse_all_index_id_for_type(
+            &sc_now,
+            tid,
+            &ScoreSpec::Fuse {
+                inputs: vec![
+                    (
+                        ScoreSpec::Fuse { inputs: vec![(bm25_spec.clone(), 1.0)], method: FuseMethod::Rrf { k: 60.0 } },
+                        1.0,
+                    ),
+                    (rk_spec.clone(), 0.5),
+                    (fuzzy_spec.clone(), 0.0),
+                ],
+                method: FuseMethod::Rrf { k: 60.0 },
+            }
+        )
+        .unwrap()
+    );
+    assert!(
+        !score::fuse_all_index_id_for_type(
+            &sc_now,
+            tid,
+            &ScoreSpec::Fuse { inputs: vec![(fuzzy_spec.clone(), 1.0)], method: FuseMethod::Rrf { k: 60.0 } }
+        )
+        .unwrap()
+    );
+    assert!(
+        !score::fuse_all_index_id_for_type(
+            &sc_now,
+            TypeId(999),
+            &ScoreSpec::Fuse { inputs: vec![(rk_spec.clone(), 1.0)], method: FuseMethod::Rrf { k: 60.0 } }
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        score::fuse_all_index_id_for_type(
+            &sc_now,
+            tid,
+            &ScoreSpec::Fuse {
+                inputs: vec![(ScoreSpec::RankIndex { index_id: IndexId(9999) }, 1.0)],
+                method: FuseMethod::Rrf { k: 60.0 },
+            }
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::UnknownIndex
+    );
+
+    assert!(score::score_leg_uses_limit_hint(&bm25_spec, false));
+    assert!(score::score_leg_uses_limit_hint(&bm25_spec, true));
+    assert!(!score::score_leg_uses_limit_hint(&bm25_topk_spec, false));
+    assert!(score::score_leg_uses_limit_hint(&rk_spec, false));
+    assert!(!score::score_leg_uses_limit_hint(&rk_spec, true));
+    assert!(!score::score_leg_uses_limit_hint(&fuzzy_spec, false));
+    assert!(score::score_leg_uses_limit_hint(
+        &ScoreSpec::Fuse {
+            inputs: vec![(rk_spec.clone(), 0.0), (bm25_spec.clone(), 1.0)],
+            method: FuseMethod::Rrf { k: 60.0 },
+        },
+        true,
+    ));
+    assert!(!score::score_leg_uses_limit_hint(
+        &ScoreSpec::Fuse { inputs: vec![(bm25_spec.clone(), 0.0)], method: FuseMethod::Rrf { k: 60.0 } },
+        false,
+    ));
+
+    // (a) 1-leg `Fuse` with `limit: 2` on 600 rows uses `window = lim = 2` (`active.len() == 1`),
+    //     succeeding within `max_heap_bytes: 256` (whereas `window = 256` would need `> 4 KiB`!).
+    let one_leg_fuse = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Score {
+                input: Box::new(src()),
+                spec: ScoreSpec::Fuse {
+                    inputs: vec![
+                        (
+                            ScoreSpec::Bm25f {
+                                index_id: idx_txt,
+                                query: "commonword".into(),
+                                require_all: true,
+                                prefix: false,
+                                phrase: None,
+                                top_k: None,
+                            },
+                            1.0,
+                        ),
+                        (ScoreSpec::RankIndex { index_id: idx_rk }, 0.0),
+                    ],
+                    method: FuseMethod::Rrf { k: 60.0 },
+                },
+            }),
+            order: OrderSpec::Score(OrderDir::Desc),
+            after: None,
+            limit: Some(2),
+        }),
+        terminal: TerminalSpec::Count,
+    });
+    let one_leg_out = qe
+        .execute_with_mode(
+            &eng,
+            &one_leg_fuse,
+            ExecBudgets { max_heap_bytes: 256, ..ExecBudgets::default() },
+            ExecMode::Optimized,
+        )
+        .expect("1-leg Fuse TA must set window=lim=2 and ignore 0.0-weight legs");
+    assert_eq!(one_leg_out.result, QueryResult::Count(2));
+
+    // (b) 2-leg unfiltered `Fuse([Bm25f("latehit"), RankIndex])` with `limit: 2` on 600 rows:
+    //     `"latehit"` matches only `n-0598` and `n-0599` (outside `RankIndex`'s first 256 entries),
+    //     so Round 1 MUST resolve their exact ranks via `ordinal_rank_of` and exit at line 854 within `6 KiB`
+    //     (whereas widening to Round 2 `window = 512` would require `> 8 KiB`)!
+    let ta_thresh_plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Score {
+                input: Box::new(src()),
+                spec: ScoreSpec::Fuse {
+                    inputs: vec![(bm25_spec.clone(), 10.0), (rk_spec.clone(), 0.01)],
+                    method: FuseMethod::Rrf { k: 60.0 },
+                },
+            }),
+            order: OrderSpec::Score(OrderDir::Desc),
+            after: None,
+            limit: Some(2),
+        }),
+        terminal: TerminalSpec::Hits { fields: None, highlights: false },
+    });
+    let ta_opt = qe
+        .execute_with_mode(
+            &eng,
+            &ta_thresh_plan,
+            ExecBudgets { max_heap_bytes: 6_000, ..ExecBudgets::default() },
+            ExecMode::Optimized,
+        )
+        .expect("ordinal_rank_of + Round-1 TA threshold stop must succeed within 6 KiB");
+    let ta_unopt =
+        qe.execute_with_mode(&eng, &ta_thresh_plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+    assert_eq!(ta_opt.result, ta_unopt.result);
+
+    // Also exercise `ordinal_rank_of -> Some(None)` inside TA (`UncountedWrap` falls back to Round 2 -> Round 3 cleanly)
+    // and `ordinal_rank_of -> None` (missing `RankNode` on `n-0599`) + filtered `!uses_hint` single-pass check!
+    eng.with_read_pinned(|ro, sc_ro| {
+        let unc = UncountedWrap(ro);
+        let mut noop = NoopReadRecorder;
+        let unc_out = qe.execute_in_txn(&eng, &unc, sc_ro, &ta_thresh_plan, ExecBudgets::default(), &mut noop)?;
+        assert_eq!(unc_out.result, ta_unopt.result);
+        Ok(())
+    })
+    .unwrap();
+
+    let k599 = eng.get_row("n-0599").unwrap().unwrap().key;
+    let rk_tree = sc_now.index_by_id(idx_rk).unwrap().tree_name();
+    eng.run_maintenance_write(|txn, _, _| {
+        let rdb = txn.open_subdb(&rk_tree, DbFlags::DEFAULT)?;
+        let mut nk = [0u8; 9];
+        nk[0] = 0x01; // rank::TAG_NODES
+        nk[1..9].copy_from_slice(&k599.to_be_bytes());
+        txn.del(rdb, &nk)?;
+        Ok(())
+    })
+    .unwrap();
+    let ta_missing_opt = qe
+        .execute_with_mode(
+            &eng,
+            &ta_thresh_plan,
+            ExecBudgets { max_heap_bytes: 6_000, ..ExecBudgets::default() },
+            ExecMode::Optimized,
+        )
+        .unwrap();
+    let ta_missing_unopt =
+        qe.execute_with_mode(&eng, &ta_thresh_plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+    assert_eq!(ta_missing_opt.result, ta_missing_unopt.result);
+
+    // Filtered `Fuse([(RankIndex, 0.01), (Bm25f("latehit"), 10.0)])` where `n-0599` is absent from `RankIndex`
+    // and `|allowed| = 520 > 256`: `!uses_hint` marks `RankIndex` exhausted in 1 pass (`520` `get_with` calls, NOT `1,040`)!
+    struct RankGetSpy<'a, R: KvRead> {
+        inner: &'a R,
+        gets: std::cell::Cell<usize>,
+    }
+    impl<R: KvRead> KvRead for RankGetSpy<'_, R> {
+        type Cursor<'c>
+            = R::Cursor<'c>
+        where
+            Self: 'c;
+        fn get(&self, db: SubDbHandle, key: &[u8]) -> std::result::Result<Option<KvBytes<'_>>, StorageError> {
+            self.gets.set(self.gets.get() + 1);
+            self.inner.get(db, key)
+        }
+        fn cursor(&self, db: SubDbHandle) -> std::result::Result<Self::Cursor<'_>, StorageError> {
+            self.inner.cursor(db)
+        }
+        fn entries(&self, db: SubDbHandle) -> std::result::Result<u64, StorageError> {
+            self.inner.entries(db)
+        }
+        fn txnid(&self) -> u64 {
+            self.inner.txnid()
+        }
+        fn open_subdb_existing(
+            &self,
+            name: &str,
+            flags: DbFlags,
+        ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
+            self.inner.open_subdb_existing(name, flags)
+        }
+        fn is_integer_key(&self, db: SubDbHandle) -> std::result::Result<bool, StorageError> {
+            self.inner.is_integer_key(db)
+        }
+        fn count_in(
+            &self,
+            db: SubDbHandle,
+            start: Bound<&[u8]>,
+            end: Bound<&[u8]>,
+        ) -> std::result::Result<Option<u64>, StorageError> {
+            self.inner.count_in(db, start, end)
+        }
+    }
+    let filt_late_plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Score {
+                input: Box::new(LogicalNode::Filter {
+                    input: Box::new(src()),
+                    expr: FilterExpr::Eq(f_tag, CanonicalValue::String("delta".into())),
+                }),
+                spec: ScoreSpec::Fuse {
+                    inputs: vec![(rk_spec, 0.01), (bm25_spec, 10.0)],
+                    method: FuseMethod::Rrf { k: 60.0 },
+                },
+            }),
+            order: OrderSpec::Score(OrderDir::Desc),
+            after: None,
+            limit: Some(2),
+        }),
+        terminal: TerminalSpec::Count,
+    });
+    eng.with_read_pinned(|ro, sc_ro| {
+        let spy = RankGetSpy { inner: ro, gets: std::cell::Cell::new(0) };
+        let mut noop = NoopReadRecorder;
+        let out = qe.execute_in_txn(&eng, &spy, sc_ro, &filt_late_plan, ExecBudgets::default(), &mut noop)?;
+        assert_eq!(out.result, QueryResult::Count(2));
+        assert!(spy.gets.get() < 600, "filtered RankIndex must run in 1 pass (< 600 gets), got {}", spy.gets.get());
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn stage_d2_spilled_blobs_covering_no_ext_id_dup_rows_and_ext_id_budgets() {
+    use elmdb_engine::catalog::{RawField, RawFieldKind, RawIndex, RawIndexKind, RawSchema, RawType};
+    use elmdb_engine::commit::Engine;
+    use elmdb_projections::registry::{BuildPolicy, ProjectionRegistry};
+    use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
+    use elmdb_wire::WireOp;
+
+    let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+    let eng = Engine::open_with_projections(
+        SimKvStore::new(SimKvConfig::default()),
+        SimClock::new(1_000),
+        Arc::clone(&reg) as _,
+    )
+    .unwrap();
+
+    let mut fields = BTreeMap::new();
+    fields.insert("k".into(), RawField { kind: RawFieldKind::Number, optional: false, nullable: false });
+    fields.insert("big".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
+    fields.insert("lbl".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
+    let mut indexes = BTreeMap::new();
+    indexes.insert(
+        "by_k_no_ext".into(),
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["k".into()],
+                unique: false,
+                store_ext_id: false,
+                include: vec![],
+                preview_field: None,
+            },
+        },
+    );
+    indexes.insert(
+        "by_lbl_ext".into(),
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["lbl".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
+        },
+    );
+    indexes.insert("txt_lbl".into(), RawIndex { kind: RawIndexKind::Text { fields: vec![("lbl".into(), 1)] } });
+    let mut types = BTreeMap::new();
+    types.insert("BlobDoc".into(), RawType { fields, indexes, additional_fields: true, ..Default::default() });
+    eng.set_schema(&RawSchema { types, relations: BTreeMap::new() }).unwrap();
+
+    let big_decl = "D".repeat(5_200);
+    let big_extra = "E".repeat(5_200);
+    eng.execute_batch(&[
+        WireOp::Create {
+            type_name: "BlobDoc".into(),
+            external_id: Some("bd-1".into()),
+            fields: vec![
+                ("k".into(), CanonicalValue::Int(10)),
+                ("big".into(), CanonicalValue::String(big_decl.clone())),
+                ("lbl".into(), CanonicalValue::String("alphaword".into())),
+                ("extraBig".into(), CanonicalValue::String(big_extra.clone())),
+            ],
+        },
+        WireOp::Create {
+            type_name: "BlobDoc".into(),
+            external_id: Some("bd-2".into()),
+            fields: vec![
+                ("k".into(), CanonicalValue::Int(20)),
+                ("big".into(), CanonicalValue::String("S".repeat(5_100))),
+                ("lbl".into(), CanonicalValue::String("betaword".into())),
+                ("extraBig".into(), CanonicalValue::String("F".repeat(5_100))),
+            ],
+        },
+    ])
+    .unwrap();
+
+    let sc = eng.schema();
+    let tdef = sc.type_by_name("BlobDoc").unwrap();
+    let tid = tdef.id;
+    let f_k = tdef.field_by_name("k").unwrap().id;
+    let f_big = tdef.field_by_name("big").unwrap().id;
+    let f_lbl = tdef.field_by_name("lbl").unwrap().id;
+    let idx_txt = sc.indexes.iter().find(|d| d.name == "txt_lbl").unwrap().id;
+    let k1 = eng.get_row("bd-1").unwrap().unwrap().key;
+    let qe = QueryEngine::default();
+    let src = || LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false });
+
+    // 1. Covering `OrderSlice` over `by_k_no_ext` (`store_ext_id: false`): batch-fetches `missing_headers`
+    //    AND `deferred_fetches` (hydrating BOTH spilled declared `big` AND spilled `EXTRA_BLOB_FIELD_ID` `extraBig`)!
+    let mut only_k = FieldMask::empty();
+    only_k.insert(f_k);
+    let cov_no_ext_proj = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(src()),
+            order: OrderSpec::Field { field: f_k, dir: OrderDir::Asc, locale: None },
+            after: None,
+            limit: Some(2),
+        }),
+        terminal: TerminalSpec::Rows { fields: Some(only_k), preview_fields: BTreeMap::new() },
+    });
+    let cov_proj_opt =
+        qe.execute_with_mode(&eng, &cov_no_ext_proj, ExecBudgets::default(), ExecMode::Optimized).unwrap();
+    let cov_proj_unopt =
+        qe.execute_with_mode(&eng, &cov_no_ext_proj, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+    assert_eq!(cov_proj_opt.result, cov_proj_unopt.result);
+
+    let cov_all_blobs = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(src()),
+            order: OrderSpec::Field { field: f_k, dir: OrderDir::Asc, locale: None },
+            after: None,
+            limit: Some(2),
+        }),
+        terminal: TerminalSpec::Rows { fields: None, preview_fields: BTreeMap::new() },
+    });
+    let cov_blobs_opt =
+        qe.execute_with_mode(&eng, &cov_all_blobs, ExecBudgets::default(), ExecMode::Optimized).unwrap();
+    let cov_blobs_unopt =
+        qe.execute_with_mode(&eng, &cov_all_blobs, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+    assert_eq!(cov_blobs_opt.result, cov_blobs_unopt.result);
+    let QueryResult::Rows(ref r_blobs) = cov_blobs_opt.result else { panic!("expected Rows") };
+    assert_eq!(r_blobs[0].fields.get(&f_big), Some(&CanonicalValue::String(big_decl.clone())));
+    assert_eq!(r_blobs[0].extra.get("extraBig"), Some(&CanonicalValue::String(big_extra.clone())));
+
+    // 2. Non-covering `Rows` (`LiteralKeys` populates `raw_row_cache`, plus uncached `ForceUnoptimizedScan`)
+    //    AND duplicate keys `[k1, k1, k1]` (`*uses -= 1` across `uses == 3 -> 2 -> 1`)!
+    let dup_rows_plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Source(SourceSpec::LiteralKeys(vec![k1, k1, k1]))),
+        terminal: TerminalSpec::Rows { fields: None, preview_fields: BTreeMap::new() },
+    });
+    let dup_opt = qe
+        .execute_with_mode(
+            &eng,
+            &dup_rows_plan,
+            ExecBudgets { max_heap_bytes: 40_000, ..ExecBudgets::default() },
+            ExecMode::Optimized,
+        )
+        .unwrap();
+    let QueryResult::Rows(ref dup_rows) = dup_opt.result else { panic!("expected Rows") };
+    assert_eq!(dup_rows.len(), 3);
+    assert_eq!(dup_rows[2].extra.get("extraBig"), Some(&CanonicalValue::String(big_extra.clone())));
+
+    // 3. `TerminalSpec::Hits { fields: Some(mask_big) }` hydrating spilled blobs (`materialize_hits`)
+    //    across both uncached (`SourceSpec::Type`) and `raw_row_cache`-cached (`SourceSpec::LiteralKeys`) paths!
+    let mut mask_big = FieldMask::empty();
+    mask_big.insert(f_big);
+    let hits_blobs_plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Score {
+            input: Box::new(src()),
+            spec: ScoreSpec::Bm25f {
+                index_id: idx_txt,
+                query: "alphaword".into(),
+                require_all: true,
+                prefix: false,
+                phrase: None,
+                top_k: None,
+            },
+        }),
+        terminal: TerminalSpec::Hits { fields: Some(mask_big.clone()), highlights: false },
+    });
+    let hb_out = qe.execute(&eng, &hits_blobs_plan, ExecBudgets::default()).unwrap();
+    let QueryResult::Hits(ref hbs) = hb_out.result else { panic!("expected Hits") };
+    assert_eq!(hbs[0].row.as_ref().unwrap().fields.get(&f_big), Some(&CanonicalValue::String(big_decl.clone())));
+
+    let hits_blobs_cached_plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Score {
+            input: Box::new(LogicalNode::Source(SourceSpec::LiteralKeys(vec![k1]))),
+            spec: ScoreSpec::Bm25f {
+                index_id: idx_txt,
+                query: "alphaword".into(),
+                require_all: true,
+                prefix: false,
+                phrase: None,
+                top_k: None,
+            },
+        }),
+        terminal: TerminalSpec::Hits { fields: Some(mask_big), highlights: false },
+    });
+    let hbc_out = qe.execute(&eng, &hits_blobs_cached_plan, ExecBudgets::default()).unwrap();
+    let QueryResult::Hits(ref hbcs) = hbc_out.result else { panic!("expected Hits") };
+    assert_eq!(hbcs[0].row.as_ref().unwrap().fields.get(&f_big), Some(&CanonicalValue::String(big_decl.clone())));
+
+    // 4. `ExecCtx::{with_field_view, read_field}` across spilled blob fields in all 3 `raw_row_cache` states!
+    let dbs = eng.dbs();
+    let collators = CollatorCache::default();
+    eng.with_read_pinned(|ro, sc_ro| {
+        let mut noop = NoopReadRecorder;
+        // (a) `cache_raw_rows = false`
+        let mut ctx_nc = ExecCtx {
+            scope: None,
+            txn: ro,
+            schema: sc_ro,
+            dbs,
+            collators: &collators,
+            csr_cache: None,
+            meta_cache: None,
+            cached_strategy: None,
+            order_plan_consumed: false,
+            budgets: ExecBudgets::default(),
+            recorder: &mut noop,
+            explain: ExplainPlan::default(),
+            heap_used: 0,
+            row_cache: FxHashMap::default(),
+            raw_row_cache: FxHashMap::default(),
+            visibility_cache: FxHashMap::default(),
+            resolved_ext_ids: FxHashMap::default(),
+            collect_ext_ids: false,
+            cache_raw_rows: false,
+            regex_cache: FxHashMap::default(),
+            force_unoptimized: false,
+            last_emitted_pair: None,
+            last_cursor_field_value: None,
+        };
+        let len_nc = ctx_nc
+            .with_field_view(k1, f_big, |vv| match vv {
+                Some(values::ValueView::Canon(CanonicalValue::String(s))) => Ok(s.len()),
+                _ => Ok(0),
+            })?
+            .unwrap();
+        assert_eq!(len_nc, 5_200);
+        assert_eq!(ctx_nc.read_field(k1, f_big)?, Some(Some(CanonicalValue::String(big_decl.clone()))));
+
+        // (b) `cache_raw_rows = true`: cold miss caches raw row, warm hit serves from `raw_row_cache`!
+        ctx_nc.cache_raw_rows = true;
+        let len_cold = ctx_nc
+            .with_field_view(k1, f_big, |vv| match vv {
+                Some(values::ValueView::Canon(CanonicalValue::String(s))) => Ok(s.len()),
+                _ => Ok(0),
+            })?
+            .unwrap();
+        assert_eq!(len_cold, 5_200);
+        assert!(ctx_nc.raw_row_cache.contains_key(&k1));
+        let len_warm = ctx_nc
+            .with_field_view(k1, f_big, |vv| match vv {
+                Some(values::ValueView::Canon(CanonicalValue::String(s))) => Ok(s.len()),
+                _ => Ok(0),
+            })?
+            .unwrap();
+        assert_eq!(len_warm, 5_200);
+        assert_eq!(ctx_nc.read_field(k1, f_big)?, Some(Some(CanonicalValue::String(big_decl.clone()))));
+        ctx_nc.raw_row_cache.clear();
+        assert_eq!(ctx_nc.read_field(k1, f_big)?, Some(Some(CanonicalValue::String(big_decl))));
+
+        // (c) `StreamOp::LiteralKeys` multi-batch `cap = 1` across cold fetch -> warm `raw_row_cache` hit -> absent key!
+        ctx_nc.raw_row_cache.clear();
+        ctx_nc.cache_raw_rows = true;
+        let mut lit_op = stream::StreamOp::LiteralKeys { keys: vec![k1, k1, EntityKey(999_999)], pos: 0 };
+        let mut kb = KeyBatch::default();
+        assert!(lit_op.next_batch(&mut ctx_nc, 1, &mut kb)?);
+        assert_eq!(kb.len, 1);
+        assert_eq!(kb.keys[0], k1);
+        assert!(ctx_nc.raw_row_cache.contains_key(&k1));
+        kb.clear();
+        assert!(lit_op.next_batch(&mut ctx_nc, 1, &mut kb)?);
+        assert_eq!(kb.len, 1);
+        assert_eq!(kb.keys[0], k1);
+        kb.clear();
+        assert!(!lit_op.next_batch(&mut ctx_nc, 1, &mut kb)?);
+        assert_eq!(kb.len, 0);
+        Ok(())
+    })
+    .unwrap();
+
+    // 5. `ctx::plan_benefits_from_ext_ids` + `resolved_ext_ids` population & `max_heap_bytes` budget check!
+    assert!(ctx::plan_benefits_from_ext_ids(&LogicalNode::Terminal {
+        input: Box::new(src()),
+        terminal: TerminalSpec::Ids,
+    }));
+    assert!(ctx::plan_benefits_from_ext_ids(&LogicalNode::Terminal {
+        input: Box::new(src()),
+        terminal: TerminalSpec::GroupBy { field: f_lbl, counts_only: false },
+    }));
+    assert!(!ctx::plan_benefits_from_ext_ids(&LogicalNode::Terminal {
+        input: Box::new(src()),
+        terminal: TerminalSpec::GroupBy { field: f_lbl, counts_only: true },
+    }));
+    assert!(!ctx::plan_benefits_from_ext_ids(&LogicalNode::Terminal {
+        input: Box::new(src()),
+        terminal: TerminalSpec::Rows { fields: None, preview_fields: BTreeMap::new() },
+    }));
+    assert!(ctx::plan_benefits_from_ext_ids(&src()));
+
+    let ids_ext_plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Filter {
+            input: Box::new(src()),
+            expr: FilterExpr::Eq(f_lbl, CanonicalValue::String("alphaword".into())),
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    let ids_out = qe.execute(&eng, &ids_ext_plan, ExecBudgets::default()).unwrap();
+    assert_eq!(ids_out.resolved_ext_ids.get(&k1).map(String::as_str), Some("bd-1"));
+    assert_eq!(
+        qe.execute(&eng, &ids_ext_plan, ExecBudgets { max_heap_bytes: 40, ..ExecBudgets::default() }).unwrap_err().code,
+        ErrorCode::ResourceLimit,
+        "record_resolved_ext_id must enforce max_heap_bytes"
+    );
+}
+
+#[test]
+fn stage_d2_rrf_ta_multi_round_promotion_and_exact_tie_boundaries() {
+    use elmdb_engine::catalog::{RawField, RawFieldKind, RawIndex, RawIndexKind, RawSchema, RawType};
+    use elmdb_engine::commit::Engine;
+    use elmdb_projections::registry::{BuildPolicy, ProjectionRegistry};
+    use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
+    use elmdb_wire::WireOp;
+
+    let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+    let eng = Engine::open_with_projections(
+        SimKvStore::new(SimKvConfig::default()),
+        SimClock::new(1_000),
+        Arc::clone(&reg) as _,
+    )
+    .unwrap();
+
+    let mut fields = BTreeMap::new();
+    fields.insert("body".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
+    let mut indexes = BTreeMap::new();
+    indexes.insert("doc_txt".into(), RawIndex { kind: RawIndexKind::Text { fields: vec![("body".into(), 1)] } });
+    let mut types = BTreeMap::new();
+    types.insert("Doc".into(), RawType { fields, indexes, ..Default::default() });
+    eng.set_schema(&RawSchema { types, relations: BTreeMap::new() }).unwrap();
+
+    // Insert 257 docs in strict order so `EntityKey(d-000) < EntityKey(d-001) < ... < EntityKey(d-256)`:
+    // - `X` (`d-000`): `"onlyxy onlyxy onlyxy onlyxy many"` -> rank `r0 = 0` in `"onlyxy"`, rank `r0 = 256` in `"many"` (outside Round-1 top-256!)
+    // - `Y` (`d-001`): `"onlyxy many many many"` -> rank `r0 = 1` in `"onlyxy"`, rank `r0 = 0` in `"many"` (inside Round-1 top-256 of BOTH legs -> `ms_Y = 0.0`, `top_exact = true`!)
+    // - `d-002..d-256` (`255` docs): `"many many"` -> ranks `r0 = 1..255` in `"many"`, absent from `"onlyxy"`!
+    let mut ops = Vec::with_capacity(257);
+    ops.push(WireOp::Create {
+        type_name: "Doc".into(),
+        external_id: Some("d-000".into()),
+        fields: vec![("body".into(), CanonicalValue::String("onlyxy onlyxy onlyxy onlyxy many".into()))],
+    });
+    ops.push(WireOp::Create {
+        type_name: "Doc".into(),
+        external_id: Some("d-001".into()),
+        fields: vec![("body".into(), CanonicalValue::String("onlyxy many many many".into()))],
+    });
+    for i in 2..=256 {
+        ops.push(WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some(format!("d-{i:03}")),
+            fields: vec![("body".into(), CanonicalValue::String("many many".into()))],
+        });
+    }
+    eng.execute_batch(&ops).unwrap();
+
+    let sc = eng.schema();
+    let tid = sc.type_by_name("Doc").unwrap().id;
+    let idx_txt = sc.indexes.iter().find(|d| d.name == "doc_txt").unwrap().id;
+    let k_x = eng.get_row("d-000").unwrap().unwrap().key;
+    let k_y = eng.get_row("d-001").unwrap().unwrap().key;
+    assert!(k_x < k_y);
+
+    let leg_onlyxy = ScoreSpec::Bm25f {
+        index_id: idx_txt,
+        query: "onlyxy".into(),
+        require_all: true,
+        prefix: false,
+        phrase: None,
+        top_k: None,
+    };
+    let leg_many = ScoreSpec::Bm25f {
+        index_id: idx_txt,
+        query: "many".into(),
+        require_all: true,
+        prefix: false,
+        phrase: None,
+        top_k: None,
+    };
+    let qe = QueryEngine::default();
+    let make_plan = |inputs: Vec<(ScoreSpec, f64)>| {
+        LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(LogicalNode::Score {
+                    input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+                    spec: ScoreSpec::Fuse { inputs, method: FuseMethod::Rrf { k: 60.0 } },
+                }),
+                order: OrderSpec::Score(OrderDir::Desc),
+                after: None,
+                limit: Some(1),
+            }),
+            terminal: TerminalSpec::Ids,
+        })
+    };
+
+    // 1. Multi-round TA promotion (`A = 300, B = 1`):
+    //    Round 1 (`window = 256`): `kn_Y = 18_617 / 65_536 > kn_X = 18_600 / 65_536` (`ms_Y = 0`),
+    //    yet `kn_X + ms_X = 18_661 / 65_536 > kn_Y`, so TA MUST widen to Round 2 (`window = 512`) and promote `X`!
+    let w0_promo = (300.0 * 61.0 * 62.0) / 65_536.0;
+    let w1_promo = (1.0 * 61.0 * 317.0) / 65_536.0;
+    let promo_plan = make_plan(vec![(leg_onlyxy.clone(), w0_promo), (leg_many.clone(), w1_promo)]);
+    let promo_opt = qe.execute_with_mode(&eng, &promo_plan, ExecBudgets::default(), ExecMode::Optimized).unwrap();
+    let promo_unopt =
+        qe.execute_with_mode(&eng, &promo_plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+    assert_eq!(promo_opt.result, QueryResult::Ids(vec![k_x]));
+    assert_eq!(promo_opt.result, promo_unopt.result);
+
+    // 2. Exact IEEE-754 tie `kth_score == kn_X + ms_X` (`A = 256, B = 1`):
+    //    Round 1: `kn_Y = 15_933 / 65_536` (`ms_Y = 0`), `kn_X = 15_872 / 65_536`, `ms_X = 61 / 65_536`,
+    //    so `kn_X + ms_X == 15_933 / 65_536 == kn_Y`, and because `k_x < k_y`, Round 2 tie-breaks `X` ahead of `Y`!
+    let w0_tie = (256.0 * 61.0 * 62.0) / 65_536.0;
+    let w1_tie = (1.0 * 61.0 * 317.0) / 65_536.0;
+    let tie_plan = make_plan(vec![(leg_onlyxy, w0_tie), (leg_many.clone(), w1_tie)]);
+    let tie_opt = qe.execute_with_mode(&eng, &tie_plan, ExecBudgets::default(), ExecMode::Optimized).unwrap();
+    let tie_unopt =
+        qe.execute_with_mode(&eng, &tie_plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+    assert_eq!(tie_opt.result, QueryResult::Ids(vec![k_x]));
+    assert_eq!(tie_opt.result, tie_unopt.result);
+
+    // 3. Exact subnormal unseen tie `kth_score == threshold_unseen == 0.0` (`1-leg`, `window = lim = 1`, `cands[1..]` empty):
+    //    Round 1 sees only `[Y]` (`kn_Y = 0.0, ms_Y = 0.0`), while unseen `X` (`k_x < k_y`) also scores `0.0`!
+    let subnormal_plan = make_plan(vec![(leg_many, f64::from_bits(1))]);
+    let sub_opt = qe.execute_with_mode(&eng, &subnormal_plan, ExecBudgets::default(), ExecMode::Optimized).unwrap();
+    let sub_unopt =
+        qe.execute_with_mode(&eng, &subnormal_plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+    assert_eq!(sub_opt.result, QueryResult::Ids(vec![k_x]));
+    assert_eq!(sub_opt.result, sub_unopt.result);
 }

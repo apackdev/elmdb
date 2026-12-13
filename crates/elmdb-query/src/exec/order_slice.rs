@@ -627,7 +627,7 @@ pub(super) fn eval_order_slice<R: KvRead>(
                     }
                     ctx.explain.batches_pulled += 1;
                     for (ek, ext_id) in chunk.drain(..) {
-                        ctx.record_resolved_ext_id(ek, ext_id);
+                        ctx.record_resolved_ext_id(ek, ext_id)?;
                         keys.push(ek);
                     }
                 }

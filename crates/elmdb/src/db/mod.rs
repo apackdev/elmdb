@@ -17,7 +17,7 @@ use elmdb_engine::{
     check_primary_integrity, count_type_keys, get_counter_in_txn, list_counters_in_txn, lookup_ext_id_in_txn,
     read_commit_seq, read_maint_seq, read_relations_in_filtered_in_txn, read_relations_in_in_txn,
     read_relations_out_filtered_in_txn, read_relations_out_in_txn, read_single_field, read_stored_row,
-    row::decode_row_header, scan_type_keys,
+    row::decode_row_header_ref, scan_type_keys,
 };
 use elmdb_hardwood::{
     ChangedEntities, ChangedPosition, CursorAdvanceSpec, Durability, DurabilityCallback, ExternalChangeListener,
@@ -40,8 +40,8 @@ use elmdb_wire::{CanonicalValue, ElmdbError, EntityTarget, ErrorCode, Result, Wi
 use crate::lifecycle::{DbLifecycle, LifecycleGuard};
 use crate::protocol::{
     BatchResult, CanonicalQueryAnswer, CanonicalQuerySpec, CanonicalRelationRow, CanonicalRow, CheckReport,
-    DatabaseStats, IndexStatus, OpenReport, QueryAnswer, QuerySpec, RelationRow, RestoredReport, Row, Schema,
-    SchemaChange, compile_query_spec, compile_query_spec_canonical, materialize_query_answer,
+    DatabaseStats, IndexStatus, OpenReport, QueryAnswer, QuerySource, QuerySpec, RelationRow, RestoredReport, Row,
+    Schema, SchemaChange, compile_query_spec, compile_query_spec_canonical, materialize_query_answer,
     materialize_query_answer_canonical,
 };
 
@@ -387,16 +387,189 @@ fn resolve_unique_index_id(schema: &CompiledSchema, name: &str) -> Result<IndexI
     Err(ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index '{name}'")))
 }
 
-fn lookup_key_ext_id_in_txn<R: KvRead>(
+type PreResolvedSourceIds<'s> = (FxHashMap<&'s str, Option<EntityKey>>, FxHashMap<EntityKey, String>);
+
+/// Batch-resolves `QuerySource::Ids { ids }` (`ids.len() > 1`) in one sorted `get_many_with` pass
+/// over `dbs.ext_id`, returning `(id_to_key, key_to_ext_id)` so compilation does 1 sorted batch read
+/// and `Of.ids([...]).ids()` needs 0 primary-row header reads at materialization.
+fn pre_resolve_source_ids_in_txn<'s, R: KvRead>(
     ro: &R,
     dbs: &elmdb_engine::SystemDbs,
-    key: EntityKey,
-) -> Result<Option<String>> {
-    let Some(raw) = ro.get(dbs.entities, &key.to_ne_bytes())? else {
+    source: &'s QuerySource,
+) -> Result<Option<PreResolvedSourceIds<'s>>> {
+    let QuerySource::Ids { ids } = source else {
         return Ok(None);
     };
-    let (hdr, _) = decode_row_header(&raw)?;
-    Ok(Some(hdr.ext_id))
+    if ids.len() <= 1 {
+        return Ok(None);
+    }
+    let mut sorted_ids: Vec<&'s str> = ids.iter().map(String::as_str).collect();
+    sorted_ids.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    sorted_ids.dedup();
+    let byte_keys: Vec<&[u8]> = sorted_ids.iter().map(|s| s.as_bytes()).collect();
+    let mut id_to_key: FxHashMap<&'s str, Option<EntityKey>> =
+        FxHashMap::with_capacity_and_hasher(sorted_ids.len(), Default::default());
+    let mut key_to_ext_id: FxHashMap<EntityKey, String> =
+        FxHashMap::with_capacity_and_hasher(sorted_ids.len(), Default::default());
+    ro.get_many_with(dbs.ext_id, &byte_keys, |idx, opt_raw| -> Result<()> {
+        let ext = sorted_ids[idx];
+        let found = match opt_raw {
+            Some(bytes) => {
+                let arr: [u8; 8] =
+                    bytes.try_into().map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "corrupt ext_id entry"))?;
+                let ek = EntityKey(u64::from_le_bytes(arr));
+                key_to_ext_id.insert(ek, ext.to_owned());
+                Some(ek)
+            }
+            None => None,
+        };
+        id_to_key.insert(ext, found);
+        Ok(())
+    })?;
+    Ok(Some((id_to_key, key_to_ext_id)))
+}
+
+fn collect_value_entity_refs(v: &CanonicalValue, resolved: &FxHashMap<EntityKey, String>, out: &mut Vec<EntityKey>) {
+    match v {
+        CanonicalValue::EntityRef(k) => {
+            let ek = EntityKey(*k);
+            if !resolved.contains_key(&ek) {
+                out.push(ek);
+            }
+        }
+        CanonicalValue::Array(xs) => {
+            for x in xs {
+                collect_value_entity_refs(x, resolved, out);
+            }
+        }
+        CanonicalValue::Object(entries) => {
+            for (_, val) in entries {
+                collect_value_entity_refs(val, resolved, out);
+            }
+        }
+        CanonicalValue::Null
+        | CanonicalValue::Bool(_)
+        | CanonicalValue::Int(_)
+        | CanonicalValue::Float(_)
+        | CanonicalValue::Timestamp { .. }
+        | CanonicalValue::String(_)
+        | CanonicalValue::DanglingRef(_)
+        | CanonicalValue::Bytes(_) => {}
+    }
+}
+
+fn collect_projected_row_refs(
+    row: &elmdb_query::ProjectedRow,
+    resolved: &FxHashMap<EntityKey, String>,
+    out: &mut Vec<EntityKey>,
+) {
+    for v in row.fields.values() {
+        collect_value_entity_refs(v, resolved, out);
+    }
+    for v in row.extra.values() {
+        collect_value_entity_refs(v, resolved, out);
+    }
+}
+
+/// Batch-resolves every `EntityKey` referenced in `result` not yet in `resolved` via a single
+/// sorted `get_many_with(dbs.entities, ...)` header read so materialization never performs
+/// single-key storage calls.
+fn prefetch_unresolved_ext_ids_in_txn<R: KvRead>(
+    ro: &R,
+    dbs: &elmdb_engine::SystemDbs,
+    result: &elmdb_query::QueryResult,
+    resolved: &mut FxHashMap<EntityKey, String>,
+) -> Result<()> {
+    let mut missing: Vec<EntityKey> = Vec::new();
+    let mut push_if_missing = |ek: EntityKey| {
+        if !resolved.contains_key(&ek) {
+            missing.push(ek);
+        }
+    };
+    match result {
+        elmdb_query::QueryResult::Ids(keys) => {
+            for &k in keys {
+                push_if_missing(k);
+            }
+        }
+        elmdb_query::QueryResult::Rows(rows) => {
+            for r in rows {
+                collect_projected_row_refs(r, resolved, &mut missing);
+            }
+        }
+        elmdb_query::QueryResult::Hits(hits) => {
+            for h in hits {
+                if !resolved.contains_key(&h.key) {
+                    missing.push(h.key);
+                }
+                if let Some(r) = &h.row {
+                    collect_projected_row_refs(r, resolved, &mut missing);
+                }
+            }
+        }
+        elmdb_query::QueryResult::Count(_) | elmdb_query::QueryResult::Exists(_) | elmdb_query::QueryResult::Sum(_) => {
+        }
+        elmdb_query::QueryResult::MinMax { min, max } => {
+            if let Some(v) = min {
+                collect_value_entity_refs(v, resolved, &mut missing);
+            }
+            if let Some(v) = max {
+                collect_value_entity_refs(v, resolved, &mut missing);
+            }
+        }
+        elmdb_query::QueryResult::GroupCounts(gc) => {
+            for (v, _) in gc {
+                collect_value_entity_refs(v, resolved, &mut missing);
+            }
+        }
+        elmdb_query::QueryResult::Groups(gs) => {
+            for (v, ks) in gs {
+                collect_value_entity_refs(v, resolved, &mut missing);
+                for &k in ks {
+                    if !resolved.contains_key(&k) {
+                        missing.push(k);
+                    }
+                }
+            }
+        }
+        elmdb_query::QueryResult::Degrees(ds) => {
+            for &(k, _) in ds {
+                push_if_missing(k);
+            }
+        }
+        elmdb_query::QueryResult::GraphGroups(gs) => {
+            for g in gs {
+                for &k in g {
+                    push_if_missing(k);
+                }
+            }
+        }
+        elmdb_query::QueryResult::GraphTopo(t) => {
+            for &k in &t.order {
+                push_if_missing(k);
+            }
+        }
+        elmdb_query::QueryResult::GraphPpr(p) => {
+            for &(k, _) in &p.scores {
+                push_if_missing(k);
+            }
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    missing.sort_unstable();
+    missing.dedup();
+    let ne_keys: Vec<[u8; 8]> = missing.iter().map(|ek| ek.to_ne_bytes()).collect();
+    ro.get_many_with(dbs.entities, &ne_keys, |idx, opt_raw| -> Result<()> {
+        if let Some(raw) = opt_raw {
+            let ek = missing[idx];
+            let (hdr, _) = decode_row_header_ref(raw)?;
+            resolved.insert(ek, hdr.ext_id.to_owned());
+        }
+        Ok(())
+    })?;
+    Ok(())
 }
 
 fn is_stale_index_race(eng: &EngineHandle, snap_epoch: u64, err: &ElmdbError) -> bool {

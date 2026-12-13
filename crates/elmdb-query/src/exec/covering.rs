@@ -439,49 +439,60 @@ pub(super) fn try_covering_rows<R: KvRead>(
             wanted_slots[inc_idx] = true;
         }
     }
-    let mut chunk: Vec<(EntityKey, Vec<u8>, Vec<u8>)> = Vec::with_capacity(BATCH_SIZE);
+    struct StagedCoverRow {
+        ek: EntityKey,
+        hdr: Option<(String, TypeId, bool)>,
+        proj_fields: BTreeMap<FieldId, CanonicalValue>,
+        deferred_mask: FieldMask,
+        need_extra: bool,
+    }
+
     let mut rows = Vec::new();
+    let mut staged: Vec<StagedCoverRow> = Vec::with_capacity(BATCH_SIZE);
+    let mut missing_headers: Vec<(EntityKey, usize)> = Vec::new();
     let mut deferred_fetches: Vec<(EntityKey, usize, FieldMask, bool)> = Vec::new();
     // mutant-skip: replace < with <= in try_covering_rows
-    // When `rows.len() == cap`, `want == 0` so `next_covered_raw(..., 0)` immediately returns `0` and breaks.
+    // When `rows.len() == cap`, `want == 0` so `visit_entries(..., 0, ...)` immediately returns `0` and breaks.
     while rows.len() < cap {
         ctx.check_cancel()?;
-        chunk.clear();
+        staged.clear();
+        missing_headers.clear();
         deferred_fetches.clear();
         let want = (cap - rows.len()).min(BATCH_SIZE);
-        let n = cur.next_covered_raw(ctx.txn, db, want, &mut chunk)?;
-        if n == 0 {
-            break;
-        }
-        ctx.explain.batches_pulled += 1;
-        for (ek, payload, raw_val) in chunk.drain(..) {
+        let n = cur.visit_entries(ctx.txn, db, want, |ek, payload, raw_val| -> Result<()> {
             if record_all_fields {
                 ctx.recorder.record_point_entity_all_fields(ek);
             } else if let Some(fm) = fields {
                 ctx.recorder.record_point_entity(ek, fm);
             }
-            let (ext_id, row_type_id, trashed, has_extra, preview_trimmed, mut decoded_inc) = if include_len > 0 {
-                let dec = value::decode_covering_value_projected(&raw_val, include_len, &wanted_slots)?;
-                (dec.ext_id, type_id, false, dec.has_extra, dec.preview_trimmed, Some(dec.fields))
+            let (hdr, has_extra, preview_trimmed, mut decoded_inc) = if include_len > 0 {
+                let dec = value::decode_covering_value_projected(raw_val, include_len, &wanted_slots)?;
+                (Some((dec.ext_id, type_id, false)), dec.has_extra, dec.preview_trimmed, Some(dec.fields))
             } else if !raw_val.is_empty() {
-                let ext = std::str::from_utf8(&raw_val)
+                let ext = std::str::from_utf8(raw_val)
                     .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid utf8 in value index ext_id"))?
                     .to_owned();
-                (ext, type_id, false, false, false, None)
+                (Some((ext, type_id, false)), false, false, None)
+            } else if let Some(cached) = ctx.row_cache.get(&ek) {
+                (
+                    Some((cached.header.ext_id.clone(), cached.header.type_id, cached.header.is_trashed())),
+                    false,
+                    false,
+                    None,
+                )
+            } else if let Some(raw_cached) = ctx.raw_row_cache.get(&ek) {
+                let (h, _) = decode_row_header_ref(raw_cached)?;
+                (Some((h.ext_id.to_owned(), h.type_id, h.is_trashed())), false, false, None)
             } else {
-                let Some(hdr) = ctx.read_header_uncached(ek)? else {
-                    continue;
-                };
-                let trashed = hdr.is_trashed();
-                (hdr.ext_id, hdr.type_id, trashed, false, false, None)
+                (None, false, false, None)
             };
-            ctx.explain.rows_scanned += 1;
+
             let mut proj_fields = BTreeMap::new();
             let mut deferred_mask = FieldMask::empty();
             for &(fid, src) in &col_plan {
                 match src {
                     CoveringColSource::Key { col_idx, hint, null_mode } => {
-                        match value::decode_compound_column_state(&payload, col_idx, hint)? {
+                        match value::decode_compound_column_state(payload, col_idx, hint)? {
                             value::DecodedKeyColumn::Value(mut val) => {
                                 apply_preview_truncation(&mut val, fid, preview_fields);
                                 proj_fields.insert(fid, val);
@@ -537,59 +548,117 @@ pub(super) fn try_covering_rows<R: KvRead>(
                     }
                 }
             }
+            let staged_idx = staged.len();
+            if hdr.is_none() {
+                missing_headers.push((ek, staged_idx));
+            }
+            let need_extra = record_all_fields && has_extra;
+            staged.push(StagedCoverRow { ek, hdr, proj_fields, deferred_mask, need_extra });
+            Ok(())
+        })?;
+        if n == 0 {
+            break;
+        }
+        ctx.explain.batches_pulled += 1;
+
+        // Non-reentrant sorted batch fetch of any primary headers when `store_ext_id == false && include_len == 0`.
+        if !missing_headers.is_empty() {
+            missing_headers.sort_unstable_by_key(|&(ek, _)| ek);
+            let hdr_ne_keys: Vec<[u8; 8]> = missing_headers.iter().map(|&(ek, _)| ek.to_ne_bytes()).collect();
+            ctx.txn.get_many_with(ctx.dbs.entities, &hdr_ne_keys, |idx, opt_raw| -> Result<()> {
+                if let Some(raw) = opt_raw {
+                    let (h, _) = decode_row_header_ref(raw)?;
+                    let staged_idx = missing_headers[idx].1;
+                    staged[staged_idx].hdr = Some((h.ext_id.to_owned(), h.type_id, h.is_trashed()));
+                }
+                Ok(())
+            })?;
+        }
+
+        for item in staged.drain(..) {
+            let Some((ext_id, row_type_id, trashed)) = item.hdr else {
+                continue;
+            };
+            ctx.explain.rows_scanned += 1;
             let row_bytes =
-                64 + ext_id.len() + proj_fields.values().map(|v| 16 + estimate_value_bytes(v)).sum::<usize>();
+                64 + ext_id.len() + item.proj_fields.values().map(|v| 16 + estimate_value_bytes(v)).sum::<usize>();
             ctx.charge_heap(row_bytes)?;
             let row_idx = rows.len();
             rows.push(ProjectedRow {
-                key: ek,
+                key: item.ek,
                 id: ext_id,
                 type_id: row_type_id,
                 trashed,
-                fields: proj_fields,
+                fields: item.proj_fields,
                 extra: BTreeMap::new(),
             });
-            let need_extra = record_all_fields && has_extra;
-            if !deferred_mask.is_empty() || need_extra {
-                deferred_fetches.push((ek, row_idx, deferred_mask, need_extra));
+            if !item.deferred_mask.is_empty() || item.need_extra {
+                deferred_fetches.push((item.ek, row_idx, item.deferred_mask, item.need_extra));
             }
         }
+
         if !deferred_fetches.is_empty() {
-            deferred_fetches.sort_unstable_by_key(|(ek, _, _, _)| *ek);
-            for (ek, row_idx, dmask, need_extra) in deferred_fetches.drain(..) {
-                ctx.check_cancel()?;
-                let mut extra_bytes = 0usize;
-                if need_extra {
-                    let full = read_packed_row(ctx.txn, &ctx.dbs, ek)?.ok_or_else(|| {
-                        ElmdbError::new(
-                            ErrorCode::Corrupted,
-                            format!("covering index references missing primary entity {}", ek.0),
-                        )
+            ctx.check_cancel()?;
+            deferred_fetches.sort_unstable_by_key(|&(ek, _, _, _)| ek);
+            let def_ne_keys: Vec<[u8; 8]> = deferred_fetches.iter().map(|&(ek, _, _, _)| ek.to_ne_bytes()).collect();
+            let mut partial_rows: Vec<Option<PackedRow>> = (0..deferred_fetches.len()).map(|_| None).collect();
+            let mut blob_reqs: Vec<([u8; 10], usize, FieldId, usize)> = Vec::new();
+
+            ctx.txn.get_many_with(ctx.dbs.entities, &def_ne_keys, |idx, opt_raw| -> Result<()> {
+                let (ek, _, ref dmask, need_extra) = deferred_fetches[idx];
+                let raw = opt_raw.ok_or_else(|| {
+                    ElmdbError::new(
+                        ErrorCode::Corrupted,
+                        format!("covering index references missing primary entity {}", ek.0),
+                    )
+                })?;
+                let row_ref = PackedRowRef::parse(raw)?;
+                let (prow, need_spilled_extra, spilled_fields) =
+                    row_ref.decode_inline_and_plan_blobs(need_extra, false, |fid| dmask.contains(fid))?;
+                if need_spilled_extra {
+                    blob_reqs.push((blob_key(ek, EXTRA_BLOB_FIELD_ID), idx, EXTRA_BLOB_FIELD_ID, 0));
+                }
+                for (fid, exp_len) in spilled_fields {
+                    blob_reqs.push((blob_key(ek, fid), idx, fid, exp_len));
+                }
+                partial_rows[idx] = Some(prow);
+                Ok(())
+            })?;
+
+            if !blob_reqs.is_empty() {
+                blob_reqs.sort_unstable_by_key(|a| a.0);
+                let bkeys: Vec<[u8; 10]> = blob_reqs.iter().map(|&(bk, _, _, _)| bk).collect();
+                ctx.txn.get_many_with(ctx.dbs.blobs, &bkeys, |bidx, opt_braw| -> Result<()> {
+                    let (_, def_idx, fid, exp_len) = blob_reqs[bidx];
+                    let braw = opt_braw.ok_or_else(|| {
+                        ElmdbError::new(ErrorCode::Corrupted, format!("missing spilled blob for field {fid:?}"))
                     })?;
-                    for (fid, mut val) in full.fields {
-                        if dmask.contains(fid) {
-                            apply_preview_truncation(&mut val, fid, preview_fields);
-                            extra_bytes = extra_bytes.saturating_add(16 + estimate_value_bytes(&val));
-                            rows[row_idx].fields.insert(fid, val);
-                        }
+                    let prow = partial_rows[def_idx].as_mut().expect("decoded");
+                    if fid == EXTRA_BLOB_FIELD_ID {
+                        decode_spilled_extra_blob_into(braw, &mut prow.extra)?;
+                    } else {
+                        let cv = decode_spilled_blob_value(exp_len, braw)?;
+                        prow.fields.insert(fid, cv);
                     }
-                    for (k, v) in &full.extra {
-                        extra_bytes = extra_bytes.saturating_add(24 + k.len() + estimate_value_bytes(v));
-                    }
-                    rows[row_idx].extra = full.extra;
-                } else {
-                    let partial = read_packed_row_projected(ctx.txn, &ctx.dbs, ek, |fid| dmask.contains(fid))?
-                        .ok_or_else(|| {
-                            ElmdbError::new(
-                                ErrorCode::Corrupted,
-                                format!("covering index references missing primary entity {}", ek.0),
-                            )
-                        })?;
-                    for (fid, mut val) in partial.fields {
+                    Ok(())
+                })?;
+            }
+
+            for (idx, (_, row_idx, dmask, need_extra)) in deferred_fetches.drain(..).enumerate() {
+                let prow = partial_rows[idx].take().expect("decoded");
+                let mut extra_bytes = 0usize;
+                for (fid, mut val) in prow.fields {
+                    if dmask.contains(fid) {
                         apply_preview_truncation(&mut val, fid, preview_fields);
                         extra_bytes = extra_bytes.saturating_add(16 + estimate_value_bytes(&val));
                         rows[row_idx].fields.insert(fid, val);
                     }
+                }
+                if need_extra {
+                    for (k, v) in &prow.extra {
+                        extra_bytes = extra_bytes.saturating_add(24 + k.len() + estimate_value_bytes(v));
+                    }
+                    rows[row_idx].extra = prow.extra;
                 }
                 if extra_bytes > 0 {
                     ctx.charge_heap(extra_bytes)?;

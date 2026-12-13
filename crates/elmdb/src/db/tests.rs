@@ -2213,3 +2213,58 @@ fn replace_with_and_clear_reset_projection_build_failure_counters() {
     );
     db_a.close().unwrap();
 }
+
+#[test]
+fn pre_resolve_source_ids_batches_multi_id_sources_and_skips_singleton_or_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions { unsafe_test_no_sync: true, ..Default::default() }).unwrap();
+    let s: Schema = serde_json::from_value(serde_json::json!({
+        "types": { "Doc": { "fields": { "t": { "type": "string", "optional": true } } } }
+    }))
+    .unwrap();
+    db.set_schema(&s).unwrap();
+    db.execute_batch(&[
+        WireOp::Create { type_name: "Doc".into(), external_id: Some("d2".into()), fields: vec![] },
+        WireOp::Create { type_name: "Doc".into(), external_id: Some("d1".into()), fields: vec![] },
+    ])
+    .unwrap();
+    let k1 = db.get_row("d1").unwrap().unwrap().key;
+    let k2 = db.get_row("d2").unwrap().unwrap().key;
+
+    let eng = db.enter_op().unwrap();
+    let dbs = eng.dbs();
+    eng.with_read_pinned(|ro, _| {
+        assert!(
+            super::pre_resolve_source_ids_in_txn(
+                ro,
+                &dbs,
+                &crate::protocol::QuerySource::Type { type_name: "Doc".into(), include_trashed: false },
+            )?
+            .is_none()
+        );
+        assert!(
+            super::pre_resolve_source_ids_in_txn(ro, &dbs, &crate::protocol::QuerySource::Ids { ids: vec![] },)?
+                .is_none()
+        );
+        assert!(
+            super::pre_resolve_source_ids_in_txn(
+                ro,
+                &dbs,
+                &crate::protocol::QuerySource::Ids { ids: vec!["d1".into()] },
+            )?
+            .is_none()
+        );
+        let src_multi =
+            crate::protocol::QuerySource::Ids { ids: vec!["d2".into(), "missing".into(), "d1".into(), "d2".into()] };
+        let (id_map, key_map) = super::pre_resolve_source_ids_in_txn(ro, &dbs, &src_multi)?.expect("len > 1 batches");
+        assert_eq!(id_map.get("d1"), Some(&Some(k1)));
+        assert_eq!(id_map.get("d2"), Some(&Some(k2)));
+        assert_eq!(id_map.get("missing"), Some(&None));
+        assert_eq!(key_map.get(&k1).map(String::as_str), Some("d1"));
+        assert_eq!(key_map.get(&k2).map(String::as_str), Some("d2"));
+        Ok(())
+    })
+    .unwrap();
+    drop(eng);
+    db.close().unwrap();
+}

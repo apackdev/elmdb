@@ -1217,6 +1217,9 @@ mod stage3b_chunk_cursor_tests {
             ) -> std::result::Result<Option<SubDbHandle>, elmdb_storage::StorageError> {
                 self.0.open_subdb_existing(name, flags)
             }
+            fn is_integer_key(&self, db: SubDbHandle) -> std::result::Result<bool, elmdb_storage::StorageError> {
+                self.0.is_integer_key(db)
+            }
             fn count_in(
                 &self,
                 db: SubDbHandle,

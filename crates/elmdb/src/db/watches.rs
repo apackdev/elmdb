@@ -252,15 +252,32 @@ impl Database {
                 now_ms,
                 1,
                 |ro, schema, exec, notes| {
+                    let pre = pre_resolve_source_ids_in_txn(ro, &dbs, &spec.spec.source)?;
+                    let (id_map_opt, seed_ext_ids) = match pre {
+                        Some((id_map, key_map)) => (Some(id_map), Some(key_map)),
+                        None => (None, None),
+                    };
                     let plan = compile_query_spec_canonical(schema, spec, |ext_id| {
-                        let found = lookup_ext_id_in_txn(ro, &dbs, ext_id)?;
+                        let found = if let Some(ref id_map) = id_map_opt
+                            && let Some(&cached) = id_map.get(ext_id)
+                        {
+                            cached
+                        } else {
+                            lookup_ext_id_in_txn(ro, &dbs, ext_id)?
+                        };
                         match found {
                             Some(key) => notes.resolved_ext_ids.push(key),
                             None => notes.unresolved_ext_id = true,
                         }
                         Ok(found)
                     })?;
-                    let out = exec(&plan)?;
+                    let mut out = exec(&plan)?;
+                    if let Some(seed_map) = seed_ext_ids {
+                        for (k, v) in seed_map {
+                            out.resolved_ext_ids.entry(k).or_insert(v);
+                        }
+                    }
+                    prefetch_unresolved_ext_ids_in_txn(ro, &dbs, &out.result, &mut out.resolved_ext_ids)?;
                     let explain = spec.spec.explain.then_some(&out.explain);
                     let resolved_ext_ids = &out.resolved_ext_ids;
                     let ans = materialize_query_answer_canonical(
@@ -269,12 +286,7 @@ impl Database {
                         out.result,
                         explain,
                         out.next_cursor.as_ref(),
-                        |ek| {
-                            if let Some(ext_id) = resolved_ext_ids.get(&ek) {
-                                return Ok(Some(ext_id.clone()));
-                            }
-                            lookup_key_ext_id_in_txn(ro, &dbs, ek)
-                        },
+                        |ek| Ok(resolved_ext_ids.get(&ek).cloned()),
                     )?;
                     let h = ans.watch_hash_128();
                     Ok((ans, Some(h)))
@@ -320,15 +332,32 @@ impl Database {
                 now_ms,
                 cost_ms,
                 |ro, schema, exec, notes| {
+                    let pre = pre_resolve_source_ids_in_txn(ro, &dbs, &spec.spec.source)?;
+                    let (id_map_opt, seed_ext_ids) = match pre {
+                        Some((id_map, key_map)) => (Some(id_map), Some(key_map)),
+                        None => (None, None),
+                    };
                     let plan = compile_query_spec_canonical(schema, spec, |ext_id| {
-                        let found = lookup_ext_id_in_txn(ro, &dbs, ext_id)?;
+                        let found = if let Some(ref id_map) = id_map_opt
+                            && let Some(&cached) = id_map.get(ext_id)
+                        {
+                            cached
+                        } else {
+                            lookup_ext_id_in_txn(ro, &dbs, ext_id)?
+                        };
                         match found {
                             Some(key) => notes.resolved_ext_ids.push(key),
                             None => notes.unresolved_ext_id = true,
                         }
                         Ok(found)
                     })?;
-                    let out = exec(&plan)?;
+                    let mut out = exec(&plan)?;
+                    if let Some(seed_map) = seed_ext_ids {
+                        for (k, v) in seed_map {
+                            out.resolved_ext_ids.entry(k).or_insert(v);
+                        }
+                    }
+                    prefetch_unresolved_ext_ids_in_txn(ro, &dbs, &out.result, &mut out.resolved_ext_ids)?;
                     let explain = spec.spec.explain.then_some(&out.explain);
                     let resolved_ext_ids = &out.resolved_ext_ids;
                     let ans = materialize_query_answer_canonical(
@@ -337,12 +366,7 @@ impl Database {
                         out.result,
                         explain,
                         out.next_cursor.as_ref(),
-                        |ek| {
-                            if let Some(ext_id) = resolved_ext_ids.get(&ek) {
-                                return Ok(Some(ext_id.clone()));
-                            }
-                            lookup_key_ext_id_in_txn(ro, &dbs, ek)
-                        },
+                        |ek| Ok(resolved_ext_ids.get(&ek).cloned()),
                     )?;
                     let h = ans.watch_hash_128();
                     Ok((ans, Some(h)))

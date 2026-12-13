@@ -135,12 +135,12 @@ pub fn set_entity_embeddings_in_txn<W: KvMut>(
         validate_vector(c, *dims)?;
     }
     // Verify entity exists, matches index type, and is live (not trashed).
-    let row = read_packed_row(txn, dbs, entity)?
+    let hdr = read_row_header(txn, dbs, entity)?
         .ok_or_else(|| ElmdbError::new(ErrorCode::EntityNotFound, format!("entity {entity:?} not found")))?;
-    if row.header.type_id != def.type_id {
+    if hdr.type_id != def.type_id {
         return Err(ElmdbError::new(ErrorCode::EndpointMismatch, "entity type does not match vector index"));
     }
-    if row.header.is_trashed() {
+    if hdr.is_trashed() {
         return Err(ElmdbError::new(ErrorCode::EntityTrashed, "cannot embed trashed entity"));
     }
 
@@ -183,12 +183,12 @@ pub fn set_entity_embeddings_by_ext_id<S: KvStore, C: Clock>(
     let ((index_id, hint), mr) = engine.run_maintenance_write(|txn, schema, dbs| {
         let entity = elmdb_engine::lookup_ext_id_in_txn(txn, dbs, ext_id)?
             .ok_or_else(|| ElmdbError::new(ErrorCode::EntityNotFound, format!("entity '{ext_id}' not found")))?;
-        let row = read_packed_row(txn, dbs, entity)?
+        let hdr = read_row_header(txn, dbs, entity)?
             .ok_or_else(|| ElmdbError::new(ErrorCode::EntityNotFound, format!("entity '{ext_id}' not found")))?;
-        if row.header.is_trashed() {
+        if hdr.is_trashed() {
             return Err(ElmdbError::new(ErrorCode::EntityTrashed, "cannot embed trashed entity"));
         }
-        let (def, dims) = resolve_vector_index_for_entity(schema, row.header.type_id, ext_id, index_name)?;
+        let (def, dims) = resolve_vector_index_for_entity(schema, hdr.type_id, ext_id, index_name)?;
         for c in chunks {
             validate_vector(c, dims)?;
         }
@@ -221,12 +221,12 @@ pub fn set_entity_embeddings_batch_by_ext_id<S: KvStore, C: Clock>(
         for &(index_name, ext_id, chunks) in entries {
             let entity = elmdb_engine::lookup_ext_id_in_txn(txn, dbs, ext_id)?
                 .ok_or_else(|| ElmdbError::new(ErrorCode::EntityNotFound, format!("entity '{ext_id}' not found")))?;
-            let row = read_packed_row(txn, dbs, entity)?
+            let hdr = read_row_header(txn, dbs, entity)?
                 .ok_or_else(|| ElmdbError::new(ErrorCode::EntityNotFound, format!("entity '{ext_id}' not found")))?;
-            if row.header.is_trashed() {
+            if hdr.is_trashed() {
                 return Err(ElmdbError::new(ErrorCode::EntityTrashed, "cannot embed trashed entity"));
             }
-            let (def, dims) = resolve_vector_index_for_entity(schema, row.header.type_id, ext_id, index_name)?;
+            let (def, dims) = resolve_vector_index_for_entity(schema, hdr.type_id, ext_id, index_name)?;
             for c in chunks {
                 validate_vector(c, dims)?;
             }
@@ -261,9 +261,9 @@ pub fn restore_loaded_embeddings_batch_by_ext_id<S: KvStore, C: Clock>(
         for &(index_name, ext_id, chunks) in entries {
             let entity = elmdb_engine::lookup_ext_id_in_txn(txn, dbs, ext_id)?
                 .ok_or_else(|| ElmdbError::new(ErrorCode::EntityNotFound, format!("entity '{ext_id}' not found")))?;
-            let row = read_packed_row(txn, dbs, entity)?
+            let hdr = read_row_header(txn, dbs, entity)?
                 .ok_or_else(|| ElmdbError::new(ErrorCode::EntityNotFound, format!("entity '{ext_id}' not found")))?;
-            let (def, dims) = resolve_vector_index_for_entity(schema, row.header.type_id, ext_id, index_name)?;
+            let (def, dims) = resolve_vector_index_for_entity(schema, hdr.type_id, ext_id, index_name)?;
             for c in chunks {
                 validate_vector(c, dims)?;
             }
@@ -275,7 +275,7 @@ pub fn restore_loaded_embeddings_batch_by_ext_id<S: KvStore, C: Clock>(
                     v.insert((db, meta))
                 }
             };
-            if row.header.is_trashed() {
+            if hdr.is_trashed() {
                 purge_primary_embeddings_for_entity(txn, dbs, def.id, entity)?;
                 for (chunk_idx, vec) in chunks.iter().enumerate() {
                     let chunk = chunk_idx as u32;
@@ -789,39 +789,54 @@ pub fn compact_now_with_receipt<S: KvStore, C: Clock>(
         let mut new_meta = HnswMeta::new(old_meta.dims, old_meta.quantization, old_meta.seed);
         new_meta.next_vec_gen = old_meta.next_vec_gen;
 
-        // Collect all live `(entity, chunk, vec_gen)` entries from `old_db`'s `TAG_LIVE_MAP`.
+        // Collect all live `(entity, chunk, vec_gen)` entries from `old_db`'s `TAG_LIVE_MAP`
+        // (already sorted ascending by `(entity, chunk)` == ascending `primary_emb_key`).
         let mut live_entries: Vec<(EntityKey, u32, u64)> = Vec::new();
-        {
-            let mut cur = txn.cursor(old_db)?;
-            let mut step = cur.seek_ge(&[TAG_LIVE_MAP])?;
-            while let Some((k, v)) = step {
-                if k.first() != Some(&TAG_LIVE_MAP) {
-                    break;
-                }
+        txn.scan_with(
+            old_db,
+            std::ops::Bound::Included(&[TAG_LIVE_MAP][..]),
+            std::ops::Bound::Excluded(&[TAG_LIVE_MAP + 1][..]),
+            false,
+            |k, v| -> Result<std::ops::ControlFlow<()>> {
                 if k.len() != 13 {
                     return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt live_map key during compact"));
                 }
                 let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
                 let chunk = u32::from_be_bytes(k[9..13].try_into().expect("4"));
-                let lm = LiveMapping::decode(&v)?;
+                let lm = LiveMapping::decode(v)?;
                 live_entries.push((ek, chunk, lm.vec_gen));
-                step = cur.next()?;
-            }
-        }
+                Ok(std::ops::ControlFlow::Continue(()))
+            },
+        )?;
 
+        // Build the compacted HNSW graph inside `MemHnswTxn` and bulk-plant `staging_db` once
+        // via `replace_subdb_sorted` (zero per-edge Hardwood COW leaf churn!).
         let dims = new_meta.dims as usize;
-        for (ek, chunk, vec_gen) in live_entries {
-            let Some(emb_raw) = txn.get(dbs.embeddings, &primary_emb_key(index_id, ek, chunk))? else {
-                continue;
-            };
-            let (emb_gen, vec) = decode_primary_emb(&emb_raw, dims)?;
-            if emb_gen != vec_gen {
-                continue;
-            }
-            let node_id = insert_hnsw_node(txn, staging_db, &mut new_meta, ek, chunk, vec_gen, &vec)?;
-            txn.put(staging_db, &live_map_key(ek, chunk), &LiveMapping { node_id: Some(node_id), vec_gen }.encode())?;
+        let mut mem = MemHnswTxn { map: BTreeMap::new() };
+        for batch in live_entries.chunks(256) {
+            let emb_keys: Vec<[u8; 16]> =
+                batch.iter().map(|&(ek, chunk, _)| primary_emb_key(index_id, ek, chunk)).collect();
+            txn.get_many_with(dbs.embeddings, &emb_keys, |idx, opt_raw| -> Result<()> {
+                let Some(emb_raw) = opt_raw else {
+                    return Ok(());
+                };
+                let (ek, chunk, vec_gen) = batch[idx];
+                let (emb_gen, vec) = decode_primary_emb(emb_raw, dims)?;
+                if emb_gen != vec_gen {
+                    return Ok(());
+                }
+                let node_id = insert_hnsw_node(&mut mem, staging_db, &mut new_meta, ek, chunk, vec_gen, &vec)?;
+                mem.put(
+                    staging_db,
+                    &live_map_key(ek, chunk),
+                    &LiveMapping { node_id: Some(node_id), vec_gen }.encode(),
+                )?;
+                Ok(())
+            })?;
         }
-        txn.put(staging_db, &[TAG_META], &new_meta.encode())?;
+        mem.put(staging_db, &[TAG_META], &new_meta.encode())?;
+        let mut iter = mem.map.into_iter().map(Ok);
+        txn.replace_subdb_sorted(staging_db, &mut iter)?;
 
         Ok(VectorStats {
             dims: new_meta.dims,

@@ -737,20 +737,28 @@ pub(super) fn finalize_hardwood_feed_and_cursors(
         entries.push(FeedDeltaEntry { entity_id: row.header.ext_id.clone(), type_id: d.type_id.0, destroyed });
     }
 
-    let edge_endpoints: Vec<EntityKey> = ctx
+    let mut edge_endpoints: Vec<EntityKey> = ctx
         .edge_deltas()
         .into_iter()
         .filter_map(|e| e.after.as_ref().or(e.before.as_ref()))
         .flat_map(|edge| [edge.src, edge.dst])
+        .filter(|key| !destroyed_keys.contains(key))
         .collect();
-    for key in edge_endpoints {
-        if destroyed_keys.contains(&key) {
-            continue;
-        }
-        if let Some(raw) = ctx.txn().get(ctx.dbs().entities, &key.to_ne_bytes())? {
-            let (hdr, _) = decode_row_header(&raw)?;
-            entries.push(FeedDeltaEntry { entity_id: hdr.ext_id, type_id: hdr.type_id.0, destroyed: false });
-        }
+    edge_endpoints.sort_unstable();
+    edge_endpoints.dedup();
+    if !edge_endpoints.is_empty() {
+        let ne_keys: Vec<[u8; 8]> = edge_endpoints.iter().map(|ek| ek.to_ne_bytes()).collect();
+        ctx.txn().get_many_with(ctx.dbs().entities, &ne_keys, |_, opt_raw| -> Result<()> {
+            if let Some(raw) = opt_raw {
+                let (hdr, _) = decode_row_header_ref(raw)?;
+                entries.push(FeedDeltaEntry {
+                    entity_id: hdr.ext_id.to_owned(),
+                    type_id: hdr.type_id.0,
+                    destroyed: false,
+                });
+            }
+            Ok(())
+        })?;
     }
 
     let hw_tx = ctx.txn_mut();

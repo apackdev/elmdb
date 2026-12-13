@@ -1,4 +1,5 @@
 use super::*;
+use crate::row::{EXTRA_BLOB_FIELD_ID, decode_row_header_ref};
 
 impl<S: KvStore, C: Clock> Engine<S, C> {
     /// Atomically increments named transactional counter `name` by 1 and returns the new value (`1, 2, ...`).
@@ -85,15 +86,9 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
     /// Reads a complete entity row by external ID using a single pinned MVCC snapshot.
     pub fn get_row(&self, ext_id: &str) -> Result<Option<StoredRow>> {
         self.with_read_pinned(|ro, schema| {
-            let Some(key_bytes) = ro.get(self.dbs.ext_id, ext_id.as_bytes())? else {
+            let Some(key) = lookup_ext_id_in_txn(ro, &self.dbs, ext_id)? else {
                 return Ok(None);
             };
-            let key = EntityKey(u64::from_le_bytes(
-                key_bytes
-                    .as_ref()
-                    .try_into()
-                    .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "corrupt ext_id key bytes"))?,
-            ));
             read_stored_row(ro, schema, &self.dbs, key)
         })
     }
@@ -111,10 +106,9 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
     /// Resolves an internal `EntityKey(u64)` to its external string ID (zero row decompression).
     pub fn resolve_ext_id(&self, key: EntityKey) -> Result<Option<String>> {
         self.with_read_pinned(|ro, _| {
-            let Some(raw) = ro.get(self.dbs.entities, &key.to_ne_bytes())? else {
-                return Ok(None);
-            };
-            Ok(Some(decode_row_header(&raw)?.0.ext_id))
+            ro.get_with(self.dbs.entities, &key.to_ne_bytes(), |raw| {
+                Ok(decode_row_header_ref(raw)?.0.ext_id.to_owned())
+            })
         })
     }
 
@@ -278,25 +272,35 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
 
         let mut resolved_types: FxHashMap<EntityKey, TypeId> = FxHashMap::default();
         if !all_entities_needing_type.is_empty() {
+            let sorted_eks: Vec<EntityKey> = all_entities_needing_type.iter().copied().collect();
+            let ne_keys: Vec<[u8; 8]> = sorted_eks.iter().map(|ek| ek.to_ne_bytes()).collect();
             let fail_safe = self.with_read_pinned(|ro, ro_schema| {
                 // Guard Step 1 -> Step 3 against concurrent `replace_with`/`clear`/schema/maint
                 // changes that could reuse an `EntityKey` for a different `TypeId`.
-                if (
-                    ro_schema.epoch,
-                    read_maint_seq(ro, &self.dbs)?,
-                    ro.get(self.dbs.meta, b"replacement_epoch")?.as_deref(),
-                ) != (schema.epoch, tip_maint, tip_rep_epoch.as_deref())
-                {
+                let rep_eq = match &tip_rep_epoch {
+                    Some(exp) => {
+                        ro.get_with(self.dbs.meta, b"replacement_epoch", |b| Ok::<_, ElmdbError>(b == exp.as_slice()))?
+                            == Some(true)
+                    }
+                    None => ro.get_with(self.dbs.meta, b"replacement_epoch", |_| Ok::<_, ElmdbError>(()))?.is_none(),
+                };
+                if (ro_schema.epoch, read_maint_seq(ro, &self.dbs)?, rep_eq) != (schema.epoch, tip_maint, true) {
                     return Ok(true);
                 }
-                for &ek in &all_entities_needing_type {
-                    let Some(raw) = ro.get(self.dbs.entities, &ek.to_ne_bytes())? else {
-                        return Ok(true);
-                    };
-                    let (hdr, _) = decode_row_header(&raw)?;
-                    resolved_types.insert(ek, hdr.type_id);
-                }
-                Ok(false)
+                let mut any_missing = false;
+                ro.get_many_with(self.dbs.entities, &ne_keys, |idx, opt_raw| -> Result<()> {
+                    match opt_raw {
+                        Some(raw) => {
+                            let (hdr, _) = decode_row_header_ref(raw)?;
+                            resolved_types.insert(sorted_eks[idx], hdr.type_id);
+                        }
+                        None => {
+                            any_missing = true;
+                        }
+                    }
+                    Ok(())
+                })?;
+                Ok(any_missing)
             })?;
             if fail_safe {
                 return Ok((schema, tip_maint, tip_seq, None));
@@ -582,6 +586,18 @@ pub(super) fn require_active_type(schema: &CompiledSchema, type_id: TypeId) -> R
     Ok(tdef)
 }
 
+enum ArchivedFieldFallback {
+    InlineField(FieldId),
+    SpilledBlob { fid: FieldId, expected_len: usize },
+}
+
+enum SingleFieldPlan {
+    Absent,
+    Ready(CanonicalValue),
+    SpilledDeclared { fid: FieldId, expected_len: usize },
+    SpilledExtra { archived_fallback: Option<ArchivedFieldFallback> },
+}
+
 pub fn read_single_field<R: KvRead>(
     txn: &R,
     schema: &CompiledSchema,
@@ -589,41 +605,125 @@ pub fn read_single_field<R: KvRead>(
     ext_id: &str,
     field_name: &str,
 ) -> Result<Option<CanonicalValue>> {
-    let Some(key_bytes) = txn.get(dbs.ext_id, ext_id.as_bytes())? else {
+    let Some(key) = lookup_ext_id_in_txn(txn, dbs, ext_id)? else {
         return Ok(None);
     };
-    let key = EntityKey(decode_u64_le(&key_bytes, "ext_id")?);
-    let Some(raw) = txn.get(dbs.entities, &key.to_ne_bytes())? else {
+    let Some(plan) = txn.get_with(dbs.entities, &key.to_ne_bytes(), |raw| -> Result<SingleFieldPlan> {
+        let row_ref = PackedRowRef::parse(raw)?;
+        let tdef = schema
+            .type_by_id(row_ref.header().type_id)
+            .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "row references unknown TypeId"))?;
+        let lookup = tdef.field_lookup();
+        let fields = tdef.fields();
+
+        // Tier 1 (Active Declared): exclusively owns its name (never overridden by `extra` or archived).
+        if let Some(&idx) = lookup.active_by_name.get(field_name) {
+            let fid = fields[idx].id;
+            return match row_ref.probe_field_dir(fid)? {
+                None => Ok(SingleFieldPlan::Absent),
+                Some(crate::row::FieldDirProbe::SpilledBlob { expected_len }) => {
+                    Ok(SingleFieldPlan::SpilledDeclared { fid, expected_len })
+                }
+                Some(crate::row::FieldDirProbe::Inline { fflags, val_off }) => {
+                    Ok(SingleFieldPlan::Ready(row_ref.decode_inline_dir_hit(fflags, val_off)?.into_owned()))
+                }
+            };
+        }
+
+        // Tier 2 (`extra`) > Tier 3 (`Archived Declared`, highest `FieldId` first in `archived_by_name`).
+        if row_ref.header().has_extra() {
+            if row_ref.header().extra_spilled() {
+                let mut archived_fallback = None;
+                if let Some(arch_idxs) = lookup.archived_by_name.get(field_name) {
+                    for &idx in arch_idxs {
+                        let fid = fields[idx].id;
+                        if let Some(probe) = row_ref.probe_field_dir(fid)? {
+                            archived_fallback = Some(match probe {
+                                crate::row::FieldDirProbe::Inline { .. } => ArchivedFieldFallback::InlineField(fid),
+                                crate::row::FieldDirProbe::SpilledBlob { expected_len } => {
+                                    ArchivedFieldFallback::SpilledBlob { fid, expected_len }
+                                }
+                            });
+                            break;
+                        }
+                    }
+                }
+                return Ok(SingleFieldPlan::SpilledExtra { archived_fallback });
+            }
+            if let Some(extra_val) = row_ref.get_inline_extra_field(field_name)? {
+                return Ok(SingleFieldPlan::Ready(extra_val));
+            }
+        }
+
+        if let Some(arch_idxs) = lookup.archived_by_name.get(field_name) {
+            for &idx in arch_idxs {
+                let fid = fields[idx].id;
+                if let Some(probe) = row_ref.probe_field_dir(fid)? {
+                    return match probe {
+                        crate::row::FieldDirProbe::SpilledBlob { expected_len } => {
+                            Ok(SingleFieldPlan::SpilledDeclared { fid, expected_len })
+                        }
+                        crate::row::FieldDirProbe::Inline { fflags, val_off } => {
+                            Ok(SingleFieldPlan::Ready(row_ref.decode_inline_dir_hit(fflags, val_off)?.into_owned()))
+                        }
+                    };
+                }
+            }
+        }
+        Ok(SingleFieldPlan::Absent)
+    })?
+    else {
         return Ok(None);
     };
-    let row_ref = PackedRowRef::parse(&raw)?;
-    let tdef = schema
-        .type_by_id(row_ref.header().type_id)
-        .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "row references unknown TypeId"))?;
+
+    let val_opt = match plan {
+        SingleFieldPlan::Absent => None,
+        SingleFieldPlan::Ready(v) => Some(v),
+        SingleFieldPlan::SpilledDeclared { fid, expected_len } => {
+            let v = txn
+                .get_with(dbs.blobs, &blob_key(key, fid), |raw| {
+                    crate::row::decode_spilled_blob_value(expected_len, raw)
+                })?
+                .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, format!("missing blob for field {fid:?}")))?;
+            Some(v)
+        }
+        SingleFieldPlan::SpilledExtra { archived_fallback } => {
+            let extra_hit = txn
+                .get_with(dbs.blobs, &blob_key(key, EXTRA_BLOB_FIELD_ID), |raw| {
+                    crate::row::lookup_spilled_extra_blob(raw, field_name)
+                })?
+                .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "missing spilled ExtraFields blob"))?;
+            match extra_hit {
+                Some(v) => Some(v),
+                None => match archived_fallback {
+                    None => None,
+                    Some(ArchivedFieldFallback::InlineField(fid)) => read_packed_field(txn, dbs, key, fid)?.flatten(),
+                    Some(ArchivedFieldFallback::SpilledBlob { fid, expected_len }) => {
+                        let v = txn
+                            .get_with(dbs.blobs, &blob_key(key, fid), |raw| {
+                                crate::row::decode_spilled_blob_value(expected_len, raw)
+                            })?
+                            .ok_or_else(|| {
+                                ElmdbError::new(ErrorCode::Corrupted, format!("missing blob for field {fid:?}"))
+                            })?;
+                        Some(v)
+                    }
+                },
+            }
+        }
+    };
+
+    let Some(mut val) = val_opt else {
+        return Ok(None);
+    };
     let mut ref_cache = FxHashMap::default();
-    // Delegate to the single canonical 3-tier resolution rule (`resolve_single_field`), keeping the
-    // O(log F) single-field fast path with a single `PackedRowRef` parse and zero `ext_id` alloc.
-    if let Some(fdef) = tdef.field_by_name(field_name) {
-        let Some(field_ref) = row_ref.get_field_ref(fdef.id, |fid| Ok(txn.get(dbs.blobs, &blob_key(key, fid))?))?
-        else {
-            return Ok(None);
-        };
-        return Ok(Some(resolve_refs_to_strings(txn, dbs, field_ref.into_owned(), &mut ref_cache)?));
-    }
-    let packed =
-        decode_row(&raw, |fid| Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned)))?;
-    match crate::row::resolve_single_field(tdef, &packed, field_name) {
-        Some(val) => Ok(Some(resolve_refs_to_strings(txn, dbs, val, &mut ref_cache)?)),
-        None => Ok(None),
-    }
+    resolve_value_refs_in_txn(txn, dbs, &mut val, &mut ref_cache)?;
+    Ok(Some(val))
 }
 
 /// Looks up an entity's internal `EntityKey` by external ID within an active transaction.
 pub fn lookup_ext_id_in_txn<R: KvRead>(txn: &R, dbs: &SystemDbs, ext_id: &str) -> Result<Option<EntityKey>> {
-    let Some(key_bytes) = txn.get(dbs.ext_id, ext_id.as_bytes())? else {
-        return Ok(None);
-    };
-    Ok(Some(EntityKey(decode_u64_le(&key_bytes, "ext_id")?)))
+    txn.get_with(dbs.ext_id, ext_id.as_bytes(), |bytes| Ok(EntityKey(decode_u64_le(bytes, "ext_id")?)))
 }
 
 /// Lists outgoing relations for `ext_id` within an active read/write transaction.
@@ -681,10 +781,9 @@ pub(super) fn read_relations_for_ext_id<R: KvRead>(
     rel_kind: Option<&str>,
     far_filter: Option<EntityKey>,
 ) -> Result<Vec<StoredEdge>> {
-    let Some(key_bytes) = txn.get(dbs.ext_id, ext_id.as_bytes())? else {
+    let Some(node) = lookup_ext_id_in_txn(txn, dbs, ext_id)? else {
         return Ok(Vec::new());
     };
-    let node = EntityKey(decode_u64_le(&key_bytes, "ext_id")?);
     let kind_filter = match rel_kind {
         Some(name) => Some(
             schema
@@ -698,22 +797,12 @@ pub(super) fn read_relations_for_ext_id<R: KvRead>(
 }
 
 pub fn read_commit_seq<R: KvRead>(txn: &R, dbs: &SystemDbs) -> Result<u64> {
-    match txn.get(dbs.meta, META_COMMIT_SEQ_KEY)? {
-        Some(bytes) => Ok(u64::from_le_bytes(
-            bytes.as_ref().try_into().map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "corrupt commit_seq"))?,
-        )),
-        None => Ok(0),
-    }
+    Ok(txn.get_with(dbs.meta, META_COMMIT_SEQ_KEY, |b| decode_u64_le(b, "commit_seq"))?.unwrap_or(0))
 }
 
 /// Reads the monotonic maintenance sequence bumped exclusively by `Engine::run_maintenance_write`.
 pub fn read_maint_seq<R: KvRead>(txn: &R, dbs: &SystemDbs) -> Result<u64> {
-    match txn.get(dbs.meta, META_MAINT_SEQ_KEY)? {
-        Some(bytes) => Ok(u64::from_le_bytes(
-            bytes.as_ref().try_into().map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "corrupt maint_seq"))?,
-        )),
-        None => Ok(0),
-    }
+    Ok(txn.get_with(dbs.meta, META_MAINT_SEQ_KEY, |b| decode_u64_le(b, "maint_seq"))?.unwrap_or(0))
 }
 
 pub(super) fn bump_maint_seq<W: KvMut>(txn: &mut W, dbs: &SystemDbs) -> Result<u64> {
@@ -1097,11 +1186,7 @@ pub fn max_type_key<R: KvRead>(txn: &R, dbs: &SystemDbs, type_id: TypeId) -> Res
 /// Reads only the un-decompressed `RowHeader` (`type_id`, `ext_id`, `trashed` flags) directly
 /// from `dbs.entities` without decompressing the row payload or decoding any fields.
 pub fn read_row_header<R: KvRead>(txn: &R, dbs: &SystemDbs, key: EntityKey) -> Result<Option<RowHeader>> {
-    let Some(raw) = txn.get(dbs.entities, &key.to_ne_bytes())? else {
-        return Ok(None);
-    };
-    let (hdr, _) = decode_row_header(&raw)?;
-    Ok(Some(hdr))
+    txn.get_with(dbs.entities, &key.to_ne_bytes(), |raw| Ok(decode_row_header_ref(raw)?.0.to_owned()))
 }
 
 /// Decodes a single declared `FieldId` from primary storage via O(log F) `FieldDir` binary search,
@@ -1113,22 +1198,103 @@ pub fn read_packed_field<R: KvRead>(
     key: EntityKey,
     field: FieldId,
 ) -> Result<Option<Option<CanonicalValue>>> {
-    let Some(raw) = txn.get(dbs.entities, &key.to_ne_bytes())? else {
+    enum FieldOutcome {
+        Absent,
+        Ready(CanonicalValue),
+        Spilled(usize),
+    }
+    let Some(outcome) = txn.get_with(dbs.entities, &key.to_ne_bytes(), |raw| -> Result<FieldOutcome> {
+        let row_ref = PackedRowRef::parse(raw)?;
+        match row_ref.probe_field_dir(field)? {
+            None => Ok(FieldOutcome::Absent),
+            Some(crate::row::FieldDirProbe::SpilledBlob { expected_len }) => Ok(FieldOutcome::Spilled(expected_len)),
+            Some(crate::row::FieldDirProbe::Inline { fflags, val_off }) => {
+                Ok(FieldOutcome::Ready(row_ref.decode_inline_dir_hit(fflags, val_off)?.into_owned()))
+            }
+        }
+    })?
+    else {
         return Ok(None);
     };
-    let val = decode_single_field(&raw, field, |fid| {
-        Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned))
-    })?;
-    Ok(Some(val))
+    match outcome {
+        FieldOutcome::Absent => Ok(Some(None)),
+        FieldOutcome::Ready(v) => Ok(Some(Some(v))),
+        FieldOutcome::Spilled(expected_len) => {
+            let v = txn
+                .get_with(dbs.blobs, &blob_key(key, field), |raw| {
+                    crate::row::decode_spilled_blob_value(expected_len, raw)
+                })?
+                .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, format!("missing blob for field {field:?}")))?;
+            Ok(Some(Some(v)))
+        }
+    }
+}
+
+pub fn hydrate_planned_blobs_in_txn<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    key: EntityKey,
+    row: &mut PackedRow,
+    need_spilled_extra: bool,
+    planned_blobs: &[(FieldId, usize)],
+) -> Result<()> {
+    let total = usize::from(need_spilled_extra) + planned_blobs.len();
+    if total == 0 {
+        return Ok(());
+    }
+    if total == 1 {
+        if need_spilled_extra {
+            txn.get_with(dbs.blobs, &blob_key(key, EXTRA_BLOB_FIELD_ID), |raw| {
+                crate::row::decode_spilled_extra_blob_into(raw, &mut row.extra)
+            })?
+            .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "missing spilled ExtraFields blob"))?;
+        } else {
+            let (fid, expected_len) = planned_blobs[0];
+            let v = txn
+                .get_with(dbs.blobs, &blob_key(key, fid), |raw| {
+                    crate::row::decode_spilled_blob_value(expected_len, raw)
+                })?
+                .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, format!("missing blob for field {fid:?}")))?;
+            row.fields.insert(fid, v);
+        }
+        return Ok(());
+    }
+
+    // `EXTRA_BLOB_FIELD_ID = FieldId(0)` followed by strictly ascending `FieldDir` `FieldId`s
+    // forms a strictly sorted ascending sequence of 10-byte `[key_be(8B) || fid_be(2B)]` keys.
+    let mut keys: Vec<[u8; 10]> = Vec::with_capacity(total);
+    if need_spilled_extra {
+        keys.push(blob_key(key, EXTRA_BLOB_FIELD_ID));
+    }
+    for &(fid, _) in planned_blobs {
+        keys.push(blob_key(key, fid));
+    }
+    let extra_offset = usize::from(need_spilled_extra);
+    txn.get_many_with(dbs.blobs, &keys, |idx, opt_raw| -> Result<()> {
+        if need_spilled_extra && idx == 0 {
+            let raw =
+                opt_raw.ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "missing spilled ExtraFields blob"))?;
+            crate::row::decode_spilled_extra_blob_into(raw, &mut row.extra)?;
+        } else {
+            let (fid, expected_len) = planned_blobs[idx - extra_offset];
+            let raw = opt_raw
+                .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, format!("missing blob for field {fid:?}")))?;
+            let v = crate::row::decode_spilled_blob_value(expected_len, raw)?;
+            row.fields.insert(fid, v);
+        }
+        Ok(())
+    })
 }
 
 /// Decodes a `PackedRow` (resolving any spilled blobs) directly from primary storage.
 pub fn read_packed_row<R: KvRead>(txn: &R, dbs: &SystemDbs, key: EntityKey) -> Result<Option<PackedRow>> {
-    let Some(raw) = txn.get(dbs.entities, &key.to_ne_bytes())? else {
+    let Some((mut packed, need_extra, planned_blobs)) = txn.get_with(dbs.entities, &key.to_ne_bytes(), |raw| {
+        PackedRowRef::parse(raw)?.decode_inline_and_plan_blobs(true, true, |_| true)
+    })?
+    else {
         return Ok(None);
     };
-    let packed =
-        decode_row(&raw, |fid| Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned)))?;
+    hydrate_planned_blobs_in_txn(txn, dbs, key, &mut packed, need_extra, &planned_blobs)?;
     Ok(Some(packed))
 }
 
@@ -1140,12 +1306,13 @@ pub fn read_packed_row_projected<R: KvRead, P: Fn(FieldId) -> bool>(
     key: EntityKey,
     include: P,
 ) -> Result<Option<PackedRow>> {
-    let Some(raw) = txn.get(dbs.entities, &key.to_ne_bytes())? else {
+    let Some((mut packed, need_extra, planned_blobs)) = txn.get_with(dbs.entities, &key.to_ne_bytes(), |raw| {
+        PackedRowRef::parse(raw)?.decode_inline_and_plan_blobs(false, false, &include)
+    })?
+    else {
         return Ok(None);
     };
-    let packed = crate::row::decode_row_projected(&raw, include, |fid| {
-        Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned))
-    })?;
+    hydrate_planned_blobs_in_txn(txn, dbs, key, &mut packed, need_extra, &planned_blobs)?;
     Ok(Some(packed))
 }
 
@@ -1349,16 +1516,14 @@ pub fn read_raw_stored_row<R: KvRead>(
     dbs: &SystemDbs,
     key: EntityKey,
 ) -> Result<Option<StoredRow>> {
-    let Some(raw) = txn.get(dbs.entities, &key.to_ne_bytes())? else {
+    let Some(packed) = read_packed_row(txn, dbs, key)? else {
         return Ok(None);
     };
-    let packed =
-        decode_row(&raw, |fid| Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned)))?;
     let tdef = schema
         .type_by_id(packed.header.type_id)
         .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "row references unknown TypeId"))?;
 
-    let fields = crate::row::resolve_row_fields(tdef, &packed);
+    let fields = merge_row_fields(tdef, packed.fields, packed.extra, Ok)?;
 
     let trashed = packed.header.is_trashed();
     Ok(Some(StoredRow {
@@ -1383,11 +1548,9 @@ pub fn read_raw_dump_row<R: KvRead>(
     dbs: &SystemDbs,
     key: EntityKey,
 ) -> Result<Option<(StoredRow, BTreeMap<String, CanonicalValue>)>> {
-    let Some(raw) = txn.get(dbs.entities, &key.to_ne_bytes())? else {
+    let Some(packed) = read_packed_row(txn, dbs, key)? else {
         return Ok(None);
     };
-    let packed =
-        decode_row(&raw, |fid| Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned)))?;
     let tdef = schema
         .type_by_id(packed.header.type_id)
         .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "row references unknown TypeId"))?;
@@ -1417,19 +1580,23 @@ pub fn read_stored_row<R: KvRead>(
     dbs: &SystemDbs,
     key: EntityKey,
 ) -> Result<Option<StoredRow>> {
-    let Some(raw) = txn.get(dbs.entities, &key.to_ne_bytes())? else {
+    let Some(packed) = read_packed_row(txn, dbs, key)? else {
         return Ok(None);
     };
-    let packed =
-        decode_row(&raw, |fid| Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned)))?;
     let tdef = schema
         .type_by_id(packed.header.type_id)
         .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "row references unknown TypeId"))?;
 
+    let mut fields = merge_row_fields(tdef, packed.fields, packed.extra, Ok)?;
     let mut ref_cache: FxHashMap<u64, String> = FxHashMap::default();
-    let fields = merge_row_fields(tdef, packed.fields, packed.extra, |val| {
-        resolve_refs_to_strings(txn, dbs, val, &mut ref_cache)
-    })?;
+    let mut missing_refs: Vec<u64> = Vec::new();
+    for v in fields.values() {
+        collect_unresolved_refs(v, &ref_cache, &mut missing_refs);
+    }
+    prefetch_entity_ref_headers_in_txn(txn, dbs, &mut missing_refs, &mut ref_cache)?;
+    for v in fields.values_mut() {
+        apply_resolved_refs_in_place(v, &ref_cache)?;
+    }
 
     let trashed = packed.header.is_trashed();
     Ok(Some(StoredRow {
@@ -1445,34 +1612,99 @@ pub fn read_stored_row<R: KvRead>(
     }))
 }
 
-pub(super) fn resolve_refs_to_strings<R: KvRead>(
-    txn: &R,
-    dbs: &SystemDbs,
-    val: CanonicalValue,
-    cache: &mut FxHashMap<u64, String>,
-) -> Result<CanonicalValue> {
+fn collect_unresolved_refs(val: &CanonicalValue, cache: &FxHashMap<u64, String>, out: &mut Vec<u64>) {
     match val {
         CanonicalValue::EntityRef(k) => {
-            if let Some(ext) = cache.get(&k) {
-                return Ok(CanonicalValue::String(ext.clone()));
+            if !cache.contains_key(k) {
+                out.push(*k);
             }
-            let raw = txn
-                .get(dbs.entities, &k.to_ne_bytes())?
-                .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, format!("unresolvable EntityRef({k})")))?;
-            let ext = decode_row_header(&raw)?.0.ext_id;
-            cache.insert(k, ext.clone());
-            Ok(CanonicalValue::String(ext))
         }
-        CanonicalValue::DanglingRef(ext) => Ok(CanonicalValue::String(ext)),
         CanonicalValue::Array(items) => {
-            let mut out = Vec::with_capacity(items.len());
             for item in items {
-                out.push(resolve_refs_to_strings(txn, dbs, item, cache)?);
+                collect_unresolved_refs(item, cache, out);
             }
-            Ok(CanonicalValue::Array(out))
         }
-        other => Ok(other),
+        CanonicalValue::Object(entries) => {
+            for (_, v) in entries {
+                collect_unresolved_refs(v, cache, out);
+            }
+        }
+        _ => {}
     }
+}
+
+fn prefetch_entity_ref_headers_in_txn<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    missing: &mut Vec<u64>,
+    cache: &mut FxHashMap<u64, String>,
+) -> Result<()> {
+    if missing.is_empty() {
+        return Ok(());
+    }
+    missing.sort_unstable();
+    missing.dedup();
+    if missing.len() == 1 {
+        let k = missing[0];
+        let ext = txn
+            .get_with(dbs.entities, &k.to_ne_bytes(), |raw| -> Result<String> {
+                Ok(decode_row_header_ref(raw)?.0.ext_id.to_owned())
+            })?
+            .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, format!("unresolvable EntityRef({k})")))?;
+        cache.insert(k, ext);
+        return Ok(());
+    }
+    let ne_keys: Vec<[u8; 8]> = missing.iter().map(|k| k.to_ne_bytes()).collect();
+    txn.get_many_with(dbs.entities, &ne_keys, |idx, opt_raw| -> Result<()> {
+        let k = missing[idx];
+        let raw =
+            opt_raw.ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, format!("unresolvable EntityRef({k})")))?;
+        let (hdr, _) = decode_row_header_ref(raw)?;
+        cache.insert(k, hdr.ext_id.to_owned());
+        Ok(())
+    })
+}
+
+fn apply_resolved_refs_in_place(val: &mut CanonicalValue, cache: &FxHashMap<u64, String>) -> Result<()> {
+    match val {
+        CanonicalValue::EntityRef(k) => {
+            let ext = cache
+                .get(k)
+                .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, format!("unresolvable EntityRef({k})")))?;
+            *val = CanonicalValue::String(ext.clone());
+            Ok(())
+        }
+        CanonicalValue::DanglingRef(ext) => {
+            let owned = std::mem::take(ext);
+            *val = CanonicalValue::String(owned);
+            Ok(())
+        }
+        CanonicalValue::Array(items) => {
+            for item in items {
+                apply_resolved_refs_in_place(item, cache)?;
+            }
+            Ok(())
+        }
+        CanonicalValue::Object(entries) => {
+            for (_, v) in entries {
+                apply_resolved_refs_in_place(v, cache)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+pub(super) fn resolve_value_refs_in_txn<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    val: &mut CanonicalValue,
+    cache: &mut FxHashMap<u64, String>,
+) -> Result<()> {
+    let mut missing = Vec::new();
+    collect_unresolved_refs(val, cache, &mut missing);
+    prefetch_entity_ref_headers_in_txn(txn, dbs, &mut missing, cache)?;
+    apply_resolved_refs_in_place(val, cache)
 }
 
 pub(super) fn read_adj_edges<R: KvRead>(

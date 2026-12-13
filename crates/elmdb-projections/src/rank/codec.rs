@@ -119,17 +119,11 @@ pub(super) fn effective_weight(raw: f64, weighted: bool) -> f64 {
 }
 
 pub(super) fn load_meta<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<RankMeta> {
-    match txn.get(db, &[TAG_META])? {
-        Some(raw) => RankMeta::decode(&raw),
-        None => Ok(RankMeta::default()),
-    }
+    Ok(txn.get_with(db, &[TAG_META], RankMeta::decode)?.unwrap_or_default())
 }
 
 pub(super) fn load_node<R: KvRead>(txn: &R, db: SubDbHandle, key: EntityKey) -> Result<Option<RankNode>> {
-    match txn.get(db, &node_key(key))? {
-        Some(raw) => Ok(Some(RankNode::decode(&raw)?)),
-        None => Ok(None),
-    }
+    txn.get_with(db, &node_key(key), RankNode::decode)
 }
 
 pub(super) fn save_node<W: KvMut>(

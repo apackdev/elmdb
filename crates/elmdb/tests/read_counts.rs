@@ -2588,7 +2588,7 @@ fn stage_d1_single_partition_value_and_keyset_bounds_counts() {
             _ => fields.push(("tag".into(), CanonicalValue::String(format!("tag-{:04}", i % 150)))),
         }
         // `title` for ICU OrderIndex ("en"): 10 missing (0..10), 6 >260 B collation-cut ties (10..16), rest normal strings
-        if i >= 10 && i < 16 {
+        if (10..16).contains(&i) {
             let long_col = "alpha ".repeat(80);
             let suffix = (b'z' - (i - 10) as u8) as char;
             fields.push(("title".into(), CanonicalValue::String(format!("{long_col}{suffix}{i:04}"))));

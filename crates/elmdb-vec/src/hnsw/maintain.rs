@@ -147,10 +147,7 @@ pub fn set_entity_embeddings_in_txn<W: KvMut>(
     let mut meta = load_meta_or_init(txn, db, def)?;
     upsert_entity_chunks_with_meta(txn, dbs, def.id, db, entity, chunks, &mut meta)?;
     txn.put(db, &[TAG_META], &meta.encode())?;
-    Ok(BackpressureHint {
-        pending_count: meta.pending_count,
-        backpressure: meta.pending_count > PENDING_BACKPRESSURE_THRESHOLD,
-    })
+    Ok(BackpressureHint::from_pending(meta.pending_count))
 }
 
 /// Atomically stores exact F32 embedding chunk(s) for `entity` in `dbs.embeddings` and enqueues them
@@ -198,13 +195,7 @@ pub fn set_entity_embeddings_by_ext_id<S: KvStore, C: Clock>(
         let mut meta = load_meta_or_init(txn, db, def)?;
         upsert_entity_chunks_with_meta(txn, dbs, index_id, db, entity, chunks, &mut meta)?;
         txn.put(db, &[TAG_META], &meta.encode())?;
-        Ok((
-            index_id,
-            BackpressureHint {
-                pending_count: meta.pending_count,
-                backpressure: meta.pending_count > PENDING_BACKPRESSURE_THRESHOLD,
-            },
-        ))
+        Ok((index_id, BackpressureHint::from_pending(meta.pending_count)))
     })?;
     Ok((index_id, hint, mr))
 }

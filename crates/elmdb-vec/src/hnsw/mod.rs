@@ -74,6 +74,13 @@ pub struct BackpressureHint {
     pub backpressure: bool,
 }
 
+impl BackpressureHint {
+    #[inline]
+    pub const fn from_pending(pending_count: u64) -> Self {
+        Self { pending_count, backpressure: pending_count > PENDING_BACKPRESSURE_THRESHOLD }
+    }
+}
+
 /// Scored vector search hit (`score` is exact F32 cosine similarity in `[-1.0, 1.0]`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VectorHit {

@@ -807,4 +807,170 @@ mod stage1c2b_dump_tests {
             assert_eq!(bad_dv.to_canonical().unwrap_err().code, ErrorCode::ValidationFailed);
         }
     }
+
+    #[test]
+    fn hex_cleanup_guards_and_archived_field_partitions() {
+        // 1. `encode_hex`, `decode_hex`, and `hex_nibble` across 0..=9, a..=f, A..=F, and invalid boundaries:
+        let sample = [0x00, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xa0, 0x5f, 0xff];
+        let hex_lower = encode_hex(&sample);
+        assert_eq!(hex_lower, "000123456789abcdefa05fff");
+        assert_eq!(encode_hex(&[]), "");
+        assert_eq!(decode_hex("").unwrap(), Vec::<u8>::new());
+        assert_eq!(decode_hex(&hex_lower).unwrap(), sample);
+        assert_eq!(decode_hex(&hex_lower.to_ascii_uppercase()).unwrap(), sample);
+        assert_eq!(
+            decode_hex("0A1B2C3D4E5F6a7b8c9d").unwrap(),
+            vec![0x0a, 0x1b, 0x2c, 0x3d, 0x4e, 0x5f, 0x6a, 0x7b, 0x8c, 0x9d]
+        );
+        for invalid in ["a", "abc", "0/", "0:", "0@", "0G", "0`", "0g", "/0", ":0", "@0", "G0", "`0", "g0"] {
+            assert_eq!(
+                decode_hex(invalid).unwrap_err().code,
+                ErrorCode::ValidationFailed,
+                "expected ValidationFailed for {invalid:?}"
+            );
+        }
+
+        // 2. `FileCleanupGuard` & `DirCleanupGuard` armed drop vs `disarm()`:
+        let dir = tempfile::tempdir().unwrap();
+        let f_armed = dir.path().join("armed.tmp");
+        fs::write(&f_armed, b"x").unwrap();
+        drop(FileCleanupGuard(Some(f_armed.clone())));
+        assert!(!f_armed.exists(), "armed FileCleanupGuard must unlink file on drop");
+
+        let f_disarmed = dir.path().join("disarmed.tmp");
+        fs::write(&f_disarmed, b"x").unwrap();
+        {
+            let mut g = FileCleanupGuard(Some(f_disarmed.clone()));
+            g.disarm();
+        }
+        assert!(f_disarmed.exists(), "disarmed FileCleanupGuard must preserve file");
+
+        let d_armed = dir.path().join("dir_armed");
+        fs::create_dir_all(d_armed.join("sub")).unwrap();
+        drop(DirCleanupGuard(Some(d_armed.clone())));
+        assert!(!d_armed.exists(), "armed DirCleanupGuard must remove directory on drop");
+
+        let d_disarmed = dir.path().join("dir_disarmed");
+        fs::create_dir_all(d_disarmed.join("sub")).unwrap();
+        {
+            let mut g = DirCleanupGuard(Some(d_disarmed.clone()));
+            g.disarm();
+        }
+        assert!(d_disarmed.exists(), "disarmed DirCleanupGuard must preserve directory");
+
+        // 3. `retiredArchivedFields` (`fd.archived && fd.name.starts_with("__archived_")`) vs
+        //    `archivedTypeFields` (`td.archived && fd.archived`):
+        let db_dir = dir.path().join("db");
+        let dump_path = dir.path().join("partition.json");
+        let loaded_dir = dir.path().join("loaded");
+        let req_str = || FieldDefinition { kind: FieldSpec::String, optional: false, nullable: false };
+        let opt_str = || FieldDefinition { kind: FieldSpec::String, optional: true, nullable: true };
+        let opt_int = || FieldDefinition { kind: FieldSpec::Integer, optional: true, nullable: true };
+
+        let db = Database::open(&db_dir, OpenOptions::default()).unwrap();
+        // Step A: Declare `Note` (title, removed_note_field, morphed: Int) and `RetiredDoc` (kept_on_retire, dropped_before_retire).
+        db.set_schema(&Schema {
+            dollar_schema: None,
+            types: BTreeMap::from([
+                (
+                    "Note".into(),
+                    TypeDefinition {
+                        fields: BTreeMap::from([
+                            ("title".into(), req_str()),
+                            ("removed_note_field".into(), opt_str()),
+                            ("morphed".into(), opt_int()),
+                        ]),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "RetiredDoc".into(),
+                    TypeDefinition {
+                        fields: BTreeMap::from([
+                            ("kept_on_retire".into(), req_str()),
+                            ("dropped_before_retire".into(), opt_str()),
+                        ]),
+                        ..Default::default()
+                    },
+                ),
+            ]),
+            relations: BTreeMap::new(),
+        })
+        .unwrap();
+        db.execute_batch(&[
+            WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some("n1".into()),
+                fields: vec![
+                    ("title".into(), CanonicalValue::String("hello".into())),
+                    ("removed_note_field".into(), CanonicalValue::String("gone".into())),
+                    ("morphed".into(), CanonicalValue::Int(7)),
+                ],
+            },
+            WireOp::Create {
+                type_name: "RetiredDoc".into(),
+                external_id: Some("r1".into()),
+                fields: vec![
+                    ("kept_on_retire".into(), CanonicalValue::String("stay".into())),
+                    ("dropped_before_retire".into(), CanonicalValue::String("drop_first".into())),
+                ],
+            },
+        ])
+        .unwrap();
+
+        // Step B: Drop `removed_note_field` AND `morphed` on `Note`, and drop `dropped_before_retire` while `RetiredDoc` is still active.
+        db.set_schema(&Schema {
+            dollar_schema: None,
+            types: BTreeMap::from([
+                (
+                    "Note".into(),
+                    TypeDefinition { fields: BTreeMap::from([("title".into(), req_str())]), ..Default::default() },
+                ),
+                (
+                    "RetiredDoc".into(),
+                    TypeDefinition {
+                        fields: BTreeMap::from([("kept_on_retire".into(), req_str())]),
+                        ..Default::default()
+                    },
+                ),
+            ]),
+            relations: BTreeMap::new(),
+        })
+        .unwrap();
+
+        // Step C: Re-introduce `Note.morphed` with a new kind (`String`, retiring the archived `Integer` slot as
+        // `__archived_<id>_morphed`), and archive `RetiredDoc` completely (leaving `kept_on_retire` with
+        // `td.archived == true, fd.archived == false` and `dropped_before_retire` with `td.archived == true, fd.archived == true`).
+        db.set_schema(&Schema {
+            dollar_schema: None,
+            types: BTreeMap::from([(
+                "Note".into(),
+                TypeDefinition {
+                    fields: BTreeMap::from([("title".into(), req_str()), ("morphed".into(), opt_str())]),
+                    ..Default::default()
+                },
+            )]),
+            relations: BTreeMap::new(),
+        })
+        .unwrap();
+
+        dump(&db, &dump_path).unwrap();
+        db.close().unwrap();
+
+        let raw: serde_json::Value = serde_json::from_slice(&fs::read(&dump_path).unwrap()).unwrap();
+        let retired = raw["retiredArchivedFields"].as_object().expect("retiredArchivedFields object");
+        assert_eq!(retired.keys().collect::<Vec<_>>(), vec!["Note"]);
+        let note_retired = retired["Note"].as_object().unwrap();
+        assert_eq!(note_retired.len(), 1);
+        assert!(note_retired.keys().all(|k| k.starts_with("__archived_") && k.ends_with("_morphed")));
+
+        let arch_tf = raw["archivedTypeFields"].as_object().expect("archivedTypeFields object");
+        assert_eq!(arch_tf.keys().collect::<Vec<_>>(), vec!["RetiredDoc"]);
+        assert_eq!(arch_tf["RetiredDoc"], serde_json::json!(["dropped_before_retire"]));
+
+        load(&dump_path, &loaded_dir).unwrap();
+        let loaded = Database::open(&loaded_dir, OpenOptions::default()).unwrap();
+        assert!(loaded.check(None).unwrap().clean);
+        loaded.close().unwrap();
+    }
 }

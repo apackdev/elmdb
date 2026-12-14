@@ -1786,16 +1786,39 @@ fn hnsw_comprehensive_mutant_killers() {
     })
     .unwrap();
 
-    // Backpressure threshold exact boundary (maintain.rs:105, 233): `>` vs `>=` / `<` / `==`!
+    // Backpressure threshold exact boundaries (`<`, `==`, `>`) across `BackpressureHint::from_pending`,
+    // `set_entity_embeddings_in_txn`, and `set_entity_embeddings_by_ext_id`:
+    assert!(!BackpressureHint::from_pending(PENDING_BACKPRESSURE_THRESHOLD - 1).backpressure);
+    assert!(!BackpressureHint::from_pending(PENDING_BACKPRESSURE_THRESHOLD).backpressure);
+    assert!(BackpressureHint::from_pending(PENDING_BACKPRESSURE_THRESHOLD + 1).backpressure);
+
     eng.run_maintenance_write(|txn, sc, dbs| {
         let d = sc.index_by_id(doc_idx.id).unwrap();
         let db = txn.open_subdb(&d.tree_name(), DbFlags::DEFAULT)?;
         let mut m = load_meta_or_init(txn, db, d)?;
-        m.pending_count = PENDING_BACKPRESSURE_THRESHOLD - 1;
+        m.pending_count = PENDING_BACKPRESSURE_THRESHOLD - 2;
         txn.put(db, &[TAG_META], &m.encode())?;
-        let h_eq = set_entity_embeddings_in_txn(txn, dbs, d, db, ek2, &[vec![0.0, 1.0, 0.0, 0.0]])?;
+        let h_lt = set_entity_embeddings_in_txn(txn, dbs, d, db, ek2, &[vec![0.0, 1.0, 0.0, 0.0]])?;
+        assert_eq!(h_lt.pending_count, PENDING_BACKPRESSURE_THRESHOLD - 1);
+        assert!(!h_lt.backpressure, "pending_count < THRESHOLD must NOT set backpressure");
+
+        // Re-embedding `ek2` with 2 chunks increments `pending_count` by 1 (`THRESHOLD - 1 -> THRESHOLD`).
+        let h_eq =
+            set_entity_embeddings_in_txn(txn, dbs, d, db, ek2, &[vec![0.0, 1.0, 0.0, 0.0], vec![1.0, 0.0, 0.0, 0.0]])?;
         assert_eq!(h_eq.pending_count, PENDING_BACKPRESSURE_THRESHOLD);
         assert!(!h_eq.backpressure, "pending_count == THRESHOLD must NOT set backpressure");
+
+        // Re-embedding `ek2` with 3 chunks increments `pending_count` to `THRESHOLD + 1`.
+        let h_gt = set_entity_embeddings_in_txn(
+            txn,
+            dbs,
+            d,
+            db,
+            ek2,
+            &[vec![0.0, 1.0, 0.0, 0.0], vec![1.0, 0.0, 0.0, 0.0], vec![0.0, 0.0, 1.0, 0.0]],
+        )?;
+        assert_eq!(h_gt.pending_count, PENDING_BACKPRESSURE_THRESHOLD + 1);
+        assert!(h_gt.backpressure, "pending_count > THRESHOLD must set backpressure");
         Ok(())
     })
     .unwrap();

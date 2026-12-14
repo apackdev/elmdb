@@ -1032,28 +1032,34 @@ pub fn f32_to_f16(val: f32) -> u16 {
 
     if exp == 0xFF {
         if mant == 0 {
+            // mutant-skip: replace \| with \^ in f32_to_f16
+            // `sign` occupies bit 15 (`0x8000`) while `0x7C00` occupies bits `10..=14`; disjoint bitfields make `|` and `^` identical.
             return sign | 0x7C00;
         }
-        return sign | 0x7E00 | ((mant >> 13) as u16).max(1);
+        let qnan = 0x7E00 | ((mant >> 13) as u16).max(1);
+        // mutant-skip: replace \| with \^ in f32_to_f16 (as above)
+        return sign | qnan;
     }
 
     let unbiased = exp - 127;
     if unbiased > 15 {
+        // mutant-skip: replace \| with \^ in f32_to_f16 (as above)
         return sign | 0x7C00; // overflow -> +/- Inf
     }
     if unbiased < -25 {
         return sign; // strictly below half of smallest subnormal (2^-25) -> +/- 0
     }
-    if unbiased < -14 {
-        // Subnormal f16 (includes -25 where mant != 0 rounds up to 0x0001!)
+    if unbiased <= -15 {
+        // Subnormal f16 (`-25 <= unbiased <= -15` -> `1 <= shift <= 11` -> `14 <= rshift <= 24`).
         let shift = (-14 - unbiased) as u32;
+        // mutant-skip: replace \| with \^ in f32_to_f16 (as above)
         let full_mant = mant | 0x0080_0000;
         let rshift = shift + 13;
-        let half_mant = if rshift >= 32 { 0 } else { full_mant >> rshift };
-        let round_bit = if rshift > 32 { 0 } else { (full_mant >> (rshift - 1)) & 1 };
-        let sticky_mask = if rshift > 32 { u32::MAX } else { (1u32 << (rshift - 1)) - 1 };
-        let sticky = (full_mant & sticky_mask) != 0;
+        let half_mant = full_mant >> rshift;
+        let round_bit = (full_mant >> (rshift - 1)) & 1;
+        let sticky = (full_mant & ((1u32 << (rshift - 1)) - 1)) != 0;
         let rounded = half_mant + u32::from(round_bit != 0 && (sticky || (half_mant & 1) != 0));
+        // mutant-skip: replace \| with \^ in f32_to_f16 (as above)
         return sign | (rounded as u16);
     }
 
@@ -1061,7 +1067,10 @@ pub fn f32_to_f16(val: f32) -> u16 {
     let half_mant = mant >> 13;
     let round_bit = (mant >> 12) & 1;
     let sticky = (mant & 0x0FFF) != 0;
-    let rounded = (h_exp | half_mant) + u32::from(round_bit != 0 && (sticky || (half_mant & 1) != 0));
+    // mutant-skip: replace \| with \^ in f32_to_f16 (as above)
+    let base = h_exp | half_mant;
+    let rounded = base + u32::from(round_bit != 0 && (sticky || (half_mant & 1) != 0));
+    // mutant-skip: replace \| with \^ in f32_to_f16 (as above)
     sign | (rounded as u16)
 }
 
@@ -1079,15 +1088,21 @@ pub fn f16_to_f32(h: u16) -> f32 {
         let shift = mant.leading_zeros() - 21;
         let m = (mant << shift) & 0x03FF;
         let f_exp = ((113 - (shift as i32)) as u32) << 23;
+        // mutant-skip: replace \| with \^ in f16_to_f32
+        // `sign` (bit 31), `f_exp` (bits `23..=30`), and `m << 13` (bits `13..=22`) are pairwise disjoint; `|` and `^` are identical.
         return f32::from_bits(sign | f_exp | (m << 13));
     }
     if exp == 0x1F {
         if mant == 0 {
+            // mutant-skip: replace \| with \^ in f16_to_f32 (as above)
             return f32::from_bits(sign | 0x7F80_0000);
         }
-        return f32::from_bits(sign | 0x7FC0_0000 | (mant << 13));
+        let qnan = 0x7FC0_0000 | (mant << 13);
+        // mutant-skip: replace \| with \^ in f16_to_f32 (as above)
+        return f32::from_bits(sign | qnan);
     }
     let f_exp = (exp + 112) << 23;
+    // mutant-skip: replace \| with \^ in f16_to_f32 (as above)
     f32::from_bits(sign | f_exp | (mant << 13))
 }
 
@@ -1444,6 +1459,11 @@ mod tests {
             let val = f16_to_f32(bits);
             if exp == 0x1F && mant != 0 {
                 assert!(val.is_nan(), "expected NaN for 0x{bits:04X}, got {val}");
+                assert_eq!(
+                    val.to_bits(),
+                    (((bits as u32) & 0x8000) << 16) | 0x7FC0_0000 | ((mant as u32) << 13),
+                    "exact quiet-NaN payload mismatch for 0x{bits:04X}"
+                );
                 continue;
             }
             if exp == 0x1F {
@@ -1479,5 +1499,31 @@ mod tests {
                 );
             }
         }
+
+        // 3. Exact IEEE-754 round-to-nearest-even boundaries for `f32_to_f16` (subnormal, carry, normal, overflow, NaN):
+        let half_min_sub = 2.0f32.powi(-25);
+        assert_eq!(f32_to_f16(half_min_sub), 0x0000);
+        assert_eq!(f32_to_f16(-half_min_sub), 0x8000);
+        assert_eq!(f32_to_f16(f32::from_bits(half_min_sub.to_bits() - 1)), 0x0000);
+        assert_eq!(f32_to_f16(f32::from_bits(half_min_sub.to_bits() + 1)), 0x0001);
+        assert_eq!(f32_to_f16(1.5 * 2.0f32.powi(-24)), 0x0002);
+        assert_eq!(f32_to_f16(-1.5 * 2.0f32.powi(-24)), 0x8002);
+        assert_eq!(f32_to_f16(2.5 * 2.0f32.powi(-24)), 0x0002);
+        assert_eq!(f32_to_f16(f32::from_bits((2.5 * 2.0f32.powi(-24)).to_bits() + 1)), 0x0003);
+        assert_eq!(f32_to_f16(2.0f32.powi(-14) - 2.0f32.powi(-25)), 0x0400);
+        assert_eq!(f32_to_f16(2.0f32.powi(-14) - 2.0f32.powi(-24)), 0x03FF);
+        assert_eq!(f32_to_f16(1.0 + 2.0f32.powi(-11)), 0x3C00);
+        assert_eq!(f32_to_f16(1.0 + 2.0f32.powi(-11) + 2.0f32.powi(-23)), 0x3C01);
+        assert_eq!(f32_to_f16(1.0 + 3.0 * 2.0f32.powi(-11)), 0x3C02);
+        assert_eq!(f32_to_f16(65504.0 + 15.992_187_5), 0x7BFF);
+        assert_eq!(f32_to_f16(65504.0 + 16.0), 0x7C00);
+        assert_eq!(f32_to_f16(-(65504.0 + 16.0)), 0xFC00);
+        assert_eq!(f32_to_f16(65536.0), 0x7C00);
+        assert_eq!(f32_to_f16(-65536.0), 0xFC00);
+        assert_eq!(f32_to_f16(100_000.0), 0x7C00);
+        assert_eq!(f32_to_f16(f32::NAN), 0x7E00);
+        assert_eq!(f32_to_f16(f32::from_bits(0xFFC0_2000)), 0xFE01);
+        assert_eq!(f32_to_f16(f32::from_bits(0x7F80_0001)), 0x7E01);
+        assert_eq!(f32_to_f16(f32::from_bits(0xFF80_4000)), 0xFE02);
     }
 }

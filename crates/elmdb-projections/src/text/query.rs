@@ -528,6 +528,8 @@ impl BmwTermCursor {
         if let Some(cb) = self.cur_block {
             match cb.bucket.cmp(&target_bucket) {
                 Ordering::Equal => {
+                    // mutant-skip: replace \| with \^ in BmwTermCursor::block_end_covering
+                    // `cb.bucket << BLOCK_SHIFT` occupies bits `7..=63` and `cb.max_off < 128` occupies bits `0..=6`; `|` and `^` are identical.
                     let end_in_block = (cb.bucket << BLOCK_SHIFT) | (cb.max_off as u64);
                     if end_in_block >= target.0 {
                         return Ok(end_in_block);
@@ -542,6 +544,7 @@ impl BmwTermCursor {
             return Ok(u64::MAX);
         };
         if b.bucket == target_bucket {
+            // mutant-skip: replace \| with \^ in BmwTermCursor::block_end_covering (as above)
             let end_in_block = (b.bucket << BLOCK_SHIFT) | (b.max_off as u64);
             if end_in_block >= target.0 {
                 Ok(end_in_block)
@@ -571,6 +574,8 @@ impl BmwTermCursor {
         if let Some(cb) = self.cur_block
             && cb.bucket == target_bucket
         {
+            // mutant-skip: replace \| with \^ in BmwTermCursor::advance_to
+            // `bucket << BLOCK_SHIFT` occupies bits `7..=63` and `max_off` / `p.offset < 128` occupies bits `0..=6`; `|` and `^` are identical.
             let end_in_block = (cb.bucket << BLOCK_SHIFT) | (cb.max_off as u64);
             if end_in_block >= target.0 {
                 let target_off = (target.0 & ((1u64 << BLOCK_SHIFT) - 1)) as u8;
@@ -578,6 +583,7 @@ impl BmwTermCursor {
                 self.post_idx = idx;
                 if self.post_idx < self.decoded.len() {
                     let p = self.decoded[self.post_idx];
+                    // mutant-skip: replace \| with \^ in BmwTermCursor::advance_to (as above)
                     self.cur_doc = Some(EntityKey((cb.bucket << BLOCK_SHIFT) | (p.offset as u64)));
                     self.cur_posting = Some(p);
                     return Ok(());
@@ -636,6 +642,7 @@ impl BmwTermCursor {
                     return Err(ElmdbError::new(ErrorCode::Corrupted, "posting block bucket out of u64 key range"));
                 }
                 let (max_tf, min_len, max_off, _) = PostingBlock::decode_header(v)?;
+                // mutant-skip: replace \| with \^ in BmwTermCursor::advance_to (as above)
                 if bucket == target_bucket && ((bucket << BLOCK_SHIFT) | (max_off as u64)) < target.0 {
                     extra_pruned += 1;
                     return Ok(std::ops::ControlFlow::Continue(()));
@@ -650,6 +657,7 @@ impl BmwTermCursor {
                 if pidx < self.decoded.len() {
                     let p = self.decoded[pidx];
                     next_block = Some(BlockMeta { bucket, max_tf, min_len, max_off });
+                    // mutant-skip: replace \| with \^ in BmwTermCursor::advance_to (as above)
                     next_doc = Some(EntityKey((bucket << BLOCK_SHIFT) | (p.offset as u64)));
                     next_posting = Some(p);
                     next_post_idx = pidx;

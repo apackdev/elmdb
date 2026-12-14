@@ -266,6 +266,8 @@ pub const MAX_JS_SAFE_SEQ_U64: u64 = (1u64 << 53) - 1;
 #[inline]
 #[must_use]
 pub const fn seq_to_u64(seq: Seq) -> u64 {
+    // mutant-skip: replace \| with \^ in seq_to_u64
+    // `epoch << 32` occupies bits `32..=63` and `place` (`u32`) occupies bits `0..=31`; disjoint halves make `|` and `^` identical.
     ((seq.epoch() as u64) << 32) | (seq.place() as u64)
 }
 

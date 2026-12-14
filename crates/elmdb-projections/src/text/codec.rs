@@ -612,6 +612,8 @@ impl StoredDoc {
 
 pub(super) fn write_varint(mut v: u64, out: &mut Vec<u8>) {
     while v >= 0x80 {
+        // mutant-skip: replace \| with \^ in write_varint
+        // `(v as u8) & 0x7F` occupies bits `0..=6` and `0x80` occupies bit `7`; disjoint bitfields make `|` and `^` identical.
         out.push(((v as u8) & 0x7F) | 0x80);
         v >>= 7;
     }

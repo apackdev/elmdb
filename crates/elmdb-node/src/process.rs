@@ -193,6 +193,8 @@ fn acquire_claim() -> io::Result<Claim> {
     for _ in 0..8 {
         let file = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&path)?;
         // SAFETY: `file.as_raw_fd()` is a live open file descriptor owned by `file`.
+        // mutant-skip: replace \| with \^ in acquire_claim
+        // `LOCK_EX` and `LOCK_NB` are distinct single-bit flock flags; `|` and `^` join them identically.
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if rc != 0 {
             let err = io::Error::last_os_error();

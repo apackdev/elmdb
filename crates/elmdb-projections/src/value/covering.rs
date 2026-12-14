@@ -11,6 +11,8 @@ pub(super) const COVERING_FLAG_HAS_DEFERRED: u8 = 0x02;
 pub(super) const COVERING_FLAG_HAS_EXTRA: u8 = 0x04;
 pub(super) const COVERING_FLAG_PREVIEW_TRIMMED: u8 = 0x08;
 pub(super) const COVERING_FLAGS_KNOWN: u8 =
+    // mutant-skip: replace \| with \^
+    // `COVERING_FLAG_*` are distinct powers of two (`0x01`, `0x02`, `0x04`, `0x08`); `|` and `^` are identical.
     COVERING_FLAG_V1 | COVERING_FLAG_HAS_DEFERRED | COVERING_FLAG_HAS_EXTRA | COVERING_FLAG_PREVIEW_TRIMMED;
 
 pub(super) const COV_FIELD_ABSENT: u8 = 0x00;

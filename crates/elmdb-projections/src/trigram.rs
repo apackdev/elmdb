@@ -444,6 +444,8 @@ pub fn intersect_trigrams_budgeted<R: KvRead>(
         budget.charge((bm.len() as usize).saturating_mul(8))?;
         let base = block << 16;
         for off in bm.iter() {
+            // mutant-skip: replace \| with \^ in intersect_trigrams_budgeted
+            // `base = block << 16` occupies bits `16..=63` and `off` (`u16`) occupies bits `0..=15`; `|` and `^` are identical.
             out.push(EntityKey(base | (off as u64)));
         }
     }

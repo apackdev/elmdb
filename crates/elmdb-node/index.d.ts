@@ -22,13 +22,13 @@ export type { Schema, SchemaChange, OpenReport, BatchResult, CheckReport, IndexS
  */
 export declare const __napiBindingTarget: 'native' | 'wasm32-wasi' | 'wasm32-wasip1'
 
-/** Handle to an open elmdb v2 database directory. */
+/** Handle to an open elmdb v3 database directory. */
 export declare class Database {
-  /** Opens an existing elmdb v2 database or creates a new one in `dir`. */
+  /** Opens an existing elmdb v3 database or creates a new one in `dir`. */
   static open(dir: string, options?: OpenOptions | undefined | null): Database
-  /** Opens an elmdb v2 database asynchronously on Node's worker pool. */
+  /** Opens an elmdb v3 database asynchronously on Node's worker pool. */
   static openAsync(dir: string, options?: OpenOptions | undefined | null): Promise<Database>
-  /** Loads a portable v2 JSON dump file into a brand-new database directory. */
+  /** Loads a portable JSON dump file into a brand-new database directory. */
   static load(dumpFile: string, targetDir: string): DumpReport
   get path(): string
   get readOnly(): boolean
@@ -48,7 +48,7 @@ export declare class Database {
    */
   read(callback: () => unknown): unknown
   /**
-   * Executes a strictly-synchronous callback inside a write transaction (or native LMDB savepoint when nested).
+   * Executes a strictly-synchronous callback inside a write transaction (or native savepoint when nested).
    *
    * - Reads (`get`, `getEdges`, `query`, `getCounter`) and writes (`executeWireBatch`, `nextCounter`, `setCounter`)
    *   see all uncommitted outer and inner writes immediately (RYOW).
@@ -86,7 +86,7 @@ export declare class Database {
   /**
    * Registers a synchronous same-thread JS `beforeCommit` hook.
    *
-   * The callback receives `{ entities, edges }` inside a native LMDB nested savepoint:
+   * The callback receives `{ entities, edges }` inside a native nested savepoint:
    * - Full read-your-own-writes (`get`, `getField`, `getEdges`, `query`, `getCounter`, `nextCounter`, `setCounter`,
    *   `executeWireBatch`, and nested `transact`) are available directly inside the hook.
    * - Throwing an error aborts the commit cleanly with `HOOK_ABORTED`.

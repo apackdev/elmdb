@@ -11,6 +11,12 @@ pub const NUMERIC_INDEX_KEY_LEN: usize = 10;
 /// Maximum nesting depth allowed when decoding values from untrusted wire frames.
 pub const MAX_VALUE_DEPTH: usize = 64;
 
+/// Minimum ECMA-262 `Date` millisecond timestamp (`-8,640,000,000,000,000`).
+pub const MIN_TIMESTAMP_MS: i64 = -8_640_000_000_000_000;
+
+/// Maximum ECMA-262 `Date` millisecond timestamp (`+8,640,000,000,000,000`).
+pub const MAX_TIMESTAMP_MS: i64 = 8_640_000_000_000_000;
+
 /// Discriminant tags for canonical binary value encoding (shared by wire & `PackedRow`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -84,8 +90,13 @@ impl CanonicalValue {
         Ok(Self::Float(if v == 0.0 { 0.0 } else { v }))
     }
 
-    /// Constructs a canonical `Object`, sorting keys and rejecting duplicates.
+    /// Constructs a canonical `Object`, sorting keys and rejecting duplicates and `"__proto__"`.
     pub fn object(mut entries: Vec<(String, CanonicalValue)>) -> Result<Self> {
+        for (k, _) in &entries {
+            if k == "__proto__" {
+                return Err(ElmdbError::new(ErrorCode::ValidationFailed, "reserved key '__proto__' is not permitted"));
+            }
+        }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         for pair in entries.windows(2) {
             if let [a, b] = pair
@@ -144,8 +155,14 @@ impl CanonicalValue {
             Self::Float(f) if !f.is_finite() => {
                 Err(ElmdbError::new(ErrorCode::ValidationFailed, "non-finite float is not permitted"))
             }
-            Self::Timestamp { ns, .. } if *ns >= 1_000_000_000 => {
-                Err(ElmdbError::new(ErrorCode::ValidationFailed, "timestamp ns must be < 1e9"))
+            Self::Timestamp { ms, ns } => {
+                if !(MIN_TIMESTAMP_MS..=MAX_TIMESTAMP_MS).contains(ms) {
+                    return Err(ElmdbError::new(ErrorCode::ValidationFailed, "timestamp ms outside ECMA Date range"));
+                }
+                if *ns >= 1_000_000_000 {
+                    return Err(ElmdbError::new(ErrorCode::ValidationFailed, "timestamp ns must be < 1e9"));
+                }
+                Ok(())
             }
             Self::Array(items) => {
                 for item in items {
@@ -704,15 +721,19 @@ fn decode_inner(r: &mut Reader<'_>, depth: usize) -> Result<CanonicalValue> {
         ValueTag::BoolTrue => Ok(CanonicalValue::Bool(true)),
         ValueTag::Int => Ok(CanonicalValue::Int(r.read_i64()?)),
         ValueTag::Float => {
-            let f = f64::from_bits(r.read_u64()?);
-            if !f.is_finite() {
-                return Err(ElmdbError::new(ErrorCode::InvalidWireFrame, "non-finite float"));
+            let bits = r.read_u64()?;
+            let f = f64::from_bits(bits);
+            if !f.is_finite() || bits == (-0.0_f64).to_bits() {
+                return Err(ElmdbError::new(ErrorCode::InvalidWireFrame, "non-canonical or non-finite float"));
             }
-            Ok(CanonicalValue::Float(if f == 0.0 { 0.0 } else { f }))
+            Ok(CanonicalValue::Float(f))
         }
         ValueTag::Timestamp => {
             let ms = r.read_i64()?;
             let ns = r.read_u32()?;
+            if !(MIN_TIMESTAMP_MS..=MAX_TIMESTAMP_MS).contains(&ms) {
+                return Err(ElmdbError::new(ErrorCode::InvalidWireFrame, "timestamp ms outside ECMA Date range"));
+            }
             if ns >= 1_000_000_000 {
                 return Err(ElmdbError::new(ErrorCode::InvalidWireFrame, "timestamp ns >= 1e9"));
             }
@@ -753,6 +774,12 @@ fn decode_inner(r: &mut Reader<'_>, depth: usize) -> Result<CanonicalValue> {
             let mut entries: Vec<(String, CanonicalValue)> = Vec::with_capacity(count.min(256));
             for _ in 0..count {
                 let k = sub.read_str()?.to_owned();
+                if k == "__proto__" {
+                    return Err(ElmdbError::new(
+                        ErrorCode::InvalidWireFrame,
+                        "reserved key '__proto__' is not permitted",
+                    ));
+                }
                 if let Some((prev, _)) = entries.last()
                     && prev.as_str() >= k.as_str()
                 {
@@ -781,15 +808,19 @@ pub fn decode_value_ref(buf: &[u8]) -> Result<(ValueRef<'_>, usize)> {
         ValueTag::BoolTrue => ValueRef::Bool(true),
         ValueTag::Int => ValueRef::Int(r.read_i64()?),
         ValueTag::Float => {
-            let f = f64::from_bits(r.read_u64()?);
-            if !f.is_finite() {
-                return Err(ElmdbError::new(ErrorCode::InvalidWireFrame, "non-finite float"));
+            let bits = r.read_u64()?;
+            let f = f64::from_bits(bits);
+            if !f.is_finite() || bits == (-0.0_f64).to_bits() {
+                return Err(ElmdbError::new(ErrorCode::InvalidWireFrame, "non-canonical or non-finite float"));
             }
-            ValueRef::Float(if f == 0.0 { 0.0 } else { f })
+            ValueRef::Float(f)
         }
         ValueTag::Timestamp => {
             let ms = r.read_i64()?;
             let ns = r.read_u32()?;
+            if !(MIN_TIMESTAMP_MS..=MAX_TIMESTAMP_MS).contains(&ms) {
+                return Err(ElmdbError::new(ErrorCode::InvalidWireFrame, "timestamp ms outside ECMA Date range"));
+            }
             if ns >= 1_000_000_000 {
                 return Err(ElmdbError::new(ErrorCode::InvalidWireFrame, "timestamp ns >= 1e9"));
             }
@@ -1138,5 +1169,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn stage_e_ecma_timestamp_bounds_and_proto_object_rejection() {
+        // 1. CanonicalValue::object rejects "__proto__"
+        assert_eq!(
+            CanonicalValue::object(vec![("__proto__".into(), CanonicalValue::Int(1))]).unwrap_err().code,
+            ErrorCode::ValidationFailed
+        );
+
+        // 2. decode_value rejects "__proto__" inside ValueTag::Object
+        let mut raw_proto_obj = Vec::new();
+        raw_proto_obj.push(ValueTag::Object as u8);
+        raw_proto_obj.extend_from_slice(&(4u32 + 4 + 9 + 1).to_le_bytes()); // byte_len = 18
+        raw_proto_obj.extend_from_slice(&1u32.to_le_bytes()); // count = 1
+        raw_proto_obj.extend_from_slice(&9u32.to_le_bytes()); // "__proto__".len()
+        raw_proto_obj.extend_from_slice(b"__proto__");
+        raw_proto_obj.push(ValueTag::BoolTrue as u8);
+        assert_eq!(decode_value(&raw_proto_obj).unwrap_err().code, ErrorCode::InvalidWireFrame);
+
+        // 3. Exact ECMA Date bounds (±8_640_000_000_000_000 ms) pass; ±1 outside fails across validate & decode
+        for ok_ms in [-8_640_000_000_000_000_i64, 8_640_000_000_000_000_i64] {
+            let v = CanonicalValue::Timestamp { ms: ok_ms, ns: 999_999_999 };
+            v.validate_canonical().unwrap();
+            let mut b = Vec::new();
+            encode_value(&v, &mut b);
+            assert_eq!(decode_value(&b).unwrap().0, v);
+            assert!(matches!(decode_value_ref(&b).unwrap().0, ValueRef::Timestamp { ms, .. } if ms == ok_ms));
+        }
+        for bad_ms in [-8_640_000_000_000_001_i64, 8_640_000_000_000_001_i64, i64::MIN, i64::MAX] {
+            let bad = CanonicalValue::Timestamp { ms: bad_ms, ns: 0 };
+            assert_eq!(bad.validate_canonical().unwrap_err().code, ErrorCode::ValidationFailed);
+            let mut b = Vec::new();
+            encode_value(&bad, &mut b);
+            assert_eq!(decode_value(&b).unwrap_err().code, ErrorCode::InvalidWireFrame);
+            assert_eq!(decode_value_ref(&b).unwrap_err().code, ErrorCode::InvalidWireFrame);
+        }
+
+        // 4. Negative-zero float wire bytes (`-0.0`, sign bit set) are rejected as non-canonical (matches JS `decodeWireValue`).
+        let neg_zero_wire = [ValueTag::Float as u8, 0, 0, 0, 0, 0, 0, 0, 0x80];
+        assert_eq!(decode_value(&neg_zero_wire).unwrap_err().code, ErrorCode::InvalidWireFrame);
+        assert_eq!(decode_value_ref(&neg_zero_wire).unwrap_err().code, ErrorCode::InvalidWireFrame);
     }
 }

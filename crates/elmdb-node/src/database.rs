@@ -6,7 +6,7 @@ use crate::options::*;
 use crate::query_parse::*;
 use crate::read_view::*;
 
-/// Handle to an open elmdb v2 database directory.
+/// Handle to an open elmdb v3 database directory.
 #[napi]
 pub struct Database {
     pub(crate) inner: Held,
@@ -90,7 +90,7 @@ impl Task for OpenTask {
 
 #[napi]
 impl Database {
-    /// Opens an existing elmdb v2 database or creates a new one in `dir`.
+    /// Opens an existing elmdb v3 database or creates a new one in `dir`.
     #[napi(factory)]
     pub fn open(
         env: Env,
@@ -127,7 +127,7 @@ impl Database {
         })
     }
 
-    /// Opens an elmdb v2 database asynchronously on Node's worker pool.
+    /// Opens an elmdb v3 database asynchronously on Node's worker pool.
     #[napi(ts_return_type = "Promise<Database>")]
     pub fn open_async(
         env: Env,
@@ -148,7 +148,7 @@ impl Database {
         })
     }
 
-    /// Loads a portable v2 JSON dump file into a brand-new database directory.
+    /// Loads a portable JSON dump file into a brand-new database directory.
     #[napi(ts_return_type = "DumpReport")]
     pub fn load(
         env: Env,
@@ -294,7 +294,7 @@ impl Database {
         )
     }
 
-    /// Executes a strictly-synchronous callback inside a write transaction (or native LMDB savepoint when nested).
+    /// Executes a strictly-synchronous callback inside a write transaction (or native savepoint when nested).
     ///
     /// - Reads (`get`, `getEdges`, `query`, `getCounter`) and writes (`executeWireBatch`, `nextCounter`, `setCounter`)
     ///   see all uncommitted outer and inner writes immediately (RYOW).
@@ -608,7 +608,7 @@ impl Database {
 
     /// Registers a synchronous same-thread JS `beforeCommit` hook.
     ///
-    /// The callback receives `{ entities, edges }` inside a native LMDB nested savepoint:
+    /// The callback receives `{ entities, edges }` inside a native nested savepoint:
     /// - Full read-your-own-writes (`get`, `getField`, `getEdges`, `query`, `getCounter`, `nextCounter`, `setCounter`,
     ///   `executeWireBatch`, and nested `transact`) are available directly inside the hook.
     /// - Throwing an error aborts the commit cleanly with `HOOK_ABORTED`.

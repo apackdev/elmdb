@@ -88,6 +88,44 @@ fn commit_internal_helpers_blob_unchanged_log_pruning_and_concurrent_open_write_
         .unwrap(),
         CanonicalValue::Timestamp { ms: 12_345, ns: 0 }
     );
+    for ok_ms in [elmdb_wire::MIN_TIMESTAMP_MS, elmdb_wire::MAX_TIMESTAMP_MS] {
+        assert_eq!(
+            validate_field_kind_with_resolver(
+                &FieldKind::Timestamp,
+                &CanonicalValue::Timestamp { ms: ok_ms, ns: 999_999_999 },
+                "ts",
+                false,
+                &mut no_ref,
+            )
+            .unwrap(),
+            CanonicalValue::Timestamp { ms: ok_ms, ns: 999_999_999 }
+        );
+        assert_eq!(
+            validate_field_kind_with_resolver(
+                &FieldKind::Timestamp,
+                &CanonicalValue::Int(ok_ms),
+                "ts",
+                false,
+                &mut no_ref,
+            )
+            .unwrap(),
+            CanonicalValue::Timestamp { ms: ok_ms, ns: 0 }
+        );
+    }
+    for bad_ts in [
+        CanonicalValue::Timestamp { ms: elmdb_wire::MIN_TIMESTAMP_MS - 1, ns: 0 },
+        CanonicalValue::Timestamp { ms: elmdb_wire::MAX_TIMESTAMP_MS + 1, ns: 0 },
+        CanonicalValue::Timestamp { ms: 0, ns: 1_000_000_000 },
+        CanonicalValue::Int(elmdb_wire::MIN_TIMESTAMP_MS - 1),
+        CanonicalValue::Int(elmdb_wire::MAX_TIMESTAMP_MS + 1),
+    ] {
+        assert_eq!(
+            validate_field_kind_with_resolver(&FieldKind::Timestamp, &bad_ts, "ts", false, &mut no_ref)
+                .unwrap_err()
+                .code,
+            ErrorCode::ValidationFailed
+        );
+    }
     assert_eq!(
         validate_field_kind_with_resolver(
             &FieldKind::Integer,
@@ -214,14 +252,6 @@ fn open_existing_db_ro_maps_incompatible_subdb_flags_to_corrupted() {
         }
         fn begin_write(&self) -> std::result::Result<Self::RwTxn, StorageError> {
             self.0.begin_write()
-        }
-        fn open_subdb_ro(
-            &self,
-            txn: &Self::RoTxn<'_>,
-            name: &str,
-            flags: DbFlags,
-        ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
-            txn.open_subdb_existing(name, flags)
         }
         fn sync(&self) -> std::result::Result<(), StorageError> {
             self.0.sync()
@@ -1348,14 +1378,6 @@ fn with_read_pinned_caches_verified_seq_for_nonzero_txnid() {
         }
         fn begin_write(&self) -> std::result::Result<Self::RwTxn, StorageError> {
             self.inner.begin_write()
-        }
-        fn open_subdb_ro(
-            &self,
-            txn: &Self::RoTxn<'_>,
-            name: &str,
-            flags: DbFlags,
-        ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
-            self.inner.open_subdb_ro(&txn.inner, name, flags)
         }
         fn sync(&self) -> std::result::Result<(), StorageError> {
             self.inner.sync()
@@ -2853,14 +2875,6 @@ fn stage3a_partial_write_blob_skip_multi_op_deltas_hooks_and_index_guards() {
                 blob_gets: Arc::clone(&self.blob_gets),
             })
         }
-        fn open_subdb_ro(
-            &self,
-            txn: &Self::RoTxn<'_>,
-            name: &str,
-            flags: DbFlags,
-        ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
-            self.inner.open_subdb_ro(&txn.inner, name, flags)
-        }
         fn sync(&self) -> std::result::Result<(), StorageError> {
             self.inner.sync()
         }
@@ -4049,4 +4063,34 @@ fn stage_d2_get_field_zero_unreturned_zstd_decompressions_and_object_refs() {
     ]);
     assert_eq!(eng.get_field("d-obj-ref", "jsonField").unwrap(), Some(expected_json.clone()));
     assert_eq!(eng.get_row("d-obj-ref").unwrap().unwrap().fields.get("jsonField"), Some(&expected_json));
+}
+
+#[test]
+fn open_with_mode_existing_only_rejects_uninitialized_store_and_opens_initialized() {
+    let empty_store = SimKvStore::new(SimKvConfig::default());
+    let err = match Engine::open_with_mode(
+        empty_store.clone(),
+        SimClock::new(1),
+        Arc::new(NoopProjectionSink),
+        false,
+        true,
+    ) {
+        Ok(_) => panic!("expected NoDatabase on uninitialized store"),
+        Err(e) => e,
+    };
+    assert_eq!(err.code, ErrorCode::NoDatabase);
+
+    // Initialize store via normal `Engine::open`, then verify `existing_only = true` succeeds and is writable.
+    let init_eng = Engine::open(empty_store.clone(), SimClock::new(2)).unwrap();
+    init_eng.set_schema(&RawSchema::default()).unwrap();
+    drop(init_eng);
+
+    let reopened =
+        Engine::open_with_mode(empty_store, SimClock::new(3), Arc::new(NoopProjectionSink), false, true).unwrap();
+    reopened
+        .set_schema(&RawSchema {
+            types: BTreeMap::from([("Note".into(), RawType::default())]),
+            relations: BTreeMap::new(),
+        })
+        .unwrap();
 }

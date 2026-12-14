@@ -1,5 +1,5 @@
 // @ts-check
-// Clean-room elmdb v2 zero-dependency binary wire batch encoder (`elmdb-wire` EWB2).
+// Clean-room elmdb v3 zero-dependency binary wire batch encoder (`elmdb-wire` EWB2).
 // Speaks directly to `Database.executeWireBatch` with zero MsgPack or JSON overhead.
 'use strict';
 
@@ -7,6 +7,11 @@ const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder('utf-8', { fatal: true });
 const MAX_SAFE_I64_BIGINT = 9007199254740991n;
 const MIN_SAFE_I64_BIGINT = -9007199254740991n;
+const MAX_WIRE_UINT32 = 0xffff_ffff;
+const MAX_WIRE_BATCH_BYTES = 256 * 1024 * 1024;
+const MAX_JS_JSON_NODES = 1_000_000;
+const MAX_ECMA_DATE_MS = 8_640_000_000_000_000;
+const MAX_ECMA_DATE_MS_BIGINT = 8_640_000_000_000_000n;
 const TYPED_ARRAY_PROTO = Object.getPrototypeOf(Uint8Array.prototype);
 const TYPED_ARRAY_TAG_GETTER = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, Symbol.toStringTag)?.get;
 const TYPED_ARRAY_BUFFER_GETTER = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, 'buffer')?.get;
@@ -138,16 +143,25 @@ function isPlainObject(v) {
 
 class WireWriter {
   constructor(initialCapacity = 256) {
-    this.buf = new Uint8Array(initialCapacity);
+    const cap = Math.min(Math.max(64, initialCapacity), MAX_WIRE_BATCH_BYTES);
+    this.buf = new Uint8Array(cap);
     this.view = new DataView(this.buf.buffer);
     this.len = 0;
+    this.nodes = 0;
   }
 
   /** @param {number} extra */
   ensure(extra) {
-    if (this.len + extra <= this.buf.length) return;
-    let next = this.buf.length * 2;
-    while (next < this.len + extra) next *= 2;
+    if (!Number.isInteger(extra) || extra < 0) {
+      throw new RangeError(`Invalid wire write length ${String(extra)}`);
+    }
+    const needed = this.len + extra;
+    if (needed > MAX_WIRE_BATCH_BYTES) {
+      throw new RangeError(`Wire frame size ${needed} exceeds maximum ${MAX_WIRE_BATCH_BYTES} bytes`);
+    }
+    if (needed <= this.buf.length) return;
+    let next = Math.max(this.buf.length, 64);
+    while (next < needed) next = Math.min(next * 2, MAX_WIRE_BATCH_BYTES);
     const grown = new Uint8Array(next);
     grown.set(this.buf.subarray(0, this.len));
     this.buf = grown;
@@ -162,9 +176,26 @@ class WireWriter {
 
   /** @param {number} n */
   u32(n) {
+    if (typeof n !== 'number' || !Number.isInteger(n) || n < 0 || n > MAX_WIRE_UINT32) {
+      throw new RangeError(`Wire u32 out of range [0, 4294967295]: ${String(n)}`);
+    }
     this.ensure(4);
-    this.view.setUint32(this.len, n >>> 0, true);
+    this.view.setUint32(this.len, n, true);
     this.len += 4;
+  }
+
+  /**
+   * @param {number} pos
+   * @param {number} n
+   */
+  patchU32(pos, n) {
+    if (typeof n !== 'number' || !Number.isInteger(n) || n < 0 || n > MAX_WIRE_UINT32) {
+      throw new RangeError(`Wire u32 out of range [0, 4294967295]: ${String(n)}`);
+    }
+    if (!Number.isInteger(pos) || pos < 0 || pos + 4 > this.len) {
+      throw new RangeError(`Wire patch offset out of bounds: ${String(pos)}`);
+    }
+    this.view.setUint32(pos, n, true);
   }
 
   /** @param {bigint} n */
@@ -232,6 +263,10 @@ class WireWriter {
 
   /** @param {unknown} value @param {number} depth */
   value(value, depth = 0) {
+    this.nodes += 1;
+    if (this.nodes > MAX_JS_JSON_NODES) {
+      throw new RangeError(`Wire payload exceeds maximum node count ${MAX_JS_JSON_NODES}`);
+    }
     if (depth > 64) {
       throw new RangeError('Value nesting depth exceeds 64');
     }
@@ -275,11 +310,12 @@ class WireWriter {
     }
     const dateMs = asRealDateMs(value);
     if (dateMs !== null) {
-      if (!Number.isFinite(dateMs)) {
+      const truncMs = Math.trunc(dateMs);
+      if (!Number.isFinite(dateMs) || truncMs < -MAX_ECMA_DATE_MS || truncMs > MAX_ECMA_DATE_MS) {
         throw new RangeError('Invalid Date timestamp');
       }
       this.u8(5); // Timestamp
-      this.i64(BigInt(Math.trunc(dateMs)));
+      this.i64(BigInt(truncMs));
       this.u32(0);
       return;
     }
@@ -302,7 +338,7 @@ class WireWriter {
       for (let i = 0; i < value.length; i++) {
         this.value(value[i], depth + 1);
       }
-      this.view.setUint32(lenPos, (this.len - start + 4) >>> 0, true);
+      this.patchU32(lenPos, this.len - start + 4);
       return;
     }
     if (isPlainObject(value)) {
@@ -339,7 +375,7 @@ class WireWriter {
         this.raw(kBytes);
         this.value(v, depth + 1);
       }
-      this.view.setUint32(lenPos, (this.len - start + 4) >>> 0, true);
+      this.patchU32(lenPos, this.len - start + 4);
       return;
     }
     throw new TypeError(`Unsupported value type: ${Object.prototype.toString.call(value)}`);
@@ -389,7 +425,7 @@ function compareBytes(a, b) {
 }
 
 /**
- * Builder for constructing an atomic `elmdb-wire` v2 binary write batch.
+ * Builder for constructing an atomic `elmdb-wire` EWB2 binary write batch.
  * Supports intra-batch references via `BatchSlot` handles returned by `create(...)`.
  */
 class WireBatchBuilder {
@@ -639,6 +675,7 @@ class WireReader {
     this.buf = real;
     this.view = new DataView(real.buffer, real.byteOffset, real.byteLength);
     this.pos = 0;
+    this.nodes = 0;
   }
 
   /** @param {number} n */
@@ -702,6 +739,10 @@ class WireReader {
    * @returns {unknown}
    */
   value(depth = 0) {
+    this.nodes += 1;
+    if (this.nodes > MAX_JS_JSON_NODES) {
+      throw new RangeError(`Wire payload exceeds maximum node count ${MAX_JS_JSON_NODES}`);
+    }
     if (depth > 64) {
       throw new RangeError('Wire value nesting depth exceeds 64');
     }
@@ -719,14 +760,17 @@ class WireReader {
       }
       case 4: {
         const f = this.f64();
-        if (!Number.isFinite(f)) {
-          throw new RangeError('Non-finite float in elmdb wire value');
+        if (!Number.isFinite(f) || Object.is(f, -0)) {
+          throw new RangeError('Non-canonical or non-finite float in elmdb wire value');
         }
         return f;
       }
       case 5: {
         const ms = this.i64();
         const ns = this.u32();
+        if (ms < -MAX_ECMA_DATE_MS_BIGINT || ms > MAX_ECMA_DATE_MS_BIGINT) {
+          throw new RangeError('Timestamp milliseconds outside ECMA Date range in elmdb wire value');
+        }
         if (ns >= 1_000_000_000) {
           throw new RangeError('Timestamp nanoseconds out of range in elmdb wire value');
         }
@@ -753,6 +797,9 @@ class WireReader {
         }
         const endPos = this.pos + byteLen;
         const count = this.u32();
+        if (count > byteLen - 4 || count > MAX_WIRE_ARRAY_LEN) {
+          throw new RangeError('Array wire count invalid');
+        }
         const out = [];
         for (let i = 0; i < count; i++) {
           out.push(this.value(depth + 1));
@@ -769,16 +816,27 @@ class WireReader {
         }
         const endPos = this.pos + byteLen;
         const count = this.u32();
+        if (count > Math.floor((byteLen - 4) / 5)) {
+          throw new RangeError('Object wire count invalid');
+        }
         /** @type {Record<string, unknown>} */
         const out = {};
+        /** @type {Uint8Array | null} */
+        let prevKeyBytes = null;
         for (let i = 0; i < count; i++) {
-          const k = this.str();
-          const v = this.value(depth + 1);
+          const keyLen = this.u32();
+          this.need(keyLen);
+          const keyBytes = this.buf.subarray(this.pos, this.pos + keyLen);
+          const k = TEXT_DECODER.decode(keyBytes);
+          this.pos += keyLen;
           if (k === '__proto__') {
-            Object.defineProperty(out, k, { value: v, writable: true, enumerable: true, configurable: true });
-          } else {
-            out[k] = v;
+            throw new RangeError("Reserved key '__proto__' is not permitted in elmdb wire value");
           }
+          if (prevKeyBytes !== null && compareBytes(prevKeyBytes, keyBytes) >= 0) {
+            throw new RangeError('Object keys must be strictly sorted and unique in UTF-8 byte order');
+          }
+          prevKeyBytes = keyBytes;
+          out[k] = this.value(depth + 1);
         }
         if (this.pos !== endPos) {
           throw new RangeError('Object wire byte length mismatch');

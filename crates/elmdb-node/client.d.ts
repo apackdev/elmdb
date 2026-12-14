@@ -1,4 +1,4 @@
-// Clean-room elmdb v2 zero-dependency binary wire batch encoder declarations (`elmdb-wire` EWB2).
+// Clean-room elmdb v3 zero-dependency binary wire batch encoder declarations (`elmdb-wire` EWB2).
 
 /** Branded intra-batch entity reference returned by `WireBatchBuilder.create(...)`. */
 export declare class BatchSlot {

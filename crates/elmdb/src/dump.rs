@@ -88,6 +88,9 @@ impl DumpValue {
             }
             Self::Float(f) => CanonicalValue::float(*f),
             Self::Timestamp { ms, ns } => {
+                if !(elmdb_wire::MIN_TIMESTAMP_MS..=elmdb_wire::MAX_TIMESTAMP_MS).contains(ms) {
+                    return Err(ElmdbError::new(ErrorCode::ValidationFailed, "timestamp ms outside ECMA Date range"));
+                }
                 if *ns >= 1_000_000_000 {
                     return Err(ElmdbError::new(ErrorCode::ValidationFailed, "timestamp ns must be < 1e9"));
                 }
@@ -786,5 +789,20 @@ mod stage1c2b_dump_tests {
         let mut bad_rel: serde_json::Value = serde_json::from_slice(&valid_bytes).unwrap();
         bad_rel["relations"][0]["info"] = serde_json::json!({ "t": "int", "v": "bad" });
         assert!(!fuzz_parse_dump_payload(&serde_json::to_vec(&bad_rel).unwrap()));
+
+        // Exact ECMA Timestamp boundaries in `DumpValue::to_canonical`:
+        for ok_ms in [elmdb_wire::MIN_TIMESTAMP_MS, elmdb_wire::MAX_TIMESTAMP_MS] {
+            assert_eq!(
+                DumpValue::Timestamp { ms: ok_ms, ns: 999_999_999 }.to_canonical().unwrap(),
+                CanonicalValue::Timestamp { ms: ok_ms, ns: 999_999_999 }
+            );
+        }
+        for bad_dv in [
+            DumpValue::Timestamp { ms: elmdb_wire::MIN_TIMESTAMP_MS - 1, ns: 0 },
+            DumpValue::Timestamp { ms: elmdb_wire::MAX_TIMESTAMP_MS + 1, ns: 0 },
+            DumpValue::Timestamp { ms: 0, ns: 1_000_000_000 },
+        ] {
+            assert_eq!(bad_dv.to_canonical().unwrap_err().code, ErrorCode::ValidationFailed);
+        }
     }
 }

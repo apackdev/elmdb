@@ -112,14 +112,6 @@ fn stage1a_txn_ctx_abort_savepoint_breaks_on_underlying_error() {
         ) -> std::result::Result<R, E> {
             self.inner.with_read(f)
         }
-        fn open_subdb_ro(
-            &self,
-            txn: &Self::RoTxn<'_>,
-            name: &str,
-            flags: DbFlags,
-        ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
-            self.inner.open_subdb_ro(txn, name, flags)
-        }
         fn begin_write(&self) -> std::result::Result<Self::RwTxn, StorageError> {
             Ok(WrapRw {
                 inner: self.inner.begin_write()?,

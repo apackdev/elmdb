@@ -1160,6 +1160,94 @@ fn protocol_coerce_comprehensive_boundaries() {
             ErrorCode::ValidationFailed
         );
     }
+    // ECMA Date ms boundaries (±8_640_000_000_000_000 ok; ±8_640_000_000_000_001 & ns >= 1e9 err) across JSON & Canonical!
+    for ok_ms in [elmdb_wire::MIN_TIMESTAMP_MS, elmdb_wire::MAX_TIMESTAMP_MS] {
+        assert_eq!(
+            coerce_json_for_field(&serde_json::json!(ok_ms), &FieldKind::Timestamp, &mut resolver).unwrap(),
+            CanonicalValue::Timestamp { ms: ok_ms, ns: 0 }
+        );
+        assert_eq!(
+            coerce_json_for_field(&serde_json::json!({ "ms": ok_ms, "ns": 0 }), &FieldKind::Timestamp, &mut resolver)
+                .unwrap(),
+            CanonicalValue::Timestamp { ms: ok_ms, ns: 0 }
+        );
+        assert_eq!(
+            coerce_canonical_for_field(
+                &CanonicalValue::Timestamp { ms: ok_ms, ns: 999_999_999 },
+                &FieldKind::Timestamp,
+                &mut resolver,
+            )
+            .unwrap(),
+            CanonicalValue::Timestamp { ms: ok_ms, ns: 999_999_999 }
+        );
+        assert_eq!(
+            coerce_canonical_for_field(&CanonicalValue::Int(ok_ms), &FieldKind::Timestamp, &mut resolver).unwrap(),
+            CanonicalValue::Timestamp { ms: ok_ms, ns: 0 }
+        );
+        assert_eq!(
+            coerce_canonical_for_field(&CanonicalValue::Float(ok_ms as f64), &FieldKind::Timestamp, &mut resolver)
+                .unwrap(),
+            CanonicalValue::Timestamp { ms: ok_ms, ns: 0 }
+        );
+        let obj_ok = CanonicalValue::object(vec![("ms".into(), CanonicalValue::Int(ok_ms))]).unwrap();
+        assert_eq!(
+            coerce_canonical_for_field(&obj_ok, &FieldKind::Timestamp, &mut resolver).unwrap(),
+            CanonicalValue::Timestamp { ms: ok_ms, ns: 0 }
+        );
+    }
+    for bad_ms in [elmdb_wire::MIN_TIMESTAMP_MS - 1, elmdb_wire::MAX_TIMESTAMP_MS + 1] {
+        assert_eq!(
+            coerce_json_for_field(&serde_json::json!(bad_ms), &FieldKind::Timestamp, &mut resolver).unwrap_err().code,
+            ErrorCode::ValidationFailed
+        );
+        assert_eq!(
+            coerce_json_for_field(&serde_json::json!({ "ms": bad_ms }), &FieldKind::Timestamp, &mut resolver)
+                .unwrap_err()
+                .code,
+            ErrorCode::ValidationFailed
+        );
+        assert_eq!(
+            coerce_canonical_for_field(
+                &CanonicalValue::Timestamp { ms: bad_ms, ns: 0 },
+                &FieldKind::Timestamp,
+                &mut resolver,
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ValidationFailed
+        );
+        assert_eq!(
+            coerce_canonical_for_field(&CanonicalValue::Int(bad_ms), &FieldKind::Timestamp, &mut resolver)
+                .unwrap_err()
+                .code,
+            ErrorCode::ValidationFailed
+        );
+        let obj_bad = CanonicalValue::object(vec![("ms".into(), CanonicalValue::Int(bad_ms))]).unwrap();
+        assert_eq!(
+            coerce_canonical_for_field(&obj_bad, &FieldKind::Timestamp, &mut resolver).unwrap_err().code,
+            ErrorCode::ValidationFailed
+        );
+    }
+    assert_eq!(
+        coerce_canonical_for_field(
+            &CanonicalValue::Float(8_640_000_000_000_002.0),
+            &FieldKind::Timestamp,
+            &mut resolver,
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::ValidationFailed
+    );
+    assert_eq!(
+        coerce_canonical_for_field(
+            &CanonicalValue::Timestamp { ms: 0, ns: 1_000_000_000 },
+            &FieldKind::Timestamp,
+            &mut resolver,
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::ValidationFailed
+    );
 
     // Bytes [0, 255] ok; [256] and [-1] err for JSON & Canonical.
     assert_eq!(
@@ -1204,4 +1292,51 @@ fn protocol_coerce_comprehensive_boundaries() {
     let mut lc2 = LiteralCursor::new(&lits);
     lc2.skip_one().unwrap();
     assert_eq!(lc2.finish().unwrap_err().code, ErrorCode::Internal);
+
+    // 7. Timestamp Object filter coercion with Float `ms` / `ns` (> MAX_SAFE_INTEGER from JS N-API codec).
+    assert_eq!(
+        coerce_canonical_for_field(
+            &CanonicalValue::Object(vec![("ms".into(), CanonicalValue::Float(1_700_000_000_000.0))]),
+            &FieldKind::Timestamp,
+            &mut resolver,
+        )
+        .unwrap(),
+        CanonicalValue::Timestamp { ms: 1_700_000_000_000, ns: 0 }
+    );
+    assert_eq!(
+        coerce_canonical_for_field(
+            &CanonicalValue::Object(vec![("ms".into(), CanonicalValue::Float(9_007_199_254_740_992.0))]),
+            &FieldKind::Timestamp,
+            &mut resolver,
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::ValidationFailed
+    );
+    assert_eq!(
+        coerce_canonical_for_field(
+            &CanonicalValue::Object(vec![
+                ("ms".into(), CanonicalValue::Int(100)),
+                ("ns".into(), CanonicalValue::Float(1.5)),
+            ]),
+            &FieldKind::Timestamp,
+            &mut resolver,
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::ValidationFailed
+    );
+    assert_eq!(
+        coerce_canonical_for_field(
+            &CanonicalValue::Object(vec![
+                ("ms".into(), CanonicalValue::Int(100)),
+                ("ns".into(), CanonicalValue::Float(9_007_199_254_740_992.0)),
+            ]),
+            &FieldKind::Timestamp,
+            &mut resolver,
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::ValidationFailed
+    );
 }

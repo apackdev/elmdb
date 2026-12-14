@@ -2468,4 +2468,276 @@ describe('apack contract: state store semantics (apack-state/checks/store-elmdb.
     expect(counts.at(-1)).toBe(2);
     watch.stop();
   });
+
+  it('Stage E (H1): exposes per-engine admin.stopWatches() with synchronous mid-flush and mid-heard settlement', async () => {
+    const handle = temps.open({ schema: apackContractSchema });
+    const engineA = createEarsEngine({ database: handle.database });
+    const engineB = createEarsEngine({ database: handle.database });
+    const typedA = defineEars(() => engineA);
+
+    expect(typeof engineA.admin.stopWatches).toBe('function');
+    expect(typeof typedA.admin().stopWatches).toBe('function');
+
+    // 1. Per-engine isolation: engineA.admin.stopWatches() stops engineA's watches without touching engineB's watches!
+    const countsB: number[] = [];
+    const wb = engineB.query.of('Note').watchCount((c) => countsB.push(c), { minGapMs: 0, adaptiveMultiplier: 0 });
+    expect(countsB).toEqual([0]);
+
+    let midPumpSettled = false;
+    let onSettledPreFiredSync = false;
+    let onSettledPostFiredSync = false;
+    let pendingSettledAsync!: Promise<void>;
+    let postStopSettledAsync!: Promise<void>;
+    const countsA: number[] = [];
+    let didStopMidPump = false;
+    engineA.query.of('Note').watchCount(
+      (c) => {
+        countsA.push(c);
+        if (c === 1 && !didStopMidPump) {
+          didStopMidPump = true;
+          // Mutate inside query watch callback so `#rescheduleAfterPump` becomes `true` while `#pumping === true`.
+          engineA.create('Note', { title: 'Mid-pump write' }, 'Note-mid-pump');
+          let preFired = false;
+          engineA.watches.onSettled(() => {
+            preFired = true;
+          });
+          pendingSettledAsync = engineA.watches.settledAsync();
+          engineA.admin.stopWatches();
+          onSettledPreFiredSync = preFired;
+          midPumpSettled = engineA.watches.settled();
+          engineA.watches.onSettled(() => {
+            onSettledPostFiredSync = true;
+          });
+          postStopSettledAsync = engineA.watches.settledAsync();
+        }
+      },
+      { minGapMs: 0, adaptiveMultiplier: 0 },
+    );
+    expect(countsA).toEqual([0]);
+
+    engineA.create('Note', { title: 'Trigger mid-pump' }, 'Note-trig-1');
+    engineA.watches.flushSync();
+    expect(didStopMidPump).toBe(true);
+    expect(midPumpSettled).toBe(true);
+    expect(onSettledPreFiredSync).toBe(true);
+    expect(onSettledPostFiredSync).toBe(true);
+    await Promise.all([pendingSettledAsync, postStopSettledAsync]);
+
+    // Sibling engineB's watch stays alive and receives both writes + subsequent writes!
+    engineB.watches.flushSync();
+    expect(countsB.at(-1)).toBe(2);
+    engineB.create('Note', { title: 'Only B sees this' }, 'Note-only-b');
+    engineB.watches.flushSync();
+    expect(countsB.at(-1)).toBe(3);
+    expect(countsA).toEqual([0, 1]);
+    wb.stop();
+
+    // 2. Closure watch `heard()` calling `admin.stopWatches()` resolves `caughtUp()` waiters synchronously,
+    //    whereas mutating + calling `w.caughtUp()` without stopping waits for the rescheduled run!
+    let heardRuns = 0;
+    let nextRunWaiter!: Promise<void>;
+    let nextRunResolvedDuringRun1 = false;
+    const cw1 = engineA.watch(
+      () => engineA.query.of('Note').count(),
+      (count) => {
+        heardRuns++;
+        if (heardRuns === 1) {
+          expect(count).toBe(3);
+          engineA.create('Note', { title: 'From heard 1' }, 'Note-heard-1');
+          nextRunWaiter = cw1.caughtUp().then(() => {
+            if (heardRuns === 1) {
+              nextRunResolvedDuringRun1 = true;
+            }
+          });
+        }
+      },
+    );
+    await cw1.caughtUp();
+    await nextRunWaiter;
+    expect(heardRuns).toBe(2);
+    expect(nextRunResolvedDuringRun1).toBe(false);
+    cw1.stop();
+
+    // Now test synchronous `caughtUp()` resolution when `admin.stopWatches()` is called inside `heard()`:
+    let stopSyncCheckDone = false;
+    let caughtUpSettledBeforeMicrotask = false;
+    let preRunWaiter!: Promise<void>;
+    let armStopInHeard = false;
+    const cw2 = engineA.watch(
+      () => engineA.query.of('Note').count(),
+      () => {
+        if (armStopInHeard) {
+          let resolved = false;
+          void preRunWaiter.then(() => {
+            resolved = true;
+          });
+          engineA.admin.stopWatches();
+          // Promise resolve() happened synchronously inside stopWatches(), so 1 microtask tick observes `resolved === true`
+          // even if we blocked further callbacks; verify `settled()` is already true synchronously!
+          expect(engineA.watches.settled()).toBe(true);
+          void Promise.resolve().then(() => {
+            caughtUpSettledBeforeMicrotask = resolved;
+            stopSyncCheckDone = true;
+          });
+        }
+      },
+    );
+    await cw2.caughtUp();
+    armStopInHeard = true;
+    engineA.create('Note', { title: 'Trigger stop in heard' }, 'Note-heard-stop');
+    preRunWaiter = cw2.caughtUp();
+    await preRunWaiter;
+    await Promise.resolve();
+    expect(stopSyncCheckDone).toBe(true);
+    expect(caughtUpSettledBeforeMicrotask).toBe(true);
+
+    // Can register fresh watches afterward while DB remains open:
+    const postCounts: number[] = [];
+    const postWatch = engineA.query.of('Note').watchCount((c) => postCounts.push(c), { minGapMs: 0 });
+    expect(postCounts).toEqual([5]);
+
+    // HIGH-2 regression: calling `settledAsync()` / `onSettled()` and `admin.stopWatches()` inside a
+    // mutating `engine.transact()` must never deadlock or fire `onSettled` prematurely mid-unit!
+    let settledBeforeStop!: Promise<void>;
+    let settledAfterStop!: Promise<void>;
+    let onSettledPreEvents = 0;
+    let onSettledPostEvents = 0;
+    engineA.transact(() => {
+      engineA.create('Note', { title: 'Mutate before stopWatches in txn' }, 'Note-in-txn-stop');
+      settledBeforeStop = engineA.watches.settledAsync();
+      engineA.watches.onSettled(() => {
+        onSettledPreEvents++;
+      });
+      engineA.admin.stopWatches();
+      // Still inside active `transact()` — neither `onSettled` should fire before the unit exits!
+      expect(onSettledPreEvents).toBe(0);
+      engineA.watches.onSettled(() => {
+        onSettledPostEvents++;
+      });
+      expect(onSettledPostEvents).toBe(0);
+      settledAfterStop = engineA.watches.settledAsync();
+    });
+    expect(onSettledPreEvents).toBe(1);
+    expect(onSettledPostEvents).toBe(1);
+    await Promise.race([
+      Promise.all([settledBeforeStop, settledAfterStop]),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('settledAsync deadlocked')), 250)),
+    ]);
+
+    // HIGH-2b regression: foreign `rawDb.transact(...)` and sibling `engineB.transact(...)` units
+    // (including nested `engineA.transact` and single-watch `w.stop()`) must also settle without deadlocking!
+    engineA.query.of('Note').watchCount(() => {}, { minGapMs: 0 });
+    let foreignSettled!: Promise<void>;
+    let foreignOnSettledEvents = 0;
+    handle.database.transact(() => {
+      engineA.create('Note', { title: 'Foreign unit write' }, 'Note-foreign-stop');
+      foreignSettled = engineA.watches.settledAsync();
+      engineA.watches.onSettled(() => {
+        foreignOnSettledEvents++;
+      });
+      engineA.admin.stopWatches();
+      expect(foreignOnSettledEvents).toBe(0);
+    });
+    await Promise.race([
+      foreignSettled,
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('foreign rawDb.transact settledAsync deadlocked')), 250)),
+    ]);
+    expect(foreignOnSettledEvents).toBe(1);
+
+    const singleInSibling = engineA.query.of('Note').watchCount(() => {}, { minGapMs: 50 });
+    let siblingSettled!: Promise<void>;
+    engineB.transact(() => {
+      engineA.transact(() => {
+        engineA.create('Note', { title: 'Sibling unit write' }, 'Note-sibling-stop');
+      });
+      siblingSettled = engineA.watches.settledAsync();
+      singleInSibling.stop();
+    });
+    await Promise.race([
+      siblingSettled,
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('sibling engineB.transact settledAsync deadlocked')), 250)),
+    ]);
+    postWatch.stop();
+  });
+
+  it('Stage E (M3): tracks per-engine cursor units across multi-engine beforeCommit and raw database.transact() wrappers', () => {
+    const handle = temps.open({ schema: apackContractSchema });
+    const rawDb = handle.database;
+    const engineA = createEarsEngine({ database: rawDb });
+    const engineB = createEarsEngine({ database: rawDb });
+
+    // 1. Multi-round cross-engine beforeCommit: engineA writes while engineB's beforeCommit hook advances
+    //    to `'thisCommit'` AND emits a derived write triggering Round 2; Round 2 MUST observe symbolic `'thisCommit'`!
+    let hookRounds = 0;
+    let round2SawSymbolic = false;
+    const unsubB = engineB.beforeCommit(['Note'], () => {
+      hookRounds++;
+      const tok = engineB.admin.cursor('proj:multi-engine-hook');
+      if (tok.value?.position === 'thisCommit') {
+        round2SawSymbolic = true;
+        return;
+      }
+      engineB.admin.advanceCursor(tok, { position: 'thisCommit', pass: 'thisCommit', version: 1 });
+      return (b) => {
+        b.create('Note', { title: 'Cross-engine derived round 2' }, 'Note-m3-derived');
+      };
+    });
+    try {
+      engineA.create('Note', { title: 'Cross-engine trigger' }, 'Note-m3-1');
+    } finally {
+      unsubB();
+    }
+    expect(hookRounds).toBe(2);
+    expect(round2SawSymbolic).toBe(true);
+    const seq1 = engineB.lastCommit();
+    expect(engineB.admin.cursor('proj:multi-engine-hook').value).toEqual({
+      position: { sequence: seq1 },
+      pass: seq1,
+      version: 1,
+    });
+
+    // 2. Raw `rawDb.transact(...)` wrapping `engineA.transact(...)`: symbolic `'thisCommit'` MUST remain
+    //    symbolic across both `engineA` and `engineB` until the outer `rawDb.transact` commits (never leaking
+    //    provisional sequence integers), and MUST vanish cleanly if the outer `rawDb.transact` aborts!
+    expect(() => {
+      rawDb.transact(() => {
+        engineA.transact(() => {
+          const tok = engineA.admin.cursor('proj:raw-rolled-back');
+          engineA.admin.advanceCursor(tok, { position: 'thisCommit', version: 1 });
+        });
+        expect(engineA.admin.cursor('proj:raw-rolled-back').value).toEqual({
+          position: 'thisCommit',
+          version: 1,
+        });
+        expect(engineB.admin.cursor('proj:raw-rolled-back').value).toEqual({
+          position: 'thisCommit',
+          version: 1,
+        });
+        throw new Error('rollback-outer-raw');
+      });
+    }).toThrow('rollback-outer-raw');
+    expect(engineA.admin.cursor('proj:raw-rolled-back').value).toBeUndefined();
+
+    rawDb.transact(() => {
+      engineA.create('Note', { title: 'Inside rawDb.transact' }, 'Note-m3-2');
+      engineA.transact(() => {
+        const tok = engineA.admin.cursor('proj:raw-wrapped');
+        engineA.admin.advanceCursor(tok, { position: 'thisCommit', version: 2 });
+        expect(engineA.admin.cursor('proj:raw-wrapped').value).toEqual({
+          position: 'thisCommit',
+          version: 2,
+        });
+      });
+      // Still inside uncommitted `rawDb.transact`: must STILL read `'thisCommit'`!
+      expect(engineA.admin.cursor('proj:raw-wrapped').value).toEqual({
+        position: 'thisCommit',
+        version: 2,
+      });
+    });
+    const seq2 = engineA.lastCommit();
+    expect(engineA.admin.cursor('proj:raw-wrapped').value).toEqual({
+      position: { sequence: seq2 },
+      version: 2,
+    });
+  });
 });

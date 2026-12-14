@@ -1415,10 +1415,10 @@ fn hardwood_borrowed_reads_get_with_get_many_with_and_scan_with_across_all_txn_k
 
             let custom_err = ro
                 .scan_with::<(), StorageError>(h_bytes, Bound::Unbounded, Bound::Unbounded, true, |_, _| {
-                    Err(StorageError::NotFound)
+                    Err(StorageError::InvalidArgument("custom".into()))
                 })
                 .unwrap_err();
-            assert!(matches!(custom_err, StorageError::NotFound));
+            assert!(matches!(custom_err, StorageError::InvalidArgument(_)));
             Ok(())
         })
         .unwrap();
@@ -1552,8 +1552,10 @@ fn hardwood_borrowed_reads_get_with_get_many_with_and_scan_with_across_all_txn_k
             Some(b"v-000".to_vec())
         );
         assert!(matches!(
-            w.get_with::<(), StorageError>(hb_direct, b"k-000", |_| Err(StorageError::NotFound)),
-            Err(StorageError::NotFound)
+            w.get_with::<(), StorageError>(hb_direct, b"k-000", |_| {
+                Err(StorageError::InvalidArgument("custom".into()))
+            }),
+            Err(StorageError::InvalidArgument(_))
         ));
 
         let small_keys = [55u64.to_ne_bytes(), 155u64.to_ne_bytes()];
@@ -1583,9 +1585,9 @@ fn hardwood_borrowed_reads_get_with_get_many_with_and_scan_with_across_all_txn_k
         assert_eq!(cb, 40);
         assert!(matches!(
             w.get_many_with::<_, StorageError>(hb_direct, &[&b"k-000"[..], &b"k-001"[..]], |_, _| {
-                Err(StorageError::NotFound)
+                Err(StorageError::InvalidArgument("custom".into()))
             }),
-            Err(StorageError::NotFound)
+            Err(StorageError::InvalidArgument(_))
         ));
 
         let mut scanned_bytes = 0usize;
@@ -1603,9 +1605,9 @@ fn hardwood_borrowed_reads_get_with_get_many_with_and_scan_with_across_all_txn_k
         assert_eq!(scanned_bytes, 3);
         assert!(matches!(
             w.scan_with::<(), StorageError>(hb_direct, Bound::Unbounded, Bound::Unbounded, false, |_, _| {
-                Err(StorageError::NotFound)
+                Err(StorageError::InvalidArgument("custom".into()))
             }),
-            Err(StorageError::NotFound)
+            Err(StorageError::InvalidArgument(_))
         ));
 
         let b = w.scan_with::<u64, StorageError>(hi_direct, Bound::Unbounded, Bound::Unbounded, false, |k, _| {
@@ -1735,4 +1737,47 @@ fn hardwood_borrowed_reads_get_with_get_many_with_and_scan_with_across_all_txn_k
         rw_b.abort();
     }
     store_b.close();
+}
+
+#[test]
+fn open_existing_with_options_rejects_missing_empty_and_unmade_without_side_effects() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Missing directory -> `NoDatabase` without creating directory.
+    let missing = tmp.path().join("missing");
+    assert!(matches!(
+        HardwoodKvStore::open_existing_with_options(&missing, false, None, true, None),
+        Err(StorageError::NoDatabase(_))
+    ));
+    assert!(!missing.exists());
+
+    // 2. Empty existing directory -> `NoDatabase` without creating `data`.
+    let empty = tmp.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    assert!(matches!(
+        HardwoodKvStore::open_existing_with_options(&empty, false, None, true, None),
+        Err(StorageError::NoDatabase(_))
+    ));
+    assert!(!empty.join("data").exists());
+
+    // 3. Uninitialized 0-byte `data` file -> `NotADatabase` under `OpenMode::OpenExisting`
+    //    (whereas `open_with_options` initializes it under `OpenMode::OpenOrCreate`).
+    let unmade = tmp.path().join("unmade");
+    std::fs::create_dir(&unmade).unwrap();
+    std::fs::write(unmade.join("data"), b"").unwrap();
+    assert!(matches!(
+        HardwoodKvStore::open_existing_with_options(&unmade, false, None, true, None),
+        Err(StorageError::NotADatabase(_))
+    ));
+
+    let created = HardwoodKvStore::open_with_options(&unmade, false, None, true, None).unwrap();
+    created.close();
+
+    // 4. Initialized directory opens writable via `open_existing_with_options`.
+    let reopened = HardwoodKvStore::open_existing_with_options(&unmade, false, None, true, None).unwrap();
+    let mut rw = reopened.begin_write().unwrap();
+    let h = rw.open_subdb("t_open_existing", DbFlags::DEFAULT).unwrap();
+    rw.put(h, b"k", b"v").unwrap();
+    rw.commit().unwrap();
+    reopened.close();
 }

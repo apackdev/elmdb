@@ -1,6 +1,6 @@
 # Design Note: Trash State in Key Layout (`v3`)
 
-- **Status:** Implemented (`DB_FORMAT_VERSION = 4`, verified by `crates/elmdb/tests/trash_in_key.rs` and `crates/elmdb/tests/oracle_state_machine.rs`)
+- **Status:** Implemented (landed at `DB_FORMAT_VERSION = 4`; current `DB_FORMAT_VERSION = 9`, verified by `crates/elmdb/tests/trash_in_key.rs` and `crates/elmdb/tests/oracle_state_machine.rs`)
 - **Tracking:** `spankyed/elmdb#299`
 - **Prerequisite:** None (uses `hardwood::Snap::count_in`, already wired through `KvRead::count_in`)
 - **Scope:** Key layout for `dbs.adj` type-membership lists (`TAG_TYPE_LIVE = 0x05` / `TAG_TYPE_TRASHED = 0x06`) and query/engine operators that count or scan live vs. trashed entities.
@@ -100,5 +100,5 @@ Normal `Create` / `Update` / `Destroy` pay zero additional writes.
 ## 5. Format Version & Verification
 
 Because `v3` (`feat/elmdb-v3`) is unshipped and has no production databases:
-- `DB_FORMAT_VERSION` is bumped to `4` in `crates/elmdb-engine/src/commit/mod.rs` with zero backward-compatibility shims; pre-cutover format-3 databases fail closed on open (`ErrorCode::Corrupted`), verified by `crates/elmdb/tests/trash_in_key.rs`.
+- `DB_FORMAT_VERSION` was initially bumped to `4` for this layout in `crates/elmdb-engine/src/commit/mod.rs` (subsequently advanced to `DB_FORMAT_VERSION = 9` across subsequent v3 format stages) with zero backward-compatibility shims; older format versions fail closed on open (`ErrorCode::Corrupted`), verified by `crates/elmdb/tests/trash_in_key.rs`.
 - Verified by `crates/elmdb/tests/trash_in_key.rs`, `crates/elmdb/tests/oracle_state_machine.rs`, and `crates/elmdb-query/src/exec/tests.rs` unit tests.

@@ -1,6 +1,6 @@
 //! Closing what is open as Node ends. Node runs no destructor as a process exits, so a database still open then would
-//! never close: LMDB removes its lock's named semaphores (macOS) as the last process closes, and a database left open
-//! at a path no one opens again keeps them until the machine restarts, where a table of them fills.
+//! never close cleanly: an unclosed Hardwood writer leaves its session lock file and unsynced commits until the next
+//! opener recovers the directory.
 //!
 //! - **A process exit** — a natural end or `process.exit` — runs C's `exit`, which runs the `atexit` handler this
 //!   registers after every JavaScript `exit` listener, whatever a program did to those: it closes every database the

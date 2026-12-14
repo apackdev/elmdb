@@ -1976,11 +1976,6 @@ fn db_split_accessors_watch_lifecycle_close_at_exit_and_host_hook_ops() {
         Ok(())
     })
     .unwrap();
-    // `restore_loaded_timestamps` persists explicit created/updated timestamps (kills `-> Ok(())`).
-    db.restore_loaded_timestamps(&[("e1".into(), 111_222, 333_444, 0)], &[]).unwrap();
-    let restored_row = db.get_row("e1").unwrap().unwrap();
-    assert_eq!(restored_row.created_at_ms, 111_222);
-    assert_eq!(restored_row.updated_at_ms, 333_444);
     db.execute_batch(&[WireOp::Patch {
         target: EntityTarget::ExternalId("e1".into()),
         fields: vec![("title".into(), CanonicalValue::String("v2".into()))],
@@ -2356,4 +2351,38 @@ fn pre_resolve_source_ids_batches_multi_id_sources_and_skips_singleton_or_type()
     .unwrap();
     drop(eng);
     db.close().unwrap();
+}
+
+#[test]
+fn database_open_existing_rejects_missing_and_raw_hardwood_and_opens_initialized() {
+    let tmp = tempfile::tempdir().unwrap();
+    let opts = OpenOptions { unsafe_test_no_sync: true, ..OpenOptions::default() };
+
+    // 1. Missing directory fails closed with `NoDatabase` without creating directory.
+    let missing = tmp.path().join("missing-db");
+    let err_missing = match Database::open_existing(&missing, opts.clone()) {
+        Ok(_) => panic!("expected NoDatabase on missing dir"),
+        Err(e) => e,
+    };
+    assert_eq!(err_missing.code, ErrorCode::NoDatabase);
+    assert!(!missing.exists());
+
+    // 2. Raw hardwood store without elmdb `meta` fails closed with `NoDatabase`.
+    let raw_hw = tmp.path().join("raw-hw");
+    let raw_store = HardwoodKvStore::open_with_options(&raw_hw, false, None, true, None).unwrap();
+    raw_store.close();
+    let err_raw = match Database::open_existing(&raw_hw, opts.clone()) {
+        Ok(_) => panic!("expected NoDatabase on raw hardwood store without elmdb meta"),
+        Err(e) => e,
+    };
+    assert_eq!(err_raw.code, ErrorCode::NoDatabase);
+
+    // 3. Initialized elmdb directory opens writable via `Database::open_existing`.
+    let valid_dir = tmp.path().join("valid-db");
+    let db = Database::open(&valid_dir, opts.clone()).unwrap();
+    db.close().unwrap();
+
+    let reopened = Database::open_existing(&valid_dir, opts).unwrap();
+    assert!(!reopened.is_read_only());
+    reopened.close().unwrap();
 }

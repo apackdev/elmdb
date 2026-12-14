@@ -1,8 +1,28 @@
+#![deny(unsafe_op_in_unsafe_fn)]
 //! Platform-specific OS syscalls isolated in a tiny leaf crate so all higher `elmdb`
 //! crates remain `#![forbid(unsafe_code)]`.
 
 use std::io;
 use std::path::Path;
+
+/// Returns `true` when an atomic directory-exchange error indicates the OS or filesystem
+/// (e.g. Windows, FUSE/LazyFS, or older filesystems) does not support atomic directory swap
+/// and callers should fall back to crash-recoverable two-step rename.
+pub fn is_swap_unsupported(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::Unsupported {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(code) = err.raw_os_error() {
+        // FUSE / LazyFS / older filesystems return EINVAL, ENOSYS, or ENOTSUP/EOPNOTSUPP for
+        // RENAME_EXCHANGE / RENAME_SWAP. On Linux ENOTSUP == EOPNOTSUPP; on macOS they differ.
+        #[allow(unreachable_patterns)]
+        if matches!(code, libc::EINVAL | libc::ENOSYS | libc::ENOTSUP | libc::EOPNOTSUPP) {
+            return true;
+        }
+    }
+    false
+}
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn path_to_cstring(path: &Path) -> io::Result<std::ffi::CString> {
@@ -98,5 +118,28 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let err = swap_dirs_atomic(&dir.path().join("a"), &dir.path().join("b")).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn is_swap_unsupported_classifies_error_kinds_and_unix_errnos() {
+        assert!(is_swap_unsupported(&io::Error::new(io::ErrorKind::Unsupported, "no swap")));
+        assert!(!is_swap_unsupported(&io::Error::new(io::ErrorKind::PermissionDenied, "denied")));
+        assert!(!is_swap_unsupported(&io::Error::new(io::ErrorKind::NotFound, "missing")));
+
+        #[cfg(unix)]
+        {
+            for code in [libc::EINVAL, libc::ENOSYS, libc::ENOTSUP, libc::EOPNOTSUPP] {
+                assert!(
+                    is_swap_unsupported(&io::Error::from_raw_os_error(code)),
+                    "expected errno {code} to be classified as swap-unsupported"
+                );
+            }
+            for code in [libc::EACCES, libc::ENOENT, libc::EEXIST, libc::EIO] {
+                assert!(
+                    !is_swap_unsupported(&io::Error::from_raw_os_error(code)),
+                    "expected errno {code} NOT to be classified as swap-unsupported"
+                );
+            }
+        }
     }
 }

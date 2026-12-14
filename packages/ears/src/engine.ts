@@ -37,7 +37,7 @@ import {
 } from './watch.ts';
 
 /**
- * Synchronous hook invoked inside a native LMDB nested savepoint before a commit finalizes.
+ * Synchronous hook invoked inside a native nested savepoint before a commit finalizes.
  *
  * - Throw any error to abort the entire commit atomically (`HOOK_ABORTED`).
  * - Return `void`/`undefined` to allow the commit as-is.
@@ -144,11 +144,19 @@ export interface EarsAdmin {
   replacedElsewhere(): number | undefined;
   /** Adopts an external replacement epoch, clearing the `DATA_REPLACED` write fence if still current. */
   adoptReplacement(epoch: number): boolean;
+  /**
+   * Stops all query and closure watches registered on this `EarsEngine` instance without closing
+   * the underlying database or affecting watches on sibling `EarsEngine` instances. Cancels armed
+   * timers, untracks read sets, and resolves pending `caughtUp()` / `settledAsync()` / `onSettled()`
+   * waiters synchronously (including when called mid-flush inside a watch callback). New watches
+   * may still be registered afterward while the database remains open.
+   */
+  stopWatches(): void;
   close(): void;
 }
 
 /**
- * Primary instance-scoped EARS v2 engine handle wrapping an `EarsDatabase`.
+ * Primary instance-scoped EARS v3 engine handle wrapping an `EarsDatabase`.
  *
  * Holds zero module-level state: every write, query, hook, and watch is scoped strictly to this instance.
  */
@@ -185,7 +193,7 @@ export interface EarsEngine {
    */
   read<T>(fn: () => T): T;
   /**
-   * Executes a strictly-synchronous callback inside a write transaction (or native LMDB savepoint when nested).
+   * Executes a strictly-synchronous callback inside a write transaction (or native savepoint when nested).
    *
    * - Reads (`get`, `getField`, `getEdges`, `query`, `getCounter`) and writes see all uncommitted writes immediately (RYOW).
    * - Throwing rolls back this transaction (or nested savepoint only, preserving outer writes).
@@ -278,13 +286,14 @@ function hasPendingIndexMaintenance(statuses: readonly IndexStatus[]): boolean {
   return false;
 }
 
-/** Creates an instance-scoped EARS v2 engine over an open `EarsDatabase`. */
+/** Creates an instance-scoped EARS v3 engine over an open `EarsDatabase`. */
 export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
   const db = options.database;
   const clock = options.clock ?? createSystemClock();
   const observer = options.observer;
   let txnDepth = 0;
   let hookDepth = 0;
+  let ownsOuterUnit = false;
   const cursors = new CursorUnitTracker();
   const isInWriteTxn = (): boolean => {
     if (txnDepth > 0 || hookDepth > 0) return true;
@@ -412,6 +421,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         return ran;
       },
       stopAll: (permanent = false) => stopAllClosureWatches(permanent),
+      ownsOuterUnit: () => ownsOuterUnit,
     },
     options.warn,
   );
@@ -571,9 +581,10 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     const realPayload = asRealUint8Array(payload);
     const requestBytes = realPayload !== null ? realPayload.byteLength : 0;
     const standaloneOuter = !isInWriteTxn();
+    const enteredCursorUnit = !cursors.hasActiveUnit;
     const finish = observer?.start({ kind: 'write', ops, watch: false, inUnit: !standaloneOuter });
     let result: BatchResult;
-    if (standaloneOuter) {
+    if (enteredCursorUnit) {
       cursors.enterOuterUnit();
     }
     try {
@@ -588,7 +599,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       });
       throw earsErr;
     } finally {
-      if (standaloneOuter) {
+      if (enteredCursorUnit) {
         cursors.leaveOuterUnit();
       }
       if (!isInWriteTxn()) {
@@ -688,8 +699,8 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       }
     },
     purgeArchived(typeName: string): number {
-      const enteredOuter = !isInWriteTxn();
-      if (enteredOuter) {
+      const enteredCursorUnit = !cursors.hasActiveUnit;
+      if (enteredCursorUnit) {
         cursors.enterOuterUnit();
       }
       try {
@@ -697,11 +708,13 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       } catch (error) {
         throw toEarsError(error);
       } finally {
-        if (enteredOuter) {
+        if (enteredCursorUnit) {
           cursors.leaveOuterUnit();
         }
-        pump.notifyMutation();
-        notifyMaintenanceWork();
+        if (!isInWriteTxn()) {
+          pump.notifyMutation();
+          notifyMaintenanceWork();
+        }
       }
     },
     driveBackgroundWork(maxEntities?: number): boolean {
@@ -836,7 +849,11 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       }
     },
     cursor(name: string): CursorToken {
-      return cursors.read(name, (n) => db.readCursorRaw(n));
+      return cursors.read(
+        name,
+        (n) => db.readCursorRaw(n),
+        () => (db.inUnit() ? db.lastCommit() : null),
+      );
     },
     advanceCursor(token: CursorToken, value: CursorAdvanceInput): void {
       cursors.advance(token, value, db.readOnly, (n, pin, rev, spec) => db.advanceCursorRaw(n, pin, rev, spec));
@@ -920,6 +937,9 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         pump.notifyMutation();
       }
       return adopted;
+    },
+    stopWatches(): void {
+      pump.stopAll();
     },
     close(): void {
       try {
@@ -1036,6 +1056,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       return runReadOnlyWithReceipt(fn, opts);
     }
     const isOuter = !isInWriteTxn();
+    const enteredCursorUnit = !cursors.hasActiveUnit;
     const finish = isOuter
       ? observer?.start({ kind: 'unit', ops: 1, watch: false, inUnit: false })
       : undefined;
@@ -1044,12 +1065,15 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     let aborted = false;
     let userThrew = false;
     let userError: unknown;
-    if (isOuter) {
+    if (enteredCursorUnit) {
       cursors.enterOuterUnit();
     } else {
       cursors.pushSavepoint();
     }
     let savepointSettled = false;
+    if (isOuter) {
+      ownsOuterUnit = true;
+    }
     try {
       txnDepth++;
       try {
@@ -1077,7 +1101,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
           return result;
         }, opts) as TransactReceipt<T>;
         committedSeq = receipt.seq;
-        if (!isOuter) {
+        if (!enteredCursorUnit) {
           cursors.commitSavepoint();
           savepointSettled = true;
         }
@@ -1086,7 +1110,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       }
     } catch (error) {
       aborted = true;
-      if (!isOuter && !savepointSettled) {
+      if (!enteredCursorUnit && !savepointSettled) {
         cursors.rollbackSavepoint();
         savepointSettled = true;
       }
@@ -1103,8 +1127,11 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       finish?.({ outcome: 'aborted', requestBytes: 0, responseBytes: 0, errorCode: earsErr.code });
       throw earsErr;
     } finally {
-      if (isOuter) {
+      if (enteredCursorUnit) {
         cursors.leaveOuterUnit();
+      }
+      if (isOuter) {
+        ownsOuterUnit = false;
         const didWrite = committedSeq !== null;
         pump.notifyUnitFinished(didWrite, aborted);
         if (didWrite) {
@@ -1307,6 +1334,13 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         hookId = db.registerBeforeCommit(
           typeNames === null ? null : (typeNames as Array<string>),
           (delta: CommitDelta): unknown => {
+            const enteredCursorUnit = !cursors.hasActiveUnit;
+            if (enteredCursorUnit) {
+              cursors.enterOuterUnit();
+            } else {
+              cursors.pushSavepoint();
+            }
+            let savepointSettled = false;
             hookDepth++;
             try {
               const ret: unknown = callback(delta);
@@ -1316,14 +1350,26 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
                   'beforeCommit hooks must be synchronous (Promises and async callbacks are forbidden)',
                 );
               }
-              if (typeof ret === 'function') {
-                return encodeBatch(ret as (b: BatchWriter) => void);
+              const encoded =
+                typeof ret === 'function' ? encodeBatch(ret as (b: BatchWriter) => void) : ret;
+              if (!enteredCursorUnit) {
+                cursors.commitSavepoint();
+                savepointSettled = true;
               }
               // Pass invalid return types straight to the native binding so it raises
               // exact `ASYNC_CALLBACK_FORBIDDEN` / `INVALID_ARGUMENT` error codes cleanly.
-              return ret;
+              return encoded;
+            } catch (error) {
+              if (!enteredCursorUnit && !savepointSettled) {
+                cursors.rollbackSavepoint();
+                savepointSettled = true;
+              }
+              throw error;
             } finally {
               hookDepth--;
+              if (enteredCursorUnit) {
+                cursors.leaveOuterUnit();
+              }
             }
           },
         );
@@ -1376,7 +1422,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
             return;
           }
           entry.running = true;
-          const runWaiters = entry.waiters.splice(0);
+          const preRunWaiterCount = entry.waiters.length;
           try {
             const slowWatch = options.warn?.slowWatch;
             const slowThreshold =
@@ -1458,7 +1504,8 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
               // `heard()` itself committed new mutations; re-schedule while resolving pre-run waiters.
               scheduleClosureWatch(entry, 1);
             }
-            for (const resolve of runWaiters) resolve();
+            const settledWaiters = entry.waiters.splice(0, preRunWaiterCount);
+            for (const resolve of settledWaiters) resolve();
             pump.notifyClosureSettled();
           }
         },

@@ -238,6 +238,7 @@ export interface ClosureWatchBridge {
   readonly onUnitFinished: (didWrite: boolean) => void;
   readonly flushSync: () => number;
   readonly stopAll: (permanent?: boolean) => void;
+  readonly ownsOuterUnit?: () => boolean;
 }
 
 type DrainDueWatchResult =
@@ -364,7 +365,7 @@ export class WatchPump implements WatchController {
     try {
       const unsub = this.#crossProcessWake.subscribe(() => {
         if (this.#stopped || !this.#hasAnyWatches()) return;
-        if (this.#isInWriteTxn?.()) return;
+        if (this.#isInWriteTxnNow()) return;
         try {
           const dirtied = this.catchUpCrossProcess();
           if (dirtied.length === 0 && (this.#closureBridge?.activeCount() ?? 0) > 0) {
@@ -568,9 +569,7 @@ export class WatchPump implements WatchController {
     this.#closureBridge?.onUnitFinished(didWrite);
     if (didWrite) {
       this.notifyMutation();
-      return;
-    }
-    if (aborted) {
+    } else if (aborted) {
       this.#scheduleQueryWatches();
     }
     if (!this.#pumping) {
@@ -637,6 +636,8 @@ export class WatchPump implements WatchController {
 
   settled(): boolean {
     if (this.#stopped) return true;
+    if (!this.#hasAnyWatches()) return true;
+    if (this.#pumping) return false;
     const closureSettled = this.#closureBridge?.isSettled() ?? true;
     if (!closureSettled) return false;
     if (this.#entries.size === 0) return true;
@@ -651,7 +652,7 @@ export class WatchPump implements WatchController {
     return new Promise<void>((resolve, reject) => {
       let alreadySettled = false;
       try {
-        alreadySettled = !this.#pumping && !this.#isInWriteTxnNow() && this.settled();
+        alreadySettled = !this.#isInWriteTxnNow() && this.settled();
       } catch (error) {
         reject(toEarsError(error));
         return;
@@ -668,6 +669,8 @@ export class WatchPump implements WatchController {
         } catch {
           // Isolated; `#notifySettledIfReady` / error handler resolves or rejects waiters.
         }
+      } else {
+        this.#armPostForeignUnitSettlementIfNeeded();
       }
     });
   }
@@ -685,18 +688,20 @@ export class WatchPump implements WatchController {
   }
 
   onSettled(listener: () => void): () => void {
-    if (!this.#pumping && this.settled()) {
+    if (!this.#isInWriteTxnNow() && this.settled()) {
       listener();
       return () => {};
     }
     const token = { run: listener };
     this.#settledListeners.add(token);
+    this.#armPostForeignUnitSettlementIfNeeded();
     return () => {
       this.#settledListeners.delete(token);
     };
   }
 
   stopAll(): void {
+    this.#rescheduleAfterPump = false;
     this.#clearTimer();
     this.#teardownWakeSubscription();
     const watchIds = [...this.#entries.keys()];
@@ -704,7 +709,33 @@ export class WatchPump implements WatchController {
       this.#unregister(watchId);
     }
     this.#closureBridge?.stopAll();
-    if (!this.#pumping) this.#notifySettledIfReady();
+    this.#notifySettledIfReady();
+  }
+
+  #armPostForeignUnitSettlementIfNeeded(): void {
+    if (
+      this.#stopped
+      || this.#pumping
+      || this.#settledListeners.size === 0
+      || (this.#closureBridge?.ownsOuterUnit?.() ?? false)
+      || !this.#isInWriteTxnNow()
+      || this.#armedDeadlineMs !== null
+    ) {
+      return;
+    }
+    try {
+      this.#armedDeadlineMs = this.#nowMs();
+      this.#timer.arm(0, () => {
+        this.#armedDeadlineMs = null;
+        if (this.#stopped) return;
+        if (!this.#pumping) {
+          this.#scheduleQueryWatches();
+          this.#notifySettledIfReady();
+        }
+      });
+    } catch {
+      this.#armedDeadlineMs = null;
+    }
   }
 
   markClosed(): void {
@@ -717,7 +748,10 @@ export class WatchPump implements WatchController {
 
   #notifySettledIfReady(): void {
     if (this.#settledListeners.size === 0) return;
-    if (this.#isInWriteTxnNow()) return;
+    if (this.#isInWriteTxnNow()) {
+      this.#armPostForeignUnitSettlementIfNeeded();
+      return;
+    }
     let isSettled: boolean;
     try {
       isSettled = this.settled();

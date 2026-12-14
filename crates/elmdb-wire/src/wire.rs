@@ -187,8 +187,21 @@ pub fn encode_batch(return_flags: CommitReturnFlags, ops: &[WireOp]) -> Vec<u8> 
     out
 }
 
+/// Maximum allowed size of an `EWB2` binary batch wire frame (`256 MiB`).
+pub const MAX_WIRE_BATCH_BYTES: usize = 256 * 1024 * 1024;
+
 /// Decodes a binary batch frame in one single pass.
 pub fn decode_batch(buf: &[u8]) -> Result<DecodedBatch> {
+    decode_batch_with_max_bytes(buf, MAX_WIRE_BATCH_BYTES)
+}
+
+fn decode_batch_with_max_bytes(buf: &[u8], max_bytes: usize) -> Result<DecodedBatch> {
+    if buf.len() > max_bytes {
+        return Err(ElmdbError::new(
+            ErrorCode::InvalidWireFrame,
+            format!("wire batch frame size {} exceeds maximum {max_bytes} bytes", buf.len()),
+        ));
+    }
     let mut r = SliceReader::new(buf);
     if r.take(4)? != BATCH_MAGIC {
         return Err(ElmdbError::new(ErrorCode::InvalidWireFrame, "bad batch wire magic"));
@@ -470,5 +483,11 @@ mod tests {
         let encoded = encode_batch(CommitReturnFlags::NONE, &ops);
         let decoded = decode_batch(&encoded).unwrap();
         assert_eq!(decoded.ops, ops);
+        assert_eq!(MAX_WIRE_BATCH_BYTES, 256 * 1024 * 1024);
+        assert_eq!(decode_batch_with_max_bytes(&encoded, encoded.len()).unwrap().ops, ops);
+        assert_eq!(
+            decode_batch_with_max_bytes(&encoded, encoded.len() - 1).unwrap_err().code,
+            ErrorCode::InvalidWireFrame
+        );
     }
 }

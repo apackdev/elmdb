@@ -102,6 +102,25 @@ function freezeCursorValue(val: CursorValue): CursorValue {
 interface CursorSlotState {
   readonly stateId: number;
   readonly symbolic?: CursorValue;
+  readonly symbolicRev?: number;
+}
+
+function projectRawCursorValue(raw: RawStoredCursor, activeReadsFrom: number | null): CursorValue {
+  const pos: ChangedPosition | 'thisCommit' =
+    activeReadsFrom !== null && raw.position.sequence > activeReadsFrom
+      ? 'thisCommit'
+      : raw.position;
+  const pass: number | 'thisCommit' | undefined =
+    raw.pass === undefined
+      ? undefined
+      : activeReadsFrom !== null && raw.pass > activeReadsFrom
+        ? 'thisCommit'
+        : raw.pass;
+  return freezeCursorValue({
+    position: pos,
+    ...(pass !== undefined && { pass }),
+    version: raw.version,
+  });
 }
 
 /**
@@ -122,6 +141,10 @@ export class CursorUnitTracker {
   #activeUnitId: number | null = null;
   #slots = new Map<string, CursorSlotState>();
   #savepoints: Array<Map<string, CursorSlotState>> = [];
+
+  get hasActiveUnit(): boolean {
+    return this.#activeUnitId !== null;
+  }
 
   enterOuterUnit(): void {
     this.#activeUnitId = this.#nextUnitId++;
@@ -153,6 +176,7 @@ export class CursorUnitTracker {
   read(
     name: string,
     readRaw: (cursorName: string) => RawStoredCursor | null,
+    getActiveReadsFrom?: () => number | null,
   ): CursorToken {
     if (typeof name !== 'string' || name.length === 0) {
       throw new EarsError('INVALID_ARGUMENT', 'cursor name must be a non-empty string');
@@ -163,16 +187,17 @@ export class CursorUnitTracker {
     } catch (error) {
       throw toEarsError(error);
     }
+    let activeReadsFrom: number | null = null;
+    if (raw !== null && getActiveReadsFrom !== undefined) {
+      try {
+        activeReadsFrom = getActiveReadsFrom();
+      } catch (error) {
+        throw toEarsError(error);
+      }
+    }
 
     if (this.#activeUnitId === null) {
-      const value =
-        raw === null
-          ? undefined
-          : freezeCursorValue({
-              position: raw.position,
-              ...(raw.pass !== undefined && { pass: raw.pass }),
-              version: raw.version,
-            });
+      const value = raw === null ? undefined : projectRawCursorValue(raw, activeReadsFrom);
       const tok = new LiveCursorToken(name, value);
       this.#tokenMeta.set(tok, {
         unitId: 0,
@@ -191,14 +216,10 @@ export class CursorUnitTracker {
     }
 
     let value: CursorValue | undefined;
-    if (slot.symbolic !== undefined) {
+    if (slot.symbolic !== undefined && raw !== null && slot.symbolicRev === raw.rev) {
       value = freezeCursorValue(slot.symbolic);
     } else if (raw !== null) {
-      value = freezeCursorValue({
-        position: raw.position,
-        ...(raw.pass !== undefined && { pass: raw.pass }),
-        version: raw.version,
-      });
+      value = projectRawCursorValue(raw, activeReadsFrom);
     }
 
     const tok = new LiveCursorToken(name, value);
@@ -264,7 +285,7 @@ export class CursorUnitTracker {
 
     this.#slots.set(meta.name, {
       stateId: this.#nextStateId++,
-      ...(symbolic !== undefined && { symbolic }),
+      ...(symbolic !== undefined && { symbolic, symbolicRev: stored.rev }),
     });
   }
 

@@ -1480,15 +1480,6 @@ impl KvStore for SimKvStore {
         })
     }
 
-    fn open_subdb_ro(
-        &self,
-        txn: &Self::RoTxn<'_>,
-        name: &str,
-        flags: DbFlags,
-    ) -> Result<Option<SubDbHandle>, StorageError> {
-        txn.open_subdb_existing(name, flags)
-    }
-
     fn sync(&self) -> Result<(), StorageError> {
         if Self::take_fault(&self.inject_sync_io_fails) {
             return Err(StorageError::Io(std::io::Error::other("injected simulated sync I/O error")));

@@ -74,8 +74,8 @@ with tempfile.TemporaryDirectory(prefix="elmdb-erofs-mutation-") as temporary:
         archive.extractall(root)
     source = root / "crates/elmdb/src/db/open.rs"
     code = source.read_text()
-    target = "HardwoodKvStore::open_with_options(\n            &dir,\n            opts.read_only,\n            opts.unsafe_test_feed_cap_segments,\n            opts.unsafe_test_no_sync,\n            opts.owner_thread,\n        )"
-    replacement = "HardwoodKvStore::open_with_options(\n            &dir,\n            false,\n            opts.unsafe_test_feed_cap_segments,\n            opts.unsafe_test_no_sync,\n            opts.owner_thread,\n        )"
+    target = "HardwoodKvStore::open_with_options(\n                &dir,\n                opts.read_only,\n                opts.unsafe_test_feed_cap_segments,\n                opts.unsafe_test_no_sync,\n                opts.owner_thread,\n            )"
+    replacement = "HardwoodKvStore::open_with_options(\n                &dir,\n                false,\n                opts.unsafe_test_feed_cap_segments,\n                opts.unsafe_test_no_sync,\n                opts.owner_thread,\n            )"
     assert code.count(target) == 1, "expected exact HardwoodKvStore open call in db/open.rs"
     source.write_text(code.replace(target, replacement))
     negative = mounted(executable(root, {**os.environ, "CARGO_TARGET_DIR": scratch_target}))

@@ -5,20 +5,8 @@ use thiserror::Error;
 /// Storage-layer error taxonomy shared across Hardwood and simulation backends.
 #[derive(Debug, Error)]
 pub enum StorageError {
-    #[error("key not found")]
-    NotFound,
-
-    #[error("key already exists")]
-    KeyExist,
-
-    #[error("database directory '{0}' is already open in this process")]
-    DatabaseLocked(String),
-
     #[error("storage was opened read-only")]
     ReadOnly,
-
-    #[error("write transaction has too many dirty pages")]
-    TxnFull,
 
     #[error("key or value exceeds storage size limit (len={len})")]
     BadValSize { len: usize },

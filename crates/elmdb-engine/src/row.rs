@@ -505,28 +505,6 @@ enum ExtraPlan<'a> {
     ReuseSpilled,
 }
 
-/// Overwrites only the 24 fixed timestamp bytes (`created_at_ms`, `updated_at_ms`, `trashed_at_ms`)
-/// inside an already-encoded `PackedRow` buffer without decoding blobs or re-compressing fields.
-pub(crate) fn patch_row_timestamps_in_place(
-    raw: &mut [u8],
-    created_at_ms: i64,
-    updated_at_ms: i64,
-    trashed_at_ms: i64,
-) -> Result<()> {
-    let _ = decode_row_header_ref(raw)?;
-    let dst = raw.get_mut(16..40).ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "truncated PackedRow header"))?;
-    if let Some(s) = dst.get_mut(0..8) {
-        s.copy_from_slice(&created_at_ms.to_le_bytes());
-    }
-    if let Some(s) = dst.get_mut(8..16) {
-        s.copy_from_slice(&updated_at_ms.to_le_bytes());
-    }
-    if let Some(s) = dst.get_mut(16..24) {
-        s.copy_from_slice(&trashed_at_ms.to_le_bytes());
-    }
-    Ok(())
-}
-
 /// Encodes `row` into hybrid packed-row bytes + spilled `blobs` payloads.
 pub fn encode_row(row: &PackedRow) -> Result<EncodedRow> {
     encode_row_with_reuse_preserving_blobs(row, None, &[])
@@ -3568,18 +3546,7 @@ mod tests {
         assert!(blob_map.contains_key(&FieldId(2)));
         assert!(blob_map.contains_key(&FieldId(4)));
 
-        // 1. `patch_row_timestamps_in_place` matches full decode + re-encode byte-for-byte.
-        let mut patched_raw = enc.row_bytes.clone();
-        patch_row_timestamps_in_place(&mut patched_raw, 1111, 2222, 3333).unwrap();
-        let mut expected_ts = row.clone();
-        expected_ts.header.created_at_ms = 1111;
-        expected_ts.header.updated_at_ms = 2222;
-        expected_ts.header.trashed_at_ms = 3333;
-        assert_eq!(patched_raw, encode_row(&expected_ts).unwrap().row_bytes);
-        // Truncated header fails closed.
-        assert_eq!(patch_row_timestamps_in_place(&mut [0u8; 10], 1, 2, 3).unwrap_err().code, ErrorCode::Corrupted);
-
-        // 2. Single-pass `decode_inline_field_ref` decodes Array and Object inline fields cleanly.
+        // 1. Single-pass `decode_inline_field_ref` decodes Array and Object inline fields cleanly.
         let rref = PackedRowRef::parse(&enc.row_bytes).unwrap();
         let arr_val = rref.get_field_ref(FieldId(3), |_| Ok(None)).unwrap().unwrap().into_owned();
         assert_eq!(arr_val, row.fields[&FieldId(3)]);

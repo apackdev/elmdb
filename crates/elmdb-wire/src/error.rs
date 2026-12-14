@@ -217,11 +217,7 @@ impl ElmdbError {
 impl From<StorageError> for ElmdbError {
     fn from(err: StorageError) -> Self {
         let code = match &err {
-            StorageError::NotFound => ErrorCode::EntityNotFound,
-            StorageError::KeyExist => ErrorCode::EntityAlreadyExists,
             StorageError::StorageFull(_) => ErrorCode::StorageFull,
-            StorageError::TxnFull => ErrorCode::TxnFull,
-            StorageError::DatabaseLocked(_) => ErrorCode::DatabaseLocked,
             StorageError::ReadOnly => ErrorCode::ReadOnly,
             StorageError::BadValSize { .. } | StorageError::InvalidArgument(_) => ErrorCode::InvalidArgument,
             StorageError::Corrupted(_) => ErrorCode::Corrupted,
@@ -261,8 +257,8 @@ mod tests {
         assert_eq!(ErrorCode::NotInHistory.as_str(), "NOT_IN_HISTORY");
         let nih = super::ElmdbError::from(elmdb_storage::StorageError::NotInHistory("trimmed".into()));
         assert_eq!(nih.code, ErrorCode::NotInHistory);
-        let txn_full = super::ElmdbError::from(elmdb_storage::StorageError::TxnFull);
-        assert_eq!(txn_full.code, ErrorCode::TxnFull);
+        let full = super::ElmdbError::from(elmdb_storage::StorageError::StorageFull("disk full".into()));
+        assert_eq!(full.code, ErrorCode::StorageFull);
         let ts = ErrorCode::ts_type_definition();
         for code in ErrorCode::ALL {
             assert!(!code.as_str().is_empty());

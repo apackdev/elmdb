@@ -24,7 +24,7 @@ env:
 
 jobs:
   miri:
-    name: Miri (pure-Rust v2 unit tests)
+    name: Miri (pure-Rust v3 unit tests)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -36,7 +36,7 @@ jobs:
           key: miri
       - name: prepare miri sysroot
         run: cargo +nightly miri setup
-      - name: run pure-Rust v2 unit tests under Miri
+      - name: run pure-Rust v3 unit tests under Miri
         run: |
           set -euo pipefail
           run_miri() {
@@ -99,8 +99,16 @@ jobs:
           cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu \
             -p elmdb-storage \
             -p elmdb-os \
+            -p elmdb-sim \
             -p elmdb-hardwood \
-            -p elmdb-projections \
+            -p elmdb-wire \
             -p elmdb-engine \
+            -p elmdb-projections \
+            -p elmdb-vec \
+            -p elmdb-query \
+            -p elmdb-invalidation \
             -p elmdb \
-            --lib --tests -- --color never
+            -p elmdb-cli \
+            --lib --bins --tests -- --color never
+          cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu \
+            -p elmdb-node --lib -- --color never

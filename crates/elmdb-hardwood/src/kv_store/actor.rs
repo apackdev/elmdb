@@ -383,6 +383,7 @@ impl Drop for ActorExitGuard {
 pub(super) fn run_actor_thread(
     dir: PathBuf,
     read_only: bool,
+    existing_only: bool,
     feed_cap_segments: Option<u64>,
     test_no_sync: bool,
     cmd_queue: Arc<Queue<ActorCmd>>,
@@ -393,10 +394,10 @@ pub(super) fn run_actor_thread(
 ) {
     let _exit_guard = ActorExitGuard { cmd_queue: Arc::clone(&cmd_queue), closed, shutdown_done };
 
-    // Check `read_only` empty/missing directory (following directory symlinks) before opening so
-    // `NO_DATABASE` is returned without creating any files (`api-decisions.md` §4 & `apack-contract.spec.ts`).
+    // Check `read_only` / `existing_only` empty/missing directory (following directory symlinks) before
+    // opening so `NO_DATABASE` is returned without creating any files (`api-decisions.md` §4 & `apack-contract.spec.ts`).
     let data_existed = dir.join("data").exists();
-    if read_only {
+    if read_only || existing_only {
         match std::fs::symlink_metadata(&dir) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 startup_reply.send(Err(StorageError::NoDatabase(format!(
@@ -434,7 +435,8 @@ pub(super) fn run_actor_thread(
         if test_no_sync {
             hw_options = hw_options.test_no_sync();
         }
-        HardwoodStore::open_with_mode_options_and_no_sync(&dir, OpenMode::OpenOrCreate, hw_options, test_no_sync)
+        let mode = if existing_only { OpenMode::OpenExisting } else { OpenMode::OpenOrCreate };
+        HardwoodStore::open_with_mode_options_and_no_sync(&dir, mode, hw_options, test_no_sync)
     };
     let store = match store {
         Ok(s) => s,

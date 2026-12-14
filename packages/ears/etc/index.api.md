@@ -307,6 +307,7 @@ export interface EarsAdmin {
     setSchema(schema: Schema): SchemaChange;
     // (undocumented)
     stats(): DatabaseStats;
+    stopWatches(): void;
     // (undocumented)
     sync(): void;
     // (undocumented)

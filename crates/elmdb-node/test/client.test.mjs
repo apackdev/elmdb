@@ -230,3 +230,135 @@ test('Stack 4: symmetric encodeWireValue / decodeWireValue round-trip losslessly
   assert.throws(() => decodeWireValue(new Uint8Array([0, 0])), RangeError);
   assert.throws(() => decodeWireValue(new Uint8Array([0x99])), RangeError);
 });
+
+test('Stage E (C5 + M4): WireWriter u32/frame/DAG bounds and WireReader canonical validation', (t) => {
+  // 1. C5: Shared-ref DAG exceeding 1,000,000 nodes (1,001 * 1,000 + 1,002 = 1,002,002 nodes) fails fast with RangeError
+  const sharedLeaf = new Array(1_000).fill(1);
+  const dag = new Array(1_001).fill(sharedLeaf);
+  assert.throws(() => encodeWireValue({ root: dag }), RangeError);
+  assert.throws(() => buildWireBatch((b) => { b.create('Item', { title: 'dag', meta: { root: dag } }); }), RangeError);
+
+  // 2. C5: Frame exceeding MAX_WIRE_BATCH_BYTES (256 MiB) fails fast before copying
+  const tooBig = new Uint8Array(256 * 1024 * 1024 + 1);
+  assert.throws(() => encodeWireValue(tooBig), RangeError);
+
+  // 3. M4: ECMA Date boundaries (±8_640_000_000_000_000 ms) round-trip; out-of-range Timestamp bytes reject
+  for (const boundMs of [-8_640_000_000_000_000, 8_640_000_000_000_000]) {
+    const d = new Date(boundMs);
+    const enc = encodeWireValue(d);
+    const dec = decodeWireValue(enc);
+    assert.ok(dec instanceof Date);
+    assert.equal(dec.getTime(), boundMs);
+  }
+  assert.throws(() => encodeWireValue(new Date(Number.NaN)), RangeError);
+
+  const makeTsFrame = (/** @type {bigint} */ ms, ns = 0) => {
+    const b = new Uint8Array(13);
+    const dv = new DataView(b.buffer);
+    b[0] = 5;
+    dv.setBigInt64(1, ms, true);
+    dv.setUint32(9, ns, true);
+    return b;
+  };
+  assert.throws(() => decodeWireValue(makeTsFrame(8_640_000_000_000_001n)), RangeError);
+  assert.throws(() => decodeWireValue(makeTsFrame(-8_640_000_000_000_001n)), RangeError);
+  assert.throws(() => decodeWireValue(makeTsFrame(0n, 1_000_000_000)), RangeError);
+
+  // 4. M4: Negative zero (-0.0) float wire bytes rejected; +0.0 accepted as +0
+  const posZeroFrame = new Uint8Array([4, 0, 0, 0, 0, 0, 0, 0, 0]);
+  const posZero = decodeWireValue(posZeroFrame);
+  assert.ok(Object.is(posZero, 0));
+  const negZeroFrame = new Uint8Array([4, 0, 0, 0, 0, 0, 0, 0, 0x80]);
+  assert.throws(() => decodeWireValue(negZeroFrame), RangeError);
+
+  // 5. M4: Object '__proto__' key, duplicate keys, and unsorted UTF-8 keys (including U+E000 vs U+1F600) rejected
+  const encRawObject = (/** @type {Array<[string, number]>} */ pairs) => {
+    const te = new TextEncoder();
+    /** @type {Array<[Uint8Array, number]>} */
+    const parts = [];
+    let bodyLen = 4;
+    for (const [k, v] of pairs) {
+      const kb = te.encode(k);
+      parts.push([kb, v]);
+      bodyLen += 4 + kb.length + 1; // bool tag 1/2
+    }
+    const out = new Uint8Array(1 + 4 + bodyLen);
+    const dv = new DataView(out.buffer);
+    out[0] = 11;
+    dv.setUint32(1, bodyLen, true);
+    dv.setUint32(5, pairs.length, true);
+    let pos = 9;
+    for (const [kb, tag] of parts) {
+      dv.setUint32(pos, kb.length, true);
+      pos += 4;
+      out.set(kb, pos);
+      pos += kb.length;
+      out[pos++] = tag;
+    }
+    return out;
+  };
+  assert.throws(() => decodeWireValue(encRawObject([['__proto__', 2]])), RangeError);
+  assert.throws(() => decodeWireValue(encRawObject([['a', 1], ['a', 2]])), RangeError);
+  assert.throws(() => decodeWireValue(encRawObject([['b', 1], ['a', 2]])), RangeError);
+  // UTF-8 byte order: '\uE000' (EE 80 80) < '😀' (F0 9F 98 80), whereas UTF-16 code units have 0xE000 > 0xD83D!
+  const validUtf8Order = decodeWireValue(encRawObject([['\uE000', 1], ['😀', 2]]));
+  assert.deepStrictEqual(validUtf8Order, { '\uE000': false, '😀': true });
+  assert.throws(() => decodeWireValue(encRawObject([['😀', 2], ['\uE000', 1]])), RangeError);
+
+  // 6. Corrupt Array/Object count exceeding byteLen fails fast before allocating/looping
+  const badArrCount = new Uint8Array(9);
+  badArrCount[0] = 10;
+  new DataView(badArrCount.buffer).setUint32(1, 4, true);
+  new DataView(badArrCount.buffer).setUint32(5, 999_999, true);
+  assert.throws(() => decodeWireValue(badArrCount), RangeError);
+
+  const badObjCount = new Uint8Array(9);
+  badObjCount[0] = 11;
+  new DataView(badObjCount.buffer).setUint32(1, 4, true);
+  new DataView(badObjCount.buffer).setUint32(5, 999_999, true);
+  assert.throws(() => decodeWireValue(badObjCount), RangeError);
+
+  // 7. Native N-API `codec.rs` + `coerce.rs` ECMA Date boundary round-trip & out-of-range filter rejection
+  const dir = mkdtempSync(join(tmpdir(), 'elmdb-stage-e-dates-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const db = Database.open(dir, { schema, unsafeTestNoSync: true });
+  t.after(() => db.close());
+
+  const minDate = new Date(-8_640_000_000_000_000);
+  const maxDate = new Date(8_640_000_000_000_000);
+  db.executeWireBatch(
+    buildWireBatch((b) => {
+      b.create('Item', { title: 'min', when: minDate }, 'Item-min');
+      b.create('Item', { title: 'max', when: maxDate }, 'Item-max');
+    }),
+  );
+  const gotMin = db.get('Item-min');
+  const gotMax = db.get('Item-max');
+  assert.ok(gotMin && gotMin.fields.when instanceof Date && gotMin.fields.when.getTime() === -8_640_000_000_000_000);
+  assert.ok(gotMax && gotMax.fields.when instanceof Date && gotMax.fields.when.getTime() === 8_640_000_000_000_000);
+
+  const qMax = db.query({
+    source: { kind: 'type', typeName: 'Item' },
+    steps: [{ kind: 'filter', expr: { op: 'eq', field: 'when', value: maxDate } }],
+    terminal: { kind: 'ids' },
+  });
+  assert.equal(qMax.kind, 'ids');
+  assert.deepStrictEqual(qMax.ids, ['Item-max']);
+
+  for (const badTsFilter of [
+    8_640_000_000_000_001,
+    -8_640_000_000_000_001,
+    { ms: 9_007_199_254_740_992 },
+    new Date(Number.NaN),
+  ]) {
+    assert.throws(
+      () =>
+        db.query({
+          source: { kind: 'type', typeName: 'Item' },
+          steps: [{ kind: 'filter', expr: { op: 'eq', field: 'when', value: badTsFilter } }],
+        }),
+      (/** @type {{ code?: string }} */ err) =>
+        err.code === 'VALIDATION_FAILED' || err.code === 'INVALID_ARGUMENT',
+    );
+  }
+});

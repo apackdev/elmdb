@@ -1,12 +1,12 @@
 import type { ErrorCode } from 'elmdb';
 
 /**
- * Canonical error codes produced by elmdb v2 and `@elmdb/ears`.
+ * Canonical error codes produced by elmdb v3 and `@elmdb/ears`.
  * Single source of truth generated from `crates/elmdb-wire/src/error.rs`.
  */
 export type EarsErrorCode = ErrorCode;
 
-/** Field names reserved by the elmdb v2 wire protocol and row model. */
+/** Field names reserved by the elmdb v3 wire protocol and row model. */
 export const RESERVED_FIELDS: readonly string[] = Object.freeze([
   '__proto__',
   'id',

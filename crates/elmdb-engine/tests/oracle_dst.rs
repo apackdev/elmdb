@@ -464,8 +464,12 @@ fn before_commit_hooks_see_writes_abort_atomically_and_enforce_cycle_limit() {
 
 #[test]
 fn review_hardening_savepoint_delta_rollback_nested_proto_and_archived_purge() {
-    // 1. Nested `__proto__` inside CanonicalValue::Object must be detected by `contains_proto_key()`.
-    let nested = CanonicalValue::object(vec![("__proto__".into(), CanonicalValue::Int(1))]).unwrap();
+    // 1. Nested `__proto__` is rejected at `CanonicalValue::object` construction AND detected on raw `Object` by `contains_proto_key()`.
+    assert_eq!(
+        CanonicalValue::object(vec![("__proto__".into(), CanonicalValue::Int(1))]).unwrap_err().code,
+        ErrorCode::ValidationFailed
+    );
+    let nested = CanonicalValue::Object(vec![("__proto__".into(), CanonicalValue::Int(1))]);
     assert!(nested.contains_proto_key());
 
     // 2. Savepoint rollback inside `transact` must roll back BOTH LMDB and delta/hook accumulators!
@@ -1173,63 +1177,6 @@ fn pr268_batch2_atomic_exec_batch_archived_fields_restore_extras_and_abort_savep
     assert!(unset_sum.entity_deltas[0].changed_fields.contains(elmdb_engine::row::EXTRA_BLOB_FIELD_ID));
     assert_eq!(engine.get_field("arch-extra", "legacy_blob").unwrap(), None);
     assert!(!engine.get_row("arch-extra").unwrap().unwrap().fields.contains_key("legacy_blob"));
-
-    // Exercise `restore_loaded_extra_fields` empty no-op (no maint_seq bump), validation guards,
-    // large spilled extra, and orphan blob cleanup when shrinking spilled extra inline (P2-1)!
-    let maint_before = {
-        let (ro, _) = engine.begin_read_pinned().unwrap();
-        elmdb_engine::read_maint_seq(&ro, &engine.dbs()).unwrap()
-    };
-    engine.restore_loaded_extra_fields(&[]).unwrap();
-    let maint_after = {
-        let (ro, _) = engine.begin_read_pinned().unwrap();
-        elmdb_engine::read_maint_seq(&ro, &engine.dbs()).unwrap()
-    };
-    assert_eq!(maint_after, maint_before, "empty restore_loaded_extra_fields must not bump maint_seq");
-
-    let mut bad_proto = BTreeMap::new();
-    bad_proto.insert("__proto__".into(), CanonicalValue::Int(1));
-    assert_eq!(
-        engine.restore_loaded_extra_fields(&[("arch-extra".into(), bad_proto)]).unwrap_err().code,
-        ErrorCode::ValidationFailed
-    );
-    let mut bad_nan = BTreeMap::new();
-    bad_nan.insert("bad_f".into(), CanonicalValue::Float(f64::NAN));
-    assert_eq!(
-        engine.restore_loaded_extra_fields(&[("arch-extra".into(), bad_nan)]).unwrap_err().code,
-        ErrorCode::ValidationFailed
-    );
-    let mut bad_ref = BTreeMap::new();
-    bad_ref.insert("dangling".into(), CanonicalValue::DanglingRef("x".into()));
-    assert_eq!(
-        engine.restore_loaded_extra_fields(&[("arch-extra".into(), bad_ref)]).unwrap_err().code,
-        ErrorCode::ValidationFailed
-    );
-    let big_extra = "E".repeat(6 * 1024);
-    let mut good_extra = BTreeMap::new();
-    good_extra.insert("big_extra".into(), CanonicalValue::String(big_extra.clone()));
-    engine.restore_loaded_extra_fields(&[("arch-extra".into(), good_extra)]).unwrap();
-    assert_eq!(engine.get_field("arch-extra", "big_extra").unwrap(), Some(CanonicalValue::String(big_extra.clone())));
-    {
-        let (ro, cur_schema) = engine.begin_read_pinned().unwrap();
-        let dbs = engine.dbs();
-        let k = elmdb_engine::lookup_ext_id_in_txn(&ro, &dbs, "arch-extra").unwrap().unwrap();
-        let (dump_row, dump_extra) = elmdb_engine::read_raw_dump_row(&ro, &cur_schema, &dbs, k).unwrap().unwrap();
-        assert_eq!(dump_row.fields.get("title"), Some(&CanonicalValue::String("extra".into())));
-        assert!(!dump_row.fields.contains_key("big_extra"));
-        assert_eq!(dump_extra.get("big_extra"), Some(&CanonicalValue::String(big_extra)));
-    }
-    // Overwriting spilled 6 KiB extra with a small 4-byte extra must delete the orphaned EXTRA_BLOB_FIELD_ID blob!
-    let mut small_extra = BTreeMap::new();
-    small_extra.insert("big_extra".into(), CanonicalValue::String("tiny".into()));
-    engine.restore_loaded_extra_fields(&[("arch-extra".into(), small_extra)]).unwrap();
-    assert_eq!(engine.get_field("arch-extra", "big_extra").unwrap(), Some(CanonicalValue::String("tiny".into())));
-    {
-        let (ro, _) = engine.begin_read_pinned().unwrap();
-        let dbs = engine.dbs();
-        let mut cur = ro.cursor(dbs.blobs).unwrap();
-        assert!(cur.first().unwrap().is_none(), "shrinking spilled extra inline must delete orphaned blob");
-    }
 }
 
 #[test]
@@ -1537,7 +1484,7 @@ fn pr273_adversarial_surface2_regressions() {
     assert_eq!(engine.rename_type("Target", "__proto__", false).unwrap_err().code, ErrorCode::InvalidArgument);
     assert_eq!(engine.rename_relation("LINKS", "__proto__").unwrap_err().code, ErrorCode::InvalidArgument);
 
-    // Reject `__archived_*` extra fields in Create, Patch, and restore_loaded_extra_fields.
+    // Reject `__archived_*` extra fields in Create and Patch.
     assert_eq!(
         engine
             .execute_batch(&[WireOp::Create {
@@ -1567,12 +1514,6 @@ fn pr273_adversarial_surface2_regressions() {
             }])
             .unwrap_err()
             .code,
-        ErrorCode::ValidationFailed
-    );
-    let mut bad_extra = BTreeMap::new();
-    bad_extra.insert("__archived_1_x".into(), CanonicalValue::Int(1));
-    assert_eq!(
-        engine.restore_loaded_extra_fields(&[("i1".into(), bad_extra)]).unwrap_err().code,
         ErrorCode::ValidationFailed
     );
 

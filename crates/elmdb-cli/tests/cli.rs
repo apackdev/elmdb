@@ -81,10 +81,17 @@ fn cli_inspect_check_rebuild_backup_dump_load_and_missing_db() {
     let out = cli().args(["--unknown-flag"]).output().unwrap();
     assert_eq!(out.status.code(), Some(2));
 
-    // Missing dir (runtime/DB error) refuses with exit code 3.
+    // Missing dir (runtime/DB error) refuses with exit code 3 across read-only AND read-write subcommands without creating files.
     let missing = tmp.path().join("does-not-exist");
     let out = cli().args(["inspect"]).arg(&missing).output().unwrap();
     assert_eq!(out.status.code(), Some(3));
+    assert!(!missing.exists());
+    let out = cli().args(["rebuild"]).arg(&missing).output().unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    assert!(!missing.exists());
+    let out = cli().args(["purge"]).arg(&missing).arg("doc").arg("--yes").output().unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    assert!(!missing.exists());
 
     // Destructive `purge` requires `--yes`: without it, exits 2 and preserves archived entities;
     // with `--yes`, exits 0 and destroys them.

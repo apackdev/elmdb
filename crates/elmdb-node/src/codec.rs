@@ -633,7 +633,10 @@ pub(crate) fn js_to_canonical_value(
                     clear_pending_exception(raw_env);
                     return Err(bad_arg("failed to read JS Date timestamp"));
                 }
-                if !ms.is_finite() {
+                if !ms.is_finite()
+                    || !((elmdb_wire::MIN_TIMESTAMP_MS as f64)..=(elmdb_wire::MAX_TIMESTAMP_MS as f64))
+                        .contains(&ms.trunc())
+                {
                     return Err(bad_arg("Invalid Date passed as query value"));
                 }
                 return Ok(CanonicalValue::Timestamp { ms: ms.trunc() as i64, ns: 0 });
@@ -819,7 +822,16 @@ pub(crate) fn canonical_value_to_raw(
             }
         }
         CanonicalValue::Float(f) => unsafe { napi::sys::napi_create_double(raw_env, *f, &mut out) },
-        CanonicalValue::Timestamp { ms, .. } => unsafe { napi::sys::napi_create_date(raw_env, *ms as f64, &mut out) },
+        CanonicalValue::Timestamp { ms, .. } => {
+            if !(elmdb_wire::MIN_TIMESTAMP_MS..=elmdb_wire::MAX_TIMESTAMP_MS).contains(ms) {
+                return Err(napi::Error::from_reason(format!(
+                    "timestamp ms {ms} outside ECMA Date range [{}..={}]",
+                    elmdb_wire::MIN_TIMESTAMP_MS,
+                    elmdb_wire::MAX_TIMESTAMP_MS
+                )));
+            }
+            unsafe { napi::sys::napi_create_date(raw_env, *ms as f64, &mut out) }
+        }
         CanonicalValue::String(s) | CanonicalValue::DanglingRef(s) => unsafe {
             napi::sys::napi_create_string_utf8(raw_env, s.as_ptr().cast(), s.len() as isize, &mut out)
         },

@@ -9,7 +9,7 @@ elmdb v3 is an embedded database for Node.js and Electron, written in Rust on to
 | `crates/elmdb-storage` | Layer 0: `KvStore` / `KvRead` / `KvWrite` / `KvCursor` traits, `CommitReceipt`, `StorageError`, lock-hierarchy wrappers (`MetaRwLock` / `locks::sync`), `Clock` seam |
 | `crates/elmdb-sim` | Layer 0 DST: deterministic in-memory `SimKvStore` with power-loss/crash-point/fsync fault injection & `SimClock` |
 | `crates/elmdb-hardwood` | Layer 0 Hardwood: `HardwoodStore` & `HardwoodKvStore` adapter over `hardwood`, lazy-writer `Unit`, native savepoints, `DurabilityWorker`, `wait_durable`, `read_tracked`/`changes`, zero-write `read_only` mount support |
-| `crates/elmdb-os` | Layer 0 OS helpers: audited platform `unsafe` for atomic directory swap (`swap_dirs_atomic`) and OS `BootId` (`platform_boot_id`) |
+| `crates/elmdb-os` | Layer 0 OS helpers: audited platform `unsafe` for atomic directory swap (`swap_dirs_atomic`) and fallback detection (`is_swap_unsupported`) |
 | `crates/elmdb-wire` | Layer 1: canonical `CanonicalValue`, unified exact numeric sort keys, `ErrorCode` single source of truth, zero-copy `EWB2` binary batch wire frame codec |
 | `crates/elmdb-engine` | Layer 1: `Engine<S: KvStore>`, `SchemaCatalog` with O(1) type/field/relation renames & archived types, `PackedRow` + >4 KiB zstd lazy blob handles, referential integrity (`RESTRICT`/`SET NULL`/`ALLOW DANGLING`), intra-batch `BatchSlot`, bounded `beforeCommit` savepoint hooks |
 | `crates/elmdb-projections` | Layer 2: unified `Projection` trait & `ProjectionRegistry` — structured value/unique/covering (`INCLUDE` + `previewField`), ICU order, BM25F WAND/block-max text, trigram/fuzzy, materialized rank, streaming `check()` & `rebuild()` |

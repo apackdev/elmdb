@@ -20,7 +20,7 @@ use crate::ids::{EntityKey, FieldId, FieldMask, IndexId, RelKey, RelKindId, Type
 use crate::row::{
     INLINE_BLOB_THRESHOLD, MAX_EXT_ID_BYTES, PackedEdge, PackedRow, PackedRowRef, RowHeader, blob_field_ids_of,
     blob_key, decode_row, decode_row_header, decode_row_skipping_blobs, encode_row,
-    encode_row_with_reuse_preserving_blobs, patch_row_timestamps_in_place,
+    encode_row_with_reuse_preserving_blobs,
 };
 #[cfg(test)]
 use crate::row::{encode_row_with_reuse, extra_maps_identical_repr};

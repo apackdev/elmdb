@@ -232,11 +232,13 @@ where
         }
         FieldKind::Timestamp => {
             if let Some(ms) = json_as_whole_i64(v) {
+                validate_timestamp_ms(ms)?;
                 return Ok(CanonicalValue::Timestamp { ms, ns: 0 });
             }
             if let Some(obj) = v.as_object()
                 && let Some(ms) = obj.get("ms").and_then(json_as_whole_i64)
             {
+                validate_timestamp_ms(ms)?;
                 let ns_raw = obj.get("ns").map_or(Some(0), json_as_whole_i64).ok_or_else(|| {
                     ElmdbError::new(ErrorCode::ValidationFailed, "timestamp ns must be a whole integer")
                 })?;
@@ -299,6 +301,21 @@ where
 }
 
 #[inline]
+fn validate_timestamp_ms(ms: i64) -> Result<()> {
+    if !(elmdb_wire::MIN_TIMESTAMP_MS..=elmdb_wire::MAX_TIMESTAMP_MS).contains(&ms) {
+        return Err(ElmdbError::new(
+            ErrorCode::ValidationFailed,
+            format!(
+                "timestamp ms {ms} outside ECMA Date range [{}..={}]",
+                elmdb_wire::MIN_TIMESTAMP_MS,
+                elmdb_wire::MAX_TIMESTAMP_MS
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[inline]
 pub(super) fn exact_f64_to_i64(f: f64) -> Option<i64> {
     (f.is_finite() && f.fract() == 0.0 && f >= (i64::MIN as f64) && f < (i64::MAX as f64)).then_some(f as i64)
 }
@@ -328,16 +345,38 @@ where
             other => Ok(other.clone()),
         },
         FieldKind::Timestamp => match v {
-            CanonicalValue::Timestamp { ms, ns } => Ok(CanonicalValue::Timestamp { ms: *ms, ns: *ns }),
-            CanonicalValue::Int(ms) => Ok(CanonicalValue::Timestamp { ms: *ms, ns: 0 }),
-            CanonicalValue::Float(f) => {
-                Ok(exact_f64_to_i64(*f).map_or_else(|| v.clone(), |ms| CanonicalValue::Timestamp { ms, ns: 0 }))
+            CanonicalValue::Timestamp { ms, ns } => {
+                validate_timestamp_ms(*ms)?;
+                if *ns >= 1_000_000_000 {
+                    return Err(ElmdbError::new(ErrorCode::ValidationFailed, "timestamp ns must be in 0..1e9"));
+                }
+                Ok(CanonicalValue::Timestamp { ms: *ms, ns: *ns })
             }
+            CanonicalValue::Int(ms) => {
+                validate_timestamp_ms(*ms)?;
+                Ok(CanonicalValue::Timestamp { ms: *ms, ns: 0 })
+            }
+            CanonicalValue::Float(f) => match exact_f64_to_i64(*f) {
+                Some(ms) => {
+                    validate_timestamp_ms(ms)?;
+                    Ok(CanonicalValue::Timestamp { ms, ns: 0 })
+                }
+                None => Ok(v.clone()),
+            },
             CanonicalValue::Object(entries) => {
-                if let Some(CanonicalValue::Int(ms)) = entries.iter().find_map(|(k, val)| (k == "ms").then_some(val)) {
+                let ms_opt = match entries.iter().find_map(|(k, val)| (k == "ms").then_some(val)) {
+                    Some(CanonicalValue::Int(ms)) => Some(*ms),
+                    Some(CanonicalValue::Float(f)) => exact_f64_to_i64(*f),
+                    _ => None,
+                };
+                if let Some(ms) = ms_opt {
+                    validate_timestamp_ms(ms)?;
                     let ns_raw = match entries.iter().find_map(|(k, val)| (k == "ns").then_some(val)) {
                         None => 0i64,
                         Some(CanonicalValue::Int(n)) => *n,
+                        Some(CanonicalValue::Float(f)) => exact_f64_to_i64(*f).ok_or_else(|| {
+                            ElmdbError::new(ErrorCode::ValidationFailed, "timestamp ns must be a whole integer")
+                        })?,
                         Some(_) => {
                             return Err(ElmdbError::new(
                                 ErrorCode::ValidationFailed,
@@ -348,7 +387,7 @@ where
                     if !(0..1_000_000_000).contains(&ns_raw) {
                         return Err(ElmdbError::new(ErrorCode::ValidationFailed, "timestamp ns must be in 0..1e9"));
                     }
-                    return Ok(CanonicalValue::Timestamp { ms: *ms, ns: ns_raw as u32 });
+                    return Ok(CanonicalValue::Timestamp { ms, ns: ns_raw as u32 });
                 }
                 Ok(v.clone())
             }

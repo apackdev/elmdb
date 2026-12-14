@@ -1,4 +1,4 @@
-//! Clean-room elmdb v2 Node.js N-API binding.
+//! Clean-room elmdb v3 Node.js N-API binding.
 //!
 //! - Every engine failure surfaces as a JS `Error` with `error.code` drawn from the single `elmdb::ErrorCode` taxonomy.
 //! - Every export is panic-guarded (`panics.rs`): a Rust panic never unwinds into Node C++, instead throwing `PANICKED`

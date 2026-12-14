@@ -273,7 +273,7 @@ fn kv_store_actor_lazy_unit_precedence_poisoning_feed_prune_and_wake() {
     {
         assert!(format!("{store_a:?}").contains("HardwoodKvStore"));
         let ro = store_a.begin_read().expect("begin_read");
-        assert!(store_a.open_subdb_ro(&ro, "does_not_exist", DbFlags::DEFAULT).expect("open_subdb_ro").is_none());
+        assert!(ro.open_subdb_ro("does_not_exist", DbFlags::DEFAULT).expect("open_subdb_ro").is_none());
         drop(ro);
 
         let unsynced_seq = {

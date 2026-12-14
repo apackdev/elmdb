@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-/// Strictly monotonic, never-reused internal entity identifier (8-byte native LMDB `INTEGER_KEY`).
+/// Strictly monotonic, never-reused internal entity identifier (8-byte native-endian `INTEGER_KEY`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct EntityKey(pub u64);
 
@@ -24,7 +24,7 @@ impl EntityKey {
     }
 }
 
-/// Strictly monotonic, never-reused internal relation identifier (8-byte native LMDB `INTEGER_KEY`).
+/// Strictly monotonic, never-reused internal relation identifier (8-byte native-endian `INTEGER_KEY`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct RelKey(pub u64);
 
@@ -57,10 +57,6 @@ pub struct FieldId(pub u16);
 /// Monotonic, never-reused relation kind identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct RelKindId(pub u16);
-
-/// Monotonic, never-reused role identifier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct RoleId(pub u16);
 
 /// Strictly monotonic, never-reused logical index identifier (physical tree `idx/<id>/<tree_gen>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

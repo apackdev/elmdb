@@ -589,19 +589,6 @@ impl Database {
         eng.restore_loaded_relations(relations, next_rel_key_hwm)
     }
 
-    /// Restores persisted entity and relation timestamps during lossless `dump::load`.
-    #[cfg(test)]
-    pub(crate) fn restore_loaded_timestamps(
-        &self,
-        entity_timestamps: &[(String, i64, i64, i64)],
-        edge_timestamps: &[(String, String, String, i64)],
-    ) -> Result<()> {
-        let eng = self.enter_op()?;
-        self.require_writable()?;
-        self.forbid_inside_txn("restore_loaded_timestamps")?;
-        eng.restore_loaded_timestamps(entity_timestamps, edge_timestamps)
-    }
-
     /// Streams all primary entities and outgoing relations from a single pinned MVCC read snapshot
     /// with O(out_degree) working memory per entity.
     pub fn visit_primary(&self, mut on_record: impl FnMut(PrimaryRecord) -> Result<()>) -> Result<()> {

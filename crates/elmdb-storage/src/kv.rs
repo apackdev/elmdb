@@ -598,13 +598,6 @@ pub trait KvStore: Send + Sync {
         self.begin_write()
     }
 
-    fn open_subdb_ro(
-        &self,
-        txn: &Self::RoTxn<'_>,
-        name: &str,
-        flags: DbFlags,
-    ) -> Result<Option<SubDbHandle>, StorageError>;
-
     fn sync(&self) -> Result<(), StorageError>;
 
     /// Waits until the specific commit sequence `seq` is durable on stable storage.
@@ -904,9 +897,6 @@ mod kv_read_default_tests {
             self.writes.fetch_add(1, Ordering::SeqCst);
             Ok(MemRw::empty())
         }
-        fn open_subdb_ro(&self, _: &MemRw, _: &str, _: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {
-            Ok(None)
-        }
         fn sync(&self) -> Result<(), StorageError> {
             self.syncs.fetch_add(1, Ordering::SeqCst);
             Ok(())
@@ -1038,7 +1028,10 @@ mod kv_read_default_tests {
         assert_eq!(sp.with_savepoint(|_| Ok::<_, StorageError>(7)).unwrap(), 7);
         assert_eq!(with_savepoint(&mut sp, |_| Ok::<_, StorageError>(8)).unwrap(), 8);
         assert_eq!(sp.savepoint_depth(), 0);
-        assert!(with_savepoint(&mut sp, |_| Err::<(), StorageError>(StorageError::NotFound)).is_err());
+        assert!(
+            with_savepoint(&mut sp, |_| Err::<(), StorageError>(StorageError::InvalidArgument("abort".into())))
+                .is_err()
+        );
         assert_eq!(sp.savepoint_depth(), 0);
         assert_eq!(sp.abort_calls.load(Ordering::SeqCst), 1);
 

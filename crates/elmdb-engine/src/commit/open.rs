@@ -18,6 +18,17 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         projections: Arc<dyn ProjectionSink<S>>,
         read_only: bool,
     ) -> Result<Self> {
+        Self::open_with_mode(store, clock, projections, read_only, false)
+    }
+
+    /// Opens an engine with explicit `read_only` and `existing_only` enforcement.
+    pub fn open_with_mode(
+        store: S,
+        clock: C,
+        projections: Arc<dyn ProjectionSink<S>>,
+        read_only: bool,
+        existing_only: bool,
+    ) -> Result<Self> {
         let store = Arc::new(store);
         let lock_scope = store.lock_scope_id();
         let writer_lock = WriterLock::new_in_scope(lock_scope, ());
@@ -31,11 +42,8 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         let (dbs, schema, has_orphaned_staging) = match existing {
             Some(loaded) => loaded,
             None => {
-                if read_only {
-                    return Err(ElmdbError::new(
-                        ErrorCode::NoDatabase,
-                        "database directory is not initialized and cannot be initialized in read-only mode",
-                    ));
+                if read_only || existing_only {
+                    return Err(ElmdbError::new(ErrorCode::NoDatabase, "database directory is not initialized"));
                 }
                 finish_open_under_write_lock(&*store, &writer_lock)?
             }

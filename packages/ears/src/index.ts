@@ -1,5 +1,5 @@
 /**
- * `@elmdb/ears` — TypeScript v2 facade over elmdb: immutable algebraic query builder,
+ * `@elmdb/ears` — TypeScript v3 facade over elmdb: immutable algebraic query builder,
  * single-crossing `elmdb-wire` binary batch writer, clock-driven sans-I/O live watches,
  * and compile-time typed facades (`defineEars`).
  *

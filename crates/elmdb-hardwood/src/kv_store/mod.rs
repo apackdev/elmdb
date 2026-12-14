@@ -109,6 +109,29 @@ impl HardwoodKvStore {
         test_no_sync: bool,
         owner_thread: Option<std::thread::ThreadId>,
     ) -> Result<Self, StorageError> {
+        Self::open_inner(dir, read_only, false, feed_cap_segments, test_no_sync, owner_thread)
+    }
+
+    /// Opens an existing `hardwood` database at `dir`, failing closed with `StorageError::NoDatabase`
+    /// without creating any files or directories if `dir` does not contain a database.
+    pub fn open_existing_with_options(
+        dir: impl AsRef<Path>,
+        read_only: bool,
+        feed_cap_segments: Option<u64>,
+        test_no_sync: bool,
+        owner_thread: Option<std::thread::ThreadId>,
+    ) -> Result<Self, StorageError> {
+        Self::open_inner(dir, read_only, true, feed_cap_segments, test_no_sync, owner_thread)
+    }
+
+    fn open_inner(
+        dir: impl AsRef<Path>,
+        read_only: bool,
+        existing_only: bool,
+        feed_cap_segments: Option<u64>,
+        test_no_sync: bool,
+        owner_thread: Option<std::thread::ThreadId>,
+    ) -> Result<Self, StorageError> {
         if read_only && test_no_sync {
             return Err(StorageError::InvalidArgument(
                 "unsafeTestNoSync cannot be combined with readOnly: true".to_owned(),
@@ -133,6 +156,7 @@ impl HardwoodKvStore {
                 run_actor_thread(
                     dir_path,
                     read_only,
+                    existing_only,
                     feed_cap_segments,
                     test_no_sync,
                     worker_queue,
@@ -958,17 +982,6 @@ impl KvStore for HardwoodKvStore {
             finished: false,
             _not_send: std::marker::PhantomData,
         })
-    }
-
-    fn open_subdb_ro(
-        &self,
-        txn: &Self::RoTxn<'_>,
-        name: &str,
-        flags: DbFlags,
-    ) -> Result<Option<SubDbHandle>, StorageError> {
-        let (tx, rx) = oneshot();
-        txn.ro_queue.send(RoCmd::OpenSubDbRo { name: name.to_owned(), flags, reply: tx })?;
-        rx.recv()?
     }
 
     fn sync(&self) -> Result<(), StorageError> {

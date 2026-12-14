@@ -291,7 +291,7 @@ export function createTemporaryDatabases(): TemporaryDatabases {
 
   return {
     open(options?: Omit<DatabaseOptions, 'path'>): TemporaryDatabaseHandle {
-      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ears-v2-'));
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ears-v3-'));
       let database: EarsDatabase;
       try {
         database = openDatabase({

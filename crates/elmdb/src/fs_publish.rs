@@ -306,41 +306,6 @@ fn rollback_displaced_backup(old_aside: &Path, target_dir: &Path) {
     }
 }
 
-fn is_swap_unsupported(err: &std::io::Error) -> bool {
-    if err.kind() == ErrorKind::Unsupported {
-        return true;
-    }
-    #[cfg(unix)]
-    if let Some(code) = err.raw_os_error() {
-        // FUSE / LazyFS / older Linux filesystems return EINVAL, ENOSYS, or ENOTSUP/EOPNOTSUPP for RENAME_EXCHANGE/RENAME_SWAP.
-        // Note: on Linux ENOTSUP == EOPNOTSUPP; on macOS they are distinct constants.
-        const EINVAL: i32 = 22;
-        #[cfg(target_os = "linux")]
-        const ENOSYS: i32 = 38;
-        #[cfg(target_os = "macos")]
-        const ENOSYS: i32 = 78;
-        #[cfg(target_os = "linux")]
-        const ENOTSUP: i32 = 95;
-        #[cfg(target_os = "macos")]
-        const ENOTSUP: i32 = 45;
-        #[cfg(target_os = "macos")]
-        const EOPNOTSUPP: i32 = 102;
-        #[cfg(target_os = "linux")]
-        if matches!(code, EINVAL | ENOSYS | ENOTSUP) {
-            return true;
-        }
-        #[cfg(target_os = "macos")]
-        if matches!(code, EINVAL | ENOSYS | ENOTSUP | EOPNOTSUPP) {
-            return true;
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        if code == EINVAL {
-            return true;
-        }
-    }
-    false
-}
-
 /// Atomically publishes a pre-synced sibling staging directory `staging` onto `target_dir`,
 /// replacing an existing non-empty directory ONLY if it contains `backup_marker`.
 ///
@@ -401,7 +366,7 @@ where
             sync_dir(parent)?;
             return Ok(());
         }
-        Err(e) if is_swap_unsupported(&e) => {}
+        Err(e) if elmdb_os::is_swap_unsupported(&e) => {}
         Err(e) => {
             return Err(ElmdbError::new(ErrorCode::Io, format!("cannot atomically swap backup into place: {e}")));
         }
@@ -749,7 +714,7 @@ mod tests {
         fs::create_dir(&staging3).unwrap();
         fs::write(staging3.join(".elmdb-backup"), b"elmdb-v2-backup\n").unwrap();
         fs::write(staging3.join("gen.txt"), b"v4").unwrap();
-        assert!(!is_swap_unsupported(&std::io::Error::new(ErrorKind::PermissionDenied, "denied")));
+        assert!(!elmdb_os::is_swap_unsupported(&std::io::Error::new(ErrorKind::PermissionDenied, "denied")));
         let err = atomic_publish_dir_replace_with(&staging3, &target, ".elmdb-backup", 3, |_, _| {
             Err(std::io::Error::new(ErrorKind::PermissionDenied, "denied"))
         })

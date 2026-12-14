@@ -3,22 +3,43 @@ use super::*;
 impl Database {
     /// Opens an existing database or creates a new one in `dir` backed by `HardwoodKvStore`.
     pub fn open(dir: impl AsRef<Path>, opts: OpenOptions) -> Result<Self> {
+        Self::open_inner(dir, opts, false)
+    }
+
+    /// Opens an existing database in `dir`, failing closed with `ErrorCode::NoDatabase` without
+    /// creating any files or directories if `dir` does not contain an initialized elmdb database.
+    pub fn open_existing(dir: impl AsRef<Path>, opts: OpenOptions) -> Result<Self> {
+        Self::open_inner(dir, opts, true)
+    }
+
+    fn open_inner(dir: impl AsRef<Path>, opts: OpenOptions, existing_only: bool) -> Result<Self> {
         let dir = dir.as_ref().to_path_buf();
-        let store = HardwoodKvStore::open_with_options(
-            &dir,
-            opts.read_only,
-            opts.unsafe_test_feed_cap_segments,
-            opts.unsafe_test_no_sync,
-            opts.owner_thread,
-        )
+        let store = if existing_only {
+            HardwoodKvStore::open_existing_with_options(
+                &dir,
+                opts.read_only,
+                opts.unsafe_test_feed_cap_segments,
+                opts.unsafe_test_no_sync,
+                opts.owner_thread,
+            )
+        } else {
+            HardwoodKvStore::open_with_options(
+                &dir,
+                opts.read_only,
+                opts.unsafe_test_feed_cap_segments,
+                opts.unsafe_test_no_sync,
+                opts.owner_thread,
+            )
+        }
         .map_err(ElmdbError::from)?;
         let hw_report = store.open_report();
         let registry = Arc::new(ProjectionRegistry::new(opts.build_policy).with_external(Arc::new(VectorProjection)));
-        let engine = Engine::open_with_options(
+        let engine = Engine::open_with_mode(
             store.clone(),
             SystemClock::default(),
             Arc::clone(&registry) as _,
             opts.read_only,
+            existing_only,
         )?;
         if !opts.read_only {
             registry.mark_mismatched_order_indexes_rebuilding(&engine)?;

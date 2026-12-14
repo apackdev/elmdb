@@ -60,8 +60,12 @@ where
     match (kind, val) {
         (FieldKind::String, CanonicalValue::String(_))
         | (FieldKind::Boolean, CanonicalValue::Bool(_))
-        | (FieldKind::Bytes, CanonicalValue::Bytes(_))
-        | (FieldKind::Timestamp, CanonicalValue::Timestamp { .. }) => Ok(val.clone()),
+        | (FieldKind::Bytes, CanonicalValue::Bytes(_)) => Ok(val.clone()),
+        (FieldKind::Timestamp, CanonicalValue::Timestamp { ms, ns })
+            if (elmdb_wire::MIN_TIMESTAMP_MS..=elmdb_wire::MAX_TIMESTAMP_MS).contains(ms) && *ns < 1_000_000_000 =>
+        {
+            Ok(val.clone())
+        }
         (FieldKind::Object, CanonicalValue::Object(_)) | (FieldKind::Any, _) => {
             if val.contains_internal_ref() {
                 return Err(ElmdbError::new(
@@ -71,7 +75,11 @@ where
             }
             Ok(val.clone())
         }
-        (FieldKind::Timestamp, CanonicalValue::Int(ms)) => Ok(CanonicalValue::Timestamp { ms: *ms, ns: 0 }),
+        (FieldKind::Timestamp, CanonicalValue::Int(ms))
+            if (elmdb_wire::MIN_TIMESTAMP_MS..=elmdb_wire::MAX_TIMESTAMP_MS).contains(ms) =>
+        {
+            Ok(CanonicalValue::Timestamp { ms: *ms, ns: 0 })
+        }
         (FieldKind::Number, CanonicalValue::Int(i)) => Ok(CanonicalValue::Int(*i)),
         (FieldKind::Number, CanonicalValue::Float(f)) => CanonicalValue::float(*f),
         (FieldKind::Int64, CanonicalValue::Int(_)) => Ok(val.clone()),
@@ -635,129 +643,6 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
 
         txn.commit()?;
         self.publish_schema_monotonic(Arc::new(next_schema));
-        Ok(())
-    }
-
-    /// Restores schemaless `additionalFields` (`packed.extra`) onto loaded entities inside a single
-    /// maintenance transaction (used by `dump::load` so extra fields — including those shadowing
-    /// archived declared fields or residing on trashed/archived rows — round-trip with exact storage tier).
-    pub fn restore_loaded_extra_fields(&self, extras: &[(String, BTreeMap<String, CanonicalValue>)]) -> Result<()> {
-        if extras.is_empty() {
-            return Ok(());
-        }
-        for (_, fields) in extras {
-            for (k, v) in fields {
-                if k == "__proto__" || k.starts_with("__archived_") {
-                    return Err(ElmdbError::new(
-                        ErrorCode::ValidationFailed,
-                        format!("reserved field name '{k}' is not permitted"),
-                    ));
-                }
-                v.validate_canonical()?;
-                if v.contains_internal_ref() {
-                    return Err(ElmdbError::new(
-                        ErrorCode::ValidationFailed,
-                        format!("extra field '{k}' cannot contain internal EntityRef/DanglingRef"),
-                    ));
-                }
-            }
-        }
-        let (_, _) = self.run_maintenance_write(|txn, _schema, dbs| {
-            for (ext_id, extra_fields) in extras {
-                let Some(key) = lookup_ext_id_in_txn(txn, dbs, ext_id)? else {
-                    continue;
-                };
-                let Some(raw) = txn.get(dbs.entities, &key.to_ne_bytes())? else {
-                    continue;
-                };
-                let prev_blobs: FxHashSet<FieldId> = blob_field_ids_of(&raw)?.into_iter().collect();
-                let mut packed = decode_row(&raw, |fid| {
-                    Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned))
-                })?;
-                for (k, v) in extra_fields {
-                    packed.extra.insert(k.clone(), v.clone());
-                }
-                let enc = encode_row(&packed)?;
-                let new_blob_set: FxHashSet<FieldId> = enc.blob_field_ids.iter().copied().collect();
-                for (fid, blob_bytes) in enc.blobs {
-                    txn.put(dbs.blobs, &blob_key(key, fid), &blob_bytes)?;
-                }
-                for old_fid in prev_blobs {
-                    if !new_blob_set.contains(&old_fid) {
-                        txn.del(dbs.blobs, &blob_key(key, old_fid))?;
-                    }
-                }
-                txn.put(dbs.entities, &key.to_ne_bytes(), &enc.row_bytes)?;
-            }
-            Ok(())
-        })?;
-        Ok(())
-    }
-
-    /// Restores persisted entity and relation timestamps during lossless `dump::load` without
-    /// altering field payloads, edges, or derived projections.
-    pub fn restore_loaded_timestamps(
-        &self,
-        entity_timestamps: &[(String, i64, i64, i64)],
-        edge_timestamps: &[(String, String, String, i64)],
-    ) -> Result<()> {
-        use std::collections::VecDeque;
-
-        if entity_timestamps.is_empty() && edge_timestamps.is_empty() {
-            return Ok(());
-        }
-        let (_, _) = self.run_maintenance_write(|txn, schema, dbs| {
-            for (ext_id, created_at_ms, updated_at_ms, trashed_at_ms) in entity_timestamps {
-                let Some(key) = lookup_ext_id_in_txn(txn, dbs, ext_id)? else {
-                    continue;
-                };
-                let Some(raw) = txn.get(dbs.entities, &key.to_ne_bytes())? else {
-                    continue;
-                };
-                let mut raw_owned = raw.into_owned();
-                patch_row_timestamps_in_place(&mut raw_owned, *created_at_ms, *updated_at_ms, *trashed_at_ms)?;
-                txn.put(dbs.entities, &key.to_ne_bytes(), &raw_owned)?;
-            }
-
-            if !edge_timestamps.is_empty() {
-                let mut queues: FxHashMap<(RelKindId, EntityKey, EntityKey), VecDeque<i64>> = FxHashMap::default();
-                for (rel_kind, src_ext, dst_ext, created_at_ms) in edge_timestamps {
-                    let Some(rdef) = schema.relations.iter().find(|r| r.name == *rel_kind) else {
-                        continue;
-                    };
-                    let Some(src) = lookup_ext_id_in_txn(txn, dbs, src_ext)? else {
-                        continue;
-                    };
-                    let Some(dst) = lookup_ext_id_in_txn(txn, dbs, dst_ext)? else {
-                        continue;
-                    };
-                    queues.entry((rdef.id, src, dst)).or_default().push_back(*created_at_ms);
-                }
-                let mut updates: Vec<(RelKey, Vec<u8>)> = Vec::new();
-                {
-                    let mut cur = txn.cursor(dbs.relations)?;
-                    let mut item = cur.first()?;
-                    while let Some((k, v)) = item {
-                        if k.len() == 8 {
-                            let rk = RelKey::from_ne_bytes(k.as_ref().try_into().expect("8"));
-                            let mut edge = PackedEdge::decode(rk, &v)?;
-                            if let Some(q) = queues.get_mut(&(edge.kind, edge.src, edge.dst))
-                                && let Some(ts) = q.pop_front()
-                            {
-                                edge.created_at_ms = ts;
-                                updates.push((rk, edge.encode()));
-                            }
-                        }
-                        item = cur.next()?;
-                    }
-                }
-                for (rk, bytes) in updates {
-                    txn.put(dbs.relations, &rk.to_ne_bytes(), &bytes)?;
-                }
-            }
-
-            Ok(())
-        })?;
         Ok(())
     }
 }

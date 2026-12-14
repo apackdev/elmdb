@@ -10,7 +10,7 @@ use clap::{Parser, Subcommand};
 use elmdb::{Database, OpenOptions};
 
 #[derive(Parser)]
-#[command(name = "elmdb", version, about = "Inspect, check, rebuild, back up, dump, load and purge elmdb v2 databases")]
+#[command(name = "elmdb", version, about = "Inspect, check, rebuild, back up, dump, load and purge elmdb databases")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -62,8 +62,7 @@ fn read_only(dir: &PathBuf) -> elmdb::Result<Database> {
 }
 
 fn existing(dir: &PathBuf) -> elmdb::Result<Database> {
-    Database::open(dir, OpenOptions { read_only: true, ..Default::default() })?.close()?;
-    told(Database::open(dir, OpenOptions::default())?)
+    told(Database::open_existing(dir, OpenOptions::default())?)
 }
 
 fn rollback_notice(report: &elmdb::OpenReport) -> Option<String> {

@@ -54,7 +54,7 @@ export interface EdgeDeltaEvent {
   readonly targetId: string;
 }
 
-/** Per-round primary delta payload passed to a `beforeCommit` hook inside a native LMDB savepoint. */
+/** Per-round primary delta payload passed to a `beforeCommit` hook inside a native savepoint. */
 export interface CommitDelta {
   readonly entities: readonly EntityDeltaEvent[];
   readonly edges: readonly EdgeDeltaEvent[];
@@ -69,7 +69,7 @@ export interface TransactReceipt<T = unknown> {
 }
 
 /**
- * Pure port interface for an open elmdb v2/v3 database handle.
+ * Pure port interface for an open elmdb v3 database handle.
  *
  * Kept free of native runtime imports so `@elmdb/ears` (root entrypoint) works in browser/renderer
  * contexts or over custom transports, while `elmdb.Database` satisfies this interface with zero casts.

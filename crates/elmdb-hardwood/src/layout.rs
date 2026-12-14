@@ -87,8 +87,8 @@ pub const HARDWOOD_JOURNAL_MAGIC: &[u8; 8] = b"hwjournl";
 /// Length in bytes of a `hardwood` journal segment header (`magic[8] | version[4] | reserved[4] | db_id[16] | seg_num[8] | crc32c[4]`).
 pub const HARDWOOD_JOURNAL_HEADER_BYTES: usize = 44;
 
-/// On-disk `hardwood` data format version expected by pinned `hardwood` `eb8bb89`.
-pub const HARDWOOD_FORMAT_VERSION: u32 = 7;
+/// On-disk `hardwood` data and journal format version expected by pinned `hardwood` `45f2227d`.
+pub const HARDWOOD_FORMAT_VERSION: u32 = 8;
 
 /// Minimum `hardwood` page size (4 KiB); `Store::create` checks the first page for zeros.
 pub(crate) const HARDWOOD_MIN_PAGE_SIZE: u32 = 4096;

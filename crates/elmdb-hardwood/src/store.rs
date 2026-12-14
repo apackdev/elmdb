@@ -1462,7 +1462,9 @@ mod store_unit_tests {
 
         // 1. Valid partial prefix on highest segment (seg 1) alongside valid seg 0 -> Ok.
         let seg1 = dir.path().join("journal-0000000000000001");
-        std::fs::write(&seg1, b"hwjournl\x07\x00\x00\x00").expect("write partial seg1");
+        let mut partial_hdr = Vec::from(&crate::layout::HARDWOOD_JOURNAL_MAGIC[..]);
+        partial_hdr.extend_from_slice(&crate::layout::HARDWOOD_FORMAT_VERSION.to_le_bytes());
+        std::fs::write(&seg1, &partial_hdr).expect("write partial seg1");
         preflight_journal_segments(dir.path(), db_id).expect("partial prefix on highest segment allowed");
 
         // 2. Corrupt garbage on highest segment -> Corrupted.

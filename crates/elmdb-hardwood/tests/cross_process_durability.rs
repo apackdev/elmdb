@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use elmdb_hardwood::{Durability, HardwoodError, HardwoodStore, Seq, TREE_ENTITIES, seq_to_u64, u64_to_seq};
 use tempfile::tempdir;
 
-/// `hardwood-kernel` lockfile layout constants (`crates/kernel/src/lockfile.rs` @ `2af00e21`).
+/// `hardwood-kernel` lockfile layout constants (`crates/kernel/src/lockfile.rs` @ `45f2227d`).
 const LOCKFILE_LAYOUT_V5: u64 = u64::from_le_bytes(*b"hwlock\x05\x00");
 const LOCKFILE_GENERATION_WORD: u64 = 3;
 const LOCKFILE_POISONED_BIT: u64 = 1u64 << 63;
@@ -77,7 +77,7 @@ impl Drop for ChildGuard {
     }
 }
 
-/// Reads `(generation_number, is_poisoned)` from `dir/lock` after verifying `hwlock\x04\x00`.
+/// Reads `(generation_number, is_poisoned)` from `dir/lock` after verifying `hwlock\x05\x00`.
 fn read_lockfile_generation(dir: &Path) -> (u64, bool) {
     let mut file = std::fs::OpenOptions::new().read(true).open(dir.join("lock")).expect("open lockfile");
     let mut header = [0u8; 32];
@@ -93,7 +93,7 @@ fn read_lockfile_generation(dir: &Path) -> (u64, bool) {
 
 /// Sets the `POISONED` flag on word 3 (`GENERATION`) of `dir/lock`, matching `LockFile::poison()`.
 ///
-/// Opens `dir/lock` once, verifies `hwlock\x04\x00`, sets bit 63 on word 3, and returns the
+/// Opens `dir/lock` once, verifies `hwlock\x05\x00`, sets bit 63 on word 3, and returns the
 /// generation number observed in that read.
 fn poison_lockfile(dir: &Path) -> u64 {
     let mut file = std::fs::OpenOptions::new().read(true).write(true).open(dir.join("lock")).expect("open lockfile rw");

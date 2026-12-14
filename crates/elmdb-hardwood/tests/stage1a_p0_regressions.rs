@@ -139,7 +139,9 @@ fn h4_preflight_tolerates_partial_header_on_highest_journal_segment() {
     }
     // Simulate a crash mid-`Journal::make` leaving a partial (valid prefix, <44B) header on segment 1.
     let seg1 = dir.path().join("journal-0000000000000001");
-    std::fs::write(&seg1, b"hwjournl\x07\x00\x00\x00").expect("write partial seg1");
+    let mut partial_hdr = Vec::from(&elmdb_hardwood::HARDWOOD_JOURNAL_MAGIC[..]);
+    partial_hdr.extend_from_slice(&elmdb_hardwood::HARDWOOD_FORMAT_VERSION.to_le_bytes());
+    std::fs::write(&seg1, &partial_hdr).expect("write partial seg1");
 
     let reopened = HardwoodStore::open_existing(dir.path())
         .expect("partial header on highest journal segment must be tolerated (matching hardwood contract)");

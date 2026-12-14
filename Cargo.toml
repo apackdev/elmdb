@@ -39,7 +39,7 @@ elmdb-projections = { path = "crates/elmdb-projections" }
 elmdb-vec = { path = "crates/elmdb-vec" }
 elmdb-query = { path = "crates/elmdb-query" }
 elmdb-invalidation = { path = "crates/elmdb-invalidation" }
-hardwood = { git = "https://github.com/spankyed/hardwood", rev = "2af00e21258a543f4e55e9957d2708698823098e" }
+hardwood = { git = "https://github.com/spankyed/hardwood", rev = "45f2227d83f0ca4c1546b301f947f049aeae66e9" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order", "float_roundtrip"] }
 sha2 = "0.11.1"

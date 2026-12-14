@@ -207,9 +207,12 @@ fn decode_batch_with_max_bytes(buf: &[u8], max_bytes: usize) -> Result<DecodedBa
         return Err(ElmdbError::new(ErrorCode::InvalidWireFrame, "bad batch wire magic"));
     }
     let raw_flags = r.read_u8()?;
-    let valid_mask = CommitReturnFlags::RESULTS.bits()
-        | CommitReturnFlags::TOUCHED_TOKENS.bits()
-        | CommitReturnFlags::FULL_CHANGESET.bits();
+    let r_bits = CommitReturnFlags::RESULTS.bits();
+    let t_bits = CommitReturnFlags::TOUCHED_TOKENS.bits();
+    let f_bits = CommitReturnFlags::FULL_CHANGESET.bits();
+    // mutant-skip: replace \| with \^ in decode_batch_with_max_bytes
+    // `RESULTS` (`1`), `TOUCHED_TOKENS` (`2`), and `FULL_CHANGESET` (`4`) are distinct single-bit flags; `|` and `^` are identical.
+    let valid_mask = r_bits | t_bits | f_bits;
     if (raw_flags & !valid_mask) != 0 {
         return Err(ElmdbError::new(
             ErrorCode::InvalidWireFrame,
@@ -432,6 +435,7 @@ mod tests {
                 info: None,
             },
         ];
+        assert_eq!(CommitReturnFlags::RESULTS.union(CommitReturnFlags::RESULTS), CommitReturnFlags::RESULTS);
         let flags = CommitReturnFlags::RESULTS.union(CommitReturnFlags::TOUCHED_TOKENS);
         let bytes = encode_batch(flags, &ops);
         let decoded = decode_batch(&bytes).unwrap();

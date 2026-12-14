@@ -531,6 +531,8 @@ fn decode_hex(s: &str) -> Result<Vec<u8>> {
     for pair in b.as_chunks::<2>().0 {
         let hi = hex_nibble(pair[0])?;
         let lo = hex_nibble(pair[1])?;
+        // mutant-skip: replace \| with \^ in decode_hex
+        // `hi << 4` occupies high nibble `0xF0` and `lo <= 15` occupies low nibble `0x0F`; disjoint bitfields make `|` and `^` identical.
         out.push((hi << 4) | lo);
     }
     Ok(out)

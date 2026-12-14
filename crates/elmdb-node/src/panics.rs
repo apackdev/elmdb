@@ -270,12 +270,17 @@ mod tests {
     fn a_hold_let_go_closes_its_database_once_the_last_is() {
         let dir = tempfile::tempdir().unwrap();
         let open = || elmdb::Database::open(dir.path(), elmdb::OpenOptions::default());
-        let held = Held::new(Arc::new(open().unwrap()));
+        let arc = Arc::new(open().unwrap());
+        let weak = Arc::downgrade(&arc);
+        let held = Held::new(arc);
         let again = held.again();
+        assert_eq!(weak.strong_count(), 2);
         assert_eq!(again.dir(), held.dir());
         drop(held);
+        assert_eq!(weak.strong_count(), 1);
         assert!(again.stats().is_ok(), "one hold is left");
         drop(again);
+        assert_eq!(weak.strong_count(), 0, "dropping last Held must drop inner Arc<Database>");
         assert!(open().is_ok());
     }
 

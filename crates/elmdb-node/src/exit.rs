@@ -137,8 +137,10 @@ mod tests {
         registrar.register(&db3);
         assert_eq!(opened.lock().unwrap().len(), 2, "both strong_count==2 and strong_count==1 handles must stay");
 
-        db2.close().unwrap();
-        db3.close().unwrap();
+        let to_close = std::mem::take(&mut *opened.lock().unwrap());
+        super::close_all(to_close);
+        assert_eq!(db2.stats().unwrap_err().code, elmdb::ErrorCode::Closed);
+        assert_eq!(db3.stats().unwrap_err().code, elmdb::ErrorCode::Closed);
         drop(db2_extra);
     }
 }

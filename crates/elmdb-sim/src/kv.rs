@@ -2421,4 +2421,97 @@ mod tests {
             assert!(other_commits[0].point_keys.is_empty());
         }
     }
+
+    #[test]
+    fn sim_key_cursor_truncate_savepoint_and_metadata_contracts() {
+        // 1. Metadata accessors & unique non-zero LockScopeId:
+        let cfg = SimKvConfig { map_size: 120, page_size: 8192 };
+        let s1 = SimKvStore::new(cfg);
+        let s2 = SimKvStore::default();
+        assert_eq!(s1.map_size(), 120);
+        assert_eq!(s1.page_size(), 8192);
+        assert_ne!(s1.lock_scope_id(), LockScopeId::default());
+        assert_eq!(s1.lock_scope_id(), s1.lock_scope_id());
+        assert_ne!(s1.lock_scope_id(), s2.lock_scope_id());
+
+        // 2. `SimKey::from_slice` boundary checks & `PartialEq`:
+        assert!(matches!(SimKey::from_slice(DbFlags::DEFAULT, b""), Err(StorageError::BadValSize { len: 0 })));
+        let max_key = vec![b'k'; MAX_KEY_BYTES];
+        let over_key = vec![b'k'; MAX_KEY_BYTES + 1];
+        let k_max = SimKey::from_slice(DbFlags::DEFAULT, &max_key).expect("exact MAX_KEY_BYTES must succeed");
+        assert!(matches!(
+            SimKey::from_slice(DbFlags::DEFAULT, &over_key),
+            Err(StorageError::BadValSize { len }) if len == MAX_KEY_BYTES + 1
+        ));
+        assert_eq!(k_max, SimKey::from_slice(DbFlags::DEFAULT, &max_key).unwrap());
+        assert_ne!(k_max, SimKey::from_slice(DbFlags::DEFAULT, b"other").unwrap());
+
+        // 3. `SimRwTxn::abort_savepoint(0)` & `commit_savepoint(0)` at depth 0, plus `truncate` clearing & byte accounting:
+        {
+            let mut w = s1.begin_write().unwrap();
+            assert!(matches!(w.abort_savepoint(0), Err(StorageError::SavepointMismatch { expected: 0, actual: 0 })));
+            assert!(matches!(w.commit_savepoint(0), Err(StorageError::SavepointMismatch { expected: 0, actual: 0 })));
+
+            let db1 = w.open_subdb("db1", DbFlags::DEFAULT).unwrap();
+            let db2 = w.open_subdb("db2", DbFlags::DEFAULT).unwrap();
+            // `db1` uses 10 + 50 = 60 bytes; `db2` uses 3 + 40 = 43 bytes (total = 103 <= 120).
+            // Notice `3 * 40 = 120 != 43` and `3 < 40` so `+ -> *` and `+ -> -` both diverge from `3 + 40 = 43`.
+            w.put(db1, &[b'a'; 10], &[b'x'; 50]).unwrap();
+            w.put(db2, b"k23", &[b'y'; 40]).unwrap();
+            assert!(matches!(w.put(db1, &[b'b'; 10], &[b'z'; 20]), Err(StorageError::StorageFull(_))));
+
+            w.truncate(db2).unwrap();
+            assert_eq!(w.get(db2, b"k23").unwrap(), None, "truncate must clear non-empty tree");
+
+            // Now `approx_bytes` must be `103 - 43 = 60`: a 50-byte entry fits (`60 + 50 = 110 <= 120`),
+            // while an additional 20-byte entry exceeds `120` (`110 + 20 = 130 > 120` -> `StorageFull`, catching `+ -> *`
+            // which would saturate `approx_bytes` to `0`).
+            w.put(db1, &[b'c'; 10], &[b'w'; 40]).unwrap();
+            assert!(matches!(w.put(db1, &[b'd'; 10], &[b'q'; 10]), Err(StorageError::StorageFull(_))));
+            w.commit().unwrap();
+        }
+
+        // 4. `SimCursor` (`first`, `last`, `seek_ge`, `seek_exact`, `next`, `prev`) on empty and populated trees:
+        let cstore = SimKvStore::default();
+        let (empty_db, pop_db) = {
+            let mut w = cstore.begin_write().unwrap();
+            let empty_db = w.open_subdb("empty", DbFlags::DEFAULT).unwrap();
+            let pop_db = w.open_subdb("pop", DbFlags::DEFAULT).unwrap();
+            w.put(pop_db, b"a", b"1").unwrap();
+            w.put(pop_db, b"c", b"3").unwrap();
+            w.put(pop_db, b"e", b"5").unwrap();
+            w.commit().unwrap();
+            (empty_db, pop_db)
+        };
+        let ro = cstore.begin_read().unwrap();
+        {
+            let mut ec = ro.cursor(empty_db).unwrap();
+            assert_eq!(ec.first().unwrap(), None);
+            assert_eq!(ec.next().unwrap(), None);
+            assert_eq!(ec.last().unwrap(), None);
+            assert_eq!(ec.prev().unwrap(), None);
+            assert_eq!(ec.seek_ge(b"a").unwrap(), None);
+            assert_eq!(ec.seek_exact(b"a").unwrap(), None);
+        }
+        {
+            let mut pc = ro.cursor(pop_db).unwrap();
+            let as_pair = |e: Option<KvEntry<'_>>| e.map(|(k, v)| (k.into_owned(), v.into_owned()));
+            assert_eq!(as_pair(pc.first().unwrap()), Some((b"a".to_vec(), b"1".to_vec())));
+            assert_eq!(as_pair(pc.next().unwrap()), Some((b"c".to_vec(), b"3".to_vec())));
+            assert_eq!(as_pair(pc.next().unwrap()), Some((b"e".to_vec(), b"5".to_vec())));
+            assert_eq!(as_pair(pc.next().unwrap()), None);
+            // From Eof, `prev()` positions at `last()`:
+            assert_eq!(as_pair(pc.prev().unwrap()), Some((b"e".to_vec(), b"5".to_vec())));
+            assert_eq!(as_pair(pc.prev().unwrap()), Some((b"c".to_vec(), b"3".to_vec())));
+            assert_eq!(as_pair(pc.prev().unwrap()), Some((b"a".to_vec(), b"1".to_vec())));
+            assert_eq!(as_pair(pc.prev().unwrap()), None);
+            // From Bof, `next()` positions at `first()`:
+            assert_eq!(as_pair(pc.next().unwrap()), Some((b"a".to_vec(), b"1".to_vec())));
+            assert_eq!(as_pair(pc.last().unwrap()), Some((b"e".to_vec(), b"5".to_vec())));
+            assert_eq!(as_pair(pc.seek_ge(b"b").unwrap()), Some((b"c".to_vec(), b"3".to_vec())));
+            assert_eq!(as_pair(pc.seek_ge(b"z").unwrap()), None);
+            assert_eq!(pc.seek_exact(b"c").unwrap().map(|v| v.into_owned()), Some(b"3".to_vec()));
+            assert_eq!(pc.seek_exact(b"b").unwrap(), None);
+        }
+    }
 }

@@ -460,6 +460,7 @@ impl QueryEngine {
             cache_raw_rows: plan_benefits_from_raw_cache(&plan.root),
             regex_cache,
             force_unoptimized,
+            last_page_ordinal: 0,
             last_emitted_pair: None,
             last_cursor_field_value: None,
         };
@@ -576,7 +577,7 @@ fn compute_next_cursor<R: KvRead>(ctx: &mut ExecCtx<'_, R>, root: &LogicalNode) 
         } => input.as_ref(),
         other => other,
     };
-    let LogicalNode::OrderSlice { input, order, limit: Some(lim), after } = order_node else {
+    let LogicalNode::OrderSlice { input, order, limit: Some(lim), .. } = order_node else {
         return Ok(None);
     };
     if *lim == 0 {
@@ -585,36 +586,27 @@ fn compute_next_cursor<R: KvRead>(ctx: &mut ExecCtx<'_, R>, root: &LogicalNode) 
     let Some((last_key, last_score)) = ctx.last_emitted_pair else {
         return Ok(None);
     };
-    // A key alone cannot locate an occurrence in a multiset. The opaque
-    // fingerprint includes the literal input in order, including repetitions.
-    let mut source = input.as_ref();
-    while let LogicalNode::Filter { input, .. }
-    | LogicalNode::Score { input, .. }
-    | LogicalNode::OrderSlice { input, .. } = source
-    {
-        source = input;
-    }
-    if let LogicalNode::Source(SourceSpec::LiteralKeys(keys)) = source {
-        let mut seen = FxHashSet::default();
-        if keys.iter().any(|&key| !seen.insert(key)) {
-            let prior = match after {
-                Some(Cursor::Offset(off)) => *off,
-                _ => 0,
-            };
-            return Ok(Some(Cursor::Offset(prior.saturating_add(*lim))));
-        }
-    }
-    match order {
-        OrderSpec::EntityKey(_) => Ok(Some(Cursor::EntityKey(last_key))),
-        OrderSpec::Score(_) => Ok(last_score.is_finite().then_some(Cursor::Score { score: last_score, key: last_key })),
+    let boundary = match order {
+        OrderSpec::EntityKey(_) => Cursor::EntityKey(last_key),
+        OrderSpec::Score(_) if !last_score.is_finite() => return Ok(None),
+        OrderSpec::Score(_) => Cursor::Score { score: last_score, key: last_key },
         OrderSpec::Field { field, .. } => {
             let val = match ctx.last_cursor_field_value.take() {
                 Some((k, f, v)) if k == last_key && f == *field => v,
                 _ => ctx.read_field(last_key, *field)?.flatten().unwrap_or(CanonicalValue::Null),
             };
-            Ok(Some(Cursor::Field { value: val, key: last_key }))
+            Cursor::Field { value: val, key: last_key }
         }
+    };
+    // Only the boundary key can straddle a page. Avoid a set of every ID in
+    // the input and retain ordinary keysets when the boundary is unique.
+    if ctx.last_page_ordinal > 0
+        && let Some(keys) = order_slice::literal_input(input)
+        && keys.iter().filter(|&&key| key == last_key).nth(1).is_some()
+    {
+        return Ok(Some(Cursor::Occurrence { boundary: Box::new(boundary), ordinal: ctx.last_page_ordinal }));
     }
+    Ok(Some(boundary))
 }
 
 // ---------------------------------------------------------------------------

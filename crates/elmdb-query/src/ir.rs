@@ -176,6 +176,12 @@ pub enum Cursor {
     /// 0-based positional offset accelerated in O(log N) via `KvRead::rank` + `KvRead::select`
     /// on counted B-trees (Value/Order/Type indexes).
     Offset(u64),
+    /// A keyset boundary split across pages of a literal multiset. The ordinal
+    /// counts occurrences already emitted at exactly this boundary.
+    Occurrence {
+        boundary: Box<Cursor>,
+        ordinal: u64,
+    },
 }
 
 /// Terminal output projection / aggregation (Operator #8).

@@ -160,7 +160,7 @@ Decisions for every consumer-facing API where `elmdb` v2 (`feat/elmdb-v2` @ `999
 - **Decision:** **Keep v2's `QueryRoot` and `QueryBuilder`.**
   - `orderById()` sorts external IDs lexicographically through the `externalId` wire order. The existing `entityKey` and `id` wire orders retain physical key order.
   - A missing named field on a mixed-type row behaves as absent, even if another field uses the same storage slot. Incompatible declarations still require a single-type query.
-  - An ordered literal ID list preserves duplicate occurrences. When the list repeats a key, the opaque cursor carries a position within that ordered result. Changes to the result between pages can shift positions.
+  - An ordered literal ID list preserves duplicate occurrences. When the boundary key repeats, the opaque cursor records the number of occurrences consumed at that exact sort value and key. Changes before the boundary do not shift the continuation.
   - A value-index key truncated at 240 bytes may share its prefix with other keys. Sorting a cold group of G collisions takes G tuple reads and O(G log G) comparisons. An immutable snapshot caches the most recent group up to 4 MiB and seeks within it by binary search. Larger groups, tracked snapshots and write units can repeat the cold cost on each page. Collection respects the query budget and cancellation.
 - **Reason:** Non-callable object methods avoid `Object.assign(fn, ...)` hacks (`apack-sdk/src/ears/index.ts`), unify trash inclusion into `{ includeTrashed }`, and provide strict zero-`any` TypeScript inference on projected field subsets.
 

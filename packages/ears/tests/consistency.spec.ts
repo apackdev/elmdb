@@ -356,3 +356,20 @@ test('nested rollback restores earlier patches and the original unindexed blob',
   });
   assert.deepEqual(engine.get('doc')!.fields, { body, n: 1 });
 });
+
+test('repeated IDs continue from a manual keyset, including across changes before the boundary', t => {
+  const { engine } = fixture(t);
+  for (const id of ['a', 'b', 'c']) engine.create('Doc', { title: id }, id);
+  const source = engine.query.ids(['a', 'b', 'b', 'b', 'c']);
+  for (const ordered of [source.orderById(), source.orderBy('title')]) {
+    const page1 = ordered.after({ id: 'a', value: 'a' }).limit(2).page();
+    assert.deepEqual(page1.rows.map(r => r.id), ['b', 'b']);
+    assert.deepEqual(ordered.afterCursor(page1.nextCursor!).limit(2).ids(), ['b', 'c']);
+    const offset = ordered.offset(2).limit(1).page();
+    assert.deepEqual(ordered.afterCursor(offset.nextCursor!).limit(2).ids(), ['b', 'c']);
+  }
+  const sorted = source.orderBy('title');
+  const first = sorted.limit(2).page();
+  engine.patch('a', { title: 'z' });
+  assert.deepEqual(sorted.afterCursor(first.nextCursor!).limit(4).ids(), ['b', 'b', 'c', 'a']);
+});

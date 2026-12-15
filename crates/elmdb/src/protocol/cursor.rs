@@ -5,6 +5,7 @@ pub(super) const CURSOR_KIND_ENTITY_KEY: u8 = 1;
 pub(super) const CURSOR_KIND_SCORE: u8 = 2;
 pub(super) const CURSOR_KIND_FIELD: u8 = 3;
 pub(super) const CURSOR_KIND_OFFSET: u8 = 4;
+const WITH_ORDINAL: u8 = 0x80;
 
 pub(super) fn plan_cursor_fingerprint(schema: &CompiledSchema, input: &LogicalNode, order: &OrderSpec) -> [u8; 16] {
     use sha2::{Digest, Sha256};
@@ -57,6 +58,10 @@ pub(super) fn plan_cursor_fingerprint(schema: &CompiledSchema, input: &LogicalNo
 pub(super) fn encode_opaque_cursor(plan_hash: &[u8; 16], cursor: &Cursor) -> String {
     let mut raw = Vec::with_capacity(48);
     raw.extend_from_slice(plan_hash);
+    let (cursor, ordinal) = match cursor {
+        Cursor::Occurrence { boundary, ordinal } => (boundary.as_ref(), Some(*ordinal)),
+        _ => (cursor, None),
+    };
     match cursor {
         Cursor::EntityKey(k) => {
             raw.push(CURSOR_KIND_ENTITY_KEY);
@@ -76,6 +81,11 @@ pub(super) fn encode_opaque_cursor(plan_hash: &[u8; 16], cursor: &Cursor) -> Str
             raw.push(CURSOR_KIND_OFFSET);
             raw.extend_from_slice(&off.to_le_bytes());
         }
+        Cursor::Occurrence { .. } => unreachable!("occurrences wrap one keyset"),
+    }
+    if let Some(n) = ordinal {
+        raw[16] |= WITH_ORDINAL;
+        raw.extend_from_slice(&n.to_le_bytes());
     }
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(OPAQUE_CURSOR_PREFIX.len() + raw.len() * 2);
@@ -123,9 +133,22 @@ pub(super) fn decode_opaque_cursor(
             "opaque cursor does not match this query plan, order, or schema epoch",
         ));
     }
-    let kind = raw[16];
+    let kind = raw[16] & !WITH_ORDINAL;
+    let (raw, ordinal) = if raw[16] & WITH_ORDINAL != 0 {
+        if raw.len() < 33 || kind == CURSOR_KIND_OFFSET {
+            return Err(ElmdbError::new(ErrorCode::InvalidArgument, "invalid occurrence cursor"));
+        }
+        let (body, suffix) = raw.split_at(raw.len() - 8);
+        let n = u64::from_le_bytes(suffix.try_into().expect("8"));
+        if n == 0 {
+            return Err(ElmdbError::new(ErrorCode::InvalidArgument, "invalid occurrence ordinal"));
+        }
+        (body, Some(n))
+    } else {
+        (raw.as_slice(), None)
+    };
     let key = EntityKey(u64::from_le_bytes(raw[17..25].try_into().expect("8")));
-    match (kind, expected_order) {
+    let boundary = match (kind, expected_order) {
         (CURSOR_KIND_ENTITY_KEY, OrderSpec::EntityKey(_)) => {
             if raw.len() != 25 {
                 return Err(ElmdbError::new(ErrorCode::InvalidArgument, "corrupt entityKey cursor length"));
@@ -157,7 +180,11 @@ pub(super) fn decode_opaque_cursor(
             Ok(Cursor::Offset(key.0))
         }
         _ => Err(ElmdbError::new(ErrorCode::InvalidArgument, "opaque cursor kind does not match OrderSlice")),
-    }
+    }?;
+    Ok(match ordinal {
+        Some(ordinal) => Cursor::Occurrence { boundary: Box::new(boundary), ordinal },
+        None => boundary,
+    })
 }
 
 pub(super) fn encode_plan_next_cursor(

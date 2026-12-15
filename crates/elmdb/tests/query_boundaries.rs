@@ -1,0 +1,99 @@
+//! Check the public wire path through compilation, execution and opaque cursor decoding.
+use elmdb::{
+    CanonicalValue, Database, ErrorCode, ExecBudgets, OpenOptions, QueryAnswerBody, QuerySpec, Schema, WireOp,
+};
+use serde_json::{Value, json};
+
+fn with_db(test: impl FnOnce(&Database)) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    let schema: Schema = serde_json::from_value(json!({"types":{
+        "Doc":{"fields":{"title":{"type":"string"}}},
+        "Other":{"fields":{"body":{"type":"string"}}}
+    },"relations":{}}))
+    .unwrap();
+    db.set_schema(&schema).unwrap();
+    for (ty, id, name, value) in [
+        ("Doc", "c", "title", "Z"),
+        ("Doc", "a", "title", "A"),
+        ("Doc", "b", "title", "A"),
+        ("Other", "d", "body", "A"),
+    ] {
+        db.execute_batch(&[WireOp::Create {
+            type_name: ty.into(),
+            external_id: Some(id.into()),
+            fields: vec![(name.into(), CanonicalValue::String(value.into()))],
+        }])
+        .unwrap();
+    }
+    test(&db);
+}
+
+fn page(db: &Database, step: &Value) -> (Vec<String>, Option<String>) {
+    let spec: QuerySpec = serde_json::from_value(json!({
+        "source":{"kind":"ids","ids":["c","a","b","a","a","d","b"]},
+        "steps":[step], "terminal":{"kind":"ids"}
+    }))
+    .unwrap();
+    let ans = db.execute_query_spec(&spec, ExecBudgets::default()).unwrap();
+    let QueryAnswerBody::Ids { ids } = ans.body else { panic!() };
+    (ids, ans.next_cursor)
+}
+
+#[test]
+fn keyset_pages_preserve_the_exact_multiset_for_every_order() {
+    with_db(|db| {
+        for by in ["entityKey", "externalId", "field", "score"] {
+            for dir in ["asc", "desc"] {
+                let order = json!({"kind":"orderSlice","by":by,"field":"title","dir":dir});
+                let (expected, _) = page(db, &order);
+                assert_eq!(expected.len(), 7);
+                if dir == "asc" {
+                    match by {
+                        "externalId" => assert_eq!(expected, ["a", "a", "a", "b", "b", "c", "d"]),
+                        "field" => assert_eq!(expected, ["d", "a", "a", "a", "b", "b", "c"]),
+                        _ => assert_eq!(expected, ["c", "a", "a", "a", "b", "b", "d"]),
+                    }
+                }
+                for offset in 0..expected.len() {
+                    let mut step = order.clone();
+                    step["offset"] = json!(offset);
+                    step["limit"] = json!(1);
+                    let mut seen = Vec::new();
+                    // Force both top-k and full sorting on continuation.
+                    for limit in [1, 2, 1000000, 1] {
+                        let (rows, token) = page(db, &step);
+                        if rows.is_empty() {
+                            break;
+                        }
+                        seen.extend(rows);
+                        let Some(token) = token else { break };
+                        step = order.clone();
+                        step["afterCursor"] = json!(token);
+                        step["limit"] = json!(limit);
+                    }
+                    assert_eq!(seen, expected[offset..], "{by} {dir} offset {offset}");
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn missing_seeds_neither_bypass_weight_checks_nor_trigger_global_rank() {
+    with_db(|db| {
+        for (weight, invalid) in [(1.0, false), (-1.0, true)] {
+            let spec: QuerySpec = serde_json::from_value(json!({
+                "source":{"kind":"type","typeName":"Doc"},
+                "steps":[{"kind":"graphPpr","seeds":[["missing",weight]],"damping":0.85,"iterations":10,"tolerance":0.001}],
+                "terminal":{"kind":"ids"}
+            })).unwrap();
+            let result = db.execute_query_spec(&spec, ExecBudgets::default());
+            if invalid {
+                assert_eq!(result.unwrap_err().code, ErrorCode::InvalidArgument);
+            } else {
+                assert!(matches!(result.unwrap().body, QueryAnswerBody::Ids { ids } if ids.is_empty()));
+            }
+        }
+    });
+}

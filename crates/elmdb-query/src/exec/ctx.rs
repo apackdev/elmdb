@@ -23,6 +23,7 @@ pub(super) struct ExecCtx<'a, R: KvRead> {
     pub(super) cache_raw_rows: bool,
     pub(super) regex_cache: FxHashMap<String, Regex>,
     pub(super) force_unoptimized: bool,
+    pub(super) last_page_ordinal: u64,
     pub(super) last_emitted_pair: Option<(EntityKey, f64)>,
     pub(super) last_cursor_field_value: Option<(EntityKey, FieldId, CanonicalValue)>,
 }

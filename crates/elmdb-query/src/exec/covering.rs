@@ -83,7 +83,7 @@ pub(super) fn try_covering_rows<R: KvRead>(
                 None => (0u64, None),
                 Some(Cursor::Offset(o)) => (*o, None),
                 Some(Cursor::Field { value, key }) => (0u64, Some((value, *key))),
-                Some(Cursor::EntityKey(_) | Cursor::Score { .. }) => return Ok(None),
+                Some(Cursor::EntityKey(_) | Cursor::Score { .. } | Cursor::Occurrence { .. }) => return Ok(None),
             };
             match inner.as_ref() {
                 LogicalNode::Filter { input: src, expr } => {

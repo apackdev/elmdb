@@ -294,6 +294,10 @@ pub trait KvRead {
     fn is_read_only(&self) -> bool {
         false
     }
+    /// True when skipping physical reads would omit a dependency from a tracked snapshot.
+    fn tracks_reads(&self) -> bool {
+        false
+    }
     /// Opens an already-existing named sub-DB visible in this transaction (`Ok(None)` if absent).
     fn open_subdb_existing(&self, name: &str, flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError>;
     /// Opens an existing named sub-DB for read-only engine initialization.

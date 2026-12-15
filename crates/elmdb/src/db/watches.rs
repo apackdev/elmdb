@@ -148,12 +148,19 @@ impl Database {
         self.forbid_same_path_other_handle_read("read")?;
         let tracked_res = self.store.with_read_tracked(|ro| {
             let (schema, needs_publish) = eng.resolve_schema_for_tracked_txn(ro)?;
-            let view = ReadView { db: self, eng: &eng, txn: ReadViewTxn::Direct(ro), schema: &schema };
+            let view = ReadView {
+                observed_head: Default::default(),
+                db: self,
+                eng: &eng,
+                txn: ReadViewTxn::Direct(ro),
+                schema: &schema,
+            };
             let value = f(&view)?;
+            let observed_head = view.observed_head.get();
             let to_publish = needs_publish.then_some(schema);
-            Ok::<_, ElmdbError>((value, to_publish))
+            Ok::<_, ElmdbError>((value, to_publish, observed_head))
         });
-        let ((value, publish_schema), snap_seq, ranges) = match tracked_res {
+        let ((value, publish_schema, observed_head), snap_seq, ranges) = match tracked_res {
             Ok(ok) => ok,
             Err(err) => {
                 if err.code == ErrorCode::SnapshotExpired {
@@ -170,7 +177,9 @@ impl Database {
         }
         {
             let mut watches = self.tracked_watches.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            watches.insert(watch_id, TrackedWatchEntry { last_seq: snap_seq, ranges });
+            // Metadata reads and bounded feed scans depend on future appends too.
+            // Only opt these closures out of the key-range fast path.
+            watches.insert(watch_id, TrackedWatchEntry { last_seq: snap_seq, ranges, observed_head });
         }
         Ok((value, seq_to_u64(snap_seq)))
     }
@@ -193,11 +202,16 @@ impl Database {
         }
         let snapshot = {
             let watches = self.tracked_watches.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            watches.get(&watch_id).map(|e| (e.last_seq, e.ranges.clone()))
+            watches.get(&watch_id).map(|e| (e.last_seq, e.ranges.clone(), e.observed_head))
         };
-        let Some((last_seq, Some(ranges))) = snapshot else {
+        let Some((last_seq, Some(ranges), observed_head)) = snapshot else {
             return Ok(true);
         };
+        if observed_head {
+            return retry_on_snapshot_expired(|| {
+                self.store.committed().map(|seq| seq != last_seq).map_err(|e| ElmdbError::from(StorageError::from(e)))
+            });
+        }
         let (changed, checked_through) =
             retry_on_snapshot_expired(|| self.store.ranges_changed_since(&ranges, last_seq).map_err(ElmdbError::from))?;
         if !changed {

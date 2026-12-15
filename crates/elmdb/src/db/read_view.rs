@@ -15,6 +15,7 @@ pub struct ReadView<'a, 's> {
     pub(super) eng: &'a EngineHandle,
     pub(super) txn: ReadViewTxn<'a, 's>,
     pub(super) schema: &'a Arc<CompiledSchema>,
+    pub(super) observed_head: std::cell::Cell<bool>,
 }
 
 impl<'a, 's> ReadView<'a, 's> {
@@ -30,6 +31,7 @@ impl<'a, 's> ReadView<'a, 's> {
     /// snapshot sequence), never the uncommitted pending `commit_seq`.
     #[must_use]
     pub fn read_seq(&self) -> u64 {
+        self.observed_head.set(true);
         match self.txn {
             ReadViewTxn::Direct(ro) => ro.txnid(),
             ReadViewTxn::Active(tx) => tx.reads_from_seq().unwrap_or_else(|| tx.txnid()),
@@ -418,13 +420,25 @@ impl Database {
         let _read_scope = ReadScopeGuard::enter(self.id);
         if self.has_active_txn() {
             return self.with_active_ctx(|ctx| {
-                let view = ReadView { db: self, eng: &eng, txn: ReadViewTxn::Active(ctx.txn()), schema: ctx.schema() };
+                let view = ReadView {
+                    observed_head: Default::default(),
+                    db: self,
+                    eng: &eng,
+                    txn: ReadViewTxn::Active(ctx.txn()),
+                    schema: ctx.schema(),
+                };
                 f(&view)
             });
         }
         self.forbid_same_path_other_handle_read("read")?;
         eng.with_read_pinned(|ro, schema| {
-            let view = ReadView { db: self, eng: &eng, txn: ReadViewTxn::Direct(ro), schema };
+            let view = ReadView {
+                observed_head: Default::default(),
+                db: self,
+                eng: &eng,
+                txn: ReadViewTxn::Direct(ro),
+                schema,
+            };
             f(&view)
         })
     }

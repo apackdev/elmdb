@@ -78,7 +78,13 @@ class LiveCursorToken extends CursorToken {
   }
 }
 
+interface TokenScope {
+  parent: TokenScope | undefined;
+  aborted: boolean;
+}
+
 interface TokenMeta {
+  readonly scope?: TokenScope | undefined;
   readonly unitId: number;
   readonly name: string;
   readonly stateId: number;
@@ -124,7 +130,7 @@ function projectRawCursorValue(raw: RawStoredCursor, activeReadsFrom: number | n
 }
 
 /**
- * Per-engine ABA-free cursor token and savepoint tracker (`api-decisions.md` §14).
+ * Per-database ABA-free cursor token and savepoint tracker (`api-decisions.md` §14).
  *
  * - `nextStateId` is strictly monotonic (never rolled back on savepoint abort), eliminating ABA
  *   token resurrection.
@@ -140,7 +146,7 @@ export class CursorUnitTracker {
   #nextStateId = 1;
   #activeUnitId: number | null = null;
   #slots = new Map<string, CursorSlotState>();
-  #savepoints: Array<Map<string, CursorSlotState>> = [];
+  #savepoints: Array<{ slots: Map<string, CursorSlotState>; scope: TokenScope }> = [];
 
   get hasActiveUnit(): boolean {
     return this.#activeUnitId !== null;
@@ -159,7 +165,8 @@ export class CursorUnitTracker {
   }
 
   pushSavepoint(): void {
-    this.#savepoints.push(new Map(this.#slots));
+    const scope = { parent: this.#savepoints.at(-1)?.scope, aborted: false };
+    this.#savepoints.push({ slots: new Map(this.#slots), scope });
   }
 
   commitSavepoint(): void {
@@ -169,7 +176,8 @@ export class CursorUnitTracker {
   rollbackSavepoint(): void {
     const prev = this.#savepoints.pop();
     if (prev !== undefined) {
-      this.#slots = prev;
+      prev.scope.aborted = true;
+      this.#slots = prev.slots;
     }
   }
 
@@ -225,6 +233,7 @@ export class CursorUnitTracker {
     const tok = new LiveCursorToken(name, value);
     this.#tokenMeta.set(tok, {
       unitId: this.#activeUnitId,
+      scope: this.#savepoints.at(-1)?.scope,
       name,
       stateId: slot.stateId,
       nativePin: raw?.nativePin ?? null,
@@ -253,6 +262,11 @@ export class CursorUnitTracker {
     }
     if (this.#activeUnitId === null) {
       throw new EarsError('INVALID_ARGUMENT', 'advanceCursor must be called inside an active transact() unit');
+    }
+    // A read can reuse an unchanged outer slot. Its lifetime still ends when
+    // any enclosing savepoint rolls back, even after an inner commit.
+    for (let scope = meta.scope; scope !== undefined; scope = scope.parent) {
+      if (scope.aborted) throw new EarsError('INVALID_ARGUMENT', 'CursorToken belongs to an aborted savepoint');
     }
     if (meta.unitId !== this.#activeUnitId) {
       throw new EarsError('INVALID_ARGUMENT', 'CursorToken does not belong to the active unit on this engine');

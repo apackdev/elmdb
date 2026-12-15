@@ -191,6 +191,7 @@ pub enum DrainDueWatch {
 
 /// Tracked read-set state for a closure-based `watch(read, heard)` subscription.
 struct TrackedWatchEntry {
+    observed_head: bool,
     last_seq: Seq,
     ranges: Option<Ranges>,
 }

@@ -632,6 +632,7 @@ impl SnapBridge for Snap<'_> {
 
 /// Read-only `KvRead` view over an active `hardwood::Snap<'_>`.
 pub struct HardwoodSnapTxn<'s> {
+    pub(crate) tracked: bool,
     snap: RefCell<&'s mut (dyn SnapBridge + 's)>,
     registry: &'s RwLock<SubDbRegistry>,
     overlay: Option<&'s WriteSubDbOverlay>,
@@ -641,7 +642,7 @@ pub struct HardwoodSnapTxn<'s> {
 
 impl<'s> HardwoodSnapTxn<'s> {
     pub fn new<'r: 's>(snap: &'s mut Snap<'r>, registry: &'s RwLock<SubDbRegistry>, seq: Seq) -> Self {
-        Self { snap: RefCell::new(snap), registry, overlay: None, txnid: seq_to_u64(seq) }
+        Self { tracked: false, snap: RefCell::new(snap), registry, overlay: None, txnid: seq_to_u64(seq) }
     }
 
     pub(crate) fn new_with_overlay<'r: 's>(
@@ -650,7 +651,7 @@ impl<'s> HardwoodSnapTxn<'s> {
         overlay: &'s WriteSubDbOverlay,
         seq: Seq,
     ) -> Self {
-        Self { snap: RefCell::new(snap), registry, overlay: Some(overlay), txnid: seq_to_u64(seq) }
+        Self { tracked: false, snap: RefCell::new(snap), registry, overlay: Some(overlay), txnid: seq_to_u64(seq) }
     }
 
     pub(crate) fn resolve_arc(&self, db: SubDbHandle) -> Result<(Arc<Vec<u8>>, DbFlags), StorageError> {
@@ -980,6 +981,9 @@ impl KvRead for HardwoodSnapTxn<'_> {
         self.txnid
     }
 
+    fn tracks_reads(&self) -> bool {
+        self.tracked
+    }
     fn is_read_only(&self) -> bool {
         true
     }
@@ -1609,7 +1613,8 @@ mod borrowed_read_expiry_tests {
         let h_bytes = reg.write().unwrap().register("bytes", DbFlags::DEFAULT).unwrap();
         let h_int = reg.write().unwrap().register("entities", DbFlags::INTEGER_KEY).unwrap();
         let mut mock = ExpiredAfterStaleCallSnap;
-        let txn = HardwoodSnapTxn { snap: RefCell::new(&mut mock), registry: &reg, overlay: None, txnid: 1 };
+        let txn =
+            HardwoodSnapTxn { tracked: false, snap: RefCell::new(&mut mock), registry: &reg, overlay: None, txnid: 1 };
 
         let e1 = txn
             .get_with::<(), StorageError>(h_bytes, b"k", |_| Err(StorageError::Corrupted("stale decode".into())))

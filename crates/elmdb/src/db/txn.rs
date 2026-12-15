@@ -41,7 +41,7 @@ pub type HostBeforeCommitFn = Arc<dyn Fn(&HostHookDelta) -> Result<Option<Vec<u8
 
 pub(super) struct RegisteredHostHook {
     id: u64,
-    wants: TypeMask,
+    pub(super) wants: TypeMask,
     callback: HostBeforeCommitFn,
 }
 
@@ -463,7 +463,7 @@ impl Database {
             return self.with_active_ctx_mut(|ctx| {
                 let created_ids = ctx.exec_batch_and_flush(ops)?;
                 Ok(BatchOutcome {
-                    commit_seq: ctx.commit_seq(),
+                    commit_seq: ctx.phase().reads_from(),
                     receipt: elmdb_storage::CommitReceipt { txnid: 0 },
                     created_ids,
                     summary: None,
@@ -501,7 +501,7 @@ impl Database {
         let decoded = decode_batch(payload)?;
         let outcome = self.execute_batch(&decoded.ops)?;
         Ok(BatchResult {
-            commit_seq: outcome.commit_seq,
+            commit_seq: (!self.has_active_txn()).then_some(outcome.commit_seq),
             txnid: outcome.receipt.txnid,
             created_ids: outcome.created_ids,
         })
@@ -681,6 +681,24 @@ pub(super) fn build_host_hook_delta(
                 Some(HostEntityDelta { id, type_name, op })
             })
             .collect();
+    // A cascade removes the endpoint lookup before hooks run. Keep the original
+    // external IDs for this round without scanning all deltas for every edge.
+    let mut deleted = std::collections::HashMap::new();
+    if !snap.edge_deltas.is_empty() {
+        for d in &snap.entity_deltas {
+            if d.after.is_none()
+                && let Some(before) = &d.before
+            {
+                deleted.insert(d.key, &before.header.ext_id);
+            }
+        }
+    }
+    let endpoint_id = |key: EntityKey| -> Result<String> {
+        if let Some(id) = deleted.get(&key) {
+            return Ok((*id).clone());
+        }
+        Ok(ctx.resolve_ext_id(key)?.unwrap_or_else(|| format!("__deleted:{}", key.0)))
+    };
     let mut edges = Vec::with_capacity(snap.edge_deltas.len());
     for e in &snap.edge_deltas {
         if e.before.is_none() && e.after.is_none() {
@@ -694,10 +712,7 @@ pub(super) fn build_host_hook_delta(
         };
         let endpoints = e.after.as_ref().or(e.before.as_ref()).map(|pe| (pe.src, pe.dst));
         let (source_id, target_id) = match endpoints {
-            Some((src_key, dst_key)) => (
-                ctx.resolve_ext_id(src_key)?.unwrap_or_else(|| format!("__deleted:{}", src_key.0)),
-                ctx.resolve_ext_id(dst_key)?.unwrap_or_else(|| format!("__deleted:{}", dst_key.0)),
-            ),
+            Some((src_key, dst_key)) => (endpoint_id(src_key)?, endpoint_id(dst_key)?),
             None => (String::new(), String::new()),
         };
         edges.push(HostEdgeDelta { rel_kind, op, source_id, target_id });

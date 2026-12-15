@@ -107,6 +107,7 @@ pub(super) fn run_write_loop(
     commit_seq: u64,
     trimmed_through: Option<Seq>,
     depth: u32,
+    issued: &mut u64,
     queue: &Queue<WriteCmd>,
 ) -> Result<WriteLoopExit, WriteLoopErr> {
     while let Some(cmd) = queue.recv() {
@@ -255,6 +256,7 @@ pub(super) fn run_write_loop(
                         commit_seq,
                         trimmed_through,
                         next_depth,
+                        issued,
                         queue,
                     )
                 }) {
@@ -311,7 +313,7 @@ pub(super) fn run_write_loop(
                 reply.send(read_cursor_tx(tx, &name));
             }
             WriteCmd::AdvanceCursor { name, expected, spec, reply } => {
-                reply.send(advance_cursor_tx(tx, &name, expected.as_ref(), &spec));
+                reply.send(advance_cursor_in_unit(tx, &name, expected.as_ref(), &spec, issued));
             }
             WriteCmd::ResetCursor { name, reply } => {
                 reply.send(reset_cursor_tx(tx, &name));
@@ -516,7 +518,17 @@ pub(super) fn run_actor_thread(
                             phase: elmdb_storage::UnitPhase::Writing { reads_from, commit_seq },
                         }));
                     }
-                    match run_write_loop(tx, registry, &mut overlay, reads_from, commit_seq, trimmed, 0, &unit_queue)? {
+                    match run_write_loop(
+                        tx,
+                        registry,
+                        &mut overlay,
+                        reads_from,
+                        commit_seq,
+                        trimmed,
+                        0,
+                        &mut 0,
+                        &unit_queue,
+                    )? {
                         WriteLoopExit::CommitRoot(cr) => {
                             commit_reply_slot = Some(cr);
                             Ok(())

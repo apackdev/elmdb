@@ -286,6 +286,22 @@ function hasPendingIndexMaintenance(statuses: readonly IndexStatus[]): boolean {
   return false;
 }
 
+// Multiple engines may share one native database. Keep the savepoint stack
+// and watch ID allocator with that database, while tokens stay wrapper-owned.
+const databaseState = Symbol.for('@elmdb/ears/databaseState/v3');
+interface DatabaseState {
+  nextWatchId: number;
+  cursors: CursorUnitTracker;
+}
+
+function stateFor(database: object & { [databaseState]?: DatabaseState }): DatabaseState {
+  const existing = database[databaseState];
+  if (existing !== undefined) return existing;
+  const state = { nextWatchId: 1, cursors: new CursorUnitTracker() };
+  Object.defineProperty(database, databaseState, { value: state });
+  return state;
+}
+
 /** Creates an instance-scoped EARS v3 engine over an open `EarsDatabase`. */
 export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
   const db = options.database;
@@ -294,7 +310,9 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
   let txnDepth = 0;
   let hookDepth = 0;
   let ownsOuterUnit = false;
-  const cursors = new CursorUnitTracker();
+  const shared = stateFor(db);
+  const cursors = shared.cursors;
+  const ownedTokens = new WeakSet<CursorToken>();
   const isInWriteTxn = (): boolean => {
     if (txnDepth > 0 || hookDepth > 0) return true;
     try {
@@ -315,7 +333,6 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     readonly run: () => void;
   }
   const closureWatches = new Set<ClosureWatchEntry>();
-  let nextClosureWatchId = 1;
   let closureWatchesClosed = false;
 
   const scheduleClosureWatch = (entry: ClosureWatchEntry, delayMs: number): void => {
@@ -609,7 +626,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     }
     finish?.({
       outcome: 'ok',
-      sequence: result.commitSeq,
+      ...(result.commitSeq !== null && { sequence: result.commitSeq }),
       requestBytes,
       responseBytes: 0,
     });
@@ -849,13 +866,18 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       }
     },
     cursor(name: string): CursorToken {
-      return cursors.read(
+      const token = cursors.read(
         name,
         (n) => db.readCursorRaw(n),
         () => (db.inUnit() ? db.lastCommit() : null),
       );
+      ownedTokens.add(token);
+      return token;
     },
     advanceCursor(token: CursorToken, value: CursorAdvanceInput): void {
+      if (!ownedTokens.has(token)) {
+        throw new EarsError('INVALID_ARGUMENT', 'CursorToken must belong to this engine');
+      }
       cursors.advance(token, value, db.readOnly, (n, pin, rev, spec) => db.advanceCursorRaw(n, pin, rev, spec));
     },
     resetCursor(name: string): void {
@@ -1395,7 +1417,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         throw new EarsError('CLOSED', 'database is closed');
       }
       const timer = new TimerSlot(clock);
-      const watchId = nextClosureWatchId++;
+      const watchId = shared.nextWatchId++;
       const entry: ClosureWatchEntry = {
         watchId,
         hasTracked: false,

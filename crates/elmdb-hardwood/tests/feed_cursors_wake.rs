@@ -247,7 +247,7 @@ fn cursors_native_pin_symbolic_targets_pass_rev_cas_and_soft_reset() {
                     &CursorAdvanceSpec {
                         position: CursorPositionTarget::Concrete(ChangedPosition {
                             sequence: c2.seq,
-                            key: Some("chunk-1".into()),
+                            key: Some("0001:chunk-1".into()),
                         }),
                         pass: CursorPassTarget::Concrete(c1.seq),
                         version: 2,
@@ -266,7 +266,7 @@ fn cursors_native_pin_symbolic_targets_pass_rev_cas_and_soft_reset() {
                 &CursorAdvanceSpec {
                     position: CursorPositionTarget::Concrete(ChangedPosition {
                         sequence: c2.seq,
-                        key: Some("clobber".into()),
+                        key: Some("0001:clobber".into()),
                     }),
                     pass: CursorPassTarget::Concrete(c1.seq),
                     version: 2,

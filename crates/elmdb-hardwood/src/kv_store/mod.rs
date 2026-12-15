@@ -22,7 +22,7 @@ use elmdb_storage::{
 use hardwood::{Durability, Ranges, Row, Seq, Snap, Tx, Unit};
 
 use crate::cursors::{
-    CursorAdvanceSpec, DumpCursorEntry, StoredCursorValue, advance_cursor_tx, list_cursors_for_dump_snap,
+    CursorAdvanceSpec, DumpCursorEntry, StoredCursorValue, advance_cursor_in_unit, list_cursors_for_dump_snap,
     prune_feed_to_active_cursors_tx, read_cursor_snap, read_cursor_tx, reset_cursor_tx,
 };
 use crate::durability::DurabilityCallback;
@@ -853,7 +853,9 @@ impl HardwoodKvStore {
             let _ =
                 seq_to_js_safe(snap_seq).map_err(|e| DirectReadErrAdapter::Inner(E::from(StorageError::from(e))))?;
             let out = {
-                let txn = HardwoodDirectReadTxn::Snap(HardwoodSnapTxn::new(snap, registry, snap_seq), trimmed);
+                let mut read = HardwoodSnapTxn::new(snap, registry, snap_seq);
+                read.tracked = true;
+                let txn = HardwoodDirectReadTxn::Snap(read, trimmed);
                 f(&txn).map_err(DirectReadErrAdapter::Inner)
             };
             crate::op_counts::record_pages_read_with(|| snap.pages_read());

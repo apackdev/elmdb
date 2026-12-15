@@ -63,7 +63,7 @@ impl CursorReads {
 
     fn invalidate(&mut self, name: &str) {
         let end = self.reads.get_mut().len();
-        if end == 0 || self.first_live.get(name) == Some(&end) {
+        if self.first_live.get(name).copied().unwrap_or_default() == end {
             return;
         }
         let key: Arc<str> = name.into();

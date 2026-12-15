@@ -82,12 +82,24 @@ fn keyset_pages_preserve_the_exact_multiset_for_every_order() {
 #[test]
 fn missing_seeds_neither_bypass_weight_checks_nor_trigger_global_rank() {
     with_db(|db| {
-        for (weight, invalid) in [(1.0, false), (-1.0, true)] {
-            let spec: QuerySpec = serde_json::from_value(json!({
+        for weight in [1.0, 0.0, -1.0, f64::INFINITY, f64::NAN] {
+            let invalid = !weight.is_finite() || weight < 0.0;
+            let mut spec: QuerySpec = serde_json::from_value(json!({
                 "source":{"kind":"type","typeName":"Doc"},
-                "steps":[{"kind":"graphPpr","seeds":[["missing",weight]],"damping":0.85,"iterations":10,"tolerance":0.001}],
+                "steps":[{"kind":"graphPpr","seeds":[["missing",1.0]],"damping":0.85,"iterations":10,"tolerance":0.001}],
                 "terminal":{"kind":"ids"}
             })).unwrap();
+            let super::QueryStep::GraphPpr { seeds, .. } = &mut spec.steps[0] else { unreachable!() };
+            seeds[0].1 = weight;
+            // Execution validates weight again. Check the compiler separately so a
+            // failed or expensive ID lookup cannot mask an invalid argument.
+            let mut lookups = 0;
+            let plan = super::compile_query_spec(&db.schema().unwrap(), &spec, |_| {
+                lookups += 1;
+                Ok(None)
+            });
+            assert_eq!(lookups, usize::from(!invalid));
+            assert_eq!(plan.is_err(), invalid);
             let result = db.execute_query_spec(&spec, ExecBudgets::default());
             if invalid {
                 assert_eq!(result.unwrap_err().code, ErrorCode::InvalidArgument);

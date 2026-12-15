@@ -1340,3 +1340,22 @@ fn protocol_coerce_comprehensive_boundaries() {
         ErrorCode::ValidationFailed
     );
 }
+
+#[test]
+fn occurrence_cursor_requires_a_complete_positive_ordinal_on_a_keyset() {
+    let hash = [7; 16];
+    let order = OrderSpec::EntityKey(OrderDir::Asc);
+    let encode =
+        |boundary, ordinal| encode_opaque_cursor(&hash, &Cursor::Occurrence { boundary: Box::new(boundary), ordinal });
+    let decode = |token: &str| decode_opaque_cursor(token, &hash, &order);
+    let key = Cursor::EntityKey(EntityKey(11));
+    let valid = encode(key.clone(), 3);
+    assert_eq!(decode(&valid).unwrap(), Cursor::Occurrence { boundary: Box::new(key.clone()), ordinal: 3 });
+    assert_eq!(decode(&encode(key, 0)).unwrap_err().code, ErrorCode::InvalidArgument);
+    // Reject each partial suffix without borrowing bytes from the key.
+    for missing in 1..=8 {
+        let truncated = &valid[..valid.len() - 2 * missing];
+        assert_eq!(decode(truncated).unwrap_err().code, ErrorCode::InvalidArgument);
+    }
+    assert_eq!(decode(&encode(Cursor::Offset(11), 3)).unwrap_err().code, ErrorCode::InvalidArgument);
+}

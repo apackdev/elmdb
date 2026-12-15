@@ -204,7 +204,33 @@ impl Database {
         f: impl FnOnce() -> Result<R>,
     ) -> Result<(R, u64, Option<ScopedCommitMeta>)> {
         if self.has_active_txn() {
-            let sp_depth = ACTIVE_TXNS.with(|m| -> Result<u32> {
+            struct NestedGuard {
+                db_id: u64,
+                sp_depth: u32,
+                cursors_touched: bool,
+                receipt_len: usize,
+                armed: bool,
+            }
+            impl Drop for NestedGuard {
+                fn drop(&mut self) {
+                    if self.armed {
+                        let _ = try_with_active_txns(|m| {
+                            if let Ok(mut map) = m.try_borrow_mut()
+                                && let Some(slot) = map.get_mut(&self.db_id)
+                            {
+                                if let Some(ctx) = slot.ctx.as_mut() {
+                                    ctx.abort_savepoint(self.sp_depth);
+                                    slot.phase = ctx.phase();
+                                }
+                                slot.cursors_touched = self.cursors_touched;
+                                slot.cursor_receipts.truncate(self.receipt_len);
+                            }
+                        });
+                    }
+                }
+            }
+
+            let mut guard = ACTIVE_TXNS.with(|m| -> Result<NestedGuard> {
                 let mut map = m.try_borrow_mut().map_err(|_| {
                     ElmdbError::new(
                         ErrorCode::InvalidArgument,
@@ -222,83 +248,32 @@ impl Database {
                 })?;
                 let depth = ctx.push_savepoint()?;
                 slot.phase = ctx.phase();
-                let prev_touched = slot.cursors_touched;
-                slot.cursors_touched_stack.push(prev_touched);
-                Ok(depth)
+                Ok(NestedGuard {
+                    db_id: self.id,
+                    sp_depth: depth,
+                    cursors_touched: slot.cursors_touched,
+                    receipt_len: slot.cursor_receipts.len(),
+                    armed: true,
+                })
             })?;
-
-            struct NestedGuard {
-                db_id: u64,
-                sp_depth: u32,
-                armed: bool,
-            }
-            impl Drop for NestedGuard {
-                fn drop(&mut self) {
-                    if self.armed {
-                        let _ = try_with_active_txns(|m| {
-                            if let Ok(mut map) = m.try_borrow_mut()
-                                && let Some(slot) = map.get_mut(&self.db_id)
-                            {
-                                if let Some(ctx) = slot.ctx.as_mut() {
-                                    ctx.abort_savepoint(self.sp_depth);
-                                    slot.phase = ctx.phase();
-                                }
-                                if let Some(prev) = slot.cursors_touched_stack.pop() {
-                                    slot.cursors_touched = prev;
-                                }
-                            }
-                        });
-                    }
-                }
-            }
-
-            let mut guard = NestedGuard { db_id: self.id, sp_depth, armed: true };
-            let res = f();
+            // One guard unwinds the engine and binding state on a callback
+            // error, a failed release, or a panic. Released children remain
+            // part of their parent's receipt range.
+            let val = f()?;
+            let read_seq = ACTIVE_TXNS.with(|m| -> Result<u64> {
+                let mut map = m.borrow_mut();
+                let slot = map
+                    .get_mut(&self.id)
+                    .ok_or_else(|| ElmdbError::new(ErrorCode::Closed, "active transaction was aborted"))?;
+                let ctx = slot.ctx.as_mut().ok_or_else(|| {
+                    ElmdbError::new(ErrorCode::Internal, "active txn ctx missing on savepoint commit")
+                })?;
+                ctx.commit_savepoint(guard.sp_depth)?;
+                slot.phase = ctx.phase();
+                Ok(slot.phase.reads_from())
+            })?;
             guard.armed = false;
-            return match res {
-                Ok(val) => {
-                    let read_seq = ACTIVE_TXNS.with(|m| -> Result<u64> {
-                        let mut map = m.borrow_mut();
-                        let Some(slot) = map.get_mut(&self.id) else {
-                            return Err(ElmdbError::new(ErrorCode::Closed, "active transaction was aborted"));
-                        };
-                        let (commit_res, read_seq) = match slot.ctx.as_mut() {
-                            Some(ctx) => {
-                                let res = ctx.commit_savepoint(sp_depth);
-                                let phase = ctx.phase();
-                                slot.phase = phase;
-                                (res, phase.reads_from())
-                            }
-                            None => (
-                                Err(ElmdbError::new(ErrorCode::Internal, "active txn ctx missing on savepoint commit")),
-                                slot.phase.reads_from(),
-                            ),
-                        };
-                        if let Some(prev) = slot.cursors_touched_stack.pop()
-                            && commit_res.is_err()
-                        {
-                            slot.cursors_touched = prev;
-                        }
-                        commit_res.map(|()| read_seq)
-                    })?;
-                    Ok((val, read_seq, None))
-                }
-                Err(err) => {
-                    ACTIVE_TXNS.with(|m| {
-                        let mut map = m.borrow_mut();
-                        if let Some(slot) = map.get_mut(&self.id) {
-                            if let Some(ctx) = slot.ctx.as_mut() {
-                                ctx.abort_savepoint(sp_depth);
-                                slot.phase = ctx.phase();
-                            }
-                            if let Some(prev) = slot.cursors_touched_stack.pop() {
-                                slot.cursors_touched = prev;
-                            }
-                        }
-                    });
-                    Err(err)
-                }
-            };
+            return Ok((val, read_seq, None));
         }
 
         let mut ctx = eng.arc().begin_owned_txn()?;
@@ -330,7 +305,6 @@ impl Database {
                     ctx: Some(ctx),
                     phase,
                     cursors_touched: false,
-                    cursors_touched_stack: Vec::new(),
                     cursor_receipts: Vec::new(),
                 },
             );

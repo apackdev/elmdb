@@ -451,7 +451,24 @@ fn pending_cursor_receipt_cannot_be_replayed_on_another_handle() {
             assert_ne!(expired, token);
             assert_eq!(b.resolve_pending_cursor_receipt(expired).unwrap_err().code, ErrorCode::CursorMoved);
             assert_eq!(b.resolve_pending_cursor_receipt(token)?, pending.rev);
-            Ok((pending, token))
+
+            let mut child = None;
+            let rollback: Result<(), Error> = b.transact_scoped(TransactOptions::default(), || {
+                let inner = b.advance_cursor("p", Some(&pending), &spec)?;
+                let receipt = b.pending_cursor_receipt(inner.rev).unwrap();
+                assert_eq!(b.resolve_pending_cursor_receipt(receipt)?, inner.rev);
+                child = Some(receipt);
+                Err(Error::new(ErrorCode::Cancelled, "rollback child"))
+            });
+            assert_eq!(rollback.unwrap_err().code, ErrorCode::Cancelled);
+            assert_eq!(b.read_cursor("p")?.as_ref(), Some(&pending));
+            assert_eq!(b.resolve_pending_cursor_receipt(token)?, pending.rev);
+            let retry = b.advance_cursor("p", Some(&pending), &spec)?;
+            let current = b.pending_cursor_receipt(retry.rev).unwrap();
+            assert_ne!(current, child.unwrap());
+            assert_eq!(b.resolve_pending_cursor_receipt(child.unwrap()).unwrap_err().code, ErrorCode::CursorMoved);
+            assert_eq!(b.resolve_pending_cursor_receipt(current)?, retry.rev);
+            Ok((retry, current))
         })
         .unwrap();
     assert_eq!(a.read_cursor("p").unwrap().as_ref(), Some(&pending));

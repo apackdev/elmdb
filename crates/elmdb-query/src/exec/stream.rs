@@ -88,9 +88,10 @@ impl ExternalIdScan {
             ctx.check_cancel()?;
             let bound = self.boundary.as_ref().map_or(Bound::Unbounded, |s| Bound::Excluded(s.as_bytes()));
             let (start, end) = if self.reverse { (Bound::Unbounded, bound) } else { (bound, Bound::Unbounded) };
-            let mut candidates = Vec::new();
-            let mut scratch = 0;
-            let mut budget = ScanBudget::new(&mut scratch, ctx.remaining_heap(), ctx.budgets.cancel);
+            type Candidate = (EntityKey, String, bool);
+            let mut candidates = Vec::<Candidate>::new();
+            let before = ctx.heap_used;
+            let mut budget = ScanBudget::new(&mut ctx.heap_used, ctx.budgets.max_heap_bytes, ctx.budgets.cancel);
             let stop = ctx.txn.scan_bounded_with(
                 ctx.dbs.ext_id,
                 start,
@@ -105,7 +106,11 @@ impl ExternalIdScan {
                     ));
                     let id = std::str::from_utf8(id)
                         .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid external ID"))?;
-                    budget.charge(64 + id.len())?;
+                    if candidates.is_empty() {
+                        budget.charge(want * size_of::<Candidate>())?;
+                        candidates.reserve_exact(want);
+                    }
+                    budget.charge(id.len())?;
                     candidates.push((key, id.to_owned(), true));
                     Ok(std::ops::ControlFlow::<()>::Continue(()))
                 },
@@ -113,26 +118,40 @@ impl ExternalIdScan {
             self.done = matches!(stop, elmdb_storage::BoundedScanStop::Exhausted(_));
             ctx.explain.rows_scanned += candidates.len() as u64;
 
+            let mut staged = budget.used() - before;
+            if let Some(previous) = self.boundary.take() {
+                budget.release(previous.len());
+            }
             let check_header = !self.types.is_all() || !self.include_trashed;
             if check_header && !candidates.is_empty() {
-                let mut order: Vec<_> = (0..candidates.len()).collect();
-                order.sort_unstable_by_key(|&i| candidates[i].0);
-                let keys: Vec<_> = order.iter().map(|&i| candidates[i].0.to_ne_bytes()).collect();
-                ctx.txn.get_many_with(ctx.dbs.entities, &keys, |idx, raw| -> Result<()> {
-                    let raw = raw.ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "missing ext_id entity"))?;
-                    let (header, _) = decode_row_header_ref(raw)?;
-                    candidates[order[idx]].2 =
-                        self.types.contains(header.type_id) && (self.include_trashed || !header.is_trashed());
-                    Ok(())
+                let sort_bytes = candidates.len() * (size_of::<usize>() + size_of::<[u8; 8]>());
+                budget.with_scratch(sort_bytes, |_| {
+                    let mut order: Vec<_> = (0..candidates.len()).collect();
+                    order.sort_unstable_by_key(|&i| candidates[i].0);
+                    let keys: Vec<_> = order.iter().map(|&i| candidates[i].0.to_ne_bytes()).collect();
+                    ctx.txn.get_many_with(ctx.dbs.entities, &keys, |idx, raw| -> Result<()> {
+                        let raw = raw.ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "missing ext_id entity"))?;
+                        let (header, _) = decode_row_header_ref(raw)?;
+                        candidates[order[idx]].2 =
+                            self.types.contains(header.type_id) && (self.include_trashed || !header.is_trashed());
+                        Ok(())
+                    })
                 })?;
             }
             let count = candidates.len();
             for (i, (key, id, visible)) in candidates.into_iter().enumerate() {
                 let fills_batch = visible && self.skip == 0 && out.len as usize + 1 == cap;
                 if i + 1 == count || fills_batch {
-                    self.boundary = Some(id.clone());
                     self.done &= i + 1 == count;
+                    if !self.done {
+                        ctx.charge_heap(id.len())?;
+                        self.boundary = Some(id.clone());
+                    }
                 }
+                // Only this string transfers out of the window. Its slots
+                // and all remaining IDs stay live while the map grows.
+                staged -= id.len();
+                ctx.heap_used -= id.len();
                 if !visible {
                     continue;
                 }
@@ -146,6 +165,7 @@ impl ExternalIdScan {
                     break;
                 }
             }
+            ctx.heap_used -= staged;
             // Sparse types should not devolve into one seek per rejected key.
             want = (want * 2).min(BATCH_SIZE);
         }

@@ -305,17 +305,24 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
 
     /// Reads an immutable header ID, reusing a posting or a buffered row whenever available.
     pub(super) fn read_external_id(&mut self, key: EntityKey) -> Result<String> {
+        // The caller retains and charges selected IDs. Check even short-lived
+        // candidates before copying, including ones rejected by top-k.
+        let mut scratch = 0;
+        let mut budget = ScanBudget::new(&mut scratch, self.remaining_heap(), self.budgets.cancel);
+        let mut copy = |id: &str| -> Result<String> {
+            budget.charge(id.len())?;
+            Ok(id.to_owned())
+        };
         if let Some(id) = self.resolved_ext_ids.get(&key) {
-            return Ok(id.clone());
+            return copy(id);
         }
         self.explain.rows_scanned += 1;
+        let mut from_row = |raw: &[u8]| copy(decode_row_header_ref(raw)?.0.ext_id);
         if let Some(raw) = self.raw_row_cache.get(&key) {
-            return Ok(decode_row_header_ref(raw)?.0.ext_id.to_owned());
+            return from_row(raw);
         }
         self.txn
-            .get_with(self.dbs.entities, &key.to_ne_bytes(), |raw| -> Result<String> {
-                Ok(decode_row_header_ref(raw)?.0.ext_id.to_owned())
-            })?
+            .get_with(self.dbs.entities, &key.to_ne_bytes(), from_row)?
             .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "missing entity in external ID order"))
     }
 

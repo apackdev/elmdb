@@ -194,7 +194,7 @@ pub(super) fn bind_order_plan<'a, R: KvRead>(
     };
     let is_none_or_offset = after.is_none() || matches!(after, Some(Cursor::Offset(_)));
     let supports_field_after = is_none_or_offset || matches!(after, Some(Cursor::Field { .. }));
-    let field_keyset = match after {
+    let field_keyset = || match after {
         Some(Cursor::Field { value, key }) => Some((value.clone(), *key)),
         _ => None,
     };
@@ -250,9 +250,12 @@ pub(super) fn bind_order_plan<'a, R: KvRead>(
                 }
                 SourceSpec::LiteralKeys(_) => return Ok(fallback),
             };
-            let boundary = match field_keyset {
-                Some((CanonicalValue::String(id), _)) => Some(id),
-                None => None,
+            let boundary = match after {
+                Some(Cursor::Field { value: CanonicalValue::String(id), .. }) => {
+                    ctx.charge_heap(id.len())?;
+                    Some(id.clone())
+                }
+                None | Some(Cursor::Offset(_)) => None,
                 _ => return Ok(fallback),
             };
             Ok(BoundOrderPlan::ExternalIdOrder(ExternalIdScan {
@@ -320,7 +323,7 @@ pub(super) fn bind_order_plan<'a, R: KvRead>(
                     };
                     if can_offset {
                         let keyset_after =
-                            field_keyset.map(|(value, after_key)| order::OrderKeyset { value, after_key });
+                            field_keyset().map(|(value, after_key)| order::OrderKeyset { value, after_key });
                         return Ok(BoundOrderPlan::OrderIndex {
                             idx,
                             db,
@@ -352,7 +355,7 @@ pub(super) fn bind_order_plan<'a, R: KvRead>(
                     field: *field,
                     dir: *dir,
                     offset,
-                    keyset_after: field_keyset,
+                    keyset_after: field_keyset(),
                 });
             }
             Ok(fallback)
@@ -380,7 +383,7 @@ pub(super) fn bind_order_plan<'a, R: KvRead>(
                         conjuncts,
                         reverse: *dir == OrderDir::Desc,
                         offset,
-                        keyset_after: field_keyset,
+                        keyset_after: field_keyset(),
                     });
                 }
             }

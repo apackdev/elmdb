@@ -106,6 +106,18 @@ fn page_size_one_with_shared_prefix() {
 fn ordered_external_ids(db: &Database) {
     let mut expected: Vec<_> = (0..256).map(|i| format!("d{i}")).collect();
     expected.sort_unstable();
+    // The sorted scan window and the retained ID map fit independently
+    // in 20 KiB, but both are live while the window drains.
+    let full: QuerySpec = serde_json::from_value(json!({
+        "source":{"kind":"type","typeName":"Doc"},
+        "steps":[{"kind":"orderSlice","by":"externalId","dir":"asc","limit":256}],
+        "terminal":{"kind":"ids"}
+    }))
+    .unwrap();
+    let page =
+        |kb: usize| db.execute_query_spec(&full, ExecBudgets { max_heap_bytes: kb * 1024, ..Default::default() });
+    assert!(matches!(page(24).unwrap().body, elmdb::QueryAnswerBody::Ids { ids } if ids == expected));
+    assert_eq!(page(20).err().map(|e| e.code), Some(ErrorCode::ResourceLimit));
     for dir in ["asc", "desc"] {
         let mut wire = json!({
             "source":{"kind":"type","typeName":"Doc"},

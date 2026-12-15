@@ -101,6 +101,7 @@ struct ActiveTxnSlot {
     phase: elmdb_engine::UnitPhase,
     cursors_touched: bool,
     cursors_touched_stack: Vec<bool>,
+    cursor_receipts: Vec<(u64, u64)>,
 }
 
 elmdb_storage::locks::sync::thread_local! {

@@ -247,6 +247,7 @@ pub(super) fn run_lazy_unit_loop(
     trimmed_through: Option<Seq>,
     queue: &Queue<WriteCmd>,
     start_reply: ReplyTx<Result<WriteStartInfo, StorageError>>,
+    issued: &mut u64,
 ) {
     let mut unit = match store.begin_unit() {
         Ok(u) => u,
@@ -288,7 +289,6 @@ pub(super) fn run_lazy_unit_loop(
         poison: None,
     };
 
-    let mut issued = 0;
     while let Some(cmd) = queue.recv() {
         match cmd {
             WriteCmd::Get { db, key, reply } => {
@@ -550,8 +550,7 @@ pub(super) fn run_lazy_unit_loop(
                 reply.send(res);
             }
             WriteCmd::AdvanceCursor { name, expected, spec, reply } => {
-                let res =
-                    state.run_write_hw(|tx| advance_cursor_in_unit(tx, &name, expected.as_ref(), &spec, &mut issued));
+                let res = state.run_write_hw(|tx| advance_cursor_in_unit(tx, &name, expected.as_ref(), &spec, issued));
                 reply.send(res);
             }
             WriteCmd::ResetCursor { name, reply } => {

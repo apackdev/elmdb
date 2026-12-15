@@ -49,13 +49,14 @@ export interface RawStoredCursor {
   pass?: number;
   version: number;
   nativePin: number;
+  /** Opaque CAS receipt. A pending revision expires when its unit ends. Read again after commit. */
   rev: number;
 }
 
 /**
  * Opaque, deeply frozen, unit-scoped read receipt returned by `admin.cursor(name)` (`api-decisions.md` §14).
  *
- * Uses a private-brand abstract class (matching `BatchSlot`) backed by a module-private `WeakMap`
+ * Uses a private-brand abstract class (matching `BatchSlot`) backed by a database-scoped `WeakMap`
  * so raw strings, plain objects, spread clones, `Object.create` copies, `Proxy` wrappers,
  * cross-engine tokens, outside-unit tokens, and rolled-back savepoint tokens are rejected both at
  * compile time and at runtime with `EarsError('INVALID_ARGUMENT')`.
@@ -79,12 +80,13 @@ class LiveCursorToken extends CursorToken {
 }
 
 interface TokenScope {
-  parent: TokenScope | undefined;
+  readonly parent: TokenScope | undefined;
+  readonly undoStart: number;
   aborted: boolean;
 }
 
 interface TokenMeta {
-  readonly scope?: TokenScope | undefined;
+  readonly scope: TokenScope | undefined;
   readonly unitId: number;
   readonly name: string;
   readonly stateId: number;
@@ -103,12 +105,6 @@ function freezeCursorValue(val: CursorValue): CursorValue {
       ? { position: pos, pass: val.pass, version: val.version }
       : { position: pos, version: val.version },
   );
-}
-
-interface CursorSlotState {
-  readonly stateId: number;
-  readonly symbolic?: CursorValue;
-  readonly symbolicRev?: number;
 }
 
 function projectRawCursorValue(raw: RawStoredCursor, activeReadsFrom: number | null): CursorValue {
@@ -130,55 +126,57 @@ function projectRawCursorValue(raw: RawStoredCursor, activeReadsFrom: number | n
 }
 
 /**
- * Per-database ABA-free cursor token and savepoint tracker (`api-decisions.md` §14).
- *
- * - `nextStateId` is strictly monotonic (never rolled back on savepoint abort), eliminating ABA
- *   token resurrection.
- * - Savepoint stack snapshots `slots` on entry and restores on rollback, keeping outer tokens
- *   valid after an inner savepoint aborts while invalidating every token minted inside the aborted
- *   inner savepoint.
- * - Preserves symbolic `'thisCommit'` read-back inside the uncommitted unit without leaking
- *   provisional commit sequences.
+ * A slot identifies the current generation of one cursor. Record just the
+ * changes since each savepoint, including writes in committed children. Tokens
+ * minted by a failed scope expire even if that scope only read existing slots.
+ * Neither a slot generation nor a unit ID is ever rewound on rollback.
  */
 export class CursorUnitTracker {
   readonly #tokenMeta = new WeakMap<CursorToken, TokenMeta>();
   #nextUnitId = 1;
   #nextStateId = 1;
   #activeUnitId: number | null = null;
-  #slots = new Map<string, CursorSlotState>();
-  #savepoints: Array<{ slots: Map<string, CursorSlotState>; scope: TokenScope }> = [];
+  readonly #slots = new Map<string, number>();
+  readonly #undo: Array<[name: string, previous: number | undefined]> = [];
+  #scope: TokenScope | undefined;
 
   get hasActiveUnit(): boolean {
     return this.#activeUnitId !== null;
   }
 
-  enterOuterUnit(): void {
-    this.#activeUnitId = this.#nextUnitId++;
-    this.#slots = new Map();
-    this.#savepoints = [];
-  }
-
-  leaveOuterUnit(): void {
-    this.#activeUnitId = null;
-    this.#slots = new Map();
-    this.#savepoints = [];
-  }
-
-  pushSavepoint(): void {
-    const scope = { parent: this.#savepoints.at(-1)?.scope, aborted: false };
-    this.#savepoints.push({ slots: new Map(this.#slots), scope });
-  }
-
-  commitSavepoint(): void {
-    this.#savepoints.pop();
-  }
-
-  rollbackSavepoint(): void {
-    const prev = this.#savepoints.pop();
-    if (prev !== undefined) {
-      prev.scope.aborted = true;
-      this.#slots = prev.slots;
+  run<T>(fn: () => T): T {
+    if (this.#activeUnitId === null) {
+      this.#activeUnitId = this.#nextUnitId++;
+      try {
+        return fn();
+      } finally {
+        this.#activeUnitId = null;
+        this.#slots.clear();
+      }
     }
+    const scope = { parent: this.#scope, undoStart: this.#undo.length, aborted: false };
+    this.#scope = scope;
+    try {
+      return fn();
+    } catch (error) {
+      scope.aborted = true;
+      while (this.#undo.length > scope.undoStart) {
+        const [name, previous] = this.#undo.pop()!;
+        if (previous === undefined) this.#slots.delete(name);
+        else this.#slots.set(name, previous);
+      }
+      throw error;
+    } finally {
+      this.#scope = scope.parent;
+      if (!scope.parent) this.#undo.length = 0;
+    }
+  }
+
+  #replaceSlot(name: string): number {
+    if (this.#scope !== undefined) this.#undo.push([name, this.#slots.get(name)]);
+    const stateId = this.#nextStateId++;
+    this.#slots.set(name, stateId);
+    return stateId;
   }
 
   read(
@@ -204,38 +202,14 @@ export class CursorUnitTracker {
       }
     }
 
-    if (this.#activeUnitId === null) {
-      const value = raw === null ? undefined : projectRawCursorValue(raw, activeReadsFrom);
-      const tok = new LiveCursorToken(name, value);
-      this.#tokenMeta.set(tok, {
-        unitId: 0,
-        name,
-        stateId: 0,
-        nativePin: raw?.nativePin ?? null,
-        rev: raw?.rev ?? null,
-      });
-      return tok;
-    }
-
-    let slot = this.#slots.get(name);
-    if (slot === undefined) {
-      slot = { stateId: this.#nextStateId++ };
-      this.#slots.set(name, slot);
-    }
-
-    let value: CursorValue | undefined;
-    if (slot.symbolic !== undefined && raw !== null && slot.symbolicRev === raw.rev) {
-      value = freezeCursorValue(slot.symbolic);
-    } else if (raw !== null) {
-      value = projectRawCursorValue(raw, activeReadsFrom);
-    }
-
+    const value = raw === null ? undefined : projectRawCursorValue(raw, activeReadsFrom);
     const tok = new LiveCursorToken(name, value);
+    if (this.#activeUnitId === null) return tok;
     this.#tokenMeta.set(tok, {
       unitId: this.#activeUnitId,
-      scope: this.#savepoints.at(-1)?.scope,
+      scope: this.#scope,
       name,
-      stateId: slot.stateId,
+      stateId: this.#slots.get(name) ?? this.#replaceSlot(name),
       nativePin: raw?.nativePin ?? null,
       rev: raw?.rev ?? null,
     });
@@ -274,33 +248,18 @@ export class CursorUnitTracker {
     if (readOnly) {
       throw new EarsError('READ_ONLY', 'cannot advanceCursor on a read-only database');
     }
-    const currentSlot = this.#slots.get(meta.name);
-    if (currentSlot === undefined || currentSlot.stateId !== meta.stateId) {
+    if (this.#slots.get(meta.name) !== meta.stateId) {
       throw new EarsError('INVALID_ARGUMENT', 'CursorToken is stale or has already been consumed');
     }
 
-    let stored: RawStoredCursor;
+    // The binding consumes the input exactly once. Derive symbolic positions
+    // from the native read-back, never from getters after the write succeeded.
     try {
-      stored = advanceRaw(meta.name, meta.nativePin, meta.rev, input);
+      advanceRaw(meta.name, meta.nativePin, meta.rev, input);
     } catch (error) {
       throw toEarsError(error);
     }
-
-    const hasSymbolic = input.position === 'thisCommit' || input.pass === 'thisCommit';
-    const symbolic: CursorValue | undefined = hasSymbolic
-      ? {
-          position: input.position === 'thisCommit' ? 'thisCommit' : stored.position,
-          ...(input.pass !== undefined && {
-            pass: input.pass === 'thisCommit' ? 'thisCommit' : stored.pass,
-          }),
-          version: stored.version,
-        }
-      : undefined;
-
-    this.#slots.set(meta.name, {
-      stateId: this.#nextStateId++,
-      ...(symbolic !== undefined && { symbolic, symbolicRev: stored.rev }),
-    });
+    this.#replaceSlot(meta.name);
   }
 
   reset(name: string, readOnly: boolean, resetRaw: (cursorName: string) => boolean): void {
@@ -316,7 +275,7 @@ export class CursorUnitTracker {
       throw toEarsError(error);
     }
     if (this.#activeUnitId !== null) {
-      this.#slots.set(name, { stateId: this.#nextStateId++ });
+      this.#replaceSlot(name);
     }
   }
 }

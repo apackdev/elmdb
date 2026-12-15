@@ -291,15 +291,53 @@ function hasPendingIndexMaintenance(statuses: readonly IndexStatus[]): boolean {
 const databaseState = Symbol.for('@elmdb/ears/databaseState/v3');
 interface DatabaseState {
   nextWatchId: number;
-  cursors: CursorUnitTracker;
+  readonly cursors: CursorUnitTracker;
+  readonly watches: Set<WatchPump>;
+  tracksTransactions: boolean;
+  owner?: WatchPump | undefined;
 }
 
 function stateFor(database: object & { [databaseState]?: DatabaseState }): DatabaseState {
   const existing = database[databaseState];
   if (existing !== undefined) return existing;
-  const state = { nextWatchId: 1, cursors: new CursorUnitTracker() };
-  Object.defineProperty(database, databaseState, { value: state });
+  const state: DatabaseState = {
+    nextWatchId: 1,
+    cursors: new CursorUnitTracker(),
+    watches: new Set(),
+    tracksTransactions: false,
+  };
+  if (Object.isExtensible(database)) Object.defineProperty(database, databaseState, { value: state });
   return state;
+}
+
+/**
+ * Install the transaction boundary once, before handing a native handle to its
+ * caller. A savepoint opened through database.transact() must also roll back
+ * tokens created through any wrapper. Leave user-supplied ports untouched.
+ */
+export function prepareNativeDatabase(db: EarsDatabase): EarsDatabase {
+  const state = stateFor(db);
+  const { cursors } = state;
+  const { read, transact, transactWithReceipt } = db;
+  if (state.tracksTransactions) return db;
+  const notify = () => {
+    for (const owner of [...state.watches]) owner.onDatabaseMutation();
+  };
+  db.read = fn => cursors.hasActiveUnit ? cursors.run(() => read.call(db, fn)) : read.call(db, fn);
+  db.transact = (fn, opts) => {
+    const outer = !cursors.hasActiveUnit;
+    const result = cursors.run(() => transact.call(db, fn, opts));
+    if (outer) notify();
+    return result;
+  };
+  db.transactWithReceipt = (fn, opts) => {
+    const receipt = cursors.run(() => transactWithReceipt.call(db, fn, opts));
+    // A wrapper-owned outer unit notifies after unwinding its local txnDepth.
+    if (!state.owner && receipt.seq !== null) notify();
+    return receipt;
+  };
+  state.tracksTransactions = true;
+  return db;
 }
 
 /** Creates an instance-scoped EARS v3 engine over an open `EarsDatabase`. */
@@ -309,9 +347,16 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
   const observer = options.observer;
   let txnDepth = 0;
   let hookDepth = 0;
-  let ownsOuterUnit = false;
   const shared = stateFor(db);
+  // Direct elmdb.Database.open() handles have the same native transaction
+  // entrypoints as openDatabase(). Custom ports retain their own methods.
+  if (!shared.tracksTransactions && Object.isExtensible(db)
+      && Object.getPrototypeOf(db)?.constructor?.name === 'Database'
+      && typeof Reflect.get(db, 'drainDueWatch') === 'function') {
+    prepareNativeDatabase(db);
+  }
   const cursors = shared.cursors;
+  const runTransaction = <T>(fn: () => T): T => shared.tracksTransactions ? fn() : cursors.run(fn);
   const ownedTokens = new WeakSet<CursorToken>();
   const isInWriteTxn = (): boolean => {
     if (txnDepth > 0 || hookDepth > 0) return true;
@@ -399,9 +444,16 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     closureWatches.clear();
   };
 
-  const stopClosureWatches = (): void => stopAllClosureWatches(true);
+  const stopDatabaseWatches = (): void => {
+    // Closing the handle ends all attached subscriptions. stopWatches() is
+    // intentionally narrower and remains local to a single engine.
+    for (const owner of [...shared.watches]) {
+      if (owner !== pump) owner.markClosed();
+    }
+    pump.markClosed();
+  };
 
-  const pump = new WatchPump(
+  const pump: WatchPump = new WatchPump(
     db,
     clock,
     options.onWatchError,
@@ -438,9 +490,10 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         return ran;
       },
       stopAll: (permanent = false) => stopAllClosureWatches(permanent),
-      ownsOuterUnit: () => ownsOuterUnit,
+      ownsOuterUnit: () => shared.owner === pump,
     },
     options.warn,
+    shared.watches,
   );
   const query = createQueryRoot(db, pump, observer, isInWriteTxn, options.warn?.unindexedWalk);
 
@@ -598,14 +651,10 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     const realPayload = asRealUint8Array(payload);
     const requestBytes = realPayload !== null ? realPayload.byteLength : 0;
     const standaloneOuter = !isInWriteTxn();
-    const enteredCursorUnit = !cursors.hasActiveUnit;
     const finish = observer?.start({ kind: 'write', ops, watch: false, inUnit: !standaloneOuter });
     let result: BatchResult;
-    if (enteredCursorUnit) {
-      cursors.enterOuterUnit();
-    }
     try {
-      result = db.executeWireBatch(payload);
+      result = cursors.hasActiveUnit ? db.executeWireBatch(payload) : cursors.run(() => db.executeWireBatch(payload));
     } catch (error) {
       const earsErr = toEarsError(error);
       finish?.({
@@ -616,9 +665,6 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       });
       throw earsErr;
     } finally {
-      if (enteredCursorUnit) {
-        cursors.leaveOuterUnit();
-      }
       if (!isInWriteTxn()) {
         pump.notifyMutation();
         notifyMaintenanceWork();
@@ -716,18 +762,11 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       }
     },
     purgeArchived(typeName: string): number {
-      const enteredCursorUnit = !cursors.hasActiveUnit;
-      if (enteredCursorUnit) {
-        cursors.enterOuterUnit();
-      }
       try {
-        return db.purgeArchived(typeName);
+        return cursors.hasActiveUnit ? db.purgeArchived(typeName) : cursors.run(() => db.purgeArchived(typeName));
       } catch (error) {
         throw toEarsError(error);
       } finally {
-        if (enteredCursorUnit) {
-          cursors.leaveOuterUnit();
-        }
         if (!isInWriteTxn()) {
           pump.notifyMutation();
           notifyMaintenanceWork();
@@ -970,195 +1009,90 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         const earsErr = toEarsError(error);
         if (earsErr.code !== 'INVALID_ARGUMENT' && earsErr.code !== 'READ_ONLY') {
           stopMaintainer();
-          stopClosureWatches();
-          pump.markClosed();
+          stopDatabaseWatches();
         }
         throw earsErr;
       }
       stopMaintainer();
-      stopClosureWatches();
-      pump.markClosed();
+      stopDatabaseWatches();
     },
   };
 
-  const runReadOnly = <T>(fn: () => T): T => {
-    const finish = observer?.start({ kind: 'read', ops: 1, watch: false, inUnit: isInWriteTxn() });
+  // Preserve user-thrown values verbatim across the native boundary. Errors
+  // raised by the port or by thenable validation are mapped to EarsError.
+  const invokeScope = <T, R>(
+    fn: () => T,
+    invoke: (callback: () => T) => R,
+    label: 'read' | 'transact',
+    finish: ReturnType<EarsOperationObserver['start']> | undefined,
+  ): R => {
     let userThrew = false;
     let userError: unknown;
-    try {
-      const value = db.read(() => {
-        let result: T;
-        try {
-          result = fn();
-        } catch (err) {
-          userThrew = true;
-          userError = err;
-          throw err;
-        }
-        let thenable = false;
-        try {
-          thenable = isThenable(result);
-        } catch (err) {
-          throw toEarsError(err, 'INVALID_ARGUMENT');
-        }
-        if (thenable) {
-          throw new EarsError(
-            'ASYNC_CALLBACK_FORBIDDEN',
-            'read() callbacks must be synchronous (Promises and async callbacks are forbidden)',
-          );
-        }
-        return result;
-      }) as T;
-      finish?.({ outcome: 'ok', requestBytes: 0, responseBytes: 0 });
-      return value;
-    } catch (error) {
-      if (userThrew && Object.is(error, userError)) {
-        finish?.({
-          outcome: 'aborted',
-          requestBytes: 0,
-          responseBytes: 0,
-          ...(isEarsError(error) && { errorCode: error.code }),
-        });
-        throw error;
+    const call = () => {
+      try {
+        return fn();
+      } catch (err) {
+        userThrew = true;
+        userError = err;
+        throw err;
       }
-      const earsErr = toEarsError(error);
-      finish?.({ outcome: 'aborted', requestBytes: 0, responseBytes: 0, errorCode: earsErr.code });
-      throw earsErr;
+    };
+    try {
+      return invoke(() => runSyncCallback(
+        call, undefined, `${label}() callbacks must be synchronous (Promises and async callbacks are forbidden)`,
+      ));
+    } catch (error) {
+      const failure = userThrew && Object.is(error, userError) ? error : toEarsError(error);
+      finish?.({
+        outcome: 'aborted',
+        requestBytes: 0,
+        responseBytes: 0,
+        ...(isEarsError(failure) && { errorCode: failure.code }),
+      });
+      throw failure;
     }
   };
 
-  const runReadOnlyWithReceipt = <T>(fn: () => T, opts?: TransactOptions): TransactReceipt<T> => {
+  const runReadScope = <T, R>(fn: () => T, invoke: (callback: () => T) => R, label: 'read' | 'transact'): R => {
     const finish = observer?.start({ kind: 'read', ops: 1, watch: false, inUnit: isInWriteTxn() });
-    let userThrew = false;
-    let userError: unknown;
-    try {
-      const receipt = db.transactWithReceipt(() => {
-        let result: T;
-        try {
-          result = fn();
-        } catch (err) {
-          userThrew = true;
-          userError = err;
-          throw err;
-        }
-        let thenable = false;
-        try {
-          thenable = isThenable(result);
-        } catch (err) {
-          throw toEarsError(err, 'INVALID_ARGUMENT');
-        }
-        if (thenable) {
-          throw new EarsError(
-            'ASYNC_CALLBACK_FORBIDDEN',
-            'transact() callbacks must be synchronous (Promises and async callbacks are forbidden)',
-          );
-        }
-        return result;
-      }, opts) as TransactReceipt<T>;
-      finish?.({ outcome: 'ok', requestBytes: 0, responseBytes: 0 });
-      return receipt;
-    } catch (error) {
-      if (userThrew && Object.is(error, userError)) {
-        finish?.({
-          outcome: 'aborted',
-          requestBytes: 0,
-          responseBytes: 0,
-          ...(isEarsError(error) && { errorCode: error.code }),
-        });
-        throw error;
-      }
-      const earsErr = toEarsError(error);
-      finish?.({ outcome: 'aborted', requestBytes: 0, responseBytes: 0, errorCode: earsErr.code });
-      throw earsErr;
-    }
+    const result = invokeScope(fn, callback => cursors.hasActiveUnit
+      ? runTransaction(() => invoke(callback))
+      : invoke(callback), label, finish);
+    finish?.({ outcome: 'ok', requestBytes: 0, responseBytes: 0 });
+    return result;
   };
+
+  const runReadOnly = <T>(fn: () => T): T =>
+    runReadScope(fn, callback => db.read(callback) as T, 'read');
+
+  const runReadOnlyWithReceipt = <T>(fn: () => T, opts?: TransactOptions): TransactReceipt<T> =>
+    runReadScope(fn, callback => db.transactWithReceipt(callback, opts) as TransactReceipt<T>, 'transact');
 
   const transactWithReceipt = <T>(fn: () => T, opts?: TransactOptions): TransactReceipt<T> => {
     if (opts?.readOnly === true) {
       return runReadOnlyWithReceipt(fn, opts);
     }
     const isOuter = !isInWriteTxn();
-    const enteredCursorUnit = !cursors.hasActiveUnit;
     const finish = isOuter
       ? observer?.start({ kind: 'unit', ops: 1, watch: false, inUnit: false })
       : undefined;
-    let receipt: TransactReceipt<T>;
-    let committedSeq: number | null = null;
-    let aborted = false;
-    let userThrew = false;
-    let userError: unknown;
-    if (enteredCursorUnit) {
-      cursors.enterOuterUnit();
-    } else {
-      cursors.pushSavepoint();
-    }
-    let savepointSettled = false;
-    if (isOuter) {
-      ownsOuterUnit = true;
-    }
+    let receipt: TransactReceipt<T> | undefined;
+    if (isOuter) shared.owner = pump;
     try {
-      txnDepth++;
-      try {
-        receipt = db.transactWithReceipt(() => {
-          let result: T;
-          try {
-            result = fn();
-          } catch (err) {
-            userThrew = true;
-            userError = err;
-            throw err;
-          }
-          let thenable = false;
-          try {
-            thenable = isThenable(result);
-          } catch (err) {
-            throw toEarsError(err, 'INVALID_ARGUMENT');
-          }
-          if (thenable) {
-            throw new EarsError(
-              'ASYNC_CALLBACK_FORBIDDEN',
-              'transact() callbacks must be synchronous (Promises and async callbacks are forbidden)',
-            );
-          }
-          return result;
-        }, opts) as TransactReceipt<T>;
-        committedSeq = receipt.seq;
-        if (!enteredCursorUnit) {
-          cursors.commitSavepoint();
-          savepointSettled = true;
+      receipt = invokeScope(fn, callback => {
+        txnDepth++;
+        try {
+          return runTransaction(() => db.transactWithReceipt(callback, opts)) as TransactReceipt<T>;
+        } finally {
+          txnDepth--;
         }
-      } finally {
-        txnDepth--;
-      }
-    } catch (error) {
-      aborted = true;
-      if (!enteredCursorUnit && !savepointSettled) {
-        cursors.rollbackSavepoint();
-        savepointSettled = true;
-      }
-      if (userThrew && Object.is(error, userError)) {
-        finish?.({
-          outcome: 'aborted',
-          requestBytes: 0,
-          responseBytes: 0,
-          ...(isEarsError(error) && { errorCode: error.code }),
-        });
-        throw error;
-      }
-      const earsErr = toEarsError(error);
-      finish?.({ outcome: 'aborted', requestBytes: 0, responseBytes: 0, errorCode: earsErr.code });
-      throw earsErr;
+      }, 'transact', finish);
     } finally {
-      if (enteredCursorUnit) {
-        cursors.leaveOuterUnit();
-      }
       if (isOuter) {
-        ownsOuterUnit = false;
-        const didWrite = committedSeq !== null;
-        pump.notifyUnitFinished(didWrite, aborted);
-        if (didWrite) {
-          notifyMaintenanceWork();
-        }
+        shared.owner = undefined;
+        const didWrite = receipt?.seq != null;
+        pump.notifyUnitFinished(didWrite, receipt === undefined);
+        if (didWrite) notifyMaintenanceWork();
       }
     }
     finish?.({
@@ -1355,14 +1289,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       try {
         hookId = db.registerBeforeCommit(
           typeNames === null ? null : (typeNames as Array<string>),
-          (delta: CommitDelta): unknown => {
-            const enteredCursorUnit = !cursors.hasActiveUnit;
-            if (enteredCursorUnit) {
-              cursors.enterOuterUnit();
-            } else {
-              cursors.pushSavepoint();
-            }
-            let savepointSettled = false;
+          (delta: CommitDelta): unknown => cursors.run(() => {
             hookDepth++;
             try {
               const ret: unknown = callback(delta);
@@ -1372,28 +1299,11 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
                   'beforeCommit hooks must be synchronous (Promises and async callbacks are forbidden)',
                 );
               }
-              const encoded =
-                typeof ret === 'function' ? encodeBatch(ret as (b: BatchWriter) => void) : ret;
-              if (!enteredCursorUnit) {
-                cursors.commitSavepoint();
-                savepointSettled = true;
-              }
-              // Pass invalid return types straight to the native binding so it raises
-              // exact `ASYNC_CALLBACK_FORBIDDEN` / `INVALID_ARGUMENT` error codes cleanly.
-              return encoded;
-            } catch (error) {
-              if (!enteredCursorUnit && !savepointSettled) {
-                cursors.rollbackSavepoint();
-                savepointSettled = true;
-              }
-              throw error;
+              return typeof ret === 'function' ? encodeBatch(ret as (b: BatchWriter) => void) : ret;
             } finally {
               hookDepth--;
-              if (enteredCursorUnit) {
-                cursors.leaveOuterUnit();
-              }
             }
-          },
+          }),
         );
       } catch (error) {
         throw toEarsError(error);
@@ -1482,6 +1392,12 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
                 throw readError;
               }
             }
+            // readTrackedWatch publishes its ranges after the callback returns.
+            // A synchronous stop during the read cannot remove that entry yet.
+            if (entry.stopped || closureWatchesClosed) {
+              db.unregisterTrackedWatch(entry.watchId);
+              return;
+            }
             const commit = receipt.readSeq;
             entry.hasTracked = true;
             entry.lastCommit = commit;
@@ -1499,7 +1415,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
                 }
               }
             }
-            heard(receipt.value as T, commit);
+            if (!entry.stopped && !closureWatchesClosed) heard(receipt.value as T, commit);
           } catch (error) {
             const earsErr = toEarsError(error);
             if (earsErr.code !== 'SNAPSHOT_EXPIRED') {
@@ -1526,7 +1442,11 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
               // `heard()` itself committed new mutations; re-schedule while resolving pre-run waiters.
               scheduleClosureWatch(entry, 1);
             }
-            const settledWaiters = entry.waiters.splice(0, preRunWaiterCount);
+            // A barrier requested during heard() can settle now unless a
+            // reentrant write requires the next delivery.
+            const settledWaiters = entry.dirty && !entry.stopped
+              ? entry.waiters.splice(0, preRunWaiterCount)
+              : entry.waiters.splice(0);
             for (const resolve of settledWaiters) resolve();
             pump.notifyClosureSettled();
           }

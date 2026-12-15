@@ -331,6 +331,7 @@ impl Database {
                     phase,
                     cursors_touched: false,
                     cursors_touched_stack: Vec::new(),
+                    cursor_receipts: Vec::new(),
                 },
             );
             Ok(())

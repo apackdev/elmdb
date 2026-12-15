@@ -400,7 +400,9 @@ impl Database {
                 let db_key = self.read_view_key();
                 let outcome: std::result::Result<(Unknown<'static>, u64, bool), ElmdbError> = if let Some(res) = self
                     .with_active_read_view(|view| {
-                        let read_seq = view.read_seq();
+                        // An ordinary nested read() has no receipt. Accessing read_seq()
+                        // would subscribe an enclosing tracked watch to every commit.
+                        let read_seq = if with_receipt { view.read_seq() } else { 0 };
                         let val =
                             self.invoke_sync_js_callback(label, raw_env, raw_fn, &mut thrown_raw_exc, &mut thrown_js)?;
                         let durable = if with_receipt { self.inner.is_read_seq_durable(read_seq)? } else { false };
@@ -1631,7 +1633,7 @@ impl Database {
                 let n = raw_null(raw_env).map_err(map_e)?;
                 return unsafe { Unknown::from_napi_value(raw_env, n) }.map_err(map_e);
             };
-            let raw = stored_cursor_to_raw(raw_env, &cur)?;
+            let raw = stored_cursor_to_raw(raw_env, &cur, self.inner.pending_cursor_receipt(cur.rev))?;
             unsafe { Unknown::from_napi_value(raw_env, raw) }.map_err(map_e)
         })
     }
@@ -1656,7 +1658,10 @@ impl Database {
             let expected = match (expected_native_pin, expected_rev) {
                 (Some(pin_f), Some(rev_f)) => {
                     let pin_u = whole("expectedNativePin", Some(pin_f), 0.0)?.expect("present");
-                    let rev_u = whole("expectedRev", Some(rev_f), 0.0)?.expect("present");
+                    let mut rev_u = whole("expectedRev", Some(rev_f.abs()), 0.0)?.expect("present");
+                    if rev_f < 0.0 {
+                        rev_u = self.inner.resolve_pending_cursor_receipt(rev_u).map_err(to_js)?;
+                    }
                     let pin_seq = js_safe_to_seq(pin_u).map_err(|e| to_js(elmdb::hardwood_error_to_elmdb(e)))?;
                     Some(StoredCursorValue {
                         position: ChangedPosition::at(pin_seq),
@@ -1674,7 +1679,7 @@ impl Database {
             let parsed = parse_cursor_advance_spec(&spec_val)?;
             let stored = self.inner.advance_cursor(&name, expected.as_ref(), &parsed).map_err(to_js)?;
             let raw_env = env.raw();
-            let raw = stored_cursor_to_raw(raw_env, &stored)?;
+            let raw = stored_cursor_to_raw(raw_env, &stored, self.inner.pending_cursor_receipt(stored.rev))?;
             unsafe { Unknown::from_napi_value(raw_env, raw) }
                 .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))
         })

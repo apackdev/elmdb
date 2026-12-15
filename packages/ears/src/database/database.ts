@@ -5,7 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { Database, type DumpReport, type OpenOptions, type Schema } from 'elmdb';
 import type { BuildPolicy, EarsDatabase } from '../database.ts';
-import { createEarsEngine, type AutoMaintainOptions, type EarsEngine } from '../engine.ts';
+import { createEarsEngine, prepareNativeDatabase, type AutoMaintainOptions, type EarsEngine } from '../engine.ts';
 import { toEarsError, type EarsError } from '../errors.ts';
 import type { EarsOperationObserver } from '../observer.ts';
 import type { AfterClock, CrossProcessWakeSource, EarsClock, EarsWarnOptions } from '../watch.ts';
@@ -135,7 +135,7 @@ function toNativeOpenOptions(options: DatabaseOptions): OpenOptions {
  */
 export function openDatabase(options: DatabaseOptions): EarsDatabase {
   try {
-    return Database.open(options.path, toNativeOpenOptions(options));
+    return prepareNativeDatabase(Database.open(options.path, toNativeOpenOptions(options)));
   } catch (error) {
     throw toEarsError(error);
   }
@@ -146,7 +146,7 @@ export function openDatabase(options: DatabaseOptions): EarsDatabase {
  */
 export async function openDatabaseAsync(options: DatabaseOptions): Promise<EarsDatabase> {
   try {
-    return await Database.openAsync(options.path, toNativeOpenOptions(options));
+    return prepareNativeDatabase(await Database.openAsync(options.path, toNativeOpenOptions(options)));
   } catch (error) {
     throw toEarsError(error);
   }

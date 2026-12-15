@@ -459,6 +459,9 @@ pub(super) fn run_actor_thread(
     };
     startup_reply.send(Ok(info));
 
+    // Rolling back the root restores the persisted cursor counter, too.
+    // Keep one issuance floor for every eager and lazy unit on this actor.
+    let mut issued_cursor_rev = 0;
     while let Some(cmd) = cmd_queue.recv() {
         match cmd {
             ActorCmd::BeginRead { kept, ro_queue, reply } => {
@@ -526,7 +529,7 @@ pub(super) fn run_actor_thread(
                         commit_seq,
                         trimmed,
                         0,
-                        &mut 0,
+                        &mut issued_cursor_rev,
                         &unit_queue,
                     )? {
                         WriteLoopExit::CommitRoot(cr) => {
@@ -576,7 +579,7 @@ pub(super) fn run_actor_thread(
                     continue;
                 }
                 let trimmed = store.known_trimmed_through();
-                run_lazy_unit_loop(&store, trimmed, &unit_queue, reply);
+                run_lazy_unit_loop(&store, trimmed, &unit_queue, reply, &mut issued_cursor_rev);
             }
             ActorCmd::Committed { reply } => {
                 reply.send(store.committed());

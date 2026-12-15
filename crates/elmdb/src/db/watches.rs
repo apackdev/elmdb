@@ -1,5 +1,10 @@
 use super::*;
 
+// A rolled-back persisted counter can be reused by another handle. Return an
+// opaque, unit-local receipt for pending revisions instead. Both columns are
+// monotonic, including across aborted savepoints, so either lookup is binary.
+static NEXT_CURSOR_RECEIPT: StdAtomicU64 = StdAtomicU64::new(1);
+
 impl Database {
     /// Reads bounded entity deltas from `TREE_FEED` (`api-decisions.md` §14).
     ///
@@ -24,6 +29,31 @@ impl Database {
         retry_on_snapshot_expired(|| {
             self.store.changed_since(&type_ids, position, limit).map_err(|e| ElmdbError::from(StorageError::from(e)))
         })
+    }
+
+    /// Returns a binding-local receipt for a revision staged in this unit.
+    /// Committed revisions keep their ordinary persisted representation.
+    #[doc(hidden)]
+    pub fn pending_cursor_receipt(&self, revision: u64) -> Option<u64> {
+        ACTIVE_TXNS.with(|m| {
+            let active = m.borrow();
+            let receipts = &active.get(&self.id)?.cursor_receipts;
+            let index = receipts.binary_search_by_key(&revision, |&(rev, _)| rev).ok()?;
+            Some(receipts[index].1)
+        })
+    }
+
+    /// Rejects provisional receipts outside their issuing transaction.
+    #[doc(hidden)]
+    pub fn resolve_pending_cursor_receipt(&self, token: u64) -> Result<u64> {
+        ACTIVE_TXNS
+            .with(|m| {
+                let active = m.borrow();
+                let receipts = &active.get(&self.id)?.cursor_receipts;
+                let index = receipts.binary_search_by_key(&token, |&(_, receipt)| receipt).ok()?;
+                Some(receipts[index].0)
+            })
+            .ok_or_else(|| ElmdbError::new(ErrorCode::CursorMoved, "pending cursor receipt belongs to another unit"))
     }
 
     /// Reads projection cursor `name` (RYOW inside an active unit, snapshot read outside).
@@ -66,6 +96,8 @@ impl Database {
         ACTIVE_TXNS.with(|m| {
             if let Some(slot) = m.borrow_mut().get_mut(&self.id) {
                 slot.cursors_touched = true;
+                let token = NEXT_CURSOR_RECEIPT.fetch_add(1, Ordering::Relaxed);
+                slot.cursor_receipts.push((stored.rev, token));
             }
         });
         Ok(stored)

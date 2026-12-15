@@ -301,6 +301,7 @@ export class WatchPump implements WatchController {
   readonly #slowWatchThresholdMs: number;
   readonly #timer: TimerSlot;
   readonly #entries = new Map<number, WatchEntry>();
+  readonly #peers: Set<WatchPump>;
   readonly #settledListeners = new Set<{ readonly run: () => void; readonly fail?: (err: EarsError) => void }>();
   #unsubscribeWake: (() => void) | undefined = undefined;
   #armedDeadlineMs: number | null = null;
@@ -319,6 +320,7 @@ export class WatchPump implements WatchController {
     crossProcessWake?: CrossProcessWakeSource,
     closureBridge?: ClosureWatchBridge,
     warn?: EarsWarnOptions,
+    peers: Set<WatchPump> = new Set(),
   ) {
     if (!Number.isSafeInteger(turnSliceMs) || turnSliceMs < 1) {
       throw new EarsError(
@@ -327,6 +329,7 @@ export class WatchPump implements WatchController {
       );
     }
     this.#db = db;
+    this.#peers = peers;
     this.#clock = clock;
     this.#timer = new TimerSlot(clock);
     this.#onWatchError = onWatchError;
@@ -359,7 +362,9 @@ export class WatchPump implements WatchController {
   }
 
   #ensureWakeSubscribed(): void {
-    if (this.#stopped || !this.#hasAnyWatches() || this.#crossProcessWake === undefined || this.#unsubscribeWake !== undefined) {
+    if (this.#stopped || !this.#hasAnyWatches()) return;
+    this.#peers.add(this);
+    if (this.#crossProcessWake === undefined || this.#unsubscribeWake !== undefined) {
       return;
     }
     try {
@@ -391,6 +396,7 @@ export class WatchPump implements WatchController {
   }
 
   #teardownWakeSubscription(): void {
+    this.#peers.delete(this);
     if (this.#unsubscribeWake !== undefined) {
       const unsub = this.#unsubscribeWake;
       this.#unsubscribeWake = undefined;
@@ -539,6 +545,14 @@ export class WatchPump implements WatchController {
   }
 
   notifyMutation(): void {
+    // Every active owner needs a wake, including when the writer has no
+    // watches. Each pump still drives only its own IDs on its own clock.
+    if (this.#peers.size > 0) {
+      for (const owner of [...this.#peers]) owner.onDatabaseMutation();
+    }
+  }
+
+  onDatabaseMutation(): void {
     if (this.#stopped) return;
     this.#closureBridge?.onMutation();
     this.#scheduleQueryWatches();
@@ -708,7 +722,7 @@ export class WatchPump implements WatchController {
     for (const watchId of watchIds) {
       this.#unregister(watchId);
     }
-    this.#closureBridge?.stopAll();
+    this.#closureBridge?.stopAll(this.#stopped);
     this.#notifySettledIfReady();
   }
 

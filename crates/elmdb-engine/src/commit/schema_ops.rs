@@ -15,6 +15,14 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         self.apply_schema_evolution(true, |cur| crate::catalog::merge_additive_schema(cur, partial))
     }
 
+    // A type that returns can be renamed before the next write. Bind the ID
+    // as soon as we observe the declaration, including a sibling's declaration.
+    fn resolve_hook_filters(&self, schema: &CompiledSchema) {
+        for hook in &mut self.hooks.lock().hooks {
+            hook.filter.resolve(schema);
+        }
+    }
+
     pub(super) fn apply_schema_evolution(
         &self,
         allow_noop: bool,
@@ -25,6 +33,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         let raw = build_raw(&cur_schema)?;
         if allow_noop && raw == cur_schema.to_raw_schema() {
             drop(txn);
+            self.resolve_hook_filters(&cur_schema);
             return Ok((Arc::new(cur_schema), SchemaDiff::default()));
         }
         let (compiled, diff) = CompiledSchema::compile(&raw, Some(&cur_schema))?;
@@ -65,6 +74,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         persist_schema(&mut *txn, &self.dbs, &compiled, seq)?;
         txn.commit()?;
 
+        self.resolve_hook_filters(&compiled);
         let arc = Arc::new(compiled);
         self.publish_schema_monotonic(Arc::clone(&arc));
         Ok((arc, diff))
@@ -106,6 +116,9 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
             .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{old_type}'")))?;
         let type_id = cur_tdef.id;
         let next = cur_schema.rename_type(old_type, new_type)?;
+        for hook in &mut self.hooks.lock().hooks {
+            hook.filter.bind_before_rename(old_type, type_id);
+        }
         let seq = self.next_commit_seq(&*txn)?;
         let now_ms = self.clock.now_ms();
         let mut rewritten_pairs: Vec<(String, String)> = Vec::new();

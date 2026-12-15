@@ -300,6 +300,14 @@ impl HookFilter {
         self.resolve(next);
     }
 
+    /// Bind a name that a rename is about to remove from the catalog.
+    pub fn bind_before_rename(&mut self, old_name: &str, id: TypeId) {
+        if let Some(index) = self.missing.iter().position(|name| name == old_name) {
+            self.missing.swap_remove(index);
+            self.bound.insert(id);
+        }
+    }
+
     /// Resolve deferred names against the caller's pinned catalog. In the
     /// common case this is just a mask intersection with no catalog lookup.
     pub fn resolve(&mut self, schema: &CompiledSchema) -> &TypeMask {

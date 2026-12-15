@@ -25,7 +25,9 @@ fn create(db: &Database, name: &str, id: &str) {
 
 #[test]
 fn hooks_resume_after_replacement_temporarily_removes_a_type() {
-    for redeclare in [false, true] {
+    // One replacement restores Z directly. For declarations, split the
+    // declaration and rename across handles in both orders, without a write.
+    for local_declaration in [None, Some(true), Some(false)] {
         let dir = tempfile::tempdir().unwrap();
         let open = |name: &str, names: &[&str]| {
             let db = Database::open(dir.path().join(name), Default::default()).unwrap();
@@ -65,12 +67,16 @@ fn hooks_resume_after_replacement_temporarily_removes_a_type() {
         db.replace_with(dir.path().join("absent")).unwrap();
         create(&db, "A", "reused");
         assert_eq!(counts(), (1, 1));
-        if redeclare {
-            db.declare_schema(&schema(&["Z"])).unwrap();
+        if let Some(local) = local_declaration {
+            let sibling = Database::open(dir.path().join("live"), Default::default()).unwrap();
+            let (declarer, renamer) = if local { (&db, &sibling) } else { (&sibling, &db) };
+            declarer.declare_schema(&schema(&["Z"])).unwrap();
+            renamer.rename_type("Z", "Renamed", false).unwrap();
+            create(&db, "Renamed", "second");
         } else {
             db.replace_with(dir.path().join("restored")).unwrap();
+            create(&db, "Z", "second");
         }
-        create(&db, "Z", "second");
         assert_eq!(counts(), (2, 2));
         assert!(db.unregister_before_commit(native_id));
         assert!(db.unregister_before_commit(host_id));

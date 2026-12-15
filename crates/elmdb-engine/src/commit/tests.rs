@@ -770,6 +770,98 @@ fn stack4_hook_type_mask_unions_and_tracks_unregistration() {
 }
 
 #[test]
+fn engine_history_hook_rebinds_after_a_gap_and_tracks_a_rename() {
+    let open = || Engine::open(SimKvStore::default(), SimClock::default()).unwrap();
+    let schema = |name: &str| RawSchema {
+        types: BTreeMap::from([(name.to_owned(), RawType::default())]),
+        relations: BTreeMap::new(),
+    };
+    for local_declaration in [true, false] {
+        let old = open();
+        let (original, _) = old.set_schema(&schema("Doc")).unwrap();
+        let mut wants = TypeMask::empty();
+        wants.insert(original.type_by_name("Doc").unwrap().id);
+        let id = old.register_before_commit(BeforeCommitHook {
+            wants: wants.clone(),
+            callback: Arc::new(|ctx| ctx.next_counter("calls").map(|_| ())),
+        });
+
+        let next = Arc::new(open());
+        let (replacement, _) = next.set_schema(&schema("Other")).unwrap();
+        assert!(wants.contains(replacement.type_by_name("Other").unwrap().id));
+        next.take_hooks_from(&old);
+        assert!(!old.has_any_hooks());
+        assert!(!next.has_matching_hooks(&wants));
+        // Neither handle dispatches any hooks between declaration and rename.
+        let sibling = Arc::new(Engine::open(next.store().clone(), SimClock::default()).unwrap());
+        let (declarer, renamer) = if local_declaration { (&next, &sibling) } else { (&sibling, &next) };
+        let (declared, _) = declarer.declare_schema(&schema("Doc")).unwrap();
+        let mut restored = TypeMask::empty();
+        restored.insert(declared.type_by_name("Doc").unwrap().id);
+        renamer.rename_type("Doc", "Renamed", false).unwrap();
+
+        let mut ctx = next.begin_owned_txn().unwrap();
+        ctx.exec(&WireOp::Create { type_name: "Renamed".into(), external_id: Some("d".into()), fields: vec![] })
+            .unwrap();
+        let round = ctx.take_hook_round().unwrap().unwrap();
+        ctx.run_rust_hooks_for_round(&round.touched_types).unwrap();
+        ctx.finish_hook_round().unwrap();
+        ctx.finish_and_commit(false).unwrap();
+        assert_eq!(next.get_counter("calls").unwrap(), 1);
+        assert!(next.has_matching_hooks(&restored));
+        assert_eq!(next.hook_type_mask(), restored);
+        assert!(next.unregister_before_commit(id));
+    }
+}
+
+#[test]
+fn engine_history_nested_flush_and_unset_restore_the_first_spilled_value() {
+    let eng = Arc::new(Engine::open(SimKvStore::default(), SimClock::default()).unwrap());
+    let raw = serde_json::from_value(serde_json::json!({"types":{"Doc":{"fields":{
+        "body":{"type":"string","optional":true},"other":{"type":"string"},"n":{"type":"integer"}
+    }}}}))
+    .unwrap();
+    let (schema, _) = eng.set_schema(&raw).unwrap();
+    let body = schema.type_by_name("Doc").unwrap().field_by_name("body").unwrap().id;
+    let spill = |s: &str| CanonicalValue::String(s.repeat(INLINE_BLOB_THRESHOLD + 1));
+    eng.execute_batch(&[WireOp::Create {
+        type_name: "Doc".into(),
+        external_id: Some("d".into()),
+        fields: vec![("body".into(), spill("a")), ("other".into(), spill("x")), ("n".into(), CanonicalValue::Int(0))],
+    }])
+    .unwrap();
+    let target = EntityTarget::ExternalId("d".into());
+    let patch = |name: &str, value| WireOp::Patch { target: target.clone(), fields: vec![(name.into(), value)] };
+    let mut ctx = eng.begin_owned_txn().unwrap();
+    ctx.exec_batch(&[patch("body", spill("b"))]).unwrap();
+
+    // A released child consumed the outer pending batch and started a hook round.
+    let parent = ctx.push_savepoint().unwrap();
+    let child = ctx.push_savepoint().unwrap();
+    assert!(ctx.take_hook_round().unwrap().is_some());
+    ctx.commit_savepoint(child).unwrap();
+    ctx.abort_savepoint(parent);
+    assert!(ctx.entity_deltas().is_empty());
+    ctx.flush_projections().unwrap();
+    assert_eq!(ctx.entity_deltas()[0].after.as_ref().unwrap().fields[&body], spill("b"));
+
+    ctx.exec(&patch("n", CanonicalValue::Int(1))).unwrap();
+    let parent = ctx.push_savepoint().unwrap();
+    ctx.exec(&WireOp::Unset { target: target.clone(), fields: vec!["body".into()] }).unwrap();
+    assert!(!ctx.entity_deltas()[0].after.as_ref().unwrap().fields.contains_key(&body));
+    ctx.exec(&patch("body", spill("c"))).unwrap();
+    ctx.abort_savepoint(parent);
+    let round = ctx.take_hook_round().unwrap().unwrap();
+    assert_eq!(round.entity_deltas[0].after.as_ref().unwrap().fields[&body], spill("b"));
+    ctx.finish_hook_round().unwrap();
+    let (_, _, summary) = ctx.finish_and_commit(true).unwrap().unwrap();
+    let delta = &summary.unwrap().entity_deltas[0];
+    assert_eq!(delta.before.as_ref().unwrap().fields[&body], spill("a"));
+    assert_eq!(delta.after.as_ref().unwrap().fields[&body], spill("b"));
+    assert_eq!(eng.get_field("d", "body").unwrap(), Some(spill("b")));
+}
+
+#[test]
 fn visit_adj_raw_reads_inline_payload_dedups_kinds_and_rejects_corrupt_value() {
     let store = SimKvStore::new(SimKvConfig::default());
     let mut txn = store.begin_write().unwrap();

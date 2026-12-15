@@ -2120,6 +2120,26 @@ mod tests {
     }
 
     #[test]
+    fn inline_previews_keep_only_complete_characters_and_release_decompression_scratch() {
+        let short = CanonicalValue::String("a界".into());
+        let compressed = CanonicalValue::String("a界".repeat(512));
+        let fields = BTreeMap::from([(FieldId(1), short.clone()), (FieldId(2), compressed), (FieldId(3), short)]);
+        let row = make_row("doc", fields, BTreeMap::new());
+        let encoded = encode_row(&row).unwrap();
+        let view = PackedRowRef::parse(&encoded.row_bytes).unwrap();
+        let mut used = 0;
+        let mut budget = ScanBudget::new(&mut used, INLINE_BLOB_THRESHOLD, None);
+        let preview = |fid: FieldId| (fid != FieldId(3)).then_some(3);
+        let (projected, _, spills) =
+            view.decode_projected_budgeted(false, true, |_| true, &preview, &mut budget).unwrap();
+        assert!(spills.is_empty());
+        assert_eq!(projected.fields[&FieldId(1)], CanonicalValue::String("a".into()));
+        assert_eq!(projected.fields[&FieldId(2)], projected.fields[&FieldId(1)]);
+        assert_eq!(projected.fields[&FieldId(3)], row.fields[&FieldId(3)]);
+        assert_eq!(budget.used(), 64 + row.header.ext_id.len() + 3 * (16 + size_of::<CanonicalValue>()) + 1 + 1 + 4);
+    }
+
+    #[test]
     fn packed_row_spills_blobs_over_4kb_and_supports_single_field_lookup() {
         let big = "x".repeat(5000);
         let mut fields = BTreeMap::new();

@@ -830,3 +830,87 @@ fn ensure_distinct_canonical(a: &Path, b: &Path, op: &str) -> Result<(), Hardwoo
     }
     Ok(())
 }
+
+#[cfg(all(test, not(any(loom, shuttle))))]
+mod tests {
+    use super::*;
+    use crate::layout::TREE_ENTITIES;
+    use tempfile::tempdir;
+
+    #[test]
+    fn copies_keep_live_indexes_and_leave_rebuild_and_hook_state_local() -> Result<(), HardwoodError> {
+        const LIVE: &[u8] = b"idx/2/3";
+        const STAGED: &[u8] = b"idx/2/4";
+        let schema = br#"{"types":[{"id":8,"name":"Incoming"}],"indexes":[{"id":2,"tree_gen":3}]}"#;
+        let source_dir = tempdir()?;
+        let source = HardwoodStore::open(source_dir.path())?;
+        let (_, commit) = source.write(|tx| {
+            tx.put(TREE_META, b"format_magic", b"ELMDBV2\0")?;
+            tx.put(TREE_META, b"schema", schema)?;
+            // Even a stale registration must not suppress a live index or primary data.
+            tx.put(TREE_META, b"staging_trees", br#"["idx/2/3","idx/2/4","entities"]"#)?;
+            tx.put(TREE_META, b"staging_attempt", b"builder")?;
+            tx.put(TREE_META, META_HOOK_CATALOG, b"source-only")?;
+            tx.put(TREE_META, META_CURSOR_REV_HWM, &encode_meta_u64(17))?;
+            tx.put(TREE_META, b"cursor_env/source", b"local")?;
+            for tree in [TREE_ENTITIES, TREE_FEED, LIVE, STAGED] {
+                tx.put(tree, b"k", b"row")?;
+            }
+            register_dynamic_trees_tx(tx, &[LIVE, STAGED])
+        })?;
+        source.wait_durable_strict(commit.seq)?;
+        let backup_dir = tempdir()?;
+        let backup = source.backup_to(backup_dir.path(), &[STAGED])?;
+        assert_eq!((backup.tree_count, backup.row_count), (3, 4));
+        let target = HardwoodStore::open_existing(backup_dir.path())?;
+        let verify = |snap: &mut Snap<'_>| {
+            assert_eq!(read_manifest_snap(snap)?, [LIVE.to_vec()]);
+            assert_eq!(snap.get(TREE_META, b"schema")?.as_deref(), Some(schema.as_slice()));
+            assert_eq!(snap.count(TREE_ENTITIES)?, 1);
+            assert_eq!(snap.count(LIVE)?, 1);
+            assert!(snap.made(STAGED)?.is_none());
+            assert_eq!(snap.count(TREE_FEED)?, 0);
+            for key in [META_CURSOR_REV_HWM, b"cursor_env/source", b"staging_trees", b"staging_attempt"] {
+                assert_eq!(snap.get(TREE_META, key)?, None);
+            }
+            Ok::<_, HardwoodError>(snap.get(TREE_META, META_HOOK_CATALOG)?)
+        };
+        assert_eq!(target.read(verify)?.0, None);
+        target.write(|tx| {
+            tx.put(TREE_META, b"schema", br#"{"types":[{"id":3,"name":"Outgoing"}],"indexes":[]}"#)?;
+            Ok::<_, HardwoodError>(())
+        })?;
+        drop(source);
+        let receipt = target.replace_with_dir(source_dir.path(), &[STAGED])?;
+        let transition: HookCatalog = decode_meta(&target.read(verify)?.0.unwrap())?;
+        assert_eq!(transition.epoch, receipt.replacement_epoch);
+        assert_eq!(transition.previous_names, BTreeMap::from([(3, "Outgoing".into())]));
+        Ok(())
+    }
+
+    #[test]
+    fn row_import_filters_staging_only_for_an_elmdb_catalog() -> Result<(), HardwoodError> {
+        let dir = tempdir()?;
+        let target = HardwoodStore::open(dir.path())?;
+        let import = |elmdb: bool| {
+            let mut meta = Vec::new();
+            if elmdb {
+                meta.push((b"format_magic".to_vec(), b"ELMDBV2\0".to_vec()));
+                meta.push((b"schema".to_vec(), br#"{"types":[],"indexes":[]}"#.to_vec()));
+            }
+            meta.push((b"staging_trees".to_vec(), br#"["idx/5/1"]"#.to_vec()));
+            let index = (b"idx/5/1".to_vec(), vec![(b"k".to_vec(), b"row".to_vec())]);
+            target.replace_with_trees(vec![(TREE_META.to_vec(), meta), index], &[])
+        };
+        for elmdb in [true, false] {
+            import(elmdb)?;
+            target.read(|snap| {
+                assert_eq!(snap.made(b"idx/5/1")?.is_some(), !elmdb);
+                assert_eq!(snap.get(TREE_META, b"staging_trees")?.is_some(), !elmdb);
+                assert_eq!(snap.get(TREE_META, META_HOOK_CATALOG)?, None);
+                Ok::<_, HardwoodError>(())
+            })?;
+        }
+        Ok(())
+    }
+}

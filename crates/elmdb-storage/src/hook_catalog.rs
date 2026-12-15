@@ -34,3 +34,28 @@ impl HookCatalog {
         Self { epoch, previous_epoch: self.epoch, previous_names, previous_owners, owners }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outgoing_names_take_priority_over_dormant_names_at_the_type_limit() {
+        let prior = HookCatalog {
+            epoch: 7,
+            owners: BTreeMap::from([("a".into(), None), ("b".into(), None), ("old".into(), Some(1))]),
+            ..Default::default()
+        };
+        // Leave room for one dormant name. An already resolved owner must still
+        // be recorded even when the eligibility table fills up before we reach it.
+        let names = (1..u16::MAX).map(|id| (id, format!("T{id}"))).collect();
+        let next = prior.replace(10, names);
+        assert_eq!((next.previous_epoch, next.epoch), (7, 10));
+        assert_eq!(next.previous_owners, BTreeMap::from([("old".into(), 1)]));
+        assert_eq!(next.previous_names[&1], "T1");
+        assert_eq!(next.owners.len(), usize::from(u16::MAX));
+        assert_eq!(next.owners["a"], None);
+        assert_eq!(next.owners["T1"], None);
+        assert!(!next.owners.contains_key("b"));
+    }
+}

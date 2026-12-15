@@ -626,6 +626,7 @@ fn compute_next_cursor<R: KvRead>(ctx: &mut ExecCtx<'_, R>, root: &LogicalNode) 
         && let Some(keys) = order_slice::literal_input(input)
         && keys.iter().filter(|&&key| key == last_key).nth(1).is_some()
     {
+        ctx.charge_heap(size_of::<Cursor>())?;
         return Ok(Some(Cursor::Occurrence { boundary: Box::new(boundary), ordinal: ctx.last_page_ordinal }));
     }
     Ok(Some(boundary))

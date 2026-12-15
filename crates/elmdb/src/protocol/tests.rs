@@ -1423,16 +1423,19 @@ fn occurrence_cursor_requires_a_complete_positive_ordinal_on_a_keyset() {
 fn resume_reserves_scratch_and_retains_only_the_decoded_key() {
     let hash = [3; 16];
     let order = OrderSpec::ExternalId(OrderDir::Asc);
-    let expected = Cursor::Field { key: EntityKey(17), value: CanonicalValue::String("é界".into()) };
-    let token = encode_opaque_cursor(&hash, &expected);
+    let field = Cursor::Field { key: EntityKey(17), value: CanonicalValue::String("é界".into()) };
     let payload = "é界".len();
-    let peak = (token.len() - OPAQUE_CURSOR_PREFIX.len()) / 2 + payload;
-    let run = |max| {
-        let mut used = 0;
-        let value =
-            decode_cursor_budgeted(&token, &hash, &order, &mut elmdb_wire::ScanBudget::new(&mut used, max, None))?;
-        Ok::<_, ElmdbError>((value, used))
-    };
-    assert_eq!(run(peak - 1).unwrap_err().code, ErrorCode::ResourceLimit);
-    assert_eq!(run(peak).unwrap(), (expected, payload));
+    let occurrence = Cursor::Occurrence { boundary: Box::new(field.clone()), ordinal: 2 };
+    for (expected, retained) in [(field, payload), (occurrence, payload + size_of::<Cursor>())] {
+        let token = encode_opaque_cursor(&hash, &expected);
+        let scratch = (token.len() - OPAQUE_CURSOR_PREFIX.len()) / 2;
+        let run = |max| {
+            let mut used = 0;
+            let mut budget = elmdb_wire::ScanBudget::new(&mut used, max, None);
+            let value = decode_cursor_budgeted(&token, &hash, &order, &mut budget)?;
+            Ok::<_, ElmdbError>((value, used))
+        };
+        assert_eq!(run(scratch + retained - 1).unwrap_err().code, ErrorCode::ResourceLimit);
+        assert_eq!(run(scratch + retained).unwrap(), (expected, retained));
+    }
 }

@@ -41,8 +41,7 @@ use crate::lifecycle::{DbLifecycle, LifecycleGuard};
 use crate::protocol::{
     BatchResult, CanonicalQueryAnswer, CanonicalQuerySpec, CanonicalRelationRow, CanonicalRow, CheckReport,
     DatabaseStats, IndexStatus, OpenReport, QueryAnswer, QuerySource, QuerySpec, RelationRow, RestoredReport, Row,
-    Schema, SchemaChange, compile_query_spec, compile_query_spec_canonical, materialize_query_answer,
-    materialize_query_answer_canonical,
+    Schema, SchemaChange, compile_query_spec_canonical, materialize_query_answer, materialize_query_answer_canonical,
 };
 
 mod maintenance;

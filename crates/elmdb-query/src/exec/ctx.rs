@@ -367,6 +367,34 @@ pub(super) fn plan_benefits_from_ext_ids(root: &LogicalNode) -> bool {
     }
 }
 
+/// Plans can be compiled separately, registered as watches or executed
+/// immediately. Charge the retained boundaries at this common entry point.
+pub(super) fn charge_plan_cursors(mut node: &LogicalNode, budget: &mut ScanBudget<'_>) -> Result<()> {
+    loop {
+        node = match node {
+            LogicalNode::Source(_) => return Ok(()),
+            LogicalNode::OrderSlice { input, after: Some(cursor), .. } => {
+                let mut boundary = cursor;
+                while let Cursor::Occurrence { boundary: inner, .. } = boundary {
+                    budget.charge(size_of::<Cursor>())?;
+                    boundary = inner;
+                }
+                if let Cursor::Field { value, .. } = boundary {
+                    budget.charge(value_payload_bytes(value))?;
+                }
+                input
+            }
+            LogicalNode::OrderSlice { input, .. }
+            | LogicalNode::Terminal { input, .. }
+            | LogicalNode::Filter { input, .. }
+            | LogicalNode::Score { input, .. }
+            | LogicalNode::Traverse { input, .. }
+            | LogicalNode::GraphAnalyze { input, .. }
+            | LogicalNode::Distinct { input } => input,
+        }
+    }
+}
+
 /// Heap owned by a value beyond its slot. Nested vectors own full
 /// CanonicalValue slots even when the wire payload is a single boolean.
 pub(super) fn value_payload_bytes(v: &CanonicalValue) -> usize {

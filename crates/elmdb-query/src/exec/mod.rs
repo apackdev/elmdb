@@ -408,6 +408,8 @@ impl QueryEngine {
         recorder: &mut dyn QueryReadRecorder,
         mode: ExecMode,
     ) -> Result<QueryOutput> {
+        let mut heap_used = 0;
+        charge_plan_cursors(&plan.root, &mut ScanBudget::new(&mut heap_used, budgets.max_heap_bytes, budgets.cancel))?;
         let meta_arc = self.snapshot_meta_for(scope, txn, &dbs, schema)?;
         let meta_ref = meta_arc.as_deref();
         let force_unoptimized = mode == ExecMode::ForceUnoptimizedScan;
@@ -454,7 +456,7 @@ impl QueryEngine {
             budgets,
             recorder,
             explain,
-            heap_used: 0,
+            heap_used,
             raw_row_cache: FxHashMap::default(),
             visibility_cache: FxHashMap::default(),
             resolved_ext_ids: FxHashMap::default(),

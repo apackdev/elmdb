@@ -73,10 +73,31 @@ fn external_id_scan_pages_visible_rows_and_transfers_heap_charges() {
     assert_eq!(ids(&next), [id(n - 4), id(n - 5)]);
     assert_eq!(next.explain.rows_scanned, 2);
 
-    let sparse = SourceSpec::Type { type_id: eng.schema().type_by_name("Other").unwrap().id, include_trashed: false };
-    let rare = run(sparse, OrderDir::Desc, None, Some(1), TerminalSpec::Ids, budget).unwrap();
-    assert_eq!(rare.result, QueryResult::Ids(vec![eng.get_row(&id(0)).unwrap().unwrap().key]));
-    assert_eq!(rare.explain.order_pushdown, None);
+    // Equal lexical IDs still compare their physical key in either direction.
+    let key = eng.get_row(&id(8)).unwrap().unwrap().key.0;
+    for (dir, token_key, expected) in [
+        (OrderDir::Asc, key - 1, 8),
+        (OrderDir::Asc, key, 9),
+        (OrderDir::Asc, key + 1, 9),
+        (OrderDir::Desc, key - 1, 7),
+        (OrderDir::Desc, key, 7),
+        (OrderDir::Desc, key + 1, 8),
+    ] {
+        let after = Cursor::Field { value: CanonicalValue::String(id(8)), key: EntityKey(token_key) };
+        let next = run(source(false), dir, Some(after), Some(1), TerminalSpec::Ids, budget).unwrap();
+        assert_eq!(ids(&next), [id(expected)]);
+        assert_eq!(next.explain.rows_scanned, 1);
+    }
+
+    let other = eng.schema().type_by_name("Other").unwrap().id;
+    for sparse in [
+        SourceSpec::Type { type_id: other, include_trashed: false },
+        SourceSpec::Types { type_ids: vec![other, other], include_trashed: false },
+    ] {
+        let rare = run(sparse, OrderDir::Desc, None, Some(1), TerminalSpec::Ids, budget).unwrap();
+        assert_eq!(rare.result, QueryResult::Ids(vec![eng.get_row(&id(0)).unwrap().unwrap().key]));
+        assert_eq!(rare.explain.order_pushdown, None);
+    }
 
     // Four candidates overlap either the final growing ID map or the sorted
     // header lookup. A count without visibility checks needs neither.
@@ -99,12 +120,14 @@ fn external_id_scan_pages_visible_rows_and_transfers_heap_charges() {
                 max,
             )
         };
-        let out = check(peak).unwrap();
+        // The input plan owns its boundary throughout execution. The
+        // physical scan releases its independent copy at the end of the page.
+        let out = check(peak + bytes).unwrap();
         assert_eq!(out.explain.rows_scanned, 4);
         if matches!(terminal, TerminalSpec::Count) {
             assert_eq!(out.remaining_heap_bytes, peak, "a completed page retains no scan boundary");
         }
-        assert_eq!(check(peak - 1).unwrap_err().code, ErrorCode::ResourceLimit);
+        assert_eq!(check(peak + bytes - 1).unwrap_err().code, ErrorCode::ResourceLimit);
     }
 }
 

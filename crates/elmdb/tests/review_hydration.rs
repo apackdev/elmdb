@@ -11,7 +11,10 @@ static ALLOCATOR: dhat::Alloc = dhat::Alloc;
 #[test]
 fn hydration_respects_live_heap_budget() {
     reject_oversize_rows_before_hydrating_the_entire_batch();
-    covering_previews_and_deferred_rows();
+    // Five bytes of wire framing move the value to spill storage at 4092 bytes.
+    for size in [4091, 4092, 65536] {
+        covering_previews_and_deferred_rows(size);
+    }
     collection_slots_and_cursor_output();
 }
 
@@ -72,7 +75,7 @@ fn measured<T>(f: impl FnOnce() -> T) -> T {
     result
 }
 
-fn covering_previews_and_deferred_rows() {
+fn covering_previews_and_deferred_rows(size: usize) {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(
         dir.path(),
@@ -91,7 +94,7 @@ fn covering_previews_and_deferred_rows() {
             external_id: Some(format!("d{n}")),
             fields: vec![
                 ("k".into(), CanonicalValue::Int(n)),
-                ("body".into(), CanonicalValue::String("abcé".repeat(13107))),
+                ("body".into(), CanonicalValue::String(format!("abcé{}", "x".repeat(size - 5)))),
             ],
         })
         .collect();
@@ -151,9 +154,32 @@ fn collection_slots_and_cursor_output() {
         "terminal":{"kind":"ids"}}))
     .unwrap();
     let query = |max_heap_bytes| db.execute_query_spec(&spec, ExecBudgets { max_heap_bytes, ..Default::default() });
-    assert!(query(16 * 1024 * 1024).unwrap().next_cursor.unwrap().len() > 2 * 1024 * 1024);
+    let token = query(16 * 1024 * 1024).unwrap().next_cursor.unwrap();
+    assert!(token.len() > 2 * 1024 * 1024);
     assert_eq!(measured(|| query(128 * 1024)).unwrap_err().code, ErrorCode::ResourceLimit);
     // Enough for decompression and the sort value, too little for the
     // simultaneously live value, raw token, and final hex output.
     assert_eq!(query(3 * 1024 * 1024).unwrap_err().code, ErrorCode::ResourceLimit);
+
+    db.execute_batch(&[WireOp::Trash { target: elmdb::EntityTarget::ExternalId("x".into()) }]).unwrap();
+    let mut next = serde_json::to_value(spec).unwrap();
+    next["steps"][0]["afterCursor"] = token.into();
+    let resume: QuerySpec = serde_json::from_value(next).unwrap();
+    // Even with an empty source, the temporary binary token and owned key
+    // have to fit simultaneously. Reject before allocating the binary token.
+    assert_eq!(measured(|| db.execute_query_spec(&resume, budgets)).unwrap_err().code, ErrorCode::ResourceLimit);
+    let canonical = elmdb::protocol::CanonicalQuerySpec::from_json_spec(resume);
+    db.read_scoped(|view| {
+        let budget = ExecBudgets { max_heap_bytes: 1536 * 1024, ..Default::default() };
+        assert_eq!(view.execute_query_spec_canonical(&canonical, budget).unwrap_err().code, ErrorCode::ResourceLimit);
+        Ok(())
+    })
+    .unwrap();
+    db.transact_scoped(Default::default(), || {
+        assert_eq!(db.execute_query_spec(&canonical.spec, budgets).unwrap_err().code, ErrorCode::ResourceLimit);
+        Ok(())
+    })
+    .unwrap();
+    let page = db.execute_query_spec_canonical(&canonical, Default::default()).unwrap();
+    assert!(page.next_cursor.is_none());
 }

@@ -7,50 +7,48 @@ pub(super) const CURSOR_KIND_FIELD: u8 = 3;
 pub(super) const CURSOR_KIND_OFFSET: u8 = 4;
 const WITH_ORDINAL: u8 = 0x80;
 
-// The v1 fingerprint predates the external-ID order variant. Preserve its
-// original representation even for nested order slices, without cloning the
-// plan or changing how plans are displayed to developers.
-struct V1Order<'a>(&'a OrderSpec);
-impl std::fmt::Debug for V1Order<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.0 {
-            OrderSpec::ExternalId(dir) => write!(f, "Field {{ field: FieldId(65535), dir: {dir:?}, locale: None }}"),
-            order => order.fmt(f),
+// ec1 is a compatibility format. Stream its original node labels and
+// separators directly into the digest, independently of LogicalNode's
+// developer-facing Debug output. Do not change this grammar in place.
+fn write_v1_order(out: &mut impl std::fmt::Write, order: &OrderSpec) -> std::fmt::Result {
+    match order {
+        OrderSpec::ExternalId(dir) => write!(out, "Field {{ field: FieldId(65535), dir: {dir:?}, locale: None }}"),
+        OrderSpec::EntityKey(dir) => write!(out, "EntityKey({dir:?})"),
+        OrderSpec::Score(dir) => write!(out, "Score({dir:?})"),
+        OrderSpec::Field { field, dir, locale } => {
+            write!(out, "Field {{ field: {field:?}, dir: {dir:?}, locale: {locale:?} }}")
         }
     }
 }
 
-struct V1Input<'a>(&'a LogicalNode);
-impl std::fmt::Debug for V1Input<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        use LogicalNode::*;
-        match self.0 {
-            Source(_) => self.0.fmt(f),
-            Filter { input, expr } => {
-                f.debug_struct("Filter").field("input", &V1Input(input)).field("expr", expr).finish()
-            }
-            Score { input, spec } => {
-                f.debug_struct("Score").field("input", &V1Input(input)).field("spec", spec).finish()
-            }
-            Traverse { input, spec } => {
-                f.debug_struct("Traverse").field("input", &V1Input(input)).field("spec", spec).finish()
-            }
-            GraphAnalyze { input, spec } => {
-                f.debug_struct("GraphAnalyze").field("input", &V1Input(input)).field("spec", spec).finish()
-            }
-            Distinct { input } => f.debug_struct("Distinct").field("input", &V1Input(input)).finish(),
-            OrderSlice { input, order, after, limit } => f
-                .debug_struct("OrderSlice")
-                .field("input", &V1Input(input))
-                .field("order", &V1Order(order))
-                .field("after", after)
-                .field("limit", limit)
-                .finish(),
-            Terminal { input, terminal } => {
-                f.debug_struct("Terminal").field("input", &V1Input(input)).field("terminal", terminal).finish()
-            }
+fn write_v1_input(out: &mut impl std::fmt::Write, node: &LogicalNode) -> std::fmt::Result {
+    use LogicalNode::*;
+    let (tag, input) = match node {
+        Source(source) => return write!(out, "Source({source:?})"),
+        Filter { input, .. } => ("Filter", input),
+        Score { input, .. } => ("Score", input),
+        Traverse { input, .. } => ("Traverse", input),
+        GraphAnalyze { input, .. } => ("GraphAnalyze", input),
+        Distinct { input } => ("Distinct", input),
+        OrderSlice { input, .. } => ("OrderSlice", input),
+        Terminal { input, .. } => ("Terminal", input),
+    };
+    write!(out, "{tag} {{ input: ")?;
+    write_v1_input(out, input)?;
+    match node {
+        Filter { expr, .. } => write!(out, ", expr: {expr:?}")?,
+        Score { spec, .. } => write!(out, ", spec: {spec:?}")?,
+        Traverse { spec, .. } => write!(out, ", spec: {spec:?}")?,
+        GraphAnalyze { spec, .. } => write!(out, ", spec: {spec:?}")?,
+        OrderSlice { order, after, limit, .. } => {
+            out.write_str(", order: ")?;
+            write_v1_order(out, order)?;
+            write!(out, ", after: {after:?}, limit: {limit:?}")?;
         }
+        Terminal { terminal, .. } => write!(out, ", terminal: {terminal:?}")?,
+        Source(_) | Distinct { .. } => {}
     }
+    out.write_str(" }")
 }
 
 pub(super) fn plan_cursor_fingerprint(schema: &CompiledSchema, input: &LogicalNode, order: &OrderSpec) -> [u8; 16] {
@@ -92,9 +90,9 @@ pub(super) fn plan_cursor_fingerprint(schema: &CompiledSchema, input: &LogicalNo
         let _ = write!(&mut w, "I({:?},{:?},{:?},{:?});", idx.id, idx.name, idx.type_id, idx.kind);
     }
     w.0.update(b"\x00");
-    let _ = write!(&mut w, "{:?}", V1Input(input));
+    let _ = write_v1_input(&mut w, input);
     w.0.update(b"\x00");
-    let _ = write!(&mut w, "{:?}", V1Order(order));
+    let _ = write_v1_order(&mut w, order);
     let digest = w.0.finalize();
     let mut out = [0u8; 16];
     out.copy_from_slice(&digest[..16]);
@@ -189,10 +187,30 @@ pub(super) fn decode_opaque_cursor(
     expected_plan_hash: &[u8; 16],
     expected_order: &OrderSpec,
 ) -> Result<Cursor> {
+    decode_cursor_budgeted(token, expected_plan_hash, expected_order, &mut elmdb_wire::ScanBudget::unbounded())
+}
+
+pub(super) fn decode_cursor_budgeted(
+    token: &str,
+    expected_plan_hash: &[u8; 16],
+    expected_order: &OrderSpec,
+    budget: &mut elmdb_wire::ScanBudget<'_>,
+) -> Result<Cursor> {
     let Some(hex) = token.strip_prefix(OPAQUE_CURSOR_PREFIX) else {
         return Err(ElmdbError::new(ErrorCode::InvalidArgument, "invalid opaque cursor prefix"));
     };
-    let raw = decode_hex_cursor(hex)?;
+    budget.with_scratch(hex.len() / 2, |budget| {
+        let bytes = decode_hex_cursor(hex)?;
+        decode_cursor_bytes(&bytes, expected_plan_hash, expected_order, budget)
+    })
+}
+
+fn decode_cursor_bytes(
+    raw: &[u8],
+    expected_plan_hash: &[u8; 16],
+    expected_order: &OrderSpec,
+    budget: &mut elmdb_wire::ScanBudget<'_>,
+) -> Result<Cursor> {
     if raw.len() < 25 {
         return Err(ElmdbError::new(ErrorCode::InvalidArgument, "truncated opaque cursor"));
     }
@@ -214,7 +232,7 @@ pub(super) fn decode_opaque_cursor(
         }
         (body, Some(n))
     } else {
-        (raw.as_slice(), None)
+        (raw, None)
     };
     let key = EntityKey(u64::from_le_bytes(raw[17..25].try_into().expect("8")));
     let boundary = match (kind, expected_order) {
@@ -235,8 +253,11 @@ pub(super) fn decode_opaque_cursor(
             Ok(Cursor::Score { score, key })
         }
         (CURSOR_KIND_FIELD, OrderSpec::Field { .. } | OrderSpec::ExternalId(_)) => {
-            let (value, consumed) = elmdb_wire::decode_value(&raw[25..])
-                .map_err(|_| ElmdbError::new(ErrorCode::InvalidArgument, "corrupt field cursor value"))?;
+            let (value, consumed) =
+                elmdb_wire::decode_value_budgeted(&raw[25..], budget).map_err(|err| match err.code {
+                    ErrorCode::ResourceLimit | ErrorCode::Cancelled => err,
+                    _ => ElmdbError::new(ErrorCode::InvalidArgument, "corrupt field cursor value"),
+                })?;
             if 25 + consumed != raw.len() {
                 return Err(ElmdbError::new(ErrorCode::InvalidArgument, "trailing bytes in field cursor"));
             }
@@ -251,7 +272,10 @@ pub(super) fn decode_opaque_cursor(
         _ => Err(ElmdbError::new(ErrorCode::InvalidArgument, "opaque cursor kind does not match OrderSlice")),
     }?;
     Ok(match ordinal {
-        Some(ordinal) => Cursor::Occurrence { boundary: Box::new(boundary), ordinal },
+        Some(ordinal) => {
+            budget.charge(size_of::<Cursor>())?;
+            Cursor::Occurrence { boundary: Box::new(boundary), ordinal }
+        }
         None => boundary,
     })
 }

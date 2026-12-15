@@ -1236,7 +1236,7 @@ fn read_view_read_cursor_nested_scope_guard_and_retry_boundary() {
         assert_eq!(v.list_counters()?.get("c1"), Some(&2));
         assert!(!v.changed_since(&["Note"], &ChangedPosition::at(elmdb_hardwood::Seq::NONE), 10)?.ids.is_empty());
         assert!(v.read_cursor("proj/test")?.is_some());
-        let plan = compile_query_spec(v.schema(), &q, &mut |_: &str| Ok(None))?;
+        let plan = crate::protocol::compile_query_spec(v.schema(), &q, &mut |_: &str| Ok(None))?;
         let out = v.execute_query(&plan, ExecBudgets::default())?;
         assert!(matches!(out.result, elmdb_query::QueryResult::Count(2)));
         let ans = v.execute_query_spec(&q, ExecBudgets::default())?;

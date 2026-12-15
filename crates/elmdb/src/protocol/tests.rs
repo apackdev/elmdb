@@ -74,8 +74,26 @@ fn stack3_protocol_cursor_codec_index_status_and_bounds() {
         // order must never resume the unfiltered source or the reverse order.
         let nested_hash = |dir| plan_cursor_fingerprint(&schema, &nested(OrderSpec::ExternalId(dir)), &ord_sc);
         let hash = nested_hash(dir);
+        // Captured with the ec1 encoder from 68e9970d before changing
+        // the formatter. Freeze bytes in both directions and both positions.
+        let (nested_token, direct_token) = match dir {
+            OrderDir::Asc => (
+                "ec1:d5c864e79e9244fd96ea49556be618b0020700000000000000000000000000f03f",
+                "ec1:05fe7f3f235999ae3767c6a2a8e40abb0307000000000000000802000000c3a9",
+            ),
+            OrderDir::Desc => (
+                "ec1:67be98345f7ce560deb675583db85e43020700000000000000000000000000f03f",
+                "ec1:f24953535562f79ecd914c7a154258750307000000000000000802000000c3a9",
+            ),
+        };
+        let direct = OrderSpec::ExternalId(dir);
+        let fingerprint = plan_cursor_fingerprint(&schema, &src, &direct);
+        let boundary = Cursor::Field { value: CanonicalValue::String("é".into()), key: EntityKey(7) };
+        assert_eq!(decode_opaque_cursor(direct_token, &fingerprint, &direct).unwrap(), boundary);
+        assert_eq!(encode_opaque_cursor(&fingerprint, &boundary), direct_token);
         assert_eq!(hash, plan_cursor_fingerprint(&schema, &nested(legacy.clone()), &ord_sc));
         let token = encode_opaque_cursor(&hash, &Cursor::Score { score: 1.0, key: EntityKey(7) });
+        assert_eq!(token, nested_token);
         assert!(decode_opaque_cursor(&token, &plan_cursor_fingerprint(&schema, &src, &ord_sc), &ord_sc).is_err());
         if dir == OrderDir::Asc {
             assert!(decode_opaque_cursor(&token, &nested_hash(OrderDir::Desc), &ord_sc).is_err());
@@ -1399,4 +1417,22 @@ fn occurrence_cursor_requires_a_complete_positive_ordinal_on_a_keyset() {
         assert_eq!(decode(truncated).unwrap_err().code, ErrorCode::InvalidArgument);
     }
     assert_eq!(decode(&encode(Cursor::Offset(11), 3)).unwrap_err().code, ErrorCode::InvalidArgument);
+}
+
+#[test]
+fn resume_reserves_scratch_and_retains_only_the_decoded_key() {
+    let hash = [3; 16];
+    let order = OrderSpec::ExternalId(OrderDir::Asc);
+    let expected = Cursor::Field { key: EntityKey(17), value: CanonicalValue::String("é界".into()) };
+    let token = encode_opaque_cursor(&hash, &expected);
+    let payload = "é界".len();
+    let peak = (token.len() - OPAQUE_CURSOR_PREFIX.len()) / 2 + payload;
+    let run = |max| {
+        let mut used = 0;
+        let value =
+            decode_cursor_budgeted(&token, &hash, &order, &mut elmdb_wire::ScanBudget::new(&mut used, max, None))?;
+        Ok::<_, ElmdbError>((value, used))
+    };
+    assert_eq!(run(peak - 1).unwrap_err().code, ErrorCode::ResourceLimit);
+    assert_eq!(run(peak).unwrap(), (expected, payload));
 }

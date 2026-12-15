@@ -258,6 +258,7 @@ version = "0.1.0"
 dependencies = [
  "elmdb-storage",
  "elmdb-wire",
+ "getrandom 0.4.3",
  "parking_lot",
  "rustc-hash",
  "serde",

@@ -74,9 +74,34 @@ pub(super) struct ExternalIdScan {
     pub(super) types: elmdb_engine::TypeMask,
     pub(super) include_trashed: bool,
     pub(super) reverse: bool,
-    pub(super) boundary: Option<String>,
+    pub(super) boundary: Bound<String>,
     pub(super) skip: u64,
     pub(super) remaining: u64,
+}
+
+/// Slots and unconsumed IDs remain live until the batch iterator drops,
+/// including a short final page. An ID leaves this reservation before it
+/// becomes owned by the result map.
+struct IdWindow<'a, 'ctx, R: KvRead> {
+    ctx: &'a mut ExecCtx<'ctx, R>,
+    reserved: usize,
+}
+
+impl<R: KvRead> IdWindow<'_, '_, R> {
+    fn consume(&mut self, key: EntityKey, id: String, emit: bool) -> Result<()> {
+        self.reserved -= id.len();
+        self.ctx.heap_used -= id.len();
+        if emit {
+            self.ctx.record_resolved_ext_id(key, Some(id))?;
+        }
+        Ok(())
+    }
+}
+
+impl<R: KvRead> Drop for IdWindow<'_, '_, R> {
+    fn drop(&mut self) {
+        self.ctx.heap_used -= self.reserved;
+    }
 }
 
 impl ExternalIdScan {
@@ -87,7 +112,7 @@ impl ExternalIdScan {
         let mut want = cap.saturating_add(self.skip.min(BATCH_SIZE as u64) as usize).min(BATCH_SIZE);
         while (out.len as usize) < cap {
             ctx.check_cancel()?;
-            let bound = self.boundary.as_ref().map_or(Bound::Unbounded, |s| Bound::Excluded(s.as_bytes()));
+            let bound = self.boundary.as_ref().map(String::as_bytes);
             let (start, end) = if self.reverse { (Bound::Unbounded, bound) } else { (bound, Bound::Unbounded) };
             type Candidate = (EntityKey, String, bool);
             let mut candidates = Vec::<Candidate>::new();
@@ -119,8 +144,10 @@ impl ExternalIdScan {
             let mut exhausted = matches!(stop, elmdb_storage::BoundedScanStop::Exhausted(_));
             ctx.explain.rows_scanned += candidates.len() as u64;
 
-            let mut staged = budget.used() - before;
-            if let Some(previous) = self.boundary.take() {
+            let reserved = budget.used() - before;
+            if let Bound::Included(previous) | Bound::Excluded(previous) =
+                std::mem::replace(&mut self.boundary, Bound::Unbounded)
+            {
                 budget.release(previous.len());
             }
             let check_header = !self.types.is_all() || !self.include_trashed;
@@ -139,6 +166,7 @@ impl ExternalIdScan {
                     })
                 })?;
             }
+            let mut window = IdWindow { ctx, reserved };
             let count = candidates.len();
             for (i, (key, id, visible)) in candidates.into_iter().enumerate() {
                 let emit = visible && self.skip == 0;
@@ -151,17 +179,13 @@ impl ExternalIdScan {
                     // emitted key. Resume there only if another pull is due.
                     exhausted &= i + 1 == count;
                     if !exhausted && self.remaining > 0 {
-                        ctx.charge_heap(id.len())?;
-                        self.boundary = Some(id.clone());
+                        window.ctx.charge_heap(id.len())?;
+                        self.boundary = Bound::Excluded(id.clone());
                     }
                 }
-                // Only this string transfers out of the window. Its slots
-                // and all remaining IDs stay live while the map grows.
-                staged -= id.len();
-                ctx.heap_used -= id.len();
+                window.consume(key, id, emit)?;
                 if emit {
                     out.push(key, 0.0);
-                    ctx.record_resolved_ext_id(key, Some(id))?;
                     if fills_batch {
                         break;
                     }
@@ -169,7 +193,6 @@ impl ExternalIdScan {
                     self.skip -= 1;
                 }
             }
-            ctx.heap_used -= staged;
             if exhausted {
                 self.remaining = 0;
                 break;

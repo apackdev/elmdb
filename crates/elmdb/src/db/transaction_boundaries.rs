@@ -83,6 +83,93 @@ fn page_tokens_bind_the_dataset_and_generation_but_a_reset_keeps_the_schema_read
     }
 }
 
+fn external_id_page(dir: &str, limit: usize, after: Option<&str>) -> QuerySpec {
+    serde_json::from_value(json!({
+        "source":{"kind":"type","typeName":"Doc"},
+        "steps":[{"kind":"orderSlice","by":"externalId","dir":dir,"limit":limit,"afterCursor":after}],
+        "terminal":{"kind":"ids"},"explain":true
+    }))
+    .unwrap()
+}
+
+fn ids(answer: crate::QueryAnswer) -> Vec<String> {
+    let crate::QueryAnswerBody::Ids { ids } = answer.body else { panic!("expected ID page") };
+    ids
+}
+
+#[test]
+fn external_id_continuations_keep_the_physical_key_tiebreaker_across_plans() {
+    for (dir, first, rest) in [("asc", "a", ["b", "c"]), ("desc", "c", ["b", "a"])] {
+        let dir_path = tempfile::tempdir().unwrap();
+        let db = open(dir_path.path(), &["Doc", "Other"]);
+        for id in ["c", "a", "b"] {
+            insert(&db, "Doc", id);
+        }
+        for id in ["d", "e", "f", "g"] {
+            insert(&db, "Other", id);
+        }
+        let page = db.execute_query_spec(&external_id_page(dir, 1, None), ExecBudgets::default()).unwrap();
+        let token = page.next_cursor.unwrap();
+        let resume = |limit| external_id_page(dir, limit, Some(&token));
+        assert_eq!(ids(db.execute_query_spec(&resume(2), ExecBudgets::default()).unwrap()), rest);
+        db.execute_batch(&[WireOp::Destroy { target: crate::EntityTarget::ExternalId(first.into()) }]).unwrap();
+        assert_eq!(ids(db.execute_query_spec(&resume(2), ExecBudgets::default()).unwrap()), rest);
+
+        // A missing boundary is itself a dependency, outside the exclusive scan range.
+        db.read_tracked_watch(2, |view| view.execute_query_spec(&resume(1), ExecBudgets::default())).unwrap();
+        insert(&db, "Doc", first);
+        assert!(db.tracked_watch_changed(2).unwrap());
+        // A new incarnation sorts after the original (ID, key) only in ascending order.
+        let expected = if dir == "asc" { vec![first, rest[0], rest[1]] } else { rest.to_vec() };
+        db.read_scoped(|view| {
+            let threshold = elmdb_query::TOP_K_HEAP_THRESHOLD;
+            for limit in [1, 2, 3, threshold, threshold + 1] {
+                let page = view.execute_query_spec(&resume(limit), ExecBudgets::default())?;
+                assert_eq!(page.explain.as_ref().unwrap()["order_pushdown"] == "ext_id", limit < 3);
+                assert_eq!(ids(page), expected[..limit.min(expected.len())], "{dir}, limit {limit}");
+            }
+            Ok(())
+        })
+        .unwrap();
+        db.transact_scoped(TransactOptions::default(), || {
+            assert_eq!(ids(db.execute_query_spec(&resume(1), ExecBudgets::default())?), &expected[..1]);
+            db.next_counter("upgrade")?;
+            assert_eq!(ids(db.execute_query_spec(&resume(3), ExecBudgets::default())?), expected);
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn external_id_planner_estimates_do_not_expand_watch_or_lazy_unit_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path(), &["Doc", "Other"]);
+    let sibling = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    for id in ["d", "e", "f", "g"] {
+        insert(&db, "Doc", id);
+    }
+    let first = external_id_page("asc", 1, None);
+    let watch = || db.read_tracked_watch(1, |view| view.execute_query_spec(&first, ExecBudgets::default())).unwrap();
+    let concurrent_insert = |ty: &str, id: &str| {
+        db.transact_scoped(TransactOptions::default(), || {
+            assert_eq!(ids(db.execute_query_spec(&first, ExecBudgets::default())?), ["d"]);
+            std::thread::scope(|scope| scope.spawn(|| insert(&sibling, ty, id)).join().unwrap());
+            db.next_counter("upgrade")
+        })
+    };
+
+    assert_eq!(ids(watch().0), ["d"]);
+    assert_eq!(concurrent_insert("Other", "z").unwrap(), 1);
+    assert!(!db.tracked_watch_changed(1).unwrap());
+    // An earlier ID lies in the physical scan range, but its type excludes it.
+    insert(&db, "Other", "b");
+    assert_eq!(ids(watch().0), ["d"]);
+    assert_eq!(concurrent_insert("Doc", "a").unwrap_err().code, ErrorCode::WriteConflict);
+    assert!(db.tracked_watch_changed(1).unwrap());
+    assert_eq!(ids(watch().0), ["a"]);
+}
+
 #[test]
 fn rollback_does_not_recycle_revisions_and_invalid_keys_leave_the_pin_unchanged() {
     let dir = tempfile::tempdir().unwrap();

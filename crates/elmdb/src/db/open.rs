@@ -165,11 +165,6 @@ impl Database {
         self.forbid_inside_txn("renameType")?;
         let compiled =
             eng.rename_type_with_before_commit(old_type, new_type, rewrite_ids, |hw_tx, seq, type_id, rewritten| {
-                // The declaration may have committed on a sibling handle. Use
-                // the old ID visible to the rename while the writer is pinned.
-                for hook in self.host_hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter_mut() {
-                    hook.filter.bind_before_rename(old_type, type_id);
-                }
                 if !rewritten.is_empty() {
                     let mut entries = Vec::new();
                     for (old_ext, new_ext) in rewritten {

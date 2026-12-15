@@ -250,6 +250,12 @@ fn open_existing_db_ro_maps_incompatible_subdb_flags_to_corrupted() {
             let ro = self.begin_read()?;
             f(&ro)
         }
+        fn staging_lease(&self) -> std::result::Result<impl Sized + '_, StorageError> {
+            self.0.staging_lease()
+        }
+        fn try_staging_reclaim(&self) -> std::result::Result<Option<impl Sized + '_>, StorageError> {
+            self.0.try_staging_reclaim()
+        }
         fn begin_write(&self) -> std::result::Result<Self::RwTxn, StorageError> {
             self.0.begin_write()
         }
@@ -1467,6 +1473,12 @@ fn with_read_pinned_caches_verified_seq_for_nonzero_txnid() {
         {
             let ro = self.begin_read()?;
             f(&ro)
+        }
+        fn staging_lease(&self) -> std::result::Result<impl Sized + '_, StorageError> {
+            self.inner.staging_lease()
+        }
+        fn try_staging_reclaim(&self) -> std::result::Result<Option<impl Sized + '_>, StorageError> {
+            self.inner.try_staging_reclaim()
         }
         fn begin_write(&self) -> std::result::Result<Self::RwTxn, StorageError> {
             self.inner.begin_write()
@@ -2965,6 +2977,12 @@ fn stage3a_partial_write_blob_skip_multi_op_deltas_hooks_and_index_guards() {
         {
             let ro = self.begin_read().map_err(E::from)?;
             f(&ro)
+        }
+        fn staging_lease(&self) -> std::result::Result<impl Sized + '_, StorageError> {
+            self.inner.staging_lease()
+        }
+        fn try_staging_reclaim(&self) -> std::result::Result<Option<impl Sized + '_>, StorageError> {
+            self.inner.try_staging_reclaim()
         }
         fn begin_write(&self) -> std::result::Result<Self::RwTxn, StorageError> {
             Ok(BlobCountingRw {

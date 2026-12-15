@@ -715,6 +715,9 @@ pub struct CompiledSchema {
     /// Random identity of the initialized database. A backup shares its history.
     #[serde(skip)]
     pub dataset_id: [u8; 16],
+    /// Local hook continuity is independent of portable schema metadata.
+    #[serde(skip)]
+    pub(crate) hook_catalog: Option<std::sync::Arc<elmdb_storage::hook_catalog::HookCatalog>>,
     pub epoch: u64,
     pub next_type_id: u16,
     pub next_rel_kind_id: u16,
@@ -751,6 +754,7 @@ impl CompiledSchema {
             replacement_epoch: 0,
             cursor_epoch: 0,
             dataset_id: [0; 16],
+            hook_catalog: None,
             lookup: CompiledSchemaCache::default(),
         }
     }
@@ -1373,6 +1377,7 @@ impl CompiledSchema {
         next.replacement_epoch = prev.map_or(0, |p| p.replacement_epoch);
         next.cursor_epoch = prev.map_or(0, |p| p.cursor_epoch);
         next.dataset_id = prev.map_or([0; 16], |p| p.dataset_id);
+        next.hook_catalog = prev.and_then(|p| p.hook_catalog.clone());
         Ok((next, diff))
     }
 

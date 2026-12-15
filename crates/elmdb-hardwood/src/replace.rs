@@ -14,7 +14,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
+use elmdb_storage::hook_catalog::{HookCatalog, META_HOOK_CATALOG};
 use hardwood::{Loaded, Row, Seq, Snap, Tx};
+use serde::Deserialize;
 
 use crate::cursors::end_all_cursors_for_replacement_tx;
 use crate::error::HardwoodError;
@@ -146,7 +148,8 @@ impl HardwoodStore {
             if let Some(validate) = validator.take() {
                 validate(snap)?;
             }
-            let source_trees = collect_live_source_trees(snap, extra_trees)?;
+            let selection = CopySelection::read(|key| Ok(snap.get(TREE_META, key)?))?;
+            let source_trees = collect_live_source_trees(snap, extra_trees, &selection)?;
             let ((planted_trees, dropped_trees), commit, next_epoch) = self.write_replacement(|tx, next_epoch| {
                 let deleted_through = next_commit_seq(tx)?;
 
@@ -175,7 +178,7 @@ impl HardwoodStore {
                 for name in &source_trees {
                     if name.as_slice() == TREE_META {
                         for (k, v) in scan_entire_tree(snap, TREE_META)? {
-                            if k != META_CURSOR_REV_HWM && !k.starts_with(META_CURSOR_ENV_PREFIX) {
+                            if selection.keep_meta(&k) {
                                 meta_rows.insert(k, v);
                             }
                         }
@@ -188,6 +191,7 @@ impl HardwoodStore {
                 if let Some(hwm) = preserved_cursor_rev_hwm {
                     meta_rows.insert(META_CURSOR_REV_HWM.to_vec(), encode_meta_u64(hwm).to_vec());
                 }
+                capture_hook_catalog(tx, &mut meta_rows, next_epoch)?;
                 start_replacement_timeline(&mut meta_rows, next_epoch, deleted_through)?;
                 if incoming_dynamic.is_empty() {
                     meta_rows.remove(META_TREE_MANIFEST);
@@ -261,6 +265,15 @@ impl HardwoodStore {
         for &name in extra_drop_trees {
             validate_tree_name(name)?;
         }
+        let selection = CopySelection::read(|key| {
+            let Some(rows) = by_name.get(TREE_META) else { return Ok(None) };
+            Ok(rows
+                .binary_search_by(|(k, _)| k.as_slice().cmp(key))
+                .ok()
+                .and_then(|index| rows.get(index))
+                .map(|(_, bytes)| bytes.clone()))
+        })?;
+        by_name.retain(|name, _| selection.keep_tree(name));
 
         let ((planted_trees, dropped_trees), commit, next_epoch) = self.write_replacement(|tx, next_epoch| {
             let deleted_through = next_commit_seq(tx)?;
@@ -290,7 +303,7 @@ impl HardwoodStore {
             for (name, rows) in &by_name {
                 if name.as_slice() == TREE_META {
                     for (k, v) in rows {
-                        if k != META_CURSOR_REV_HWM && !k.starts_with(META_CURSOR_ENV_PREFIX) {
+                        if selection.keep_meta(k) {
                             meta_rows.insert(k.clone(), v.clone());
                         }
                     }
@@ -303,6 +316,7 @@ impl HardwoodStore {
             if let Some(hwm) = preserved_cursor_rev_hwm {
                 meta_rows.insert(META_CURSOR_REV_HWM.to_vec(), encode_meta_u64(hwm).to_vec());
             }
+            capture_hook_catalog(tx, &mut meta_rows, next_epoch)?;
             start_replacement_timeline(&mut meta_rows, next_epoch, deleted_through)?;
             if incoming_dynamic.is_empty() {
                 meta_rows.remove(META_TREE_MANIFEST);
@@ -475,7 +489,8 @@ impl HardwoodStore {
             ensure_distinct_canonical(self.dir(), backup.dir(), "backup_to")?;
 
             let ((tree_count, row_count, commit_seq), source_seq) = self.read_kept(|snap| {
-                let source_trees = collect_live_source_trees(snap, extra_trees)?;
+                let selection = CopySelection::read(|key| Ok(snap.get(TREE_META, key)?))?;
+                let source_trees = collect_live_source_trees(snap, extra_trees, &selection)?;
                 let ((tree_count, row_count), commit) = backup.write(|tx| {
                     let backup_deleted_through = next_commit_seq(tx)?;
                     let backup_dynamic: Vec<Vec<u8>> =
@@ -491,8 +506,7 @@ impl HardwoodStore {
                                 if k != META_REPLACEMENT_EPOCH
                                     && k != META_FEED_DELETED_THROUGH
                                     && k != META_TREE_MANIFEST
-                                    && k != META_CURSOR_REV_HWM
-                                    && !k.starts_with(META_CURSOR_ENV_PREFIX)
+                                    && selection.keep_meta(&k)
                                 {
                                     total_rows += 1;
                                     meta_rows.insert(k, v);
@@ -548,6 +562,39 @@ impl HardwoodStore {
         }
         result
     }
+}
+
+// Project only the name table from the destination catalog while its writer
+// is pinned. A handle's cached schema may predate a sibling's last rename.
+fn capture_hook_catalog(
+    tx: &mut Tx<'_>,
+    meta: &mut BTreeMap<Vec<u8>, Vec<u8>>,
+    epoch: u64,
+) -> Result<(), HardwoodError> {
+    #[derive(Deserialize)]
+    struct Catalog {
+        types: Vec<Type>,
+    }
+    #[derive(Deserialize)]
+    struct Type {
+        id: u16,
+        name: String,
+    }
+    if !meta.contains_key(b"format_magic".as_slice()) || tx.get(TREE_META, b"format_magic")?.is_none() {
+        return Ok(());
+    }
+    let Some(bytes) = tx.get(TREE_META, b"schema")? else { return Ok(()) };
+    let catalog: Catalog = decode_meta(&bytes)?;
+    let previous: HookCatalog =
+        tx.get(TREE_META, META_HOOK_CATALOG)?.map(|bytes| decode_meta(&bytes)).transpose()?.unwrap_or_default();
+    let next = previous.replace(epoch, catalog.types.into_iter().map(|ty| (ty.id, ty.name)).collect());
+    let bytes = serde_json::to_vec(&next).map_err(|e| HardwoodError::Corrupted(e.to_string()))?;
+    meta.insert(META_HOOK_CATALOG.to_vec(), bytes);
+    Ok(())
+}
+
+fn decode_meta<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, HardwoodError> {
+    serde_json::from_slice(bytes).map_err(|e| HardwoodError::Corrupted(format!("invalid catalog metadata: {e}")))
 }
 
 /// A physical handle's replacement counter is local to one directory. Two
@@ -633,9 +680,59 @@ fn stream_tree_into_tx_load(snap: &mut Snap<'_>, tx: &mut Tx<'_>, tree: &[u8]) -
     Ok((loader.seal()?, total_rows))
 }
 
-/// Collects every non-`TREE_FEED` tree in `snap` that exists (`made().is_some() || count() > 0`),
-/// preserving empty created trees as well as populated ones.
-fn collect_live_source_trees(snap: &mut Snap<'_>, extra_trees: &[&[u8]]) -> Result<Vec<Vec<u8>>, HardwoodError> {
+/// Local hook and rebuild state belongs to the source directory. Filter
+/// transient trees and their registrations together for every copy path.
+struct CopySelection {
+    elmdb: bool,
+    staging: BTreeSet<Vec<u8>>,
+}
+
+impl CopySelection {
+    fn read(mut get: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>, HardwoodError>) -> Result<Self, HardwoodError> {
+        #[derive(Deserialize)]
+        struct Catalog {
+            indexes: Vec<Index>,
+        }
+        #[derive(Deserialize)]
+        struct Index {
+            id: u32,
+            tree_gen: u64,
+        }
+        let mut selection = Self { elmdb: get(b"format_magic")?.is_some(), staging: BTreeSet::new() };
+        if selection.elmdb
+            && let Some(staged) = get(b"staging_trees")?
+        {
+            let staged: Vec<String> = decode_meta(&staged)?;
+            let bytes =
+                get(b"schema")?.ok_or_else(|| HardwoodError::Corrupted("staged index without catalog".to_owned()))?;
+            let schema: Catalog = decode_meta(&bytes)?;
+            selection.staging =
+                staged.into_iter().filter(|name| name.starts_with("idx/")).map(String::into_bytes).collect();
+            // As in orphan cleanup, a live index wins over a stale registration.
+            for index in schema.indexes {
+                selection.staging.remove(format!("idx/{}/{}", index.id, index.tree_gen).as_bytes());
+            }
+        }
+        Ok(selection)
+    }
+
+    fn keep_meta(&self, key: &[u8]) -> bool {
+        key != META_CURSOR_REV_HWM
+            && !key.starts_with(META_CURSOR_ENV_PREFIX)
+            && !(self.elmdb && matches!(key, b"staging_trees" | b"staging_attempt" | META_HOOK_CATALOG))
+    }
+
+    fn keep_tree(&self, name: &[u8]) -> bool {
+        name != TREE_FEED && !self.staging.contains(name)
+    }
+}
+
+/// Collects every live tree selected for copy, preserving empty created trees.
+fn collect_live_source_trees(
+    snap: &mut Snap<'_>,
+    extra_trees: &[&[u8]],
+    selection: &CopySelection,
+) -> Result<Vec<Vec<u8>>, HardwoodError> {
     let mut names: BTreeSet<Vec<u8>> = BTreeSet::new();
     for &primary in PRIMARY_TREES {
         names.insert(primary.to_vec());
@@ -647,7 +744,7 @@ fn collect_live_source_trees(snap: &mut Snap<'_>, extra_trees: &[&[u8]]) -> Resu
         validate_tree_name(extra)?;
         names.insert(extra.to_vec());
     }
-    names.retain(|n| n.as_slice() != TREE_FEED);
+    names.retain(|n| selection.keep_tree(n));
 
     let mut live = Vec::new();
     for name in names {

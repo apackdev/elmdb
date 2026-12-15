@@ -287,33 +287,68 @@ impl HookFilter {
         Self { bound, missing: Vec::new() }
     }
 
+    pub fn requires_catalog(&self) -> bool {
+        !self.bound.is_all() && (!self.bound.is_empty() || !self.missing.is_empty())
+    }
+
     pub fn rebind(&mut self, previous: &CompiledSchema, next: &CompiledSchema) {
         if self.bound.is_all() {
             return;
         }
-        for ty in &previous.types {
-            if self.bound.contains(ty.id) {
-                self.missing.push(ty.name.clone());
+        let prior_epoch = previous.hook_catalog.as_ref().map_or(0, |catalog| catalog.epoch);
+        let next_epoch = next.hook_catalog.as_ref().map_or(0, |catalog| catalog.epoch);
+        if previous.dataset_id == next.dataset_id && prior_epoch == next_epoch {
+            // Clear changes the data generation but preserves the catalog. An
+            // incidental read must never be needed to observe a sibling rename.
+            self.resolve(next);
+            return;
+        }
+        if let Some(catalog) = &next.hook_catalog {
+            if catalog.previous_epoch != prior_epoch {
+                // More than one unseen catalog. Never guess which ID or name
+                // a skipped restore could have assigned to a different type.
+                self.bound = TypeMask::empty();
+                self.missing.clear();
+                return;
+            }
+            for name in &mut self.missing {
+                if let Some(id) = catalog.previous_owners.get(name)
+                    && let Some(renamed) = catalog.previous_names.get(id)
+                {
+                    name.clone_from(renamed);
+                }
+            }
+            for (&id, name) in &catalog.previous_names {
+                if self.bound.contains(TypeId(id)) {
+                    self.missing.push(name.clone());
+                }
+            }
+        } else {
+            // Direct engine-to-engine transfer has no physical replacement.
+            for ty in &previous.types {
+                if self.bound.contains(ty.id) {
+                    self.missing.push(ty.name.clone());
+                }
             }
         }
         self.bound = TypeMask::empty();
         self.resolve(next);
     }
 
-    /// Bind a name that a rename is about to remove from the catalog.
-    pub fn bind_before_rename(&mut self, old_name: &str, id: TypeId) {
-        if let Some(index) = self.missing.iter().position(|name| name == old_name) {
-            self.missing.swap_remove(index);
-            self.bound.insert(id);
-        }
-    }
-
     /// Resolve deferred names against the caller's pinned catalog. In the
     /// common case this is just a mask intersection with no catalog lookup.
     pub fn resolve(&mut self, schema: &CompiledSchema) -> &TypeMask {
         self.missing.retain(|name| {
-            if let Some(ty) = schema.type_by_name(name) {
-                self.bound.insert(ty.id);
+            let current = || schema.type_by_name(name).map(|ty| ty.id.0);
+            let owner = match &schema.hook_catalog {
+                Some(catalog) => match catalog.owners.get(name) {
+                    Some(owner) => owner.or_else(current),
+                    None => return false, // No continuity information. Require a new subscription.
+                },
+                None => current(),
+            };
+            if let Some(id) = owner {
+                self.bound.insert(TypeId(id));
                 false
             } else {
                 true

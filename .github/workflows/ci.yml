@@ -88,7 +88,7 @@ jobs:
       - run: cargo nextest run --workspace --profile ci
       # The engine's suite with diagnostics compiled in, and tests verifying collector behavior & privacy.
       - run: cargo nextest run -p elmdb --features diagnostics --profile ci
-      - run: cargo nextest run -p elmdb --features op-counts --profile ci -E 'binary(read_counts)'
+      - run: cargo nextest run -p elmdb --features op-counts --profile ci -E 'binary(read_counts) | binary(review_cut)'
       - run: cargo nextest run -p elmdb-storage -p elmdb --features elmdb/failpoints --profile ci -E 'binary(failpoints) | test(failpoints::)'
       - run: cargo test --workspace --doc
 

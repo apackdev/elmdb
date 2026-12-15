@@ -288,6 +288,35 @@ function hasDirectNativeWatchMethods(db: EarsDatabase): boolean {
   );
 }
 
+/** Shared by all pumps attached to one database. Keep only active owners and pending listeners alive. */
+export class WatchGroup {
+  readonly owners = new Set<WatchPump>();
+  readonly waiting = new Set<WatchPump>();
+  readonly maintenance = new Set<TimerSlot>();
+  closed = false;
+
+  notifyMutation(): void {
+    if (this.owners.size === 0) return;
+    // A synchronous clock or an error callback may stop a peer during dispatch.
+    for (const owner of [...this.owners]) owner.onDatabaseMutation();
+  }
+
+  notifySettlement(): void {
+    // The native query scheduler is per database. A sibling's drain or unregister
+    // can release waiters on any pump, even one with no local timer left to fire.
+    if (this.closed || this.waiting.size === 0) return;
+    for (const owner of [...this.waiting]) owner.checkSettlement();
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    for (const timer of this.maintenance) timer.dispose();
+    this.maintenance.clear();
+    for (const owner of new Set([...this.owners, ...this.waiting])) owner.markClosed();
+  }
+}
+
 export class WatchPump implements WatchController {
   readonly #db: EarsDatabase;
   readonly #clock: EarsClock | AfterClock;
@@ -301,7 +330,7 @@ export class WatchPump implements WatchController {
   readonly #slowWatchThresholdMs: number;
   readonly #timer: TimerSlot;
   readonly #entries = new Map<number, WatchEntry>();
-  readonly #peers: Set<WatchPump>;
+  readonly #group: WatchGroup;
   readonly #settledListeners = new Set<{ readonly run: () => void; readonly fail?: (err: EarsError) => void }>();
   #unsubscribeWake: (() => void) | undefined = undefined;
   #armedDeadlineMs: number | null = null;
@@ -320,7 +349,7 @@ export class WatchPump implements WatchController {
     crossProcessWake?: CrossProcessWakeSource,
     closureBridge?: ClosureWatchBridge,
     warn?: EarsWarnOptions,
-    peers: Set<WatchPump> = new Set(),
+    group = new WatchGroup(),
   ) {
     if (!Number.isSafeInteger(turnSliceMs) || turnSliceMs < 1) {
       throw new EarsError(
@@ -329,9 +358,12 @@ export class WatchPump implements WatchController {
       );
     }
     this.#db = db;
-    this.#peers = peers;
+    this.#group = group;
     this.#clock = clock;
-    this.#timer = new TimerSlot(clock);
+    this.#timer = new TimerSlot(clock, error => {
+      if (!this.#timer.armed) this.#armedDeadlineMs = null;
+      this.reportWatchError(error);
+    });
     this.#onWatchError = onWatchError;
     this.#observer = observer;
     this.#turnSliceMs = turnSliceMs;
@@ -363,7 +395,7 @@ export class WatchPump implements WatchController {
 
   #ensureWakeSubscribed(): void {
     if (this.#stopped || !this.#hasAnyWatches()) return;
-    this.#peers.add(this);
+    this.#group.owners.add(this);
     if (this.#crossProcessWake === undefined || this.#unsubscribeWake !== undefined) {
       return;
     }
@@ -372,11 +404,7 @@ export class WatchPump implements WatchController {
         if (this.#stopped || !this.#hasAnyWatches()) return;
         if (this.#isInWriteTxnNow()) return;
         try {
-          const dirtied = this.catchUpCrossProcess();
-          if (dirtied.length === 0 && (this.#closureBridge?.activeCount() ?? 0) > 0) {
-            // Even when zero query watches are dirtied, notify closure watches on external activity.
-            this.#closureBridge?.onMutation();
-          }
+          this.catchUpCrossProcess();
         } catch (err) {
           this.#handlePumpReadError(err);
         }
@@ -396,7 +424,7 @@ export class WatchPump implements WatchController {
   }
 
   #teardownWakeSubscription(): void {
-    this.#peers.delete(this);
+    this.#group.owners.delete(this);
     if (this.#unsubscribeWake !== undefined) {
       const unsub = this.#unsubscribeWake;
       this.#unsubscribeWake = undefined;
@@ -440,7 +468,7 @@ export class WatchPump implements WatchController {
     options?: WatchOptions,
     onSuppressImmediate?: (answer: QueryAnswer) => void,
   ): WatchHandle {
-    if (this.#stopped) {
+    if (this.#stopped || this.#group.closed) {
       throw new EarsError('CLOSED', 'Cannot register a watch after the engine has stopped');
     }
     const policy: WatchPolicyOptions = {};
@@ -545,16 +573,24 @@ export class WatchPump implements WatchController {
   }
 
   notifyMutation(): void {
-    // Every active owner needs a wake, including when the writer has no
-    // watches. Each pump still drives only its own IDs on its own clock.
-    if (this.#peers.size > 0) {
-      for (const owner of [...this.#peers]) owner.onDatabaseMutation();
+    this.#group.notifyMutation();
+  }
+
+  reportWatchError(error: unknown): void {
+    try {
+      this.#onWatchError?.(toEarsError(error));
+    } catch {
+      // An owner's error sink cannot change the writer's result or block other owners.
     }
   }
 
   onDatabaseMutation(): void {
     if (this.#stopped) return;
-    this.#closureBridge?.onMutation();
+    try {
+      this.#closureBridge?.onMutation();
+    } catch (err) {
+      this.reportWatchError(err);
+    }
     this.#scheduleQueryWatches();
   }
 
@@ -567,15 +603,7 @@ export class WatchPump implements WatchController {
     try {
       this.#scheduleNext(this.#nowMs());
     } catch (err) {
-      // Isolate clock/timer errors so callers invoking notifyMutation() in `finally` never mask DB errors.
-      const earsErr = toEarsError(err);
-      if (this.#onWatchError) {
-        try {
-          this.#onWatchError(earsErr);
-        } catch {
-          // Isolate throwing error handler.
-        }
-      }
+      this.reportWatchError(err);
     }
   }
 
@@ -608,7 +636,9 @@ export class WatchPump implements WatchController {
     } catch (error) {
       throw toEarsError(error);
     }
-    if (dirtied.length > 0) this.notifyMutation();
+    // The native return value contains query IDs only. Closure subscriptions
+    // must check their tracked ranges even when there are zero query watches.
+    this.notifyMutation();
     return dirtied;
   }
 
@@ -649,7 +679,7 @@ export class WatchPump implements WatchController {
   }
 
   settled(): boolean {
-    if (this.#stopped) return true;
+    if (this.#stopped || this.#group.closed) return true;
     if (!this.#hasAnyWatches()) return true;
     if (this.#pumping) return false;
     const closureSettled = this.#closureBridge?.isSettled() ?? true;
@@ -677,6 +707,7 @@ export class WatchPump implements WatchController {
       }
       const token = { run: resolve, fail: reject };
       this.#settledListeners.add(token);
+      this.#group.waiting.add(this);
       if (!this.#pumping && !this.#isInWriteTxnNow()) {
         try {
           this.#scheduleNext(this.#nowMs());
@@ -690,7 +721,7 @@ export class WatchPump implements WatchController {
   }
 
   caughtUp(soon?: boolean): boolean {
-    if (this.#stopped) return true;
+    if (this.#stopped || this.#group.closed) return true;
     const closureSettled = this.#closureBridge?.isSettled() ?? true;
     if (!closureSettled) return false;
     if (this.#entries.size === 0) return true;
@@ -708,9 +739,11 @@ export class WatchPump implements WatchController {
     }
     const token = { run: listener };
     this.#settledListeners.add(token);
+    this.#group.waiting.add(this);
     this.#armPostForeignUnitSettlementIfNeeded();
     return () => {
       this.#settledListeners.delete(token);
+      if (this.#settledListeners.size === 0) this.#group.waiting.delete(this);
     };
   }
 
@@ -760,6 +793,10 @@ export class WatchPump implements WatchController {
     if (!this.#pumping) this.#notifySettledIfReady();
   }
 
+  checkSettlement(): void {
+    if (!this.#pumping) this.#notifySettledIfReady();
+  }
+
   #notifySettledIfReady(): void {
     if (this.#settledListeners.size === 0) return;
     if (this.#isInWriteTxnNow()) {
@@ -773,6 +810,7 @@ export class WatchPump implements WatchController {
       const earsErr = toEarsError(error);
       const listeners = [...this.#settledListeners];
       this.#settledListeners.clear();
+      this.#group.waiting.delete(this);
       for (const token of listeners) {
         try {
           token.fail?.(earsErr);
@@ -782,20 +820,10 @@ export class WatchPump implements WatchController {
       }
       return;
     }
-    if (!isSettled) {
-      // If another engine sharing the same `Database` handle owns the only dirty watch,
-      // arm a gentle re-check timer so `settledAsync()` never hangs after the sibling drains.
-      if (!this.#stopped && this.#entries.size > 0 && !this.#timer.armed) {
-        try {
-          this.#armTimer(this.#nowMs(), INITIAL_TRANSIENT_BACKOFF_MS);
-        } catch {
-          // Best-effort fallback poll.
-        }
-      }
-      return;
-    }
+    if (!isSettled) return;
     const listeners = [...this.#settledListeners];
     this.#settledListeners.clear();
+    this.#group.waiting.delete(this);
     for (const token of listeners) {
       try {
         token.run();
@@ -821,7 +849,7 @@ export class WatchPump implements WatchController {
         this.#teardownWakeSubscription();
       }
     }
-    if (!this.#pumping) this.#notifySettledIfReady();
+    if (!this.#pumping) this.#group.notifySettlement();
   }
 
   #clearTimer(): void {
@@ -846,13 +874,7 @@ export class WatchPump implements WatchController {
       try {
         fireNow = this.#nowMs();
       } catch (clockErr) {
-        if (this.#onWatchError) {
-          try {
-            this.#onWatchError(toEarsError(clockErr));
-          } catch {
-            // Isolate throwing error handler.
-          }
-        }
+        this.reportWatchError(clockErr);
       }
       this.#drain(fireNow, true);
     });
@@ -940,13 +962,7 @@ export class WatchPump implements WatchController {
       }
       return true;
     }
-    if (this.#onWatchError) {
-      try {
-        this.#onWatchError(earsErr);
-      } catch {
-        // Isolate throwing global error handler during pump reads.
-      }
-    }
+    this.reportWatchError(earsErr);
     return false;
   }
 
@@ -986,13 +1002,7 @@ export class WatchPump implements WatchController {
           try {
             nowMs = this.#nowMs();
           } catch (clockErr) {
-            if (this.#onWatchError) {
-              try {
-                this.#onWatchError(toEarsError(clockErr));
-              } catch {
-                // Isolate throwing error handler.
-              }
-            }
+            this.reportWatchError(clockErr);
           }
         }
         const elapsedTurnMs = Math.max(0, nowMs - turnStart);
@@ -1308,7 +1318,7 @@ export class WatchPump implements WatchController {
 
     if (this.#stopped || this.#entries.size === 0) {
       this.#clearTimer();
-      this.#notifySettledIfReady();
+      this.#group.notifySettlement();
       return ran;
     }
 
@@ -1332,7 +1342,7 @@ export class WatchPump implements WatchController {
     }
     if (this.#stopped || this.#entries.size === 0) {
       this.#clearTimer();
-      this.#notifySettledIfReady();
+      this.#group.notifySettlement();
       return ran;
     }
     if (candidates.length === 0) {
@@ -1340,7 +1350,7 @@ export class WatchPump implements WatchController {
     } else {
       this.#armTimer(tailNow, Math.min(...candidates));
     }
-    this.#notifySettledIfReady();
+    this.#group.notifySettlement();
     return ran;
   }
 

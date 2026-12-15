@@ -85,6 +85,12 @@ interface TokenScope {
   aborted: boolean;
 }
 
+interface NativeReceipt {
+  readonly readReceipt: number;
+  readonly nativePin: number | null;
+  readonly rev: number | null;
+}
+
 interface TokenMeta {
   readonly scope: TokenScope | undefined;
   readonly unitId: number;
@@ -132,7 +138,7 @@ function projectRawCursorValue(raw: RawStoredCursor, activeReadsFrom: number | n
  * Neither a slot generation nor a unit ID is ever rewound on rollback.
  */
 export class CursorUnitTracker {
-  readonly #tokenMeta = new WeakMap<CursorToken, TokenMeta>();
+  readonly #tokenMeta = new WeakMap<CursorToken, TokenMeta | NativeReceipt>();
   #nextUnitId = 1;
   #nextStateId = 1;
   #activeUnitId: number | null = null;
@@ -183,6 +189,7 @@ export class CursorUnitTracker {
     name: string,
     readRaw: (cursorName: string) => RawStoredCursor | null,
     getActiveReadsFrom?: () => number | null,
+    readReceipt?: ((name: string) => number | null | undefined) | undefined,
   ): CursorToken {
     if (typeof name !== 'string' || name.length === 0) {
       throw new EarsError('INVALID_ARGUMENT', 'cursor name must be a non-empty string');
@@ -204,6 +211,16 @@ export class CursorUnitTracker {
 
     const value = raw === null ? undefined : projectRawCursorValue(raw, activeReadsFrom);
     const tok = new LiveCursorToken(name, value);
+    if (readReceipt) {
+      const id = readReceipt(name);
+      if (id != null) this.#tokenMeta.set(tok, {
+        readReceipt: id,
+        nativePin: raw?.nativePin ?? null,
+        rev: raw?.rev ?? null,
+      });
+      return tok;
+    }
+    // Custom ports without native receipt support track wrapper-owned scopes locally.
     if (this.#activeUnitId === null) return tok;
     this.#tokenMeta.set(tok, {
       unitId: this.#activeUnitId,
@@ -225,6 +242,7 @@ export class CursorUnitTracker {
       expectedNativePin: number | null,
       expectedRev: number | null,
       spec: CursorAdvanceInput,
+      readReceipt?: number,
     ) => RawStoredCursor,
   ): void {
     if (typeof token !== 'object' || token === null) {
@@ -233,6 +251,15 @@ export class CursorUnitTracker {
     const meta = this.#tokenMeta.get(token);
     if (meta === undefined) {
       throw new EarsError('INVALID_ARGUMENT', 'advanceCursor requires a valid CursorToken from admin.cursor(name)');
+    }
+    if ('readReceipt' in meta) {
+      if (readOnly) throw new EarsError('READ_ONLY', 'cannot advanceCursor on a read-only database');
+      try {
+        advanceRaw(token.name, meta.nativePin, meta.rev, input, meta.readReceipt);
+      } catch (error) {
+        throw toEarsError(error);
+      }
+      return;
     }
     if (this.#activeUnitId === null) {
       throw new EarsError('INVALID_ARGUMENT', 'advanceCursor must be called inside an active transact() unit');

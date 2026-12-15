@@ -22,11 +22,11 @@ import {
   createEarsEngine,
   defineEars,
   isEarsError,
-  type EarsClock,
   type EarsDatabase,
   type EarsEngine,
   type Schema,
 } from '../src/index.ts';
+import { createFakeClock } from './_support/clock.ts';
 import { hasKnownErrorCode } from '../src/errors.ts';
 import {
   createTemporaryDatabases,
@@ -190,42 +190,6 @@ function makeTempDir(prefix: string): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   extraDirs.push(dir);
   return dir;
-}
-
-function makeFakeClock(initialMs = 1_000): EarsClock & { advance(ms: number): void } {
-  let nowMs = initialMs;
-  let nextId = 1;
-  const timers = new Map<number, { readonly at: number; readonly cb: () => void }>();
-  return {
-    now: () => nowMs,
-    setTimeout(callback: () => void, delayMs: number): unknown {
-      const id = nextId++;
-      timers.set(id, { at: nowMs + Math.max(0, delayMs), cb: callback });
-      return id;
-    },
-    clearTimeout(handle: unknown): void {
-      if (typeof handle === 'number') timers.delete(handle);
-    },
-    advance(ms: number): void {
-      const target = nowMs + ms;
-      for (;;) {
-        let earliestId: number | undefined;
-        let earliestAt = Infinity;
-        for (const [id, entry] of timers) {
-          if (entry.at <= target && entry.at < earliestAt) {
-            earliestAt = entry.at;
-            earliestId = id;
-          }
-        }
-        if (earliestId === undefined) break;
-        const entry = timers.get(earliestId)!;
-        timers.delete(earliestId);
-        nowMs = entry.at;
-        entry.cb();
-      }
-      nowMs = target;
-    },
-  };
 }
 
 const CHILD_EXEC_TIMEOUT_MS = 15_000;
@@ -945,7 +909,7 @@ describe('apack contract: cross-process awareness (apack-host/src/services/index
 
   it('discovers cross-process commits via manual watches.catchUpCrossProcess() when auto-wake is disabled', () => {
     const dir = makeTempDir('elmdb-contract-xproc-pull-');
-    const clock = makeFakeClock();
+    const clock = createFakeClock();
     const engine = openEngine({
       path: dir,
       schema: apackContractSchema,
@@ -1004,7 +968,7 @@ describe('apack contract: cross-process awareness (apack-host/src/services/index
     'reports external commits via changedElsewhere and re-runs active watches while ignoring local commits',
     () => {
       const dir = makeTempDir('elmdb-contract-changed-elsewhere-');
-      const clock = makeFakeClock();
+      const clock = createFakeClock();
       const engine = openEngine({ path: dir, schema: apackContractSchema, clock, crossProcessWake: false });
       openedEngines.push(engine);
 
@@ -1298,7 +1262,7 @@ describe('apack contract: backup, replaceWith, clear, and reset (apack-host/src/
       candidate.admin.close();
 
       // Open live database with current data and an active watch.
-      const clock = makeFakeClock();
+      const clock = createFakeClock();
       const live = openEngine({ path: liveDir, schema: apackContractSchema, clock, crossProcessWake: false });
       openedEngines.push(live);
       live.create('Note', { title: 'Current data' }, 'Note-current');
@@ -1337,7 +1301,7 @@ describe('apack contract: backup, replaceWith, clear, and reset (apack-host/src/
   it(
     'empties an open app database in place via engine.admin.clear() while preserving its schema and notifying watches',
     () => {
-      const clock = makeFakeClock();
+      const clock = createFakeClock();
       const handle = temps.open({ schema: apackContractSchema });
       const engine = createEarsEngine({ database: handle.database, clock });
 
@@ -1860,7 +1824,7 @@ describe('apack contract: state store semantics (apack-state/checks/store-elmdb.
   });
 
   it('reports per-type entity counts (catalog) and delivers live watch updates after commit while callers read immediately', () => {
-    const clock = makeFakeClock();
+    const clock = createFakeClock();
     const handle = temps.open({ schema: apackContractSchema });
     const engine = createEarsEngine({ database: handle.database, clock });
 
@@ -1937,7 +1901,7 @@ describe('apack contract: state store semantics (apack-state/checks/store-elmdb.
   it(
     'supports engine.watch(read, heard) delivering (value, commit) and per-watch caughtUp({ soon }) Promise',
     async () => {
-      const clock = makeFakeClock();
+      const clock = createFakeClock();
       const handle = temps.open({ schema: apackContractSchema });
       const engine = createEarsEngine({ database: handle.database, clock });
 

@@ -42,6 +42,12 @@ impl KvStore for Paused {
     ) -> Result<R, E> {
         self.inner.with_read_kept(f)
     }
+    fn staging_lease(&self) -> Result<impl Sized + '_, StorageError> {
+        self.inner.staging_lease()
+    }
+    fn try_staging_reclaim(&self) -> Result<Option<impl Sized + '_>, StorageError> {
+        self.inner.try_staging_reclaim()
+    }
     fn begin_write(&self) -> Result<Self::RwTxn, StorageError> {
         if self.next.fetch_add(1, Ordering::SeqCst) == self.pause_on {
             self.reached.send(()).unwrap();
@@ -111,10 +117,20 @@ fn concurrent_rebuild_must_never_publish_an_incomplete_index() {
         let id = eng.schema().indexes[0].id;
         let run = move || {
             eng.store().next.store(1, Ordering::SeqCst);
-            reg.rebuild(&eng, Some(id))
+            reg.rebuild(&eng, Some(id)).map(|_| eng.store().next.load(Ordering::SeqCst) - 1)
         };
         (run, wait, go)
     };
+    // A writable open between chunks must not discard a live builder's work.
+    let (run, wait, go) = builder(3);
+    let active = std::thread::spawn(run);
+    wait.recv_timeout(Duration::from_secs(30)).unwrap();
+    let other = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    assert!(other.check(None).unwrap().clean);
+    drop(other);
+    go.send(()).unwrap();
+    assert_eq!(active.join().unwrap().unwrap(), 4, "an idle opener restarted the rebuild");
+
     // Both handles are open before either starts. Each rebuild has
     // an initialization write, two 256-row writes and a final one-row write.
     let (run_a, wait_a, go_a) = builder(4);

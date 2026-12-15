@@ -593,6 +593,20 @@ pub trait KvStore: Send + Sync {
         self.with_read(f)
     }
 
+    /// Hold across all chunks so a concurrent writable open can distinguish
+    /// a live builder from abandoned staging. Shared across competing builders;
+    /// their attempt IDs still fence publication. Single-handle stores can use
+    /// the no-op defaults. Acquire before opening any write transaction.
+    fn staging_lease(&self) -> Result<impl Sized + '_, StorageError> {
+        Ok(())
+    }
+
+    /// Try to exclude new builders while reclaiming staging on open. Skip
+    /// cleanup immediately if any builder still holds its shared lease.
+    fn try_staging_reclaim(&self) -> Result<Option<impl Sized + '_>, StorageError> {
+        Ok(Some(()))
+    }
+
     /// Begins an eager write transaction.
     fn begin_write(&self) -> Result<Self::RwTxn, StorageError>;
 

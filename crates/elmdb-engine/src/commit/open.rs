@@ -49,7 +49,10 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
             }
         };
 
-        if has_orphaned_staging && !read_only {
+        if has_orphaned_staging
+            && !read_only
+            && let Some(_lease) = store.try_staging_reclaim()?
+        {
             let _guard = writer_lock.lock_arc();
             let mut txn = store.begin_write()?;
             txn.mark_maintains()?;

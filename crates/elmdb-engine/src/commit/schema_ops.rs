@@ -360,6 +360,13 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
             return Ok(mr);
         }
 
+        if self.read_only {
+            return Err(StorageError::ReadOnly.into());
+        }
+        // Hold no writer lock between chunks. Only orphan reclamation on open
+        // needs to know that this builder is still alive.
+        let _lease = self.store.staging_lease()?;
+
         // The staging list has a single owner. Tree names can repeat after reclamation,
         // so pair the list with a monotonically increasing attempt in the same write.
         const OWNER: &[u8] = b"staging_attempt";
@@ -368,7 +375,9 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                 if read_generation(&*txn, &self.dbs, OWNER).ok() != Some(attempt) {
                     return;
                 }
-                let _ = txn.mark_maintains();
+                if txn.mark_maintains().is_err() {
+                    return;
+                }
                 let Ok(schema) = load_schema(&*txn, &self.dbs) else {
                     return;
                 };
@@ -381,8 +390,9 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                 let is_tracked_staging = staged.iter().any(|t| t == staging_name);
                 let is_live_index = schema.indexes.iter().any(|i| i.tree_name() == staging_name);
                 if is_tracked_staging {
-                    if !is_live_index {
-                        let _ = txn.drop_subdb(staging_name);
+                    if !is_live_index && txn.drop_subdb(staging_name).is_err() {
+                        // Keep the registration so a later open can retry.
+                        return;
                     }
                     staged.retain(|t| t != staging_name);
                     if write_staging_trees(&mut *txn, &self.dbs, &staged).is_ok() {

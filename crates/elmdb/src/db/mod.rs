@@ -54,6 +54,9 @@ mod txn;
 mod watches;
 
 #[cfg(test)]
+mod transaction_boundaries;
+
+#[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
 

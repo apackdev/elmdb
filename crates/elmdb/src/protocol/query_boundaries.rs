@@ -1,5 +1,5 @@
 //! Check the public wire path through compilation, execution and opaque cursor decoding.
-use elmdb::{
+use crate::{
     CanonicalValue, Database, ErrorCode, ExecBudgets, OpenOptions, QueryAnswerBody, QuerySpec, Schema, WireOp,
 };
 use serde_json::{Value, json};

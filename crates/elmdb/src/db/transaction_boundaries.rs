@@ -1,12 +1,10 @@
-use elmdb::{
+use crate::{
     ChangedPosition, CursorAdvanceSpec, CursorPassTarget, CursorPositionTarget, Database, Error, ErrorCode,
     ExecBudgets, OpenOptions, QuerySpec, Schema, TransactOptions, TypeMask, WireOp, u64_to_seq,
 };
+use elmdb_storage::locks::sync::{AtomicUsize, Ordering};
 use serde_json::json;
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::Arc;
 
 fn open(path: &std::path::Path, types: &[&str]) -> Database {
     let db = Database::open(path, OpenOptions::default()).unwrap();
@@ -94,7 +92,7 @@ fn rollback_does_not_recycle_revisions_and_invalid_keys_leave_the_pin_unchanged(
         CursorAdvanceSpec { position: CursorPositionTarget::ReadsFrom, pass: CursorPassTarget::None, version: 1 };
     db.transact_scoped(TransactOptions::default(), || {
         let mut escaped = None;
-        let abort: elmdb::Result<()> = db.transact_scoped(TransactOptions::default(), || {
+        let abort: crate::Result<()> = db.transact_scoped(TransactOptions::default(), || {
             escaped = Some(db.advance_cursor("name", None, &spec)?);
             Err(Error::new(ErrorCode::InvalidArgument, "rollback"))
         });
@@ -142,4 +140,45 @@ fn future_feed_bounds_and_commit_dependencies_survive_scope_changes() {
     for id in [1, 2] {
         assert!(db.tracked_watch_changed(id).unwrap());
     }
+}
+
+#[test]
+fn unlink_hook_resolves_both_endpoints_before_removing_the_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    let schema: Schema = serde_json::from_value(json!({
+        "types":{"A":{"fields":{}}},
+        "relations":{"connects":{"endpoints":[{"source":"A","target":"A"}]}}
+    }))
+    .unwrap();
+    db.set_schema(&schema).unwrap();
+    let endpoint = |id: &str| crate::EntityTarget::ExternalId(id.into());
+    insert(&db, "A", "left");
+    insert(&db, "A", "right");
+    db.execute_batch(&[WireOp::Link {
+        source: endpoint("left"),
+        target: endpoint("right"),
+        rel_kind: "connects".into(),
+        weight: None,
+        info: None,
+    }])
+    .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let marker = Arc::clone(&calls);
+    db.register_host_before_commit(
+        TypeMask::all(),
+        Arc::new(move |delta| {
+            for edge in &delta.edges {
+                assert_eq!(edge.op, "unlink");
+                assert_eq!(edge.source_id, "left");
+                assert_eq!(edge.target_id, "right");
+                marker.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(None)
+        }),
+    )
+    .unwrap();
+    db.execute_batch(&[WireOp::Destroy { target: endpoint("left") }, WireOp::Destroy { target: endpoint("right") }])
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }

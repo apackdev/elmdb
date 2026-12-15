@@ -32,6 +32,9 @@ mod reports;
 mod schema;
 
 #[cfg(test)]
+mod query_boundaries;
+
+#[cfg(test)]
 #[path = "tests.rs"]
 mod stack3_protocol_tests;
 

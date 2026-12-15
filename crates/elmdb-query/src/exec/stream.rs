@@ -324,16 +324,15 @@ impl StreamOp {
             }
             Self::ValueIndex { db, cursor, tmp, is_covering, order_col } => {
                 tmp.clear();
-                let n = if ctx.collect_ext_ids {
-                    cursor.next_keys_with_ext_ids(ctx.txn, *db, cap, *is_covering, tmp)?
-                } else {
-                    let mut ks = Vec::with_capacity(cap.min(BATCH_SIZE));
-                    let n = cursor.next_keys(ctx.txn, *db, cap, &mut ks)?;
-                    for ek in ks {
-                        tmp.push((ek, None));
-                    }
-                    n
-                };
+                let n = cursor.visit_budgeted(ctx.txn, *db, cap, ctx.cut_scan(), |ek, _, raw| {
+                    let ext = if ctx.collect_ext_ids {
+                        value::decode_ext_id_from_main_value(raw, *is_covering)?
+                    } else {
+                        None
+                    };
+                    tmp.push((ek, ext));
+                    Ok(())
+                })?;
                 if n == 0 {
                     return Ok(false);
                 }

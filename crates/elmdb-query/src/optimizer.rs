@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 /// collator stamp checks, and opened index `SubDbHandle`s for a single read-only `(scope, txnid,
 /// schema_epoch)` snapshot.
 pub(crate) struct SnapshotMetaCache {
+    pub(crate) cut_cache: value::CutCache,
     scope: LockScopeId,
     txnid: u64,
     schema_epoch: u64,
@@ -39,6 +40,7 @@ impl SnapshotMetaCache {
             txnid,
             schema_epoch,
             maint_seq,
+            cut_cache: Default::default(),
             ready: RwLock::new(FxHashMap::default()),
             order_stamps: RwLock::new(FxHashMap::default()),
             handles: RwLock::new(FxHashMap::default()),

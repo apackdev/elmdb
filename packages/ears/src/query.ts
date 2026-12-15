@@ -1212,7 +1212,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   orderById(dir: SortDirection = 'asc'): QueryBuilder<TResult> {
-    return this.#withOrderStep({ kind: 'orderSlice', by: 'id', dir });
+    return this.#withOrderStep({ kind: 'orderSlice', by: 'externalId', dir });
   }
 
   after(cursor: KeysetCursor): QueryBuilder<TResult> {

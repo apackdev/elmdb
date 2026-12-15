@@ -283,7 +283,7 @@ impl QueryEngine {
         let Some(scope) = scope else {
             return Ok(None);
         };
-        if !txn.is_read_only() {
+        if !txn.is_read_only() || txn.tracks_reads() {
             return Ok(None);
         }
         let txnid = txn.txnid();
@@ -444,7 +444,7 @@ impl QueryEngine {
             schema,
             dbs,
             collators: &self.collators,
-            csr_cache: scope.map(|_| &self.csr_cache),
+            csr_cache: scope.filter(|_| !txn.tracks_reads()).map(|_| &self.csr_cache),
             meta_cache: meta_ref,
             cached_strategy: strategy_opt.as_deref(),
             order_plan_consumed: false,
@@ -576,7 +576,7 @@ fn compute_next_cursor<R: KvRead>(ctx: &mut ExecCtx<'_, R>, root: &LogicalNode) 
         } => input.as_ref(),
         other => other,
     };
-    let LogicalNode::OrderSlice { order, limit: Some(lim), .. } = order_node else {
+    let LogicalNode::OrderSlice { input, order, limit: Some(lim), after } = order_node else {
         return Ok(None);
     };
     if *lim == 0 {
@@ -585,6 +585,25 @@ fn compute_next_cursor<R: KvRead>(ctx: &mut ExecCtx<'_, R>, root: &LogicalNode) 
     let Some((last_key, last_score)) = ctx.last_emitted_pair else {
         return Ok(None);
     };
+    // A key alone cannot locate an occurrence in a multiset. The opaque
+    // fingerprint includes the literal input in order, including repetitions.
+    let mut source = input.as_ref();
+    while let LogicalNode::Filter { input, .. }
+    | LogicalNode::Score { input, .. }
+    | LogicalNode::OrderSlice { input, .. } = source
+    {
+        source = input;
+    }
+    if let LogicalNode::Source(SourceSpec::LiteralKeys(keys)) = source {
+        let mut seen = FxHashSet::default();
+        if keys.iter().any(|&key| !seen.insert(key)) {
+            let prior = match after {
+                Some(Cursor::Offset(off)) => *off,
+                _ => 0,
+            };
+            return Ok(Some(Cursor::Offset(prior.saturating_add(*lim))));
+        }
+    }
     match order {
         OrderSpec::EntityKey(_) => Ok(Some(Cursor::EntityKey(last_key))),
         OrderSpec::Score(_) => Ok(last_score.is_finite().then_some(Cursor::Score { score: last_score, key: last_key })),

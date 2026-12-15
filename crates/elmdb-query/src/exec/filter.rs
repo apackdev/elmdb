@@ -825,6 +825,9 @@ pub(super) fn eval_predicate_field<'a, R: KvRead, T>(
     lazy_row: &mut LazyPackedRow<'a>,
     eval: impl FnOnce(Option<ValueView<'_>>) -> Result<T>,
 ) -> Result<Option<T>> {
+    let Some(field) = ctx.resolve_slot(key, field)? else {
+        return Ok(Some(eval(None)?));
+    };
     let mut m = FieldMask::empty();
     m.insert(field);
     ctx.recorder.record_point_entity(key, &m);
@@ -945,6 +948,10 @@ pub(super) fn eval_predicate_with_row<'a, R: KvRead>(
             .unwrap_or(false))
         }
         FilterExpr::Regex(field, pattern) => {
+            let Some(slot) = ctx.resolve_slot(key, *field)? else {
+                return Ok(false);
+            };
+            let field = &slot;
             let mut m = FieldMask::empty();
             m.insert(*field);
             ctx.recorder.record_point_entity(key, &m);

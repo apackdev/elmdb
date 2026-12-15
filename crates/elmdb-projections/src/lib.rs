@@ -26,6 +26,14 @@ pub use value::{
     truncate_utf8_prefix,
 };
 
+/// Per-pull limits for ordering truncated value keys. Each query may borrow
+/// the collision cache only for the immutable snapshot that owns it.
+pub struct CutScan<'a> {
+    pub cache: Option<&'a value::CutCache>,
+    pub max_heap_bytes: usize,
+    pub cancel: Option<&'a std::sync::atomic::AtomicBool>,
+}
+
 /// Cooperative query heap-budget and cancellation sink threaded through projection scans so
 /// `ExecBudgets::max_heap_bytes` (64 MiB default) and `cancel` cannot be bypassed before
 /// materializing intermediate posting vectors.

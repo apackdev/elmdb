@@ -8,16 +8,19 @@
 //!   - `ext_id` UTF-8 bytes when `include.is_empty() && store_ext_id == true`
 //!   - `()` (empty) when `include.is_empty() && store_ext_id == false`
 //!     (100% history-independent canonical representation: `derived == rebuild(primary)` byte-for-byte,
-//!     enabling O(log N) `count_in`, `rank`/`select` offset jumps, O(log N + page) keyset pagination,
-//!     0-row-read `ids()` even on `Null` / structured values, and 1-scan covering `rows()`!)
+//!     enabling O(log N) `count_in`, `rank`/`select` offset jumps, and O(log N + page) keyset
+//!     pagination for complete keys. A cold collision of G cut keys additionally needs G tuple
+//!     reads and O(G log G) comparisons. The snapshot retains one sorted group up to 4 MiB
+//!     for binary search on subsequent pages. Larger groups, tracked reads and write units
+//!     repeat this work within the query budget.)
 //! - `0x06 || sha256(canonical_tuple)(32B) || EntityKey(8B BE)` -> `()` (`UniqueHash`: written ONLY
 //!   when `unique && !has_null && is_cut` for O(1) uniqueness enforcement on `> 240 B` cut tuples,
 //!   backed by exact primary-row equality verification).
 
-use std::collections::VecDeque;
 use std::ops::Bound;
+use std::sync::Arc;
 
-use elmdb_engine::{EntityKey, FieldId, PackedRow, SystemDbs, read_packed_row, read_packed_row_projected};
+use elmdb_engine::{EntityKey, FieldId, PackedRow, SystemDbs, read_packed_row};
 use elmdb_storage::{KvCursor, KvRead, SubDbHandle};
 use elmdb_wire::{
     CanonicalValue, ElmdbError, ErrorCode, NUMERIC_INDEX_KEY_LEN, Result, compare_values_total,

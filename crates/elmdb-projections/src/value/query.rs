@@ -1,4 +1,5 @@
 use super::*;
+use crate::CutScan;
 
 // ---------------------------------------------------------------------------
 // Query read helpers (consumed by `elmdb-query`)
@@ -618,6 +619,64 @@ fn compare_tuple_prefix(a: &[CanonicalValue], b: &[CanonicalValue]) -> std::cmp:
     std::cmp::Ordering::Equal
 }
 
+/// Owned by exactly one immutable snapshot. Retain at most one ordered
+/// collision group, capped independently of the caller's query budget.
+#[derive(Default)]
+pub struct CutCache(elmdb_storage::locks::sync::RwLock<Option<Arc<CutGroup>>>);
+
+#[derive(Debug)]
+struct CutGroup {
+    db: SubDbHandle,
+    first: Vec<u8>,
+    end: Vec<u8>,
+    reverse: bool,
+    fields: Vec<FieldId>,
+    resume: Vec<u8>,
+    exhausted: bool,
+    rows: Vec<CutRow>,
+}
+
+#[derive(Debug)]
+struct CutRow {
+    key: EntityKey,
+    posting: Vec<u8>,
+    tuple: Vec<CanonicalValue>,
+}
+
+impl CutGroup {
+    fn payload(&self) -> &[u8] {
+        &self.first[1..self.first.len() - 8]
+    }
+}
+
+fn load_tie_fields<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    key: EntityKey,
+    fields: &[FieldId],
+    budget: &mut crate::ScanBudget<'_>,
+) -> Result<Vec<CanonicalValue>> {
+    use elmdb_engine::{PackedRowRef, decode_spilled_blob_value, row::blob_key};
+    let Some((mut row, _, spills)) = txn.get_with(dbs.entities, &key.to_ne_bytes(), |raw| {
+        PackedRowRef::parse(raw)?.decode_inline_and_plan_blobs(false, false, |fid| fields.contains(&fid))
+    })?
+    else {
+        return Err(ElmdbError::new(ErrorCode::Corrupted, "missing row in ordered index"));
+    };
+    budget.charge(fields.len().saturating_mul(std::mem::size_of::<CanonicalValue>()))?;
+    for value in row.fields.values() {
+        budget.charge(elmdb_wire::value::encoded_value_len_capped(value, usize::MAX).unwrap_or(usize::MAX))?;
+    }
+    for (fid, len) in spills {
+        budget.charge(len)?;
+        let value = txn
+            .get_with(dbs.blobs, &blob_key(key, fid), |raw| decode_spilled_blob_value(len, raw))?
+            .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "missing ordered field blob"))?;
+        row.fields.insert(fid, value);
+    }
+    Ok(fields.iter().map(|id| row.fields.remove(id).unwrap_or(CanonicalValue::Null)).collect())
+}
+
 /// Resumable, pull-based forward/reverse cursor over a `TAG_MAIN` byte range `[start_inc, end_exc)`.
 ///
 /// Streams 1-entry-per-entity `(EntityKey, payload, raw_value)` items directly from `TAG_MAIN` in
@@ -638,7 +697,7 @@ pub struct ValueIndexChunkCursor {
     pub(super) order_tie_ctx: Option<(SystemDbs, Vec<FieldId>)>,
     pub(super) cut_cursor_filter: Option<CutCursorFilter>,
     pub(super) skip_remaining: usize,
-    pub(super) buffered: VecDeque<(EntityKey, Vec<u8>, Vec<u8>)>,
+    buffered: Option<(Arc<CutGroup>, usize)>,
 }
 
 impl ValueIndexChunkCursor {
@@ -656,7 +715,7 @@ impl ValueIndexChunkCursor {
             order_tie_ctx: None,
             cut_cursor_filter: None,
             skip_remaining: 0,
-            buffered: VecDeque::new(),
+            buffered: None,
         }
     }
 
@@ -677,7 +736,7 @@ impl ValueIndexChunkCursor {
     }
 
     pub fn is_done(&self) -> bool {
-        self.done && self.buffered.is_empty()
+        self.done && self.buffered.is_none()
     }
 
     /// Returns `(EntityKey, encoded_payload)` for the most recently yielded `TAG_MAIN` entry, if any.
@@ -750,35 +809,52 @@ impl ValueIndexChunkCursor {
 
     /// Streams up to `demand` matching `(EntityKey, borrowed_payload, borrowed_value)` entries
     /// directly from B-tree leaf pages with zero `Vec<u8>` allocations per non-cut row.
-    pub fn visit_entries<R: KvRead, F>(
+    pub fn visit_entries<R: KvRead, F>(&mut self, txn: &R, db: SubDbHandle, demand: usize, on_entry: F) -> Result<usize>
+    where
+        F: FnMut(EntityKey, &[u8], &[u8]) -> Result<()>,
+    {
+        self.visit_budgeted(
+            txn,
+            db,
+            demand,
+            CutScan { cache: None, max_heap_bytes: usize::MAX, cancel: None },
+            on_entry,
+        )
+    }
+
+    pub fn visit_budgeted<R: KvRead, F>(
         &mut self,
         txn: &R,
         db: SubDbHandle,
         demand: usize,
+        scan: CutScan<'_>,
         mut on_entry: F,
     ) -> Result<usize>
     where
         F: FnMut(EntityKey, &[u8], &[u8]) -> Result<()>,
     {
-        if demand == 0 {
-            return Ok(0);
-        }
         let mut emitted = 0usize;
-        while emitted < demand {
-            let Some((ek, payload, v)) = self.buffered.pop_front() else {
-                break;
-            };
-            on_entry(ek, &payload, &v)?;
-            self.last_yielded = Some((ek, payload));
-            emitted += 1;
-        }
-        if emitted == demand || self.done {
-            return Ok(emitted);
-        }
-
         let tie_arity = self.order_tie_ctx.as_ref().map(|(_, fids)| fids.len());
 
-        while !self.done && emitted < demand {
+        while emitted < demand {
+            if let Some((group, mut pos)) = self.buffered.take() {
+                let skip = self.skip_remaining.min(group.rows.len() - pos);
+                self.skip_remaining -= skip;
+                pos += skip;
+                let end = group.rows.len().min(pos.saturating_add(demand - emitted));
+                for row in &group.rows[pos..end] {
+                    on_entry(row.key, group.payload(), &row.posting)?;
+                    self.last_yielded = Some((row.key, group.payload().to_vec()));
+                    emitted += 1;
+                }
+                if end < group.rows.len() {
+                    self.buffered = Some((group, end));
+                }
+                continue;
+            }
+            if self.done {
+                break;
+            }
             let mut hit_cut: Option<(Vec<u8>, Vec<u8>)> = None;
             let mut next_resume: Option<Vec<u8>> = None;
             let stop = {
@@ -847,94 +923,106 @@ impl ValueIndexChunkCursor {
             }
 
             if let Some((first_k, first_v)) = hit_cut {
-                let (dbs, tie_fields) = self.order_tie_ctx.clone().expect("tie_arity was Some");
-                let (first_p, first_ek) = decode_main_entry_key(&first_k)?;
-                let cut_payload = first_p.to_vec();
-                let mut raw_group: Vec<(Vec<u8>, Vec<u8>)> = vec![(first_k, first_v)];
-                let (g_start_b, g_end_b) = if !self.reverse {
-                    (Bound::Excluded(raw_group[0].0.as_slice()), Bound::Excluded(self.end_exc.as_slice()))
-                } else {
-                    (Bound::Included(self.start_inc.as_slice()), Bound::Excluded(raw_group[0].0.as_slice()))
-                };
-                let mut extra_siblings: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-                let group_broke = txn.scan_with(db, g_start_b, g_end_b, self.reverse, |nk, nv| -> Result<_> {
-                    let (np, _) = decode_main_entry_key(nk)?;
-                    if np != cut_payload.as_slice() {
-                        return Ok(std::ops::ControlFlow::Break(()));
-                    }
-                    extra_siblings.push((nk.to_vec(), nv.to_vec()));
-                    Ok(std::ops::ControlFlow::Continue(()))
-                })?;
-                raw_group.extend(extra_siblings);
-                self.started = true;
-                self.resume_key.clear();
-                self.resume_key.extend_from_slice(&raw_group.last().expect("non-empty").0);
-                if group_broke.is_none() {
-                    self.done = true;
-                }
-
-                let matches_cut_filter =
-                    self.cut_cursor_filter.as_ref().is_some_and(|cf| cf.cut_payload == cut_payload);
-
-                if raw_group.len() == 1 && !matches_cut_filter {
-                    let (_, v_vec) = raw_group.pop().expect("len 1");
-                    if self.skip_remaining > 0 {
-                        self.skip_remaining -= 1;
-                    } else {
-                        on_entry(first_ek, &cut_payload, &v_vec)?;
-                        self.last_yielded = Some((first_ek, cut_payload));
-                        emitted += 1;
-                    }
-                    continue;
-                }
-
-                struct TieEntry {
-                    ek: EntityKey,
-                    val_bytes: Vec<u8>,
-                    tuple: Vec<CanonicalValue>,
-                }
-                let mut group = Vec::with_capacity(raw_group.len());
-                for (rk, rv) in raw_group {
-                    let (_, ek) = decode_main_entry_key(&rk)?;
-                    let partial = read_packed_row_projected(txn, &dbs, ek, |fid| tie_fields.contains(&fid))?;
-                    let tuple: Vec<CanonicalValue> = tie_fields
-                        .iter()
-                        .map(|fid| {
-                            partial.as_ref().and_then(|r| r.fields.get(fid).cloned()).unwrap_or(CanonicalValue::Null)
+                let (dbs, fields) = self.order_tie_ctx.as_ref().expect("ordered scan");
+                let (payload, first_key) = decode_main_entry_key(&first_k)?;
+                let end = if self.reverse { &self.start_inc } else { &self.end_exc };
+                let cached = scan.cache.and_then(|cache| {
+                    cache
+                        .0
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .filter(|g| {
+                            g.db == db
+                                && g.reverse == self.reverse
+                                && g.first == first_k
+                                && g.end == *end
+                                && g.fields == *fields
                         })
-                        .collect();
-                    if matches_cut_filter {
-                        let cf = self.cut_cursor_filter.as_ref().expect("checked");
-                        let ord = compare_tuple_prefix(&tuple, &cf.cursor_tuple).then_with(|| ek.cmp(&cf.after_key));
-                        let keep = if self.reverse {
-                            ord == std::cmp::Ordering::Less
-                        } else {
-                            ord == std::cmp::Ordering::Greater
-                        };
-                        if !keep {
-                            continue;
-                        }
-                    }
-                    group.push(TieEntry { ek, val_bytes: rv, tuple });
-                }
-
-                let rev = self.reverse;
-                group.sort_by(|a, b| {
-                    let ord = compare_tuple_prefix(&a.tuple, &b.tuple).then_with(|| a.ek.cmp(&b.ek));
-                    if rev { ord.reverse() } else { ord }
+                        .cloned()
                 });
-
-                for item in group {
-                    if self.skip_remaining > 0 {
-                        self.skip_remaining -= 1;
-                    } else if emitted < demand {
-                        on_entry(item.ek, &cut_payload, &item.val_bytes)?;
-                        self.last_yielded = Some((item.ek, cut_payload.clone()));
-                        emitted += 1;
+                let group = if let Some(group) = cached {
+                    group
+                } else {
+                    let mut bytes = 0;
+                    let mut budget = crate::ScanBudget::new(&mut bytes, scan.max_heap_bytes, scan.cancel);
+                    let (lower, upper) = if self.reverse {
+                        (Bound::Included(end.as_slice()), Bound::Excluded(first_k.as_slice()))
                     } else {
-                        self.buffered.push_back((item.ek, cut_payload.clone(), item.val_bytes));
+                        (Bound::Excluded(first_k.as_slice()), Bound::Excluded(end.as_slice()))
+                    };
+                    let mut resume = first_k.clone();
+                    let mut rows = Vec::new();
+                    // Reserve for geometric capacity as well as the actual posting bytes.
+                    let slot = 2 * std::mem::size_of::<CutRow>();
+                    budget.charge(slot + first_v.len() + 2 * first_k.len() + end.len())?;
+                    rows.push(CutRow { key: first_key, posting: first_v, tuple: Vec::new() });
+                    let stop = txn.scan_with(db, lower, upper, self.reverse, |k, v| -> Result<_> {
+                        let (other, key) = decode_main_entry_key(k)?;
+                        if other != payload {
+                            return Ok(std::ops::ControlFlow::Break(()));
+                        }
+                        budget.charge(slot + v.len())?;
+                        resume.clear();
+                        resume.extend_from_slice(k);
+                        rows.push(CutRow { key, posting: v.to_vec(), tuple: Vec::new() });
+                        Ok(std::ops::ControlFlow::Continue(()))
+                    })?;
+                    // A unique prefix needs no primary fetch unless it contains
+                    // the cursor boundary. Never cache an unresolved tuple.
+                    if rows.len() == 1 && self.cut_cursor_filter.as_ref().is_none_or(|f| f.cut_payload != payload) {
+                        self.started = true;
+                        self.resume_key = resume;
+                        self.done = stop.is_none();
+                        if self.skip_remaining > 0 {
+                            self.skip_remaining -= 1;
+                        } else {
+                            on_entry(first_key, payload, &rows[0].posting)?;
+                            self.last_yielded = Some((first_key, payload.to_vec()));
+                            emitted += 1;
+                        }
+                        continue;
                     }
+                    for row in &mut rows {
+                        budget.check_cancel()?;
+                        row.tuple = load_tie_fields(txn, dbs, row.key, fields, &mut budget)?;
+                    }
+                    rows.sort_unstable_by(|a, b| {
+                        let cmp = compare_tuple_prefix(&a.tuple, &b.tuple).then_with(|| a.key.cmp(&b.key));
+                        if self.reverse { cmp.reverse() } else { cmp }
+                    });
+                    budget.check_cancel()?;
+                    let group = Arc::new(CutGroup {
+                        db,
+                        reverse: self.reverse,
+                        first: first_k,
+                        end: end.clone(),
+                        fields: fields.clone(),
+                        resume,
+                        exhausted: stop.is_none(),
+                        rows,
+                    });
+                    if bytes <= 4 * 1024 * 1024
+                        && let Some(cache) = scan.cache
+                    {
+                        *cache.0.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&group));
+                    }
+                    group
+                };
+                self.started = true;
+                self.resume_key.clone_from(&group.resume);
+                self.done = group.exhausted;
+                let mut pos = 0;
+                if let Some(cf) = &self.cut_cursor_filter
+                    && cf.cut_payload == group.payload()
+                {
+                    pos = group.rows.partition_point(|row| {
+                        let ord =
+                            compare_tuple_prefix(&row.tuple, &cf.cursor_tuple).then_with(|| row.key.cmp(&cf.after_key));
+                        if self.reverse { !ord.is_lt() } else { !ord.is_gt() }
+                    });
                 }
+                self.buffered = Some((group, pos));
             } else {
                 self.started = true;
                 if matches!(stop, elmdb_storage::BoundedScanStop::Exhausted(_)) {

@@ -350,6 +350,6 @@ pub(super) fn decode_optional_ext_id(v: &[u8]) -> Result<Option<String>> {
     Ok(Some(s.to_owned()))
 }
 
-pub(super) fn decode_ext_id_from_main_value(v: &[u8], is_covering: bool) -> Result<Option<String>> {
+pub fn decode_ext_id_from_main_value(v: &[u8], is_covering: bool) -> Result<Option<String>> {
     if is_covering { Ok(Some(decode_covering_ext_id(v)?)) } else { decode_optional_ext_id(v) }
 }

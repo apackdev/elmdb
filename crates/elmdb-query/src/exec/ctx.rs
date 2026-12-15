@@ -51,6 +51,14 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
     }
 
     #[inline]
+    pub(super) fn cut_scan(&self) -> elmdb_projections::CutScan<'a> {
+        elmdb_projections::CutScan {
+            cache: self.meta_cache.map(|m| &m.cut_cache),
+            max_heap_bytes: self.remaining_heap(),
+            cancel: self.budgets.cancel,
+        }
+    }
+
     pub(super) fn remaining_heap(&self) -> usize {
         self.budgets.max_heap_bytes.saturating_sub(self.heap_used)
     }
@@ -202,6 +210,17 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
         Ok(Some((type_id, trashed)))
     }
 
+    pub(super) fn resolve_slot(&mut self, key: EntityKey, binding: FieldId) -> Result<Option<FieldId>> {
+        if !self.schema.is_query_binding(binding) {
+            return Ok(Some(binding));
+        }
+        self.recorder.record_point_entity_all_fields(key);
+        let Some((ty, _)) = self.read_header_meta(key)? else {
+            return Ok(None);
+        };
+        Ok(self.schema.physical_field(ty, binding))
+    }
+
     /// Reads a single declared `FieldId` zero-copy from `row_cache`, `raw_row_cache`, or `PackedRowRef`,
     /// invoking `eval` with a borrowed `ValueView` (zero heap allocation for uncompressed inline scalars).
     pub(super) fn with_field_view<T>(
@@ -210,6 +229,9 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
         field: FieldId,
         eval: impl FnOnce(Option<ValueView<'_>>) -> Result<T>,
     ) -> Result<Option<T>> {
+        let Some(field) = self.resolve_slot(key, field)? else {
+            return Ok(Some(eval(None)?));
+        };
         if let Some(cached) = self.row_cache.get(&key) {
             return Ok(Some(eval(cached.fields.get(&field).map(ValueView::Canon))?));
         }
@@ -310,6 +332,21 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
     /// Reads ONLY a single declared `FieldId` via O(log F) `FieldDir` binary search without
     /// decoding sibling fields, `ExtraFields`, or unrelated blobs!
     pub(super) fn read_field(&mut self, key: EntityKey, field: FieldId) -> Result<Option<Option<CanonicalValue>>> {
+        if field == FieldId::EXTERNAL_ID {
+            let id = if let Some(row) = self.row_cache.get(&key) {
+                Some(row.header.ext_id.clone())
+            } else if let Some(raw) = self.raw_row_cache.get(&key) {
+                Some(decode_row_header_ref(raw)?.0.ext_id.to_owned())
+            } else {
+                self.txn.get_with(self.dbs.entities, &key.to_ne_bytes(), |raw| -> Result<String> {
+                    Ok(decode_row_header_ref(raw)?.0.ext_id.to_owned())
+                })?
+            };
+            return Ok(id.map(|s| Some(CanonicalValue::String(s))));
+        }
+        let Some(field) = self.resolve_slot(key, field)? else {
+            return Ok(Some(None));
+        };
         if let Some(cached) = self.row_cache.get(&key) {
             return Ok(Some(cached.fields.get(&field).cloned()));
         }

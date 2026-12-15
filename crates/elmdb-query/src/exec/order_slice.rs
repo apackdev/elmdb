@@ -621,7 +621,10 @@ pub(super) fn eval_order_slice<R: KvRead>(
                     ctx.check_cancel()?;
                     chunk.clear();
                     let want = (cap - keys.len()).min(BATCH_SIZE);
-                    let n = cur.next_keys_with_ext_ids(ctx.txn, db, want, is_covering, &mut chunk)?;
+                    let n = cur.visit_budgeted(ctx.txn, db, want, ctx.cut_scan(), |ek, _, raw| {
+                        chunk.push((ek, value::decode_ext_id_from_main_value(raw, is_covering)?));
+                        Ok(())
+                    })?;
                     if n == 0 {
                         break;
                     }

@@ -459,7 +459,7 @@ pub(super) fn try_covering_rows<R: KvRead>(
         missing_headers.clear();
         deferred_fetches.clear();
         let want = (cap - rows.len()).min(BATCH_SIZE);
-        let n = cur.visit_entries(ctx.txn, db, want, |ek, payload, raw_val| -> Result<()> {
+        let n = cur.visit_budgeted(ctx.txn, db, want, ctx.cut_scan(), |ek, payload, raw_val| -> Result<()> {
             if record_all_fields {
                 ctx.recorder.record_point_entity_all_fields(ek);
             } else if let Some(fm) = fields {

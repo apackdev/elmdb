@@ -111,6 +111,7 @@ where
                 let mut order_field_kind: Option<&FieldKind> = None;
                 let order = match by.as_str() {
                     "id" | "entityKey" => OrderSpec::EntityKey(odir),
+                    "externalId" => OrderSpec::Field { field: FieldId::EXTERNAL_ID, dir: odir, locale: None },
                     "score" => OrderSpec::Score(odir),
                     "field" => {
                         let fname = field.as_deref().ok_or_else(|| {
@@ -162,6 +163,9 @@ where
                             }
                             Some(Cursor::Score { score, key })
                         }
+                        OrderSpec::Field { field: FieldId::EXTERNAL_ID, .. } => {
+                            Some(Cursor::Field { value: CanonicalValue::String(aid.clone()), key })
+                        }
                         OrderSpec::Field { .. } => {
                             let val = match after_value.as_ref() {
                                 Some(v) => {
@@ -194,9 +198,15 @@ where
                 let rks = resolve_rel_kinds(schema, rel_kinds)?;
                 let mut resolved_seeds = Vec::with_capacity(seeds.len());
                 for (id, w) in seeds {
-                    if let Some(k) = resolve_ext_id(id)? {
-                        resolved_seeds.push((k, *w));
+                    if !w.is_finite() || *w < 0.0 {
+                        return Err(ElmdbError::new(
+                            ErrorCode::InvalidArgument,
+                            "PPR weights must be finite and nonnegative",
+                        ));
                     }
+                    // Zero is never allocated. Preserve the distinction between a global
+                    // walk and a personalized walk with no support inside this graph.
+                    resolved_seeds.push((resolve_ext_id(id)?.unwrap_or(EntityKey(0)), *w));
                 }
                 node = LogicalNode::GraphAnalyze {
                     input: Box::new(node),

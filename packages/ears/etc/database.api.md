@@ -928,7 +928,6 @@ export interface RawStoredCursor {
     pass?: number;
     // (undocumented)
     position: ChangedPosition;
-    // (undocumented)
     rev: number;
     // (undocumented)
     version: number;

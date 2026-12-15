@@ -326,7 +326,7 @@ impl Database {
                         &plan,
                         out.result,
                         explain,
-                        out.next_cursor.as_ref(),
+                        crate::protocol::budgeted_cursor(out.next_cursor.as_ref(), out.remaining_heap_bytes)?,
                         |ek| Ok(prefetched.resolve(ek)),
                     )?;
                     let h = ans.watch_hash_128();
@@ -401,7 +401,7 @@ impl Database {
                         &plan,
                         out.result,
                         explain,
-                        out.next_cursor.as_ref(),
+                        crate::protocol::budgeted_cursor(out.next_cursor.as_ref(), out.remaining_heap_bytes)?,
                         |ek| Ok(prefetched.resolve(ek)),
                     )?;
                     let h = ans.watch_hash_128();

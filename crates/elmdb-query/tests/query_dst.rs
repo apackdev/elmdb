@@ -953,8 +953,7 @@ fn terminals_count_pushdown_shewchuk_sum_icu_order_and_cursor_pagination() {
     assert_eq!(fp_out.explain.rows_scanned, 8);
     assert!(fp_rows.iter().all(|r| r.fields.len() == 1 && r.fields.contains_key(&ids.tag)));
 
-    // Indexed + projected path bypasses `row_cache` (direct `read_packed_row_projected`) and must
-    // still increment `explain.rows_scanned` once per materialized row (kills `+= 1` -> `*= 1`).
+    // The indexed projection must count each materialized row in `explain.rows_scanned`.
     let idx_proj = LogicalPlan::new(LogicalNode::Terminal {
         input: Box::new(LogicalNode::Filter {
             input: Box::new(src()),

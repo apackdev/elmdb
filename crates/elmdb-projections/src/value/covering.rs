@@ -231,7 +231,7 @@ pub fn decode_covering_ext_id(v: &[u8]) -> Result<String> {
 
 /// Decodes and validates a full `TAG_MAIN` covering `INCLUDE` value.
 pub fn decode_covering_value(v: &[u8], expected_include_len: usize) -> Result<DecodedCoveringValue> {
-    decode_covering_value_inner(v, expected_include_len, None)
+    decode_covering_value_inner(v, expected_include_len, None, &mut crate::ScanBudget::unbounded())
 }
 
 /// Decodes only the slots marked `true` in `wanted_slots` from a `TAG_MAIN` covering `INCLUDE`
@@ -245,13 +245,22 @@ pub fn decode_covering_value_projected(
     if wanted_slots.len() != expected_include_len {
         return Err(ElmdbError::new(ErrorCode::InvalidArgument, "wanted_slots length mismatch"));
     }
-    decode_covering_value_inner(v, expected_include_len, Some(wanted_slots))
+    decode_covering_value_budgeted(v, wanted_slots, &mut crate::ScanBudget::unbounded())
+}
+
+pub fn decode_covering_value_budgeted(
+    v: &[u8],
+    wanted_slots: &[bool],
+    budget: &mut crate::ScanBudget<'_>,
+) -> Result<DecodedCoveringValue> {
+    decode_covering_value_inner(v, wanted_slots.len(), Some(wanted_slots), budget)
 }
 
 pub(super) fn decode_covering_value_inner(
     v: &[u8],
     expected_include_len: usize,
     wanted_slots: Option<&[bool]>,
+    budget: &mut crate::ScanBudget<'_>,
 ) -> Result<DecodedCoveringValue> {
     if v.len() < 5 {
         return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated covering value header"));
@@ -291,8 +300,13 @@ pub(super) fn decode_covering_value_inner(
             COV_FIELD_ABSENT => fields.push(CoveringFieldValue::Absent),
             COV_FIELD_INLINE => {
                 if want {
-                    let (val, consumed) = elmdb_wire::decode_value(&v[pos..])
-                        .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "corrupt inline covering field value"))?;
+                    let (val, consumed) = elmdb_wire::decode_value_budgeted(&v[pos..], budget).map_err(|err| {
+                        if err.code == ErrorCode::InvalidWireFrame {
+                            ElmdbError::new(ErrorCode::Corrupted, "corrupt inline covering field value")
+                        } else {
+                            err
+                        }
+                    })?;
                     pos += consumed;
                     fields.push(CoveringFieldValue::Inline(val));
                 } else {
@@ -321,6 +335,7 @@ pub(super) fn decode_covering_value_inner(
                     .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid utf8 in covering preview"))?;
                 pos += plen;
                 if want {
+                    budget.charge(s.len())?;
                     fields.push(CoveringFieldValue::DeferredWithPreview(s.to_owned()));
                 } else {
                     fields.push(CoveringFieldValue::Absent);

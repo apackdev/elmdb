@@ -10,6 +10,7 @@ pub(super) fn validate_cursor_matches_order(order: &OrderSpec, after: Option<&Cu
             | (OrderSpec::EntityKey(_), Cursor::EntityKey(_))
             | (OrderSpec::Score(_), Cursor::Score { .. })
             | (OrderSpec::Field { .. }, Cursor::Field { .. })
+            | (OrderSpec::ExternalId(_), Cursor::Field { value: CanonicalValue::String(_), .. })
     );
     if !ok {
         return Err(ElmdbError::new(ErrorCode::InvalidArgument, "pagination cursor variant does not match OrderSpec"));
@@ -100,6 +101,7 @@ impl Ord for TopKFieldEntry {
 /// encodes keyset cursor bytes once, verifies ICU collator stamps and aux-partition spillover,
 /// and drives both physical execution and `explain.order_pushdown` from one single source of truth.
 pub(super) enum BoundOrderPlan<'a> {
+    ExternalIdOrder(ExternalIdScan),
     TypeKeyOrder {
         type_id: TypeId,
         include_trashed: bool,
@@ -165,6 +167,7 @@ impl BoundOrderPlan<'_> {
                 Some(idx.name.clone())
             }
             Self::CompoundValueOrder { matched, .. } => Some(matched.index_name.clone()),
+            Self::ExternalIdOrder(_) => Some("ext_id".into()),
             Self::TypeKeyOrder { .. }
             | Self::TypesKeyOrder { .. }
             | Self::ScoreLimit { .. }
@@ -208,6 +211,59 @@ pub(super) fn bind_order_plan<'a, R: KvRead>(
     };
 
     match chosen {
+        OrderPlan::ExternalIdOrder => {
+            let (LogicalNode::Source(source), OrderSpec::ExternalId(dir)) = (input, order) else {
+                return Ok(fallback);
+            };
+            let mut types = elmdb_engine::TypeMask::empty();
+            let include_trashed = match source {
+                SourceSpec::Type { type_id, include_trashed } => {
+                    // The global ID map has to examine about total / matching
+                    // entries per visible row. For a sparse type, a type scan
+                    // and local sort can be cheaper. Bind with live counts,
+                    // since cached plans outlive changes to the distribution.
+                    if ctx.schema.types.len() > 1
+                        && let Some(matching) = count_type_keys(ctx.txn, &ctx.dbs, *type_id, *include_trashed)?
+                    {
+                        let total = ctx.txn.entries(ctx.dbs.ext_id)?;
+                        let wanted = offset.saturating_add(cap as u64).min(matching);
+                        let sort_factor = 1 + wanted.max(1).ilog2() as u128;
+                        let sort_work = u128::from(matching).saturating_mul(sort_factor);
+                        if matching == 0
+                            || u128::from(total) * u128::from(wanted) > sort_work.saturating_mul(u128::from(matching))
+                        {
+                            return Ok(fallback);
+                        }
+                    }
+                    types.insert(*type_id);
+                    *include_trashed
+                }
+                SourceSpec::Types { type_ids, include_trashed } => {
+                    for &tid in type_ids {
+                        types.insert(tid);
+                    }
+                    *include_trashed
+                }
+                SourceSpec::AllEntities { include_trashed } => {
+                    types = elmdb_engine::TypeMask::all();
+                    *include_trashed
+                }
+                SourceSpec::LiteralKeys(_) => return Ok(fallback),
+            };
+            let boundary = match field_keyset {
+                Some((CanonicalValue::String(id), _)) => Some(id),
+                None => None,
+                _ => return Ok(fallback),
+            };
+            Ok(BoundOrderPlan::ExternalIdOrder(ExternalIdScan {
+                types,
+                include_trashed,
+                boundary,
+                reverse: *dir == OrderDir::Desc,
+                skip: offset,
+                done: false,
+            }))
+        }
         OrderPlan::TypeKeyOrder => {
             if let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed }) = input
                 && let OrderSpec::EntityKey(dir) = order
@@ -482,6 +538,37 @@ pub(super) fn literal_input(mut input: &LogicalNode) -> Option<&[EntityKey]> {
     }
 }
 
+/// Shared key extraction for the heap and full-sort paths. An external ID
+/// is immutable header data, so it has no declared-field dependency.
+struct ValueOrder {
+    field: Option<FieldId>,
+    mask: FieldMask,
+    collator: Option<Arc<order::CachedCollator>>,
+}
+
+impl ValueOrder {
+    fn new(order: &OrderSpec, collators: &CollatorCache) -> Result<Self> {
+        let mut mask = FieldMask::empty();
+        let (field, collator) = match order {
+            OrderSpec::Field { field, locale, .. } => {
+                mask.insert(*field);
+                (Some(*field), locale.as_deref().map(|loc| collators.get_or_build(loc)).transpose()?)
+            }
+            OrderSpec::ExternalId(_) => (None, None),
+            _ => unreachable!("expected a value order"),
+        };
+        Ok(Self { field, mask, collator })
+    }
+
+    fn read<R: KvRead>(&self, ctx: &mut ExecCtx<'_, R>, key: EntityKey) -> Result<CanonicalValue> {
+        ctx.recorder.record_point_entity(key, &self.mask);
+        match self.field {
+            Some(field) => Ok(ctx.read_field(key, field)?.flatten().unwrap_or(CanonicalValue::Null)),
+            None => Ok(CanonicalValue::String(ctx.read_external_id(key)?)),
+        }
+    }
+}
+
 #[derive(Default)]
 struct BoundaryTies {
     key: Option<EntityKey>,
@@ -544,6 +631,19 @@ pub(super) fn eval_order_slice<R: KvRead>(
     }
 
     let (score_hint, use_top_k_heap) = match bound {
+        BoundOrderPlan::ExternalIdOrder(scan) => {
+            if let Some(ids) = scan.types.specific_ids() {
+                if ids.is_empty() {
+                    return Ok(StreamOp::empty());
+                }
+                for tid in ids {
+                    ctx.recorder.record_type_scan(tid);
+                }
+            } else {
+                ctx.recorder.record_all_entities();
+            }
+            return Ok(StreamOp::ExternalId(scan).with_limit(limit));
+        }
         BoundOrderPlan::TypeKeyOrder { type_id, include_trashed, after_key, reverse, offset } => {
             if offset > 0 {
                 ctx.check_cancel()?;
@@ -677,10 +777,16 @@ pub(super) fn eval_order_slice<R: KvRead>(
                     ctx.check_cancel()?;
                     chunk.clear();
                     let want = (cap - keys.len()).min(BATCH_SIZE);
-                    let n = cur.visit_budgeted(ctx.txn, db, want, ctx.cut_scan(), |ek, _, raw| {
-                        chunk.push((ek, value::decode_ext_id_from_main_value(raw, is_covering)?));
-                        Ok(())
-                    })?;
+                    let n = cur.visit_budgeted(
+                        ctx.txn,
+                        db,
+                        want,
+                        ctx.budgets.cut_scan(&mut ctx.heap_used, ctx.meta_cache),
+                        |ek, _, raw, _| {
+                            chunk.push((ek, value::decode_ext_id_from_main_value(raw, is_covering)?));
+                            Ok(())
+                        },
+                    )?;
                     if n == 0 {
                         break;
                     }
@@ -693,7 +799,7 @@ pub(super) fn eval_order_slice<R: KvRead>(
                 if let Some((last_ek, payload)) = cur.last_entry()
                     && let Some(val) = value::decode_compound_column_for_cursor(payload, 0, hint)?
                 {
-                    ctx.last_cursor_field_value = Some((last_ek, field, val));
+                    ctx.retain_boundary(last_ek, field, std::borrow::Cow::Owned(val))?;
                 }
                 ctx.charge_heap(keys.len().saturating_mul(16))?;
                 if keys.len() == cap
@@ -940,22 +1046,17 @@ pub(super) fn eval_order_slice<R: KvRead>(
                 ctx.last_page_ordinal = ties.ordinal(&out);
                 return Ok(StreamOp::from_vec(out));
             }
-            OrderSpec::Field { field, dir, locale } => {
+            OrderSpec::Field { dir, .. } | OrderSpec::ExternalId(dir) => {
                 let desc = *dir == OrderDir::Desc;
-                let coll = match locale {
-                    Some(loc) => Some(ctx.collators.get_or_build(loc)?),
-                    None => None,
-                };
-                let mut fmask = FieldMask::empty();
-                fmask.insert(*field);
+                let source = ValueOrder::new(order, ctx.collators)?;
+                let coll = &source.collator;
                 let mut heap: BinaryHeap<TopKFieldEntry> = BinaryHeap::with_capacity(cap.min(256) + 1);
                 while stream.next_batch(ctx, BATCH_SIZE as u16, &mut batch)? {
                     for i in 0..batch.len as usize {
                         ctx.check_cancel()?;
                         let ek = batch.keys[i];
                         let sc = batch.scores[i];
-                        ctx.recorder.record_point_entity(ek, &fmask);
-                        let val = ctx.read_field(ek, *field)?.flatten().unwrap_or(CanonicalValue::Null);
+                        let val = source.read(ctx, ek)?;
                         if let Some(Cursor::Field { value: cv, key: ck }) = after {
                             let ord = compare_with_collator(&val, cv, coll.as_deref());
                             let ord = if desc { ord.reverse() } else { ord };
@@ -987,7 +1088,15 @@ pub(super) fn eval_order_slice<R: KvRead>(
                         }
                     }
                 }
-                let out: Vec<(EntityKey, f64)> = heap.into_sorted_vec().into_iter().map(|e| (e.key, e.score)).collect();
+                let mut sorted = heap.into_sorted_vec();
+                if let (Some(field), Some(last)) = (source.field, sorted.last_mut()) {
+                    // The heap already paid for this payload. Move it to the
+                    // continuation so a page never fetches its boundary twice.
+                    let value = std::mem::replace(&mut last.val, CanonicalValue::Null);
+                    ctx.heap_used -= value_payload_bytes(&value);
+                    ctx.retain_boundary(last.key, field, std::borrow::Cow::Owned(value))?;
+                }
+                let out: Vec<_> = sorted.into_iter().map(|e| (e.key, e.score)).collect();
                 ctx.last_page_ordinal = ties.ordinal(&out);
                 return Ok(StreamOp::from_vec(out));
             }
@@ -1027,18 +1136,13 @@ pub(super) fn eval_order_slice<R: KvRead>(
                 });
             }
         }
-        OrderSpec::Field { field, dir, locale } => {
-            let coll = match locale {
-                Some(loc) => Some(ctx.collators.get_or_build(loc)?),
-                None => None,
-            };
-            let mut fmask = FieldMask::empty();
-            fmask.insert(*field);
+        OrderSpec::Field { dir, .. } | OrderSpec::ExternalId(dir) => {
+            let source = ValueOrder::new(order, ctx.collators)?;
+            let coll = &source.collator;
             let mut keyed: Vec<(EntityKey, f64, CanonicalValue)> = Vec::with_capacity(pairs.len());
             for (ek, sc) in pairs {
                 ctx.check_cancel()?;
-                ctx.recorder.record_point_entity(ek, &fmask);
-                let val = ctx.read_field(ek, *field)?.flatten().unwrap_or(CanonicalValue::Null);
+                let val = source.read(ctx, ek)?;
                 ctx.charge_heap(24 + estimate_value_bytes(&val))?;
                 keyed.push((ek, sc, val));
             }

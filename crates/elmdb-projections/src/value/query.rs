@@ -624,8 +624,11 @@ fn compare_tuple_prefix(a: &[CanonicalValue], b: &[CanonicalValue]) -> std::cmp:
 #[derive(Default)]
 pub struct CutCache(elmdb_storage::locks::sync::RwLock<Option<Arc<CutGroup>>>);
 
+const MAX_CACHED_GROUP_BYTES: usize = 4 * 1024 * 1024;
+
 #[derive(Debug)]
 struct CutGroup {
+    bytes: usize,
     db: SubDbHandle,
     first: Vec<u8>,
     end: Vec<u8>,
@@ -656,21 +659,25 @@ fn load_tie_fields<R: KvRead>(
     fields: &[FieldId],
     budget: &mut crate::ScanBudget<'_>,
 ) -> Result<Vec<CanonicalValue>> {
-    use elmdb_engine::{PackedRowRef, decode_spilled_blob_value, row::blob_key};
+    use elmdb_engine::{
+        PackedRowRef,
+        row::{blob_key, decode_spilled_blob_budgeted},
+    };
     let Some((mut row, _, spills)) = txn.get_with(dbs.entities, &key.to_ne_bytes(), |raw| {
-        PackedRowRef::parse(raw)?.decode_inline_and_plan_blobs(false, false, |fid| fields.contains(&fid))
+        PackedRowRef::parse(raw)?.decode_inline_and_plan_blobs_budgeted(
+            false,
+            false,
+            |fid| fields.contains(&fid),
+            budget,
+        )
     })?
     else {
         return Err(ElmdbError::new(ErrorCode::Corrupted, "missing row in ordered index"));
     };
     budget.charge(fields.len().saturating_mul(std::mem::size_of::<CanonicalValue>()))?;
-    for value in row.fields.values() {
-        budget.charge(elmdb_wire::value::encoded_value_len_capped(value, usize::MAX).unwrap_or(usize::MAX))?;
-    }
     for (fid, len) in spills {
-        budget.charge(len)?;
         let value = txn
-            .get_with(dbs.blobs, &blob_key(key, fid), |raw| decode_spilled_blob_value(len, raw))?
+            .get_with(dbs.blobs, &blob_key(key, fid), |raw| decode_spilled_blob_budgeted(len, raw, None, budget))?
             .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "missing ordered field blob"))?;
         row.fields.insert(fid, value);
     }
@@ -698,6 +705,8 @@ pub struct ValueIndexChunkCursor {
     pub(super) cut_cursor_filter: Option<CutCursorFilter>,
     pub(super) skip_remaining: usize,
     buffered: Option<(Arc<CutGroup>, usize)>,
+    // The snapshot retains one group even after the cursor exhausts it.
+    cache_bytes: usize,
 }
 
 impl ValueIndexChunkCursor {
@@ -716,6 +725,7 @@ impl ValueIndexChunkCursor {
             cut_cursor_filter: None,
             skip_remaining: 0,
             buffered: None,
+            cache_bytes: 0,
         }
     }
 
@@ -751,65 +761,55 @@ impl ValueIndexChunkCursor {
             return Ok(());
         }
         debug_assert!(!self.started, "skip_offset must be called before pulling entries");
-        if self.cut_cursor_filter.is_none()
-            && let (Some(base_rank), Some(end_rank)) = (txn.rank(db, &self.start_inc)?, txn.rank(db, &self.end_exc)?)
-        {
-            let total = end_rank.saturating_sub(base_rank);
-            if offset >= total {
-                self.done = true;
-                return Ok(());
-            }
-            let target_rank = if !self.reverse { base_rank + offset } else { end_rank - 1 - offset };
-            let Some(Some((k, _))) = txn.select(db, target_rank)? else {
-                self.done = true;
-                return Ok(());
-            };
-            let k_owned = k.into_owned();
-            if let Some((_, ref tie_fields)) = self.order_tie_ctx {
-                let (sel_payload, _) = decode_main_entry_key(&k_owned)?;
-                if payload_is_cut(sel_payload, tie_fields.len())? {
-                    let sel_prefix = k_owned[..k_owned.len() - 8].to_vec();
-                    let mut cur = txn.cursor(db)?;
-                    let mut back_steps = 0usize;
-                    let mut group_start = k_owned;
-                    let _ = cur.seek_ge(&group_start)?;
-                    loop {
-                        let prev_step = if self.reverse { cur.next()? } else { cur.prev()? };
-                        let Some((pk, _)) = prev_step else { break };
-                        if pk.len() < 10 || pk[..pk.len() - 8] != sel_prefix[..] {
-                            break;
-                        }
-                        back_steps += 1;
-                        group_start = pk.into_owned();
-                    }
-                    self.skip_remaining = back_steps;
-                    self.start_override = Some(group_start);
-                    return Ok(());
-                }
-            }
-            self.start_override = Some(k_owned);
+        // Backends without rank/select skip through the normal pull, keeping
+        // cancellation and the query budget active even for skipped groups.
+        self.skip_remaining = usize::try_from(offset).unwrap_or(usize::MAX);
+        if self.cut_cursor_filter.is_some() {
             return Ok(());
         }
-
-        // Fallback for backends without counted B-trees (or when `cut_cursor_filter` is active): skip via cursor.
-        let mut remaining = offset;
-        let mut sink = Vec::with_capacity(256);
-        while !self.is_done() && remaining > 0 {
-            sink.clear();
-            let want = remaining.min(256) as usize;
-            let got = self.next_keys(txn, db, want, &mut sink)?;
-            if got == 0 {
-                break;
-            }
-            remaining -= got as u64;
+        let (Some(base), Some(end)) = (txn.rank(db, &self.start_inc)?, txn.rank(db, &self.end_exc)?) else {
+            return Ok(());
+        };
+        if offset >= end.saturating_sub(base) {
+            self.done = true;
+            return Ok(());
         }
-        self.last_yielded = None;
+        let target = if self.reverse { end - 1 - offset } else { base + offset };
+        let Some(Some((k, _))) = txn.select(db, target)? else {
+            return Ok(());
+        };
+        if let Some((_, fields)) = &self.order_tie_ctx
+            && payload_is_cut(decode_main_entry_key(&k)?.0, fields.len())?
+        {
+            // A cut group is physically in entity-key order. Jump to its edge
+            // by rank, then skip within the logically sorted group in O(1).
+            let prefix = &k[..k.len() - 8];
+            let edge = if self.reverse {
+                let Some(upper) = txn.rank(db, &next_main_prefix(prefix))? else { return Ok(()) };
+                upper.min(end).saturating_sub(1)
+            } else {
+                let Some(lower) = txn.rank(db, prefix)? else { return Ok(()) };
+                lower.max(base)
+            };
+            let Some(Some((first, _))) = txn.select(db, edge)? else { return Ok(()) };
+            self.start_override = Some(first.into_owned());
+            self.skip_remaining = edge.abs_diff(target) as usize;
+        } else {
+            self.start_override = Some(k.into_owned());
+            self.skip_remaining = 0;
+        }
         Ok(())
     }
 
     /// Streams up to `demand` matching `(EntityKey, borrowed_payload, borrowed_value)` entries
     /// directly from B-tree leaf pages with zero `Vec<u8>` allocations per non-cut row.
-    pub fn visit_entries<R: KvRead, F>(&mut self, txn: &R, db: SubDbHandle, demand: usize, on_entry: F) -> Result<usize>
+    pub fn visit_entries<R: KvRead, F>(
+        &mut self,
+        txn: &R,
+        db: SubDbHandle,
+        demand: usize,
+        mut on_entry: F,
+    ) -> Result<usize>
     where
         F: FnMut(EntityKey, &[u8], &[u8]) -> Result<()>,
     {
@@ -817,8 +817,8 @@ impl ValueIndexChunkCursor {
             txn,
             db,
             demand,
-            CutScan { cache: None, max_heap_bytes: usize::MAX, cancel: None },
-            on_entry,
+            CutScan { cache: None, budget: crate::ScanBudget::unbounded() },
+            |key, payload, value, _| on_entry(key, payload, value),
         )
     }
 
@@ -831,8 +831,9 @@ impl ValueIndexChunkCursor {
         mut on_entry: F,
     ) -> Result<usize>
     where
-        F: FnMut(EntityKey, &[u8], &[u8]) -> Result<()>,
+        F: FnMut(EntityKey, &[u8], &[u8], &mut crate::ScanBudget<'_>) -> Result<()>,
     {
+        let mut budget = scan.budget;
         let mut emitted = 0usize;
         let tie_arity = self.order_tie_ctx.as_ref().map(|(_, fids)| fids.len());
 
@@ -843,12 +844,15 @@ impl ValueIndexChunkCursor {
                 pos += skip;
                 let end = group.rows.len().min(pos.saturating_add(demand - emitted));
                 for row in &group.rows[pos..end] {
-                    on_entry(row.key, group.payload(), &row.posting)?;
+                    budget.check_cancel()?;
+                    on_entry(row.key, group.payload(), &row.posting, &mut budget)?;
                     self.last_yielded = Some((row.key, group.payload().to_vec()));
                     emitted += 1;
                 }
                 if end < group.rows.len() {
                     self.buffered = Some((group, end));
+                } else if scan.cache.is_none() || group.bytes > MAX_CACHED_GROUP_BYTES {
+                    budget.release(group.bytes);
                 }
                 continue;
             }
@@ -884,6 +888,7 @@ impl ValueIndexChunkCursor {
                     reverse,
                     scan_limit,
                     |k, v| -> Result<std::ops::ControlFlow<()>> {
+                        budget.check_cancel()?;
                         let (payload, ek) = decode_main_entry_key(k)?;
                         if let Some(arity) = tie_arity
                             && payload_is_cut(payload, arity)?
@@ -904,7 +909,7 @@ impl ValueIndexChunkCursor {
                             *skip_rem -= 1;
                             return Ok(std::ops::ControlFlow::Continue(()));
                         }
-                        on_entry(ek, payload, v)?;
+                        on_entry(ek, payload, v, &mut budget)?;
                         if let Some((prev_ek, prev_p)) = last_yielded.as_mut() {
                             *prev_ek = ek;
                             prev_p.clear();
@@ -942,10 +947,11 @@ impl ValueIndexChunkCursor {
                         .cloned()
                 });
                 let group = if let Some(group) = cached {
+                    // A warm query observes the same limit as a cold query.
+                    budget.charge(group.bytes)?;
                     group
                 } else {
-                    let mut bytes = 0;
-                    let mut budget = crate::ScanBudget::new(&mut bytes, scan.max_heap_bytes, scan.cancel);
+                    let before = budget.used();
                     let (lower, upper) = if self.reverse {
                         (Bound::Included(end.as_slice()), Bound::Excluded(first_k.as_slice()))
                     } else {
@@ -974,13 +980,15 @@ impl ValueIndexChunkCursor {
                         self.started = true;
                         self.resume_key = resume;
                         self.done = stop.is_none();
+                        let temporary = budget.used() - before;
                         if self.skip_remaining > 0 {
                             self.skip_remaining -= 1;
                         } else {
-                            on_entry(first_key, payload, &rows[0].posting)?;
+                            on_entry(first_key, payload, &rows[0].posting, &mut budget)?;
                             self.last_yielded = Some((first_key, payload.to_vec()));
                             emitted += 1;
                         }
+                        budget.release(temporary);
                         continue;
                     }
                     for row in &mut rows {
@@ -993,6 +1001,7 @@ impl ValueIndexChunkCursor {
                     });
                     budget.check_cancel()?;
                     let group = Arc::new(CutGroup {
+                        bytes: budget.used() - before,
                         db,
                         reverse: self.reverse,
                         first: first_k,
@@ -1002,13 +1011,17 @@ impl ValueIndexChunkCursor {
                         exhausted: stop.is_none(),
                         rows,
                     });
-                    if bytes <= 4 * 1024 * 1024
+                    if group.bytes <= MAX_CACHED_GROUP_BYTES
                         && let Some(cache) = scan.cache
                     {
                         *cache.0.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&group));
                     }
                     group
                 };
+                if scan.cache.is_some() && group.bytes <= MAX_CACHED_GROUP_BYTES {
+                    budget.release(self.cache_bytes);
+                    self.cache_bytes = group.bytes;
+                }
                 self.started = true;
                 self.resume_key.clone_from(&group.resume);
                 self.done = group.exhausted;

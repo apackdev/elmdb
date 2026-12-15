@@ -54,12 +54,6 @@ pub struct TypeId(pub u16);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct FieldId(pub u16);
 
-impl FieldId {
-    /// Header sort binding. The catalog cannot allocate MAX because it must
-    /// always represent the next available field ID.
-    pub const EXTERNAL_ID: Self = Self(u16::MAX);
-}
-
 /// Monotonic, never-reused relation kind identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct RelKindId(pub u16);

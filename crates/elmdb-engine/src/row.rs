@@ -19,7 +19,8 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use elmdb_wire::{
-    CanonicalValue, ElmdbError, ErrorCode, Result, ValueRef, ValueTag, decode_value, decode_value_ref, encode_value,
+    CanonicalValue, ElmdbError, ErrorCode, Result, ScanBudget, ValueRef, ValueTag, decode_value, decode_value_budgeted,
+    decode_value_ref, encode_value,
 };
 
 use crate::catalog::TypeDef;
@@ -1130,6 +1131,7 @@ fn decode_inline_field_ref<'a>(
     fflags: u8,
     val_off: usize,
     min_off: usize,
+    budget: &mut ScanBudget<'_>,
 ) -> Result<(DecodedFieldRef<'a>, usize)> {
     if val_off < min_off {
         return Err(ElmdbError::new(ErrorCode::Corrupted, "FieldDir offset out of bounds"));
@@ -1144,17 +1146,19 @@ fn decode_inline_field_ref<'a>(
         let comp_len = cur.read_u32("truncated compressed field header")? as usize;
         let comp_bytes = cur.take(comp_len, "truncated compressed field payload")?;
         // Inline declared fields never exceed `INLINE_BLOB_THRESHOLD` (4 KiB); larger values spill to `blobs`.
-        let decompressed = decompress_zstd_bounded(comp_bytes, orig_len, INLINE_BLOB_THRESHOLD)?;
-        let (val, consumed) = decode_value(&decompressed)?;
-        if consumed != decompressed.len() {
-            return Err(ElmdbError::new(ErrorCode::Corrupted, "trailing bytes in compressed field value"));
-        }
-        Ok((DecodedFieldRef::Owned(val), cur.pos))
+        budget.with_scratch(orig_len, |budget| {
+            let decompressed = decompress_zstd_bounded(comp_bytes, orig_len, INLINE_BLOB_THRESHOLD)?;
+            let (val, consumed) = decode_value_budgeted(&decompressed, budget)?;
+            if consumed != decompressed.len() {
+                return Err(ElmdbError::new(ErrorCode::Corrupted, "trailing bytes in compressed field value"));
+            }
+            Ok((DecodedFieldRef::Owned(val), cur.pos))
+        })
     } else {
         // Peek the tag byte so nested Array/Object values decode in a single pass via `decode_value`
         // rather than parsing once with `decode_value_ref` and a second time with `decode_value`.
         if matches!(val_slice.first().copied(), Some(t) if t == ValueTag::Array as u8 || t == ValueTag::Object as u8) {
-            let (val, full_consumed) = decode_value(val_slice)?;
+            let (val, full_consumed) = decode_value_budgeted(val_slice, budget)?;
             return Ok((DecodedFieldRef::Owned(val), full_consumed));
         }
         let (vr, consumed) = decode_value_ref(val_slice)?;
@@ -1176,8 +1180,19 @@ fn decode_inline_field_ref<'a>(
     }
 }
 
-fn decode_inline_field(payload: &[u8], fflags: u8, val_off: usize, min_off: usize) -> Result<(CanonicalValue, usize)> {
-    let (field_ref, consumed) = decode_inline_field_ref(payload, fflags, val_off, min_off)?;
+fn decode_inline_field(
+    payload: &[u8],
+    fflags: u8,
+    val_off: usize,
+    min_off: usize,
+    budget: &mut ScanBudget<'_>,
+) -> Result<(CanonicalValue, usize)> {
+    let (field_ref, consumed) = decode_inline_field_ref(payload, fflags, val_off, min_off, budget)?;
+    match &field_ref {
+        DecodedFieldRef::Borrowed(ScalarRef::String(s) | ScalarRef::DanglingRef(s)) => budget.charge(s.len())?,
+        DecodedFieldRef::Borrowed(ScalarRef::Bytes(b)) => budget.charge(b.len())?,
+        _ => {}
+    }
     Ok((field_ref.into_owned(), consumed))
 }
 
@@ -1250,7 +1265,16 @@ impl<'a> PackedRowRef<'a> {
 
     /// Decodes a single inline `FieldDirProbe::Inline` hit (`0` decompression unless `FIELD_FLAG_ZSTD` is set on this field).
     pub fn decode_inline_dir_hit(&self, fflags: u8, val_off: usize) -> Result<DecodedFieldRef<'a>> {
-        let (field_ref, _) = decode_inline_field_ref(self.payload, fflags, val_off, self.values_base)?;
+        self.decode_inline_dir_hit_budgeted(fflags, val_off, &mut ScanBudget::unbounded())
+    }
+
+    pub fn decode_inline_dir_hit_budgeted(
+        &self,
+        fflags: u8,
+        val_off: usize,
+        budget: &mut ScanBudget<'_>,
+    ) -> Result<DecodedFieldRef<'a>> {
+        let (field_ref, _) = decode_inline_field_ref(self.payload, fflags, val_off, self.values_base, budget)?;
         Ok(field_ref)
     }
 
@@ -1311,6 +1335,18 @@ impl<'a> PackedRowRef<'a> {
     where
         P: Fn(FieldId) -> bool,
     {
+        self.decode_inline_and_plan_blobs_budgeted(include_extra, full_decode, include, &mut ScanBudget::unbounded())
+    }
+
+    /// Reserve owned row storage as fields are selected. Deferred values are
+    /// charged when the caller reads their blobs with the same budget.
+    pub fn decode_inline_and_plan_blobs_budgeted<P: Fn(FieldId) -> bool>(
+        &self,
+        include_extra: bool,
+        full_decode: bool,
+        include: P,
+        budget: &mut ScanBudget<'_>,
+    ) -> Result<(PackedRow, bool, PlannedBlobList)> {
         let (row, need_extra, planned_blobs, _) = self
             .decode_filtered_inner::<fn(FieldId) -> Result<Option<&'static [u8]>>, P, _, &'static [u8]>(
                 include_extra,
@@ -1318,6 +1354,7 @@ impl<'a> PackedRowRef<'a> {
                 include,
                 |_, _| false,
                 BlobDecodeMode::PlanOnly,
+                budget,
             )?;
         Ok((row, need_extra, planned_blobs))
     }
@@ -1345,6 +1382,7 @@ impl<'a> PackedRowRef<'a> {
             include,
             skip_blob,
             BlobDecodeMode::Eager(load_blob),
+            &mut ScanBudget::unbounded(),
         )?;
         Ok((row, skipped))
     }
@@ -1356,6 +1394,7 @@ impl<'a> PackedRowRef<'a> {
         include: P,
         skip_blob: S,
         mut blob_mode: BlobDecodeMode<F>,
+        budget: &mut ScanBudget<'_>,
     ) -> Result<FilteredDecodeOut>
     where
         F: FnMut(FieldId) -> Result<Option<B>>,
@@ -1363,6 +1402,7 @@ impl<'a> PackedRowRef<'a> {
         P: Fn(FieldId) -> bool,
         S: Fn(FieldId, usize) -> bool,
     {
+        budget.charge(64 + self.header.ext_id.len())?;
         let header = self.header.to_owned();
         let count = self.field_count();
 
@@ -1390,10 +1430,12 @@ impl<'a> PackedRowRef<'a> {
                     let mut zcur = ByteCursor::new(extra_slice);
                     let orig_len = zcur.read_u32("truncated compressed ExtraFields header")? as usize;
                     // Inline ExtraFields never exceed `INLINE_BLOB_THRESHOLD` (4 KiB); larger maps spill to `blobs`.
-                    let decompressed = decompress_zstd_bounded(zcur.remaining(), orig_len, INLINE_BLOB_THRESHOLD)?;
-                    decode_extra_slice(&decompressed, &mut extra)?;
+                    budget.with_scratch(orig_len, |budget| {
+                        let decompressed = decompress_zstd_bounded(zcur.remaining(), orig_len, INLINE_BLOB_THRESHOLD)?;
+                        decode_extra_slice(&decompressed, &mut extra, budget)
+                    })?;
                 } else {
-                    decode_extra_slice(extra_slice, &mut extra)?;
+                    decode_extra_slice(extra_slice, &mut extra, budget)?;
                 }
             }
         }
@@ -1444,6 +1486,7 @@ impl<'a> PackedRowRef<'a> {
                         fields.insert(fid, v);
                     }
                     BlobDecodeMode::PlanOnly => {
+                        budget.charge(16 + size_of::<CanonicalValue>())?;
                         planned_blobs.push((fid, val_off));
                     }
                 }
@@ -1469,7 +1512,8 @@ impl<'a> PackedRowRef<'a> {
                 if !include(fid) {
                     continue;
                 }
-                let (v, consumed) = decode_inline_field(self.payload, fflags, val_off, prev_decoded_end)?;
+                budget.charge(16 + size_of::<CanonicalValue>())?;
+                let (v, consumed) = decode_inline_field(self.payload, fflags, val_off, prev_decoded_end, budget)?;
                 prev_decoded_end = val_off
                     .checked_add(consumed)
                     .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "inline field end offset overflow"))?;
@@ -1489,6 +1533,17 @@ impl<'a> PackedRowRef<'a> {
 
 /// Decompresses and decodes a spilled declared-field blob from its borrowed `dbs.blobs` slice.
 pub fn decode_spilled_blob_value(expected_len: usize, raw_blob: &[u8]) -> Result<CanonicalValue> {
+    decode_spilled_blob_budgeted(expected_len, raw_blob, None, &mut ScanBudget::unbounded())
+}
+
+/// Decode a declared field within the outstanding batch allowance. A string
+/// preview owns only its UTF-8 prefix, even if the full value is compressed.
+pub fn decode_spilled_blob_budgeted(
+    expected_len: usize,
+    raw_blob: &[u8],
+    preview: Option<u16>,
+    budget: &mut ScanBudget<'_>,
+) -> Result<CanonicalValue> {
     let actual_len = spilled_blob_len(raw_blob)?;
     if expected_len != actual_len {
         return Err(ElmdbError::new(
@@ -1496,18 +1551,43 @@ pub fn decode_spilled_blob_value(expected_len: usize, raw_blob: &[u8]) -> Result
             format!("FieldDir blob length {expected_len} != decompressed length {actual_len}"),
         ));
     }
-    let decompressed = decompress_blob(raw_blob)?;
-    let (v, consumed) = decode_value(&decompressed)?;
-    if consumed != decompressed.len() {
-        return Err(ElmdbError::new(ErrorCode::Corrupted, "trailing bytes in blob value"));
-    }
-    Ok(v)
+    with_blob(raw_blob, budget, |data, budget| {
+        let (v, consumed) = if let Some(max) = preview
+            && let (ValueRef::String(s), consumed) = decode_value_ref(data)?
+        {
+            let end = s.floor_char_boundary(usize::from(max));
+            budget.charge(end)?;
+            (CanonicalValue::String(s.get(..end).expect("UTF-8 prefix").to_owned()), consumed)
+        } else {
+            decode_value_budgeted(data, budget)?
+        };
+        if consumed != data.len() {
+            return Err(ElmdbError::new(ErrorCode::Corrupted, "trailing bytes in blob value"));
+        }
+        Ok(v)
+    })
 }
 
 /// Decompresses and decodes a spilled `EXTRA_BLOB_FIELD_ID` blob into `out`.
 pub fn decode_spilled_extra_blob_into(raw_blob: &[u8], out: &mut BTreeMap<String, CanonicalValue>) -> Result<()> {
-    let extra_slice = decompress_blob(raw_blob)?;
-    decode_extra_slice(&extra_slice, out)
+    decode_spilled_extra_budgeted(raw_blob, out, &mut ScanBudget::unbounded())
+}
+
+pub fn decode_spilled_extra_budgeted(
+    raw_blob: &[u8],
+    out: &mut BTreeMap<String, CanonicalValue>,
+    budget: &mut ScanBudget<'_>,
+) -> Result<()> {
+    with_blob(raw_blob, budget, |data, budget| decode_extra_slice(data, out, budget))
+}
+
+fn with_blob<T>(
+    raw_blob: &[u8],
+    budget: &mut ScanBudget<'_>,
+    decode: impl FnOnce(&[u8], &mut ScanBudget<'_>) -> Result<T>,
+) -> Result<T> {
+    let scratch = if raw_blob.first() == Some(&1) { spilled_blob_len(raw_blob)? } else { 0 };
+    budget.with_scratch(scratch, |budget| decode(&decompress_blob(raw_blob)?, budget))
 }
 
 /// Decompresses a spilled `EXTRA_BLOB_FIELD_ID` blob and looks up a single dynamic `extra` field
@@ -1586,16 +1666,21 @@ where
     Ok(PackedRowRef::parse(bytes)?.decode_filtered(false, false, include, |_, _| false, load_blob)?.0)
 }
 
-fn decode_extra_slice(extra_slice: &[u8], out: &mut BTreeMap<String, CanonicalValue>) -> Result<()> {
+fn decode_extra_slice(
+    extra_slice: &[u8],
+    out: &mut BTreeMap<String, CanonicalValue>,
+    budget: &mut ScanBudget<'_>,
+) -> Result<()> {
     let mut cur = ByteCursor::new(extra_slice);
     let extra_count = cur.read_u32("truncated ExtraFields count")? as usize;
     for _ in 0..extra_count {
         let klen = cur.read_u32("truncated extra key len")? as usize;
         let key_bytes = cur.take(klen, "truncated extra key")?;
+        budget.charge(size_of::<(String, CanonicalValue)>() + klen)?;
         let key = std::str::from_utf8(key_bytes)
             .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid UTF-8 extra key"))?
             .to_owned();
-        let (val, consumed) = decode_value(cur.remaining())?;
+        let (val, consumed) = decode_value_budgeted(cur.remaining(), budget)?;
         cur.pos = cur
             .pos
             .checked_add(consumed)
@@ -1667,7 +1752,7 @@ pub fn spilled_blob_len(stored: &[u8]) -> Result<usize> {
     }
 }
 
-fn decompress_blob(stored: &[u8]) -> Result<Vec<u8>> {
+fn decompress_blob(stored: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
     let mut cur = ByteCursor::new(stored);
     match cur.read_u8("empty blob record")? {
         0x00 => {
@@ -1678,11 +1763,11 @@ fn decompress_blob(stored: &[u8]) -> Result<Vec<u8>> {
                     format!("uncompressed blob length {} exceeds max {MAX_DECOMPRESSED_BYTES}", body.len()),
                 ));
             }
-            Ok(body.to_vec())
+            Ok(std::borrow::Cow::Borrowed(body))
         }
         0x01 => {
             let orig_len = cur.read_u32("truncated compressed blob")? as usize;
-            decompress_zstd_bounded(cur.remaining(), orig_len, MAX_DECOMPRESSED_BYTES)
+            decompress_zstd_bounded(cur.remaining(), orig_len, MAX_DECOMPRESSED_BYTES).map(std::borrow::Cow::Owned)
         }
         other => Err(ElmdbError::new(ErrorCode::Corrupted, format!("unknown blob tag {other}"))),
     }

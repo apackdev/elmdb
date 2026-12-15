@@ -60,7 +60,14 @@ impl Database {
                     prefetch_unresolved_ext_ids_in_txn(txn, &dbs, &out.result, out.resolved_ext_ids, seed_ext_ids)?;
                 let explain = want_explain.then_some(&out.explain);
                 let mut lookup_key = |ek: EntityKey| Ok(prefetched.resolve(ek));
-                materialize(schema, &plan, out.result, explain, out.next_cursor.as_ref(), &mut lookup_key)
+                materialize(
+                    schema,
+                    &plan,
+                    out.result,
+                    explain,
+                    crate::protocol::budgeted_cursor(out.next_cursor.as_ref(), out.remaining_heap_bytes)?,
+                    &mut lookup_key,
+                )
             });
         }
         self.forbid_same_path_other_handle_read("query")?;
@@ -87,7 +94,14 @@ impl Database {
                     prefetch_unresolved_ext_ids_in_txn(ro, &dbs, &out.result, out.resolved_ext_ids, seed_ext_ids)?;
                 let explain = want_explain.then_some(&out.explain);
                 let mut lookup_key = |ek: EntityKey| Ok(prefetched.resolve(ek));
-                materialize(schema, &plan, out.result, explain, out.next_cursor.as_ref(), &mut lookup_key)
+                materialize(
+                    schema,
+                    &plan,
+                    out.result,
+                    explain,
+                    crate::protocol::budgeted_cursor(out.next_cursor.as_ref(), out.remaining_heap_bytes)?,
+                    &mut lookup_key,
+                )
             })
         })
     }

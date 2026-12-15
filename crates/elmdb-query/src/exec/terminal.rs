@@ -73,17 +73,6 @@ pub(super) fn collect_bm25f_specs<'a>(node: &'a LogicalNode, out: &mut Vec<Bm25f
     }
 }
 
-// Each hydration batch temporarily owns its decoded rows. Reserve those bytes
-// during planning, before issuing a multi-get or decompressing any spilled value.
-// The caller charges the actual owned representation once the batch is complete.
-fn reserve_row(budget: &mut ScanBudget<'_>, row: &PackedRow, spills: &[(FieldId, usize)]) -> Result<()> {
-    budget.charge(estimate_projected_row_bytes(&row.header.ext_id, &row.fields, &row.extra))?;
-    for &(_, len) in spills {
-        budget.charge(len.saturating_add(16))?;
-    }
-    Ok(())
-}
-
 fn record_projection<R: KvRead>(ctx: &mut ExecCtx<'_, R>, key: EntityKey, fields: &FieldMask) {
     if !ctx.recorder.is_noop() && fields.iter().into_iter().any(|f| ctx.schema.is_query_binding(f)) {
         ctx.recorder.record_point_entity_all_fields(key);
@@ -146,26 +135,14 @@ pub(super) fn materialize_hits<R: KvRead>(
         sorted_keys.sort_unstable();
         sorted_keys.dedup();
 
-        let mut loaded_rows: FxHashMap<EntityKey, PackedRow> = FxHashMap::default();
-        loaded_rows.reserve(sorted_keys.len());
         let mut chunk_temp_bytes: usize = 0;
         let mut uncached_eks: Vec<EntityKey> = Vec::with_capacity(sorted_keys.len());
-        let mut blob_reqs: Vec<([u8; 10], EntityKey, FieldId, usize)> = Vec::new();
-        let mut reserved = 0;
-        let mut budget = ScanBudget::new(&mut reserved, ctx.remaining_heap(), ctx.budgets.cancel);
-
+        let mut used = 0;
+        let mut batch = HydrationBatch::new(ctx, &mut used, None, sorted_keys.len());
         for ek in sorted_keys {
             ctx.check_cancel()?;
             if let Some(raw) = ctx.raw_row_cache.get(&ek) {
-                let row_ref = PackedRowRef::parse(raw)?;
-                let (row, _, spilled_fields) = row_ref.decode_inline_and_plan_blobs(false, false, |fid| {
-                    ctx.schema.projects_field(row_ref.header().type_id, &needed_mask, fid)
-                })?;
-                reserve_row(&mut budget, &row, &spilled_fields)?;
-                for (fid, exp_len) in spilled_fields {
-                    blob_reqs.push((blob_key(ek, fid), ek, fid, exp_len));
-                }
-                loaded_rows.insert(ek, row);
+                batch.add(ek, raw, Some(&needed_mask), false, None)?;
             } else {
                 uncached_eks.push(ek);
             }
@@ -179,37 +156,14 @@ pub(super) fn materialize_hits<R: KvRead>(
                 if let Some(raw) = opt_raw {
                     let ek = uncached_eks[idx];
                     scanned_delta += 1;
-                    let row_ref = PackedRowRef::parse(raw)?;
-                    let (row, _, spilled_fields) = row_ref.decode_inline_and_plan_blobs(false, false, |fid| {
-                        ctx.schema.projects_field(row_ref.header().type_id, &needed_mask, fid)
-                    })?;
-                    reserve_row(&mut budget, &row, &spilled_fields)?;
-                    for (fid, exp_len) in spilled_fields {
-                        blob_reqs.push((blob_key(ek, fid), ek, fid, exp_len));
-                    }
-                    loaded_rows.insert(ek, row);
+                    batch.add(ek, raw, Some(&needed_mask), false, None)?;
                 }
                 Ok(())
             })?;
             ctx.explain.rows_scanned += scanned_delta;
         }
 
-        if !blob_reqs.is_empty() {
-            blob_reqs.sort_unstable_by_key(|a| a.0);
-            let bkeys: Vec<[u8; 10]> = blob_reqs.iter().map(|&(bk, _, _, _)| bk).collect();
-            ctx.txn.get_many_with(ctx.dbs.blobs, &bkeys, |bidx, opt_braw| -> Result<()> {
-                let (_, ek, fid, exp_len) = blob_reqs[bidx];
-                let braw = opt_braw.ok_or_else(|| {
-                    ElmdbError::new(ErrorCode::Corrupted, format!("missing spilled blob for field {fid:?}"))
-                })?;
-                let cv = decode_spilled_blob_value(exp_len, braw)?;
-                if let Some(row) = loaded_rows.get_mut(&ek) {
-                    row.fields.insert(fid, cv);
-                }
-                Ok(())
-            })?;
-        }
-
+        let loaded_rows = batch.finish(ctx.txn, &ctx.dbs)?;
         for row in loaded_rows.values() {
             let decoded_bytes =
                 64 + row.header.ext_id.len() + row.fields.values().map(|v| 16 + estimate_value_bytes(v)).sum::<usize>();
@@ -225,16 +179,15 @@ pub(super) fn materialize_hits<R: KvRead>(
                 Some(fm) => {
                     record_projection(ctx, ek, fm);
                     if let Some(row) = row_opt {
-                        let mut proj_fields = BTreeMap::new();
-                        for (&fid, val) in &row.fields {
-                            if ctx.schema.projects_field(row.header.type_id, fm, fid) {
-                                proj_fields.insert(fid, val.clone());
-                            }
-                        }
+                        let schema = ctx.schema;
+                        let selected = || {
+                            row.fields.iter().filter(|(fid, _)| schema.projects_field(row.header.type_id, fm, **fid))
+                        };
                         let row_bytes = 64
                             + row.header.ext_id.len()
-                            + proj_fields.values().map(|v| 16 + estimate_value_bytes(v)).sum::<usize>();
+                            + selected().map(|(_, v)| 16 + estimate_value_bytes(v)).sum::<usize>();
                         ctx.charge_heap(row_bytes)?;
+                        let proj_fields = selected().map(|(&fid, v)| (fid, v.clone())).collect();
                         Some(ProjectedRow {
                             key: ek,
                             id: row.header.ext_id.clone(),
@@ -403,42 +356,23 @@ pub(super) fn eval_terminal<R: KvRead>(
                 for i in 0..n {
                     let ek = batch.keys[i];
                     *use_counts.entry(ek).or_insert(0) += 1;
-                    if !ctx.row_cache.contains_key(&ek) && !ctx.raw_row_cache.contains_key(&ek) {
+                    if !ctx.raw_row_cache.contains_key(&ek) {
                         sorted_fetch.push(ek);
                     }
                 }
                 sorted_fetch.sort_unstable();
                 sorted_fetch.dedup();
 
-                let mut batch_decoded: FxHashMap<EntityKey, (PackedRow, usize, usize)> =
-                    FxHashMap::with_capacity_and_hasher(n, Default::default());
-                let mut blob_reqs: Vec<([u8; 10], EntityKey, FieldId, usize)> = Vec::new();
-                let mut reserved = 0;
-                let mut budget = ScanBudget::new(&mut reserved, ctx.remaining_heap(), ctx.budgets.cancel);
+                let mut used = 0;
+                let mut staged = HydrationBatch::new(ctx, &mut used, Some(preview_fields), n);
+                let boundary = |ek| if ek == last_ek { cursor_order_field } else { None };
 
                 // 1. Decode any keys buffered in `ctx.raw_row_cache` (releasing raw bytes first).
                 for i in 0..n {
                     let ek = batch.keys[i];
                     if let Some(raw) = ctx.take_raw_row(ek) {
-                        let extra_cursor = if ek == last_ek { unproj_cursor_fid } else { None };
-                        let row_ref = PackedRowRef::parse(&raw)?;
-                        let (row, need_spilled_extra, spilled_fields) = match fields.as_ref() {
-                            Some(fm) => row_ref.decode_inline_and_plan_blobs(false, false, |fid| {
-                                ctx.schema.projects_field(row_ref.header().type_id, fm, fid)
-                                    || extra_cursor == Some(fid)
-                            })?,
-                            None => row_ref.decode_inline_and_plan_blobs(true, true, |_| true)?,
-                        };
-                        if need_spilled_extra {
-                            blob_reqs.push((blob_key(ek, EXTRA_BLOB_FIELD_ID), ek, EXTRA_BLOB_FIELD_ID, 0));
-                        }
-                        reserve_row(&mut budget, &row, &spilled_fields)?;
-                        for (fid, exp_len) in spilled_fields {
-                            blob_reqs.push((blob_key(ek, fid), ek, fid, exp_len));
-                        }
+                        staged.add(ek, &raw, fields.as_ref(), fields.is_none(), boundary(ek))?;
                         ctx.explain.rows_scanned += 1;
-                        let uses = use_counts.get(&ek).copied().unwrap_or(1);
-                        batch_decoded.insert(ek, (row, 0, uses));
                     }
                 }
 
@@ -450,92 +384,33 @@ pub(super) fn eval_terminal<R: KvRead>(
                     ctx.txn.get_many_with(ctx.dbs.entities, &ne_keys, |idx, opt_raw| -> Result<()> {
                         if let Some(raw) = opt_raw {
                             let ek = sorted_fetch[idx];
-                            let extra_cursor = if ek == last_ek { unproj_cursor_fid } else { None };
-                            let row_ref = PackedRowRef::parse(raw)?;
-                            let (row, need_spilled_extra, spilled_fields) = match fields.as_ref() {
-                                Some(fm) => row_ref.decode_inline_and_plan_blobs(false, false, |fid| {
-                                    ctx.schema.projects_field(row_ref.header().type_id, fm, fid)
-                                        || extra_cursor == Some(fid)
-                                })?,
-                                None => row_ref.decode_inline_and_plan_blobs(true, true, |_| true)?,
-                            };
-                            if need_spilled_extra {
-                                blob_reqs.push((blob_key(ek, EXTRA_BLOB_FIELD_ID), ek, EXTRA_BLOB_FIELD_ID, 0));
-                            }
-                            reserve_row(&mut budget, &row, &spilled_fields)?;
-                            for (fid, exp_len) in spilled_fields {
-                                blob_reqs.push((blob_key(ek, fid), ek, fid, exp_len));
-                            }
+                            staged.add(ek, raw, fields.as_ref(), fields.is_none(), boundary(ek))?;
                             scanned_delta += 1;
-                            let uses = use_counts.get(&ek).copied().unwrap_or(1);
-                            batch_decoded.insert(ek, (row, 0, uses));
                         }
                         Ok(())
                     })?;
                     ctx.explain.rows_scanned += scanned_delta;
                 }
 
-                // 3. Sorted zero-copy `get_many_with` across all spilled blobs for this 256-row batch.
-                if !blob_reqs.is_empty() {
-                    blob_reqs.sort_unstable_by_key(|a| a.0);
-                    let bkeys: Vec<[u8; 10]> = blob_reqs.iter().map(|&(bk, _, _, _)| bk).collect();
-                    ctx.txn.get_many_with(ctx.dbs.blobs, &bkeys, |bidx, opt_braw| -> Result<()> {
-                        let (_, ek, fid, exp_len) = blob_reqs[bidx];
-                        let braw = opt_braw.ok_or_else(|| {
-                            ElmdbError::new(ErrorCode::Corrupted, format!("missing spilled blob for field {fid:?}"))
-                        })?;
-                        if let Some((row, _, _)) = batch_decoded.get_mut(&ek) {
-                            if fid == EXTRA_BLOB_FIELD_ID {
-                                budget.charge(elmdb_engine::row::spilled_blob_len(braw)?)?;
-                                decode_spilled_extra_blob_into(braw, &mut row.extra)?;
-                            } else {
-                                let cv = decode_spilled_blob_value(exp_len, braw)?;
-                                row.fields.insert(fid, cv);
-                            }
-                        }
-                        Ok(())
-                    })?;
-                }
-
-                for (row, temp_b, _) in batch_decoded.values_mut() {
-                    let b = estimate_projected_row_bytes(&row.header.ext_id, &row.fields, &row.extra);
-                    ctx.charge_heap(b)?;
-                    *temp_b = b;
+                let mut batch_decoded = staged.finish(ctx.txn, &ctx.dbs)?;
+                for row in batch_decoded.values() {
+                    ctx.charge_heap(estimate_projected_row_bytes(&row.header.ext_id, &row.fields, &row.extra))?;
                 }
 
                 for i in 0..n {
                     let ek = batch.keys[i];
-                    let need_unprojected_cursor_field = unproj_cursor_fid.filter(|_| i + 1 == n);
-                    let mut unprojected_cursor_val: Option<CanonicalValue> = None;
-                    let row_opt = if let Some(cached) = ctx.row_cache.get(&ek) {
-                        if let Some(of) = need_unprojected_cursor_field {
-                            unprojected_cursor_val =
-                                Some(cached.fields.get(&of).cloned().unwrap_or(CanonicalValue::Null));
-                        }
-                        let mut cloned = cached.clone();
-                        if let Some(fm) = fields {
-                            cloned.fields.retain(|&fid, _| ctx.schema.projects_field(cloned.header.type_id, fm, fid));
-                        }
-                        Some(cloned)
-                    } else if let Some((row, temp_b, uses)) = batch_decoded.get_mut(&ek) {
-                        if let Some(of) = need_unprojected_cursor_field {
-                            unprojected_cursor_val = Some(row.fields.get(&of).cloned().unwrap_or(CanonicalValue::Null));
-                        }
+                    let row_opt = if let Some(row) = batch_decoded.get(&ek) {
+                        let uses = use_counts.get_mut(&ek).expect("counted batch key");
                         if *uses == 1 {
-                            let (mut owned, tb, _) = batch_decoded.remove(&ek).expect("present");
+                            let tb = estimate_projected_row_bytes(&row.header.ext_id, &row.fields, &row.extra);
                             ctx.heap_used = ctx.heap_used.saturating_sub(tb);
-                            if let Some(of) = unproj_cursor_fid {
-                                owned.fields.remove(&of);
-                            }
-                            Some(owned)
+                            batch_decoded.remove(&ek)
                         } else {
                             *uses -= 1;
-                            let mut cloned = row.clone();
-                            let _ = temp_b;
-                            if let Some(of) = unproj_cursor_fid {
-                                cloned.fields.remove(&of);
-                            }
-                            Some(cloned)
+                            let mut reserved = 0;
+                            ScanBudget::new(&mut reserved, ctx.remaining_heap(), ctx.budgets.cancel)
+                                .charge(estimate_projected_row_bytes(&row.header.ext_id, &row.fields, &row.extra))?;
+                            Some(row.clone())
                         }
                     } else {
                         None
@@ -549,13 +424,18 @@ pub(super) fn eval_terminal<R: KvRead>(
                         let proj_extra = if fields.is_none() { row.extra } else { BTreeMap::new() };
                         let trashed = row.header.is_trashed();
                         ctx.last_emitted_pair = Some((ek, batch.scores[i]));
-                        if let Some(of) = cursor_order_field {
-                            if fields.as_ref().is_none_or(|fm| fm.contains(of)) {
-                                ctx.last_cursor_field_value =
-                                    Some((ek, of, proj_fields.get(&of).cloned().unwrap_or(CanonicalValue::Null)));
-                            } else {
-                                ctx.last_cursor_field_value = unprojected_cursor_val.map(|v| (ek, of, v));
-                            }
+                        let unprojected = unproj_cursor_fid.and_then(|of| proj_fields.remove(&of));
+                        if i + 1 == n
+                            && let Some(of) = cursor_order_field
+                            && !matches!(ctx.last_cursor_field_value, Some((key, field, _)) if key == ek && field == of)
+                        {
+                            let value = match unprojected {
+                                Some(v) => std::borrow::Cow::Owned(v),
+                                None => {
+                                    std::borrow::Cow::Borrowed(proj_fields.get(&of).unwrap_or(&CanonicalValue::Null))
+                                }
+                            };
+                            ctx.retain_boundary(ek, of, value)?;
                         }
                         if !preview_fields.is_empty() {
                             for (&fid, val) in &mut proj_fields {

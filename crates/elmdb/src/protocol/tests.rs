@@ -60,6 +60,25 @@ fn stack3_protocol_cursor_codec_index_status_and_bounds() {
     let ord_sc = OrderSpec::Score(OrderDir::Desc);
     let ord_f = OrderSpec::Field { field: FieldId(1), dir: OrderDir::Asc, locale: None };
 
+    for dir in [OrderDir::Asc, OrderDir::Desc] {
+        let legacy = OrderSpec::Field { field: FieldId(u16::MAX), dir, locale: None };
+        let nested = |order| LogicalNode::Distinct {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(src.clone()),
+                order,
+                after: None,
+                limit: Some(7),
+            }),
+        };
+        assert_eq!(
+            plan_cursor_fingerprint(&schema, &nested(legacy.clone()), &ord_sc),
+            plan_cursor_fingerprint(&schema, &nested(OrderSpec::ExternalId(dir)), &ord_sc)
+        );
+        assert_eq!(
+            plan_cursor_fingerprint(&schema, &src, &legacy),
+            plan_cursor_fingerprint(&schema, &src, &OrderSpec::ExternalId(dir))
+        );
+    }
     let h_ek = plan_cursor_fingerprint(&schema, &src, &ord_ek);
     let h_sc = plan_cursor_fingerprint(&schema, &src, &ord_sc);
     let h_f = plan_cursor_fingerprint(&schema, &src, &ord_f);
@@ -76,6 +95,22 @@ fn stack3_protocol_cursor_codec_index_status_and_bounds() {
     mutated_schema.types[0].additional_fields = !mutated_schema.types[0].additional_fields;
     assert_ne!(h_ek, plan_cursor_fingerprint(&mutated_schema, &src, &ord_ek));
 
+    // The value, temporary bytes and hex string have different lifetimes.
+    // Prove the exact wire charge independently of the execution plan.
+    for cursor in [
+        Cursor::EntityKey(EntityKey(42)),
+        Cursor::Offset(123),
+        Cursor::Score { score: 1.25, key: EntityKey(7) },
+        Cursor::Occurrence {
+            boundary: Box::new(Cursor::Field { value: CanonicalValue::String("λ".into()), key: EntityKey(42) }),
+            ordinal: 1,
+        },
+    ] {
+        let token = encode_opaque_cursor(&h_ek, &cursor);
+        let bytes = token.len() + (token.len() - OPAQUE_CURSOR_PREFIX.len()) / 2;
+        assert_eq!(budgeted_cursor(Some(&cursor), bytes).unwrap(), Some(&cursor));
+        assert_eq!(budgeted_cursor(Some(&cursor), bytes - 1).unwrap_err().code, ErrorCode::ResourceLimit);
+    }
     let t_ek = encode_opaque_cursor(&h_ek, &Cursor::EntityKey(EntityKey(42)));
     assert_eq!(decode_opaque_cursor(&t_ek, &h_ek, &ord_ek).unwrap(), Cursor::EntityKey(EntityKey(42)));
     let t_sc = encode_opaque_cursor(&h_sc, &Cursor::Score { score: 1.25, key: EntityKey(7) });

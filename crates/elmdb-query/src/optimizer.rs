@@ -839,6 +839,15 @@ pub(crate) fn plan_order_slice<R: KvRead>(
     let supports_entity_key_after = is_none_or_offset || matches!(after, Some(Cursor::EntityKey(_)));
     let supports_field_after = is_none_or_offset || matches!(after, Some(Cursor::Field { .. }));
 
+    if matches!(
+        input,
+        LogicalNode::Source(SourceSpec::Type { .. } | SourceSpec::Types { .. } | SourceSpec::AllEntities { .. })
+    ) && matches!(order, OrderSpec::ExternalId(_))
+        && supports_field_after
+    {
+        return Ok((OrderPlan::ExternalIdOrder, None));
+    }
+
     // 1. Direct `TAG_TYPE_LIVE` / `TAG_TYPE_TRASHED` scan for `OrderSpec::EntityKey(Asc | Desc)`.
     if let LogicalNode::Source(SourceSpec::Type { include_trashed, .. }) = input
         && matches!(order, OrderSpec::EntityKey(_))

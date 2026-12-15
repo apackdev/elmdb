@@ -224,7 +224,7 @@ impl<'a, 's> ReadView<'a, 's> {
                     &plan,
                     out.result,
                     explain,
-                    out.next_cursor.as_ref(),
+                    crate::protocol::budgeted_cursor(out.next_cursor.as_ref(), out.remaining_heap_bytes)?,
                     &mut lookup_key,
                 )
             }
@@ -253,7 +253,7 @@ impl<'a, 's> ReadView<'a, 's> {
                     &plan,
                     out.result,
                     explain,
-                    out.next_cursor.as_ref(),
+                    crate::protocol::budgeted_cursor(out.next_cursor.as_ref(), out.remaining_heap_bytes)?,
                     &mut lookup_key,
                 )
             }
@@ -294,7 +294,7 @@ impl<'a, 's> ReadView<'a, 's> {
                     &plan,
                     out.result,
                     explain,
-                    out.next_cursor.as_ref(),
+                    crate::protocol::budgeted_cursor(out.next_cursor.as_ref(), out.remaining_heap_bytes)?,
                     &mut lookup_key,
                 )
             }
@@ -323,7 +323,7 @@ impl<'a, 's> ReadView<'a, 's> {
                     &plan,
                     out.result,
                     explain,
-                    out.next_cursor.as_ref(),
+                    crate::protocol::budgeted_cursor(out.next_cursor.as_ref(), out.remaining_heap_bytes)?,
                     &mut lookup_key,
                 )
             }

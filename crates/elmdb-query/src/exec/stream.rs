@@ -26,6 +26,7 @@ pub(super) enum StreamOp {
         reverse: bool,
         last_emitted: Option<EntityKey>,
     },
+    ExternalId(ExternalIdScan),
     OrderIndex {
         cursor: Box<order::OrderIndexChunkCursor>,
         tmp: Vec<(EntityKey, Option<String>)>,
@@ -67,6 +68,93 @@ pub(super) enum StreamOp {
         input: Box<StreamOp>,
         remaining: u64,
     },
+}
+
+pub(super) struct ExternalIdScan {
+    pub(super) types: elmdb_engine::TypeMask,
+    pub(super) include_trashed: bool,
+    pub(super) reverse: bool,
+    pub(super) boundary: Option<String>,
+    pub(super) skip: u64,
+    pub(super) done: bool,
+}
+
+impl ExternalIdScan {
+    fn pull<R: KvRead>(&mut self, ctx: &mut ExecCtx<'_, R>, cap: usize, out: &mut KeyBatch) -> Result<bool> {
+        // This map is global. Check type and visibility in a second, sorted
+        // pass over each window. A storage scan cannot re-enter its snapshot.
+        let mut want = cap.saturating_add(self.skip.min(BATCH_SIZE as u64) as usize).min(BATCH_SIZE);
+        while !self.done && (out.len as usize) < cap {
+            ctx.check_cancel()?;
+            let bound = self.boundary.as_ref().map_or(Bound::Unbounded, |s| Bound::Excluded(s.as_bytes()));
+            let (start, end) = if self.reverse { (Bound::Unbounded, bound) } else { (bound, Bound::Unbounded) };
+            let mut candidates = Vec::new();
+            let mut scratch = 0;
+            let mut budget = ScanBudget::new(&mut scratch, ctx.remaining_heap(), ctx.budgets.cancel);
+            let stop = ctx.txn.scan_bounded_with(
+                ctx.dbs.ext_id,
+                start,
+                end,
+                self.reverse,
+                want,
+                |id, value| -> Result<_> {
+                    let key = EntityKey(u64::from_le_bytes(
+                        value
+                            .try_into()
+                            .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid ext_id posting"))?,
+                    ));
+                    let id = std::str::from_utf8(id)
+                        .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid external ID"))?;
+                    budget.charge(64 + id.len())?;
+                    candidates.push((key, id.to_owned(), true));
+                    Ok(std::ops::ControlFlow::<()>::Continue(()))
+                },
+            )?;
+            self.done = matches!(stop, elmdb_storage::BoundedScanStop::Exhausted(_));
+            ctx.explain.rows_scanned += candidates.len() as u64;
+
+            let check_header = !self.types.is_all() || !self.include_trashed;
+            if check_header && !candidates.is_empty() {
+                let mut order: Vec<_> = (0..candidates.len()).collect();
+                order.sort_unstable_by_key(|&i| candidates[i].0);
+                let keys: Vec<_> = order.iter().map(|&i| candidates[i].0.to_ne_bytes()).collect();
+                ctx.txn.get_many_with(ctx.dbs.entities, &keys, |idx, raw| -> Result<()> {
+                    let raw = raw.ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "missing ext_id entity"))?;
+                    let (header, _) = decode_row_header_ref(raw)?;
+                    candidates[order[idx]].2 =
+                        self.types.contains(header.type_id) && (self.include_trashed || !header.is_trashed());
+                    Ok(())
+                })?;
+            }
+            let count = candidates.len();
+            for (i, (key, id, visible)) in candidates.into_iter().enumerate() {
+                let fills_batch = visible && self.skip == 0 && out.len as usize + 1 == cap;
+                if i + 1 == count || fills_batch {
+                    self.boundary = Some(id.clone());
+                    self.done &= i + 1 == count;
+                }
+                if !visible {
+                    continue;
+                }
+                if self.skip > 0 {
+                    self.skip -= 1;
+                    continue;
+                }
+                out.push(key, 0.0);
+                ctx.record_resolved_ext_id(key, Some(id))?;
+                if fills_batch {
+                    break;
+                }
+            }
+            // Sparse types should not devolve into one seek per rejected key.
+            want = (want * 2).min(BATCH_SIZE);
+        }
+        if out.is_empty() {
+            return Ok(false);
+        }
+        ctx.explain.batches_pulled += 1;
+        Ok(true)
+    }
 }
 
 impl StreamOp {
@@ -219,6 +307,7 @@ impl StreamOp {
                     Ok(true)
                 }
             }
+            Self::ExternalId(scan) => scan.pull(ctx, cap, out),
             Self::OrderIndex { cursor, tmp } => {
                 tmp.clear();
                 let n = cursor.next_chunk(ctx.txn, &ctx.dbs, cap, tmp)?;
@@ -324,15 +413,21 @@ impl StreamOp {
             }
             Self::ValueIndex { db, cursor, tmp, is_covering, order_col } => {
                 tmp.clear();
-                let n = cursor.visit_budgeted(ctx.txn, *db, cap, ctx.cut_scan(), |ek, _, raw| {
-                    let ext = if ctx.collect_ext_ids {
-                        value::decode_ext_id_from_main_value(raw, *is_covering)?
-                    } else {
-                        None
-                    };
-                    tmp.push((ek, ext));
-                    Ok(())
-                })?;
+                let n = cursor.visit_budgeted(
+                    ctx.txn,
+                    *db,
+                    cap,
+                    ctx.budgets.cut_scan(&mut ctx.heap_used, ctx.meta_cache),
+                    |ek, _, raw, _| {
+                        let ext = if ctx.collect_ext_ids {
+                            value::decode_ext_id_from_main_value(raw, *is_covering)?
+                        } else {
+                            None
+                        };
+                        tmp.push((ek, ext));
+                        Ok(())
+                    },
+                )?;
                 if n == 0 {
                     return Ok(false);
                 }
@@ -344,7 +439,7 @@ impl StreamOp {
                     && let Some((last_ek, payload)) = cursor.last_entry()
                     && let Some(val) = value::decode_compound_column_for_cursor(payload, col_idx, hint)?
                 {
-                    ctx.last_cursor_field_value = Some((last_ek, field_id, val));
+                    ctx.retain_boundary(last_ek, field_id, std::borrow::Cow::Owned(val))?;
                 }
                 ctx.explain.batches_pulled += 1;
                 Ok(true)

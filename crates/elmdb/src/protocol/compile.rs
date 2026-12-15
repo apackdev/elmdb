@@ -111,7 +111,7 @@ where
                 let mut order_field_kind: Option<&FieldKind> = None;
                 let order = match by.as_str() {
                     "id" | "entityKey" => OrderSpec::EntityKey(odir),
-                    "externalId" => OrderSpec::Field { field: FieldId::EXTERNAL_ID, dir: odir, locale: None },
+                    "externalId" => OrderSpec::ExternalId(odir),
                     "score" => OrderSpec::Score(odir),
                     "field" => {
                         let fname = field.as_deref().ok_or_else(|| {
@@ -163,7 +163,7 @@ where
                             }
                             Some(Cursor::Score { score, key })
                         }
-                        OrderSpec::Field { field: FieldId::EXTERNAL_ID, .. } => {
+                        OrderSpec::ExternalId(_) => {
                             Some(Cursor::Field { value: CanonicalValue::String(aid.clone()), key })
                         }
                         OrderSpec::Field { .. } => {

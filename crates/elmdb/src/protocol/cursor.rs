@@ -7,6 +7,52 @@ pub(super) const CURSOR_KIND_FIELD: u8 = 3;
 pub(super) const CURSOR_KIND_OFFSET: u8 = 4;
 const WITH_ORDINAL: u8 = 0x80;
 
+// The v1 fingerprint predates the external-ID order variant. Preserve its
+// original representation even for nested order slices, without cloning the
+// plan or changing how plans are displayed to developers.
+struct V1Order<'a>(&'a OrderSpec);
+impl std::fmt::Debug for V1Order<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            OrderSpec::ExternalId(dir) => write!(f, "Field {{ field: FieldId(65535), dir: {dir:?}, locale: None }}"),
+            order => order.fmt(f),
+        }
+    }
+}
+
+struct V1Input<'a>(&'a LogicalNode);
+impl std::fmt::Debug for V1Input<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use LogicalNode::*;
+        match self.0 {
+            Source(_) => self.0.fmt(f),
+            Filter { input, expr } => {
+                f.debug_struct("Filter").field("input", &V1Input(input)).field("expr", expr).finish()
+            }
+            Score { input, spec } => {
+                f.debug_struct("Score").field("input", &V1Input(input)).field("spec", spec).finish()
+            }
+            Traverse { input, spec } => {
+                f.debug_struct("Traverse").field("input", &V1Input(input)).field("spec", spec).finish()
+            }
+            GraphAnalyze { input, spec } => {
+                f.debug_struct("GraphAnalyze").field("input", &V1Input(input)).field("spec", spec).finish()
+            }
+            Distinct { input } => f.debug_struct("Distinct").field("input", &V1Input(input)).finish(),
+            OrderSlice { input, order, after, limit } => f
+                .debug_struct("OrderSlice")
+                .field("input", &V1Input(input))
+                .field("order", &V1Order(order))
+                .field("after", after)
+                .field("limit", limit)
+                .finish(),
+            Terminal { input, terminal } => {
+                f.debug_struct("Terminal").field("input", &V1Input(input)).field("terminal", terminal).finish()
+            }
+        }
+    }
+}
+
 pub(super) fn plan_cursor_fingerprint(schema: &CompiledSchema, input: &LogicalNode, order: &OrderSpec) -> [u8; 16] {
     use sha2::{Digest, Sha256};
     use std::fmt::Write;
@@ -46,17 +92,40 @@ pub(super) fn plan_cursor_fingerprint(schema: &CompiledSchema, input: &LogicalNo
         let _ = write!(&mut w, "I({:?},{:?},{:?},{:?});", idx.id, idx.name, idx.type_id, idx.kind);
     }
     w.0.update(b"\x00");
-    let _ = write!(&mut w, "{input:?}");
+    let _ = write!(&mut w, "{:?}", V1Input(input));
     w.0.update(b"\x00");
-    let _ = write!(&mut w, "{order:?}");
+    let _ = write!(&mut w, "{:?}", V1Order(order));
     let digest = w.0.finalize();
     let mut out = [0u8; 16];
     out.copy_from_slice(&digest[..16]);
     out
 }
 
+fn raw_len(cursor: &Cursor) -> usize {
+    // Plan fingerprint, kind, key/offset, optional score or canonical
+    // sort value. An occurrence appends its ordinal to the same boundary.
+    match cursor {
+        Cursor::EntityKey(_) | Cursor::Offset(_) => 25,
+        Cursor::Score { .. } => 33,
+        Cursor::Field { value, .. } => {
+            25 + elmdb_wire::encoded_value_len_capped(value, usize::MAX).expect("in-memory value fits")
+        }
+        Cursor::Occurrence { boundary, .. } => raw_len(boundary) + 8,
+    }
+}
+
+/// The binary token and its hex string coexist during serialization.
+pub(crate) fn budgeted_cursor(cursor: Option<&Cursor>, remaining: usize) -> Result<Option<&Cursor>> {
+    if let Some(c) = cursor
+        && raw_len(c).saturating_mul(3).saturating_add(OPAQUE_CURSOR_PREFIX.len()) > remaining
+    {
+        return Err(ElmdbError::new(ErrorCode::ResourceLimit, "query cursor exceeds remaining heap budget"));
+    }
+    Ok(cursor)
+}
+
 pub(super) fn encode_opaque_cursor(plan_hash: &[u8; 16], cursor: &Cursor) -> String {
-    let mut raw = Vec::with_capacity(48);
+    let mut raw = Vec::with_capacity(raw_len(cursor));
     raw.extend_from_slice(plan_hash);
     let (cursor, ordinal) = match cursor {
         Cursor::Occurrence { boundary, ordinal } => (boundary.as_ref(), Some(*ordinal)),
@@ -165,7 +234,7 @@ pub(super) fn decode_opaque_cursor(
             }
             Ok(Cursor::Score { score, key })
         }
-        (CURSOR_KIND_FIELD, OrderSpec::Field { .. }) => {
+        (CURSOR_KIND_FIELD, OrderSpec::Field { .. } | OrderSpec::ExternalId(_)) => {
             let (value, consumed) = elmdb_wire::decode_value(&raw[25..])
                 .map_err(|_| ElmdbError::new(ErrorCode::InvalidArgument, "corrupt field cursor value"))?;
             if 25 + consumed != raw.len() {

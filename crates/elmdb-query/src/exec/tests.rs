@@ -175,7 +175,6 @@ fn estimate_conjunct_cost_covers_all_filter_variants() {
         meta_cache: None,
         force_unoptimized: false,
         heap_used: 0,
-        row_cache: FxHashMap::default(),
         raw_row_cache: FxHashMap::default(),
         visibility_cache: FxHashMap::default(),
         resolved_ext_ids: FxHashMap::default(),
@@ -400,7 +399,6 @@ fn stack3_cached_strategy_cursor_prefix_hits_and_bounds() {
         meta_cache: None,
         force_unoptimized: false,
         heap_used: 0,
-        row_cache: FxHashMap::default(),
         raw_row_cache: FxHashMap::default(),
         visibility_cache: FxHashMap::default(),
         resolved_ext_ids: FxHashMap::default(),
@@ -2297,7 +2295,6 @@ fn try_bind_filtered_value_order_selects_matching_single_field_index() {
         meta_cache: None,
         force_unoptimized: false,
         heap_used: 0,
-        row_cache: FxHashMap::default(),
         raw_row_cache: FxHashMap::default(),
         visibility_cache: FxHashMap::default(),
         resolved_ext_ids: FxHashMap::default(),
@@ -2825,7 +2822,6 @@ fn read_header_meta_caches_live_rows_and_skips_caching_trashed_rows() {
         recorder: &mut noop,
         explain: ExplainPlan::default(),
         heap_used: 0,
-        row_cache: FxHashMap::default(),
         raw_row_cache: FxHashMap::default(),
         visibility_cache: FxHashMap::default(),
         resolved_ext_ids: FxHashMap::default(),
@@ -3031,7 +3027,6 @@ fn eval_terminal_batch_fetch_cursor_field_fuzzy_dfa_and_rank_not_ready() {
         recorder: &mut noop,
         explain: ExplainPlan::default(),
         heap_used: 0,
-        row_cache: FxHashMap::default(),
         raw_row_cache: FxHashMap::default(),
         visibility_cache: FxHashMap::default(),
         cache_raw_rows: true,
@@ -3116,7 +3111,6 @@ fn eval_terminal_batch_fetch_cursor_field_fuzzy_dfa_and_rank_not_ready() {
         recorder: &mut noop_spy,
         explain: ExplainPlan::default(),
         heap_used: 0,
-        row_cache: FxHashMap::default(),
         raw_row_cache: FxHashMap::default(),
         visibility_cache: FxHashMap::default(),
         cache_raw_rows: true,
@@ -3159,7 +3153,6 @@ fn eval_terminal_batch_fetch_cursor_field_fuzzy_dfa_and_rank_not_ready() {
         recorder: &mut noop_tight,
         explain: ExplainPlan::default(),
         heap_used: 0,
-        row_cache: FxHashMap::default(),
         raw_row_cache: FxHashMap::default(),
         visibility_cache: FxHashMap::default(),
         cache_raw_rows: true,
@@ -3196,7 +3189,6 @@ fn eval_terminal_batch_fetch_cursor_field_fuzzy_dfa_and_rank_not_ready() {
         recorder: &mut noop_score,
         explain: ExplainPlan::default(),
         heap_used: 0,
-        row_cache: FxHashMap::default(),
         raw_row_cache: FxHashMap::default(),
         visibility_cache: FxHashMap::default(),
         cache_raw_rows: true,
@@ -3248,7 +3240,6 @@ fn eval_terminal_batch_fetch_cursor_field_fuzzy_dfa_and_rank_not_ready() {
         recorder: &mut noop2,
         explain: ExplainPlan::default(),
         heap_used: 0,
-        row_cache: FxHashMap::default(),
         raw_row_cache: FxHashMap::default(),
         visibility_cache: FxHashMap::default(),
         cache_raw_rows: true,
@@ -4117,21 +4108,17 @@ fn stage3b_covering_minmax_types_merge_isnull_and_topk_refund() {
     assert_eq!(out_ord.explain.order_pushdown.as_deref(), Some("ord_label"));
     assert!(out_ord.explain.batches_pulled >= 1, "OrderIndex stream must increment batches_pulled");
 
-    // 7. `TopKFieldEntry` exact heap-budget arithmetic (kills all `- -> + /` mutants on both shrink and grow!):
-    //    Sequence on unindexed `B.label` (`Asc, limit: 1`):
-    //      - `b-big` ("z"*400, est 424 B): initial push -> heap_used = 32 + 424 = 456 B
-    //      - `b-tiny` ("m", est 25 B): shrink refund -> 456 - (424 - 25) = 57 B
-    //      - `b-grow` ("a"*420, est 444 B): grow charge -> 57 + (444 - 25) = 476 B
-    //    Peak = 476 + 16 (`collect_all_pairs` `(EntityKey, f64)`) = 492 B:
-    //    Budget 496 MUST PASS (492 <= 496), killing grow `+` (526) & shrink `/` (859).
-    //    Budget 488 MUST FAIL (492 > 488), killing shrink `+` (442) & grow `/` (90).
+    // Keep these values below FIELD_ZSTD_THRESHOLD to isolate the TopK
+    // replacement arithmetic from the separate decompression scratch limit.
+    // One slot grows to 256 B, shrinks to 57 B and grows to 276 B.
+    // Collecting the last pair costs 16 B and reuses the retained boundary.
     drop(ro);
     eng.execute_batch(&[
         WireOp::Destroy { target: elmdb_wire::EntityTarget::ExternalId("b1".into()) },
         WireOp::Create {
             type_name: "B".into(),
             external_id: Some("b-big".into()),
-            fields: vec![("label".into(), CanonicalValue::String("z".repeat(400)))],
+            fields: vec![("label".into(), CanonicalValue::String("z".repeat(200)))],
         },
         WireOp::Create {
             type_name: "B".into(),
@@ -4141,7 +4128,7 @@ fn stage3b_covering_minmax_types_merge_isnull_and_topk_refund() {
         WireOp::Create {
             type_name: "B".into(),
             external_id: Some("b-grow".into()),
-            fields: vec![("label".into(), CanonicalValue::String("a".repeat(420)))],
+            fields: vec![("label".into(), CanonicalValue::String("a".repeat(220)))],
         },
     ])
     .unwrap();
@@ -4162,7 +4149,7 @@ fn stage3b_covering_minmax_types_merge_isnull_and_topk_refund() {
             &ro,
             &sc,
             &plan_topk_exact,
-            ExecBudgets { max_heap_bytes: 496, ..ExecBudgets::default() },
+            ExecBudgets { max_heap_bytes: 292, ..ExecBudgets::default() },
             &mut NoopReadRecorder,
         )
         .unwrap();
@@ -4174,7 +4161,7 @@ fn stage3b_covering_minmax_types_merge_isnull_and_topk_refund() {
             &ro,
             &sc,
             &plan_topk_exact,
-            ExecBudgets { max_heap_bytes: 488, ..ExecBudgets::default() },
+            ExecBudgets { max_heap_bytes: 291, ..ExecBudgets::default() },
             &mut NoopReadRecorder,
         )
         .unwrap_err();
@@ -4425,7 +4412,8 @@ fn stage3b_covering_minmax_types_merge_isnull_and_topk_refund() {
     let spans = hl_hits[0].highlights.as_ref().unwrap().get("lines").unwrap();
     assert_eq!(spans, &vec![(0, 0, 16), (0, 17, 21), (1, 0, 10)]);
     // Find exact heap peak by verifying tight pass/fail bounds around `hl_bytes = 109 B`
-    // (exact peak = 370 B once index-ID `Fuse([Bm25f, Bm25f])` skips full-table `cand_set`!):
+    // The two strings in the list each occupy a full CanonicalValue slot,
+    // in addition to the 322 bytes of payloads, row, scores and highlights.
     let mut peak = 300usize;
     while qe
         .execute_in_txn(
@@ -4441,7 +4429,7 @@ fn stage3b_covering_minmax_types_merge_isnull_and_topk_refund() {
         peak += 1;
         assert!(peak < 600, "unexpectedly high highlight heap peak");
     }
-    assert_eq!(peak, 370, "exact highlight peak must equal 370 B (kills hl_bytes arithmetic mutants)");
+    assert_eq!(peak, 322 + 2 * size_of::<CanonicalValue>(), "exact highlight peak");
     assert!(
         qe.execute_in_txn(
             &eng,
@@ -5008,7 +4996,6 @@ fn stage_d2_scan_budgets_count_pushdown_and_rrf_ta_exactness() {
             recorder: &mut noop,
             explain: ExplainPlan::default(),
             heap_used: 0,
-            row_cache: FxHashMap::default(),
             raw_row_cache: FxHashMap::default(),
             visibility_cache: FxHashMap::default(),
             resolved_ext_ids: FxHashMap::default(),
@@ -5074,7 +5061,6 @@ fn stage_d2_scan_budgets_count_pushdown_and_rrf_ta_exactness() {
             recorder: &mut noop2,
             explain: ExplainPlan::default(),
             heap_used: 0,
-            row_cache: FxHashMap::default(),
             raw_row_cache: FxHashMap::default(),
             visibility_cache: FxHashMap::default(),
             resolved_ext_ids: FxHashMap::default(),
@@ -5606,7 +5592,6 @@ fn stage_d2_spilled_blobs_covering_no_ext_id_dup_rows_and_ext_id_budgets() {
             recorder: &mut noop,
             explain: ExplainPlan::default(),
             heap_used: 0,
-            row_cache: FxHashMap::default(),
             raw_row_cache: FxHashMap::default(),
             visibility_cache: FxHashMap::default(),
             resolved_ext_ids: FxHashMap::default(),

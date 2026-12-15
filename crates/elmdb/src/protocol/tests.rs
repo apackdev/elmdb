@@ -70,10 +70,16 @@ fn stack3_protocol_cursor_codec_index_status_and_bounds() {
                 limit: Some(7),
             }),
         };
-        assert_eq!(
-            plan_cursor_fingerprint(&schema, &nested(legacy.clone()), &ord_sc),
-            plan_cursor_fingerprint(&schema, &nested(OrderSpec::ExternalId(dir)), &ord_sc)
-        );
+        // Same outer order, different inputs. A token from a nested
+        // order must never resume the unfiltered source or the reverse order.
+        let nested_hash = |dir| plan_cursor_fingerprint(&schema, &nested(OrderSpec::ExternalId(dir)), &ord_sc);
+        let hash = nested_hash(dir);
+        assert_eq!(hash, plan_cursor_fingerprint(&schema, &nested(legacy.clone()), &ord_sc));
+        let token = encode_opaque_cursor(&hash, &Cursor::Score { score: 1.0, key: EntityKey(7) });
+        assert!(decode_opaque_cursor(&token, &plan_cursor_fingerprint(&schema, &src, &ord_sc), &ord_sc).is_err());
+        if dir == OrderDir::Asc {
+            assert!(decode_opaque_cursor(&token, &nested_hash(OrderDir::Desc), &ord_sc).is_err());
+        }
         assert_eq!(
             plan_cursor_fingerprint(&schema, &src, &legacy),
             plan_cursor_fingerprint(&schema, &src, &OrderSpec::ExternalId(dir))

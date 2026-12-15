@@ -90,6 +90,19 @@ mod tests {
     use crate::{CanonicalValue, ErrorCode, decode_value_budgeted, encode_value};
 
     #[test]
+    fn cancellation_is_checked_before_reserving_collection_slots() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let cancel = AtomicBool::new(false);
+        let mut used = 0;
+        let mut budget = ScanBudget::new(&mut used, 300, Some(&cancel));
+        assert_eq!(budget.collection_capacity::<u8>(300).unwrap(), 300);
+        cancel.store(true, Ordering::Relaxed);
+        assert_eq!(budget.collection_capacity::<u8>(1).unwrap_err().code, ErrorCode::Cancelled);
+        assert_eq!(budget.used(), 300);
+        assert_eq!(ScanBudget::unbounded().collection_capacity::<u8>(300).unwrap(), 256);
+    }
+
+    #[test]
     fn collection_slots_and_scratch_share_one_limit() {
         let value = CanonicalValue::Object(vec![(
             "a".to_owned(),

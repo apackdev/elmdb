@@ -2044,6 +2044,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn row_and_preview_account_for_owned_fields_and_only_live_scratch() {
+        let row = make_row(
+            "doc",
+            BTreeMap::from([
+                (FieldId(1), CanonicalValue::String("abc".into())),
+                (FieldId(2), CanonicalValue::Bytes(vec![4, 5])),
+                (FieldId(3), CanonicalValue::String("a界".repeat(2048))),
+            ]),
+            BTreeMap::new(),
+        );
+        let encoded = encode_row(&row).unwrap();
+        let view = PackedRowRef::parse(&encoded.row_bytes).unwrap();
+        let retained = 64 + row.header.ext_id.len() + 3 * (16 + size_of::<CanonicalValue>()) + 3 + 2;
+        let mut used = 0;
+        let mut budget = ScanBudget::new(&mut used, retained, None);
+        let (inline, _, spills) =
+            view.decode_inline_and_plan_blobs_budgeted(false, true, |_| true, &mut budget).unwrap();
+        assert_eq!(inline.fields.len(), 2);
+        assert_eq!(budget.used(), retained);
+        let [(field, size)] = spills.as_slice() else { panic!("expected one spill") };
+        let compressed = &encoded.blobs[0].1;
+        assert_eq!(compressed[0], 1);
+        let mut plain = vec![0];
+        encode_value(&row.fields[field], &mut plain);
+        // A three-byte preview ends inside 界. Only the leading 'a' survives.
+        for (bytes, scratch) in [(compressed, *size), (&plain, 0)] {
+            let mut budget = ScanBudget::new(&mut used, retained + scratch, None);
+            assert_eq!(
+                decode_spilled_blob_budgeted(*size, bytes, Some(3), &mut budget).unwrap_err().code,
+                ErrorCode::ResourceLimit
+            );
+            assert_eq!(budget.used(), retained);
+            let mut budget = ScanBudget::new(&mut used, retained + scratch + 1, None);
+            let preview = decode_spilled_blob_budgeted(*size, bytes, Some(3), &mut budget).unwrap();
+            assert_eq!(preview, CanonicalValue::String("a".into()));
+            assert_eq!(budget.used(), retained + 1);
+            budget.release(1);
+        }
+    }
+
+    #[test]
     fn packed_row_spills_blobs_over_4kb_and_supports_single_field_lookup() {
         let big = "x".repeat(5000);
         let mut fields = BTreeMap::new();

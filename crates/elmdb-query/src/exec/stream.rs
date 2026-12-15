@@ -76,15 +76,16 @@ pub(super) struct ExternalIdScan {
     pub(super) reverse: bool,
     pub(super) boundary: Option<String>,
     pub(super) skip: u64,
-    pub(super) done: bool,
+    pub(super) remaining: u64,
 }
 
 impl ExternalIdScan {
     fn pull<R: KvRead>(&mut self, ctx: &mut ExecCtx<'_, R>, cap: usize, out: &mut KeyBatch) -> Result<bool> {
         // This map is global. Check type and visibility in a second, sorted
         // pass over each window. A storage scan cannot re-enter its snapshot.
+        let cap = self.remaining.min(cap as u64) as usize;
         let mut want = cap.saturating_add(self.skip.min(BATCH_SIZE as u64) as usize).min(BATCH_SIZE);
-        while !self.done && (out.len as usize) < cap {
+        while (out.len as usize) < cap {
             ctx.check_cancel()?;
             let bound = self.boundary.as_ref().map_or(Bound::Unbounded, |s| Bound::Excluded(s.as_bytes()));
             let (start, end) = if self.reverse { (Bound::Unbounded, bound) } else { (bound, Bound::Unbounded) };
@@ -115,7 +116,7 @@ impl ExternalIdScan {
                     Ok(std::ops::ControlFlow::<()>::Continue(()))
                 },
             )?;
-            self.done = matches!(stop, elmdb_storage::BoundedScanStop::Exhausted(_));
+            let mut exhausted = matches!(stop, elmdb_storage::BoundedScanStop::Exhausted(_));
             ctx.explain.rows_scanned += candidates.len() as u64;
 
             let mut staged = budget.used() - before;
@@ -140,10 +141,16 @@ impl ExternalIdScan {
             }
             let count = candidates.len();
             for (i, (key, id, visible)) in candidates.into_iter().enumerate() {
-                let fills_batch = visible && self.skip == 0 && out.len as usize + 1 == cap;
-                if i + 1 == count || fills_batch {
-                    self.done &= i + 1 == count;
-                    if !self.done {
+                let emit = visible && self.skip == 0;
+                if emit {
+                    self.remaining -= 1;
+                }
+                let fills_batch = emit && out.len as usize + 1 == cap;
+                if fills_batch || i + 1 == count {
+                    // A refill can reach the physical end beyond our last
+                    // emitted key. Resume there only if another pull is due.
+                    exhausted &= i + 1 == count;
+                    if !exhausted && self.remaining > 0 {
                         ctx.charge_heap(id.len())?;
                         self.boundary = Some(id.clone());
                     }
@@ -152,20 +159,21 @@ impl ExternalIdScan {
                 // and all remaining IDs stay live while the map grows.
                 staged -= id.len();
                 ctx.heap_used -= id.len();
-                if !visible {
-                    continue;
-                }
-                if self.skip > 0 {
+                if emit {
+                    out.push(key, 0.0);
+                    ctx.record_resolved_ext_id(key, Some(id))?;
+                    if fills_batch {
+                        break;
+                    }
+                } else if visible {
                     self.skip -= 1;
-                    continue;
-                }
-                out.push(key, 0.0);
-                ctx.record_resolved_ext_id(key, Some(id))?;
-                if fills_batch {
-                    break;
                 }
             }
             ctx.heap_used -= staged;
+            if exhausted {
+                self.remaining = 0;
+                break;
+            }
             // Sparse types should not devolve into one seek per rejected key.
             want = (want * 2).min(BATCH_SIZE);
         }

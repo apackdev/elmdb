@@ -264,7 +264,7 @@ pub(super) fn bind_order_plan<'a, R: KvRead>(
                 boundary,
                 reverse: *dir == OrderDir::Desc,
                 skip: offset,
-                done: false,
+                remaining: limit.unwrap_or(u64::MAX),
             }))
         }
         OrderPlan::TypeKeyOrder => {
@@ -645,7 +645,7 @@ pub(super) fn eval_order_slice<R: KvRead>(
             } else {
                 ctx.recorder.record_all_entities();
             }
-            return Ok(StreamOp::ExternalId(scan).with_limit(limit));
+            return Ok(StreamOp::ExternalId(scan));
         }
         BoundOrderPlan::TypeKeyOrder { type_id, include_trashed, after_key, reverse, offset } => {
             if offset > 0 {

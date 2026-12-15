@@ -9,6 +9,106 @@ fn default_heap_budget_is_64_mib() {
 }
 
 #[test]
+fn external_id_scan_pages_visible_rows_and_transfers_heap_charges() {
+    use elmdb_engine::{RawSchema, RawType};
+    use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
+    use elmdb_wire::{EntityTarget, WireOp};
+
+    let eng = Engine::open(SimKvStore::new(SimKvConfig::default()), SimClock::new(1_000)).unwrap();
+    let types = ["Doc", "Other"].map(|name| (name.into(), RawType::default())).into();
+    eng.set_schema(&RawSchema { types, relations: BTreeMap::new() }).unwrap();
+    let n = BATCH_SIZE + 5;
+    let id = |i: usize| format!("{i:04}");
+    let mut ops: Vec<_> = (0..n)
+        .rev()
+        .map(|i| WireOp::Create {
+            type_name: if i == 0 { "Other" } else { "Doc" }.into(),
+            external_id: Some(id(i)),
+            fields: vec![],
+        })
+        .collect();
+    ops.extend([1, n - 2].map(|i| WireOp::Trash { target: EntityTarget::ExternalId(id(i)) }));
+    eng.execute_batch(&ops).unwrap();
+
+    let qe = QueryEngine::new(8);
+    let run = |source, dir, after, limit, terminal, max_heap_bytes| {
+        let order = LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Source(source)),
+            order: OrderSpec::ExternalId(dir),
+            after,
+            limit,
+        };
+        let plan = LogicalPlan::new(LogicalNode::Terminal { input: Box::new(order), terminal });
+        qe.execute(&eng, &plan, ExecBudgets { max_heap_bytes, ..Default::default() })
+    };
+    let ids = |out: &QueryOutput| {
+        let QueryResult::Ids(keys) = &out.result else { panic!("expected IDs") };
+        keys.iter().map(|k| out.resolved_ext_ids[k].clone()).collect::<Vec<_>>()
+    };
+    let doc = eng.schema().type_by_name("Doc").unwrap().id;
+    let source = |include_trashed| SourceSpec::Type { type_id: doc, include_trashed };
+    let budget = DEFAULT_MAX_HEAP_BYTES;
+
+    // The first window loses two candidates. The refill reaches the end of the
+    // tree but fills the batch before consuming the last three candidates.
+    let full = run(source(false), OrderDir::Asc, None, None, TerminalSpec::Ids, budget).unwrap();
+    let expected: Vec<_> = (2..n).filter(|&i| i != n - 2).map(id).collect();
+    assert_eq!(ids(&full), expected);
+    assert_eq!(full.explain.order_pushdown.as_deref(), Some("ext_id"));
+    assert_eq!(full.explain.rows_scanned, (n + 3) as u64);
+    assert_eq!(full.explain.batches_pulled, 2);
+    assert_eq!(full.explain.rows_returned, expected.len() as u64);
+    // Only the returned pairs and their ID map survive the exhausted scan.
+    assert_eq!(budget - full.remaining_heap_bytes, expected.len() * (16 + 48 + id(0).len()));
+
+    // Neither the other type nor the trashed row can consume the offset.
+    let live = run(source(false), OrderDir::Asc, Some(Cursor::Offset(1)), Some(1), TerminalSpec::Ids, budget).unwrap();
+    assert_eq!(ids(&live), [id(3)]);
+    assert_eq!(live.explain.rows_scanned, 2 + 4);
+
+    let page = run(source(true), OrderDir::Desc, Some(Cursor::Offset(1)), Some(2), TerminalSpec::Ids, budget).unwrap();
+    assert_eq!(ids(&page), [id(n - 2), id(n - 3)]);
+    assert_eq!(page.explain.rows_scanned, 3);
+    let next = run(source(true), OrderDir::Desc, page.next_cursor, Some(2), TerminalSpec::Ids, budget).unwrap();
+    assert_eq!(ids(&next), [id(n - 4), id(n - 5)]);
+    assert_eq!(next.explain.rows_scanned, 2);
+
+    let sparse = SourceSpec::Type { type_id: eng.schema().type_by_name("Other").unwrap().id, include_trashed: false };
+    let rare = run(sparse, OrderDir::Desc, None, Some(1), TerminalSpec::Ids, budget).unwrap();
+    assert_eq!(rare.result, QueryResult::Ids(vec![eng.get_row(&id(0)).unwrap().unwrap().key]));
+    assert_eq!(rare.explain.order_pushdown, None);
+
+    // Four candidates overlap either the final growing ID map or the sorted
+    // header lookup. A count without visibility checks needs neither.
+    let after = Cursor::Field { value: CanonicalValue::String(id(1)), key: eng.get_row(&id(1)).unwrap().unwrap().key };
+    let bytes = id(0).len();
+    let window = 4 * (size_of::<(EntityKey, String, bool)>() + bytes);
+    let sort = 4 * (size_of::<usize>() + size_of::<[u8; 8]>());
+    for (include_trashed, terminal, peak) in [
+        (true, TerminalSpec::Ids, window + 4 * 48),
+        (true, TerminalSpec::Count, window + bytes),
+        (false, TerminalSpec::Count, window + sort),
+    ] {
+        let check = |max| {
+            run(
+                SourceSpec::AllEntities { include_trashed },
+                OrderDir::Asc,
+                Some(after.clone()),
+                Some(4),
+                terminal.clone(),
+                max,
+            )
+        };
+        let out = check(peak).unwrap();
+        assert_eq!(out.explain.rows_scanned, 4);
+        if matches!(terminal, TerminalSpec::Count) {
+            assert_eq!(out.remaining_heap_bytes, peak, "a completed page retains no scan boundary");
+        }
+        assert_eq!(check(peak - 1).unwrap_err().code, ErrorCode::ResourceLimit);
+    }
+}
+
+#[test]
 fn canonical_group_key_and_hash_unify_nested_numeric_variants() {
     let arr_int = CanonicalValue::Array(vec![CanonicalValue::Int(5), CanonicalValue::Int(0)]);
     let arr_flt = CanonicalValue::Array(vec![CanonicalValue::Float(5.0), CanonicalValue::Float(-0.0)]);

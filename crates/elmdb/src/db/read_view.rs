@@ -174,11 +174,12 @@ impl<'a, 's> ReadView<'a, 's> {
     }
 
     /// Reads projection cursor `name` within this pinned snapshot.
-    pub fn read_cursor(&self, name: &str) -> Result<Option<StoredCursorValue>> {
+    pub fn read_cursor(&self, name: &str) -> Result<Option<CursorReceipt>> {
         match self.txn {
             ReadViewTxn::Direct(ro) => ro.read_cursor(name).map_err(|e| ElmdbError::from(StorageError::from(e))),
             ReadViewTxn::Active(tx) => tx.read_cursor_in_tx(name).map_err(|e| ElmdbError::from(StorageError::from(e))),
         }
+        .map(|c| c.map(|value| self.db.cursor_receipt(value)))
     }
 
     /// Executes a compiled `LogicalPlan` within this pinned snapshot.

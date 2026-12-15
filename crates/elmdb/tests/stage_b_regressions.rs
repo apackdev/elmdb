@@ -447,6 +447,7 @@ fn pending_cursor_receipt_cannot_be_replayed_on_another_handle() {
             let pending = b.advance_cursor("p", None, &spec)?;
             assert_eq!(pending.native_pin, aborted.native_pin);
             assert_eq!(pending.rev, aborted.rev);
+            assert_eq!(b.advance_cursor("p", Some(&aborted), &spec).unwrap_err().code, ErrorCode::CursorMoved);
             let token = b.pending_cursor_receipt(pending.rev).unwrap();
             assert_ne!(expired, token);
             assert_eq!(b.resolve_pending_cursor_receipt(expired).unwrap_err().code, ErrorCode::CursorMoved);
@@ -471,7 +472,13 @@ fn pending_cursor_receipt_cannot_be_replayed_on_another_handle() {
             Ok((retry, current))
         })
         .unwrap();
-    assert_eq!(a.read_cursor("p").unwrap().as_ref(), Some(&pending));
+    let committed = a.read_cursor("p").unwrap().unwrap();
+    assert_eq!(*committed, *pending);
+    assert_eq!(committed.pending_id(), None);
+    for stale in [&aborted, &pending] {
+        let result = a.transact_scoped(TransactOptions::default(), || a.advance_cursor("p", Some(stale), &spec));
+        assert_eq!(result.unwrap_err().code, ErrorCode::CursorMoved);
+    }
     assert_eq!(b.pending_cursor_receipt(pending.rev), None);
     for handle in [&a, &b] {
         for receipt in [expired, token] {

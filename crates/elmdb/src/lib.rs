@@ -14,8 +14,8 @@ pub(crate) mod lifecycle;
 pub mod protocol;
 
 pub use db::{
-    BackupInto, Database, DrainDueWatch, HostBeforeCommitFn, HostEdgeDelta, HostEntityDelta, HostHookDelta,
-    OpenOptions, PrimaryRecord, ReadView, ScopedTransactReceipt, TransactOptions,
+    BackupInto, CursorReceipt, Database, DrainDueWatch, HostBeforeCommitFn, HostEdgeDelta, HostEntityDelta,
+    HostHookDelta, OpenOptions, PrimaryRecord, ReadView, ScopedTransactReceipt, TransactOptions,
 };
 pub use elmdb_engine::{
     BatchOutcome, BeforeCommitHook, Cardinality, CompiledSchema, EntityKey, FieldId, FieldMask, HookCtx, IndexId,

@@ -51,6 +51,7 @@ mod read_view;
 mod replace;
 mod txn;
 mod watches;
+pub use self::watches::CursorReceipt;
 
 #[cfg(test)]
 mod transaction_boundaries;
@@ -100,6 +101,7 @@ struct ActiveTxnSlot {
     phase: elmdb_engine::UnitPhase,
     cursors_touched: bool,
     cursor_receipts: Vec<(u64, u64)>,
+    cursor_reads: watches::CursorReads,
 }
 
 elmdb_storage::locks::sync::thread_local! {

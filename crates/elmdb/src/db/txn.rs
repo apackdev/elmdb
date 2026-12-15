@@ -209,6 +209,7 @@ impl Database {
                 sp_depth: u32,
                 cursors_touched: bool,
                 receipt_len: usize,
+                cursor_mark: (usize, usize),
                 armed: bool,
             }
             impl Drop for NestedGuard {
@@ -224,6 +225,7 @@ impl Database {
                                 }
                                 slot.cursors_touched = self.cursors_touched;
                                 slot.cursor_receipts.truncate(self.receipt_len);
+                                slot.cursor_reads.restore(self.cursor_mark);
                             }
                         });
                     }
@@ -253,6 +255,7 @@ impl Database {
                     sp_depth: depth,
                     cursors_touched: slot.cursors_touched,
                     receipt_len: slot.cursor_receipts.len(),
+                    cursor_mark: slot.cursor_reads.mark(),
                     armed: true,
                 })
             })?;
@@ -306,6 +309,7 @@ impl Database {
                     phase,
                     cursors_touched: false,
                     cursor_receipts: Vec::new(),
+                    cursor_reads: Default::default(),
                 },
             );
             Ok(())

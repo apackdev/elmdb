@@ -1128,7 +1128,10 @@ fn read_view_read_cursor_nested_scope_guard_and_retry_boundary() {
         })
         .unwrap();
     let cursor = db.read_scoped(|view| view.read_cursor("proj/test")).unwrap();
-    assert_eq!(cursor, Some(stored));
+    let cursor = cursor.unwrap();
+    assert_eq!(*cursor, *stored);
+    assert!(stored.pending_id().is_some());
+    assert_eq!(cursor.pending_id(), None);
     let missing = db.read_scoped(|view| view.read_cursor("proj/absent")).unwrap();
     assert!(missing.is_none());
 

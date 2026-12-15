@@ -37,7 +37,7 @@ impl Database {
         // Transfer hooks LAST so any fallible step above cannot strip `old_engine`'s hooks on error.
         let (prior, next) = (old_engine.schema(), new_engine.schema());
         for hook in self.host_hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter_mut() {
-            next.rebind_mask(&prior, &mut hook.wants);
+            hook.filter.rebind(&prior, &next);
         }
         new_engine.take_hooks_from(old_engine);
         Ok((new_engine, commit_seq, maint_seq, schema_epoch))

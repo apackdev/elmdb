@@ -97,7 +97,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         };
         let (prior, next) = (old.schema(), self.schema());
         for registration in &mut hooks {
-            next.rebind_mask(&prior, &mut registration.hook.wants);
+            registration.filter.rebind(&prior, &next);
         }
         let mut dst = self.hooks.lock();
         dst.next_id = next_id;
@@ -122,7 +122,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         let mut reg = self.hooks.lock();
         let id = reg.next_id;
         reg.next_id += 1;
-        reg.hooks.push(RegisteredHook { id, hook });
+        reg.hooks.push(RegisteredHook { id, filter: HookFilter::new(hook.wants), callback: hook.callback });
         id
     }
 
@@ -134,8 +134,11 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
     }
 
     pub fn has_matching_hooks(&self, touched: &TypeMask) -> bool {
-        let reg = self.hooks.lock();
-        reg.hooks.iter().any(|h| h.hook.wants.intersects(touched))
+        self.has_matching_hooks_in_schema(&self.schema(), touched)
+    }
+
+    pub fn has_matching_hooks_in_schema(&self, schema: &CompiledSchema, touched: &TypeMask) -> bool {
+        self.hooks.lock().hooks.iter_mut().any(|h| h.filter.resolve(schema).intersects(touched))
     }
 
     pub fn has_any_hooks(&self) -> bool {
@@ -145,10 +148,11 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
     /// Returns the union of all `TypeMask`s registered across Rust `beforeCommit` hooks
     /// (`TypeMask::empty()` when no Rust hooks are registered).
     pub fn hook_type_mask(&self) -> TypeMask {
-        let reg = self.hooks.lock();
+        let schema = self.schema();
+        let mut reg = self.hooks.lock();
         let mut mask = TypeMask::empty();
-        for h in &reg.hooks {
-            mask.union_with(&h.hook.wants);
+        for h in &mut reg.hooks {
+            mask.union_with(h.filter.resolve(&schema));
         }
         mask
     }
@@ -322,6 +326,8 @@ pub(super) fn load_schema<R: KvRead>(txn: &R, dbs: &SystemDbs) -> Result<Compile
             id.as_ref().try_into().map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid dataset ID"))?;
     }
     schema.replacement_epoch = read_generation(txn, dbs, b"replacement_epoch")?;
+    // Before cursor_epoch was persisted the fingerprint included the physical fence.
+    schema.cursor_epoch = read_optional_generation(txn, dbs, b"cursor_epoch")?.unwrap_or(schema.replacement_epoch);
     Ok(schema)
 }
 

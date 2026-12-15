@@ -275,9 +275,50 @@ pub struct BeforeCommitHook<S: KvStore, C: Clock> {
     pub callback: BeforeCommitFn<S, C>,
 }
 
+/// A hook follows IDs within a catalog (including renames) and names across
+/// replacements. A temporarily absent name must never match a reused ID.
+pub struct HookFilter {
+    bound: TypeMask,
+    missing: Vec<String>,
+}
+
+impl HookFilter {
+    pub fn new(bound: TypeMask) -> Self {
+        Self { bound, missing: Vec::new() }
+    }
+
+    pub fn rebind(&mut self, previous: &CompiledSchema, next: &CompiledSchema) {
+        if self.bound.is_all() {
+            return;
+        }
+        for ty in &previous.types {
+            if self.bound.contains(ty.id) {
+                self.missing.push(ty.name.clone());
+            }
+        }
+        self.bound = TypeMask::empty();
+        self.resolve(next);
+    }
+
+    /// Resolve deferred names against the caller's pinned catalog. In the
+    /// common case this is just a mask intersection with no catalog lookup.
+    pub fn resolve(&mut self, schema: &CompiledSchema) -> &TypeMask {
+        self.missing.retain(|name| {
+            if let Some(ty) = schema.type_by_name(name) {
+                self.bound.insert(ty.id);
+                false
+            } else {
+                true
+            }
+        });
+        &self.bound
+    }
+}
+
 struct RegisteredHook<S: KvStore, C: Clock> {
     id: u64,
-    hook: BeforeCommitHook<S, C>,
+    filter: HookFilter,
+    callback: BeforeCommitFn<S, C>,
 }
 
 /// Write transaction paired with `Engine`'s L2 `WriterLock` guard.
@@ -453,14 +494,10 @@ pub struct TxnCtx<'a, S: KvStore, C: Clock> {
     round_deltas: DeltaBatch,
     /// Snapshot of deltas visible to the currently executing `beforeCommit` hook round.
     active_hook_deltas: Option<DeltaBatch>,
-    /// Types touched in the current round (triggers `beforeCommit` cascade).
-    round_touched_types: TypeMask,
     /// Pending un-flushed deltas (flushed to `ProjectionSink` after every statement / batch).
     pending_deltas: DeltaBatch,
-    /// O(1) savepoint watermark stack referencing `delta_undo`.
+    /// One first-image journal per open native savepoint.
     saved_marks: Vec<SavepointMark>,
-    /// Append-only delta undo log populated only while at least one savepoint is active.
-    delta_undo: Vec<DeltaUndo>,
     /// True once any `beforeCommit` hook callback has actually been invoked in this attempt.
     hooks_invoked: bool,
 }

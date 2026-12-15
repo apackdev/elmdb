@@ -645,6 +645,7 @@ dependencies = [
  "elmdb-sim",
  "elmdb-storage",
  "elmdb-wire",
+ "getrandom 0.4.3",
  "hardwood",
  "shuttle",
  "tempfile",

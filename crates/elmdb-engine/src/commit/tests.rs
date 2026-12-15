@@ -3067,6 +3067,7 @@ fn stage3a_partial_write_blob_skip_multi_op_deltas_hooks_and_index_guards() {
     assert_eq!(d_m1.before.as_ref().unwrap().fields.get(&f_blob), Some(&CanonicalValue::String(big_a.clone())));
     assert_eq!(d_m1.after.as_ref().unwrap().fields.get(&f_blob), Some(&CanonicalValue::String(big_b.clone())));
 
+    blob_gets.store(0, Ordering::Relaxed);
     let out_m2 = eng
         .execute_batch(&[
             WireOp::Patch {
@@ -3079,6 +3080,7 @@ fn stage3a_partial_write_blob_skip_multi_op_deltas_hooks_and_index_guards() {
             },
         ])
         .unwrap();
+    assert_eq!(blob_gets.load(Ordering::Relaxed), 1, "the scalar patch must reuse the preceding blob change");
     let d_m2 = &out_m2.summary.as_ref().unwrap().entity_deltas[0];
     assert_eq!(d_m2.before.as_ref().unwrap().fields.get(&f_blob), Some(&CanonicalValue::String(big_b)));
     assert_eq!(d_m2.after.as_ref().unwrap().fields.get(&f_blob), Some(&CanonicalValue::String(big_a.clone())));

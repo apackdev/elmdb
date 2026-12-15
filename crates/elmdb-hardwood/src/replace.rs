@@ -188,14 +188,7 @@ impl HardwoodStore {
                 if let Some(hwm) = preserved_cursor_rev_hwm {
                     meta_rows.insert(META_CURSOR_REV_HWM.to_vec(), encode_meta_u64(hwm).to_vec());
                 }
-                meta_rows.insert(META_REPLACEMENT_EPOCH.to_vec(), encode_meta_u64(next_epoch).to_vec());
-                meta_rows.insert(META_FEED_DELETED_THROUGH.to_vec(), seq_to_be_bytes(deleted_through).to_vec());
-                if meta_rows.contains_key(b"format_magic".as_slice()) {
-                    meta_rows.insert(
-                        b"commit_seq".to_vec(),
-                        crate::layout::seq_to_u64(deleted_through).to_le_bytes().to_vec(),
-                    );
-                }
+                start_replacement_timeline(&mut meta_rows, next_epoch, deleted_through)?;
                 if incoming_dynamic.is_empty() {
                     meta_rows.remove(META_TREE_MANIFEST);
                 } else {
@@ -310,12 +303,7 @@ impl HardwoodStore {
             if let Some(hwm) = preserved_cursor_rev_hwm {
                 meta_rows.insert(META_CURSOR_REV_HWM.to_vec(), encode_meta_u64(hwm).to_vec());
             }
-            meta_rows.insert(META_REPLACEMENT_EPOCH.to_vec(), encode_meta_u64(next_epoch).to_vec());
-            meta_rows.insert(META_FEED_DELETED_THROUGH.to_vec(), seq_to_be_bytes(deleted_through).to_vec());
-            if meta_rows.contains_key(b"format_magic".as_slice()) {
-                meta_rows
-                    .insert(b"commit_seq".to_vec(), crate::layout::seq_to_u64(deleted_through).to_le_bytes().to_vec());
-            }
+            start_replacement_timeline(&mut meta_rows, next_epoch, deleted_through)?;
             if incoming_dynamic.is_empty() {
                 meta_rows.remove(META_TREE_MANIFEST);
             } else {
@@ -430,12 +418,7 @@ impl HardwoodStore {
             if let Some(hwm) = preserved_cursor_rev_hwm {
                 meta_rows.insert(META_CURSOR_REV_HWM.to_vec(), encode_meta_u64(hwm).to_vec());
             }
-            meta_rows.insert(META_REPLACEMENT_EPOCH.to_vec(), encode_meta_u64(next_epoch).to_vec());
-            meta_rows.insert(META_FEED_DELETED_THROUGH.to_vec(), seq_to_be_bytes(deleted_through).to_vec());
-            if meta_rows.contains_key(b"format_magic".as_slice()) {
-                meta_rows
-                    .insert(b"commit_seq".to_vec(), crate::layout::seq_to_u64(deleted_through).to_le_bytes().to_vec());
-            }
+            start_replacement_timeline(&mut meta_rows, next_epoch, deleted_through)?;
             if !preserved_dynamic.is_empty() {
                 meta_rows.insert(META_TREE_MANIFEST.to_vec(), encode_tree_manifest(&preserved_dynamic)?);
             }
@@ -523,6 +506,14 @@ impl HardwoodStore {
                     }
 
                     // Author a clean, self-consistent backup metadata timeline.
+                    // Capture the legacy cursor generation before resetting the backup's
+                    // physical fence. Newer sources already carry a logical cursor_epoch.
+                    if meta_rows.contains_key(b"format_magic".as_slice())
+                        && !meta_rows.contains_key(b"cursor_epoch".as_slice())
+                    {
+                        let source_epoch = crate::store::read_replacement_epoch_snap(snap)?;
+                        meta_rows.insert(b"cursor_epoch".to_vec(), encode_meta_u64(source_epoch).to_vec());
+                    }
                     meta_rows.insert(META_REPLACEMENT_EPOCH.to_vec(), encode_meta_u64(0).to_vec());
                     meta_rows
                         .insert(META_FEED_DELETED_THROUGH.to_vec(), seq_to_be_bytes(backup_deleted_through).to_vec());
@@ -557,6 +548,24 @@ impl HardwoodStore {
         }
         result
     }
+}
+
+/// A physical handle's replacement counter is local to one directory. Two
+/// branches of a backup can both reach epoch 1 with unrelated contents.
+fn start_replacement_timeline(
+    meta: &mut BTreeMap<Vec<u8>, Vec<u8>>,
+    next_epoch: u64,
+    deleted_through: Seq,
+) -> Result<(), HardwoodError> {
+    meta.insert(META_REPLACEMENT_EPOCH.to_vec(), encode_meta_u64(next_epoch).to_vec());
+    meta.insert(META_FEED_DELETED_THROUGH.to_vec(), seq_to_be_bytes(deleted_through).to_vec());
+    if meta.contains_key(b"format_magic".as_slice()) {
+        let mut generation = [0; 8];
+        getrandom::fill(&mut generation).map_err(|e| HardwoodError::Io(std::io::Error::other(e.to_string())))?;
+        meta.insert(b"cursor_epoch".to_vec(), generation.to_vec());
+        meta.insert(b"commit_seq".to_vec(), crate::layout::seq_to_u64(deleted_through).to_le_bytes().to_vec());
+    }
+    Ok(())
 }
 
 fn is_primary_tree(name: &[u8]) -> bool {

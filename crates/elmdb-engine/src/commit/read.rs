@@ -821,12 +821,19 @@ pub(super) fn bump_maint_seq<W: KvMut>(txn: &mut W, dbs: &SystemDbs) -> Result<u
 }
 
 pub(super) fn read_generation<R: KvRead>(txn: &R, dbs: &SystemDbs, key: &[u8]) -> Result<u64> {
-    let Some(bytes) = txn.get(dbs.meta, key)? else {
-        return Ok(0);
-    };
-    Ok(u64::from_be_bytes(
-        bytes.as_ref().try_into().map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid generation counter"))?,
-    ))
+    Ok(read_optional_generation(txn, dbs, key)?.unwrap_or(0))
+}
+
+pub(super) fn read_optional_generation<R: KvRead>(txn: &R, dbs: &SystemDbs, key: &[u8]) -> Result<Option<u64>> {
+    txn.get(dbs.meta, key)?
+        .map(|bytes| {
+            bytes
+                .as_ref()
+                .try_into()
+                .map(u64::from_be_bytes)
+                .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid generation counter"))
+        })
+        .transpose()
 }
 
 // Readers of a reset database can continue when the entire catalog is
@@ -842,11 +849,13 @@ fn schema_after_reset<R: KvRead>(
         return Ok(None);
     }
     let mut snapshot = load_schema(txn, dbs)?;
+    let cursor_epoch = std::mem::replace(&mut snapshot.cursor_epoch, cached.cursor_epoch);
     snapshot.replacement_epoch = cached.replacement_epoch;
     if &snapshot != cached {
         return Err(ElmdbError::new(ErrorCode::DataReplaced, "catalog replaced; adopt the replacement before reading"));
     }
     snapshot.replacement_epoch = generation;
+    snapshot.cursor_epoch = cursor_epoch;
     Ok(Some(Arc::new(snapshot)))
 }
 

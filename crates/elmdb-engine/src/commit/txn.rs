@@ -1,42 +1,28 @@
 use super::*;
 
 /// Per-flush accumulator that folds multiple mutations to the same entity/edge into one delta.
-#[derive(Clone)]
+#[derive(Default)]
 pub(super) struct DeltaBatch {
     pub(super) entities: BTreeMap<EntityKey, EntityDelta>,
     pub(super) edges: BTreeMap<RelKey, EdgeDelta>,
     edge_endpoint_types: FxHashMap<RelKey, (Option<TypeId>, Option<TypeId>)>,
-    touched_types: TypeMask,
-    touched_rel_kinds: BTreeSet<RelKindId>,
 }
 
 impl DeltaBatch {
-    pub(super) fn new() -> Self {
-        Self {
-            entities: BTreeMap::new(),
-            edges: BTreeMap::new(),
-            edge_endpoint_types: FxHashMap::default(),
-            touched_types: TypeMask::empty(),
-            touched_rel_kinds: BTreeSet::new(),
-        }
-    }
-
-    /// Returns `true` if a create+destroy net no-op removed an entry (so `touched_types` may need recomputation).
     pub(super) fn record_entity(
         &mut self,
         key: EntityKey,
         type_id: TypeId,
         before: Option<PackedRow>,
-        after: Option<PackedRow>,
+        mut after: Option<PackedRow>,
         changed_fields: FieldMask,
         liveness_changed: bool,
-    ) -> bool {
+    ) {
         match self.entities.get_mut(&key) {
             Some(existing) => {
                 if existing.before.is_none() && after.is_none() {
                     // Created and destroyed in the same transaction -> net no-op.
                     self.entities.remove(&key);
-                    true
                 } else {
                     if let (Some(eb), Some(nb)) = (&mut existing.before, before.as_ref()) {
                         for (&fid, val) in &nb.fields {
@@ -45,25 +31,33 @@ impl DeltaBatch {
                             }
                         }
                     }
+                    // A partial patch leaves untouched spills in storage. Move
+                    // earlier changes forward instead of decoding the blob again.
+                    // A later explicit unset always wins.
+                    if let Some(next) = &mut after
+                        && next.fields.len() < usize::from(next.header.field_count)
+                        && let Some(previous) = existing.after.take()
+                    {
+                        for (fid, value) in previous.fields {
+                            if existing.changed_fields.contains(fid) && !changed_fields.contains(fid) {
+                                next.fields.entry(fid).or_insert(value);
+                            }
+                        }
+                    }
                     existing.changed_fields.union_with(&changed_fields);
                     existing.liveness_changed |= liveness_changed;
                     existing.after = after;
-                    self.touched_types.insert(type_id);
-                    false
                 }
             }
             None => {
                 if before.is_some() || after.is_some() {
                     self.entities
                         .insert(key, EntityDelta { key, type_id, before, after, changed_fields, liveness_changed });
-                    self.touched_types.insert(type_id);
                 }
-                false
             }
         }
     }
 
-    /// Returns `true` if a link+unlink net no-op removed an entry.
     pub(super) fn record_edge(
         &mut self,
         key: RelKey,
@@ -71,65 +65,42 @@ impl DeltaBatch {
         before: Option<PackedEdge>,
         after: Option<PackedEdge>,
         endpoint_types: (Option<TypeId>, Option<TypeId>),
-    ) -> bool {
+    ) {
         match self.edges.get_mut(&key) {
             Some(existing) => {
                 if existing.before.is_none() && after.is_none() {
                     // Linked and unlinked in the same transaction -> net no-op.
                     self.edges.remove(&key);
                     self.edge_endpoint_types.remove(&key);
-                    true
                 } else {
                     existing.after = after;
-                    let entry = self.edge_endpoint_types.entry(key).or_insert((None, None));
-                    if let Some(t) = endpoint_types.0 {
-                        entry.0 = Some(t);
-                        self.touched_types.insert(t);
-                    }
-                    if let Some(t) = endpoint_types.1 {
-                        entry.1 = Some(t);
-                        self.touched_types.insert(t);
-                    }
-                    self.touched_rel_kinds.insert(kind);
-                    false
+                    let entry = self.edge_endpoint_types.entry(key).or_default();
+                    entry.0 = endpoint_types.0.or(entry.0);
+                    entry.1 = endpoint_types.1.or(entry.1);
                 }
             }
             None => {
                 if before.is_some() || after.is_some() {
                     self.edges.insert(key, EdgeDelta { key, kind, before, after });
                     self.edge_endpoint_types.insert(key, endpoint_types);
-                    self.touched_rel_kinds.insert(kind);
-                    if let Some(t) = endpoint_types.0 {
-                        self.touched_types.insert(t);
-                    }
-                    if let Some(t) = endpoint_types.1 {
-                        self.touched_types.insert(t);
-                    }
                 }
-                false
             }
         }
     }
 
-    pub(super) fn recompute_touched(&mut self) {
+    /// Derive masks only when a hook or summary consumes the coalesced
+    /// deltas. A rollback or net no-op never needs to scan unrelated rows.
+    fn touched_types(&self) -> TypeMask {
         let mut types = TypeMask::empty();
         for d in self.entities.values() {
             types.insert(d.type_id);
         }
-        let mut rels = BTreeSet::new();
-        for (&rk, e) in &self.edges {
-            rels.insert(e.kind);
-            if let Some(&(src_ty, dst_ty)) = self.edge_endpoint_types.get(&rk) {
-                if let Some(t) = src_ty {
-                    types.insert(t);
-                }
-                if let Some(t) = dst_ty {
-                    types.insert(t);
-                }
+        for &(source, target) in self.edge_endpoint_types.values() {
+            for ty in [source, target].into_iter().flatten() {
+                types.insert(ty);
             }
         }
-        self.touched_types = types;
-        self.touched_rel_kinds = rels;
+        types
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -137,27 +108,78 @@ impl DeltaBatch {
     }
 }
 
-/// Append-only undo entry enabling O(1) savepoint push and O(ops_in_savepoint) abort without
-/// deep-cloning accumulated `DeltaBatch` maps across `transact()` statements.
-pub(super) enum DeltaUndo {
-    PendingEntity(EntityKey, Option<EntityDelta>),
-    PendingEdge(RelKey, Option<EdgeDelta>, Option<(Option<TypeId>, Option<TypeId>)>),
-    RoundEntity(EntityKey, Option<EntityDelta>),
-    RoundEdge(RelKey, Option<EdgeDelta>, Option<(Option<TypeId>, Option<TypeId>)>),
-    TotalEntity(EntityKey, Option<EntityDelta>),
-    TotalEdge(RelKey, Option<EdgeDelta>, Option<(Option<TypeId>, Option<TypeId>)>),
-    PendingReplaced(DeltaBatch),
-    RoundReplaced(DeltaBatch),
+type EdgeImage = (EdgeDelta, (Option<TypeId>, Option<TypeId>));
+
+/// Only the first image of a key is observable on rollback. Store absence
+/// inline so creating a large batch does not reserve a row-sized slot per key.
+#[derive(Default)]
+struct BatchUndo {
+    entities: FxHashMap<EntityKey, Option<Box<EntityDelta>>>,
+    edges: FxHashMap<RelKey, Option<Box<EdgeImage>>>,
 }
 
+impl BatchUndo {
+    fn entity(&mut self, batch: &DeltaBatch, key: EntityKey) {
+        self.entities.entry(key).or_insert_with(|| batch.entities.get(&key).cloned().map(Box::new));
+    }
+
+    fn edge(&mut self, batch: &DeltaBatch, key: RelKey) {
+        self.edges.entry(key).or_insert_with(|| {
+            batch.edges.get(&key).map(|edge| Box::new((edge.clone(), batch.edge_endpoint_types[&key])))
+        });
+    }
+
+    /// A flush or hook round consumes even keys untouched in this savepoint.
+    fn capture(&mut self, batch: &DeltaBatch) {
+        for &key in batch.entities.keys() {
+            self.entity(batch, key);
+        }
+        for &key in batch.edges.keys() {
+            self.edge(batch, key);
+        }
+    }
+
+    fn merge(&mut self, child: Self) {
+        for (key, before) in child.entities {
+            self.entities.entry(key).or_insert(before);
+        }
+        for (key, before) in child.edges {
+            self.edges.entry(key).or_insert(before);
+        }
+    }
+
+    fn restore(self, batch: &mut DeltaBatch) {
+        if self.entities.is_empty() && self.edges.is_empty() {
+            return;
+        }
+        for (key, before) in self.entities {
+            if let Some(delta) = before {
+                batch.entities.insert(key, *delta);
+            } else {
+                batch.entities.remove(&key);
+            }
+        }
+        for (key, before) in self.edges {
+            if let Some(image) = before {
+                let (edge, endpoints) = *image;
+                batch.edges.insert(key, edge);
+                batch.edge_endpoint_types.insert(key, endpoints);
+            } else {
+                batch.edges.remove(&key);
+                batch.edge_endpoint_types.remove(&key);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
 pub(super) struct SavepointMark {
-    // Only the first image per key can be observed on rollback. PendingReplaced
-    // restores whole batches in reverse order, including across nested flushes.
-    saved_entities: std::collections::BTreeSet<EntityKey>,
     depth: u32,
-    undo_len: usize,
     dirty: bool,
-    round_touched_types: TypeMask,
+    took_round: bool,
+    pending: BatchUndo,
+    round: BatchUndo,
+    total: BatchUndo,
 }
 
 impl<S: KvStore, C: Clock> Engine<S, C> {
@@ -190,13 +212,11 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
             phase: elmdb_storage::UnitPhase::Writing { reads_from, commit_seq },
             now_ms,
             dirty: false,
-            total_deltas: DeltaBatch::new(),
-            round_deltas: DeltaBatch::new(),
+            total_deltas: DeltaBatch::default(),
+            round_deltas: DeltaBatch::default(),
             active_hook_deltas: None,
-            round_touched_types: TypeMask::empty(),
-            pending_deltas: DeltaBatch::new(),
+            pending_deltas: DeltaBatch::default(),
             saved_marks: Vec::new(),
-            delta_undo: Vec::new(),
             hooks_invoked: false,
         };
 
@@ -253,13 +273,11 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
             phase,
             now_ms,
             dirty: false,
-            total_deltas: DeltaBatch::new(),
-            round_deltas: DeltaBatch::new(),
+            total_deltas: DeltaBatch::default(),
+            round_deltas: DeltaBatch::default(),
             active_hook_deltas: None,
-            round_touched_types: TypeMask::empty(),
-            pending_deltas: DeltaBatch::new(),
+            pending_deltas: DeltaBatch::default(),
             saved_marks: Vec::new(),
-            delta_undo: Vec::new(),
             hooks_invoked: false,
         })
     }
@@ -288,13 +306,11 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
             phase: elmdb_storage::UnitPhase::Writing { reads_from, commit_seq },
             now_ms,
             dirty: false,
-            total_deltas: DeltaBatch::new(),
-            round_deltas: DeltaBatch::new(),
+            total_deltas: DeltaBatch::default(),
+            round_deltas: DeltaBatch::default(),
             active_hook_deltas: None,
-            round_touched_types: TypeMask::empty(),
-            pending_deltas: DeltaBatch::new(),
+            pending_deltas: DeltaBatch::default(),
             saved_marks: Vec::new(),
-            delta_undo: Vec::new(),
             hooks_invoked: false,
         };
 
@@ -457,10 +473,10 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
         changed_fields: FieldMask,
         liveness_changed: bool,
     ) {
-        if self.saved_marks.last_mut().is_some_and(|mark| mark.saved_entities.insert(key)) {
-            self.delta_undo.push(DeltaUndo::PendingEntity(key, self.pending_deltas.entities.get(&key).cloned()));
+        if let Some(mark) = self.saved_marks.last_mut() {
+            mark.pending.entity(&self.pending_deltas, key);
         }
-        let _ = self.pending_deltas.record_entity(key, type_id, before, after, changed_fields, liveness_changed);
+        self.pending_deltas.record_entity(key, type_id, before, after, changed_fields, liveness_changed);
     }
 
     pub(super) fn record_pending_edge(
@@ -471,26 +487,16 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
         after: Option<PackedEdge>,
         endpoint_types: (Option<TypeId>, Option<TypeId>),
     ) {
-        if !self.saved_marks.is_empty() {
-            self.delta_undo.push(DeltaUndo::PendingEdge(
-                key,
-                self.pending_deltas.edges.get(&key).cloned(),
-                self.pending_deltas.edge_endpoint_types.get(&key).copied(),
-            ));
+        if let Some(mark) = self.saved_marks.last_mut() {
+            mark.pending.edge(&self.pending_deltas, key);
         }
-        let _ = self.pending_deltas.record_edge(key, kind, before, after, endpoint_types);
+        self.pending_deltas.record_edge(key, kind, before, after, endpoint_types);
     }
 
-    /// Opens an explicit native LMDB nested savepoint and pushes an O(1) watermark onto the delta undo log.
+    /// Opens a native nested savepoint with an initially empty rollback journal.
     pub fn push_savepoint(&mut self) -> Result<u32> {
         let depth = self.txn.begin_savepoint()?;
-        self.saved_marks.push(SavepointMark {
-            saved_entities: Default::default(),
-            depth,
-            undo_len: self.delta_undo.len(),
-            dirty: self.dirty,
-            round_touched_types: self.round_touched_types.clone(),
-        });
+        self.saved_marks.push(SavepointMark { depth, dirty: self.dirty, ..Default::default() });
         Ok(depth)
     }
 
@@ -509,11 +515,14 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
             self.abort_savepoint(depth);
             return Err(err.into());
         }
-        if let Some(pos) = self.saved_marks.iter().rposition(|m| m.depth == depth) {
-            self.saved_marks.truncate(pos);
-            if self.saved_marks.is_empty() {
-                self.delta_undo.clear();
-            }
+        if self.saved_marks.last().is_some_and(|mark| mark.depth == depth)
+            && let Some(child) = self.saved_marks.pop()
+            && let Some(parent) = self.saved_marks.last_mut()
+        {
+            parent.pending.merge(child.pending);
+            parent.round.merge(child.round);
+            parent.total.merge(child.total);
+            parent.took_round |= child.took_round;
         }
         Ok(())
     }
@@ -532,7 +541,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
         self.commit_savepoint_no_flush(depth)
     }
 
-    /// Aborts (rolls back) the top-most explicit nested savepoint and replays the delta undo log in O(ops).
+    /// Rolls back this savepoint and any open descendants, newest first.
     pub fn abort_savepoint(&mut self, depth: u32) {
         if depth == 0 {
             return;
@@ -543,143 +552,55 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                 break;
             }
         }
-        if let Some(pos) = self.saved_marks.iter().rposition(|m| m.depth == depth) {
-            let mark = self.saved_marks.swap_remove(pos);
-            self.saved_marks.truncate(pos);
-            let mut round_touched_dirty = false;
-            for entry in self.delta_undo.drain(mark.undo_len..).rev() {
-                match entry {
-                    DeltaUndo::PendingEntity(k, prev) => match prev {
-                        Some(d) => {
-                            self.pending_deltas.entities.insert(k, d);
-                        }
-                        None => {
-                            self.pending_deltas.entities.remove(&k);
-                        }
-                    },
-                    DeltaUndo::PendingEdge(k, prev, prev_ep) => {
-                        match prev {
-                            Some(e) => {
-                                self.pending_deltas.edges.insert(k, e);
-                            }
-                            None => {
-                                self.pending_deltas.edges.remove(&k);
-                            }
-                        }
-                        match prev_ep {
-                            Some(ep) => {
-                                self.pending_deltas.edge_endpoint_types.insert(k, ep);
-                            }
-                            None => {
-                                self.pending_deltas.edge_endpoint_types.remove(&k);
-                            }
-                        }
-                    }
-                    DeltaUndo::RoundEntity(k, prev) => {
-                        round_touched_dirty = true;
-                        match prev {
-                            Some(d) => {
-                                self.round_deltas.entities.insert(k, d);
-                            }
-                            None => {
-                                self.round_deltas.entities.remove(&k);
-                            }
-                        }
-                    }
-                    DeltaUndo::RoundEdge(k, prev, prev_ep) => {
-                        round_touched_dirty = true;
-                        match prev {
-                            Some(e) => {
-                                self.round_deltas.edges.insert(k, e);
-                            }
-                            None => {
-                                self.round_deltas.edges.remove(&k);
-                            }
-                        }
-                        match prev_ep {
-                            Some(ep) => {
-                                self.round_deltas.edge_endpoint_types.insert(k, ep);
-                            }
-                            None => {
-                                self.round_deltas.edge_endpoint_types.remove(&k);
-                            }
-                        }
-                    }
-                    DeltaUndo::TotalEntity(k, prev) => match prev {
-                        Some(d) => {
-                            self.total_deltas.entities.insert(k, d);
-                        }
-                        None => {
-                            self.total_deltas.entities.remove(&k);
-                        }
-                    },
-                    DeltaUndo::TotalEdge(k, prev, prev_ep) => {
-                        match prev {
-                            Some(e) => {
-                                self.total_deltas.edges.insert(k, e);
-                            }
-                            None => {
-                                self.total_deltas.edges.remove(&k);
-                            }
-                        }
-                        match prev_ep {
-                            Some(ep) => {
-                                self.total_deltas.edge_endpoint_types.insert(k, ep);
-                            }
-                            None => {
-                                self.total_deltas.edge_endpoint_types.remove(&k);
-                            }
-                        }
-                    }
-                    DeltaUndo::PendingReplaced(batch) => {
-                        self.pending_deltas = batch;
-                    }
-                    DeltaUndo::RoundReplaced(batch) => {
-                        round_touched_dirty = false;
-                        self.round_deltas = batch;
-                        self.active_hook_deltas = None;
-                    }
-                }
+        while self.saved_marks.last().is_some_and(|mark| mark.depth >= depth) {
+            let mark = self.saved_marks.pop().expect("checked nonempty stack");
+            mark.pending.restore(&mut self.pending_deltas);
+            mark.round.restore(&mut self.round_deltas);
+            mark.total.restore(&mut self.total_deltas);
+            if mark.took_round {
+                self.active_hook_deltas = None;
             }
-            if round_touched_dirty {
-                self.round_deltas.touched_types = mark.round_touched_types.clone();
-            }
-            self.round_touched_types = mark.round_touched_types;
             self.dirty = mark.dirty;
-            if self.saved_marks.is_empty() {
-                self.delta_undo.clear();
-            }
         }
+    }
+
+    fn take_round_deltas(&mut self) -> DeltaBatch {
+        if let Some(mark) = self.saved_marks.last_mut() {
+            mark.round.capture(&self.round_deltas);
+            mark.took_round = true;
+        }
+        std::mem::take(&mut self.round_deltas)
     }
 
     /// Takes the current round's pending deltas for a host-driven `beforeCommit` hook round.
     /// Returns `Ok(None)` when no types were touched in the latest round.
     pub fn take_hook_round(&mut self) -> Result<Option<HookRoundSnapshot>> {
         self.flush_projections()?;
-        if self.round_touched_types.is_empty() {
+        let touched_types = self.round_deltas.touched_types();
+        if touched_types.is_empty() {
             return Ok(None);
         }
-        let touched_types = std::mem::replace(&mut self.round_touched_types, TypeMask::empty());
-        let deltas = std::mem::replace(&mut self.round_deltas, DeltaBatch::new());
-        if !self.saved_marks.is_empty() {
-            self.delta_undo.push(DeltaUndo::RoundReplaced(deltas.clone()));
-        }
+        let deltas = self.take_round_deltas();
         let entity_deltas: Vec<EntityDelta> = deltas.entities.values().cloned().collect();
         let edge_deltas: Vec<EdgeDelta> = deltas.edges.values().cloned().collect();
         self.active_hook_deltas = Some(deltas);
         Ok(Some(HookRoundSnapshot { commit_seq: self.commit_seq(), touched_types, entity_deltas, edge_deltas }))
     }
 
+    fn matching_rust_hooks(&self, touched_types: &TypeMask) -> Vec<BeforeCommitFn<S, C>> {
+        let mut reg = self.engine.hooks.lock();
+        let mut callbacks = Vec::new();
+        for hook in &mut reg.hooks {
+            if hook.filter.resolve(&self.schema).intersects(touched_types) {
+                callbacks.push(Arc::clone(&hook.callback));
+            }
+        }
+        callbacks
+    }
+
     /// Runs registered Rust `Engine` `beforeCommit` hooks matching `touched_types` for the current round.
     pub fn run_rust_hooks_for_round(&mut self, touched_types: &TypeMask) -> Result<()> {
-        let matching: Vec<BeforeCommitFn<S, C>> = {
-            let reg = self.engine.hooks.lock();
-            reg.hooks
-                .iter()
-                .filter(|h| h.hook.wants.intersects(touched_types))
-                .map(|h| Arc::clone(&h.hook.callback))
-                .collect()
-        };
+        let matching = self.matching_rust_hooks(touched_types);
         for cb in matching {
             self.hooks_invoked = true;
             cb(self)?;
@@ -724,7 +645,6 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
             return Ok(None);
         }
         self.ensure_write_ready()?;
-        self.total_deltas.recompute_touched();
         let commit_seq = self.commit_seq();
         self.txn.put(self.engine.dbs.meta, META_COMMIT_SEQ_KEY, &commit_seq.to_le_bytes())?;
         let (receipt, durable, summary) = self.commit_with_summary_and_sync(want_summary, force_sync)?;
@@ -822,23 +742,17 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
         self.txn.with_savepoint(|txn| projections.apply_deltas(txn, schema, dbs, &entity_vec, &edge_vec))?;
 
         self.dirty = true;
-        let track_undo = !self.saved_marks.is_empty();
-        let batch = std::mem::replace(&mut self.pending_deltas, DeltaBatch::new());
-        let ep_map = if track_undo {
-            let map = batch.edge_endpoint_types.clone();
-            self.delta_undo.push(DeltaUndo::PendingReplaced(batch));
-            map
-        } else {
-            batch.edge_endpoint_types
-        };
+        let batch = std::mem::take(&mut self.pending_deltas);
+        if let Some(mark) = self.saved_marks.last_mut() {
+            mark.pending.capture(&batch);
+        }
 
-        let mut round_removed = false;
         for d in entity_vec {
-            if track_undo {
-                self.delta_undo.push(DeltaUndo::RoundEntity(d.key, self.round_deltas.entities.get(&d.key).cloned()));
-                self.delta_undo.push(DeltaUndo::TotalEntity(d.key, self.total_deltas.entities.get(&d.key).cloned()));
+            if let Some(mark) = self.saved_marks.last_mut() {
+                mark.round.entity(&self.round_deltas, d.key);
+                mark.total.entity(&self.total_deltas, d.key);
             }
-            round_removed |= self.round_deltas.record_entity(
+            self.round_deltas.record_entity(
                 d.key,
                 d.type_id,
                 d.before.clone(),
@@ -846,53 +760,23 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                 d.changed_fields.clone(),
                 d.liveness_changed,
             );
-            let _ = self.total_deltas.record_entity(
-                d.key,
-                d.type_id,
-                d.before,
-                d.after,
-                d.changed_fields,
-                d.liveness_changed,
-            );
+            self.total_deltas.record_entity(d.key, d.type_id, d.before, d.after, d.changed_fields, d.liveness_changed);
         }
         for e in edge_vec {
-            let ep = ep_map.get(&e.key).copied().unwrap_or((None, None));
-            if track_undo {
-                self.delta_undo.push(DeltaUndo::RoundEdge(
-                    e.key,
-                    self.round_deltas.edges.get(&e.key).cloned(),
-                    self.round_deltas.edge_endpoint_types.get(&e.key).copied(),
-                ));
-                self.delta_undo.push(DeltaUndo::TotalEdge(
-                    e.key,
-                    self.total_deltas.edges.get(&e.key).cloned(),
-                    self.total_deltas.edge_endpoint_types.get(&e.key).copied(),
-                ));
+            let ep = batch.edge_endpoint_types.get(&e.key).copied().unwrap_or((None, None));
+            if let Some(mark) = self.saved_marks.last_mut() {
+                mark.round.edge(&self.round_deltas, e.key);
+                mark.total.edge(&self.total_deltas, e.key);
             }
-            round_removed |= self.round_deltas.record_edge(e.key, e.kind, e.before.clone(), e.after.clone(), ep);
-            let _ = self.total_deltas.record_edge(e.key, e.kind, e.before, e.after, ep);
+            self.round_deltas.record_edge(e.key, e.kind, e.before.clone(), e.after.clone(), ep);
+            self.total_deltas.record_edge(e.key, e.kind, e.before, e.after, ep);
         }
-        if round_removed {
-            self.round_deltas.recompute_touched();
-        }
-        self.round_touched_types = self.round_deltas.touched_types.clone();
         Ok(())
     }
 
     pub(super) fn run_before_commit_cascade(&mut self) -> Result<()> {
         for round in 0..=MAX_HOOK_ROUNDS {
-            if self.round_touched_types.is_empty() {
-                self.active_hook_deltas = None;
-                return Ok(());
-            }
-            let matching: Vec<BeforeCommitFn<S, C>> = {
-                let reg = self.engine.hooks.lock();
-                reg.hooks
-                    .iter()
-                    .filter(|h| h.hook.wants.intersects(&self.round_touched_types))
-                    .map(|h| Arc::clone(&h.hook.callback))
-                    .collect()
-            };
+            let matching = self.matching_rust_hooks(&self.round_deltas.touched_types());
             if matching.is_empty() {
                 self.active_hook_deltas = None;
                 return Ok(());
@@ -905,9 +789,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                 ));
             }
             let mut guard = self.begin_savepoint_guard()?;
-            guard.round_touched_types = TypeMask::empty();
-            let deltas = std::mem::replace(&mut guard.round_deltas, DeltaBatch::new());
-            guard.delta_undo.push(DeltaUndo::RoundReplaced(deltas.clone()));
+            let deltas = guard.take_round_deltas();
             guard.active_hook_deltas = Some(deltas);
             for cb in matching {
                 guard.hooks_invoked = true;
@@ -941,8 +823,15 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
             prev_seq: self.prev_commit_seq,
             maint_seq,
             schema_epoch: self.schema.epoch,
-            touched_types: self.total_deltas.touched_types,
-            touched_rel_kinds: self.total_deltas.touched_rel_kinds.into_iter().collect(),
+            touched_types: self.total_deltas.touched_types(),
+            touched_rel_kinds: self
+                .total_deltas
+                .edges
+                .values()
+                .map(|e| e.kind)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
             entity_deltas: self.total_deltas.entities.into_values().collect(),
             edge_deltas: self.total_deltas.edges.into_values().collect(),
         });

@@ -41,7 +41,7 @@ pub type HostBeforeCommitFn = Arc<dyn Fn(&HostHookDelta) -> Result<Option<Vec<u8
 
 pub(super) struct RegisteredHostHook {
     id: u64,
-    pub(super) wants: TypeMask,
+    pub(super) filter: elmdb_engine::commit::HookFilter,
     callback: HostBeforeCommitFn,
 }
 
@@ -387,15 +387,17 @@ impl Database {
             let Some(snap) = round_snap else {
                 return Ok(());
             };
-            let matching_host: Vec<HostBeforeCommitFn> = {
-                let guard = self.host_hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard
-                    .iter()
-                    .filter(|h| h.wants.intersects(&snap.touched_types))
-                    .map(|h| Arc::clone(&h.callback))
-                    .collect()
-            };
-            let has_rust = eng.has_matching_hooks(&snap.touched_types);
+            let (matching_host, has_rust) = self.with_active_ctx(|ctx| {
+                let has_rust = eng.has_matching_hooks_in_schema(ctx.schema(), &snap.touched_types);
+                let mut guard = self.host_hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut matching_host = Vec::new();
+                for hook in &mut *guard {
+                    if hook.filter.resolve(ctx.schema()).intersects(&snap.touched_types) {
+                        matching_host.push(Arc::clone(&hook.callback));
+                    }
+                }
+                Ok((matching_host, has_rust))
+            })?;
             if matching_host.is_empty() && !has_rust {
                 self.with_active_ctx_mut(|ctx| ctx.finish_hook_round())?;
                 return Ok(());
@@ -596,7 +598,7 @@ impl Database {
         if self.lifecycle.closed.load(Ordering::SeqCst) {
             return Err(ElmdbError::new(ErrorCode::Closed, "database is closed"));
         }
-        guard.push(RegisteredHostHook { id, wants, callback });
+        guard.push(RegisteredHostHook { id, filter: elmdb_engine::commit::HookFilter::new(wants), callback });
         Ok(id)
     }
 

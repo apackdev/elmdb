@@ -22,7 +22,7 @@ pub(super) fn plan_cursor_fingerprint(schema: &CompiledSchema, input: &LogicalNo
     let mut w = Sha256FmtWriter(Sha256::new());
     w.0.update(b"elmdb-cursor-v1");
     w.0.update(schema.dataset_id);
-    w.0.update(schema.replacement_epoch.to_le_bytes());
+    w.0.update(schema.cursor_epoch.to_le_bytes());
     // Hash all logical schema definitions (`types`, `fields`, `relations`, and logical `indexes`)
     // while omitting physical `idx.tree_gen` and `schema.epoch` so ping-pong maintenance swaps
     // (`rebuild`, HNSW `compact_now`) preserve in-flight cursors while any logical schema mutation

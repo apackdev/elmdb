@@ -1077,11 +1077,11 @@ impl HardwoodStore {
         if seq == Seq::NONE {
             return Ok(Durability::Durable);
         }
-        let db = self.require_rw()?;
-        let head = db.committed();
-        let sync_target = crate::durability::effective_sync_target(seq, head);
-        let outcome = db.wait_durable(sync_target)?;
-        if sync_target == seq { Ok(outcome) } else { Ok(db.durable(seq)?) }
+        // Hardwood chooses the epoch commit needed to settle an older sequence
+        // under the sync lock (Hold::answered_by). Waiting on a surrogate here
+        // and then calling durable(seq) leaves a recovery window between calls
+        // in which even a previously durable sequence can read as NotYet.
+        Ok(self.require_rw()?.wait_durable(seq)?)
     }
 
     /// Waits until `seq` is durable, failing with [`HardwoodError::DurabilityLost`] if lost or

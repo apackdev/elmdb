@@ -536,7 +536,7 @@ pub struct TxnCtx<'a, S: KvStore, C: Clock> {
     /// Deltas produced in the current round (delivered to `beforeCommit` hooks on the next round).
     round_deltas: DeltaBatch,
     /// Snapshot of deltas visible to the currently executing `beforeCommit` hook round.
-    active_hook_deltas: Option<DeltaBatch>,
+    active_hook_deltas: Option<Arc<DeltaBatch>>,
     /// Pending un-flushed deltas (flushed to `ProjectionSink` after every statement / batch).
     pending_deltas: DeltaBatch,
     /// One first-image journal per open native savepoint.

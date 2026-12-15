@@ -47,6 +47,7 @@ fn repeated_small_changes_to_one_row() {
     // subsequent delta. Releasing each child must retain only the first image
     // in the enclosing savepoint, including across projection flushes.
     let mut nested_peaks = Vec::new();
+    let mut nested_allocations = Vec::new();
     for changes in [4, 128] {
         let body = CanonicalValue::String(format!("{changes}-{}", "y".repeat(bytes)));
         let prof = dhat::Profiler::builder().testing().trim_backtraces(Some(4)).build();
@@ -70,13 +71,18 @@ fn repeated_small_changes_to_one_row() {
             Ok(())
         })
         .unwrap();
-        let peak = dhat::HeapStats::get().max_bytes;
+        let stats = dhat::HeapStats::get();
+        let peak = stats.max_bytes;
+        nested_allocations.push(stats.total_bytes);
         drop(prof);
         assert_eq!(db.get_field("d", "body").unwrap(), Some(body));
         assert_eq!(db.get_field("d", "n").unwrap(), Some(CanonicalValue::Int(127)));
         eprintln!("nested changes={changes} changed_body={bytes} peak={peak}");
         nested_peaks.push(peak);
     }
+    // The earlier body must not be cloned on each scalar update. Allow
+    // ample room for per-operation storage and projection bookkeeping.
+    assert!(nested_allocations[1] < nested_allocations[0] + 8 * 1024 * 1024, "{nested_allocations:?}");
     assert!(
         nested_peaks[1] < nested_peaks[0] + 2 * 1024 * 1024,
         "released children should retain one rollback image per key"

@@ -4212,3 +4212,25 @@ fn open_with_mode_existing_only_rejects_uninitialized_store_and_opens_initialize
         })
         .unwrap();
 }
+
+#[test]
+fn aborting_parent_restores_active_hook_round_and_queued_changes() {
+    let engine = Arc::new(Engine::open(SimKvStore::new(SimKvConfig::default()), SimClock::new(1)).unwrap());
+    let types = BTreeMap::from([("Doc".into(), RawType::default())]);
+    engine.set_schema(&RawSchema { types, relations: BTreeMap::new() }).unwrap();
+    let create = |id: &str| WireOp::Create { type_name: "Doc".into(), external_id: Some(id.into()), fields: vec![] };
+    let mut ctx = engine.begin_owned_txn().unwrap();
+    ctx.exec(&create("a")).unwrap();
+    let first = ctx.take_hook_round().unwrap().unwrap().entity_deltas[0].key;
+    ctx.exec(&create("b")).unwrap();
+    let parent = ctx.push_savepoint().unwrap();
+    let child = ctx.push_savepoint().unwrap();
+    ctx.finish_hook_round().unwrap();
+    let second = ctx.take_hook_round().unwrap().unwrap().entity_deltas[0].key;
+    assert_ne!(first, second);
+    ctx.commit_savepoint(child).unwrap();
+    ctx.abort_savepoint(parent);
+    assert_eq!(ctx.entity_deltas().iter().map(|d| d.key).collect::<Vec<_>>(), [first]);
+    ctx.finish_hook_round().unwrap();
+    assert_eq!(ctx.take_hook_round().unwrap().unwrap().entity_deltas[0].key, second);
+}

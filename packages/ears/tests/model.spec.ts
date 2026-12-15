@@ -275,6 +275,50 @@ afterEach(() => {
 });
 
 describe('@elmdb/ears fast-check model-based oracle suite', () => {
+  it('resumes at the same prefix across page sizes after the boundary is replaced', () => {
+    const id = fc.tuple(fc.constantFrom('d', 'ü', '猫', '😺'), fc.nat(99)).map(([prefix, n]) => prefix + n);
+    const ids = fc.uniqueArray(id, { minLength: 9, maxLength: 9 });
+    const schema = { types: { Doc: { fields: {} }, Other: { fields: {} } }, relations: {} };
+    fc.assert(
+      fc.property(ids, fc.integer({ min: 1, max: 7 }), fc.boolean(), (keys, size, ascending) => {
+        const handle = temps.open({ schema });
+        try {
+          const engine = createEarsEngine({ database: handle.database });
+          const [added, ...before] = keys;
+          engine.batch(batch => {
+            for (const id of before) batch.create('Doc', {}, id);
+          });
+          const sorted = [...keys].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+          if (!ascending) sorted.reverse();
+          const prefix = sorted.filter(id => id !== added).slice(0, size);
+          const boundary = prefix[size - 1];
+          const query = engine.query.of('Doc').orderById(ascending ? 'asc' : 'desc');
+          const first = query.limit(size).page();
+          expect(first.rows.map(row => row.id)).toEqual(prefix);
+
+          engine.destroy(boundary);
+          engine.batch(batch => {
+            batch.create('Doc', {}, boundary);
+            batch.create('Doc', {}, added);
+            // Make large pages favor a local sort while a small page can use the global index.
+            for (let i = 0; i < 40; i++) batch.create('Other', {}, 'x' + i);
+          });
+          // The replacement has a larger physical key, so only ascending resumes include it.
+          const expected = sorted.slice(sorted.indexOf(boundary) + (ascending ? 0 : 1));
+          const resumed = query.afterCursor(first.nextCursor!);
+          engine.read(() => {
+            for (const limit of [1, 2, size, keys.length, 16_385]) {
+              expect(resumed.limit(limit).ids()).toEqual(expected.slice(0, limit));
+            }
+          });
+        } finally {
+          handle.dispose();
+        }
+      }),
+      { numRuns: 24, seed: 369 },
+    );
+  });
+
   it('matches reference oracle across randomized CRUD, links, nested transact savepoints, counters, and hooks', () => {
     fc.assert(
       fc.property(fc.array(topStepArb, { minLength: 5, maxLength: 28 }), (steps) => {

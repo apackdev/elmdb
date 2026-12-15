@@ -250,6 +250,12 @@ fn open_existing_db_ro_maps_incompatible_subdb_flags_to_corrupted() {
             let ro = self.begin_read()?;
             f(&ro)
         }
+        fn staging_lease(&self) -> std::result::Result<impl Sized + '_, StorageError> {
+            self.0.staging_lease()
+        }
+        fn try_staging_reclaim(&self) -> std::result::Result<Option<impl Sized + '_>, StorageError> {
+            self.0.try_staging_reclaim()
+        }
         fn begin_write(&self) -> std::result::Result<Self::RwTxn, StorageError> {
             self.0.begin_write()
         }
@@ -767,6 +773,103 @@ fn stack4_hook_type_mask_unions_and_tracks_unregistration() {
     assert!(after.contains(TypeId(2)));
     assert!(eng.unregister_before_commit(h2));
     assert!(eng.hook_type_mask().is_empty());
+}
+
+// A physical restore publishes its catalog with the generation in a single write.
+fn publish_replacement(
+    engine: &Engine<SimKvStore, SimClock>,
+    generation: u64,
+    dataset: [u8; 16],
+    catalog: Option<&elmdb_storage::hook_catalog::HookCatalog>,
+) {
+    let mut txn = engine.store().begin_write().unwrap();
+    let meta = engine.dbs().meta;
+    txn.put(meta, b"replacement_epoch", &generation.to_be_bytes()).unwrap();
+    txn.put(meta, b"dataset_id", &dataset).unwrap();
+    let key = elmdb_storage::hook_catalog::META_HOOK_CATALOG;
+    if let Some(catalog) = catalog {
+        txn.put(meta, key, &serde_json::to_vec(catalog).unwrap()).unwrap();
+    } else {
+        txn.del(meta, key).unwrap();
+    }
+    txn.commit().unwrap();
+}
+
+#[test]
+fn only_typed_hooks_need_an_unbroken_catalog_history() {
+    let engine = Engine::open(SimKvStore::default(), SimClock::default()).unwrap();
+    let dataset = engine.schema().dataset_id;
+    let register = |wants| engine.register_before_commit(BeforeCommitHook { wants, callback: Arc::new(|_| Ok(())) });
+    register(TypeMask::all());
+    register(TypeMask::empty());
+    let first = elmdb_storage::hook_catalog::HookCatalog::default().replace(1, BTreeMap::new());
+    publish_replacement(&engine, 1, dataset, Some(&first));
+    engine.validate_hook_adoption(1, true).unwrap();
+    let current = Engine::open(engine.store().clone(), SimClock::default()).unwrap();
+    // Clear advances the physical generation without replacing the catalog.
+    publish_replacement(&engine, 2, dataset, Some(&first));
+    current.validate_hook_adoption(2, true).unwrap();
+
+    let second = first.replace(3, BTreeMap::new());
+    publish_replacement(&engine, 3, dataset, Some(&second));
+    current.validate_hook_adoption(3, true).unwrap();
+    engine.validate_hook_adoption(2, true).unwrap(); // stale target
+    engine.validate_hook_adoption(3, false).unwrap(); // wildcard and empty filters
+    assert_eq!(engine.validate_hook_adoption(3, true).unwrap_err().code, ErrorCode::DataReplaced);
+    let mut wants = TypeMask::empty();
+    wants.insert(TypeId(1));
+    register(wants);
+    assert_eq!(engine.validate_hook_adoption(3, false).unwrap_err().code, ErrorCode::DataReplaced);
+
+    // A legacy clear is recognizable only with the same dataset and no previous catalog.
+    publish_replacement(&engine, 4, dataset, None);
+    engine.validate_hook_adoption(4, false).unwrap();
+    assert_eq!(current.validate_hook_adoption(4, true).unwrap_err().code, ErrorCode::DataReplaced);
+    publish_replacement(&engine, 5, dataset.map(|b| !b), None);
+    assert_eq!(engine.validate_hook_adoption(5, false).unwrap_err().code, ErrorCode::DataReplaced);
+}
+
+#[test]
+fn dormant_filter_follows_the_first_owner_after_sibling_renames() {
+    let schema = |name: &str| RawSchema {
+        types: BTreeMap::from([(name.to_owned(), RawType::default())]),
+        relations: BTreeMap::new(),
+    };
+    let engine = Engine::open(SimKvStore::default(), SimClock::default()).unwrap();
+    let (before, _) = engine.set_schema(&schema("Doc")).unwrap();
+    let old = before.type_by_name("Doc").unwrap().id;
+    let mut wants = TypeMask::empty();
+    wants.insert(old);
+    let mut dormant = HookFilter::new(wants.clone());
+    // Restore a different catalog with the same dataset ID and a reused physical type ID.
+    engine.rename_type("Doc", "Other", false).unwrap();
+    let catalog =
+        elmdb_storage::hook_catalog::HookCatalog::default().replace(1, BTreeMap::from([(old.0, "Doc".into())]));
+    publish_replacement(&engine, 1, before.dataset_id, Some(&catalog));
+    let sibling = Engine::open(engine.store().clone(), SimClock::default()).unwrap();
+    let gap = sibling.schema();
+    dormant.rebind(&before, &gap);
+    assert!(dormant.resolve(&gap).is_empty());
+    assert!(dormant.requires_catalog());
+
+    let (returning, _) = sibling.declare_schema(&schema("Doc")).unwrap();
+    let first = returning.type_by_name("Doc").unwrap().id;
+    sibling.rename_type("Doc", "First", false).unwrap();
+    sibling.declare_schema(&schema("Doc")).unwrap();
+    sibling.rename_type("Doc", "Second", false).unwrap();
+    let latest = Engine::open(engine.store().clone(), SimClock::default()).unwrap().schema();
+    let mut expected = TypeMask::empty();
+    expected.insert(first);
+    // Neither owner was observed until after both renames had committed.
+    let mut direct = HookFilter::new(wants);
+    direct.rebind(&before, &latest);
+    assert_eq!(direct.resolve(&latest), &expected);
+    let names = latest.types.iter().map(|ty| (ty.id.0, ty.name.clone())).collect();
+    let second = latest.hook_catalog.as_deref().unwrap().clone().replace(2, names);
+    publish_replacement(&engine, 2, before.dataset_id, Some(&second));
+    let after = Engine::open(engine.store().clone(), SimClock::default()).unwrap().schema();
+    dormant.rebind(&gap, &after);
+    assert_eq!(dormant.resolve(&after), &expected);
 }
 
 #[test]
@@ -1467,6 +1570,12 @@ fn with_read_pinned_caches_verified_seq_for_nonzero_txnid() {
         {
             let ro = self.begin_read()?;
             f(&ro)
+        }
+        fn staging_lease(&self) -> std::result::Result<impl Sized + '_, StorageError> {
+            self.inner.staging_lease()
+        }
+        fn try_staging_reclaim(&self) -> std::result::Result<Option<impl Sized + '_>, StorageError> {
+            self.inner.try_staging_reclaim()
         }
         fn begin_write(&self) -> std::result::Result<Self::RwTxn, StorageError> {
             self.inner.begin_write()
@@ -2966,6 +3075,12 @@ fn stage3a_partial_write_blob_skip_multi_op_deltas_hooks_and_index_guards() {
             let ro = self.begin_read().map_err(E::from)?;
             f(&ro)
         }
+        fn staging_lease(&self) -> std::result::Result<impl Sized + '_, StorageError> {
+            self.inner.staging_lease()
+        }
+        fn try_staging_reclaim(&self) -> std::result::Result<Option<impl Sized + '_>, StorageError> {
+            self.inner.try_staging_reclaim()
+        }
         fn begin_write(&self) -> std::result::Result<Self::RwTxn, StorageError> {
             Ok(BlobCountingRw {
                 inner: self.inner.begin_write()?,
@@ -4193,4 +4308,50 @@ fn open_with_mode_existing_only_rejects_uninitialized_store_and_opens_initialize
             relations: BTreeMap::new(),
         })
         .unwrap();
+}
+
+#[test]
+fn aborting_a_savepoint_preserves_a_counter_only_write() {
+    let engine = Arc::new(Engine::open(SimKvStore::default(), SimClock::default()).unwrap());
+    let mut ctx = engine.begin_owned_txn().unwrap();
+    ctx.set_counter("seq", 7).unwrap();
+    let child = ctx.push_savepoint().unwrap();
+    ctx.next_counter("seq").unwrap();
+    ctx.abort_savepoint(child);
+    assert!(ctx.finish_and_commit(false).unwrap().is_some());
+    assert_eq!(engine.get_counter("seq").unwrap(), 7);
+}
+
+#[test]
+fn aborting_parent_restores_active_hook_round_and_queued_changes() {
+    let engine = Arc::new(Engine::open(SimKvStore::new(SimKvConfig::default()), SimClock::new(1)).unwrap());
+    let types = BTreeMap::from([("Doc".into(), RawType::default())]);
+    let relations = BTreeMap::from([("LINK".into(), crate::RawRelation::default())]);
+    engine.set_schema(&RawSchema { types, relations }).unwrap();
+    let create = |id: &str| WireOp::Create { type_name: "Doc".into(), external_id: Some(id.into()), fields: vec![] };
+    let mut ctx = engine.begin_owned_txn().unwrap();
+    ctx.exec(&create("a")).unwrap();
+    let first = ctx.take_hook_round().unwrap().unwrap().entity_deltas[0].key;
+    let link = WireOp::Link {
+        rel_kind: "LINK".into(),
+        source: EntityTarget::ExternalId("a".into()),
+        target: EntityTarget::ExternalId("b".into()),
+        weight: None,
+        info: None,
+    };
+    assert_eq!(ctx.exec_batch_and_flush(&[create("b"), link]).unwrap(), ["b"]);
+    assert!(ctx.edge_deltas().is_empty());
+    let parent = ctx.push_savepoint().unwrap();
+    let child = ctx.push_savepoint().unwrap();
+    ctx.finish_hook_round().unwrap();
+    let second = ctx.take_hook_round().unwrap().unwrap().entity_deltas[0].key;
+    let edge = ctx.edge_deltas()[0].key;
+    assert_ne!(first, second);
+    ctx.commit_savepoint(child).unwrap();
+    ctx.abort_savepoint(parent);
+    assert_eq!(ctx.entity_deltas().iter().map(|d| d.key).collect::<Vec<_>>(), [first]);
+    assert!(ctx.edge_deltas().is_empty());
+    ctx.finish_hook_round().unwrap();
+    assert_eq!(ctx.take_hook_round().unwrap().unwrap().entity_deltas[0].key, second);
+    assert_eq!(ctx.edge_deltas()[0].key, edge);
 }

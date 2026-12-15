@@ -19,7 +19,7 @@ fn page_size_one_with_shared_prefix() {
     let schema: Schema = serde_json::from_value(json!({"types":{"Doc":{
         "fields":{"a":{"type":"string"},"b":{"type":"string"}},
         "indexes":{"a":{"kind":"value","fields":["a"]},"b":{"kind":"value","fields":["b"]}}
-    },"Sparse":{"fields":{}}},"relations":{}}))
+    },"Sparse":{"fields":{}},"Extra":{"fields":{}}},"relations":{}}))
     .unwrap();
     db.set_schema(&schema).unwrap();
     let budget = 128 * 1024;
@@ -139,6 +139,7 @@ fn ordered_external_ids(db: &Database) {
             }
         });
         assert!(counts.hw_scan_rows <= 256 && counts.entity_gets <= 256, "{dir}: {counts:?}");
+        assert!(counts.ext_id_gets <= 255, "at most one boundary probe per continuation: {counts:?}");
     }
     // A single ID sorting after hundreds of unrelated entries should use
     // its type scan. This also checks accurate fallback scan accounting.
@@ -148,16 +149,42 @@ fn ordered_external_ids(db: &Database) {
         fields: vec![],
     }])
     .unwrap();
-    let sparse: QuerySpec = serde_json::from_value(json!({
-        "source":{"kind":"type","typeName":"Sparse"},
-        "steps":[{"kind":"orderSlice","by":"externalId","dir":"asc","limit":1}],
-        "terminal":{"kind":"ids"},"explain":true
-    }))
-    .unwrap();
-    let (ans, counts) = measure(|| db.execute_query_spec(&sparse, ExecBudgets::default()).unwrap());
-    assert!(matches!(ans.body, elmdb::QueryAnswerBody::Ids { ids } if ids == ["zzzz"]));
-    assert!(ans.explain.unwrap()["rows_scanned"].as_u64().unwrap() > 0);
-    assert!(counts.hw_scan_rows <= 2 && counts.entity_gets <= 3, "sparse source: {counts:?}");
+    let check = |source, dir: &str, offset: usize, expected: &[&str], rows: u64| {
+        let spec: QuerySpec = serde_json::from_value(json!({
+            "source":source,
+            "steps":[{"kind":"orderSlice","by":"externalId","dir":dir,"offset":offset,"limit":1}],
+            "terminal":{"kind":"ids"},"explain":true
+        }))
+        .unwrap();
+        let (ans, counts) = measure(|| db.execute_query_spec(&spec, ExecBudgets::default()).unwrap());
+        assert!(matches!(ans.body, elmdb::QueryAnswerBody::Ids { ids } if ids == expected));
+        let scanned = ans.explain.unwrap()["rows_scanned"].as_u64().unwrap();
+        assert!((rows..=rows + 1).contains(&scanned), "{dir} {source}: {scanned} rows including cursor");
+        assert!(counts.hw_scan_rows <= rows && counts.entity_gets <= 3 * rows, "{dir} {source}: {counts:?}");
+        assert!(counts.hw_counts <= 3, "count each distinct type only once: {counts:?}");
+    };
+    let types = |names: &[&str]| json!({"kind":"types","typeNames":names});
+    check(types(&["Doc", "Doc", "Extra"]), "asc", 0, &["d0"], 1);
+    check(json!({"kind":"type","typeName":"Sparse"}), "asc", 0, &["zzzz"], 1);
+    check(types(&["Sparse"]), "asc", 0, &["zzzz"], 1);
+    check(types(&["Sparse", "Extra", "Sparse"]), "asc", 0, &["zzzz"], 1);
+    check(types(&["Extra"]), "desc", 0, &[], 0);
+    check(types(&[]), "asc", 0, &[], 0);
+
+    // The additional live row is interleaved with Docs. Cost the union
+    // using visible rows even when almost the entire second type is trashed.
+    let create = |id: String| WireOp::Create { type_name: "Extra".into(), external_id: Some(id), fields: vec![] };
+    let mut ops = vec![create("d150a".into())];
+    for i in 0..64 {
+        let id = format!("x{i}");
+        ops.push(create(id.clone()));
+        ops.push(WireOp::Trash { target: EntityTarget::ExternalId(id) });
+    }
+    db.execute_batch(&ops).unwrap();
+    let union = types(&["Sparse", "Extra"]);
+    check(union.clone(), "desc", 1, &["d150a"], 2);
+    check(union, "asc", 0, &["d150a"], 2);
+
     db.execute_batch(&[WireOp::Trash { target: EntityTarget::ExternalId("d0".into()) }]).unwrap();
     let spec: QuerySpec = serde_json::from_value(json!({
         "source":{"kind":"type","typeName":"Doc"},

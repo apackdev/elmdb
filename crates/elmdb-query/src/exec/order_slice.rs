@@ -89,11 +89,25 @@ impl PartialOrd for TopKFieldEntry {
         Some(self.cmp(other))
     }
 }
+// Keyset seeks, heap selection and full sorts all order (value, physical
+// key) lexicographically and reverse both components together.
+fn ordered_pair(values: Ordering, a: EntityKey, b: EntityKey, desc: bool) -> Ordering {
+    let pair = values.then_with(|| a.cmp(&b));
+    if desc { pair.reverse() } else { pair }
+}
+
+fn field_order(
+    a: (&CanonicalValue, EntityKey),
+    b: (&CanonicalValue, EntityKey),
+    collator: Option<&elmdb_projections::CachedCollator>,
+    desc: bool,
+) -> Ordering {
+    ordered_pair(compare_with_collator(a.0, b.0, collator), a.1, b.1, desc)
+}
+
 impl Ord for TopKFieldEntry {
     fn cmp(&self, other: &Self) -> Ordering {
-        let ord = compare_with_collator(&self.val, &other.val, self.coll.as_deref());
-        let ord = if self.desc { ord.reverse() } else { ord };
-        ord.then_with(|| if self.desc { other.key.cmp(&self.key) } else { self.key.cmp(&other.key) })
+        field_order((&self.val, self.key), (&other.val, other.key), self.coll.as_deref(), self.desc)
     }
 }
 
@@ -177,6 +191,53 @@ impl BoundOrderPlan<'_> {
     }
 }
 
+/// Return the visibility mask for a global ID scan, or None for a local type scan and sort.
+/// Bind against the current snapshot because a cached plan can outlive the type distribution.
+fn external_id_scan_types<R: KvRead>(
+    ctx: &ExecCtx<'_, R>,
+    source: &SourceSpec,
+    window: u64,
+) -> Result<Option<(elmdb_engine::TypeMask, bool)>> {
+    use elmdb_engine::TypeMask;
+    let (ids, include_trashed) = match source {
+        SourceSpec::Type { type_id, include_trashed } => (std::slice::from_ref(type_id), *include_trashed),
+        SourceSpec::Types { type_ids, include_trashed } => (type_ids.as_slice(), *include_trashed),
+        SourceSpec::AllEntities { include_trashed } => return Ok(Some((TypeMask::all(), *include_trashed))),
+        SourceSpec::LiteralKeys(_) => return Ok(None),
+    };
+
+    // Cardinalities are estimates only. Reading them on a tracked watch or
+    // lazy write unit would turn unrelated inserts into invalidations/conflicts.
+    let mut matching = (ctx.txn.is_read_only() && !ctx.txn.tracks_reads()).then_some(0u64);
+    let mut types = TypeMask::empty();
+    let mut legs = 0u128;
+    for &id in ids {
+        ctx.check_cancel()?;
+        if types.contains(id) {
+            continue;
+        }
+        types.insert(id);
+        legs += 1;
+        if let Some(n) = matching {
+            matching = count_type_keys(ctx.txn, &ctx.dbs, id, include_trashed)?.map(|m| n.saturating_add(m));
+        }
+    }
+    if let Some(n) = matching {
+        if n == 0 {
+            return Ok(None);
+        }
+        // A global scan expects total / n candidates per visible row. A local
+        // scan compares the merge legs per row, then sorts the retained window.
+        let total = ctx.txn.entries(ctx.dbs.ext_id)?;
+        let wanted = window.min(n);
+        let local = u128::from(n) * (legs + u128::from(wanted.max(1).ilog2()));
+        if u128::from(total) * u128::from(wanted) > local.saturating_mul(u128::from(n)) {
+            return Ok(None);
+        }
+    }
+    Ok(Some((types, include_trashed)))
+}
+
 pub(super) fn bind_order_plan<'a, R: KvRead>(
     ctx: &mut ExecCtx<'a, R>,
     input: &LogicalNode,
@@ -215,54 +276,32 @@ pub(super) fn bind_order_plan<'a, R: KvRead>(
             let (LogicalNode::Source(source), OrderSpec::ExternalId(dir)) = (input, order) else {
                 return Ok(fallback);
             };
-            let mut types = elmdb_engine::TypeMask::empty();
-            let include_trashed = match source {
-                SourceSpec::Type { type_id, include_trashed } => {
-                    // The global ID map has to examine about total / matching
-                    // entries per visible row. For a sparse type, a type scan
-                    // and local sort can be cheaper. Bind with live counts,
-                    // since cached plans outlive changes to the distribution.
-                    if ctx.schema.types.len() > 1
-                        && let Some(matching) = count_type_keys(ctx.txn, &ctx.dbs, *type_id, *include_trashed)?
-                    {
-                        let total = ctx.txn.entries(ctx.dbs.ext_id)?;
-                        let wanted = offset.saturating_add(cap as u64).min(matching);
-                        let sort_factor = 1 + wanted.max(1).ilog2() as u128;
-                        let sort_work = u128::from(matching).saturating_mul(sort_factor);
-                        if matching == 0
-                            || u128::from(total) * u128::from(wanted) > sort_work.saturating_mul(u128::from(matching))
-                        {
-                            return Ok(fallback);
-                        }
-                    }
-                    types.insert(*type_id);
-                    *include_trashed
-                }
-                SourceSpec::Types { type_ids, include_trashed } => {
-                    for &tid in type_ids {
-                        types.insert(tid);
-                    }
-                    *include_trashed
-                }
-                SourceSpec::AllEntities { include_trashed } => {
-                    types = elmdb_engine::TypeMask::all();
-                    *include_trashed
-                }
-                SourceSpec::LiteralKeys(_) => return Ok(fallback),
+            let Some((types, include_trashed)) =
+                external_id_scan_types(ctx, source, offset.saturating_add(cap as u64))?
+            else {
+                return Ok(fallback);
             };
+            let reverse = *dir == OrderDir::Desc;
             let boundary = match after {
-                Some(Cursor::Field { value: CanonicalValue::String(id), .. }) => {
+                Some(Cursor::Field { value: CanonicalValue::String(id), key }) => {
+                    // The token orders by (ID, entity key). A destroyed and
+                    // recreated ID can now sort on the far side of that pair.
                     ctx.charge_heap(id.len())?;
-                    Some(id.clone())
+                    let current = elmdb_engine::lookup_ext_id_in_txn(ctx.txn, &ctx.dbs, id)?;
+                    if current.is_some_and(|k| ordered_pair(Ordering::Equal, k, *key, reverse).is_gt()) {
+                        Bound::Included(id.clone())
+                    } else {
+                        Bound::Excluded(id.clone())
+                    }
                 }
-                None | Some(Cursor::Offset(_)) => None,
+                None | Some(Cursor::Offset(_)) => Bound::Unbounded,
                 _ => return Ok(fallback),
             };
             Ok(BoundOrderPlan::ExternalIdOrder(ExternalIdScan {
                 types,
                 include_trashed,
                 boundary,
-                reverse: *dir == OrderDir::Desc,
+                reverse,
                 skip: offset,
                 remaining: limit.unwrap_or(u64::MAX),
             }))
@@ -1061,9 +1100,7 @@ pub(super) fn eval_order_slice<R: KvRead>(
                         let sc = batch.scores[i];
                         let val = source.read(ctx, ek)?;
                         if let Some(Cursor::Field { value: cv, key: ck }) = after {
-                            let ord = compare_with_collator(&val, cv, coll.as_deref());
-                            let ord = if desc { ord.reverse() } else { ord };
-                            let ord = ord.then_with(|| if desc { ck.cmp(&ek) } else { ek.cmp(ck) });
+                            let ord = field_order((&val, ek), (cv, *ck), coll.as_deref(), desc);
                             if ord.is_lt() || (ord.is_eq() && !ties.include_equal()) {
                                 continue;
                             }
@@ -1073,9 +1110,7 @@ pub(super) fn eval_order_slice<R: KvRead>(
                             ctx.charge_heap(32 + val_bytes)?;
                             heap.push(TopKFieldEntry { key: ek, score: sc, val, desc, coll: coll.clone() });
                         } else if let Some(mut worst) = heap.peek_mut() {
-                            let ord = compare_with_collator(&val, &worst.val, coll.as_deref());
-                            let ord = if desc { ord.reverse() } else { ord };
-                            let ord = ord.then_with(|| if desc { worst.key.cmp(&ek) } else { ek.cmp(&worst.key) });
+                            let ord = field_order((&val, ek), (&worst.val, worst.key), coll.as_deref(), desc);
                             if ord == Ordering::Less {
                                 let old_bytes = estimate_value_bytes(&worst.val);
                                 let new_bytes = estimate_value_bytes(&val);
@@ -1149,16 +1184,11 @@ pub(super) fn eval_order_slice<R: KvRead>(
                 ctx.charge_heap(24 + estimate_value_bytes(&val))?;
                 keyed.push((ek, sc, val));
             }
-            keyed.sort_by(|a, b| {
-                let ord = compare_with_collator(&a.2, &b.2, coll.as_deref());
-                let ord = if *dir == OrderDir::Desc { ord.reverse() } else { ord };
-                ord.then_with(|| if *dir == OrderDir::Desc { b.0.cmp(&a.0) } else { a.0.cmp(&b.0) })
-            });
+            let desc = *dir == OrderDir::Desc;
+            keyed.sort_by(|a, b| field_order((&a.2, a.0), (&b.2, b.0), coll.as_deref(), desc));
             if let Some(Cursor::Field { value: cv, key: ck }) = after {
                 keyed.retain(|(k, _, v)| {
-                    let ord = compare_with_collator(v, cv, coll.as_deref());
-                    let ord = if *dir == OrderDir::Desc { ord.reverse() } else { ord };
-                    let ord = ord.then_with(|| if *dir == OrderDir::Desc { ck.cmp(k) } else { k.cmp(ck) });
+                    let ord = field_order((v, *k), (cv, *ck), coll.as_deref(), desc);
                     ord.is_gt() || (ord.is_eq() && ties.include_equal())
                 });
             }

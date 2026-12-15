@@ -49,6 +49,11 @@ fn external_id_scan_pages_visible_rows_and_transfers_heap_charges() {
     let source = |include_trashed| SourceSpec::Type { type_id: doc, include_trashed };
     let budget = DEFAULT_MAX_HEAP_BYTES;
 
+    // A single pull must find the first visible row even if the first candidates are hidden.
+    let exists = run(source(false), OrderDir::Asc, None, Some(1), TerminalSpec::Exists, budget).unwrap();
+    assert_eq!(exists.result, QueryResult::Exists(true));
+    assert_eq!(exists.explain.order_pushdown.as_deref(), Some("ext_id"));
+
     // The first window loses two candidates. The refill reaches the end of the
     // tree but fills the batch before consuming the last three candidates.
     let full = run(source(false), OrderDir::Asc, None, None, TerminalSpec::Ids, budget).unwrap();
@@ -73,10 +78,31 @@ fn external_id_scan_pages_visible_rows_and_transfers_heap_charges() {
     assert_eq!(ids(&next), [id(n - 4), id(n - 5)]);
     assert_eq!(next.explain.rows_scanned, 2);
 
-    let sparse = SourceSpec::Type { type_id: eng.schema().type_by_name("Other").unwrap().id, include_trashed: false };
-    let rare = run(sparse, OrderDir::Desc, None, Some(1), TerminalSpec::Ids, budget).unwrap();
-    assert_eq!(rare.result, QueryResult::Ids(vec![eng.get_row(&id(0)).unwrap().unwrap().key]));
-    assert_eq!(rare.explain.order_pushdown, None);
+    // Equal lexical IDs still compare their physical key in either direction.
+    let key = eng.get_row(&id(8)).unwrap().unwrap().key.0;
+    for (dir, token_key, expected) in [
+        (OrderDir::Asc, key - 1, 8),
+        (OrderDir::Asc, key, 9),
+        (OrderDir::Asc, key + 1, 9),
+        (OrderDir::Desc, key - 1, 7),
+        (OrderDir::Desc, key, 7),
+        (OrderDir::Desc, key + 1, 8),
+    ] {
+        let after = Cursor::Field { value: CanonicalValue::String(id(8)), key: EntityKey(token_key) };
+        let next = run(source(false), dir, Some(after), Some(1), TerminalSpec::Ids, budget).unwrap();
+        assert_eq!(ids(&next), [id(expected)]);
+        assert_eq!(next.explain.rows_scanned, 1);
+    }
+
+    let other = eng.schema().type_by_name("Other").unwrap().id;
+    for sparse in [
+        SourceSpec::Type { type_id: other, include_trashed: false },
+        SourceSpec::Types { type_ids: vec![other, other], include_trashed: false },
+    ] {
+        let rare = run(sparse, OrderDir::Desc, None, Some(1), TerminalSpec::Ids, budget).unwrap();
+        assert_eq!(rare.result, QueryResult::Ids(vec![eng.get_row(&id(0)).unwrap().unwrap().key]));
+        assert_eq!(rare.explain.order_pushdown, None);
+    }
 
     // Four candidates overlap either the final growing ID map or the sorted
     // header lookup. A count without visibility checks needs neither.
@@ -99,13 +125,83 @@ fn external_id_scan_pages_visible_rows_and_transfers_heap_charges() {
                 max,
             )
         };
-        let out = check(peak).unwrap();
+        // The input plan owns its boundary throughout execution. The
+        // physical scan releases its independent copy at the end of the page.
+        let out = check(peak + bytes).unwrap();
         assert_eq!(out.explain.rows_scanned, 4);
         if matches!(terminal, TerminalSpec::Count) {
             assert_eq!(out.remaining_heap_bytes, peak, "a completed page retains no scan boundary");
         }
-        assert_eq!(check(peak - 1).unwrap_err().code, ErrorCode::ResourceLimit);
+        assert_eq!(check(peak + bytes - 1).unwrap_err().code, ErrorCode::ResourceLimit);
     }
+
+    // The two multisets have the same size and the same first row. Only
+    // the one that splits a run of duplicates needs a boxed boundary.
+    let a = eng.get_row(&id(2)).unwrap().unwrap().key;
+    let b = eng.get_row(&id(3)).unwrap().unwrap().key;
+    let literals = |last, after, limit, max| {
+        run(SourceSpec::LiteralKeys(vec![b, a, last]), OrderDir::Asc, after, Some(limit), TerminalSpec::Ids, max)
+    };
+    let single = literals(b, None, 1, budget).unwrap();
+    let peak = budget - single.remaining_heap_bytes + size_of::<Cursor>();
+    assert_eq!(literals(a, None, 1, peak - 1).unwrap_err().code, ErrorCode::ResourceLimit);
+    let split = literals(a, None, 1, peak).unwrap();
+    assert_eq!(split.remaining_heap_bytes, 0);
+    assert_eq!(
+        split.next_cursor,
+        Some(Cursor::Occurrence { boundary: Box::new(single.next_cursor.unwrap()), ordinal: 1 })
+    );
+    for limit in [2, TOP_K_HEAP_THRESHOLD as u64 + 1] {
+        let tail = literals(a, split.next_cursor.clone(), limit, budget).unwrap();
+        assert_eq!(tail.result, QueryResult::Ids(vec![a, b]));
+    }
+}
+
+#[test]
+fn external_id_union_reprices_a_tied_seek_after_an_unrelated_insert() {
+    use elmdb_engine::{RawSchema, RawType};
+    use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
+    use elmdb_wire::WireOp;
+
+    let eng = Engine::open(SimKvStore::new(SimKvConfig::default()), SimClock::default()).unwrap();
+    let types = ["A", "B", "Other"].map(|name| (name.into(), RawType::default())).into();
+    eng.set_schema(&RawSchema { types, relations: BTreeMap::new() }).unwrap();
+    let create =
+        |ty: &str, id: &str| WireOp::Create { type_name: ty.into(), external_id: Some(id.into()), fields: vec![] };
+    let mut ops = vec![create("A", "d"), create("B", "b"), create("A", "a"), create("B", "c")];
+    ops.extend((0..20).map(|i| create("Other", &format!("x{i}"))));
+    eng.execute_batch(&ops).unwrap();
+
+    let type_ids = ["A", "B", "A"].map(|name| eng.schema().type_by_name(name).unwrap().id).to_vec();
+    let plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Source(SourceSpec::Types { type_ids, include_trashed: false })),
+            order: OrderSpec::ExternalId(OrderDir::Asc),
+            after: None,
+            limit: Some(2),
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    let qe = QueryEngine::new(8);
+    // The global seek and two-leg merge each cost 12 visits at 4 matches
+    // among 24 rows. One extra unrelated ID breaks the tie in favor of the merge.
+    let seek = qe.execute(&eng, &plan, ExecBudgets::default()).unwrap();
+    assert_eq!(seek.explain.order_pushdown.as_deref(), Some("ext_id"));
+    assert_eq!(seek.explain.rows_scanned, 2);
+    eng.execute_batch(&[create("Other", "z")]).unwrap();
+    let local = qe.execute(&eng, &plan, ExecBudgets::default()).unwrap();
+    assert_eq!(local.explain.order_pushdown, None);
+    assert_eq!(local.result, seek.result);
+    assert_eq!(local.next_cursor, seek.next_cursor);
+
+    // A writing transaction must avoid the estimating reads even after the
+    // distribution changes. The same page and continuation still apply.
+    let writer = eng.store().begin_write().unwrap();
+    let in_tx =
+        qe.execute_in_txn(&eng, &writer, &eng.schema(), &plan, ExecBudgets::default(), &mut NoopReadRecorder).unwrap();
+    assert_eq!(in_tx.explain.order_pushdown.as_deref(), Some("ext_id"));
+    assert_eq!(in_tx.result, local.result);
+    assert_eq!(in_tx.next_cursor, local.next_cursor);
 }
 
 #[test]
@@ -3766,6 +3862,21 @@ fn stage3a_covering_preview_zero_primary_gets_and_untruncated_order_cursor() {
     });
     let p1 = qe.execute_in_txn(&eng, &ro, &sc, &page1_plan, ExecBudgets::default(), &mut NoopReadRecorder).unwrap();
     assert_eq!(p1.explain.order_pushdown.as_deref(), Some("idx_a"));
+    // In a full sort the hydration pass itself must preserve the full
+    // boundary before projecting the shortened row.
+    let scan = qe
+        .execute_in_txn_with_mode(
+            &eng,
+            &ro,
+            &sc,
+            &page1_plan,
+            ExecBudgets::default(),
+            &mut NoopReadRecorder,
+            ExecMode::ForceUnoptimizedScan,
+        )
+        .unwrap();
+    assert_eq!(scan.result, p1.result);
+    assert_eq!(scan.next_cursor, p1.next_cursor);
     let QueryResult::Rows(r1) = &p1.result else { panic!("expected Rows") };
     assert_eq!(r1[0].fields.get(&f_k), Some(&CanonicalValue::String("alpha".into())));
     let next_cur = p1.next_cursor.expect("expected next_cursor");

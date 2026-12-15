@@ -289,6 +289,8 @@ dependencies = [
  "elmdb-storage",
  "getrandom 0.4.3",
  "hardwood",
+ "serde",
+ "serde_json",
  "shuttle",
  "thiserror",
 ]
@@ -365,6 +367,7 @@ version = "0.1.0"
 dependencies = [
  "loom",
  "parking_lot",
+ "serde",
  "shuttle",
  "thiserror",
 ]

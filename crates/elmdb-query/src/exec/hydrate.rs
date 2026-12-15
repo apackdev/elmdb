@@ -45,10 +45,22 @@ impl<'a> HydrationBatch<'a> {
     ) -> Result<()> {
         let view = PackedRowRef::parse(raw)?;
         let ty = view.header().type_id;
-        let (row, need_extra, blobs) = view.decode_inline_and_plan_blobs_budgeted(
+        let preview_for = |field| {
+            self.previews.and_then(|fields| {
+                if Some(field) == cursor_field {
+                    return None;
+                }
+                fields.get(&field).copied().or_else(|| {
+                    let name = &self.schema.type_by_id(ty)?.field_by_id(field)?.name;
+                    fields.get(&self.schema.query_field(name)?).copied()
+                })
+            })
+        };
+        let (row, need_extra, blobs) = view.decode_projected_budgeted(
             include_extra,
             fields.is_none(),
             |fid| cursor_field == Some(fid) || fields.is_none_or(|fm| self.schema.projects_field(ty, fm, fid)),
+            &preview_for,
             &mut self.budget,
         )?;
         if need_extra {
@@ -61,15 +73,7 @@ impl<'a> HydrationBatch<'a> {
             });
         }
         for (field, len) in blobs {
-            let preview = self.previews.and_then(|fields| {
-                if Some(field) == cursor_field {
-                    return None;
-                }
-                fields.get(&field).copied().or_else(|| {
-                    let name = &self.schema.type_by_id(ty)?.field_by_id(field)?.name;
-                    fields.get(&self.schema.query_field(name)?).copied()
-                })
-            });
+            let preview = preview_for(field);
             self.spills.push(Spill { key: blob_key(entity, field), entity, field, len, preview });
         }
         self.rows.insert(entity, row);

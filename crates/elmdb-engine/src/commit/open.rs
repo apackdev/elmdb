@@ -85,6 +85,38 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         self.store.lock_scope_id()
     }
 
+    /// Check before lifting a stale handle's write fence. A handle that missed
+    /// multiple catalog replacements must explicitly register its filters again.
+    pub fn validate_hook_adoption(&self, epoch: u64, has_typed_host_hooks: bool) -> Result<()> {
+        let prior = self.schema();
+        if epoch <= prior.replacement_epoch
+            || !(has_typed_host_hooks || self.hooks.lock().hooks.iter().any(|hook| hook.filter.requires_catalog()))
+        {
+            return Ok(());
+        }
+        self.store.with_read(|ro| {
+            // A stale target is a no-op for the adoption caller.
+            if read_generation(ro, &self.dbs, b"replacement_epoch")? != epoch {
+                return Ok(());
+            }
+            let next = load_schema(ro, &self.dbs)?;
+            let old = prior.hook_catalog.as_ref().map_or(0, |c| c.epoch);
+            let known = match &next.hook_catalog {
+                Some(c) => c.epoch == old || c.previous_epoch == old,
+                // A legacy writer can replace a dataset without publishing
+                // the outgoing name table. Never rebind from a cached name.
+                None => prior.hook_catalog.is_none() && prior.dataset_id == next.dataset_id,
+            };
+            if !known {
+                return Err(ElmdbError::new(
+                    ErrorCode::DataReplaced,
+                    "missing catalog transition. Unregister typed hooks before adopting and register them again",
+                ));
+            }
+            Ok(())
+        })
+    }
+
     /// Transfers all registered Rust `beforeCommit` hooks from `old` into `self` during an
     /// in-place whole-DB replacement / clear / reset reload so hooks are never silently dropped.
     ///
@@ -326,6 +358,14 @@ pub(super) fn load_schema<R: KvRead>(txn: &R, dbs: &SystemDbs) -> Result<Compile
             id.as_ref().try_into().map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid dataset ID"))?;
     }
     schema.replacement_epoch = read_generation(txn, dbs, b"replacement_epoch")?;
+    if schema.replacement_epoch != 0
+        && let Some(catalog) = txn.get(dbs.meta, elmdb_storage::hook_catalog::META_HOOK_CATALOG)?
+    {
+        schema.hook_catalog = Some(Arc::new(
+            serde_json::from_slice(&catalog)
+                .map_err(|e| ElmdbError::new(ErrorCode::Corrupted, format!("invalid hook catalog: {e}")))?,
+        ));
+    }
     // Before cursor_epoch was persisted the fingerprint included the physical fence.
     schema.cursor_epoch = read_optional_generation(txn, dbs, b"cursor_epoch")?.unwrap_or(schema.replacement_epoch);
     Ok(schema)

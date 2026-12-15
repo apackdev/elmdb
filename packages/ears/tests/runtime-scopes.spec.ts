@@ -202,3 +202,87 @@ test('closing a database retires all owners and resolves pending barriers', asyn
   expect(a.watches.activeCount).toBe(0);
   expect(() => a.watch(() => a.get('d'), () => {})).toThrow(expect.objectContaining({ code: 'CLOSED' }));
 }, 5000);
+
+const moved = expect.objectContaining({ code: 'INVALID_ARGUMENT' });
+
+test('option getters run before transaction and child cursor scope entry', t => {
+  const { a, db } = shared(t);
+  const advance = (token: CursorToken) => a.admin.advanceCursor(token, { version: 1, position: 'readsFrom' });
+  for (const tx of [a, db]) {
+    let token!: CursorToken;
+    expect(() => tx.transact(() => advance(token), {
+      get runBeforeCommit() {
+        expect(db.inUnit()).toBe(false);
+        token = a.admin.cursor('outside');
+        return true;
+      },
+    })).toThrow(moved);
+    const name = tx === a ? 'ears' : 'native';
+    a.transact(() => {
+      const stale = a.admin.cursor(name);
+      expect(() => tx.transact(() => { throw new Error('child'); }, {
+        get runBeforeCommit() {
+          advance(stale);
+          a.admin.resetCursor(name);
+          token = a.admin.cursor(name);
+          return true;
+        },
+      })).toThrow('child');
+      expect(() => advance(stale)).toThrow(moved);
+      advance(token);
+    });
+  }
+});
+
+test('raw reset invalidates absent reads even during advance input conversion', t => {
+  const { a, db } = shared(t);
+  const target = { version: 1, position: 'readsFrom' } as const;
+  db.transact(() => {
+    const token = a.admin.cursor('empty');
+    const other = a.admin.cursor('other');
+    db.advanceCursorRaw('empty', null, null, target);
+    db.resetCursor('empty');
+    expect(() => a.admin.advanceCursor(token, target)).toThrow(moved);
+    a.admin.advanceCursor(other, target);
+    const next = a.admin.cursor('empty');
+    expect(() => a.admin.advanceCursor(next, {
+      version: 2,
+      get position() {
+        db.advanceCursorRaw('empty', null, null, target);
+        db.resetCursor('empty');
+        return 'readsFrom' as const;
+      },
+    })).toThrow(moved);
+    a.admin.advanceCursor(a.admin.cursor('empty'), target);
+  });
+});
+
+test('pre-bound transaction and read methods expire rolled-back reads', t => {
+  const { db } = shared(t);
+  const bare = Database.open(db.path);
+  t.onTestFinished(() => bare.close());
+  const transact = bare.transact.bind(bare);
+  const read = bare.read.bind(bare);
+  const engine = createEarsEngine({ database: bare });
+  for (const invoke of [transact, read]) {
+    const name = invoke === transact ? 'writer' : 'reader';
+    engine.transact(() => {
+      const live = engine.admin.cursor(name);
+      let aborted!: CursorToken;
+      expect(() => invoke(() => {
+        aborted = engine.admin.cursor(name);
+        throw new Error('cancel');
+      })).toThrow('cancel');
+      const target = { version: 1, position: 'readsFrom' } as const;
+      expect(() => engine.admin.advanceCursor(aborted, target)).toThrow(moved);
+      engine.admin.advanceCursor(live, target);
+    });
+  }
+});
+
+test('a direct native handle must be attached before sealing', t => {
+  const { db } = shared(t);
+  const bare = Object.preventExtensions(Database.open(db.path));
+  t.onTestFinished(() => bare.close());
+  expect(() => createEarsEngine({ database: bare })).toThrow(moved);
+});

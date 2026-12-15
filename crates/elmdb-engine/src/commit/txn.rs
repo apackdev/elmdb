@@ -108,6 +108,14 @@ impl DeltaBatch {
     }
 }
 
+// Projection sinks accept slices. Reuse the contiguous copies for one of
+// the two accumulators instead of cloning every changed value again.
+#[derive(Default)]
+struct AppliedDeltas {
+    entities: Vec<EntityDelta>,
+    edges: Vec<EdgeDelta>,
+}
+
 type EdgeImage = (EdgeDelta, (Option<TypeId>, Option<TypeId>));
 
 /// Only the first image of a key is observable on rollback. Store absence
@@ -176,7 +184,8 @@ impl BatchUndo {
 pub(super) struct SavepointMark {
     depth: u32,
     dirty: bool,
-    took_round: bool,
+    // An active round is immutable. A savepoint keeps its identity, never a copy of its rows.
+    active_round: Option<Arc<DeltaBatch>>,
     pending: BatchUndo,
     round: BatchUndo,
     total: BatchUndo,
@@ -341,12 +350,12 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
 
     /// Returns coalesced entity deltas for the current `beforeCommit` hook round (or the whole txn outside hooks).
     pub fn entity_deltas(&self) -> Vec<&EntityDelta> {
-        self.active_hook_deltas.as_ref().unwrap_or(&self.total_deltas).entities.values().collect()
+        self.active_hook_deltas.as_deref().unwrap_or(&self.total_deltas).entities.values().collect()
     }
 
     /// Returns coalesced edge deltas for the current `beforeCommit` hook round (or the whole txn outside hooks).
     pub fn edge_deltas(&self) -> Vec<&EdgeDelta> {
-        self.active_hook_deltas.as_ref().unwrap_or(&self.total_deltas).edges.values().collect()
+        self.active_hook_deltas.as_deref().unwrap_or(&self.total_deltas).edges.values().collect()
     }
 
     /// Resolves an internal `EntityKey` to its external string ID within this transaction.
@@ -459,7 +468,6 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
             for op in ops {
                 ctx.apply_op(op, &mut slots)?;
             }
-            ctx.flush_projections()?;
             Ok(slots.into_iter().map(|(_, ext_id)| ext_id).collect())
         })
     }
@@ -496,7 +504,12 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
     /// Opens a native nested savepoint with an initially empty rollback journal.
     pub fn push_savepoint(&mut self) -> Result<u32> {
         let depth = self.txn.begin_savepoint()?;
-        self.saved_marks.push(SavepointMark { depth, dirty: self.dirty, ..Default::default() });
+        self.saved_marks.push(SavepointMark {
+            depth,
+            dirty: self.dirty,
+            active_round: self.active_hook_deltas.clone(),
+            ..Default::default()
+        });
         Ok(depth)
     }
 
@@ -522,7 +535,6 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
             parent.pending.merge(child.pending);
             parent.round.merge(child.round);
             parent.total.merge(child.total);
-            parent.took_round |= child.took_round;
         }
         Ok(())
     }
@@ -534,11 +546,19 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
         if depth == 0 || depth != actual {
             return Err(elmdb_storage::StorageError::SavepointMismatch { expected: depth, actual }.into());
         }
-        if let Err(err) = self.flush_projections() {
-            self.abort_savepoint(depth);
-            return Err(err);
-        }
-        self.commit_savepoint_no_flush(depth)
+        // All fallible storage operations must finish inside the child.
+        // Coalesce only after release so the parent journals its first image
+        // once, even when every scalar edit is a separate successful child.
+        let applied = match self.apply_projections() {
+            Ok(applied) => applied,
+            Err(err) => {
+                self.abort_savepoint(depth);
+                return Err(err);
+            }
+        };
+        self.commit_savepoint_no_flush(depth)?;
+        self.coalesce(applied);
+        Ok(())
     }
 
     /// Rolls back this savepoint and any open descendants, newest first.
@@ -557,9 +577,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
             mark.pending.restore(&mut self.pending_deltas);
             mark.round.restore(&mut self.round_deltas);
             mark.total.restore(&mut self.total_deltas);
-            if mark.took_round {
-                self.active_hook_deltas = None;
-            }
+            self.active_hook_deltas = mark.active_round;
             self.dirty = mark.dirty;
         }
     }
@@ -567,7 +585,6 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
     fn take_round_deltas(&mut self) -> DeltaBatch {
         if let Some(mark) = self.saved_marks.last_mut() {
             mark.round.capture(&self.round_deltas);
-            mark.took_round = true;
         }
         std::mem::take(&mut self.round_deltas)
     }
@@ -583,7 +600,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
         let deltas = self.take_round_deltas();
         let entity_deltas: Vec<EntityDelta> = deltas.entities.values().cloned().collect();
         let edge_deltas: Vec<EdgeDelta> = deltas.edges.values().cloned().collect();
-        self.active_hook_deltas = Some(deltas);
+        self.active_hook_deltas = Some(Arc::new(deltas));
         Ok(Some(HookRoundSnapshot { commit_seq: self.commit_seq(), touched_types, entity_deltas, edge_deltas }))
     }
 
@@ -709,7 +726,6 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
         self.savepoint(|ctx| {
             let mut slots = Vec::new();
             ctx.apply_op(op, &mut slots)?;
-            ctx.flush_projections()?;
             Ok(slots.into_iter().next().map(|(_, id)| id))
         })
     }
@@ -730,48 +746,54 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
     /// Runs `apply_deltas` inside a panic-safe nested savepoint so any projection error (e.g.
     /// `UniqueViolation`) or unwind rolls back partial index updates and preserves `pending_deltas`.
     pub fn flush_projections(&mut self) -> Result<()> {
+        let applied = self.apply_projections()?;
+        self.coalesce(applied);
+        Ok(())
+    }
+
+    fn apply_projections(&mut self) -> Result<AppliedDeltas> {
         if self.pending_deltas.is_empty() {
-            return Ok(());
+            return Ok(AppliedDeltas::default());
         }
-        let entity_vec: Vec<EntityDelta> = self.pending_deltas.entities.values().cloned().collect();
-        let edge_vec: Vec<EdgeDelta> = self.pending_deltas.edges.values().cloned().collect();
+        let applied = AppliedDeltas {
+            entities: self.pending_deltas.entities.values().cloned().collect(),
+            edges: self.pending_deltas.edges.values().cloned().collect(),
+        };
+        self.txn.with_savepoint(|txn| {
+            self.engine.projections.apply_deltas(txn, &self.schema, &self.engine.dbs, &applied.entities, &applied.edges)
+        })?;
+        Ok(applied)
+    }
 
-        let projections = &self.engine.projections;
-        let schema = &self.schema;
-        let dbs = &self.engine.dbs;
-        self.txn.with_savepoint(|txn| projections.apply_deltas(txn, schema, dbs, &entity_vec, &edge_vec))?;
-
+    fn coalesce(&mut self, applied: AppliedDeltas) {
+        if self.pending_deltas.is_empty() {
+            return;
+        }
         self.dirty = true;
         let batch = std::mem::take(&mut self.pending_deltas);
         if let Some(mark) = self.saved_marks.last_mut() {
             mark.pending.capture(&batch);
-        }
-
-        for d in entity_vec {
-            if let Some(mark) = self.saved_marks.last_mut() {
-                mark.round.entity(&self.round_deltas, d.key);
-                mark.total.entity(&self.total_deltas, d.key);
+            for &key in batch.entities.keys() {
+                mark.round.entity(&self.round_deltas, key);
+                mark.total.entity(&self.total_deltas, key);
             }
-            self.round_deltas.record_entity(
-                d.key,
-                d.type_id,
-                d.before.clone(),
-                d.after.clone(),
-                d.changed_fields.clone(),
-                d.liveness_changed,
-            );
+            for &key in batch.edges.keys() {
+                mark.round.edge(&self.round_deltas, key);
+                mark.total.edge(&self.total_deltas, key);
+            }
+        }
+        for d in batch.entities.into_values() {
+            self.round_deltas.record_entity(d.key, d.type_id, d.before, d.after, d.changed_fields, d.liveness_changed);
+        }
+        for d in applied.entities {
             self.total_deltas.record_entity(d.key, d.type_id, d.before, d.after, d.changed_fields, d.liveness_changed);
         }
-        for e in edge_vec {
-            let ep = batch.edge_endpoint_types.get(&e.key).copied().unwrap_or((None, None));
-            if let Some(mark) = self.saved_marks.last_mut() {
-                mark.round.edge(&self.round_deltas, e.key);
-                mark.total.edge(&self.total_deltas, e.key);
-            }
-            self.round_deltas.record_edge(e.key, e.kind, e.before.clone(), e.after.clone(), ep);
-            self.total_deltas.record_edge(e.key, e.kind, e.before, e.after, ep);
+        for e in batch.edges.into_values() {
+            self.round_deltas.record_edge(e.key, e.kind, e.before, e.after, batch.edge_endpoint_types[&e.key]);
         }
-        Ok(())
+        for e in applied.edges {
+            self.total_deltas.record_edge(e.key, e.kind, e.before, e.after, batch.edge_endpoint_types[&e.key]);
+        }
     }
 
     pub(super) fn run_before_commit_cascade(&mut self) -> Result<()> {
@@ -790,7 +812,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
             }
             let mut guard = self.begin_savepoint_guard()?;
             let deltas = guard.take_round_deltas();
-            guard.active_hook_deltas = Some(deltas);
+            guard.active_hook_deltas = Some(Arc::new(deltas));
             for cb in matching {
                 guard.hooks_invoked = true;
                 if let Err(err) = cb(&mut guard) {

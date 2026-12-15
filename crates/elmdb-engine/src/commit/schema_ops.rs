@@ -115,9 +115,17 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
             .type_by_name(old_type)
             .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{old_type}'")))?;
         let type_id = cur_tdef.id;
-        let next = cur_schema.rename_type(old_type, new_type)?;
-        for hook in &mut self.hooks.lock().hooks {
-            hook.filter.bind_before_rename(old_type, type_id);
+        let mut next = cur_schema.rename_type(old_type, new_type)?;
+        self.resolve_hook_filters(&cur_schema);
+        if let Some(catalog) = next.hook_catalog.as_mut()
+            && catalog.owners.get(old_type) == Some(&None)
+        {
+            // Record only the first owner of a name eligible for a dormant
+            // subscription. A sibling may observe neither declare nor rename.
+            let catalog = Arc::make_mut(catalog);
+            catalog.owners.insert(old_type.to_owned(), Some(type_id.0));
+            let bytes = serde_json::to_vec(catalog).map_err(|e| ElmdbError::new(ErrorCode::Internal, e.to_string()))?;
+            txn.put(self.dbs.meta, elmdb_storage::hook_catalog::META_HOOK_CATALOG, &bytes)?;
         }
         let seq = self.next_commit_seq(&*txn)?;
         let now_ms = self.clock.now_ms();

@@ -5,7 +5,7 @@ pub fn compile_query_spec<F>(schema: &CompiledSchema, spec: &QuerySpec, resolve_
 where
     F: FnMut(&str) -> Result<Option<EntityKey>>,
 {
-    compile_query_spec_with_literals(schema, spec, &[], resolve_ext_id)
+    compile_budgeted(schema, spec, &[], resolve_ext_id, Default::default())
 }
 
 /// Parses a `CanonicalQuerySpec` (preserving native `Date`/`Uint8Array`/`BigInt` literals)
@@ -18,18 +18,23 @@ pub fn compile_query_spec_canonical<F>(
 where
     F: FnMut(&str) -> Result<Option<EntityKey>>,
 {
-    compile_query_spec_with_literals(schema, &spec.spec, &spec.literals, resolve_ext_id)
+    compile_budgeted(schema, &spec.spec, &spec.literals, resolve_ext_id, Default::default())
 }
 
-pub(super) fn compile_query_spec_with_literals<F>(
+pub(crate) fn compile_budgeted<F>(
     schema: &CompiledSchema,
     spec: &QuerySpec,
     literals: &[CanonicalValue],
     mut resolve_ext_id: F,
+    budgets: elmdb_query::ExecBudgets<'_>,
 ) -> Result<LogicalPlan>
 where
     F: FnMut(&str) -> Result<Option<EntityKey>>,
 {
+    // The binary cursor is scratch. Its decoded value remains in the plan
+    // through execution, including when the query contains multiple slices.
+    let mut retained = 0;
+    let mut budget = elmdb_wire::ScanBudget::new(&mut retained, budgets.max_heap_bytes, budgets.cancel);
     let mut lit = LiteralCursor::new(literals);
     let (mut active_type, mut node) = match &spec.source {
         QuerySource::Type { type_name, include_trashed } => {
@@ -144,7 +149,7 @@ where
                     if off > 0 { Some(Cursor::Offset(off)) } else { None }
                 } else if let Some(token) = after_cursor {
                     let expected_hash = plan_cursor_fingerprint(schema, &node, &order);
-                    Some(decode_opaque_cursor(token, &expected_hash, &order)?)
+                    Some(decode_cursor_budgeted(token, &expected_hash, &order, &mut budget)?)
                 } else if let Some(aid) = after_id {
                     let key = resolve_ext_id(aid)?.ok_or_else(|| {
                         ElmdbError::new(ErrorCode::EntityNotFound, format!("cursor entity '{aid}' not found"))

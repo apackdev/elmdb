@@ -161,12 +161,15 @@ export interface EarsDatabase {
   replacedElsewhere(): number | null;
   adoptReplacement(epoch: number): boolean;
   changedSince(types: readonly string[], position: ChangedPosition, limit: number): ChangedEntities;
+  /** A native read receipt includes absent slots and expires on savepoint rollback. */
+  cursorReadReceipt?(name: string): number | null;
   readCursorRaw(name: string): RawStoredCursor | null;
   advanceCursorRaw(
     name: string,
     expectedNativePin: number | undefined | null,
     expectedRev: number | undefined | null,
     spec: CursorAdvanceInput,
+    readReceipt?: number | undefined | null,
   ): RawStoredCursor;
   resetCursor(name: string): boolean;
   registerFoundElsewhere(callback: () => void): number;

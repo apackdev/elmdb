@@ -647,6 +647,8 @@ dependencies = [
  "elmdb-wire",
  "getrandom 0.4.3",
  "hardwood",
+ "serde",
+ "serde_json",
  "shuttle",
  "tempfile",
  "thiserror",
@@ -755,6 +757,7 @@ version = "0.1.0"
 dependencies = [
  "loom",
  "parking_lot 0.13.0",
+ "serde",
  "shuttle",
  "tempfile",
  "thiserror",

@@ -660,8 +660,8 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
 
     /// Decodes a row for `Patch` / `Unset` while skipping `dbs.blobs` fetches for untouched,
     /// unindexed, non-`Ref` spilled blobs strictly exceeding `INLINE_BLOB_THRESHOLD` (4 KiB)
-    /// whenever no Rust `beforeCommit` hook is registered and `key` has not already been mutated
-    /// earlier in this transaction.
+    /// when there are no Rust hooks. Preserve all fields changed earlier in this unit
+    /// so that folding deltas never loses part of a previously modified row.
     pub(super) fn decode_row_for_partial_write(
         &self,
         key: EntityKey,
@@ -670,9 +670,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
         touched_names: &[&str],
     ) -> Result<(PackedRow, Vec<(FieldId, usize)>)> {
         let hdr = PackedRowRef::parse(raw)?.header();
-        let already_touched =
-            self.pending_deltas.entities.contains_key(&key) || self.total_deltas.entities.contains_key(&key);
-        if !hdr.has_blobs() || already_touched || self.engine.has_any_hooks() {
+        if !hdr.has_blobs() || self.engine.has_any_hooks() {
             let row = decode_row(raw, |fid| {
                 Ok(self.txn.get(self.engine.dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned))
             })?;
@@ -680,6 +678,11 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
         }
 
         let mut unskippable = FieldMask::empty();
+        for deltas in [&self.pending_deltas, &self.total_deltas] {
+            if let Some(previous) = deltas.entities.get(&key) {
+                unskippable.union_with(&previous.changed_fields);
+            }
+        }
         for &fname in touched_names {
             for f in tdef.fields() {
                 if f.name == fname {

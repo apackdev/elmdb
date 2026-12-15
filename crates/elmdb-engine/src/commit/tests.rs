@@ -1411,17 +1411,17 @@ fn with_read_pinned_caches_verified_seq_for_nonzero_txnid() {
     *watched_db.lock().unwrap() = Some(eng.dbs().meta);
     meta_gets.store(0, AtomicOrdering::Relaxed);
 
-    // First read at this txnid verifies `schema_epoch` (1 meta get) and caches `verified_seq`.
+    // First read at this txnid verifies schema and replacement epochs (two meta gets) and caches `verified_seq`.
     let txnid1 = eng.with_read_pinned(|ro, _| Ok(ro.txnid())).unwrap();
     assert!(txnid1 > 0);
-    assert_eq!(meta_gets.load(AtomicOrdering::Relaxed), 1, "first read must verify schema_epoch once");
+    assert_eq!(meta_gets.load(AtomicOrdering::Relaxed), 2, "verify each epoch once");
 
     // Second read at the SAME txnid must hit `verified_seq` fast path with ZERO meta gets!
     let txnid2 = eng.with_read_pinned(|ro, _| Ok(ro.txnid())).unwrap();
     assert_eq!(txnid2, txnid1);
     assert_eq!(
         meta_gets.load(AtomicOrdering::Relaxed),
-        1,
+        2,
         "second read at same txnid must hit verified_seq cache with 0 additional meta gets"
     );
 }
@@ -1775,6 +1775,11 @@ fn stage1c2_commit_log_prev_seq_chain_trash_flags_preservation_and_unlink_archiv
         w.put(eng_j.dbs().meta, META_COMMIT_SEQ_KEY, &next_s.to_le_bytes()).unwrap();
         w.commit().unwrap();
     }
+    assert_eq!(eng_j.with_read_pinned(|_, sc| Ok(sc.replacement_epoch)).unwrap(), 7);
+    assert_eq!(eng_j.begin_read_pinned().unwrap().1.replacement_epoch, 7);
+    assert_eq!(eng_j.schema().replacement_epoch, 0);
+    assert_eq!(eng_j.next_counter("stale").unwrap_err().code, ErrorCode::DataReplaced);
+    let eng_j = Engine::open(store_j.clone(), SimClock::new(1_500)).unwrap();
     let before_rep_patch = eng_j.with_read_pinned(|ro, _| read_commit_seq(ro, &eng_j.dbs())).unwrap();
     eng_j
         .execute_batch(&[WireOp::Patch {
@@ -1794,6 +1799,7 @@ fn stage1c2_commit_log_prev_seq_chain_trash_flags_preservation_and_unlink_archiv
         w.commit().unwrap();
     }
 
+    let eng_j = Engine::open(store_j.clone(), SimClock::new(1_500)).unwrap();
     // Exact `CROSS_PROC_ENTITY_CAP` boundary: 64 entities -> `Some(64)`, 65 entities -> `None`.
     let before_64 = eng_j.with_read_pinned(|ro, _| read_commit_seq(ro, &eng_j.dbs())).unwrap();
     let ops_64: Vec<WireOp> = (0..CROSS_PROC_ENTITY_CAP)

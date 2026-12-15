@@ -1489,13 +1489,14 @@ impl<'a> PackedRowRef<'a> {
 
 /// Decompresses and decodes a spilled declared-field blob from its borrowed `dbs.blobs` slice.
 pub fn decode_spilled_blob_value(expected_len: usize, raw_blob: &[u8]) -> Result<CanonicalValue> {
-    let decompressed = decompress_blob(raw_blob)?;
-    if expected_len != decompressed.len() {
+    let actual_len = spilled_blob_len(raw_blob)?;
+    if expected_len != actual_len {
         return Err(ElmdbError::new(
             ErrorCode::Corrupted,
-            format!("FieldDir blob length {expected_len} != decompressed length {}", decompressed.len()),
+            format!("FieldDir blob length {expected_len} != decompressed length {actual_len}"),
         ));
     }
+    let decompressed = decompress_blob(raw_blob)?;
     let (v, consumed) = decode_value(&decompressed)?;
     if consumed != decompressed.len() {
         return Err(ElmdbError::new(ErrorCode::Corrupted, "trailing bytes in blob value"));
@@ -1654,6 +1655,16 @@ fn compress_blob(raw: &[u8]) -> Result<Vec<u8>> {
     out.push(0x00);
     out.extend_from_slice(raw);
     Ok(out)
+}
+
+/// Decoded byte count for a spill, available before allocating the decompression buffer.
+pub fn spilled_blob_len(stored: &[u8]) -> Result<usize> {
+    let mut cur = ByteCursor::new(stored);
+    match cur.read_u8("empty blob record")? {
+        0x00 => Ok(cur.remaining().len()),
+        0x01 => Ok(cur.read_u32("truncated compressed blob")? as usize),
+        tag => Err(ElmdbError::new(ErrorCode::Corrupted, format!("unknown blob tag {tag}"))),
+    }
 }
 
 fn decompress_blob(stored: &[u8]) -> Result<Vec<u8>> {

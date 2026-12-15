@@ -244,6 +244,13 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
             let guard = self.schema_state.read();
             let txn = if lazy { self.begin_lazy_write_txn()? } else { self.begin_write_txn()? };
             let disk_epoch = read_schema_epoch(&*txn, &self.dbs)?;
+            // Keep schema_epoch in the tracked range on every lazy unit.
+            // A verified base snapshot already has a matching dataset generation.
+            // Hardwood checks its replacement fence again on writer upgrade.
+            let verified = guard.verified_seq.load(Ordering::Acquire);
+            if verified == 0 || txn.reads_from_seq() != Some(verified) {
+                verify_dataset(&*txn, &self.dbs, &guard.schema)?;
+            }
             if guard.schema.epoch == disk_epoch {
                 let schema = Arc::clone(&guard.schema);
                 drop(guard);
@@ -254,6 +261,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         let mut state = self.schema_state.write();
         let txn = if lazy { self.begin_lazy_write_txn()? } else { self.begin_write_txn()? };
         let disk_epoch = read_schema_epoch(&*txn, &self.dbs)?;
+        verify_dataset(&*txn, &self.dbs, &state.schema)?;
         if disk_epoch <= state.schema.epoch {
             let schema = Arc::clone(&state.schema);
             drop(state);
@@ -352,8 +360,14 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
             return Ok(mr);
         }
 
-        let cleanup_staging = |staging_name: &str| {
+        // The staging list has a single owner. Tree names can repeat after reclamation,
+        // so pair the list with a monotonically increasing attempt in the same write.
+        const OWNER: &[u8] = b"staging_attempt";
+        let cleanup_staging = |staging_name: &str, attempt: u64| {
             if let Ok((mut txn, _)) = self.begin_write_with_fresh_schema() {
+                if read_generation(&*txn, &self.dbs, OWNER).ok() != Some(attempt) {
+                    return;
+                }
                 let _ = txn.mark_maintains();
                 let Ok(schema) = load_schema(&*txn, &self.dbs) else {
                     return;
@@ -381,7 +395,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         for _attempt in 0..3 {
             // 1. Reclaim any prior orphaned staging trees, register the new staging tree in `meta`,
             //    and run index initialization (e.g. order collator stamp).
-            let (staging_gen, staging_name, type_id, base_commit_seq, base_schema_epoch) = {
+            let (staging_gen, staging_name, type_id, base_commit_seq, base_schema_epoch, attempt) = {
                 let (mut txn, _) = self.begin_write_with_fresh_schema()?;
                 txn.mark_maintains()?;
                 let schema = load_schema(&*txn, &self.dbs)?;
@@ -401,9 +415,13 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                 init(&mut *txn, &schema, &self.dbs, def, staging_db)?;
                 let base_commit_seq = read_commit_seq(&*txn, &self.dbs)?;
                 let base_schema_epoch = schema.epoch;
+                let attempt = read_generation(&*txn, &self.dbs, OWNER)?
+                    .checked_add(1)
+                    .ok_or_else(|| ElmdbError::new(ErrorCode::ResourceLimit, "staging attempt overflow"))?;
+                txn.put(self.dbs.meta, OWNER, &attempt.to_be_bytes())?;
                 write_staging_trees(&mut *txn, &self.dbs, std::slice::from_ref(&staging_name))?;
                 txn.commit()?;
-                (staging_gen, staging_name, type_id, base_commit_seq, base_schema_epoch)
+                (staging_gen, staging_name, type_id, base_commit_seq, base_schema_epoch, attempt)
             };
 
             // 2. Populate `staging_name` in bounded chunks, swapping atomically on the final chunk.
@@ -412,7 +430,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                 let (mut txn, _) = match self.begin_write_with_fresh_schema() {
                     Ok(pair) => pair,
                     Err(err) => {
-                        cleanup_staging(&staging_name);
+                        cleanup_staging(&staging_name, attempt);
                         return Err(err);
                     }
                 };
@@ -420,7 +438,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                     Ok(s) => s,
                     Err(err) => {
                         drop(txn);
-                        cleanup_staging(&staging_name);
+                        cleanup_staging(&staging_name, attempt);
                         return Err(err);
                     }
                 };
@@ -428,13 +446,13 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                     Ok(e) => e,
                     Err(err) => {
                         drop(txn);
-                        cleanup_staging(&staging_name);
+                        cleanup_staging(&staging_name, attempt);
                         return Err(err);
                     }
                 };
                 if (cur_commit_seq, cur_schema_epoch) != (base_commit_seq, base_schema_epoch) {
                     drop(txn);
-                    cleanup_staging(&staging_name);
+                    cleanup_staging(&staging_name, attempt);
                     break;
                 }
                 // Verify our staging tree was NOT reclaimed mid-rebuild by a concurrent writable
@@ -443,11 +461,13 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                     Ok(s) => s,
                     Err(err) => {
                         drop(txn);
-                        cleanup_staging(&staging_name);
+                        cleanup_staging(&staging_name, attempt);
                         return Err(err);
                     }
                 };
-                if !staged_now.iter().any(|t| t == &staging_name) {
+                if read_generation(&*txn, &self.dbs, OWNER)? != attempt
+                    || !staged_now.iter().any(|t| t == &staging_name)
+                {
                     drop(txn);
                     break;
                 }
@@ -455,13 +475,13 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                     Ok(s) => s,
                     Err(err) => {
                         drop(txn);
-                        cleanup_staging(&staging_name);
+                        cleanup_staging(&staging_name, attempt);
                         return Err(err);
                     }
                 };
                 let Some(idx_pos) = schema.indexes.iter().position(|i| i.id == index_id) else {
                     drop(txn);
-                    cleanup_staging(&staging_name);
+                    cleanup_staging(&staging_name, attempt);
                     return Err(ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", index_id.0)));
                 };
                 // Use `open_subdb_existing` (NEVER `open_subdb`) so a dropped staging tree is
@@ -474,7 +494,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                     }
                     Err(err) => {
                         drop(txn);
-                        cleanup_staging(&staging_name);
+                        cleanup_staging(&staging_name, attempt);
                         return Err(err.into());
                     }
                 };
@@ -482,7 +502,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                     Ok(k) => k,
                     Err(err) => {
                         drop(txn);
-                        cleanup_staging(&staging_name);
+                        cleanup_staging(&staging_name, attempt);
                         return Err(err);
                     }
                 };
@@ -490,7 +510,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                 let batch = if has_more { &keys[..chunk_size] } else { &keys[..] };
                 if let Err(err) = chunk(&mut *txn, &schema, &self.dbs, &schema.indexes[idx_pos], staging_db, batch) {
                     drop(txn);
-                    cleanup_staging(&staging_name);
+                    cleanup_staging(&staging_name, attempt);
                     return Err(err);
                 }
 
@@ -501,12 +521,12 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                     // unset to wake sibling `changed_elsewhere()` / `on_found_elsewhere`.
                     if let Err(err) = txn.mark_maintains() {
                         drop(txn);
-                        cleanup_staging(&staging_name);
+                        cleanup_staging(&staging_name, attempt);
                         return Err(err.into());
                     }
                     after = batch.last().copied();
                     if let Err(err) = txn.commit() {
-                        cleanup_staging(&staging_name);
+                        cleanup_staging(&staging_name, attempt);
                         return Err(err.into());
                     }
                 } else {
@@ -534,7 +554,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                             return Ok(mr);
                         }
                         Err(err) => {
-                            cleanup_staging(&staging_name);
+                            cleanup_staging(&staging_name, attempt);
                             return Err(err);
                         }
                     }

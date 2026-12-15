@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 elmdb-storage.workspace = true
 elmdb-wire.workspace = true
+getrandom.workspace = true
 parking_lot.workspace = true
 rustc-hash.workspace = true
 serde.workspace = true

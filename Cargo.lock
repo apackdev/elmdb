@@ -628,6 +628,7 @@ dependencies = [
  "elmdb-sim",
  "elmdb-storage",
  "elmdb-wire",
+ "getrandom 0.4.3",
  "parking_lot 0.13.0",
  "proptest",
  "rustc-hash 2.1.3",

@@ -151,6 +151,9 @@ pub(super) enum DeltaUndo {
 }
 
 pub(super) struct SavepointMark {
+    // Only the first image per key can be observed on rollback. PendingReplaced
+    // restores whole batches in reverse order, including across nested flushes.
+    saved_entities: std::collections::BTreeSet<EntityKey>,
     depth: u32,
     undo_len: usize,
     dirty: bool,
@@ -454,7 +457,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
         changed_fields: FieldMask,
         liveness_changed: bool,
     ) {
-        if !self.saved_marks.is_empty() {
+        if self.saved_marks.last_mut().is_some_and(|mark| mark.saved_entities.insert(key)) {
             self.delta_undo.push(DeltaUndo::PendingEntity(key, self.pending_deltas.entities.get(&key).cloned()));
         }
         let _ = self.pending_deltas.record_entity(key, type_id, before, after, changed_fields, liveness_changed);
@@ -482,6 +485,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
     pub fn push_savepoint(&mut self) -> Result<u32> {
         let depth = self.txn.begin_savepoint()?;
         self.saved_marks.push(SavepointMark {
+            saved_entities: Default::default(),
             depth,
             undo_len: self.delta_undo.len(),
             dirty: self.dirty,

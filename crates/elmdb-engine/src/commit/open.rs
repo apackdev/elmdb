@@ -88,10 +88,14 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
     /// Releases `old.hooks` before acquiring `self.hooks` so both engines sharing the same
     /// `LockScopeId` never violate debug `MetaLock` non-reentrancy checks.
     pub fn take_hooks_from(&self, old: &Self) {
-        let (next_id, hooks) = {
+        let (next_id, mut hooks) = {
             let mut src = old.hooks.lock();
             (src.next_id, std::mem::take(&mut src.hooks))
         };
+        let (prior, next) = (old.schema(), self.schema());
+        for registration in &mut hooks {
+            next.rebind_mask(&prior, &mut registration.hook.wants);
+        }
         let mut dst = self.hooks.lock();
         dst.next_id = next_id;
         dst.hooks = hooks;
@@ -241,7 +245,10 @@ pub(super) fn finish_open_under_write_lock<S: KvStore>(
     let dbs = SystemDbs::open_or_create(&mut txn)?;
     txn.put(dbs.meta, META_FORMAT_MAGIC_KEY, DB_FORMAT_MAGIC)?;
     txn.put(dbs.meta, META_FORMAT_VERSION_KEY, &DB_FORMAT_VERSION.to_le_bytes())?;
-    let empty = CompiledSchema::empty();
+    let mut empty = CompiledSchema::empty();
+    getrandom::fill(&mut empty.dataset_id)
+        .map_err(|e| ElmdbError::new(ErrorCode::Internal, format!("cannot initialize dataset ID: {e}")))?;
+    txn.put(dbs.meta, b"dataset_id", &empty.dataset_id)?;
     let encoded = serde_json::to_vec(&empty).map_err(|e| ElmdbError::new(ErrorCode::Internal, e.to_string()))?;
     txn.put(dbs.meta, META_SCHEMA_KEY, &encoded)?;
     txn.put(dbs.meta, META_SCHEMA_EPOCH_KEY, &empty.epoch.to_le_bytes())?;
@@ -304,8 +311,14 @@ pub(super) fn load_schema<R: KvRead>(txn: &R, dbs: &SystemDbs) -> Result<Compile
     let bytes = txn
         .get(dbs.meta, META_SCHEMA_KEY)?
         .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "missing meta schema"))?;
-    let schema: CompiledSchema = serde_json::from_slice(&bytes)
+    let mut schema: CompiledSchema = serde_json::from_slice(&bytes)
         .map_err(|e| ElmdbError::new(ErrorCode::Corrupted, format!("corrupt meta schema: {e}")))?;
+    // Earlier v3 databases have no dataset ID and keep the legacy zero identity.
+    if let Some(id) = txn.get(dbs.meta, b"dataset_id")? {
+        schema.dataset_id =
+            id.as_ref().try_into().map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid dataset ID"))?;
+    }
+    schema.replacement_epoch = read_generation(txn, dbs, b"replacement_epoch")?;
     Ok(schema)
 }
 

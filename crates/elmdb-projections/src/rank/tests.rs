@@ -956,7 +956,8 @@ fn drain_pushes_true_max_abs_r_order_partial_check_rank_eps_edges_and_writeback_
             assert!((load_node(txn, db, ek_d)?.unwrap().x - 1.1).abs() < 1e-12, "d (1.1) must pop before c (1.0)");
             assert_eq!(load_node(txn, db, ek_c)?.unwrap().x, 0.0, "c (1.0) must wait behind b (2.2) and d (1.1)");
 
-            // 2. True decrease-key order: a=-4.0, b=2.5, c=2.0 (all 3 seeded), d=0.0 clean.
+            // 2. Partial frontier: a=-4.0, b=2.5, c=2.0 are seeded, d is clean,
+            // and z is beyond the three-key limit. Use magnitude priority.
             // Push 1 pops a (-4.0) -> lowers b from 2.5 to 0.5 < c (2.0).
             // Push 2 MUST pop c (2.0) before stale b (2.5->0.5) -> raises d to 1.0 > 0.5.
             // Push 3 MUST pop d (1.0) before b (0.5) -> b.x remains 0.0!
@@ -966,6 +967,7 @@ fn drain_pushes_true_max_abs_r_order_partial_check_rank_eps_edges_and_writeback_
             save_node(txn, db, ek_b, None, RankNode { x: 0.0, r: 2.5, out_weight: 1.0 }, 0.1)?;
             save_node(txn, db, ek_c, None, RankNode { x: 0.0, r: 2.0, out_weight: 1.0 }, 0.1)?;
             save_node(txn, db, ek_d, None, RankNode { x: 0.0, r: 0.0, out_weight: 0.0 }, 0.1)?;
+            save_node(txn, db, ek_z, None, RankNode { x: 0.0, r: 0.125, out_weight: 0.0 }, 0.1)?;
             assert_eq!(drain_pushes_in_txn(txn, dbs, db, rel_ids, *weighted, 3)?, 3);
             assert_eq!(load_node(txn, db, ek_c)?.unwrap().x, 2.0, "c (2.0) must pop before lowered b (0.5)");
             assert_eq!(load_node(txn, db, ek_d)?.unwrap().x, 1.0, "d (1.0) must pop before lowered b (0.5)");
@@ -1051,7 +1053,7 @@ fn signed_sweep_defers_self_and_back_edges_and_updates_budget_across_removal() {
             // B sends one unit to A, B and C. C (0.5) is ahead in this
             // sweep. A and B (1.0 each) must wait until the next pass.
             let mut ws = RankWorkingSet::new(meta.epsilon, budget, relations, *weighted);
-            ws.seed_from_dirty(txn, db, 0, 3, &mut Vec::new())?;
+            assert_eq!(ws.seed_from_dirty(txn, db, 0, 2, &mut Vec::new())?, (2, None));
             let (source, delta, _) = ws.pop_max()?.unwrap();
             ws.push_to_neighbors(txn, dbs, db, source, delta * meta.damping)?;
             for expected in [c, a, b] {
@@ -1078,6 +1080,19 @@ fn l1_budget_is_conservative_and_independent_of_update_order() {
     let rate = DEFAULT_TOLERANCE * (1.0 - meta.damping) / 2.0;
     let mut budget = RankBudget::new(meta);
     let empty = budget;
+    // One and a half units of credit round down to one. Exactly one unit of
+    // residual is covered, but the next representable magnitude costs two.
+    let unit = 2f64.powi(-48);
+    let x = 1.5 * unit / rate;
+    for sign in [-1.0, 1.0] {
+        let mut boundary = empty;
+        boundary.replace(0.0, 0.0, x, sign * unit).unwrap();
+        assert!(boundary.matches(empty));
+        assert!(boundary.settled());
+        boundary.replace(x, sign * unit, x, sign * unit.next_up()).unwrap();
+        assert!(!boundary.settled());
+    }
+
     let mut a = RankNode { x: 2.0, r: rate, out_weight: 1.0 };
     budget.replace(0.0, 0.0, a.x, a.r).unwrap();
     assert!(budget.settled());

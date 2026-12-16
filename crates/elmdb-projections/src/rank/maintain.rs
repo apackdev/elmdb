@@ -444,23 +444,23 @@ impl<'a> RankWorkingSet<'a> {
     ) -> Result<(usize, Option<u64>)> {
         debug_assert!(self.heap.entries.is_empty());
         let mut seeded_count = 0usize;
-        let mut next_dirty_ek = Some(start_ek);
+        let mut next_dirty_ek = None;
         let mut cur = txn.cursor(db)?;
         let mut step = cur.seek_ge(&dirty_key(EntityKey(start_ek)))?;
-        for _ in 0..limit {
-            let Some((k, _)) = step else {
-                next_dirty_ek = None;
-                break;
-            };
+        while let Some((k, _)) = step {
             if k.first() != Some(&TAG_DIRTY) {
-                next_dirty_ek = None;
                 break;
             }
             if k.len() != 9 {
                 return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt dirty rank key"));
             }
             let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
-            next_dirty_ek = ek.0.checked_add(1);
+            // The cursor already sees the first unseeded key, if any. An
+            // exact fill at EOF still has the complete frontier.
+            if seeded_count == limit {
+                next_dirty_ek = Some(ek.0);
+                break;
+            }
             seeded_count += 1;
             if let Some(&idx) = self.key_to_idx.get(&ek) {
                 // Already loaded via neighbor push (and already cleaned if the heap is empty).

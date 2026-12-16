@@ -290,7 +290,8 @@ where
     if let Some(term) = &spec.terminal {
         let terminal = match term {
             QueryTerminal::Ids => TerminalSpec::Ids,
-            QueryTerminal::Rows { fields, preview_fields } => {
+            QueryTerminal::Rows { fields, preview_fields }
+            | QueryTerminal::RowsForLocalFilter { fields, preview_fields } => {
                 let mut compiled_previews = BTreeMap::new();
                 for (name, &max_bytes) in preview_fields {
                     if max_bytes == 0 {
@@ -317,7 +318,7 @@ where
                         for &fid in compiled_previews.keys() {
                             fm.insert(fid);
                         }
-                        Some(fm)
+                        matches!(term, QueryTerminal::Rows { .. }).then_some(fm)
                     }
                     None => None,
                 };

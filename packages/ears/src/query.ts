@@ -1022,27 +1022,29 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
 
   // A local predicate can observe any field. Keep the full row in the native
   // read (and its watch dependencies), then project only the matching rows.
-  #prepareRows(terminal: RowsTerminal): { terminal: RowsTerminal; project?: ReadonlySet<string> } {
-    if (this.#localFilters.length === 0 || terminal.fields === undefined) return { terminal };
-    const { fields, ...full } = terminal;
+  #prepareRows(terminal: RowsTerminal): { terminal: QueryTerminal; project?: ReadonlySet<string> } {
+    if (this.#localFilters.length === 0) return { terminal };
+    const { fields, previewFields } = terminal;
+    if (fields === undefined) return { terminal };
+    // Leave names in the wire spec for validation against the same snapshot,
+    // including when a schema change recompiles a running watch.
     if (!Array.isArray(fields) || fields.length > MAX_INPUT_ARRAY_LEN) {
       throw new EarsError('INVALID_ARGUMENT', 'Invalid projection field list');
     }
-    const project = new Set(Object.keys(full.previewFields ?? {}));
-    for (const name of fields) {
-      if (typeof name !== 'string' || name.length === 0 || hasLoneSurrogate(name)) {
-        throw new EarsError('INVALID_ARGUMENT', 'Invalid projection field name');
-      }
-      project.add(name);
-    }
-    return { terminal: full, project };
+    const project = new Set(fields);
+    for (const name of Object.keys(previewFields ?? {})) project.add(name);
+    return { terminal: { kind: 'rowsForLocalFilter', fields, ...(previewFields && { previewFields }) }, project };
   }
 
-  #applyLocalFilters(rows: Row[], project?: ReadonlySet<string>): Row[] {
+  #applyLocalFilters(rows: Row[], project?: ReadonlySet<string>, watch?: Pick<WatchHandle, 'active'>): Row[] {
     if (this.#localFilters.length === 0) return rows.slice();
     const result: Row[] = [];
-    for (const row of rows) {
-      if (!this.#localFilters.every(fn => fn(row as TResult))) continue;
+    rows: for (const row of rows) {
+      for (const predicate of this.#localFilters) {
+        const keep = predicate(row as TResult);
+        if (watch && !watch.active) return [];
+        if (!keep) continue rows;
+      }
       if (project === undefined) result.push(row);
       else {
         const fields = Object.fromEntries(Object.entries(row.fields).filter(([name]) => project.has(name)));
@@ -1791,11 +1793,11 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     const spec = this.toSpec(term);
     const dedupPostFilter = this.#localFilters.length > 0 && opts?.mode !== 'imperative';
     let lastFilteredJson: string | undefined;
-    const computeFiltered = (answer: QueryAnswer): TResult[] => {
+    const computeFiltered = (answer: QueryAnswer, watch: Pick<WatchHandle, 'active'>): TResult[] => {
       if (answer.kind !== 'rows') {
         throw new EarsError('INTERNAL', `Expected 'rows' watch answer, got '${answer.kind}'`);
       }
-      return this.#applyLocalFilters(answer.rows, project) as TResult[];
+      return this.#applyLocalFilters(answer.rows, project, watch) as TResult[];
     };
     const serializeForDedup = (value: unknown): string => {
       if (value === null) return 'L';
@@ -1836,19 +1838,19 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     };
     return this.#pump.register(
       spec,
-      (answer) => {
-        const filtered = computeFiltered(answer);
+      (answer, watch) => {
+        const filtered = computeFiltered(answer, watch);
         if (dedupPostFilter) {
           const serialized = serializeForDedup(filtered);
           if (serialized === lastFilteredJson) return;
           lastFilteredJson = serialized;
         }
-        deliver(filtered);
+        if (watch.active) deliver(filtered);
       },
       opts,
       dedupPostFilter
-        ? (initialAnswer) => {
-            lastFilteredJson = serializeForDedup(computeFiltered(initialAnswer));
+        ? (initialAnswer, watch) => {
+            lastFilteredJson = serializeForDedup(computeFiltered(initialAnswer, watch));
           }
         : undefined,
     );

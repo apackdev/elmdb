@@ -3,16 +3,21 @@ import base64
 import json
 import subprocess
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import cla
 
 
-def page(users, total, head="head"):
-    nodes = [{"commit": {"author": {"user": user}}} for user in users]
-    return {"data": {"repository": {"pullRequest": {
-        "headRefOid": head, "commits": {"totalCount": total, "nodes": nodes},
-    }}}}
+def pr(total, base="base", head="head"):
+    return {"commits": total, "base": {"sha": base}, "head": {"sha": head, "label": "fork:topic"}}
+
+
+def commit(sha, uid=1, login="spankyed"):
+    return {"sha": sha, "author": {"id": uid, "login": login}}
+
+
+def page(commits, total):
+    return {"total_commits": total, "commits": commits}
 
 
 def event(body, uid=42):
@@ -22,18 +27,46 @@ def event(body, uid=42):
 
 class TestCla(unittest.TestCase):
     @patch("cla.api")
-    def test_every_page_and_every_account(self, api):
-        first = page([{"databaseId": 1, "login": "spankyed"}] * 100, 101)
-        last = page([{"databaseId": 2, "login": "other"}], 101)
-        api.return_value = [first, last]
-        self.assertEqual(cla.authors(299, "head"), {1: "spankyed", 2: "other"})
-        self.assertTrue(api.call_args.kwargs["pages"])
-        for bad in ([first], [first, page([None], 101)], [first, last, last],
-                    [first, page([], 100)], [first, page([], 101, "moved")]):
-            with self.subTest(bad=bad[-1]["data"]["repository"]["pullRequest"]["headRefOid"]):
-                api.return_value = bad
-                with self.assertRaises(ValueError):
-                    cla.authors(299, "head")
+    def test_all_267_commits_including_the_last_author(self, api):
+        commits = [commit(str(i)) for i in range(266)] + [commit("head", 2, "other")]
+        pages = [page(commits[i:i + 100], 267) for i in range(0, 267, 100)]
+        api.side_effect = [pr(267), pages, pr(267)]
+        accounts = cla.authors(299, "head")
+        self.assertEqual(accounts, {1: "spankyed", 2: "other"})
+        self.assertEqual(cla.unsigned(accounts, {"corporations": []}, {"signedContributors": []}), {2: "other"})
+        meta = call(f"{cla.ROOT}/pulls/299")
+        self.assertEqual(api.call_args_list, [
+            meta, call(f"{cla.ROOT}/compare/base...head?per_page=100", pages=True), meta,
+        ])
+        api.side_effect = [pr(267), pages[:2] + [page(commits[200:250], 267)], pr(267)]
+        with self.assertRaisesRegex(ValueError, "250 of 267"):
+            cla.authors(299, "head")
+
+    @patch("cla.api")
+    def test_incomplete_comparisons_fail_closed(self, api):
+        cases = {
+            "empty": [],
+            "missing head": [page([commit("one"), commit("two")], 2)],
+            "duplicate": [page([commit("head")], 2), page([commit("head")], 2)],
+            "extra": [page([commit("one"), commit("two"), commit("head")], 2)],
+            "inconsistent count": [page([commit("one")], 2), page([commit("head")], 1)],
+            "unlinked": [page([commit("one"), {"sha": "head", "author": None}], 2)],
+        }
+        for name, pages in cases.items():
+            with self.subTest(case=name), self.assertRaises(ValueError):
+                api.side_effect = [pr(2), pages, pr(2)]
+                cla.authors(299, "head")
+
+    @patch("cla.api")
+    def test_pr_must_stay_at_the_same_revision(self, api):
+        api.return_value = pr(1, head="different")
+        with self.assertRaises(ValueError):
+            cla.authors(299, "head")
+        api.assert_called_once()
+        for moved in [pr(1, base="new"), pr(1, head="new"), pr(2)]:
+            with self.subTest(moved=moved), self.assertRaises(ValueError):
+                api.side_effect = [pr(1), [page([commit("head")], 1)], moved]
+                cla.authors(299, "head")
 
     def test_author_exemptions_and_numeric_signatures(self):
         accounts = {1: "spankyed", 2: "ci[bot]", 3: "Employee", 4: "renamed", 5: "former"}

@@ -14,24 +14,10 @@ BRANCH = "cla-signatures"
 LEDGER = f"{ROOT}/contents/signatures/version1/cla.json"
 SIGN = "I have read the CLA Document and I hereby sign the CLA"
 MARKER = "<!-- elmdb-cla-v1 -->"
-QUERY = """
-query($owner:String!, $repo:String!, $number:Int!, $endCursor:String) {
-  repository(owner:$owner, name:$repo) {
-    pullRequest(number:$number) {
-      headRefOid
-      commits(first:100, after:$endCursor) {
-        totalCount
-        nodes { commit { author { user { databaseId login } } } }
-        pageInfo { hasNextPage endCursor }
-      }
-    }
-  }
-}
-"""
 
 
-def api(path, *args, pages=False, method=None, data=None):
-    command = ["gh", "api", path, *args]
+def api(path, *, pages=False, method=None, data=None):
+    command = ["gh", "api", path]
     if pages:
         command.extend(["--paginate", "--slurp"])
     if method:
@@ -42,29 +28,36 @@ def api(path, *args, pages=False, method=None, data=None):
     return json.loads(output) if output.strip() else None
 
 
+def revision(number):
+    pr = api(f"{ROOT}/pulls/{number}")
+    return pr["base"]["sha"], pr["head"]["sha"], pr["commits"]
+
+
 def authors(number, head):
-    owner, repo = REPO.split("/")
-    pages = api("graphql", "-f", f"query={QUERY}", "-f", f"owner={owner}", "-f", f"repo={repo}",
-                "-F", f"number={number}", pages=True)
+    # The PR commit list can stop at 250. Compare immutable SHAs in the base
+    # repository so pagination also works for forks and moving branch names.
+    base, current, total = revision(number)
+    if head != current:
+        raise ValueError("The PR changed before the CLA check. Check its latest revision.")
     accounts = {}
-    count = 0
-    total = None
-    for page in pages:
-        pr = page["data"]["repository"]["pullRequest"]
-        commits = pr["commits"]
-        if pr["headRefOid"] != head or total not in (None, commits["totalCount"]):
-            raise ValueError("The PR changed during the CLA check. Check its latest revision.")
-        total = commits["totalCount"]
-        for node in commits["nodes"]:
-            author = node["commit"]["author"]
-            user = author and author["user"]
-            if not user or not user["databaseId"]:
+    seen = set()
+    for page in api(f"{ROOT}/compare/{base}...{head}?per_page=100", pages=True):
+        if page["total_commits"] != total:
+            raise ValueError("The comparison and PR disagree on the commit count.")
+        for commit in page["commits"]:
+            sha = commit["sha"]
+            if not sha or sha in seen:
+                raise ValueError("Missing or duplicate commit in the CLA comparison.")
+            seen.add(sha)
+            user = commit["author"]
+            if not user or not user["id"] or not user["login"]:
                 raise ValueError("Link each commit author's email to a GitHub account before signing.")
-            accounts[user["databaseId"]] = user["login"]
-            count += 1
-    if not count or count != total:
-        raise ValueError(f"Read {count} of {total} commits. Cannot establish CLA coverage.")
-    print(f"PR #{number} at {head} — commits checked: {count}, authors: {len(accounts)}")
+            accounts[user["id"]] = user["login"]
+    if len(seen) != total or head not in seen:
+        raise ValueError(f"Read {len(seen)} of {total} commits. Cannot establish CLA coverage.")
+    if revision(number) != (base, head, total):
+        raise ValueError("The PR changed during the CLA check. Check its latest revision.")
+    print(f"PR #{number} at {head} — commits checked: {total}, authors: {len(accounts)}")
     return accounts
 
 

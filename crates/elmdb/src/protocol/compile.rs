@@ -35,8 +35,25 @@ where
     // through execution, including when the query contains multiple slices.
     let mut retained = 0;
     let mut budget = elmdb_wire::ScanBudget::new(&mut retained, budgets.max_heap_bytes, budgets.cancel);
+    compile_plan(schema, spec, literals, &mut resolve_ext_id, &mut budget, None)
+}
+
+// A legacy replay stops at the requested order, before decoding its cursor.
+// It can only supply an ec1 fingerprint. Execution always uses the scoped plan.
+fn compile_plan<F>(
+    schema: &CompiledSchema,
+    spec: &QuerySpec,
+    literals: &[CanonicalValue],
+    resolve_ext_id: &mut F,
+    budget: &mut elmdb_wire::ScanBudget<'_>,
+    legacy_order: Option<usize>,
+) -> Result<LogicalPlan>
+where
+    F: FnMut(&str) -> Result<Option<EntityKey>>,
+{
     let mut lit = LiteralCursor::new(literals);
     let mut selected = elmdb_engine::TypeMask::empty();
+    let mut id_source = None;
     let (mut scope, mut node) = match &spec.source {
         QuerySource::Type { type_name, include_trashed } => {
             let td = schema
@@ -59,7 +76,7 @@ where
             // A set defines field resolution. The original source list
             // determines the existing ec1 cursor fingerprint.
             (
-                TypeScope::Selected(&selected),
+                if legacy_order.is_some() { TypeScope::All } else { TypeScope::Selected(&selected) },
                 LogicalNode::Source(SourceSpec::Types { type_ids: tids, include_trashed: *include_trashed }),
             )
         }
@@ -84,21 +101,25 @@ where
                 }
             }
             let source = match digest {
-                Some(hasher) => SourceSpec::ResolvedIds { keys, identity: hasher.finalize().into() },
+                Some(hasher) => {
+                    let identity = hasher.finalize().into();
+                    id_source = Some(identity);
+                    SourceSpec::ResolvedIds { keys, identity }
+                }
                 None => SourceSpec::LiteralKeys(keys),
             };
             (TypeScope::All, LogicalNode::Source(source))
         }
     };
 
-    for step in &spec.steps {
+    for (position, step) in spec.steps.iter().enumerate() {
         match step {
             QueryStep::Filter { expr } => {
-                let compiled = compile_filter(schema, scope, expr, &mut lit, &mut resolve_ext_id)?;
+                let compiled = compile_filter(schema, scope, expr, &mut lit, resolve_ext_id)?;
                 node = LogicalNode::Filter { input: Box::new(node), expr: compiled };
             }
             QueryStep::Score { spec: score_spec } => {
-                let compiled = compile_score(schema, scope, score_spec, &mut resolve_ext_id)?;
+                let compiled = compile_score(schema, scope, score_spec, resolve_ext_id)?;
                 node = LogicalNode::Score { input: Box::new(node), spec: compiled };
             }
             QueryStep::Hops { rel_kinds, dir, min_hops, max_hops } => {
@@ -135,6 +156,13 @@ where
                 offset,
                 limit,
             } => {
+                // A leading order already has the source-only ec2 identity.
+                if let Some(ids) = id_source
+                    && position != 0
+                    && (after_cursor.is_some() || position + 1 == spec.steps.len())
+                {
+                    bind_logical_input(&mut node, ids, &spec.steps[..position], lit.consumed());
+                }
                 let odir = parse_order_dir(dir)?;
                 let mut order_field_kind: Option<&FieldKind> = None;
                 let order = match by.as_str() {
@@ -171,7 +199,37 @@ where
                 let after = if let Some(off) = *offset {
                     if off > 0 { Some(Cursor::Offset(off)) } else { None }
                 } else if let Some(token) = after_cursor {
-                    Some(decode_plan_cursor(schema, &node, &order, token, &mut budget)?)
+                    if legacy_order == Some(position) {
+                        return Ok(LogicalPlan::new(LogicalNode::OrderSlice {
+                            input: Box::new(node),
+                            order,
+                            after: None,
+                            limit: *limit,
+                        }));
+                    }
+                    Some(decode_plan_cursor(schema, &node, &order, token, budget, |budget| {
+                        let (None, QuerySource::Types { type_names, .. }) = (legacy_order, &spec.source) else {
+                            return Ok(None);
+                        };
+                        if type_names.len() < 2 {
+                            return Ok(None);
+                        }
+                        // Formerly valid multi-type queries could bind a local slot
+                        // through a global alias. Replay only on an ec1 mismatch.
+                        let retained = budget.used();
+                        let old = compile_plan(schema, spec, literals, resolve_ext_id, budget, Some(position));
+                        let hash = match old {
+                            Ok(LogicalPlan { root: LogicalNode::OrderSlice { input, order, .. } }) => {
+                                Some(plan_cursor_fingerprint(schema, &input, &order))
+                            }
+                            Err(e) if matches!(e.code, ErrorCode::Cancelled | ErrorCode::ResourceLimit) => {
+                                return Err(e);
+                            }
+                            _ => None,
+                        };
+                        budget.release(budget.used() - retained);
+                        Ok(hash)
+                    })?)
                 } else if let Some(aid) = after_id {
                     let key = resolve_ext_id(aid)?.ok_or_else(|| {
                         ElmdbError::new(ErrorCode::EntityNotFound, format!("cursor entity '{aid}' not found"))
@@ -197,7 +255,7 @@ where
                             let val = match after_value.as_ref() {
                                 Some(v) => {
                                     consumed_after_value = true;
-                                    lit.coerce(v, order_field_kind, &mut resolve_ext_id)?
+                                    lit.coerce(v, order_field_kind, resolve_ext_id)?
                                 }
                                 None => CanonicalValue::Null,
                             };
@@ -312,7 +370,8 @@ where
     if let Some(term) = &spec.terminal {
         let terminal = match term {
             QueryTerminal::Ids => TerminalSpec::Ids,
-            QueryTerminal::Rows { fields, preview_fields } => {
+            QueryTerminal::Rows { fields, preview_fields }
+            | QueryTerminal::RowsForLocalFilter { fields, preview_fields } => {
                 let mut compiled_previews = BTreeMap::new();
                 for (name, &max_bytes) in preview_fields {
                     if max_bytes == 0 {
@@ -339,7 +398,7 @@ where
                         for &fid in compiled_previews.keys() {
                             fm.insert(fid);
                         }
-                        Some(fm)
+                        matches!(term, QueryTerminal::Rows { .. }).then_some(fm)
                     }
                     None => None,
                 };

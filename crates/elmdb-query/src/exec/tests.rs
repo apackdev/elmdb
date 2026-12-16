@@ -6110,6 +6110,20 @@ fn covering_aggregates_release_duplicate_postings_and_charge_both_extrema() {
     let budget = 4096;
     for ((name, lo), (_, hi)) in fields("a").into_iter().zip(fields("z")) {
         let field = ty.field_by_name(name).unwrap().id;
+        let scan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: ty.id, include_trashed: false })),
+            terminal: TerminalSpec::MinMax(field),
+        });
+        let result = qe
+            .execute_with_mode(
+                &eng,
+                &scan,
+                ExecBudgets { max_heap_bytes: budget, ..Default::default() },
+                ExecMode::ForceUnoptimizedScan,
+            )
+            .unwrap();
+        assert_eq!(result.result, QueryResult::MinMax { min: Some(lo.clone()), max: Some(hi.clone()) });
+        assert_eq!(budget - result.remaining_heap_bytes, value_payload_bytes(&lo) + value_payload_bytes(&hi));
         let result = run(TerminalSpec::GroupBy { field, counts_only: true }, budget).unwrap();
         assert_eq!(result.explain.pushed_filters, ["CoveringGroupBy"]);
         assert_eq!(result.result, QueryResult::GroupCounts(vec![(lo.clone(), 2), (hi.clone(), 3)]));

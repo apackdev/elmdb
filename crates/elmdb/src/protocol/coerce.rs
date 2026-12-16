@@ -461,6 +461,10 @@ impl<'a> LiteralCursor<'a> {
         Self { literals, pos: 0 }
     }
 
+    pub(super) fn consumed(&self) -> &[CanonicalValue] {
+        &self.literals[..self.pos]
+    }
+
     pub(super) fn coerce<F>(
         &mut self,
         json_val: &serde_json::Value,

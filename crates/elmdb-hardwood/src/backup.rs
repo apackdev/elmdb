@@ -47,6 +47,11 @@ impl BackupLease {
     }
 
     pub fn for_publication(path: &Path) -> io::Result<Self> {
+        // Publication never writes to the marker. Local Unix filesystems
+        // accept an exclusive flock on a read-only file descriptor.
+        #[cfg(unix)]
+        let file = File::open(path)?;
+        #[cfg(not(unix))]
         let file = File::options().read(true).write(true).open(path)?;
         file.try_lock()?;
         Self::validate(file, path)

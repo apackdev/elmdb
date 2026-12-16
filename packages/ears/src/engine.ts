@@ -1172,19 +1172,21 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       ? observeMutation?.('unit', 1, false)
       : undefined;
     let receipt: TransactReceipt<T> | undefined;
-    if (isOuter) shared.owner = pump;
     try {
       receipt = invokeScope(fn, callback => {
+        if (isOuter) shared.owner = pump;
         txnDepth++;
         try {
           return runTransaction(() => db.transactWithReceipt(callback, opts)) as TransactReceipt<T>;
         } finally {
           txnDepth--;
+          // The abort observer can start a new raw transaction as soon as
+          // this one unwinds. Its receipt belongs to that independent unit.
+          if (isOuter) shared.owner = undefined;
         }
       }, 'transact', finish);
     } finally {
       if (isOuter) {
-        shared.owner = undefined;
         const didWrite = receipt?.seq != null;
         pump.notifyUnitFinished(didWrite, receipt === undefined);
         if (didWrite) notifyMaintenanceWork();

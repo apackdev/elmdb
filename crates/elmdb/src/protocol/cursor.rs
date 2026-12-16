@@ -1,4 +1,6 @@
 use super::*;
+use sha2::{Digest, Sha256};
+use std::fmt::Write;
 
 pub(super) const OPAQUE_CURSOR_PREFIX: &str = "ec1:";
 const LOGICAL_IDS_PREFIX: &str = "ec2:";
@@ -22,16 +24,12 @@ fn write_v1_order(out: &mut impl std::fmt::Write, order: &OrderSpec) -> std::fmt
     }
 }
 
-fn write_input(out: &mut impl std::fmt::Write, node: &LogicalNode, logical_ids: bool) -> std::fmt::Result {
+fn write_v1_input(out: &mut impl std::fmt::Write, node: &LogicalNode) -> std::fmt::Result {
     use LogicalNode::*;
     let (tag, input) = match node {
-        Source(SourceSpec::ResolvedIds { keys, identity }) => {
-            return if logical_ids {
-                write!(out, "Source(ResolvedIds({identity:?}))")
-            } else {
-                // Existing ec1 tokens bind to the original resolved keys.
-                write!(out, "Source(LiteralKeys({keys:?}))")
-            };
+        Source(SourceSpec::ResolvedIds { keys, .. }) => {
+            // Existing ec1 tokens bind to the original resolved keys.
+            return write!(out, "Source(LiteralKeys({keys:?}))");
         }
         Source(source) => return write!(out, "Source({source:?})"),
         Filter { input, .. } => ("Filter", input),
@@ -43,7 +41,7 @@ fn write_input(out: &mut impl std::fmt::Write, node: &LogicalNode, logical_ids: 
         Terminal { input, .. } => ("Terminal", input),
     };
     write!(out, "{tag} {{ input: ")?;
-    write_input(out, input, logical_ids)?;
+    write_v1_input(out, input)?;
     match node {
         Filter { expr, .. } => write!(out, ", expr: {expr:?}")?,
         Score { spec, .. } => write!(out, ", spec: {spec:?}")?,
@@ -60,10 +58,11 @@ fn write_input(out: &mut impl std::fmt::Write, node: &LogicalNode, logical_ids: 
     out.write_str(" }")
 }
 
-fn has_logical_ids(mut input: &LogicalNode) -> bool {
+fn logical_identity(mut input: &LogicalNode) -> Option<&[u8; 32]> {
     loop {
         input = match input {
-            LogicalNode::Source(source) => return matches!(source, SourceSpec::ResolvedIds { .. }),
+            LogicalNode::Source(SourceSpec::ResolvedIds { identity, .. }) => return Some(identity),
+            LogicalNode::Source(_) => return None,
             LogicalNode::Filter { input, .. }
             | LogicalNode::Score { input, .. }
             | LogicalNode::Traverse { input, .. }
@@ -75,25 +74,56 @@ fn has_logical_ids(mut input: &LogicalNode) -> bool {
     }
 }
 
-#[cfg(test)]
-pub(super) fn plan_cursor_fingerprint(schema: &CompiledSchema, input: &LogicalNode, order: &OrderSpec) -> [u8; 16] {
-    fingerprint(schema, input, order, false)
+struct Sha256FmtWriter(Sha256);
+impl Write for Sha256FmtWriter {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0.update(s.as_bytes());
+        Ok(())
+    }
 }
 
-fn fingerprint(schema: &CompiledSchema, input: &LogicalNode, order: &OrderSpec, logical_ids: bool) -> [u8; 16] {
-    use sha2::{Digest, Sha256};
-    use std::fmt::Write;
-
-    struct Sha256FmtWriter(Sha256);
-    impl Write for Sha256FmtWriter {
-        fn write_str(&mut self, s: &str) -> std::fmt::Result {
-            self.0.update(s.as_bytes());
-            Ok(())
-        }
-    }
-
+// The compiled plan loses external names (including missing targets, all
+// mapped to key zero). Bind the original steps and native literal sidecar
+// up to this order boundary, never the current limit or continuation.
+pub(super) fn bind_logical_input(
+    mut input: &mut LogicalNode,
+    ids: [u8; 32],
+    steps: &[QueryStep],
+    literals: &[CanonicalValue],
+) {
     let mut w = Sha256FmtWriter(Sha256::new());
-    w.0.update(if logical_ids { b"elmdb-cursor-v2" } else { b"elmdb-cursor-v1" });
+    w.0.update(ids);
+    let _ = write!(w, "{steps:?}\0{literals:?}");
+    loop {
+        input = match input {
+            LogicalNode::Source(SourceSpec::ResolvedIds { identity, .. }) => {
+                *identity = w.0.finalize().into();
+                return;
+            }
+            LogicalNode::Source(_) => unreachable!("ordered literal IDs"),
+            LogicalNode::Filter { input, .. }
+            | LogicalNode::Score { input, .. }
+            | LogicalNode::Traverse { input, .. }
+            | LogicalNode::GraphAnalyze { input, .. }
+            | LogicalNode::OrderSlice { input, .. }
+            | LogicalNode::Terminal { input, .. }
+            | LogicalNode::Distinct { input } => input,
+        };
+    }
+}
+
+pub(super) fn plan_cursor_fingerprint(schema: &CompiledSchema, input: &LogicalNode, order: &OrderSpec) -> [u8; 16] {
+    fingerprint(schema, input, order, None)
+}
+
+fn fingerprint(
+    schema: &CompiledSchema,
+    input: &LogicalNode,
+    order: &OrderSpec,
+    identity: Option<&[u8; 32]>,
+) -> [u8; 16] {
+    let mut w = Sha256FmtWriter(Sha256::new());
+    w.0.update(if identity.is_some() { b"elmdb-cursor-v2" } else { b"elmdb-cursor-v1" });
     w.0.update(schema.dataset_id);
     w.0.update(schema.cursor_epoch.to_le_bytes());
     // Hash all logical schema definitions (`types`, `fields`, `relations`, and logical `indexes`)
@@ -119,7 +149,11 @@ fn fingerprint(schema: &CompiledSchema, input: &LogicalNode, order: &OrderSpec, 
         let _ = write!(&mut w, "I({:?},{:?},{:?},{:?});", idx.id, idx.name, idx.type_id, idx.kind);
     }
     w.0.update(b"\x00");
-    let _ = write_input(&mut w, input, logical_ids);
+    if let Some(identity) = identity {
+        let _ = write!(w, "Source(ResolvedIds({identity:?}))");
+    } else {
+        let _ = write_v1_input(&mut w, input);
+    }
     w.0.update(b"\x00");
     let _ = write_v1_order(&mut w, order);
     let digest = w.0.finalize();
@@ -222,13 +256,14 @@ pub(super) fn decode_plan_cursor(
     order: &OrderSpec,
     token: &str,
     budget: &mut elmdb_wire::ScanBudget<'_>,
+    legacy: impl FnOnce(&mut elmdb_wire::ScanBudget<'_>) -> Result<Option<[u8; 16]>>,
 ) -> Result<Cursor> {
     // Legacy tokens can still resume at unchanged physical keys. Newly
     // emitted literal cursors use the external ID list across snapshots.
-    let logical_ids = token.starts_with(LOGICAL_IDS_PREFIX) && has_logical_ids(input);
-    let hash = fingerprint(schema, input, order, logical_ids);
-    let prefix = if logical_ids { LOGICAL_IDS_PREFIX } else { OPAQUE_CURSOR_PREFIX };
-    decode_cursor_budgeted(token, prefix, &hash, order, budget)
+    let identity = logical_identity(input).filter(|_| token.starts_with(LOGICAL_IDS_PREFIX));
+    let hash = fingerprint(schema, input, order, identity);
+    let prefix = if identity.is_some() { LOGICAL_IDS_PREFIX } else { OPAQUE_CURSOR_PREFIX };
+    decode_cursor_budgeted(token, prefix, &hash, order, budget, legacy)
 }
 
 pub(super) fn decode_opaque_cursor(
@@ -242,6 +277,7 @@ pub(super) fn decode_opaque_cursor(
         expected_plan_hash,
         expected_order,
         &mut elmdb_wire::ScanBudget::unbounded(),
+        |_| Ok(None),
     )
 }
 
@@ -251,13 +287,14 @@ pub(super) fn decode_cursor_budgeted(
     expected_plan_hash: &[u8; 16],
     expected_order: &OrderSpec,
     budget: &mut elmdb_wire::ScanBudget<'_>,
+    legacy: impl FnOnce(&mut elmdb_wire::ScanBudget<'_>) -> Result<Option<[u8; 16]>>,
 ) -> Result<Cursor> {
     let Some(hex) = token.strip_prefix(prefix) else {
         return Err(ElmdbError::new(ErrorCode::InvalidArgument, "invalid opaque cursor prefix"));
     };
     budget.with_scratch(hex.len() / 2, |budget| {
         let bytes = decode_hex_cursor(hex)?;
-        decode_cursor_bytes(&bytes, expected_plan_hash, expected_order, budget)
+        decode_cursor_bytes(&bytes, expected_plan_hash, expected_order, budget, legacy)
     })
 }
 
@@ -266,11 +303,12 @@ fn decode_cursor_bytes(
     expected_plan_hash: &[u8; 16],
     expected_order: &OrderSpec,
     budget: &mut elmdb_wire::ScanBudget<'_>,
+    legacy: impl FnOnce(&mut elmdb_wire::ScanBudget<'_>) -> Result<Option<[u8; 16]>>,
 ) -> Result<Cursor> {
     if raw.len() < 25 {
         return Err(ElmdbError::new(ErrorCode::InvalidArgument, "truncated opaque cursor"));
     }
-    if &raw[0..16] != expected_plan_hash {
+    if &raw[0..16] != expected_plan_hash && legacy(budget)?.is_none_or(|hash| hash != raw[..16]) {
         return Err(ElmdbError::new(
             ErrorCode::InvalidArgument,
             "opaque cursor does not match this query plan, order, or schema epoch",
@@ -349,8 +387,8 @@ pub(super) fn encode_plan_next_cursor(
     let LogicalNode::OrderSlice { input, order, .. } = order_node else {
         return None;
     };
-    let logical_ids = has_logical_ids(input);
-    let hash = fingerprint(schema, input, order, logical_ids);
-    let prefix = if logical_ids { LOGICAL_IDS_PREFIX } else { OPAQUE_CURSOR_PREFIX };
+    let identity = logical_identity(input);
+    let hash = fingerprint(schema, input, order, identity);
+    let prefix = if identity.is_some() { LOGICAL_IDS_PREFIX } else { OPAQUE_CURSOR_PREFIX };
     Some(encode_cursor(prefix, &hash, cursor))
 }

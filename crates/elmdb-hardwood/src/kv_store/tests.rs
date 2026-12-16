@@ -1775,6 +1775,7 @@ fn open_existing_with_options_rejects_missing_empty_and_unmade_without_side_effe
         HardwoodKvStore::open_existing_with_options(&missing, false, None, true, None),
         Err(StorageError::NoDatabase(_))
     ));
+    assert!(HardwoodKvStore::sync_without_actor(&missing, false).is_err());
     assert!(!missing.exists());
 
     // 2. Empty existing directory -> `NoDatabase` without creating `data`.

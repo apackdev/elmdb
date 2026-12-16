@@ -742,6 +742,7 @@ impl HardwoodKvStore {
                     }
                     Err(err) => return Err(HardwoodError::Io(err)),
                 }
+                let backup = crate::backup::BackupLease::open(&self.actor.canonical_dir)?;
                 let handle = if self.actor.read_only {
                     let ro = hardwood::ReadOnly::open(&self.actor.canonical_dir)?;
                     ThreadReaderHandle::ReadOnly(Box::new(ro))
@@ -760,7 +761,7 @@ impl HardwoodKvStore {
                     drop(handle);
                     return Err(HardwoodError::Closed);
                 }
-                ThreadReader { handle, closed: Arc::clone(&self.actor.closed), epoch_gen: cur_epoch }
+                ThreadReader { handle, _backup: backup, closed: Arc::clone(&self.actor.closed), epoch_gen: cur_epoch }
             }
         };
         Ok(ThreadReaderGuard {

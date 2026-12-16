@@ -349,12 +349,22 @@ where
         return atomic_publish_dir_new(staging, target_dir);
     }
 
-    if !target_dir.join(backup_marker).exists() {
-        return Err(ElmdbError::new(
-            ErrorCode::AlreadyExists,
-            format!("refusing to overwrite non-backup directory '{}' (missing {backup_marker})", target_dir.display()),
-        ));
-    }
+    let _lease = elmdb_hardwood::backup::BackupLease::for_publication(&target_dir.join(backup_marker)).map_err(
+        |err| match err.kind() {
+            ErrorKind::NotFound => ElmdbError::new(
+                ErrorCode::AlreadyExists,
+                format!(
+                    "refusing to overwrite non-backup directory '{}' (missing {backup_marker})",
+                    target_dir.display()
+                ),
+            ),
+            ErrorKind::WouldBlock => ElmdbError::new(
+                ErrorCode::AlreadyExists,
+                format!("backup target '{}' is busy, close open handles and retry", target_dir.display()),
+            ),
+            _ => ElmdbError::new(ErrorCode::Io, format!("cannot lock backup target: {err}")),
+        },
+    )?;
 
     sync_dir(staging)?;
 

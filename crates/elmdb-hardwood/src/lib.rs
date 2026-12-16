@@ -6,6 +6,7 @@
 //! (`Db`, `Snap`, `Tx`, `TxLoading`, `Ranges`, `Seq`, `Durability`) to `elmdb`'s
 //! v3 storage seam (`docs/v3/seam.md`).
 
+pub mod backup;
 pub mod cursors;
 pub mod durability;
 pub mod error;

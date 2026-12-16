@@ -1,0 +1,69 @@
+//! Coordinate backup publication with path-based storage handle reuse.
+//! The marker is part of the backup, so read-only opens need no sidecar.
+
+use std::fs::File;
+use std::io::{self, ErrorKind};
+use std::path::Path;
+
+use same_file::Handle;
+
+pub const BACKUP_MARKER: &str = ".elmdb-backup";
+
+/// A shared lock lives at least as long as the underlying storage handle.
+/// Publication holds an exclusive lock on the displaced generation.
+#[derive(Debug)]
+#[must_use]
+pub struct BackupLease {
+    _marker: Handle,
+}
+
+impl BackupLease {
+    pub(crate) fn open(dir: &Path) -> io::Result<Option<Self>> {
+        let path = dir.join(BACKUP_MARKER);
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        file.try_lock_shared()?;
+        Self::validate(file, &path).map(Some)
+    }
+
+    pub fn for_publication(path: &Path) -> io::Result<Self> {
+        let file = File::options().read(true).write(true).open(path)?;
+        file.try_lock()?;
+        Self::validate(file, path)
+    }
+
+    fn validate(file: File, path: &Path) -> io::Result<Self> {
+        // Another publisher may have swapped directories between open and
+        // lock acquisition. A lock on the displaced marker protects nothing.
+        let marker = Handle::from_file(file)?;
+        if marker != Handle::from_path(path)? {
+            return Err(io::Error::new(ErrorKind::WouldBlock, "backup generation changed"));
+        }
+        Ok(Self { _marker: marker })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publication_excludes_new_openers_and_rejects_a_displaced_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(BACKUP_MARKER);
+        assert!(BackupLease::open(dir.path()).unwrap().is_none());
+        std::fs::write(&path, b"one").unwrap();
+        let publisher = BackupLease::for_publication(&path).unwrap();
+        assert_eq!(BackupLease::open(dir.path()).unwrap_err().kind(), ErrorKind::WouldBlock);
+        drop(publisher);
+        let stale = File::open(&path).unwrap();
+        std::fs::rename(&path, dir.path().join("old")).unwrap();
+        std::fs::write(&path, b"two").unwrap();
+        stale.try_lock_shared().unwrap();
+        assert_eq!(BackupLease::validate(stale, &path).unwrap_err().kind(), ErrorKind::WouldBlock);
+        assert!(BackupLease::open(dir.path()).unwrap().is_some());
+    }
+}

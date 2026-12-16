@@ -11,6 +11,8 @@ pub(super) enum ThreadReaderHandle {
 
 pub(super) struct ThreadReader {
     pub(super) handle: ThreadReaderHandle,
+    // A cached reader can outlive a close on a foreign thread.
+    pub(super) _backup: Option<crate::backup::BackupLease>,
     pub(super) closed: Arc<AtomicBool>,
     pub(super) epoch_gen: u64,
 }

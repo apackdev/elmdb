@@ -167,7 +167,7 @@ Each item below records the `hardwood` session's decision in [spankyed/hardwood#
 - **§14 (projection cursor ownership):** Closed in [api-decisions.md](api-decisions.md) §14 (no lease in `elmdb`; `Tx::advance` CAS + same-unit read requirement + direct `Tx::reads_from()` + rename to `cursor(name)`; single-consumer enforcement and bounded silent retry in `apack-host`/`apack-sdk`).
 - **Step 5 / pre-cutover performance items:**
   - `#303` (cost-based filter-vs-order pushdown for `openLowestTen`): extends #316 with snapshot counts and bounded fallback under skew (§2.5).
-  - `#306` (Push PageRank drain) builds on the indexed heap in `#312`. New and rebuilt indexes stop on a global normalized L1 error budget. A correction inside the same score cell updates the node and keeps its original order key. Cells round the sortable score to nine mantissa bits. A sticky 64-bit mask flags groups of cells for exact reads. Aliases can add lookups, never change results. Unmarked cells keep direct Top-K and ordinal seeks. Marked cells fetch exact scores in batches, sorting within each cell and retaining only the best remaining rows at the page boundary.
+  - `#306` (Push PageRank drain) builds on the indexed heap in `#312`. New and rebuilt indexes stop on a global normalized L1 error budget. A correction inside the same score cell updates the node and keeps its original order key. Cells round the sortable score to nine mantissa bits. Each of 64 mask bits tracks a group of cells with at least one live correction. Unmarked groups keep direct Top-K and ordinal seeks. Marked groups fetch exact scores in batches of 32 and retain only the best remaining rows at the page boundary. Up to 64 reciprocal rank fusion contenders share one prefix count and scan per marked cell.
   - `#313` prioritizes large residuals during partial PageRank drains. Bucketed dirty keys sort by decreasing magnitude (32 buckets per octave), then by entity key. See [rank formats and rollback](#51-pagerank-convergence-and-compatibility).
 
 ### 5.1 PageRank convergence and compatibility
@@ -180,12 +180,18 @@ An eager rebuild performs at most `min(500 × node_count, 1,000,000)` pushes. It
 
 The 24-byte `TAG_META` prefix holds damping, local threshold and node count. Indexes with a global budget append a signed 128-bit little-endian fixed-point balance with 48 fractional bits. Each node contributes its absolute residual rounded up minus its share of the allowed budget rounded down. Changes to nodes and the balance commit together. Integer differences prevent drift across drains and updates. The index checker independently recomputes the balance.
 
-Reads, updates and drains preserve the stored layout. A rebuild replaces the whole index. All three layouts store 24-byte nodes and 17-byte order keys with the exact score and entity key.
+Reads, updates and drains preserve the stored layout. A rebuild replaces the whole index. Every layout uses 17-byte order keys containing the indexed score and entity key. The three earlier supported layouts store an exact score and a 24-byte node.
 
 | Rank metadata | Dirty key (including tag) | When written | Reader compatibility |
 | --- | --- | --- | --- |
-| 24 bytes, per-node threshold | 9 bytes, entity key | Existing threshold indexes | All three readers |
+| 24 bytes, per-node threshold | 9 bytes, entity key | Existing threshold indexes | All supported readers |
 | 40 bytes, global budget | 9 bytes, entity key | Existing unversioned budget indexes | Requires a reader with global budget support |
-| 41 bytes, global budget and v1 tag | 11 bytes, inverted residual bucket then entity key | New or rebuilt indexes | Requires v1 for metadata and queue access |
+| 41 bytes, global budget and v1 tag | 11 bytes, inverted residual bucket then entity key | Existing bucketed indexes | Requires v1 for metadata and queue access |
+| 49 bytes, v2 preview | 11 bytes, bucketed | Unmerged #380 preview only | Rebuild the index before use with v3 |
+| 49 bytes plus 8 per occupied slot, v3 | 11 bytes, bucketed | New or rebuilt indexes | Requires a reader that understands `RankCellsV3Ready` |
+
+In v3, a node stores the original physical score in eight extra bytes only while its current score differs. The metadata stores one little-endian u64 live count per set mask bit in increasing bit order. Cells that share a slot may add reads. Returning to the indexed score, crossing into a different cell or deleting a corrected node releases its count. The last release restores direct reads for that slot. The index checker recomputes the counts.
+
+Creation and rebuild publish the cell index and the `RankCellsV3Ready` marker in the same transaction. The public index state is still `Ready`. Earlier query engines reject that marker before treating the physical keys as current scores. The unmerged v2 preview lacked both the marker and the counts, even on a freshly built index.
 
 A reader that only understands 24- and 40-byte metadata can still scan v1 order keys directly, but fails when decoding v1 metadata. A successful ranking query alone cannot establish downgrade compatibility. Keep a backup from before creating or rebuilding a rank index if rollback is required.

@@ -17,7 +17,8 @@ use rustc_hash::FxHashMap;
 use crate::order::{self, CollatorCache};
 use crate::state::{
     BuildState, CheckReport, DEFAULT_BUILD_CHUNK, IndexMismatch, IndexStatus, KvMut, MemCheckTxn, ProjectionStats,
-    delete_build_state, diff_subdb_against_expected, list_persisted_state_ids, read_build_state, write_build_state,
+    delete_build_state, diff_subdb_against_expected, list_persisted_state_ids, publish_rank_cells, read_build_state,
+    write_build_state,
 };
 use crate::{rank, text, trigram, value};
 
@@ -280,6 +281,7 @@ impl<S: KvStore> ProjectionRegistry<S> {
             ext.rebuild_index(txn, schema, dbs, def, db)?;
         } else if let IndexKind::Rank { relations, weighted } = &def.kind {
             rank::rebuild_in_txn(txn, dbs, db, def.type_id, relations, *weighted, true)?;
+            return publish_rank_cells(txn, dbs, def.id);
         } else {
             if let IndexKind::Order { locale, .. } = &def.kind {
                 let cached = self.collators.get_or_build(locale)?;
@@ -1025,7 +1027,7 @@ impl<S: KvStore> ProjectionSink<S> for ProjectionRegistry<S> {
             if let IndexKind::Rank { relations, weighted } = &def.kind {
                 let converge_now = self.build_policy == BuildPolicy::EagerInSchemaChange;
                 rank::rebuild_in_txn(txn, dbs, db, def.type_id, relations, *weighted, converge_now)?;
-                write_build_state(txn, dbs, def.id, &BuildState::Ready)?;
+                publish_rank_cells(txn, dbs, def.id)?;
                 continue;
             }
             if let IndexKind::Order { locale, .. } = &def.kind {

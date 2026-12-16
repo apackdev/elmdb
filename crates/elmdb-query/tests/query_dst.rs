@@ -674,6 +674,169 @@ fn scoring_bm25f_vector_rank_fuzzy_recency_and_hybrid_fusion() {
     assert_eq!(lin_hits[0].key, k_hybrid);
 }
 
+#[test]
+fn rrf_shares_marked_cell_and_honors_cancellation_inside_ordinal_scan() {
+    use elmdb_query::{ExecMode, NoopReadRecorder};
+    use elmdb_storage::{DbFlags, KvBytes, StorageError, SubDbHandle};
+    use std::{cell::Cell, ops::Bound, sync::atomic::Ordering};
+
+    // Start counting node gets at the first prefix count, after the initial
+    // Top-K window. Cancel either there or inside a later exact-score batch.
+    struct Observe<'a, R> {
+        inner: &'a R,
+        rank_db: SubDbHandle,
+        counts: Cell<usize>,
+        gets: Cell<usize>,
+        cancel_at: Option<usize>,
+        cancel: AtomicBool,
+    }
+    impl<R: KvRead> KvRead for Observe<'_, R> {
+        type Cursor<'a>
+            = R::Cursor<'a>
+        where
+            Self: 'a;
+        fn get(&self, db: SubDbHandle, key: &[u8]) -> Result<Option<KvBytes<'_>>, StorageError> {
+            if db == self.rank_db && self.counts.get() > 0 && key.first() == Some(&rank::TAG_NODES) {
+                self.gets.set(self.gets.get() + 1);
+                if self.cancel_at == Some(self.gets.get()) {
+                    self.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            self.inner.get(db, key)
+        }
+        fn count_in(
+            &self,
+            db: SubDbHandle,
+            start: Bound<&[u8]>,
+            end: Bound<&[u8]>,
+        ) -> Result<Option<u64>, StorageError> {
+            if db == self.rank_db {
+                self.counts.set(self.counts.get() + 1);
+                if self.cancel_at == Some(0) {
+                    self.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            self.inner.count_in(db, start, end)
+        }
+        fn cursor(&self, db: SubDbHandle) -> Result<Self::Cursor<'_>, StorageError> {
+            self.inner.cursor(db)
+        }
+        fn entries(&self, db: SubDbHandle) -> Result<u64, StorageError> {
+            self.inner.entries(db)
+        }
+        fn txnid(&self) -> u64 {
+            self.inner.txnid()
+        }
+        fn open_subdb_existing(&self, name: &str, flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {
+            self.inner.open_subdb_existing(name, flags)
+        }
+        fn is_integer_key(&self, db: SubDbHandle) -> Result<bool, StorageError> {
+            self.inner.is_integer_key(db)
+        }
+    }
+
+    // Only n1 is outside the large cell. The second edge moves n2
+    // within that cell, and all 64 text hits lie beyond the first window.
+    let (engine, _reg, ids) = open_sim(BuildPolicy::EagerInSchemaChange);
+    let edge = |target: &str, weight: f64| WireOp::Link {
+        source: EntityTarget::ExternalId("n0".into()),
+        rel_kind: "CITES".into(),
+        target: EntityTarget::ExternalId(target.into()),
+        weight: Some(weight.to_bits()),
+        info: None,
+    };
+    let mut ops: Vec<_> = (0..1152)
+        .map(|i| WireOp::Create {
+            type_name: "Note".into(),
+            external_id: Some(format!("n{i}")),
+            fields: vec![("body".into(), CanonicalValue::String(if i >= 1088 { "latehit" } else { "other" }.into()))],
+        })
+        .collect();
+    // Apply the small correction before adding the rest of the nodes.
+    // Otherwise it falls below the large graph's convergence tolerance.
+    let rest = ops.split_off(3);
+    ops.push(edge("n1", 1.0));
+    engine.execute_batch(&ops).unwrap();
+    rank::flush_rank(&engine, ids.idx_rank).unwrap();
+    engine.execute_batch(&[edge("n2", 0.0001)]).unwrap();
+    rank::flush_rank(&engine, ids.idx_rank).unwrap();
+    engine.execute_batch(&rest).unwrap();
+    rank::flush_rank(&engine, ids.idx_rank).unwrap();
+    let text = ScoreSpec::Bm25f {
+        index_id: ids.idx_text,
+        query: "latehit".into(),
+        require_all: true,
+        prefix: false,
+        phrase: None,
+        top_k: None,
+    };
+    let plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Score {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type {
+                    type_id: ids.note_type,
+                    include_trashed: false,
+                })),
+                spec: ScoreSpec::Fuse {
+                    inputs: vec![(text, 10.0), (ScoreSpec::RankIndex { index_id: ids.idx_rank }, 0.01)],
+                    method: FuseMethod::Rrf { k: 60.0 },
+                },
+            }),
+            order: OrderSpec::Score(OrderDir::Desc),
+            after: None,
+            limit: Some(64),
+        }),
+        terminal: TerminalSpec::Hits { fields: None, highlights: false },
+    });
+    let qe = QueryEngine::default();
+    let expected =
+        qe.execute_with_mode(&engine, &plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+    let (ro, schema) = engine.begin_read_pinned().unwrap();
+    let tree = schema.index_by_id(ids.idx_rank).unwrap().tree_name();
+    let rank_db = ro.open_subdb_existing(&tree, DbFlags::DEFAULT).unwrap().unwrap();
+    for cancel_at in [None, Some(0), Some(37)] {
+        let spy = Observe {
+            inner: &ro,
+            rank_db,
+            counts: Cell::new(0),
+            gets: Cell::new(0),
+            cancel_at,
+            cancel: AtomicBool::new(false),
+        };
+        let budgets = ExecBudgets { cancel: Some(&spy.cancel), ..Default::default() };
+        let result = qe.execute_in_txn(&engine, &spy, &schema, &plan, budgets, &mut NoopReadRecorder);
+        assert_eq!(spy.counts.get(), 1);
+        if let Some(at) = cancel_at {
+            assert_eq!(result.unwrap_err().code, ErrorCode::Cancelled);
+            assert!(spy.gets.get() <= at.div_ceil(32) * 32, "read past cancelled batch");
+        } else {
+            assert_eq!(result.unwrap().result, expected.result);
+            assert_eq!(spy.gets.get(), 1151);
+        }
+    }
+
+    // Once the last corrections are gone, even a large tie regains
+    // direct Top-1 and point-ordinal reads without a rebuild.
+    drop(ro);
+    engine
+        .execute_batch(&["n0", "n1", "n2"].map(|id| WireOp::Trash { target: EntityTarget::ExternalId(id.into()) }))
+        .unwrap();
+    rank::flush_rank(&engine, ids.idx_rank).unwrap();
+    let (ro, _) = engine.begin_read_pinned().unwrap();
+    let spy = Observe {
+        inner: &ro,
+        rank_db,
+        counts: Cell::new(1),
+        gets: Cell::new(0),
+        cancel_at: None,
+        cancel: AtomicBool::new(false),
+    };
+    let winner = rank::scan_ranked(&spy, rank_db, false, Some(1)).unwrap()[0].0;
+    assert_eq!(spy.gets.get(), 0);
+    assert_eq!(rank::ordinal_rank_of(&spy, rank_db, winner).unwrap(), Some(Some(0)));
+    assert_eq!(spy.gets.get(), 1);
+}
+
 // ---------------------------------------------------------------------------
 // 3. Traversals (Hops, ShortestPath) & ALL 7 Deterministic Graph Analytics
 // ---------------------------------------------------------------------------

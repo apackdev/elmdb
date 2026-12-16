@@ -1,6 +1,6 @@
 //! Order keys keep the exact score at insertion. A correction inside the
-//! same cell updates only the node. A sticky metadata bit tells readers
-//! which cells might need exact scores. Aliasing costs reads only.
+//! same cell updates only the node. The mask tracks live corrections.
+//! Aliases share a reference count so removing one cannot hide another.
 //! Unmarked cells retain direct Top-K and ordinal seeks.
 
 use super::*;
@@ -44,32 +44,53 @@ pub(super) fn marked(layout: RankLayout, x: f64) -> bool {
     matches!(layout, RankLayout::Cells(changed) if changed & mask(prefix(x)) != 0)
 }
 
+/// Count only transitions between an exact and a divergent physical score.
+/// Successive corrections in the same cell do not change the count.
+pub(super) fn track(budget: &mut RankBudget, indexed: f64, add: bool) -> Result<()> {
+    let RankLayout::Cells(bits) = &mut budget.layout else {
+        return Err(corrupt());
+    };
+    let bit = mask(prefix(indexed));
+    let count = &mut budget.counts[bit.trailing_zeros() as usize];
+    if add {
+        *count = count.checked_add(1).ok_or_else(corrupt)?;
+        *bits |= bit;
+    } else {
+        *count = count.checked_sub(1).ok_or_else(corrupt)?;
+        if *count == 0 {
+            *bits &= !bit;
+        }
+    }
+    Ok(())
+}
+
 /// Both foreground maintenance and drain writeback use the original
 /// physical score for rekeying, even across repeated in-cell corrections.
 pub(super) fn write<W: KvMut>(
     txn: &mut W,
     db: SubDbHandle,
-    layout: &mut RankLayout,
+    budget: &mut RankBudget,
     key: EntityKey,
-    indexed: Option<f64>,
+    old: Option<(f64, f64)>,
     node: RankNode,
 ) -> Result<()> {
-    if let Some(old) = indexed
-        && old != node.x
-    {
-        if let RankLayout::Cells(changed) = layout
-            && same(old, node.x)
-        {
-            *changed |= mask(prefix(old));
+    if let Some((indexed, previous)) = old {
+        let shifted = matches!(budget.layout, RankLayout::Cells(_)) && indexed != node.x && same(indexed, node.x);
+        if (previous != indexed) != shifted {
+            track(budget, indexed, shifted)?;
+        }
+        if shifted {
             let mut raw = [0; 32];
             raw[..24].copy_from_slice(&node.encode());
-            raw[24..].copy_from_slice(&old.to_le_bytes());
+            raw[24..].copy_from_slice(&indexed.to_le_bytes());
             txn.put(db, &node_key(key), &raw)?;
             return Ok(());
         }
-        txn.del(db, &order_key(old, key))?;
+        if indexed != node.x {
+            txn.del(db, &order_key(indexed, key))?;
+        }
     }
-    if indexed != Some(node.x) {
+    if old.is_none_or(|(indexed, _)| indexed != node.x) {
         txn.put(db, &order_key(node.x, key), &[])?;
     }
     txn.put(db, &node_key(key), &node.encode())?;
@@ -231,29 +252,54 @@ pub(super) fn ranked<R: KvRead>(
     Ok(out)
 }
 
-pub(super) fn ordinal<R: KvRead>(txn: &R, db: SubDbHandle, target: Row) -> Result<Option<u64>> {
-    let cell = prefix(target.1);
-    let Some(mut rank) = txn.count_in(db, Bound::Included(&[TAG_ORDER]), Bound::Excluded(&cell))? else {
-        return Ok(None);
-    };
-    let mut pending = Pending::default();
-    let mut count = |row| {
-        rank += u64::from(compare(&row, &target) == Ordering::Less);
-        Ok(())
-    };
-    let mut cursor = txn.cursor(db)?;
-    let mut entry = cursor.seek_ge(&cell)?;
-    while let Some((k, _)) = entry {
-        if k.first() != Some(&TAG_ORDER) {
-            break;
+/// Share one count and one exact scan per marked cell. Return false when
+/// the store cannot count the preceding keys.
+pub(super) fn ordinals<R: KvRead>(
+    txn: &R,
+    db: SubDbHandle,
+    targets: &mut [Row],
+    budget: &crate::ScanBudget<'_>,
+    visit: &mut impl FnMut(EntityKey, Option<u64>),
+) -> Result<bool> {
+    targets.sort_unstable_by(compare);
+    for group in targets.chunk_by(|a, b| same(a.1, b.1)) {
+        budget.check_cancel()?;
+        let cell = prefix(group[0].1);
+        let Some(mut rank) = txn.count_in(db, Bound::Included(&[TAG_ORDER]), Bound::Excluded(&cell))? else {
+            return Ok(false);
+        };
+        // A row advances every target strictly after it. Increment the first
+        // such slot and take a prefix sum at the end, O(log targets) per row.
+        let mut steps = [0u64; ORDINAL_BATCH];
+        let mut count = |row| {
+            let i = group.partition_point(|target| compare(target, &row) != Ordering::Greater);
+            if i < group.len() {
+                steps[i] += 1;
+            }
+            Ok(())
+        };
+        let mut pending = Pending::default();
+        let mut cursor = txn.cursor(db)?;
+        let mut entry = cursor.seek_ge(&cell)?;
+        while let Some((k, _)) = entry {
+            budget.check_cancel()?;
+            if k.first() != Some(&TAG_ORDER) {
+                break;
+            }
+            let row = parse(&k)?;
+            if prefix(row.1) != cell {
+                break;
+            }
+            pending.feed(txn, db, cell, row, &mut count)?;
+            entry = cursor.next()?;
         }
-        let row = parse(&k)?;
-        if prefix(row.1) != cell {
-            break;
+        budget.check_cancel()?;
+        pending.flush(txn, db, cell, count)?;
+        for (&(key, _), step) in group.iter().zip(steps) {
+            budget.check_cancel()?;
+            rank += step;
+            visit(key, Some(rank));
         }
-        pending.feed(txn, db, cell, row, &mut count)?;
-        entry = cursor.next()?;
     }
-    pending.flush(txn, db, cell, count)?;
-    Ok(Some(rank))
+    Ok(true)
 }

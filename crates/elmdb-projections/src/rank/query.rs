@@ -120,15 +120,52 @@ pub fn rank_of<R: KvRead>(txn: &R, db: SubDbHandle, key: EntityKey) -> Result<Op
 /// - `Ok(Some(Some(rank_0)))` when the underlying store supports `count_in`,
 /// - `Ok(Some(None))` when `count_in` is unsupported (`UncountedRead`).
 pub fn ordinal_rank_of<R: KvRead>(txn: &R, db: SubDbHandle, key: EntityKey) -> Result<Option<Option<u64>>> {
-    let Some(node) = load_node(txn, db, key)? else {
-        return Ok(None);
-    };
-    if cells::marked(order_layout(txn, db)?, node.x) {
-        return Ok(Some(cells::ordinal(txn, db, (key, node.x))?));
+    let mut result = Some(None);
+    ordinal_ranks_budgeted(txn, db, &[key], &crate::ScanBudget::unbounded(), |_, rank| result = rank.map(Some))?;
+    Ok(result)
+}
+
+/// Number of point ranks that can share a single pass over a score cell.
+pub const ORDINAL_BATCH: usize = 64;
+
+/// Visit exact zero-based ranks in unspecified order, including `None` for missing nodes.
+/// On stores without prefix counts the visit stops at the first unsupported count.
+/// Unvisited keys remain unresolved so a caller can widen its sorted window.
+pub fn ordinal_ranks_budgeted<R: KvRead>(
+    txn: &R,
+    db: SubDbHandle,
+    keys: &[EntityKey],
+    budget: &crate::ScanBudget<'_>,
+    mut visit: impl FnMut(EntityKey, Option<u64>),
+) -> Result<()> {
+    use std::ops::Bound;
+    budget.check_cancel()?;
+    let layout = order_layout(txn, db)?;
+    for batch in keys.chunks(ORDINAL_BATCH) {
+        let mut marked = [(EntityKey(0), 0.0); ORDINAL_BATCH];
+        let mut len = 0;
+        for &key in batch {
+            budget.check_cancel()?;
+            let Some(node) = load_node(txn, db, key)? else {
+                visit(key, None);
+                continue;
+            };
+            if cells::marked(layout, node.x) {
+                marked[len] = (key, node.x);
+                len += 1;
+            } else {
+                let end = order_key(node.x, key);
+                let Some(rank) = txn.count_in(db, Bound::Included(&[TAG_ORDER]), Bound::Excluded(&end))? else {
+                    return Ok(());
+                };
+                visit(key, Some(rank));
+            }
+        }
+        if !cells::ordinals(txn, db, &mut marked[..len], budget, &mut visit)? {
+            break;
+        }
     }
-    let ok = order_key(node.x, key);
-    let cnt = txn.count_in(db, std::ops::Bound::Included(&[TAG_ORDER][..]), std::ops::Bound::Excluded(&ok[..]))?;
-    Ok(Some(cnt))
+    budget.check_cancel()
 }
 
 /// Verifies every invariant of a Push PageRank index:
@@ -206,6 +243,9 @@ pub fn check_rank<R: KvRead>(
                 }
             };
             actual.replace(0.0, 0.0, node.x, node.r)?;
+            if node.x != node.indexed_x {
+                cells::track(&mut actual, node.indexed_x, true)?;
+            }
             nodes.insert(ek, node);
             step = cur.next()?;
         }
@@ -228,6 +268,9 @@ pub fn check_rank<R: KvRead>(
         }
     };
 
+    if budget.counts != actual.counts {
+        push_mismatch(&mut mismatches, "rank cell counts disagree with stored nodes".into());
+    }
     if !budget.matches(actual) {
         push_mismatch(&mut mismatches, "rank L1 budget disagrees with stored nodes".into());
     }

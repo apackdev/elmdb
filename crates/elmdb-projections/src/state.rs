@@ -13,6 +13,11 @@ use serde::{Deserialize, Serialize};
 
 const IDX_STATE_PREFIX: &[u8] = b"idx_state:";
 
+// Older rank readers consult build state but never read rank metadata before
+// using order keys as exact scores. A distinct persisted variant makes them
+// reject a cell index at that boundary. The public state remains Ready.
+const RANK_CELLS_READY: &[u8] = br#""RankCellsV3Ready""#;
+
 /// Default chunk size for watermark-bounded background index builds.
 pub const DEFAULT_BUILD_CHUNK: usize = 1000;
 
@@ -100,9 +105,17 @@ pub fn read_build_state<R: KvRead>(txn: &R, dbs: &SystemDbs, id: IndexId) -> Res
     let Some(raw) = txn.get(dbs.meta, &idx_state_key(id))? else {
         return Ok(None);
     };
+    if raw.as_ref() == RANK_CELLS_READY {
+        return Ok(Some(BuildState::Ready));
+    }
     let state: BuildState =
         serde_json::from_slice(&raw).map_err(|e| ElmdbError::new(ErrorCode::Corrupted, e.to_string()))?;
     Ok(Some(state))
+}
+
+pub(crate) fn publish_rank_cells<W: KvMut>(txn: &mut W, dbs: &SystemDbs, id: IndexId) -> Result<()> {
+    txn.put(dbs.meta, &idx_state_key(id), RANK_CELLS_READY)?;
+    Ok(())
 }
 
 pub fn write_build_state<W: KvMut>(txn: &mut W, dbs: &SystemDbs, id: IndexId, state: &BuildState) -> Result<()> {

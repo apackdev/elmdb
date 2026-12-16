@@ -395,6 +395,11 @@ where
         sync_dir(parent)?;
     }
 
+    // Windows refuses to rename a directory containing an open file,
+    // including our own marker. Readers hold a separate deny-delete directory
+    // handle, so a concurrent open still prevents this rename at the OS level.
+    #[cfg(windows)]
+    drop(_lease);
     if let Err(e) = fs::rename(target_dir, &old_aside) {
         let _ = fs::remove_file(&target_meta);
         return Err(ElmdbError::new(ErrorCode::Io, format!("cannot stage old backup for swap: {e}")));

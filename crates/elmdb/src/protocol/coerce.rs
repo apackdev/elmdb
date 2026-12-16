@@ -108,12 +108,31 @@ pub(super) fn resolve_rel_kinds(schema: &CompiledSchema, names: &[String]) -> Re
     Ok(out)
 }
 
+/// Only traversals reset the source scope. Field IDs are local to a type,
+/// so a declaration outside the source must not make a scoped name ambiguous.
+#[derive(Clone, Copy)]
+pub(super) enum TypeScope<'a> {
+    One(elmdb_engine::TypeId),
+    Selected(&'a elmdb_engine::TypeMask),
+    All,
+}
+
+impl TypeScope<'_> {
+    fn includes(self, id: elmdb_engine::TypeId) -> bool {
+        match self {
+            Self::One(t) => t == id,
+            Self::Selected(types) => types.contains(id),
+            Self::All => true,
+        }
+    }
+}
+
 pub(super) fn resolve_field_def<'a>(
     schema: &'a CompiledSchema,
-    active_type: Option<elmdb_engine::TypeId>,
+    scope: TypeScope<'_>,
     field: &str,
 ) -> Result<(FieldId, &'a FieldKind)> {
-    if let Some(tid) = active_type {
+    if let TypeScope::One(tid) = scope {
         let tdef = schema
             .type_by_id(tid)
             .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownType, format!("unknown type id {}", tid.0)))?;
@@ -124,7 +143,7 @@ pub(super) fn resolve_field_def<'a>(
     }
     let mut found: Option<(FieldId, &'a FieldKind)> = None;
     for include_archived in [false, true] {
-        for tdef in schema.types.iter().filter(|t| t.archived == include_archived) {
+        for tdef in schema.types.iter().filter(|t| scope.includes(t.id) && t.archived == include_archived) {
             if let Some(fdef) = tdef.field_by_name(field) {
                 match found {
                     None => found = Some((fdef.id, &fdef.kind)),
@@ -141,13 +160,18 @@ pub(super) fn resolve_field_def<'a>(
                 }
             }
         }
-        if found.is_some() {
+        if found.is_some() && matches!(scope, TypeScope::All) {
             break;
         }
     }
     let (slot, kind) =
         found.ok_or_else(|| ElmdbError::new(ErrorCode::UnknownField, format!("unknown field '{field}'")))?;
-    if schema.types.iter().any(|ty| ty.field_by_id(slot).is_some_and(|f| f.archived || f.name != field)) {
+    if schema
+        .types
+        .iter()
+        .filter(|ty| scope.includes(ty.id))
+        .any(|ty| ty.field_by_id(slot).is_some_and(|f| f.archived || f.name != field))
+    {
         let binding = schema.query_field(field).ok_or_else(|| {
             ElmdbError::new(
                 ErrorCode::InvalidArgument,
@@ -159,31 +183,15 @@ pub(super) fn resolve_field_def<'a>(
     Ok((slot, kind))
 }
 
-pub(super) fn resolve_field_id(
-    schema: &CompiledSchema,
-    active_type: Option<elmdb_engine::TypeId>,
-    field: &str,
-) -> Result<FieldId> {
-    Ok(resolve_field_def(schema, active_type, field)?.0)
+pub(super) fn resolve_field_id(schema: &CompiledSchema, scope: TypeScope<'_>, field: &str) -> Result<FieldId> {
+    Ok(resolve_field_def(schema, scope, field)?.0)
 }
 
-pub(super) fn resolve_index_id(
-    schema: &CompiledSchema,
-    active_type: Option<elmdb_engine::TypeId>,
-    name: &str,
-) -> Result<IndexId> {
-    if let Some(tid) = active_type {
-        return schema
-            .indexes
-            .iter()
-            .find(|i| i.type_id == tid && i.name == name)
-            .map(|i| i.id)
-            .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index '{name}'")));
-    }
-    let matches: Vec<IndexId> = schema.indexes.iter().filter(|i| i.name == name).map(|i| i.id).collect();
-    match matches.as_slice() {
-        [id] => Ok(*id),
-        [] => Err(ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index '{name}'"))),
+pub(super) fn resolve_index_id(schema: &CompiledSchema, scope: TypeScope<'_>, name: &str) -> Result<IndexId> {
+    let mut matches = schema.indexes.iter().filter(|i| scope.includes(i.type_id) && i.name == name);
+    match (matches.next(), matches.next()) {
+        (Some(index), None) => Ok(index.id),
+        (None, _) => Err(ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index '{name}'"))),
         _ => Err(ElmdbError::new(
             ErrorCode::InvalidArgument,
             format!("index '{name}' is ambiguous across types; scope the query to a single type"),

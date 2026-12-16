@@ -6019,3 +6019,110 @@ fn stage_d2_rrf_ta_multi_round_promotion_and_exact_tie_boundaries() {
     assert_eq!(sub_opt.result, QueryResult::Ids(vec![k_x]));
     assert_eq!(sub_opt.result, sub_unopt.result);
 }
+
+#[test]
+fn covering_aggregates_release_duplicate_postings_and_charge_both_extrema() {
+    use elmdb_engine::{OnDeletePolicy, RawField, RawFieldKind, RawIndex, RawIndexKind, RawSchema, RawType};
+    use elmdb_projections::{BuildPolicy, ProjectionRegistry};
+    use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
+    use elmdb_wire::WireOp;
+    let eng = Engine::open_with_options(
+        SimKvStore::new(SimKvConfig::default()),
+        SimClock::new(1_000),
+        Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange)),
+        false,
+    )
+    .unwrap();
+    let mut doc = RawType::default();
+    for (name, kind) in [
+        ("text", RawFieldKind::String),
+        ("short", RawFieldKind::String),
+        ("bytes", RawFieldKind::Bytes),
+        ("reference", RawFieldKind::Ref { to: vec!["Target".into()], on_delete: OnDeletePolicy::AllowDangling }),
+    ] {
+        doc.fields.insert(name.into(), RawField { kind, optional: false, nullable: false });
+        doc.indexes.insert(
+            name.into(),
+            RawIndex {
+                kind: RawIndexKind::Value {
+                    fields: vec![name.into()],
+                    unique: false,
+                    store_ext_id: true,
+                    include: vec![],
+                    preview_field: None,
+                },
+            },
+        );
+    }
+    eng.set_schema(&RawSchema {
+        types: [("Doc".into(), doc), ("Target".into(), RawType::default())].into(),
+        relations: BTreeMap::new(),
+    })
+    .unwrap();
+    // Interleave both ends of one truncated prefix. The short strings
+    // exercise run-length counting independently of primary lookups.
+    let fields = |suffix: &str| {
+        let long = format!("{}{suffix}", "x".repeat(255));
+        [
+            ("text", CanonicalValue::String(long.clone())),
+            ("short", CanonicalValue::String(suffix.into())),
+            ("bytes", CanonicalValue::Bytes(long.as_bytes().to_vec())),
+            ("reference", CanonicalValue::DanglingRef(long)),
+        ]
+    };
+    let targets = ["a", "z"].map(|s| format!("{}{s}", "x".repeat(255)));
+    eng.execute_batch(&targets.each_ref().map(|id| WireOp::Create {
+        type_name: "Target".into(),
+        external_id: Some(id.clone()),
+        fields: vec![],
+    }))
+    .unwrap();
+    let ops: Vec<_> = ["z", "a", "z", "a", "z"]
+        .iter()
+        .enumerate()
+        .map(|(i, s)| WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some(format!("id{i}")),
+            fields: fields(s)
+                .into_iter()
+                .map(|(name, v)| {
+                    let input = match v {
+                        CanonicalValue::DanglingRef(id) => CanonicalValue::String(id),
+                        other => other,
+                    };
+                    (name.into(), input)
+                })
+                .collect(),
+        })
+        .collect();
+    eng.execute_batch(&ops).unwrap();
+    eng.execute_batch(&targets.map(|id| WireOp::Destroy { target: elmdb_wire::EntityTarget::ExternalId(id) })).unwrap();
+    let schema = eng.schema();
+    let ty = schema.type_by_name("Doc").unwrap();
+    let qe = QueryEngine::new(8);
+    let run = |terminal, max_heap_bytes| {
+        let plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: ty.id, include_trashed: false })),
+            terminal,
+        });
+        qe.execute(&eng, &plan, ExecBudgets { max_heap_bytes, ..Default::default() })
+    };
+    let budget = 4096;
+    for ((name, lo), (_, hi)) in fields("a").into_iter().zip(fields("z")) {
+        let field = ty.field_by_name(name).unwrap().id;
+        let result = run(TerminalSpec::GroupBy { field, counts_only: true }, budget).unwrap();
+        assert_eq!(result.explain.pushed_filters, ["CoveringGroupBy"]);
+        assert_eq!(result.result, QueryResult::GroupCounts(vec![(lo.clone(), 2), (hi.clone(), 3)]));
+        if name == "short" {
+            assert_eq!(budget - result.remaining_heap_bytes, 2 * (48 + estimate_value_bytes(&lo)));
+            continue;
+        }
+        assert_eq!(budget - result.remaining_heap_bytes, 2 * (256 + size_of::<(CanonicalValue, u64)>()));
+        // During the final pass, both retained extrema and one challenger
+        // coexist. A duplicate must release its temporary charge immediately.
+        let result = run(TerminalSpec::MinMax(field), budget).unwrap();
+        assert_eq!(result.result, QueryResult::MinMax { min: Some(lo), max: Some(hi) });
+        assert_eq!(budget - result.remaining_heap_bytes, 2 * 256);
+        assert_eq!(run(TerminalSpec::MinMax(field), 3 * 256 - 1).unwrap_err().code, ErrorCode::ResourceLimit);
+    }
+}

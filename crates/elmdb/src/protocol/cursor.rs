@@ -1,6 +1,7 @@
 use super::*;
 
 pub(super) const OPAQUE_CURSOR_PREFIX: &str = "ec1:";
+const LOGICAL_IDS_PREFIX: &str = "ec2:";
 pub(super) const CURSOR_KIND_ENTITY_KEY: u8 = 1;
 pub(super) const CURSOR_KIND_SCORE: u8 = 2;
 pub(super) const CURSOR_KIND_FIELD: u8 = 3;
@@ -21,9 +22,17 @@ fn write_v1_order(out: &mut impl std::fmt::Write, order: &OrderSpec) -> std::fmt
     }
 }
 
-fn write_v1_input(out: &mut impl std::fmt::Write, node: &LogicalNode) -> std::fmt::Result {
+fn write_input(out: &mut impl std::fmt::Write, node: &LogicalNode, logical_ids: bool) -> std::fmt::Result {
     use LogicalNode::*;
     let (tag, input) = match node {
+        Source(SourceSpec::ResolvedIds { keys, identity }) => {
+            return if logical_ids {
+                write!(out, "Source(ResolvedIds({identity:?}))")
+            } else {
+                // Existing ec1 tokens bind to the original resolved keys.
+                write!(out, "Source(LiteralKeys({keys:?}))")
+            };
+        }
         Source(source) => return write!(out, "Source({source:?})"),
         Filter { input, .. } => ("Filter", input),
         Score { input, .. } => ("Score", input),
@@ -34,7 +43,7 @@ fn write_v1_input(out: &mut impl std::fmt::Write, node: &LogicalNode) -> std::fm
         Terminal { input, .. } => ("Terminal", input),
     };
     write!(out, "{tag} {{ input: ")?;
-    write_v1_input(out, input)?;
+    write_input(out, input, logical_ids)?;
     match node {
         Filter { expr, .. } => write!(out, ", expr: {expr:?}")?,
         Score { spec, .. } => write!(out, ", spec: {spec:?}")?,
@@ -51,7 +60,27 @@ fn write_v1_input(out: &mut impl std::fmt::Write, node: &LogicalNode) -> std::fm
     out.write_str(" }")
 }
 
+fn has_logical_ids(mut input: &LogicalNode) -> bool {
+    loop {
+        input = match input {
+            LogicalNode::Source(source) => return matches!(source, SourceSpec::ResolvedIds { .. }),
+            LogicalNode::Filter { input, .. }
+            | LogicalNode::Score { input, .. }
+            | LogicalNode::Traverse { input, .. }
+            | LogicalNode::GraphAnalyze { input, .. }
+            | LogicalNode::OrderSlice { input, .. }
+            | LogicalNode::Terminal { input, .. }
+            | LogicalNode::Distinct { input } => input,
+        };
+    }
+}
+
+#[cfg(test)]
 pub(super) fn plan_cursor_fingerprint(schema: &CompiledSchema, input: &LogicalNode, order: &OrderSpec) -> [u8; 16] {
+    fingerprint(schema, input, order, false)
+}
+
+fn fingerprint(schema: &CompiledSchema, input: &LogicalNode, order: &OrderSpec, logical_ids: bool) -> [u8; 16] {
     use sha2::{Digest, Sha256};
     use std::fmt::Write;
 
@@ -64,7 +93,7 @@ pub(super) fn plan_cursor_fingerprint(schema: &CompiledSchema, input: &LogicalNo
     }
 
     let mut w = Sha256FmtWriter(Sha256::new());
-    w.0.update(b"elmdb-cursor-v1");
+    w.0.update(if logical_ids { b"elmdb-cursor-v2" } else { b"elmdb-cursor-v1" });
     w.0.update(schema.dataset_id);
     w.0.update(schema.cursor_epoch.to_le_bytes());
     // Hash all logical schema definitions (`types`, `fields`, `relations`, and logical `indexes`)
@@ -90,7 +119,7 @@ pub(super) fn plan_cursor_fingerprint(schema: &CompiledSchema, input: &LogicalNo
         let _ = write!(&mut w, "I({:?},{:?},{:?},{:?});", idx.id, idx.name, idx.type_id, idx.kind);
     }
     w.0.update(b"\x00");
-    let _ = write_v1_input(&mut w, input);
+    let _ = write_input(&mut w, input, logical_ids);
     w.0.update(b"\x00");
     let _ = write_v1_order(&mut w, order);
     let digest = w.0.finalize();
@@ -122,7 +151,12 @@ pub(crate) fn budgeted_cursor(cursor: Option<&Cursor>, remaining: usize) -> Resu
     Ok(cursor)
 }
 
+#[cfg(test)]
 pub(super) fn encode_opaque_cursor(plan_hash: &[u8; 16], cursor: &Cursor) -> String {
+    encode_cursor(OPAQUE_CURSOR_PREFIX, plan_hash, cursor)
+}
+
+fn encode_cursor(prefix: &str, plan_hash: &[u8; 16], cursor: &Cursor) -> String {
     let mut raw = Vec::with_capacity(raw_len(cursor));
     raw.extend_from_slice(plan_hash);
     let (cursor, ordinal) = match cursor {
@@ -155,8 +189,8 @@ pub(super) fn encode_opaque_cursor(plan_hash: &[u8; 16], cursor: &Cursor) -> Str
         raw.extend_from_slice(&n.to_le_bytes());
     }
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(OPAQUE_CURSOR_PREFIX.len() + raw.len() * 2);
-    out.push_str(OPAQUE_CURSOR_PREFIX);
+    let mut out = String::with_capacity(prefix.len() + raw.len() * 2);
+    out.push_str(prefix);
     for b in raw {
         out.push(HEX[(b >> 4) as usize] as char);
         out.push(HEX[(b & 0x0F) as usize] as char);
@@ -182,21 +216,43 @@ pub(super) fn decode_hex_cursor(hex: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+pub(super) fn decode_plan_cursor(
+    schema: &CompiledSchema,
+    input: &LogicalNode,
+    order: &OrderSpec,
+    token: &str,
+    budget: &mut elmdb_wire::ScanBudget<'_>,
+) -> Result<Cursor> {
+    // Legacy tokens can still resume at unchanged physical keys. Newly
+    // emitted literal cursors use the external ID list across snapshots.
+    let logical_ids = token.starts_with(LOGICAL_IDS_PREFIX) && has_logical_ids(input);
+    let hash = fingerprint(schema, input, order, logical_ids);
+    let prefix = if logical_ids { LOGICAL_IDS_PREFIX } else { OPAQUE_CURSOR_PREFIX };
+    decode_cursor_budgeted(token, prefix, &hash, order, budget)
+}
+
 pub(super) fn decode_opaque_cursor(
     token: &str,
     expected_plan_hash: &[u8; 16],
     expected_order: &OrderSpec,
 ) -> Result<Cursor> {
-    decode_cursor_budgeted(token, expected_plan_hash, expected_order, &mut elmdb_wire::ScanBudget::unbounded())
+    decode_cursor_budgeted(
+        token,
+        OPAQUE_CURSOR_PREFIX,
+        expected_plan_hash,
+        expected_order,
+        &mut elmdb_wire::ScanBudget::unbounded(),
+    )
 }
 
 pub(super) fn decode_cursor_budgeted(
     token: &str,
+    prefix: &str,
     expected_plan_hash: &[u8; 16],
     expected_order: &OrderSpec,
     budget: &mut elmdb_wire::ScanBudget<'_>,
 ) -> Result<Cursor> {
-    let Some(hex) = token.strip_prefix(OPAQUE_CURSOR_PREFIX) else {
+    let Some(hex) = token.strip_prefix(prefix) else {
         return Err(ElmdbError::new(ErrorCode::InvalidArgument, "invalid opaque cursor prefix"));
     };
     budget.with_scratch(hex.len() / 2, |budget| {
@@ -293,6 +349,8 @@ pub(super) fn encode_plan_next_cursor(
     let LogicalNode::OrderSlice { input, order, .. } = order_node else {
         return None;
     };
-    let hash = plan_cursor_fingerprint(schema, input, order);
-    Some(encode_opaque_cursor(&hash, cursor))
+    let logical_ids = has_logical_ids(input);
+    let hash = fingerprint(schema, input, order, logical_ids);
+    let prefix = if logical_ids { LOGICAL_IDS_PREFIX } else { OPAQUE_CURSOR_PREFIX };
+    Some(encode_cursor(prefix, &hash, cursor))
 }

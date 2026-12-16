@@ -100,6 +100,7 @@ fn page_size_one_with_shared_prefix() {
     assert!(!bad, "a limit-one query exceeded its heap budget without reporting ResourceLimit");
     ordered_external_ids(&db);
     retained_group_and_output_share_one_budget(&db);
+    covering_aggregates_stream_truncated_postings(&db);
 }
 
 // Keep the operation counters and DHAT profiler isolated in this executable.
@@ -220,4 +221,57 @@ fn retained_group_and_output_share_one_budget(db: &Database) {
         assert_eq!(error.code, ErrorCode::ResourceLimit);
     }
     db.execute_query_spec(&spec, ExecBudgets::default()).unwrap();
+}
+
+// Distinct prefixes must fail before retaining the entire index. A large
+// run of identical postings has a one-value answer and fits in the budget.
+fn covering_aggregates_stream_truncated_postings(db: &Database) {
+    let budget = 16 * 1024;
+    let run = |terminal| {
+        let spec: QuerySpec = serde_json::from_value(json!({
+            "source":{"kind":"type","typeName":"Doc"},
+            "steps":[],"terminal":terminal, "explain":true
+        }))
+        .unwrap();
+        let query = || db.execute_query_spec(&spec, ExecBudgets { max_heap_bytes: budget, ..Default::default() });
+        drop(query());
+        let profiler = dhat::Profiler::builder().testing().trim_backtraces(Some(4)).build();
+        let result = query();
+        let peak = dhat::HeapStats::get().max_bytes;
+        drop(profiler);
+        (result, peak)
+    };
+    let group = json!({"kind":"groupBy","countsOnly":true,"field":"a"});
+    let (answer, peak) = run(group.clone());
+    assert_eq!(answer.unwrap_err().code, ErrorCode::ResourceLimit);
+    // Include an allowance for the allocator and fixed backend machinery.
+    assert!(peak < 2 * budget, "retained too many truncated headers: {peak}");
+
+    db.clear().unwrap();
+    let long = "q".repeat(256);
+    for batch in 0..9 {
+        let rows = (0..256)
+            .map(|i| WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some(format!("repeat-{batch}-{i}")),
+                fields: vec![
+                    ("a".into(), CanonicalValue::String(long.clone())),
+                    ("b".into(), CanonicalValue::String("ok".into())),
+                ],
+            })
+            .collect::<Vec<_>>();
+        db.execute_batch(&rows).unwrap();
+    }
+    let (answer, peak) = run(group);
+    let answer = answer.unwrap();
+    assert_eq!(answer.explain.unwrap()["pushed_filters"], json!(["CoveringGroupBy"]));
+    assert!(matches!(answer.body,elmdb::QueryAnswerBody::GroupCounts{groups} if groups==[(json!(long),9*256)]));
+    assert!(peak < budget, "retained repeated group postings: {peak}");
+
+    let (answer, peak) = run(json!({"kind":"minMax","field":"a"}));
+    let answer = answer.unwrap();
+    assert_eq!(answer.explain.unwrap()["pushed_filters"], json!(["CoveringMinMax"]));
+    assert!(matches!(answer.body,elmdb::QueryAnswerBody::MinMax{min,max}
+        if min == Some(json!(long)) && max == min));
+    assert!(peak < budget, "retained extremum postings: {peak}");
 }

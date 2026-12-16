@@ -36,12 +36,16 @@ where
     let mut retained = 0;
     let mut budget = elmdb_wire::ScanBudget::new(&mut retained, budgets.max_heap_bytes, budgets.cancel);
     let mut lit = LiteralCursor::new(literals);
-    let (mut active_type, mut node) = match &spec.source {
+    let mut selected = elmdb_engine::TypeMask::empty();
+    let (mut scope, mut node) = match &spec.source {
         QuerySource::Type { type_name, include_trashed } => {
             let td = schema
                 .type_by_name_any(type_name)
                 .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{type_name}'")))?;
-            (Some(td.id), LogicalNode::Source(SourceSpec::Type { type_id: td.id, include_trashed: *include_trashed }))
+            (
+                TypeScope::One(td.id),
+                LogicalNode::Source(SourceSpec::Type { type_id: td.id, include_trashed: *include_trashed }),
+            )
         }
         QuerySource::Types { type_names, include_trashed } => {
             let mut tids = Vec::with_capacity(type_names.len());
@@ -49,39 +53,58 @@ where
                 let td = schema
                     .type_by_name_any(tn)
                     .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{tn}'")))?;
+                selected.insert(td.id);
                 tids.push(td.id);
             }
-            let single = if tids.len() == 1 { Some(tids[0]) } else { None };
-            (single, LogicalNode::Source(SourceSpec::Types { type_ids: tids, include_trashed: *include_trashed }))
+            // A set defines field resolution. The original source list
+            // determines the existing ec1 cursor fingerprint.
+            (
+                TypeScope::Selected(&selected),
+                LogicalNode::Source(SourceSpec::Types { type_ids: tids, include_trashed: *include_trashed }),
+            )
         }
         QuerySource::AllEntities { include_trashed } => {
-            (None, LogicalNode::Source(SourceSpec::AllEntities { include_trashed: *include_trashed }))
+            (TypeScope::All, LogicalNode::Source(SourceSpec::AllEntities { include_trashed: *include_trashed }))
         }
         QuerySource::Ids { ids } => {
+            use sha2::{Digest, Sha256};
+            // Length-prefix every occurrence, including absent IDs. The
+            // physical key list may change between pages of the same query.
+            let mut digest =
+                spec.steps.iter().any(|step| matches!(step, QueryStep::OrderSlice { .. })).then(Sha256::new);
             let mut keys = Vec::with_capacity(ids.len());
             for id in ids {
+                budget.check_cancel()?;
+                if let Some(digest) = &mut digest {
+                    digest.update((id.len() as u64).to_le_bytes());
+                    digest.update(id.as_bytes());
+                }
                 if let Some(k) = resolve_ext_id(id)? {
                     keys.push(k);
                 }
             }
-            (None, LogicalNode::Source(SourceSpec::LiteralKeys(keys)))
+            let source = match digest {
+                Some(hasher) => SourceSpec::ResolvedIds { keys, identity: hasher.finalize().into() },
+                None => SourceSpec::LiteralKeys(keys),
+            };
+            (TypeScope::All, LogicalNode::Source(source))
         }
     };
 
     for step in &spec.steps {
         match step {
             QueryStep::Filter { expr } => {
-                let compiled = compile_filter(schema, active_type, expr, &mut lit, &mut resolve_ext_id)?;
+                let compiled = compile_filter(schema, scope, expr, &mut lit, &mut resolve_ext_id)?;
                 node = LogicalNode::Filter { input: Box::new(node), expr: compiled };
             }
             QueryStep::Score { spec: score_spec } => {
-                let compiled = compile_score(schema, active_type, score_spec, &mut resolve_ext_id)?;
+                let compiled = compile_score(schema, scope, score_spec, &mut resolve_ext_id)?;
                 node = LogicalNode::Score { input: Box::new(node), spec: compiled };
             }
             QueryStep::Hops { rel_kinds, dir, min_hops, max_hops } => {
                 let rks = resolve_rel_kinds(schema, rel_kinds)?;
                 let d = parse_edge_dir(dir)?;
-                active_type = None;
+                scope = TypeScope::All;
                 node = LogicalNode::Traverse {
                     input: Box::new(node),
                     spec: TraverseSpec::Hops { rel_kinds: rks, dir: d, min_hops: *min_hops, max_hops: *max_hops },
@@ -91,7 +114,7 @@ where
                 let rks = resolve_rel_kinds(schema, rel_kinds)?;
                 let d = parse_edge_dir(dir)?;
                 let target = resolve_ext_id(target_id)?.unwrap_or(EntityKey(0));
-                active_type = None;
+                scope = TypeScope::All;
                 node = LogicalNode::Traverse {
                     input: Box::new(node),
                     spec: TraverseSpec::ShortestPath { rel_kinds: rks, dir: d, target, max_hops: *max_hops },
@@ -122,7 +145,7 @@ where
                         let fname = field.as_deref().ok_or_else(|| {
                             ElmdbError::new(ErrorCode::InvalidArgument, "OrderSlice by='field' requires field")
                         })?;
-                        let (fid, fkind) = resolve_field_def(schema, active_type, fname)?;
+                        let (fid, fkind) = resolve_field_def(schema, scope, fname)?;
                         order_field_kind = Some(fkind);
                         OrderSpec::Field { field: fid, dir: odir, locale: locale.clone() }
                     }
@@ -148,8 +171,7 @@ where
                 let after = if let Some(off) = *offset {
                     if off > 0 { Some(Cursor::Offset(off)) } else { None }
                 } else if let Some(token) = after_cursor {
-                    let expected_hash = plan_cursor_fingerprint(schema, &node, &order);
-                    Some(decode_cursor_budgeted(token, &expected_hash, &order, &mut budget)?)
+                    Some(decode_plan_cursor(schema, &node, &order, token, &mut budget)?)
                 } else if let Some(aid) = after_id {
                     let key = resolve_ext_id(aid)?.ok_or_else(|| {
                         ElmdbError::new(ErrorCode::EntityNotFound, format!("cursor entity '{aid}' not found"))
@@ -299,7 +321,7 @@ where
                             format!("previewFields entry '{name}' maxBytes must be > 0"),
                         ));
                     }
-                    let (fid, fkind) = resolve_field_def(schema, active_type, name)?;
+                    let (fid, fkind) = resolve_field_def(schema, scope, name)?;
                     if !matches!(fkind, FieldKind::String) {
                         return Err(ElmdbError::new(
                             ErrorCode::InvalidArgument,
@@ -312,7 +334,7 @@ where
                     Some(names) => {
                         let mut fm = FieldMask::empty();
                         for n in names {
-                            fm.insert(resolve_field_id(schema, active_type, n)?);
+                            fm.insert(resolve_field_id(schema, scope, n)?);
                         }
                         for &fid in compiled_previews.keys() {
                             fm.insert(fid);
@@ -328,7 +350,7 @@ where
                     Some(names) => {
                         let mut fm = FieldMask::empty();
                         for n in names {
-                            fm.insert(resolve_field_id(schema, active_type, n)?);
+                            fm.insert(resolve_field_id(schema, scope, n)?);
                         }
                         Some(fm)
                     }
@@ -338,12 +360,11 @@ where
             }
             QueryTerminal::Count => TerminalSpec::Count,
             QueryTerminal::Exists => TerminalSpec::Exists,
-            QueryTerminal::Sum { field } => TerminalSpec::Sum(resolve_field_id(schema, active_type, field)?),
-            QueryTerminal::MinMax { field } => TerminalSpec::MinMax(resolve_field_id(schema, active_type, field)?),
-            QueryTerminal::GroupBy { field, counts_only } => TerminalSpec::GroupBy {
-                field: resolve_field_id(schema, active_type, field)?,
-                counts_only: *counts_only,
-            },
+            QueryTerminal::Sum { field } => TerminalSpec::Sum(resolve_field_id(schema, scope, field)?),
+            QueryTerminal::MinMax { field } => TerminalSpec::MinMax(resolve_field_id(schema, scope, field)?),
+            QueryTerminal::GroupBy { field, counts_only } => {
+                TerminalSpec::GroupBy { field: resolve_field_id(schema, scope, field)?, counts_only: *counts_only }
+            }
             QueryTerminal::Degrees { rel_kinds, dir } => {
                 TerminalSpec::Degrees { rel_kinds: resolve_rel_kinds(schema, rel_kinds)?, dir: parse_edge_dir(dir)? }
             }
@@ -362,7 +383,7 @@ where
 
 pub(super) fn compile_filter<F>(
     schema: &CompiledSchema,
-    active_type: Option<elmdb_engine::TypeId>,
+    scope: TypeScope<'_>,
     expr: &QueryFilter,
     lit: &mut LiteralCursor<'_>,
     resolve_ext_id: &mut F,
@@ -372,15 +393,15 @@ where
 {
     Ok(match expr {
         QueryFilter::Eq { field, value } => {
-            let (fid, fkind) = resolve_field_def(schema, active_type, field)?;
+            let (fid, fkind) = resolve_field_def(schema, scope, field)?;
             FilterExpr::Eq(fid, lit.coerce(value, Some(fkind), resolve_ext_id)?)
         }
         QueryFilter::Ne { field, value } => {
-            let (fid, fkind) = resolve_field_def(schema, active_type, field)?;
+            let (fid, fkind) = resolve_field_def(schema, scope, field)?;
             FilterExpr::Ne(fid, lit.coerce(value, Some(fkind), resolve_ext_id)?)
         }
         QueryFilter::In { field, values } => {
-            let (fid, fkind) = resolve_field_def(schema, active_type, field)?;
+            let (fid, fkind) = resolve_field_def(schema, scope, field)?;
             let mut vs = Vec::with_capacity(values.len());
             for v in values {
                 vs.push(lit.coerce(v, Some(fkind), resolve_ext_id)?);
@@ -388,7 +409,7 @@ where
             FilterExpr::In(fid, vs)
         }
         QueryFilter::Range { field, low, high } => {
-            let (fid, fkind) = resolve_field_def(schema, active_type, field)?;
+            let (fid, fkind) = resolve_field_def(schema, scope, field)?;
             FilterExpr::Range {
                 field: fid,
                 low: match low {
@@ -402,16 +423,16 @@ where
             }
         }
         QueryFilter::StartsWith { field, prefix } => {
-            FilterExpr::StartsWith(resolve_field_id(schema, active_type, field)?, prefix.clone())
+            FilterExpr::StartsWith(resolve_field_id(schema, scope, field)?, prefix.clone())
         }
         QueryFilter::Contains { field, needle } => {
-            FilterExpr::Contains(resolve_field_id(schema, active_type, field)?, needle.clone())
+            FilterExpr::Contains(resolve_field_id(schema, scope, field)?, needle.clone())
         }
         QueryFilter::Regex { field, pattern } => {
-            FilterExpr::Regex(resolve_field_id(schema, active_type, field)?, pattern.clone())
+            FilterExpr::Regex(resolve_field_id(schema, scope, field)?, pattern.clone())
         }
-        QueryFilter::IsNull { field } => FilterExpr::IsNull(resolve_field_id(schema, active_type, field)?),
-        QueryFilter::IsPresent { field } => FilterExpr::IsPresent(resolve_field_id(schema, active_type, field)?),
+        QueryFilter::IsNull { field } => FilterExpr::IsNull(resolve_field_id(schema, scope, field)?),
+        QueryFilter::IsPresent { field } => FilterExpr::IsPresent(resolve_field_id(schema, scope, field)?),
         QueryFilter::HasLink { rel_kinds, dir, target_id } => {
             let target = match target_id {
                 Some(id) => Some(resolve_ext_id(id)?.unwrap_or(EntityKey(0))),
@@ -422,26 +443,26 @@ where
         QueryFilter::And { filters } => {
             let mut out = Vec::with_capacity(filters.len());
             for f in filters {
-                out.push(compile_filter(schema, active_type, f, lit, resolve_ext_id)?);
+                out.push(compile_filter(schema, scope, f, lit, resolve_ext_id)?);
             }
             FilterExpr::And(out)
         }
         QueryFilter::Or { filters } => {
             let mut out = Vec::with_capacity(filters.len());
             for f in filters {
-                out.push(compile_filter(schema, active_type, f, lit, resolve_ext_id)?);
+                out.push(compile_filter(schema, scope, f, lit, resolve_ext_id)?);
             }
             FilterExpr::Or(out)
         }
         QueryFilter::Not { filter } => {
-            FilterExpr::Not(Box::new(compile_filter(schema, active_type, filter, lit, resolve_ext_id)?))
+            FilterExpr::Not(Box::new(compile_filter(schema, scope, filter, lit, resolve_ext_id)?))
         }
     })
 }
 
 pub(super) fn compile_score<F>(
     schema: &CompiledSchema,
-    active_type: Option<elmdb_engine::TypeId>,
+    scope: TypeScope<'_>,
     spec: &QueryScore,
     resolve_ext_id: &mut F,
 ) -> Result<ScoreSpec>
@@ -450,7 +471,7 @@ where
 {
     Ok(match spec {
         QueryScore::Bm25f { index, query, require_all, prefix, phrase, top_k } => ScoreSpec::Bm25f {
-            index_id: resolve_index_id(schema, active_type, index)?,
+            index_id: resolve_index_id(schema, scope, index)?,
             query: query.clone(),
             require_all: *require_all,
             prefix: *prefix,
@@ -458,18 +479,16 @@ where
             top_k: *top_k,
         },
         QueryScore::VectorNear { index, vector, top_k } => ScoreSpec::VectorNear {
-            index_id: resolve_index_id(schema, active_type, index)?,
+            index_id: resolve_index_id(schema, scope, index)?,
             vector: vector.clone(),
             top_k: *top_k,
         },
         QueryScore::VectorLike { index, seed_id, top_k } => ScoreSpec::VectorLike {
-            index_id: resolve_index_id(schema, active_type, index)?,
+            index_id: resolve_index_id(schema, scope, index)?,
             seed: resolve_ext_id(seed_id)?.unwrap_or(EntityKey(0)),
             top_k: *top_k,
         },
-        QueryScore::RankIndex { index } => {
-            ScoreSpec::RankIndex { index_id: resolve_index_id(schema, active_type, index)? }
-        }
+        QueryScore::RankIndex { index } => ScoreSpec::RankIndex { index_id: resolve_index_id(schema, scope, index)? },
         QueryScore::FuzzyLabel { field, query, max_distance } => {
             if *max_distance > 2 {
                 return Err(ElmdbError::new(
@@ -478,20 +497,20 @@ where
                 ));
             }
             ScoreSpec::FuzzyLabel {
-                field: resolve_field_id(schema, active_type, field)?,
+                field: resolve_field_id(schema, scope, field)?,
                 query: query.clone(),
                 max_distance: *max_distance,
             }
         }
         QueryScore::RecencyDecay { field, now_ms, half_life_ms } => ScoreSpec::RecencyDecay {
-            field: resolve_field_id(schema, active_type, field)?,
+            field: resolve_field_id(schema, scope, field)?,
             now_ms: *now_ms,
             half_life_ms: *half_life_ms,
         },
         QueryScore::Fuse { inputs, method, rrf_k } => {
             let mut compiled = Vec::with_capacity(inputs.len());
             for (sub, w) in inputs {
-                compiled.push((compile_score(schema, active_type, sub, resolve_ext_id)?, *w));
+                compiled.push((compile_score(schema, scope, sub, resolve_ext_id)?, *w));
             }
             let fuse_method = match method.as_str() {
                 "" | "rrf" | "Rrf" => FuseMethod::Rrf { k: rrf_k.unwrap_or(60.0) },

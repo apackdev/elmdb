@@ -286,7 +286,7 @@ pub(super) fn eval_filter<R: KvRead>(
         let mut remaining_indices: Vec<(u64, usize)> = Vec::new();
         for (ci, c) in conjuncts.iter().enumerate() {
             if !consumed[ci] {
-                let est = estimate_conjunct_cost(ctx, *type_id, c)?;
+                let est = if ctx.may_estimate() { estimate_conjunct_cost(ctx, *type_id, c)? } else { u64::MAX };
                 remaining_indices.push((est, ci));
             }
         }

@@ -263,7 +263,9 @@ pub(super) fn eval_graph_analyze<R: KvRead>(
                         ctx.recorder.record_all_entities();
                         SimilarityCandidates::Any
                     }
-                    LogicalNode::Source(SourceSpec::Types { .. } | SourceSpec::LiteralKeys(_))
+                    LogicalNode::Source(
+                        SourceSpec::Types { .. } | SourceSpec::LiteralKeys(_) | SourceSpec::ResolvedIds { .. },
+                    )
                     | LogicalNode::Filter { .. }
                     | LogicalNode::Score { .. }
                     | LogicalNode::Traverse { .. }

@@ -1072,33 +1072,41 @@ fn protocol_coerce_comprehensive_boundaries() {
 
     // `resolve_field_def` (scoped + unscoped + archived fallback + ambiguity)
     let tid_a = schema.type_by_name("A").unwrap().id;
-    let (fid_same_a, kind_same_a) = resolve_field_def(&schema, Some(tid_a), "a_same").unwrap();
+    let (fid_same_a, kind_same_a) = resolve_field_def(&schema, TypeScope::One(tid_a), "a_same").unwrap();
     assert_eq!(kind_same_a, &FieldKind::String);
-    assert_eq!(resolve_field_id(&schema, Some(tid_a), "a_same").unwrap(), fid_same_a);
-    assert_eq!(resolve_field_def(&schema, Some(tid_a), "missing").unwrap_err().code, ErrorCode::UnknownField);
+    assert_eq!(resolve_field_id(&schema, TypeScope::One(tid_a), "a_same").unwrap(), fid_same_a);
+    assert_eq!(resolve_field_def(&schema, TypeScope::One(tid_a), "missing").unwrap_err().code, ErrorCode::UnknownField);
     assert_eq!(
-        resolve_field_def(&schema, Some(elmdb_engine::TypeId(9999)), "a_same").unwrap_err().code,
+        resolve_field_def(&schema, TypeScope::One(elmdb_engine::TypeId(9999)), "a_same").unwrap_err().code,
         ErrorCode::UnknownType
     );
     // Unscoped: `a_same` agrees in both FieldId and FieldKind across live A & B (ignores archived `Old`!).
-    let (fid_unscoped, kind_unscoped) = resolve_field_def(&schema, None, "a_same").unwrap();
+    let (fid_unscoped, kind_unscoped) = resolve_field_def(&schema, TypeScope::All, "a_same").unwrap();
     assert_eq!((fid_unscoped, kind_unscoped), (fid_same_a, &FieldKind::String));
     // Unscoped: `b_diff_kind` has same FieldId across A & B but different FieldKind -> InvalidArgument.
-    assert_eq!(resolve_field_def(&schema, None, "b_diff_kind").unwrap_err().code, ErrorCode::InvalidArgument);
+    assert_eq!(resolve_field_def(&schema, TypeScope::All, "b_diff_kind").unwrap_err().code, ErrorCode::InvalidArgument);
     // Unscoped: `z_diff_id` has different FieldId across A & B (same FieldKind) -> InvalidArgument.
-    assert_eq!(resolve_field_def(&schema, None, "z_diff_id").unwrap_err().code, ErrorCode::InvalidArgument);
+    assert_eq!(resolve_field_def(&schema, TypeScope::All, "z_diff_id").unwrap_err().code, ErrorCode::InvalidArgument);
     // Unscoped: field only on archived type `Old` still resolves via second pass (`include_archived == true`).
-    assert_eq!(resolve_field_def(&schema, None, "only_archived").unwrap().1, &FieldKind::Integer);
-    assert_eq!(resolve_field_def(&schema, None, "no_such_field").unwrap_err().code, ErrorCode::UnknownField);
+    assert_eq!(resolve_field_def(&schema, TypeScope::All, "only_archived").unwrap().1, &FieldKind::Integer);
+    assert_eq!(resolve_field_def(&schema, TypeScope::All, "no_such_field").unwrap_err().code, ErrorCode::UnknownField);
 
     // `resolve_index_id` (scoped + unscoped unique/ambiguous/unknown)
     let uniq_id = schema.indexes.iter().find(|i| i.name == "uniq_idx").unwrap().id;
     let ambig_a = schema.indexes.iter().find(|i| i.type_id == tid_a && i.name == "ambig_idx").unwrap().id;
-    assert_eq!(resolve_index_id(&schema, Some(tid_a), "ambig_idx").unwrap(), ambig_a);
-    assert_eq!(resolve_index_id(&schema, Some(tid_a), "nope").unwrap_err().code, ErrorCode::UnknownIndex);
-    assert_eq!(resolve_index_id(&schema, None, "uniq_idx").unwrap(), uniq_id);
-    assert_eq!(resolve_index_id(&schema, None, "ambig_idx").unwrap_err().code, ErrorCode::InvalidArgument);
-    assert_eq!(resolve_index_id(&schema, None, "nope").unwrap_err().code, ErrorCode::UnknownIndex);
+    assert_eq!(resolve_index_id(&schema, TypeScope::One(tid_a), "ambig_idx").unwrap(), ambig_a);
+    assert_eq!(resolve_index_id(&schema, TypeScope::One(tid_a), "nope").unwrap_err().code, ErrorCode::UnknownIndex);
+    assert_eq!(resolve_index_id(&schema, TypeScope::All, "uniq_idx").unwrap(), uniq_id);
+    assert_eq!(resolve_index_id(&schema, TypeScope::All, "ambig_idx").unwrap_err().code, ErrorCode::InvalidArgument);
+    assert_eq!(resolve_index_id(&schema, TypeScope::All, "nope").unwrap_err().code, ErrorCode::UnknownIndex);
+
+    let mut selected = elmdb_engine::TypeMask::empty();
+    selected.insert(tid_a);
+    selected.insert(schema.type_by_name_any("Old").unwrap().id);
+    let explicit = TypeScope::Selected(&selected);
+    assert_eq!(resolve_index_id(&schema, explicit, "ambig_idx").unwrap(), ambig_a);
+    // Explicitly selecting an archived type includes its declarations.
+    assert_eq!(resolve_field_def(&schema, explicit, "a_same").unwrap_err().code, ErrorCode::InvalidArgument);
 
     // 4. `json_as_whole_i64` & `exact_f64_to_i64` exact boundary tests (kills >= vs >, < vs <=, fract, finite).
     assert_eq!(json_as_whole_i64(&serde_json::json!(i64::MIN as f64)), Some(i64::MIN));
@@ -1432,7 +1440,7 @@ fn resume_reserves_scratch_and_retains_only_the_decoded_key() {
         let run = |max| {
             let mut used = 0;
             let mut budget = elmdb_wire::ScanBudget::new(&mut used, max, None);
-            let value = decode_cursor_budgeted(&token, &hash, &order, &mut budget)?;
+            let value = decode_cursor_budgeted(&token, OPAQUE_CURSOR_PREFIX, &hash, &order, &mut budget)?;
             Ok::<_, ElmdbError>((value, used))
         };
         assert_eq!(run(scratch + retained - 1).unwrap_err().code, ErrorCode::ResourceLimit);

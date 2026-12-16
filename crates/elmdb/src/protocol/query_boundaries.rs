@@ -140,3 +140,158 @@ fn missing_seeds_neither_bypass_weight_checks_nor_trigger_global_rank() {
         }
     });
 }
+
+fn run_ids(db: &Database, source: Value, steps: Value) -> super::Result<(Vec<String>, Option<String>)> {
+    let spec: QuerySpec = serde_json::from_value(json!({
+        "source":source, "steps":steps, "terminal":{"kind":"ids"}
+    }))
+    .unwrap();
+    let ans = db.execute_query_spec(&spec, ExecBudgets::default())?;
+    let QueryAnswerBody::Ids { ids } = ans.body else { panic!() };
+    Ok((ids, ans.next_cursor))
+}
+
+#[test]
+fn ordered_literal_tokens_bind_original_names_not_snapshot_membership() {
+    with_db(|db| {
+        let source = json!({"kind":"ids","ids":["a","b","c","e"]});
+        let mut step = json!({"kind":"orderSlice","by":"externalId","dir":"asc","limit":2});
+        let typed = json!({"kind":"type","typeName":"Doc"});
+        let (_, legacy_token) = run_ids(db, typed, json!([step])).unwrap();
+        assert!(legacy_token.unwrap().starts_with("ec1:"));
+        let (first, next) = run_ids(db, source.clone(), json!([step])).unwrap();
+        assert_eq!(first, ["a", "b"]);
+        let token = next.unwrap();
+        assert!(token.starts_with("ec2:"));
+        // The old ec1 identity only covered resolved physical keys.
+        let keys = ["a", "b", "c"].map(|id| db.get_row(id).unwrap().unwrap().key);
+        let legacy = super::LogicalNode::Source(super::SourceSpec::LiteralKeys(keys.to_vec()));
+        let order = super::OrderSpec::ExternalId(super::OrderDir::Asc);
+        let hash = super::plan_cursor_fingerprint(&db.schema().unwrap(), &legacy, &order);
+        let boundary = super::Cursor::Field { key: keys[1], value: CanonicalValue::String("b".into()) };
+        step["afterCursor"] = json!(super::encode_opaque_cursor(&hash, &boundary));
+        assert_eq!(run_ids(db, source.clone(), json!([step])).unwrap().0, ["c"]);
+        step["afterCursor"] = json!(token);
+        for ids in [json!(["a", "b", "c", "f"]), json!(["a", "b", "c", "e", "e"]), json!(["a", "b", "e", "c"])] {
+            let other = json!({"kind":"ids","ids":ids});
+            assert_eq!(run_ids(db, other, json!([step])).unwrap_err().code, ErrorCode::InvalidArgument);
+        }
+        db.execute_batch(&[WireOp::Destroy { target: crate::EntityTarget::ExternalId("a".into()) }]).unwrap();
+        assert_eq!(run_ids(db, source.clone(), json!([step])).unwrap().0, ["c"]);
+        for id in ["e", "a"] {
+            db.execute_batch(&[WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some(id.into()),
+                fields: vec![("title".into(), CanonicalValue::String(id.into()))],
+            }])
+            .unwrap();
+            assert_eq!(run_ids(db, source.clone(), json!([step])).unwrap().0, ["c", "e"]);
+        }
+        // Changing only the prefix cannot turn a logical token into a legacy one.
+        step["afterCursor"] = json!(token.replacen("ec2:", "ec1:", 1));
+        assert_eq!(run_ids(db, source, json!([step])).unwrap_err().code, ErrorCode::InvalidArgument);
+    });
+}
+
+#[test]
+fn scoring_preserves_occurrences_after_filter_and_before_slicing() {
+    with_db(|db| {
+        let source = json!({"kind":"ids","ids":["b","c","a","a","a","b"]});
+        let filter = json!({"kind":"filter","expr":{"op":"eq","field":"title","value":"A"}});
+        let score = json!({"kind":"score","spec":{"kind":"fuzzyLabel","field":"title","query":"A","maxDistance":0}});
+        for by in ["score", "externalId"] {
+            let mut step = json!({"kind":"orderSlice","by":by,"dir":"asc","limit":2});
+            let mut all = Vec::new();
+            for _ in 0..3 {
+                let (ids, next) = run_ids(db, source.clone(), json!([filter, score, step])).unwrap();
+                all.extend(ids);
+                let Some(token) = next else { break };
+                step["afterCursor"] = json!(token);
+            }
+            assert_eq!(all, ["a", "a", "a", "b", "b"]);
+        }
+        let distinct = json!({"kind":"distinct"});
+        let order = json!({"kind":"orderSlice","by":"externalId","dir":"asc"});
+        for steps in [json!([distinct, score, order]), json!([score, distinct, order])] {
+            assert_eq!(run_ids(db, source.clone(), steps).unwrap().0, ["a", "b"]);
+        }
+    });
+}
+
+#[test]
+fn mixed_scope_ignores_unrelated_fields_until_traversal() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    db.set_schema(
+        &serde_json::from_value(json!({"types":{
+        "A":{"fields":{"title":{"type":"string"}}},
+        "B":{"fields":{"title":{"type":"string"}}},
+        "C":{"fields":{"title":{"type":"integer"}}},
+        "D":{"fields":{"unrelated":{"type":"string"}}}
+    },"relations":{}}))
+        .unwrap(),
+    )
+    .unwrap();
+    for ty in ["A", "B", "D"] {
+        let name = if ty == "D" { "unrelated" } else { "title" };
+        db.execute_batch(&[WireOp::Create {
+            type_name: ty.into(),
+            external_id: Some(ty.into()),
+            fields: vec![(name.into(), CanonicalValue::String("yes".into()))],
+        }])
+        .unwrap();
+    }
+    let filter = json!({"kind":"filter","expr":{"op":"eq","field":"title","value":"yes"}});
+    let scope = |names: &[&str]| json!({"kind":"types","typeNames":names});
+    assert_eq!(run_ids(&db, scope(&["A", "A"]), json!([filter])).unwrap().0, ["A"]);
+    assert_eq!(run_ids(&db, scope(&["A", "B", "D"]), json!([filter])).unwrap().0, ["A", "B"]);
+    assert_eq!(run_ids(&db, scope(&["A", "C"]), json!([filter])).unwrap_err().code, ErrorCode::InvalidArgument);
+    assert_eq!(run_ids(&db, scope(&["D", "D"]), json!([filter])).unwrap_err().code, ErrorCode::UnknownField);
+    let hops = json!({"kind":"hops","dir":"out","minHops":1,"maxHops":1});
+    assert_eq!(run_ids(&db, scope(&["A", "B"]), json!([hops, filter])).unwrap_err().code, ErrorCode::InvalidArgument);
+}
+
+#[test]
+fn unused_order_index_cannot_expand_tracked_or_upgradable_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(
+        dir.path(),
+        OpenOptions { build_policy: crate::BuildPolicy::EagerInSchemaChange, ..Default::default() },
+    )
+    .unwrap();
+    db.set_schema(
+        &serde_json::from_value(json!({"types":{"Doc":{
+        "fields":{"n":{"type":"integer"},"status":{"type":"string"}},
+        "indexes":{"n":{"kind":"value","fields":["n"]},"status":{"kind":"value","fields":["status"]}}
+    }},"relations":{}}))
+        .unwrap(),
+    )
+    .unwrap();
+    let row = |n: i64, status: &str| WireOp::Create {
+        type_name: "Doc".into(),
+        external_id: Some(format!("d{n}")),
+        fields: vec![("n".into(), CanonicalValue::Int(n)), ("status".into(), CanonicalValue::String(status.into()))],
+    };
+    db.execute_batch(&(0..64).map(|n| row(n, if n == 0 { "open" } else { "closed" })).collect::<Vec<_>>()).unwrap();
+    let other = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    let spec: QuerySpec = serde_json::from_value(json!({
+        "source":{"kind":"type","typeName":"Doc"},
+        "steps":[{"kind":"filter","expr":{"op":"eq","field":"status","value":"open"}},
+                 {"kind":"orderSlice","by":"field","field":"n","dir":"asc","limit":1}],
+        "terminal":{"kind":"ids"}
+    }))
+    .unwrap();
+    db.read_tracked_watch(1, |view| view.execute_query_spec(&spec, ExecBudgets::default())).unwrap();
+    let concurrent = |op| {
+        db.transact_scoped(Default::default(), || {
+            let result = db.execute_query_spec(&spec, ExecBudgets::default())?;
+            assert!(matches!(result.body,QueryAnswerBody::Ids{ids} if ids==["d0"]));
+            std::thread::scope(|scope| scope.spawn(|| other.execute_batch(&[op])).join().unwrap())?;
+            db.next_counter("upgrade")
+        })
+    };
+    assert_eq!(concurrent(row(99, "closed")).unwrap(), 1);
+    assert!(!db.tracked_watch_changed(1).unwrap());
+    assert_eq!(concurrent(row(-1, "open")).unwrap_err().code, ErrorCode::WriteConflict);
+    assert!(db.tracked_watch_changed(1).unwrap());
+}

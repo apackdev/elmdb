@@ -357,6 +357,8 @@ function isRealBinaryBuffer(value: unknown): boolean {
   return false;
 }
 
+type RowsTerminal = Extract<QueryTerminal, { kind: 'rows' }>;
+
 function copyBoundedArray<T>(values: readonly T[], label: string): T[] {
   if (!Array.isArray(values)) {
     throw new EarsError('INVALID_ARGUMENT', `${label} must be an array`);
@@ -1018,10 +1020,36 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     }
   }
 
-  #applyLocalFilters(rows: readonly Row[]): TResult[] {
-    const typed = rows as unknown as TResult[];
-    if (this.#localFilters.length === 0) return [...typed];
-    return typed.filter((row) => this.#localFilters.every((fn) => fn(row)));
+  // A local predicate can observe any field. Keep the full row in the native
+  // read (and its watch dependencies), then project only the matching rows.
+  #prepareRows(terminal: RowsTerminal): { terminal: RowsTerminal; project?: ReadonlySet<string> } {
+    if (this.#localFilters.length === 0 || terminal.fields === undefined) return { terminal };
+    const { fields, ...full } = terminal;
+    if (!Array.isArray(fields) || fields.length > MAX_INPUT_ARRAY_LEN) {
+      throw new EarsError('INVALID_ARGUMENT', 'Invalid projection field list');
+    }
+    const project = new Set(Object.keys(full.previewFields ?? {}));
+    for (const name of fields) {
+      if (typeof name !== 'string' || name.length === 0 || hasLoneSurrogate(name)) {
+        throw new EarsError('INVALID_ARGUMENT', 'Invalid projection field name');
+      }
+      project.add(name);
+    }
+    return { terminal: full, project };
+  }
+
+  #applyLocalFilters(rows: Row[], project?: ReadonlySet<string>): Row[] {
+    if (this.#localFilters.length === 0) return rows.slice();
+    const result: Row[] = [];
+    for (const row of rows) {
+      if (!this.#localFilters.every(fn => fn(row as TResult))) continue;
+      if (project === undefined) result.push(row);
+      else {
+        const fields = Object.fromEntries(Object.entries(row.fields).filter(([name]) => project.has(name)));
+        result.push({ ...row, fields });
+      }
+    }
+    return result;
   }
 
   #existingZeroLimit(): boolean {
@@ -1301,7 +1329,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     );
   }
 
-  #rowsTerminal(fields?: readonly string[], label = 'all()'): QueryTerminal {
+  #rowsTerminal(fields?: readonly string[], label = 'all()'): RowsTerminal {
     return {
       kind: 'rows',
       ...(fields !== undefined && { fields: copyBoundedArray(fields, `${label} fields`) }),
@@ -1415,7 +1443,14 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   explain(terminal?: QueryTerminal): QueryAnswer {
     const last = this.#steps[this.#steps.length - 1];
     const effectiveTerminal = terminal ?? (isGraphAnalyzeStep(last) ? undefined : this.#rowsTerminal(undefined, 'explain()'));
-    return this.#run(effectiveTerminal, true);
+    if (this.#localFilters.length === 0) return this.#run(effectiveTerminal, true);
+    if (effectiveTerminal?.kind !== 'rows') {
+      throw new EarsError('INVALID_ARGUMENT', 'filterLocal() requires a rows terminal for explain()');
+    }
+    const { terminal: full, project } = this.#prepareRows(effectiveTerminal);
+    const answer = this.#run(full, true);
+    if (answer.kind !== 'rows') throw new EarsError('INTERNAL', 'Expected rows from explain()');
+    return { ...answer, rows: this.#applyLocalFilters(answer.rows, project) };
   }
 
   all(): TResult[];
@@ -1424,12 +1459,12 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   ): ProjectedEntityRow<TResult, TKeys>[];
   all(fields?: readonly EntityFieldKey<TResult>[]): PartialProjectedEntityRow<TResult>[];
   all(fields?: readonly string[]): TResult[] | PartialProjectedEntityRow<TResult>[] {
-    const term = this.#rowsTerminal(fields, 'all()');
+    const { terminal: term, project } = this.#prepareRows(this.#rowsTerminal(fields, 'all()'));
     const ans = this.#run(term);
     if (ans.kind !== 'rows') {
       throw new EarsError('INTERNAL', `Expected 'rows' query answer, got '${ans.kind}'`);
     }
-    return this.#applyLocalFilters(ans.rows);
+    return this.#applyLocalFilters(ans.rows, project) as TResult[];
   }
 
   allAsync(): Promise<TResult[]>;
@@ -1438,12 +1473,12 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   ): Promise<ProjectedEntityRow<TResult, TKeys>[]>;
   allAsync(fields?: readonly EntityFieldKey<TResult>[]): Promise<PartialProjectedEntityRow<TResult>[]>;
   async allAsync(fields?: readonly string[]): Promise<TResult[] | PartialProjectedEntityRow<TResult>[]> {
-    const term = this.#rowsTerminal(fields, 'allAsync()');
+    const { terminal: term, project } = this.#prepareRows(this.#rowsTerminal(fields, 'allAsync()'));
     const ans = await this.#runAsync(term);
     if (ans.kind !== 'rows') {
       throw new EarsError('INTERNAL', `Expected 'rows' query answer, got '${ans.kind}'`);
     }
-    return this.#applyLocalFilters(ans.rows);
+    return this.#applyLocalFilters(ans.rows, project) as TResult[];
   }
 
   page(): QueryPage<TResult>;
@@ -1752,17 +1787,15 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   ): WatchHandle;
   watch(callback: (rows: never[]) => void, opts?: WatchRowsOptions): WatchHandle {
     const deliver = callback as unknown as (rows: TResult[]) => void;
-    const term = this.#rowsTerminal(opts?.fields, 'watch()');
+    const { terminal: term, project } = this.#prepareRows(this.#rowsTerminal(opts?.fields, 'watch()'));
     const spec = this.toSpec(term);
-    const localFilters = this.#localFilters;
-    const dedupPostFilter = localFilters.length > 0 && opts?.mode !== 'imperative';
+    const dedupPostFilter = this.#localFilters.length > 0 && opts?.mode !== 'imperative';
     let lastFilteredJson: string | undefined;
     const computeFiltered = (answer: QueryAnswer): TResult[] => {
       if (answer.kind !== 'rows') {
         throw new EarsError('INTERNAL', `Expected 'rows' watch answer, got '${answer.kind}'`);
       }
-      const typed = answer.rows as unknown as TResult[];
-      return localFilters.length === 0 ? [...typed] : typed.filter((r) => localFilters.every((fn) => fn(r)));
+      return this.#applyLocalFilters(answer.rows, project) as TResult[];
     };
     const serializeForDedup = (value: unknown): string => {
       if (value === null) return 'L';

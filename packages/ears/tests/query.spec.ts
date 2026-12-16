@@ -698,3 +698,29 @@ describe('@elmdb/ears algebraic QueryBuilder', () => {
     expect(warnings).toHaveLength(3);
   });
 });
+
+it('local predicates read complete rows before projection, explanation and watch deduplication', async () => {
+  const { database } = temps.open({ schema: querySchema });
+  const engine = createEarsEngine({ database });
+  engine.create('Doc', { title: 'Report', category: 'eng', score: 1, body: 'draft' }, 'd');
+  const q = engine.query.of('Doc').filterLocal(row => row.fields['score'] === 1);
+  const projected = [{ id: 'd', typeName: 'Doc', trashed: false, fields: { title: 'Report' } }];
+  expect(q.all(['title', 'note'])).toEqual(projected);
+  expect(await q.allAsync(['title'])).toEqual(projected);
+  expect(q.first(['title'])).toEqual(projected[0]);
+  expect(await q.firstAsync(['title'])).toEqual(projected[0]);
+  expect(q.explain({ kind: 'rows', fields: ['title'] })).toMatchObject({ rows: projected });
+  expect(() => q.explain({ kind: 'count' })).toThrow(/filterLocal/);
+
+  const seen: unknown[] = [];
+  q.watch(rows => seen.push(rows), { fields: ['title'], minGapMs: 0, adaptiveMultiplier: 0 });
+  engine.patch('d', { body: 'ready' });
+  engine.watches.flushSync();
+  expect(seen).toEqual([projected]);
+  engine.patch('d', { score: 2 });
+  engine.watches.flushSync();
+  expect(q.explain()).toMatchObject({ rows: [] });
+  engine.patch('d', { score: 1 });
+  engine.watches.flushSync();
+  expect(seen).toEqual([projected, [], projected]);
+});

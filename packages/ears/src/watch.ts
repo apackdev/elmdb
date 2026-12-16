@@ -235,7 +235,7 @@ export interface ClosureWatchBridge {
   readonly activeCount: () => number;
   readonly isSettled: () => boolean;
   readonly onMutation: () => void;
-  readonly onUnitFinished: (didWrite: boolean) => void;
+  readonly resumePending: () => void;
   readonly flushSync: () => number;
   readonly stopAll: (permanent?: boolean) => void;
   readonly ownsOuterUnit?: () => boolean;
@@ -333,10 +333,10 @@ export class WatchPump implements WatchController {
   readonly #group: WatchGroup;
   readonly #settledListeners = new Set<{ readonly run: () => void; readonly fail?: (err: EarsError) => void }>();
   #unsubscribeWake: (() => void) | undefined = undefined;
-  #armedDeadlineMs: number | null = null;
   #pumping = false;
   #rescheduleAfterPump = false;
   #stopped = false;
+  #stopGeneration = 0;
   #lastNowMs = 0;
 
   constructor(
@@ -361,7 +361,7 @@ export class WatchPump implements WatchController {
     this.#group = group;
     this.#clock = clock;
     this.#timer = new TimerSlot(clock, error => {
-      if (!this.#timer.armed) this.#armedDeadlineMs = null;
+      if (!this.#timer.armed) this.rejectSettlement(toEarsError(error));
       this.reportWatchError(error);
     });
     this.#onWatchError = onWatchError;
@@ -471,6 +471,7 @@ export class WatchPump implements WatchController {
     if (this.#stopped || this.#group.closed) {
       throw new EarsError('CLOSED', 'Cannot register a watch after the engine has stopped');
     }
+    const generation = this.#stopGeneration;
     const policy: WatchPolicyOptions = {};
     if (options?.mode !== undefined) policy.mode = options.mode;
     if (options?.minGapMs !== undefined) policy.minGapMs = options.minGapMs;
@@ -513,29 +514,23 @@ export class WatchPump implements WatchController {
         backoffMs: 0,
         backoffUntilMs: 0,
       };
+      // A clock, observer or wake subscription may stop the owner during
+      // registration. Never publish or deliver an abandoned registration.
       this.#entries.set(reg.watchId, entry);
-      this.#ensureWakeSubscribed();
+      if (this.#stopped || this.#group.closed || generation !== this.#stopGeneration) {
+        this.#unregister(entry.id);
+      } else {
+        this.#ensureWakeSubscribed();
+      }
 
-      if (immediate) {
+      const initial = immediate ? deliver : onSuppressImmediate;
+      if (entry.active && initial !== undefined) {
         try {
-          deliver(reg.answer);
+          initial(reg.answer);
         } catch (error) {
           try {
             this.#reportError(entry, toEarsError(error), false);
           } catch (handlerError) {
-            // Never leak the registered watch if the caller's error handler rethrows before we return WatchHandle.
-            this.#unregister(entry.id);
-            throw handlerError;
-          }
-        }
-      } else if (onSuppressImmediate !== undefined) {
-        try {
-          onSuppressImmediate(reg.answer);
-        } catch (error) {
-          try {
-            this.#reportError(entry, toEarsError(error), false);
-          } catch (handlerError) {
-            // Never leak the registered watch if seeding/error handler throws before we return WatchHandle.
             this.#unregister(entry.id);
             throw handlerError;
           }
@@ -608,7 +603,7 @@ export class WatchPump implements WatchController {
   }
 
   notifyUnitFinished(didWrite: boolean, aborted = false): void {
-    this.#closureBridge?.onUnitFinished(didWrite);
+    if (!didWrite) this.#closureBridge?.resumePending();
     if (didWrite) {
       this.notifyMutation();
     } else if (aborted) {
@@ -710,6 +705,7 @@ export class WatchPump implements WatchController {
       this.#group.waiting.add(this);
       if (!this.#pumping && !this.#isInWriteTxnNow()) {
         try {
+          this.#closureBridge?.resumePending();
           this.#scheduleNext(this.#nowMs());
         } catch {
           // Isolated; `#notifySettledIfReady` / error handler resolves or rejects waiters.
@@ -748,8 +744,9 @@ export class WatchPump implements WatchController {
   }
 
   stopAll(): void {
+    this.#stopGeneration++;
     this.#rescheduleAfterPump = false;
-    this.#clearTimer();
+    this.#timer.cancel();
     this.#teardownWakeSubscription();
     const watchIds = [...this.#entries.keys()];
     for (const watchId of watchIds) {
@@ -766,28 +763,20 @@ export class WatchPump implements WatchController {
       || this.#settledListeners.size === 0
       || (this.#closureBridge?.ownsOuterUnit?.() ?? false)
       || !this.#isInWriteTxnNow()
-      || this.#armedDeadlineMs !== null
+      || this.#timer.armed
     ) {
       return;
     }
-    try {
-      this.#armedDeadlineMs = this.#nowMs();
-      this.#timer.arm(0, () => {
-        this.#armedDeadlineMs = null;
-        if (this.#stopped) return;
-        if (!this.#pumping) {
-          this.#scheduleQueryWatches();
-          this.#notifySettledIfReady();
-        }
-      });
-    } catch {
-      this.#armedDeadlineMs = null;
-    }
+    this.#timer.arm(0, () => {
+      if (!this.#stopped && !this.#pumping) {
+        this.#scheduleQueryWatches();
+        this.#notifySettledIfReady();
+      }
+    });
   }
 
   markClosed(): void {
     this.#stopped = true;
-    this.#armedDeadlineMs = null;
     this.#timer.dispose();
     this.stopAll();
     if (!this.#pumping) this.#notifySettledIfReady();
@@ -795,6 +784,17 @@ export class WatchPump implements WatchController {
 
   checkSettlement(): void {
     if (!this.#pumping) this.#notifySettledIfReady();
+  }
+
+  // A failed scheduler must not strand promise waiters. Keep subscriptions
+  // registered for the next successful drain or explicit flush.
+  rejectSettlement(error: EarsError): void {
+    for (const listener of this.#settledListeners) {
+      if (listener.fail === undefined) continue;
+      this.#settledListeners.delete(listener);
+      listener.fail(error);
+    }
+    if (this.#settledListeners.size === 0) this.#group.waiting.delete(this);
   }
 
   #notifySettledIfReady(): void {
@@ -844,7 +844,7 @@ export class WatchPump implements WatchController {
       // Ignore if DB was already closed.
     }
     if (this.#entries.size === 0) {
-      this.#clearTimer();
+      this.#timer.cancel();
       if (!this.#hasAnyWatches()) {
         this.#teardownWakeSubscription();
       }
@@ -852,23 +852,8 @@ export class WatchPump implements WatchController {
     if (!this.#pumping) this.#group.notifySettlement();
   }
 
-  #clearTimer(): void {
-    this.#armedDeadlineMs = null;
-    this.#timer.cancel();
-  }
-
   #armTimer(nowMs: number, delayMs: number): void {
-    const safeDelay = Math.max(0, delayMs);
-    const targetDeadline = nowMs + safeDelay;
-    // Monotonic deadline guard: keep an already-armed timer whose deadline is at or earlier than
-    // `targetDeadline` instead of cancelling and resetting it. Without this, continuous writes on
-    // `setImmediate` repeatedly reset Node's clamped 1ms `setTimeout(0)` and starve live watches.
-    if (this.#timer.armed && this.#armedDeadlineMs !== null && this.#armedDeadlineMs <= targetDeadline) {
-      return;
-    }
-    this.#armedDeadlineMs = targetDeadline;
-    this.#timer.arm(safeDelay, () => {
-      this.#armedDeadlineMs = null;
+    this.#timer.arm(delayMs, () => {
       if (this.#stopped) return;
       let fireNow = this.#lastNowMs;
       try {
@@ -877,7 +862,7 @@ export class WatchPump implements WatchController {
         this.reportWatchError(clockErr);
       }
       this.#drain(fireNow, true);
-    });
+    }, nowMs);
   }
 
   #computeNextDelay(nowMs: number): number | undefined {
@@ -916,13 +901,13 @@ export class WatchPump implements WatchController {
 
   #scheduleNext(nowMs: number): void {
     if (this.#stopped || this.#entries.size === 0) {
-      this.#clearTimer();
+      this.#timer.cancel();
       this.#notifySettledIfReady();
       return;
     }
     const delayMs = this.#computeNextDelay(nowMs);
     if (delayMs === undefined) {
-      this.#clearTimer();
+      this.#timer.cancel();
       this.#notifySettledIfReady();
       return;
     }
@@ -931,7 +916,6 @@ export class WatchPump implements WatchController {
 
   #failStopHandle(error: EarsError, firstEntry?: WatchEntry): void {
     this.#stopped = true;
-    this.#armedDeadlineMs = null;
     this.#timer.dispose();
     this.#teardownWakeSubscription();
     this.#closureBridge?.stopAll(true);
@@ -1063,7 +1047,7 @@ export class WatchPump implements WatchController {
             fastEntry.backoffMs = 0;
             fastEntry.backoffUntilMs = 0;
             ran++;
-            if (drained.changed) {
+            if (fastEntry.active && drained.changed) {
               try {
                 fastEntry.deliver(drained.answer);
               } catch (callbackErr) {
@@ -1317,7 +1301,7 @@ export class WatchPump implements WatchController {
     }
 
     if (this.#stopped || this.#entries.size === 0) {
-      this.#clearTimer();
+      this.#timer.cancel();
       this.#group.notifySettlement();
       return ran;
     }
@@ -1341,12 +1325,12 @@ export class WatchPump implements WatchController {
       }
     }
     if (this.#stopped || this.#entries.size === 0) {
-      this.#clearTimer();
+      this.#timer.cancel();
       this.#group.notifySettlement();
       return ran;
     }
     if (candidates.length === 0) {
-      this.#clearTimer();
+      this.#timer.cancel();
     } else {
       this.#armTimer(tailNow, Math.min(...candidates));
     }

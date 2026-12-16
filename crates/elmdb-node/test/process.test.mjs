@@ -2,15 +2,20 @@
 // second binary is refused. A child process has an independent claim.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { copyFileSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
 
-const here = fileURLToPath(new URL('..', import.meta.url));
-const binary = join(here, readdirSync(here).find((file) => file.endsWith('.node')));
-const loader = join(here, 'index.js');
+const require = createRequire(import.meta.url);
+const loader = require.resolve('../index.js');
+const { Database } = require(loader);
+// Exercise the binary chosen by the platform loader, even with multiple local builds.
+const binary = Object.values(require.cache).find(
+  (entry) => entry.filename.endsWith('.node') && entry.exports.Database === Database,
+)?.filename;
+assert.ok(binary, 'the elmdb loader must select a native binding');
 
 const run = (source) => execFileSync(process.execPath, ['-e', source], { encoding: 'utf8', timeout: 15000 }).trim();
 

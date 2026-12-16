@@ -239,6 +239,7 @@ impl Database {
     pub fn reset_cursor(&self, name: &str) -> Result<bool> {
         let _eng = self.enter_op()?;
         self.forbid_inside_read_scope("resetCursor")?;
+        self.forbid_cross_db_write("resetCursor")?;
         self.require_writable()?;
         if self.has_active_txn() {
             let existed = self.with_active_ctx_mut(|ctx| {

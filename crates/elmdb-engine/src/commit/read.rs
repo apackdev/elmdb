@@ -1606,8 +1606,8 @@ pub fn read_raw_stored_row<R: KvRead>(
 }
 
 /// Reads an entity row for lossless `dump()`, strictly separating declared fields (`packed.fields`,
-/// both active and archived) from schemaless `additionalFields` (`packed.extra`, excluding any
-/// stale entry shadowed by an active declared field).
+/// both active and archived) from all schemaless `additionalFields`. A later rename can
+/// make a currently shadowed extra visible again. Precedence belongs to materialized reads.
 pub fn read_raw_dump_row<R: KvRead>(
     txn: &R,
     schema: &CompiledSchema,
@@ -1622,8 +1622,7 @@ pub fn read_raw_dump_row<R: KvRead>(
         .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "row references unknown TypeId"))?;
 
     let fields = merge_row_fields(tdef, packed.fields, BTreeMap::new(), Ok)?;
-    let extra: BTreeMap<String, CanonicalValue> =
-        packed.extra.into_iter().filter(|(k, _)| tdef.field_by_name(k).is_none()).collect();
+    let extra = packed.extra;
 
     let trashed = packed.header.is_trashed();
     let row = StoredRow {

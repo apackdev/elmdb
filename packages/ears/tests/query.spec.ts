@@ -698,3 +698,73 @@ describe('@elmdb/ears algebraic QueryBuilder', () => {
     expect(warnings).toHaveLength(3);
   });
 });
+
+it('local predicates read complete rows before projection, explanation and watch deduplication', async () => {
+  const { database } = temps.open({ schema: querySchema });
+  const engine = createEarsEngine({ database });
+  engine.create('Doc', { title: 'Report', category: 'eng', score: 1, body: 'draft' }, 'd');
+  const q = engine.query.of('Doc').filterLocal(row => row.fields['score'] === 1);
+  const projected = [{ id: 'd', typeName: 'Doc', trashed: false, fields: { title: 'Report' } }];
+  expect(q.all(['title', 'note'])).toEqual(projected);
+  expect(await q.allAsync(['title'])).toEqual(projected);
+  expect(q.first(['title'])).toEqual(projected[0]);
+  expect(await q.firstAsync(['title'])).toEqual(projected[0]);
+  expect(q.explain({ kind: 'rows', fields: ['title'] })).toMatchObject({ rows: projected });
+  expect(() => q.explain({ kind: 'count' })).toThrow(/filterLocal/);
+
+  const seen: unknown[] = [];
+  q.watch(rows => seen.push(rows), { fields: ['title'], minGapMs: 0, adaptiveMultiplier: 0 });
+  engine.patch('d', { body: 'ready' });
+  engine.watches.flushSync();
+  expect(seen).toEqual([projected]);
+  engine.patch('d', { score: 2 });
+  engine.watches.flushSync();
+  expect(q.explain()).toMatchObject({ rows: [] });
+  engine.patch('d', { score: 1 });
+  engine.watches.flushSync();
+  expect(seen).toEqual([projected, [], projected]);
+});
+
+it('snapshots an explicit local projection before a read observer can change it', () => {
+  const { database } = temps.open({ schema: querySchema });
+  const fields = ['typo'];
+  const engine = createEarsEngine({
+    database,
+    observer: {
+      start(op) {
+        if (op.kind === 'read') fields[0] = 'title';
+        return () => {};
+      },
+    },
+  });
+  const query = engine.query.of('Doc').filterLocal(() => true);
+  expect(() => query.explain({ kind: 'rows', fields })).toThrowError(expect.objectContaining({ code: 'UNKNOWN_FIELD' }));
+  expect(fields).toEqual(['title']);
+});
+
+it('projected local filters preserve field validation across empty results and schema changes', async () => {
+  const { database } = temps.open({
+    schema: { types: { Doc: { fields: { title: { type: 'string' }, score: { type: 'integer' } } } }, relations: {} },
+  });
+  const errors: string[] = [];
+  const engine = createEarsEngine({ database, onWatchError: e => errors.push(e.code) });
+  const query = engine.query.of('Doc').filterLocal(row => row.fields['score'] === 1);
+  const unknown = expect.objectContaining({ code: 'UNKNOWN_FIELD' });
+  expect(() => query.all(['typo'])).toThrowError(unknown);
+  expect(() => query.first(['typo'])).toThrowError(unknown);
+  await expect(query.allAsync(['typo'])).rejects.toThrowError(unknown);
+  expect(() => query.explain({ kind: 'rows', fields: ['typo'] })).toThrowError(unknown);
+  expect(() => query.watch(() => {}, { fields: ['typo'] })).toThrowError(unknown);
+  expect(engine.watches.activeCount).toBe(0);
+
+  engine.create('Doc', { title: 'Report', score: 1 }, 'd');
+  const seen: unknown[] = [];
+  const handle = query.watch(rows => seen.push(rows[0]?.fields), {
+    fields: ['title'], minGapMs: 0, adaptiveMultiplier: 0,
+  });
+  engine.admin.renameField('Doc', 'title', 'subject');
+  engine.watches.flushSync();
+  expect(seen).toEqual([{ title: 'Report' }]);
+  expect(errors).toEqual(['UNKNOWN_FIELD']);
+  expect(handle.active).toBe(false);
+});

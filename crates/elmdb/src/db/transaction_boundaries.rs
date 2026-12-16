@@ -368,3 +368,42 @@ fn unlink_hook_resolves_both_endpoints_before_removing_the_rows() {
         .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn cursor_reset_and_schema_opens_respect_the_transaction_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let db = open(dir.path(), &["A"]);
+    let sibling = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    let exiting = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    let different = open(other.path(), &["A"]);
+    let spec =
+        CursorAdvanceSpec { position: CursorPositionTarget::ReadsFrom, pass: CursorPassTarget::None, version: 7 };
+    db.transact_scoped(TransactOptions::default(), || db.advance_cursor("p", None, &spec)).unwrap();
+    let check = || {
+        assert_eq!(Database::check_schema_open().unwrap_err().code, ErrorCode::InvalidArgument);
+        assert_eq!(sibling.read_cursor("p").unwrap_err().code, ErrorCode::InvalidArgument);
+        assert!(different.read_cursor("p").unwrap().is_none());
+        assert_eq!(sibling.close().unwrap_err().code, ErrorCode::InvalidArgument);
+        for handle in [&sibling, &different] {
+            assert_eq!(handle.reset_cursor("p").unwrap_err().code, ErrorCode::InvalidArgument);
+        }
+    };
+    let result: crate::Result<()> = db.transact_scoped(TransactOptions::default(), || {
+        check();
+        db.next_counter("writer")?;
+        check();
+        exiting.close_at_exit(std::time::Duration::from_secs(1))?;
+        drop(Database::open(dir.path(), OpenOptions::default())?);
+        assert!(db.reset_cursor("p")?);
+        assert!(db.read_cursor("p")?.is_none());
+        Err(Error::new(ErrorCode::InvalidArgument, "abort"))
+    });
+    assert_eq!(result.unwrap_err().message, "abort");
+    // An attempted sync behind our own writer would have recorded a timeout,
+    // which close() would replay here even though close_at_exit() returned Ok.
+    exiting.close().unwrap();
+    assert_eq!(sibling.read_cursor("p").unwrap().unwrap().version, 7);
+    assert_eq!(db.get_counter("writer").unwrap(), 0);
+    Database::check_schema_open().unwrap();
+}

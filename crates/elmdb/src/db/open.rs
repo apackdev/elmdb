@@ -240,6 +240,9 @@ impl Database {
     }
 
     pub fn close_at_exit(&self, timeout: Duration) -> Result<()> {
+        // A sibling's writer cannot advance until this thread returns from Drop.
+        // Enqueue shutdown, leaving the actor to finish after the writer releases.
+        let timeout = if self.sibling_transaction_on_path() { Duration::ZERO } else { timeout };
         self.close_inner(Some(timeout), false)
     }
 

@@ -256,12 +256,6 @@ impl HardwoodKvStore {
         self.actor.shutdown(budget);
     }
 
-    /// Bounded durability sync safe during process exit (`atexit` / Windows `DLL_PROCESS_DETACH`).
-    ///
-    /// Uses the live owner actor thread when available; if the OS already terminated background
-    /// threads (e.g. Windows `ExitProcess` before running DLL `atexit` handlers), opens a direct
-    /// threadless `HardwoodStore` handle on the exiting thread and syncs the committed tip without
-    /// spawning any threads or waiting on dead threads.
     fn is_in_actor_read(&self) -> bool {
         try_with_actor_reads(|map| map.try_borrow().ok().is_some_and(|m| m.contains_key(&self.actor.lock_scope)))
             .unwrap_or(false)
@@ -288,22 +282,42 @@ impl HardwoodKvStore {
         Ok(())
     }
 
+    /// A live actor may be waiting on the caller's writer. A timeout must end
+    /// the wait, never start a second synchronous wait on the very same writer.
     pub fn sync_at_exit(&self, budget: Duration) -> Result<(), StorageError> {
         if self.actor.read_only {
             return Ok(());
         }
-        if !self.is_in_actor_read() && !self.is_in_actor_write() && self.actor.is_actor_alive() {
-            let (tx, rx) = oneshot();
-            if self.actor.cmd_queue.send(ActorCmd::SyncCommitted { reply: tx }).is_ok()
-                && let Ok(res) = rx.recv_timeout(budget)
-            {
-                return res;
-            }
+        if budget.is_zero() {
+            return Err(StorageError::Closed);
         }
+        let path = &self.actor.canonical_dir;
+        let test_no_sync = self.actor.test_no_sync;
+        let live = self.actor.is_actor_alive();
+        if !live && !*self.actor.shutdown_done.0.lock().unwrap_or_else(|e| e.into_inner()) {
+            // Only forced OS teardown can terminate the worker without running
+            // ActorExitGuard. Starting a thread during DLL_PROCESS_DETACH is unsafe.
+            return Self::sync_without_actor(path, test_no_sync);
+        }
+        let (tx, rx) = oneshot();
+        if !live || self.is_in_actor_read() || self.is_in_actor_write() {
+            // A normally stopped actor or one serving this thread cannot handle
+            // another command. The fallback can still wait behind a sibling's
+            // writer, so bound the caller's wait in both cases.
+            let path = path.clone();
+            std::thread::Builder::new().name("elmdb-exit-sync".into()).spawn(move || {
+                tx.send(Self::sync_without_actor(&path, test_no_sync));
+            })?;
+        } else {
+            self.actor.cmd_queue.send(ActorCmd::SyncCommitted { reply: tx }).map_err(|_| StorageError::Closed)?;
+        }
+        rx.recv_timeout(budget)?
+    }
+
+    fn sync_without_actor(path: &Path, test_no_sync: bool) -> Result<(), StorageError> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let store =
-                HardwoodStore::open_existing_with_test_no_sync(&self.actor.canonical_dir, self.actor.test_no_sync)
-                    .map_err(StorageError::from)?;
+                HardwoodStore::open_existing_with_test_no_sync(path, test_no_sync).map_err(StorageError::from)?;
             let res = store.committed().and_then(|seq| store.wait_durable_strict(seq)).map_err(StorageError::from);
             store.close();
             res
@@ -729,6 +743,7 @@ impl HardwoodKvStore {
                     }
                     Err(err) => return Err(HardwoodError::Io(err)),
                 }
+                let backup = crate::backup::BackupLease::open(&self.actor.canonical_dir)?;
                 let handle = if self.actor.read_only {
                     let ro = hardwood::ReadOnly::open(&self.actor.canonical_dir)?;
                     ThreadReaderHandle::ReadOnly(Box::new(ro))
@@ -747,7 +762,7 @@ impl HardwoodKvStore {
                     drop(handle);
                     return Err(HardwoodError::Closed);
                 }
-                ThreadReader { handle, closed: Arc::clone(&self.actor.closed), epoch_gen: cur_epoch }
+                ThreadReader { handle, backup, closed: Arc::clone(&self.actor.closed), epoch_gen: cur_epoch }
             }
         };
         Ok(ThreadReaderGuard {

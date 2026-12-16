@@ -307,18 +307,19 @@ impl Drop for ReadScopeGuard {
 }
 
 impl Database {
-    /// Enforces `docs/v3/api-decisions.md` §2 item 4: reads through a second `Database` handle
-    /// opened on the *same* path in the same process are refused while an active `transact()` is
-    /// open on this thread (while reads on *different* databases remain permitted).
-    #[inline]
-    pub(super) fn forbid_same_path_other_handle_read(&self, op_name: &str) -> Result<()> {
-        let same_path_active = try_with_active_txns(|m| {
+    pub(super) fn sibling_transaction_on_path(&self) -> bool {
+        try_with_active_txns(|m| {
             m.try_borrow().is_ok_and(|map| {
                 map.iter().any(|(&other_id, slot)| other_id != self.id && slot.canonical_dir == self.canonical_dir)
             })
         })
-        .unwrap_or(false);
-        if same_path_active {
+        .unwrap_or(false)
+    }
+
+    /// A second handle cannot read outside the active snapshot on this path.
+    #[inline]
+    pub(super) fn forbid_same_path_other_handle_read(&self, op_name: &str) -> Result<()> {
+        if self.sibling_transaction_on_path() {
             return Err(ElmdbError::new(
                 ErrorCode::InvalidArgument,
                 format!(

@@ -9,9 +9,13 @@ pub struct RankHealth {
 }
 
 /// Reads Push PageRank health telemetry inside an existing read transaction.
-/// When converged (`TAG_DIRTY` is empty), touches only `TAG_META` + 1 cursor seek (O(1)).
+/// Reports outstanding work. Queued residuals already within the global
+/// tolerance need no pushes. Use `l1_error_bound` for the exact error bound.
 pub fn rank_health_in_txn<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<RankHealth> {
-    let meta = load_meta(txn, db)?;
+    let (meta, budget) = load_rank_state(txn, db)?;
+    if budget.settled() {
+        return Ok(RankHealth { node_count: meta.node_count, dirty_count: 0, residual_l1: 0.0 });
+    }
     let mut dirty_count = 0u64;
     let mut residual_l1 = 0.0f64;
     let mut cur = txn.cursor(db)?;
@@ -137,9 +141,9 @@ pub fn check_rank<R: KvRead>(
         return Ok(mismatches);
     };
 
-    let (meta, meta_entries) = match txn.get(db, &[TAG_META])? {
+    let (meta, budget, meta_entries) = match txn.get(db, &[TAG_META])? {
         Some(raw) => match RankMeta::decode(&raw) {
-            Ok(m) => (m, 1u64),
+            Ok(m) => (m, RankBudget::decode(m, &raw), 1u64),
             Err(e) => {
                 mismatches.push(IndexMismatch {
                     index_id,
@@ -149,12 +153,13 @@ pub fn check_rank<R: KvRead>(
                 return Ok(mismatches);
             }
         },
-        None => (RankMeta::default(), 0u64),
+        None => (RankMeta::default(), RankBudget::new(RankMeta::default()), 0u64),
     };
     let alpha = meta.damping;
     let teleport = 1.0 - alpha;
 
     // 1. Collect actual nodes from TAG_NODES and compare with primary live entities.
+    let mut actual = RankBudget::new(meta);
     let mut nodes: BTreeMap<EntityKey, RankNode> = BTreeMap::new();
     {
         let mut cur = txn.cursor(db)?;
@@ -183,6 +188,7 @@ pub fn check_rank<R: KvRead>(
                     return Ok(mismatches);
                 }
             };
+            actual.replace(0.0, 0.0, node.x, node.r)?;
             nodes.insert(ek, node);
             step = cur.next()?;
         }
@@ -204,6 +210,10 @@ pub fn check_rank<R: KvRead>(
             mismatches.push(IndexMismatch { index_id, index_name: index_name.to_owned(), detail });
         }
     };
+
+    if !budget.matches(actual) {
+        push_mismatch(&mut mismatches, "rank L1 budget disagrees with stored nodes".into());
+    }
 
     // 2. Verify TAG_ORDER matches TAG_NODES 1-to-1.
     let mut order_count = 0usize;

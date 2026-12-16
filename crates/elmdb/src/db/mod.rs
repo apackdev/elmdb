@@ -67,7 +67,7 @@ pub use self::txn::{HostBeforeCommitFn, HostEdgeDelta, HostEntityDelta, HostHook
 
 type EngineHandle = Engine<HardwoodKvStore, SystemClock>;
 
-const BACKUP_MARKER: &str = ".elmdb-backup";
+use elmdb_hardwood::backup::BACKUP_MARKER;
 
 static NEXT_STAGING_NONCE: StdAtomicU64 = StdAtomicU64::new(1);
 static NEXT_DB_ID: StdAtomicU64 = StdAtomicU64::new(1);

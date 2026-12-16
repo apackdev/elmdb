@@ -264,6 +264,52 @@ pub(super) fn materialize_hits<R: KvRead>(
     Ok(out)
 }
 
+/// Visit one covering index run at a time. A truncated payload is only a
+/// prefix, so queue its primary keys in a fixed batch and finish the index
+/// scan before issuing nested reads on the same transaction.
+fn visit_aggregate_postings<R: KvRead>(
+    ctx: &mut ExecCtx<'_, R>,
+    db: SubDbHandle,
+    start: &[u8],
+    end: &[u8],
+    mut on_header: impl FnMut(&mut ExecCtx<'_, R>, &[u8], u64) -> Result<()>,
+    mut on_cut: impl FnMut(&mut ExecCtx<'_, R>, EntityKey) -> Result<()>,
+) -> Result<()> {
+    // No tie sorting here. Aggregation is independent of posting order.
+    let mut cursor = ValueIndexChunkCursor::new(start.to_vec(), end.to_vec(), false);
+    let mut header = Vec::new();
+    let mut copies = 0u64;
+    let mut keys = [EntityKey(0); BATCH_SIZE];
+    while !cursor.is_done() {
+        let mut len = 0;
+        cursor.visit_entries(ctx.txn, db, BATCH_SIZE, |key, payload, _| {
+            ctx.check_cancel()?;
+            if copies != 0 && payload == header.as_slice() {
+                copies += 1;
+            } else if value::payload_is_cut(payload, 1)? {
+                keys[len] = key;
+                len += 1;
+            } else {
+                if copies != 0 {
+                    on_header(ctx, &header, copies)?;
+                }
+                header.clear();
+                header.extend_from_slice(payload);
+                copies = 1;
+            }
+            Ok(())
+        })?;
+        for &key in &keys[..len] {
+            ctx.check_cancel()?;
+            on_cut(ctx, key)?;
+        }
+    }
+    if copies != 0 {
+        on_header(ctx, &header, copies)?;
+    }
+    Ok(())
+}
+
 pub(super) fn eval_terminal<R: KvRead>(
     ctx: &mut ExecCtx<'_, R>,
     input: &LogicalNode,
@@ -586,26 +632,37 @@ pub(super) fn eval_terminal<R: KvRead>(
                 ) -> Result<Option<CanonicalValue>> {
                     let (payload, _) = value::decode_main_entry_key(k)?;
                     if !value::payload_is_cut(payload, 1)? {
-                        return value::decode_compound_column(payload, 0, hint);
+                        let decoded = value::decode_compound_column(payload, 0, hint)?;
+                        ctx.charge_heap(decoded.as_ref().map_or(0, value_payload_bytes))?;
+                        return Ok(decoded);
                     }
                     let cut_start = value::main_key_prefix(payload);
                     let cut_end = value::next_main_prefix(&cut_start);
-                    let mut cut_eks = Vec::new();
-                    value::for_each_range_posting(ctx.txn, db, &cut_start, &cut_end, |_p, ek| {
-                        cut_eks.push(ek);
-                        Ok(())
-                    })?;
                     let target_ord = if want_max { Ordering::Greater } else { Ordering::Less };
                     let mut best: Option<CanonicalValue> = None;
-                    for ek in cut_eks {
-                        ctx.check_cancel()?;
-                        if let Some(Some(v)) = ctx.read_field(ek, field)?
-                            && !matches!(v, CanonicalValue::Null)
-                            && best.as_ref().is_none_or(|b| compare_values_total(&v, b) == target_ord)
-                        {
-                            best = Some(v);
-                        }
-                    }
+                    visit_aggregate_postings(
+                        ctx,
+                        db,
+                        &cut_start,
+                        &cut_end,
+                        |_, _, _| Ok(()),
+                        |ctx, ek| {
+                            if let Some(Some(v)) = ctx.read_field(ek, field)?
+                                && !matches!(v, CanonicalValue::Null)
+                            {
+                                // The current extremum and its challenger coexist.
+                                let bytes = value_payload_bytes(&v);
+                                ctx.charge_heap(bytes)?;
+                                if best.as_ref().is_none_or(|b| compare_values_total(&v, b) == target_ord) {
+                                    ctx.heap_used -= best.as_ref().map_or(0, value_payload_bytes);
+                                    best = Some(v);
+                                } else {
+                                    ctx.heap_used -= bytes;
+                                }
+                            }
+                            Ok(())
+                        },
+                    )?;
                     Ok(best)
                 }
 
@@ -641,14 +698,39 @@ pub(super) fn eval_terminal<R: KvRead>(
                     if let Some(Some(val)) = ctx.read_field(ek, *field)?
                         && !matches!(val, CanonicalValue::Null)
                     {
-                        if min_v.as_ref().is_none_or(|cur| compare_values_total(&val, cur) == Ordering::Less) {
-                            min_v = Some(val.clone());
-                        }
-                        if max_v.as_ref().is_none_or(|cur| compare_values_total(&val, cur) == Ordering::Greater) {
-                            max_v = Some(val);
+                        // A challenger is live alongside the retained extrema.
+                        // The first value serves both roles until a distinct
+                        // value appears. A two-value scan needs just two slots.
+                        ctx.charge_heap(value_payload_bytes(&val))?;
+                        let discarded = match (&min_v, &max_v) {
+                            (None, _) => min_v.replace(val),
+                            (Some(min), _) if compare_values_total(&val, min) == Ordering::Less => {
+                                let old = min_v.replace(val);
+                                if max_v.is_none() {
+                                    max_v = old;
+                                    None
+                                } else {
+                                    old
+                                }
+                            }
+                            (Some(min), max)
+                                if compare_values_total(&val, max.as_ref().unwrap_or(min)) == Ordering::Greater =>
+                            {
+                                max_v.replace(val)
+                            }
+                            _ => Some(val),
+                        };
+                        if let Some(old) = discarded {
+                            ctx.heap_used -= value_payload_bytes(&old);
                         }
                     }
                 }
+            }
+            if max_v.is_none()
+                && let Some(min) = &min_v
+            {
+                ctx.charge_heap(value_payload_bytes(min))?;
+                max_v = Some(min.clone());
             }
             ctx.explain.rows_returned = 1;
             Ok(QueryResult::MinMax { min: min_v, max: max_v })
@@ -676,59 +758,62 @@ pub(super) fn eval_terminal<R: KvRead>(
                     ctx.charge_heap(64)?;
                     counts.push((CanonicalValue::Null, null_n));
                 }
-                let cancel = ctx.budgets.cancel;
-                let mut heap_used = ctx.heap_used;
-                let max_heap = ctx.budgets.max_heap_bytes;
-                let mut cut_prefixes: Vec<Vec<u8>> = Vec::new();
-                value::for_each_range_header(ctx.txn, db, &non_null_start, value::RANGE_MAIN.1, |payload, n| {
-                    if let Some(flag) = cancel
-                        && flag.load(AtomicOrd::Relaxed)
-                    {
-                        return Err(ElmdbError::new(ErrorCode::Cancelled, "query cancelled"));
-                    }
-                    if value::payload_is_cut(payload, 1)? {
-                        cut_prefixes.push(payload.to_vec());
-                        return Ok(());
-                    }
-                    if let Some(val) = value::decode_compound_column(payload, 0, hint)? {
-                        heap_used = heap_used.saturating_add(48 + estimate_value_bytes(&val));
-                        if heap_used > max_heap {
-                            return Err(ElmdbError::new(
-                                ErrorCode::ResourceLimit,
-                                format!("query exceeded heap budget ({max_heap} B)"),
-                            ));
-                        }
-                        counts.push((val, n));
-                    }
-                    Ok(())
-                })?;
-                ctx.heap_used = heap_used;
-                if !cut_prefixes.is_empty() {
-                    let mut cut_map: FxHashMap<Vec<u8>, (CanonicalValue, u64)> = FxHashMap::default();
-                    let mut cut_eks: Vec<EntityKey> = Vec::new();
-                    for cp in cut_prefixes {
-                        let start_k = value::main_key_prefix(&cp);
-                        let end_k = value::next_main_prefix(&start_k);
-                        cut_eks.clear();
-                        value::for_each_range_posting(ctx.txn, db, &start_k, &end_k, |_p, ek| {
-                            cut_eks.push(ek);
-                            Ok(())
-                        })?;
-                        for &ek in &cut_eks {
-                            ctx.check_cancel()?;
-                            let key_val = ctx.read_field(ek, *field)?.flatten().unwrap_or(CanonicalValue::Null);
-                            let gkey = canonical_group_key(&key_val);
-                            if let Some((_, c)) = cut_map.get_mut(&gkey) {
-                                *c += 1;
-                            } else {
-                                ctx.charge_heap(48 + gkey.len() + estimate_value_bytes(&key_val))?;
-                                cut_map.insert(gkey, (key_val, 1));
-                            }
-                        }
-                    }
-                    counts.extend(cut_map.into_values());
+                // The only truncatable covering scalars are strings,
+                // bytes and dangling references. Move their payload into
+                // the group key instead of duplicating it for every match.
+                #[derive(Eq, PartialEq, Hash)]
+                enum CutScalar {
+                    String(String),
+                    Bytes(Vec<u8>),
+                    Ref(String),
                 }
-                counts.sort_by(|a, b| compare_values_total(&a.0, &b.0));
+                let mut truncated = FxHashMap::<CutScalar, u64>::default();
+                visit_aggregate_postings(
+                    ctx,
+                    db,
+                    &non_null_start,
+                    value::RANGE_MAIN.1,
+                    |ctx, payload, n| {
+                        if let Some(val) = value::decode_compound_column(payload, 0, hint)? {
+                            ctx.charge_heap(48 + estimate_value_bytes(&val))?;
+                            counts.push((val, n));
+                        }
+                        Ok(())
+                    },
+                    |ctx, ek| {
+                        let Some(Some(v)) = ctx.read_field(ek, *field)? else {
+                            return Err(ElmdbError::new(ErrorCode::Corrupted, "missing indexed field"));
+                        };
+                        let bytes = value_payload_bytes(&v);
+                        ctx.charge_heap(bytes)?;
+                        let key = match v {
+                            CanonicalValue::String(s) => CutScalar::String(s),
+                            CanonicalValue::Bytes(b) => CutScalar::Bytes(b),
+                            CanonicalValue::DanglingRef(s) => CutScalar::Ref(s),
+                            _ => return Err(ElmdbError::new(ErrorCode::Corrupted, "invalid truncated index value")),
+                        };
+                        if let Some(n) = truncated.get_mut(&key) {
+                            *n += 1;
+                            ctx.heap_used -= bytes;
+                        } else {
+                            // Account for both the map entry and result slot.
+                            ctx.charge_heap(48 + size_of::<(CanonicalValue, u64)>())?;
+                            truncated.insert(key, 1);
+                        }
+                        Ok(())
+                    },
+                )?;
+                let scratch = truncated.len() * 48;
+                counts.extend(truncated.into_iter().map(|(key, n)| {
+                    let value = match key {
+                        CutScalar::String(s) => CanonicalValue::String(s),
+                        CutScalar::Bytes(b) => CanonicalValue::Bytes(b),
+                        CutScalar::Ref(s) => CanonicalValue::DanglingRef(s),
+                    };
+                    (value, n)
+                }));
+                ctx.heap_used -= scratch;
+                counts.sort_unstable_by(|a, b| compare_values_total(&a.0, &b.0));
                 ctx.explain.pushed_filters.push("CoveringGroupBy".to_string());
                 ctx.explain.rows_returned = counts.len() as u64;
                 return Ok(QueryResult::GroupCounts(counts));

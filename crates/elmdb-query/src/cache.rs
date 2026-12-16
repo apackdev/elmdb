@@ -290,7 +290,9 @@ fn shape_node(node: &LogicalNode) -> NodeShape {
             SourceSpec::AllEntities { include_trashed } => {
                 SourceShape::AllEntities { include_trashed: *include_trashed }
             }
-            SourceSpec::LiteralKeys(ks) => SourceShape::LiteralKeys(bucket_len(ks.len())),
+            SourceSpec::LiteralKeys(ks) | SourceSpec::ResolvedIds { keys: ks, .. } => {
+                SourceShape::LiteralKeys(bucket_len(ks.len()))
+            }
         }),
         LogicalNode::Filter { input, expr } => {
             NodeShape::Filter { input: Box::new(shape_node(input)), expr: shape_filter(expr) }

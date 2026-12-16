@@ -3703,7 +3703,13 @@ fn phase2_fast_path_telemetry_and_mutant_boundaries() {
             lo = mid + 1;
         }
     }
-    assert_eq!(lo, 44_118, "exact CoveringGroupBy heap peak must equal 44,118 B (kills arithmetic mutants)");
+    // One ordinary header is still pending when the last batch of cut keys
+    // is decoded. Retain one long string as its own map key, then account
+    // for both the decoded wire bytes and the next owned string at peak.
+    let ordinary = (48 + 24 + "alpha".len()) + 518 * (48 + 24 + "item-0001".len());
+    let retained = 460 + 48 + size_of::<(CanonicalValue, u64)>();
+    let decode_peak = (1 + 4 + 460) + 460;
+    assert_eq!(lo, ordinary + retained + decode_peak, "exact CoveringGroupBy heap peak");
     assert!(qe.execute(&engine, &gb_fs, ExecBudgets { max_heap_bytes: lo, ..ExecBudgets::default() }).is_ok());
     assert!(qe.execute(&engine, &gb_fs, ExecBudgets { max_heap_bytes: lo - 1, ..ExecBudgets::default() }).is_err());
     engine

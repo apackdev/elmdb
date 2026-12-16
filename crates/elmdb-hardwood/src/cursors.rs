@@ -274,7 +274,24 @@ pub fn advance_cursor_tx(
     expected: Option<&StoredCursorValue>,
     spec: &CursorAdvanceSpec,
 ) -> Result<StoredCursorValue, HardwoodError> {
+    advance_cursor_in_unit(tx, name, expected, spec, &mut 0)
+}
+
+/// The actor owns this high-water mark outside every savepoint. Rolling back a
+/// savepoint restores the envelope and persisted counter, but cannot reissue a token.
+pub(crate) fn advance_cursor_in_unit(
+    tx: &mut Tx<'_>,
+    name: &str,
+    expected: Option<&StoredCursorValue>,
+    spec: &CursorAdvanceSpec,
+    issued: &mut u64,
+) -> Result<StoredCursorValue, HardwoodError> {
     validate_cursor_name(name)?;
+    if let CursorPositionTarget::Concrete(p) = &spec.position
+        && let Some(key) = &p.key
+    {
+        crate::feed::parse_continuation_key(key)?;
+    }
     let reads_from = tx.reads_from()?;
     let this_commit = crate::store::tx_commit_seq(tx)?;
 
@@ -322,7 +339,8 @@ pub fn advance_cursor_tx(
     }
 
     tx.advance(name.as_bytes(), native_after, pin_seq)?;
-    let next_rev = next_cursor_rev_tx(tx, rev_floor)?;
+    let next_rev = next_cursor_rev_tx(tx, rev_floor.max(*issued))?;
+    *issued = next_rev;
 
     let env = CursorEnvelope {
         rev: next_rev,

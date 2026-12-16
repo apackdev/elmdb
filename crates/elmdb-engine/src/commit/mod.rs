@@ -44,14 +44,14 @@ use self::open::*;
 use self::ops::*;
 use self::read::*;
 pub use self::read::{
-    count_type_keys, get_counter_in_txn, hydrate_planned_blobs_in_txn, list_counters_in_txn, lookup_ext_id_in_txn,
-    max_type_key, next_counter_bounded_in_txn, next_counter_in_txn, read_commit_seq, read_maint_seq, read_packed_field,
-    read_packed_row, read_packed_row_projected, read_raw_dump_row, read_raw_stored_row,
-    read_relations_in_filtered_in_txn, read_relations_in_in_txn, read_relations_out_filtered_in_txn,
-    read_relations_out_in_txn, read_row_header, read_schema_epoch, read_single_field, read_stored_row, scan_adj_in_raw,
-    scan_adj_out_raw, scan_all_type_keys_directed, scan_edges_by_kind, scan_live_type_keys_by_offset,
-    scan_live_type_keys_directed, scan_live_type_keys_in_range, scan_type_keys, scan_type_keys_in_range,
-    set_counter_in_txn, visit_adj_in_with_cursor, visit_adj_out_with_cursor,
+    count_type_keys, get_counter_in_txn, has_incoming_edges, hydrate_planned_blobs_in_txn, list_counters_in_txn,
+    lookup_ext_id_in_txn, max_type_key, next_counter_bounded_in_txn, next_counter_in_txn, read_commit_seq,
+    read_maint_seq, read_packed_field, read_packed_row, read_packed_row_projected, read_raw_dump_row,
+    read_raw_stored_row, read_relations_in_filtered_in_txn, read_relations_in_in_txn,
+    read_relations_out_filtered_in_txn, read_relations_out_in_txn, read_row_header, read_schema_epoch,
+    read_single_field, read_stored_row, scan_adj_in_raw, scan_adj_out_raw, scan_all_type_keys_directed,
+    scan_edges_by_kind, scan_live_type_keys_by_offset, scan_live_type_keys_directed, scan_live_type_keys_in_range,
+    scan_type_keys, scan_type_keys_in_range, set_counter_in_txn, visit_adj_in_with_cursor, visit_adj_out_with_cursor,
 };
 use self::refs::*;
 use self::restore::*;
@@ -275,9 +275,93 @@ pub struct BeforeCommitHook<S: KvStore, C: Clock> {
     pub callback: BeforeCommitFn<S, C>,
 }
 
+/// A hook follows IDs within a catalog (including renames) and names across
+/// replacements. A temporarily absent name must never match a reused ID.
+pub struct HookFilter {
+    bound: TypeMask,
+    missing: Vec<String>,
+}
+
+impl HookFilter {
+    pub fn new(bound: TypeMask) -> Self {
+        Self { bound, missing: Vec::new() }
+    }
+
+    pub fn requires_catalog(&self) -> bool {
+        !self.bound.is_all() && (!self.bound.is_empty() || !self.missing.is_empty())
+    }
+
+    pub fn rebind(&mut self, previous: &CompiledSchema, next: &CompiledSchema) {
+        if self.bound.is_all() {
+            return;
+        }
+        let prior_epoch = previous.hook_catalog.as_ref().map_or(0, |catalog| catalog.epoch);
+        let next_epoch = next.hook_catalog.as_ref().map_or(0, |catalog| catalog.epoch);
+        if previous.dataset_id == next.dataset_id && prior_epoch == next_epoch {
+            // Clear changes the data generation but preserves the catalog. An
+            // incidental read must never be needed to observe a sibling rename.
+            self.resolve(next);
+            return;
+        }
+        if let Some(catalog) = &next.hook_catalog {
+            if catalog.previous_epoch != prior_epoch {
+                // More than one unseen catalog. Never guess which ID or name
+                // a skipped restore could have assigned to a different type.
+                self.bound = TypeMask::empty();
+                self.missing.clear();
+                return;
+            }
+            for name in &mut self.missing {
+                if let Some(id) = catalog.previous_owners.get(name)
+                    && let Some(renamed) = catalog.previous_names.get(id)
+                {
+                    name.clone_from(renamed);
+                }
+            }
+            for (&id, name) in &catalog.previous_names {
+                if self.bound.contains(TypeId(id)) {
+                    self.missing.push(name.clone());
+                }
+            }
+        } else {
+            // Direct engine-to-engine transfer has no physical replacement.
+            for ty in &previous.types {
+                if self.bound.contains(ty.id) {
+                    self.missing.push(ty.name.clone());
+                }
+            }
+        }
+        self.bound = TypeMask::empty();
+        self.resolve(next);
+    }
+
+    /// Resolve deferred names against the caller's pinned catalog. In the
+    /// common case this is just a mask intersection with no catalog lookup.
+    pub fn resolve(&mut self, schema: &CompiledSchema) -> &TypeMask {
+        self.missing.retain(|name| {
+            let current = || schema.type_by_name(name).map(|ty| ty.id.0);
+            let owner = match &schema.hook_catalog {
+                Some(catalog) => match catalog.owners.get(name) {
+                    Some(owner) => owner.or_else(current),
+                    None => return false, // No continuity information. Require a new subscription.
+                },
+                None => current(),
+            };
+            if let Some(id) = owner {
+                self.bound.insert(TypeId(id));
+                false
+            } else {
+                true
+            }
+        });
+        &self.bound
+    }
+}
+
 struct RegisteredHook<S: KvStore, C: Clock> {
     id: u64,
-    hook: BeforeCommitHook<S, C>,
+    filter: HookFilter,
+    callback: BeforeCommitFn<S, C>,
 }
 
 /// Write transaction paired with `Engine`'s L2 `WriterLock` guard.
@@ -452,15 +536,11 @@ pub struct TxnCtx<'a, S: KvStore, C: Clock> {
     /// Deltas produced in the current round (delivered to `beforeCommit` hooks on the next round).
     round_deltas: DeltaBatch,
     /// Snapshot of deltas visible to the currently executing `beforeCommit` hook round.
-    active_hook_deltas: Option<DeltaBatch>,
-    /// Types touched in the current round (triggers `beforeCommit` cascade).
-    round_touched_types: TypeMask,
+    active_hook_deltas: Option<Arc<DeltaBatch>>,
     /// Pending un-flushed deltas (flushed to `ProjectionSink` after every statement / batch).
     pending_deltas: DeltaBatch,
-    /// O(1) savepoint watermark stack referencing `delta_undo`.
+    /// One first-image journal per open native savepoint.
     saved_marks: Vec<SavepointMark>,
-    /// Append-only delta undo log populated only while at least one savepoint is active.
-    delta_undo: Vec<DeltaUndo>,
     /// True once any `beforeCommit` hook callback has actually been invoked in this attempt.
     hooks_invoked: bool,
 }

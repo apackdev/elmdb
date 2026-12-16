@@ -229,8 +229,10 @@ pub(super) fn eval_shortest_path_bidir<R: KvRead>(
 
     let mut hidden: FxHashSet<EntityKey> = FxHashSet::default();
     let mut fwd_dist: FxHashMap<EntityKey, u32> = FxHashMap::default();
-    let mut fwd_preds: FxHashMap<EntityKey, Vec<EntityKey>> = FxHashMap::default();
-    let mut seed_order: Vec<EntityKey> = Vec::new();
+    // FIFO discovery from ordered seeds and sorted neighbors ranks each
+    // level by its lexicographically least prefix. One parent per vertex suffices.
+    let mut fwd_parent = FxHashMap::default();
+    let mut rank = FxHashMap::default();
     let mut fwd_frontier: Vec<EntityKey> = Vec::new();
     for s in seeds {
         ctx.check_cancel()?;
@@ -259,7 +261,7 @@ pub(super) fn eval_shortest_path_bidir<R: KvRead>(
         }
         fwd_dist.insert(s, 0);
         ctx.charge_heap(32)?;
-        seed_order.push(s);
+        rank.insert(s, fwd_frontier.len());
         fwd_frontier.push(s);
     }
     if fwd_frontier.is_empty() {
@@ -267,7 +269,7 @@ pub(super) fn eval_shortest_path_bidir<R: KvRead>(
     }
 
     let mut bwd_dist: FxHashMap<EntityKey, u32> = FxHashMap::default();
-    let mut bwd_succs: FxHashMap<EntityKey, Vec<EntityKey>> = FxHashMap::default();
+    let mut bwd_succ: FxHashMap<EntityKey, EntityKey> = FxHashMap::default();
     bwd_dist.insert(target, 0);
     ctx.charge_heap(32)?;
     let mut bwd_frontier: Vec<EntityKey> = vec![target];
@@ -280,7 +282,9 @@ pub(super) fn eval_shortest_path_bidir<R: KvRead>(
         // Frontier-size balancing heuristic; expanding either frontier one full level at a time returns the identical shortest path.
         let expand_fwd = fwd_frontier.len() <= bwd_frontier.len();
         let mut next_frontier = Vec::new();
-        let mut meeting_edges: Vec<(EntityKey, EntityKey)> = Vec::new();
+        // Equal-length paths compare first by prefix rank, then by
+        // the first vertex of their suffix. Its remaining suffix is unique.
+        let mut meeting = None;
 
         if expand_fwd {
             let next_d = d_fwd + 1;
@@ -291,13 +295,10 @@ pub(super) fn eval_shortest_path_bidir<R: KvRead>(
                 ctx.heap_used = ctx.heap_used.saturating_sub(nexts_charged);
                 for v in nexts {
                     if bwd_dist.get(&v) == Some(&d_bwd) {
-                        ctx.charge_heap(16)?;
-                        meeting_edges.push((u, v));
-                        continue;
-                    }
-                    if fwd_dist.get(&v) == Some(&next_d) {
-                        ctx.charge_heap(8)?;
-                        fwd_preds.entry(v).or_default().push(u);
+                        let candidate = (rank[&u], v, u);
+                        if meeting.is_none_or(|best| candidate < best) {
+                            meeting = Some(candidate);
+                        }
                         continue;
                     }
                     if fwd_dist.contains_key(&v) || hidden.contains(&v) {
@@ -316,8 +317,9 @@ pub(super) fn eval_shortest_path_bidir<R: KvRead>(
                         continue;
                     }
                     fwd_dist.insert(v, next_d);
-                    fwd_preds.insert(v, vec![u]);
-                    ctx.charge_heap(40)?;
+                    fwd_parent.insert(v, u);
+                    rank.insert(v, next_frontier.len());
+                    ctx.charge_heap(64)?;
                     next_frontier.push(v);
                 }
             }
@@ -333,13 +335,15 @@ pub(super) fn eval_shortest_path_bidir<R: KvRead>(
                 for v in nexts {
                     if fwd_dist.get(&v) == Some(&d_fwd) {
                         // In forward graph direction, edge is `v -> u`.
-                        ctx.charge_heap(16)?;
-                        meeting_edges.push((v, u));
+                        let candidate = (rank[&v], u, v);
+                        if meeting.is_none_or(|best| candidate < best) {
+                            meeting = Some(candidate);
+                        }
                         continue;
                     }
                     if bwd_dist.get(&v) == Some(&next_d) {
-                        ctx.charge_heap(8)?;
-                        bwd_succs.entry(v).or_default().push(u);
+                        // Reverse discovery order need not sort the forward suffix.
+                        bwd_succ.entry(v).and_modify(|next| *next = (*next).min(u));
                         continue;
                     }
                     if bwd_dist.contains_key(&v) || hidden.contains(&v) {
@@ -358,7 +362,7 @@ pub(super) fn eval_shortest_path_bidir<R: KvRead>(
                         continue;
                     }
                     bwd_dist.insert(v, next_d);
-                    bwd_succs.insert(v, vec![u]);
+                    bwd_succ.insert(v, u);
                     ctx.charge_heap(40)?;
                     next_frontier.push(v);
                 }
@@ -367,83 +371,20 @@ pub(super) fn eval_shortest_path_bidir<R: KvRead>(
             bwd_frontier = next_frontier;
         }
 
-        if !meeting_edges.is_empty() {
-            // Reconstruct the exact shortest-path DAG (`sp_adj`) from ALL meeting edges so we
-            // select the unique path minimizing `(seed_input_rank, v_1, v_2, ..., target)` —
-            // 100% identical to single-direction FIFO forward BFS!
-            let mut sp_adj: FxHashMap<EntityKey, Vec<EntityKey>> = FxHashMap::default();
-            let mut back_seen: FxHashSet<EntityKey> = FxHashSet::default();
-            let mut back_q: VecDeque<EntityKey> = VecDeque::new();
-            let mut fwd_seen: FxHashSet<EntityKey> = FxHashSet::default();
-            let mut fwd_q: VecDeque<EntityKey> = VecDeque::new();
-
-            let mut recon_charged = meeting_edges.len().saturating_mul(16);
-            for (u, v) in meeting_edges {
+        if let Some((_, mut right, mut left)) = meeting {
+            let mut path = vec![left];
+            while let Some(&p) = fwd_parent.get(&left) {
                 ctx.check_cancel()?;
-                let edge_b = if sp_adj.contains_key(&u) { 8 } else { 40 };
-                ctx.charge_heap(edge_b)?;
-                recon_charged = recon_charged.saturating_add(edge_b);
-                sp_adj.entry(u).or_default().push(v);
-                if back_seen.insert(u) {
-                    ctx.charge_heap(24)?;
-                    recon_charged = recon_charged.saturating_add(24);
-                    back_q.push_back(u);
-                }
-                if fwd_seen.insert(v) {
-                    ctx.charge_heap(24)?;
-                    recon_charged = recon_charged.saturating_add(24);
-                    fwd_q.push_back(v);
-                }
+                path.push(p);
+                left = p;
             }
-            while let Some(x) = back_q.pop_front() {
+            path.reverse();
+            path.push(right);
+            while let Some(&next) = bwd_succ.get(&right) {
                 ctx.check_cancel()?;
-                if let Some(preds) = fwd_preds.get(&x) {
-                    for &p in preds {
-                        let edge_b = if sp_adj.contains_key(&p) { 8 } else { 40 };
-                        ctx.charge_heap(edge_b)?;
-                        recon_charged = recon_charged.saturating_add(edge_b);
-                        sp_adj.entry(p).or_default().push(x);
-                        if back_seen.insert(p) {
-                            ctx.charge_heap(24)?;
-                            recon_charged = recon_charged.saturating_add(24);
-                            back_q.push_back(p);
-                        }
-                    }
-                }
-            }
-            while let Some(x) = fwd_q.pop_front() {
-                ctx.check_cancel()?;
-                if let Some(succs) = bwd_succs.get(&x) {
-                    for &s in succs {
-                        let edge_b = if sp_adj.contains_key(&x) { 8 } else { 40 };
-                        ctx.charge_heap(edge_b)?;
-                        recon_charged = recon_charged.saturating_add(edge_b);
-                        sp_adj.entry(x).or_default().push(s);
-                        if fwd_seen.insert(s) {
-                            ctx.charge_heap(24)?;
-                            recon_charged = recon_charged.saturating_add(24);
-                            fwd_q.push_back(s);
-                        }
-                    }
-                }
-            }
-
-            let start = seed_order
-                .iter()
-                .copied()
-                .find(|s| sp_adj.contains_key(s))
-                .expect("at least one seed lies on a shortest path");
-            let mut path = vec![start];
-            let mut cur = start;
-            while cur != target {
-                let next = *sp_adj.get(&cur).and_then(|ns| ns.iter().min()).expect("shortest-path DAG reaches target");
                 path.push(next);
-                cur = next;
+                right = next;
             }
-            drop(sp_adj);
-            drop(back_seen);
-            drop(fwd_seen);
-            ctx.heap_used = ctx.heap_used.saturating_sub(recon_charged);
             let out: Vec<(EntityKey, f64)> = path.into_iter().enumerate().map(|(i, k)| (k, i as f64)).collect();
             return Ok(StreamOp::from_vec(out));
         }

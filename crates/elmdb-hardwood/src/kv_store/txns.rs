@@ -251,6 +251,9 @@ impl KvRead for HardwoodDirectReadTxn<'_> {
         }
     }
 
+    fn tracks_reads(&self) -> bool {
+        matches!(self, Self::Snap(s, _) if s.tracks_reads())
+    }
     fn is_read_only(&self) -> bool {
         true
     }

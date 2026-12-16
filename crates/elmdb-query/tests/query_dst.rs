@@ -953,8 +953,7 @@ fn terminals_count_pushdown_shewchuk_sum_icu_order_and_cursor_pagination() {
     assert_eq!(fp_out.explain.rows_scanned, 8);
     assert!(fp_rows.iter().all(|r| r.fields.len() == 1 && r.fields.contains_key(&ids.tag)));
 
-    // Indexed + projected path bypasses `row_cache` (direct `read_packed_row_projected`) and must
-    // still increment `explain.rows_scanned` once per materialized row (kills `+= 1` -> `*= 1`).
+    // The indexed projection must count each materialized row in `explain.rows_scanned`.
     let idx_proj = LogicalPlan::new(LogicalNode::Terminal {
         input: Box::new(LogicalNode::Filter {
             input: Box::new(src()),
@@ -4523,18 +4522,18 @@ fn phase2_round2_mutant_kill_coverage() {
         }),
         terminal: TerminalSpec::Ids,
     });
-    // Exact heap peak for deduplicated `[k4_trashed, k0]` -> `k2` including shortest-path DAG
-    // reconstruction (`248 B` frontier + `168 B` meeting/DAG peak = `416 B`):
-    // if `||` becomes `&&`, duplicate seeds add +48 B (464 B > 416 B) and fail ResourceLimit!
+    // Deduplicated seed buffers (128 B), hidden seed (16 B), two frontier roots
+    // (64 B), one ranked parent (64 B), and three output pairs (48 B).
+    // Charging either duplicate seed must cross the 320 B boundary.
     let sp_res = qe
-        .execute(&engine, &sp_dup, ExecBudgets { max_traversal_visited: 4, max_heap_bytes: 416, ..Default::default() })
+        .execute(&engine, &sp_dup, ExecBudgets { max_traversal_visited: 4, max_heap_bytes: 320, ..Default::default() })
         .unwrap();
     assert_eq!(sp_res.result, QueryResult::Ids(vec![k0, k1, k2]));
     assert_eq!(
         qe.execute(
             &engine,
             &sp_dup,
-            ExecBudgets { max_traversal_visited: 4, max_heap_bytes: 415, ..Default::default() }
+            ExecBudgets { max_traversal_visited: 4, max_heap_bytes: 319, ..Default::default() }
         )
         .unwrap_err()
         .code,

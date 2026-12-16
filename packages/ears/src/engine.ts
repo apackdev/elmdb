@@ -28,6 +28,7 @@ import { createQueryRoot, type EntityRow, type QueryRoot } from './query.ts';
 import { TimerSlot } from './timer.ts';
 import {
   createSystemClock,
+  WatchGroup,
   WatchPump,
   type AfterClock,
   type CrossProcessWakeSource,
@@ -89,7 +90,10 @@ export interface CreateEarsEngineOptions {
 export interface ClosureWatchHandle {
   /** Stops this watch immediately and cancels any scheduled rerun timer. */
   stop(): void;
-  /** Resolves once this watch has run against the latest committed state (pass `{ soon: true }` to preempt debounce). */
+  /**
+   * Waits for delivery or proof that the read is unchanged through the commit observed at the call.
+   * A failed read rejects the barrier. Stopping or closing releases it. Pass `{ soon: true }` to run sooner.
+   */
   caughtUp(options?: { readonly soon?: boolean }): Promise<void>;
   [Symbol.dispose](): void;
 }
@@ -286,6 +290,85 @@ function hasPendingIndexMaintenance(statuses: readonly IndexStatus[]): boolean {
   return false;
 }
 
+// Multiple engines may share one native database. Keep the savepoint stack
+// and watch ID allocator with that database, while tokens stay wrapper-owned.
+const databaseState = Symbol.for('@elmdb/ears/databaseState/v3');
+interface DatabaseState {
+  nextWatchId: number;
+  readonly cursors: CursorUnitTracker;
+  readonly watches: WatchGroup;
+  tracksTransactions: boolean;
+  owner?: WatchPump | undefined;
+}
+
+function stateFor(database: object & { [databaseState]?: DatabaseState }): DatabaseState {
+  const existing = database[databaseState];
+  if (existing !== undefined) return existing;
+  const state: DatabaseState = {
+    nextWatchId: 1,
+    cursors: new CursorUnitTracker(),
+    watches: new WatchGroup(),
+    tracksTransactions: false,
+  };
+  if (!Object.isExtensible(database)) {
+    throw new EarsError('INVALID_ARGUMENT', 'attach an engine before sealing the database handle');
+  }
+  Object.defineProperty(database, databaseState, { value: state });
+  return state;
+}
+
+// Options can contain getters that invoke the database. Read each option
+// exactly once, while those accesses still belong to the caller's scope.
+function normalizeTransactOptions(opts?: TransactOptions | null): TransactOptions | undefined {
+  if (opts == null) return undefined;
+  const { runBeforeCommit, readOnly, holds } = opts;
+  const normalized: TransactOptions = {};
+  if (runBeforeCommit !== undefined) normalized.runBeforeCommit = runBeforeCommit;
+  if (readOnly !== undefined) normalized.readOnly = readOnly;
+  if (holds !== undefined) normalized.holds = holds;
+  return normalized;
+}
+
+/**
+ * Observe committed native writes once per handle. A nested savepoint has
+ * no commit sequence and must leave notification to the enclosing unit.
+ */
+export function prepareNativeDatabase(db: EarsDatabase): EarsDatabase {
+  const state = stateFor(db);
+  if (state.tracksTransactions) return db;
+  const { transact, transactWithReceipt, executeWireBatch, close } = db;
+  db.transactWithReceipt = (fn, opts) => {
+    const receipt = transactWithReceipt.call(db, fn, opts);
+    // A wrapper-owned outer unit notifies after unwinding its local txnDepth.
+    if (!state.owner && receipt.seq !== null) state.watches.notifyMutation();
+    return receipt;
+  };
+  db.transact = (fn, opts) => {
+    const normalized = normalizeTransactOptions(opts);
+    // A read receipt would subscribe an enclosing tracked read to the global head.
+    return normalized?.readOnly === true
+      ? transact.call(db, fn, normalized)
+      : db.transactWithReceipt(fn, normalized).value;
+  };
+  db.executeWireBatch = payload => {
+    const result = executeWireBatch.call(db, payload);
+    if (result.commitSeq !== null) state.watches.notifyMutation();
+    return result;
+  };
+  db.close = () => {
+    try {
+      close.call(db);
+    } catch (error) {
+      const { code } = toEarsError(error);
+      if (code !== 'INVALID_ARGUMENT' && code !== 'READ_ONLY') state.watches.close();
+      throw error;
+    }
+    state.watches.close();
+  };
+  state.tracksTransactions = true;
+  return db;
+}
+
 /** Creates an instance-scoped EARS v3 engine over an open `EarsDatabase`. */
 export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
   const db = options.database;
@@ -293,8 +376,15 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
   const observer = options.observer;
   let txnDepth = 0;
   let hookDepth = 0;
-  let ownsOuterUnit = false;
-  const cursors = new CursorUnitTracker();
+  const shared = stateFor(db);
+  // Direct elmdb.Database.open() handles have the same native transaction
+  // entrypoints as openDatabase(). Custom ports retain their own methods.
+  if (!shared.tracksTransactions && typeof db.cursorReadReceipt === 'function') {
+    prepareNativeDatabase(db);
+  }
+  const cursors = shared.cursors;
+  const runTransaction = <T>(fn: () => T): T => shared.tracksTransactions ? fn() : cursors.run(fn);
+  const ownedTokens = new WeakSet<CursorToken>();
   const isInWriteTxn = (): boolean => {
     if (txnDepth > 0 || hookDepth > 0) return true;
     try {
@@ -303,6 +393,12 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       return false;
     }
   };
+  interface ClosureBarrier {
+    readonly target: number;
+    readonly soon: boolean;
+    readonly resolve: () => void;
+    readonly reject: (error: EarsError) => void;
+  }
   interface ClosureWatchEntry {
     readonly watchId: number;
     hasTracked: boolean;
@@ -311,19 +407,35 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     stopped: boolean;
     lastCommit: number;
     readonly timer: TimerSlot;
-    readonly waiters: Array<() => void>;
+    immediate: boolean;
+    readonly waiters: Set<ClosureBarrier>;
     readonly run: () => void;
   }
   const closureWatches = new Set<ClosureWatchEntry>();
-  let nextClosureWatchId = 1;
   let closureWatchesClosed = false;
 
-  const scheduleClosureWatch = (entry: ClosureWatchEntry, delayMs: number): void => {
+  const scheduleClosureWatch = (entry: ClosureWatchEntry, delayMs: 0 | 1): void => {
     if (entry.stopped || closureWatchesClosed) return;
-    entry.timer.arm(delayMs, () => {
-      if (entry.stopped || closureWatchesClosed) return;
-      entry.run();
-    });
+    // Normal wakes have a fixed 1ms delay. Only an explicit immediate wake
+    // can improve an existing deadline. Never debounce a dirty watch forever.
+    if (entry.timer.armed && (entry.immediate || delayMs !== 0)) return;
+    entry.immediate = delayMs === 0;
+    entry.timer.arm(delayMs, entry.run);
+  };
+
+  // Return the shortest delay requested by a barrier still awaiting delivery.
+  const settleBarriers = (entry: ClosureWatchEntry, readError?: EarsError): 0 | 1 => {
+    let delay: 0 | 1 = 1;
+    for (const waiter of entry.waiters) {
+      if (entry.stopped || entry.lastCommit >= waiter.target) waiter.resolve();
+      else if (readError !== undefined) waiter.reject(readError);
+      else {
+        if (waiter.soon) delay = 0;
+        continue;
+      }
+      entry.waiters.delete(waiter);
+    }
+    return delay;
   };
 
   /**
@@ -351,8 +463,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         const cleanHead = checkTrackedCleanHead(entry);
         if (cleanHead !== null) {
           entry.lastCommit = cleanHead;
-          const pending = entry.waiters.splice(0);
-          for (const resolve of pending) resolve();
+          settleBarriers(entry);
           continue;
         }
       }
@@ -376,15 +487,12 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       } catch {
         // Best-effort if database was already closed.
       }
-      const pending = entry.waiters.splice(0);
-      for (const resolve of pending) resolve();
+      settleBarriers(entry);
     }
     closureWatches.clear();
   };
 
-  const stopClosureWatches = (): void => stopAllClosureWatches(true);
-
-  const pump = new WatchPump(
+  const pump: WatchPump = new WatchPump(
     db,
     clock,
     options.onWatchError,
@@ -421,9 +529,10 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         return ran;
       },
       stopAll: (permanent = false) => stopAllClosureWatches(permanent),
-      ownsOuterUnit: () => ownsOuterUnit,
+      ownsOuterUnit: () => shared.owner === pump,
     },
     options.warn,
+    shared.watches,
   );
   const query = createQueryRoot(db, pump, observer, isInWriteTxn, options.warn?.unindexedWalk);
 
@@ -444,10 +553,17 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
   let maintRunning = false;
   let maintWorkQueued = false;
   let maintTimerKind: 'active' | 'idle' | null = null;
-  const maintTimer = new TimerSlot(clock);
+  const maintTimer = new TimerSlot(clock, error => {
+    if (!maintTimer.armed) {
+      maintTimerKind = null;
+      shared.watches.maintenance.delete(maintTimer);
+    }
+    reportMaintenanceError(error);
+  });
 
   const cancelPendingMaintTimer = (): void => {
     maintTimerKind = null;
+    shared.watches.maintenance.delete(maintTimer);
     maintTimer.cancel();
   };
 
@@ -455,11 +571,25 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     maintClosed = true;
     maintWorkQueued = false;
     maintTimerKind = null;
+    shared.watches.maintenance.delete(maintTimer);
     maintTimer.dispose();
   };
 
+  const reportMaintenanceError = (error: unknown): void => {
+    const err = toEarsError(error);
+    if (err.code === 'READ_ONLY' || isFatalHandleError(err.code)) {
+      stopMaintainer();
+      if (err.code === 'CLOSED' || err.code === 'READ_ONLY') return;
+    }
+    try {
+      autoCfg?.onError?.(err);
+    } catch {
+      // Isolate the optional error sink from committed writes and future slices.
+    }
+  };
+
   const scheduleMaintSlice = (kind: 'active' | 'idle'): void => {
-    if (autoCfg === undefined || maintClosed || db.readOnly) {
+    if (autoCfg === undefined || maintClosed || shared.watches.closed || db.readOnly) {
       return;
     }
     if (maintRunning) {
@@ -480,7 +610,9 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     }
     const delayMs = kind === 'active' ? activeDelayMs : idleIntervalMs;
     maintTimerKind = kind;
+    shared.watches.maintenance.add(maintTimer);
     maintTimer.arm(delayMs, () => {
+      shared.watches.maintenance.delete(maintTimer);
       maintTimerKind = null;
       if (maintClosed || db.readOnly) {
         return;
@@ -496,31 +628,15 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       try {
         more = db.driveBackgroundWork(maintMaxEntities);
       } catch (error) {
-        const earsErr = toEarsError(error);
-        if (earsErr.code === 'READ_ONLY' || isFatalHandleError(earsErr.code)) {
-          stopMaintainer();
-          if (earsErr.code !== 'CLOSED' && earsErr.code !== 'READ_ONLY') {
-            try {
-              autoCfg.onError?.(earsErr);
-            } catch {
-              // Isolate throwing user error handler.
-            }
-          }
-          return;
-        }
         transientError = true;
-        try {
-          autoCfg.onError?.(earsErr);
-        } catch {
-          // Never allow user error handler exceptions to escape the timer callback or kill idle polling.
-        }
+        reportMaintenanceError(error);
       } finally {
         maintRunning = false;
         if (!maintClosed) {
           pump.notifyMutation();
         }
       }
-      if (maintClosed || db.readOnly) {
+      if (maintClosed || shared.watches.closed || db.readOnly) {
         return;
       }
       if (transientError) {
@@ -537,9 +653,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
   };
 
   const notifyMaintenanceWork = (): void => {
-    if (autoCfg !== undefined && !maintClosed && !db.readOnly) {
-      scheduleMaintSlice('active');
-    }
+    scheduleMaintSlice('active');
   };
 
   // On startup, perform an O(1) `indexStatus()` check so pre-existing deferred builds, pending HNSW
@@ -550,23 +664,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     try {
       needsImmediate = hasPendingIndexMaintenance(db.indexStatus());
     } catch (error) {
-      const earsErr = toEarsError(error);
-      if (earsErr.code === 'READ_ONLY' || isFatalHandleError(earsErr.code)) {
-        stopMaintainer();
-        if (earsErr.code !== 'CLOSED' && earsErr.code !== 'READ_ONLY') {
-          try {
-            autoCfg.onError?.(earsErr);
-          } catch {
-            // Isolate user error handler.
-          }
-        }
-      } else {
-        try {
-          autoCfg.onError?.(earsErr);
-        } catch {
-          // Isolate user error handler.
-        }
-      }
+      reportMaintenanceError(error);
     }
     if (!maintClosed) {
       if (needsImmediate) {
@@ -581,14 +679,10 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     const realPayload = asRealUint8Array(payload);
     const requestBytes = realPayload !== null ? realPayload.byteLength : 0;
     const standaloneOuter = !isInWriteTxn();
-    const enteredCursorUnit = !cursors.hasActiveUnit;
     const finish = observer?.start({ kind: 'write', ops, watch: false, inUnit: !standaloneOuter });
     let result: BatchResult;
-    if (enteredCursorUnit) {
-      cursors.enterOuterUnit();
-    }
     try {
-      result = db.executeWireBatch(payload);
+      result = cursors.hasActiveUnit ? db.executeWireBatch(payload) : runTransaction(() => db.executeWireBatch(payload));
     } catch (error) {
       const earsErr = toEarsError(error);
       finish?.({
@@ -597,19 +691,16 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         responseBytes: 0,
         errorCode: earsErr.code,
       });
+      if (standaloneOuter) pump.notifyUnitFinished(false, true);
       throw earsErr;
-    } finally {
-      if (enteredCursorUnit) {
-        cursors.leaveOuterUnit();
-      }
-      if (!isInWriteTxn()) {
-        pump.notifyMutation();
-        notifyMaintenanceWork();
-      }
+    }
+    if (result.commitSeq !== null) {
+      if (!shared.tracksTransactions) pump.notifyMutation();
+      notifyMaintenanceWork();
     }
     finish?.({
       outcome: 'ok',
-      sequence: result.commitSeq,
+      ...(result.commitSeq !== null && { sequence: result.commitSeq }),
       requestBytes,
       responseBytes: 0,
     });
@@ -699,18 +790,11 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       }
     },
     purgeArchived(typeName: string): number {
-      const enteredCursorUnit = !cursors.hasActiveUnit;
-      if (enteredCursorUnit) {
-        cursors.enterOuterUnit();
-      }
       try {
-        return db.purgeArchived(typeName);
+        return cursors.hasActiveUnit ? db.purgeArchived(typeName) : runTransaction(() => db.purgeArchived(typeName));
       } catch (error) {
         throw toEarsError(error);
       } finally {
-        if (enteredCursorUnit) {
-          cursors.leaveOuterUnit();
-        }
         if (!isInWriteTxn()) {
           pump.notifyMutation();
           notifyMaintenanceWork();
@@ -849,14 +933,20 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       }
     },
     cursor(name: string): CursorToken {
-      return cursors.read(
+      const token = cursors.read(
         name,
         (n) => db.readCursorRaw(n),
         () => (db.inUnit() ? db.lastCommit() : null),
+        db.cursorReadReceipt?.bind(db),
       );
+      ownedTokens.add(token);
+      return token;
     },
     advanceCursor(token: CursorToken, value: CursorAdvanceInput): void {
-      cursors.advance(token, value, db.readOnly, (n, pin, rev, spec) => db.advanceCursorRaw(n, pin, rev, spec));
+      if (!ownedTokens.has(token)) {
+        throw new EarsError('INVALID_ARGUMENT', 'CursorToken must belong to this engine');
+      }
+      cursors.advance(token, value, db.readOnly, (n, pin, rev, spec, receipt) => db.advanceCursorRaw(n, pin, rev, spec, receipt));
     },
     resetCursor(name: string): void {
       cursors.reset(name, db.readOnly, (n) => db.resetCursor(n));
@@ -948,195 +1038,90 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         const earsErr = toEarsError(error);
         if (earsErr.code !== 'INVALID_ARGUMENT' && earsErr.code !== 'READ_ONLY') {
           stopMaintainer();
-          stopClosureWatches();
-          pump.markClosed();
+          shared.watches.close();
         }
         throw earsErr;
       }
       stopMaintainer();
-      stopClosureWatches();
-      pump.markClosed();
+      shared.watches.close();
     },
   };
 
-  const runReadOnly = <T>(fn: () => T): T => {
-    const finish = observer?.start({ kind: 'read', ops: 1, watch: false, inUnit: isInWriteTxn() });
+  // Preserve user-thrown values verbatim across the native boundary. Errors
+  // raised by the port or by thenable validation are mapped to EarsError.
+  const invokeScope = <T, R>(
+    fn: () => T,
+    invoke: (callback: () => T) => R,
+    label: 'read' | 'transact',
+    finish: ReturnType<EarsOperationObserver['start']> | undefined,
+  ): R => {
     let userThrew = false;
     let userError: unknown;
-    try {
-      const value = db.read(() => {
-        let result: T;
-        try {
-          result = fn();
-        } catch (err) {
-          userThrew = true;
-          userError = err;
-          throw err;
-        }
-        let thenable = false;
-        try {
-          thenable = isThenable(result);
-        } catch (err) {
-          throw toEarsError(err, 'INVALID_ARGUMENT');
-        }
-        if (thenable) {
-          throw new EarsError(
-            'ASYNC_CALLBACK_FORBIDDEN',
-            'read() callbacks must be synchronous (Promises and async callbacks are forbidden)',
-          );
-        }
-        return result;
-      }) as T;
-      finish?.({ outcome: 'ok', requestBytes: 0, responseBytes: 0 });
-      return value;
-    } catch (error) {
-      if (userThrew && Object.is(error, userError)) {
-        finish?.({
-          outcome: 'aborted',
-          requestBytes: 0,
-          responseBytes: 0,
-          ...(isEarsError(error) && { errorCode: error.code }),
-        });
-        throw error;
+    const call = () => {
+      try {
+        return fn();
+      } catch (err) {
+        userThrew = true;
+        userError = err;
+        throw err;
       }
-      const earsErr = toEarsError(error);
-      finish?.({ outcome: 'aborted', requestBytes: 0, responseBytes: 0, errorCode: earsErr.code });
-      throw earsErr;
+    };
+    try {
+      return invoke(() => runSyncCallback(
+        call, undefined, `${label}() callbacks must be synchronous (Promises and async callbacks are forbidden)`,
+      ));
+    } catch (error) {
+      const failure = userThrew && Object.is(error, userError) ? error : toEarsError(error);
+      finish?.({
+        outcome: 'aborted',
+        requestBytes: 0,
+        responseBytes: 0,
+        ...(isEarsError(failure) && { errorCode: failure.code }),
+      });
+      throw failure;
     }
   };
 
-  const runReadOnlyWithReceipt = <T>(fn: () => T, opts?: TransactOptions): TransactReceipt<T> => {
+  const runReadScope = <T, R>(fn: () => T, invoke: (callback: () => T) => R, label: 'read' | 'transact'): R => {
     const finish = observer?.start({ kind: 'read', ops: 1, watch: false, inUnit: isInWriteTxn() });
-    let userThrew = false;
-    let userError: unknown;
-    try {
-      const receipt = db.transactWithReceipt(() => {
-        let result: T;
-        try {
-          result = fn();
-        } catch (err) {
-          userThrew = true;
-          userError = err;
-          throw err;
-        }
-        let thenable = false;
-        try {
-          thenable = isThenable(result);
-        } catch (err) {
-          throw toEarsError(err, 'INVALID_ARGUMENT');
-        }
-        if (thenable) {
-          throw new EarsError(
-            'ASYNC_CALLBACK_FORBIDDEN',
-            'transact() callbacks must be synchronous (Promises and async callbacks are forbidden)',
-          );
-        }
-        return result;
-      }, opts) as TransactReceipt<T>;
-      finish?.({ outcome: 'ok', requestBytes: 0, responseBytes: 0 });
-      return receipt;
-    } catch (error) {
-      if (userThrew && Object.is(error, userError)) {
-        finish?.({
-          outcome: 'aborted',
-          requestBytes: 0,
-          responseBytes: 0,
-          ...(isEarsError(error) && { errorCode: error.code }),
-        });
-        throw error;
-      }
-      const earsErr = toEarsError(error);
-      finish?.({ outcome: 'aborted', requestBytes: 0, responseBytes: 0, errorCode: earsErr.code });
-      throw earsErr;
-    }
+    const result = invokeScope(fn, callback => cursors.hasActiveUnit
+      ? runTransaction(() => invoke(callback))
+      : invoke(callback), label, finish);
+    finish?.({ outcome: 'ok', requestBytes: 0, responseBytes: 0 });
+    return result;
   };
 
-  const transactWithReceipt = <T>(fn: () => T, opts?: TransactOptions): TransactReceipt<T> => {
+  const runReadOnly = <T>(fn: () => T): T =>
+    runReadScope(fn, callback => db.read(callback) as T, 'read');
+
+  const runReadOnlyWithReceipt = <T>(fn: () => T, opts?: TransactOptions): TransactReceipt<T> =>
+    runReadScope(fn, callback => db.transactWithReceipt(callback, opts) as TransactReceipt<T>, 'transact');
+
+  const runWithReceipt = <T>(fn: () => T, opts?: TransactOptions): TransactReceipt<T> => {
     if (opts?.readOnly === true) {
       return runReadOnlyWithReceipt(fn, opts);
     }
     const isOuter = !isInWriteTxn();
-    const enteredCursorUnit = !cursors.hasActiveUnit;
     const finish = isOuter
       ? observer?.start({ kind: 'unit', ops: 1, watch: false, inUnit: false })
       : undefined;
-    let receipt: TransactReceipt<T>;
-    let committedSeq: number | null = null;
-    let aborted = false;
-    let userThrew = false;
-    let userError: unknown;
-    if (enteredCursorUnit) {
-      cursors.enterOuterUnit();
-    } else {
-      cursors.pushSavepoint();
-    }
-    let savepointSettled = false;
-    if (isOuter) {
-      ownsOuterUnit = true;
-    }
+    let receipt: TransactReceipt<T> | undefined;
+    if (isOuter) shared.owner = pump;
     try {
-      txnDepth++;
-      try {
-        receipt = db.transactWithReceipt(() => {
-          let result: T;
-          try {
-            result = fn();
-          } catch (err) {
-            userThrew = true;
-            userError = err;
-            throw err;
-          }
-          let thenable = false;
-          try {
-            thenable = isThenable(result);
-          } catch (err) {
-            throw toEarsError(err, 'INVALID_ARGUMENT');
-          }
-          if (thenable) {
-            throw new EarsError(
-              'ASYNC_CALLBACK_FORBIDDEN',
-              'transact() callbacks must be synchronous (Promises and async callbacks are forbidden)',
-            );
-          }
-          return result;
-        }, opts) as TransactReceipt<T>;
-        committedSeq = receipt.seq;
-        if (!enteredCursorUnit) {
-          cursors.commitSavepoint();
-          savepointSettled = true;
+      receipt = invokeScope(fn, callback => {
+        txnDepth++;
+        try {
+          return runTransaction(() => db.transactWithReceipt(callback, opts)) as TransactReceipt<T>;
+        } finally {
+          txnDepth--;
         }
-      } finally {
-        txnDepth--;
-      }
-    } catch (error) {
-      aborted = true;
-      if (!enteredCursorUnit && !savepointSettled) {
-        cursors.rollbackSavepoint();
-        savepointSettled = true;
-      }
-      if (userThrew && Object.is(error, userError)) {
-        finish?.({
-          outcome: 'aborted',
-          requestBytes: 0,
-          responseBytes: 0,
-          ...(isEarsError(error) && { errorCode: error.code }),
-        });
-        throw error;
-      }
-      const earsErr = toEarsError(error);
-      finish?.({ outcome: 'aborted', requestBytes: 0, responseBytes: 0, errorCode: earsErr.code });
-      throw earsErr;
+      }, 'transact', finish);
     } finally {
-      if (enteredCursorUnit) {
-        cursors.leaveOuterUnit();
-      }
       if (isOuter) {
-        ownsOuterUnit = false;
-        const didWrite = committedSeq !== null;
-        pump.notifyUnitFinished(didWrite, aborted);
-        if (didWrite) {
-          notifyMaintenanceWork();
-        }
+        shared.owner = undefined;
+        const didWrite = receipt?.seq != null;
+        pump.notifyUnitFinished(didWrite, receipt === undefined);
+        if (didWrite) notifyMaintenanceWork();
       }
     }
     finish?.({
@@ -1262,16 +1247,14 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     batch,
     executeWireBatch: (payload: Uint8Array): BatchResult => runBatchPayload(payload, wireBatchOpCount(payload)),
     read: runReadOnly,
-    transact<T>(fn: () => T, opts?: TransactOptions): T {
-      if (opts?.readOnly === true) {
-        if (opts.holds != null) {
-          return runReadOnlyWithReceipt(fn, opts).value;
-        }
-        return runReadOnly(fn);
-      }
-      return transactWithReceipt(fn, opts).value;
+    transact<T>(fn: () => T, options?: TransactOptions): T {
+      const opts = normalizeTransactOptions(options);
+      if (opts?.readOnly === true && opts.holds == null) return runReadOnly(fn);
+      return runWithReceipt(fn, opts).value;
     },
-    transactWithReceipt,
+    transactWithReceipt<T>(fn: () => T, options?: TransactOptions): TransactReceipt<T> {
+      return runWithReceipt(fn, normalizeTransactOptions(options));
+    },
     lastCommit(): number {
       const finish = observer?.start({ kind: 'read', ops: 1, watch: false, inUnit: isInWriteTxn() });
       let seq: number;
@@ -1333,14 +1316,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       try {
         hookId = db.registerBeforeCommit(
           typeNames === null ? null : (typeNames as Array<string>),
-          (delta: CommitDelta): unknown => {
-            const enteredCursorUnit = !cursors.hasActiveUnit;
-            if (enteredCursorUnit) {
-              cursors.enterOuterUnit();
-            } else {
-              cursors.pushSavepoint();
-            }
-            let savepointSettled = false;
+          (delta: CommitDelta): unknown => runTransaction(() => {
             hookDepth++;
             try {
               const ret: unknown = callback(delta);
@@ -1350,28 +1326,11 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
                   'beforeCommit hooks must be synchronous (Promises and async callbacks are forbidden)',
                 );
               }
-              const encoded =
-                typeof ret === 'function' ? encodeBatch(ret as (b: BatchWriter) => void) : ret;
-              if (!enteredCursorUnit) {
-                cursors.commitSavepoint();
-                savepointSettled = true;
-              }
-              // Pass invalid return types straight to the native binding so it raises
-              // exact `ASYNC_CALLBACK_FORBIDDEN` / `INVALID_ARGUMENT` error codes cleanly.
-              return encoded;
-            } catch (error) {
-              if (!enteredCursorUnit && !savepointSettled) {
-                cursors.rollbackSavepoint();
-                savepointSettled = true;
-              }
-              throw error;
+              return typeof ret === 'function' ? encodeBatch(ret as (b: BatchWriter) => void) : ret;
             } finally {
               hookDepth--;
-              if (enteredCursorUnit) {
-                cursors.leaveOuterUnit();
-              }
             }
-          },
+          }),
         );
       } catch (error) {
         throw toEarsError(error);
@@ -1391,11 +1350,11 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       if (typeof read !== 'function' || typeof heard !== 'function') {
         throw new EarsError('INVALID_ARGUMENT', 'watch(read, heard) requires two functions');
       }
-      if (closureWatchesClosed) {
+      if (closureWatchesClosed || shared.watches.closed) {
         throw new EarsError('CLOSED', 'database is closed');
       }
-      const timer = new TimerSlot(clock);
-      const watchId = nextClosureWatchId++;
+      const timer = new TimerSlot(clock, error => pump.reportWatchError(error));
+      const watchId = shared.nextWatchId++;
       const entry: ClosureWatchEntry = {
         watchId,
         hasTracked: false,
@@ -1404,7 +1363,8 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         stopped: false,
         lastCommit: -1,
         timer,
-        waiters: [],
+        immediate: false,
+        waiters: new Set(),
         run(): void {
           if (entry.stopped || closureWatchesClosed || entry.running) return;
           if (isInWriteTxn()) {
@@ -1416,13 +1376,16 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
           if (cleanHead !== null) {
             entry.dirty = false;
             entry.lastCommit = cleanHead;
-            const skippedWaiters = entry.waiters.splice(0);
-            for (const resolve of skippedWaiters) resolve();
+            settleBarriers(entry);
             pump.notifyClosureSettled();
             return;
           }
           entry.running = true;
-          const preRunWaiterCount = entry.waiters.length;
+          // Consume this wake before invoking user code. Writes during the run
+          // own the next wake, even when heard() subsequently throws.
+          entry.dirty = false;
+          let readError: EarsError | undefined;
+          let readCompleted = false;
           try {
             const slowWatch = options.warn?.slowWatch;
             const slowThreshold =
@@ -1452,18 +1415,24 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
                   return value;
                 });
                 break;
-              } catch (readError) {
-                const mapped = toEarsError(readError);
+              } catch (error) {
+                const mapped = toEarsError(error);
                 if (mapped.code === 'SNAPSHOT_EXPIRED' && attempt < 4 && !entry.stopped && !closureWatchesClosed) {
                   continue;
                 }
-                throw readError;
+                throw error;
               }
             }
+            // readTrackedWatch publishes its ranges after the callback returns.
+            // A synchronous stop during the read cannot remove that entry yet.
+            if (entry.stopped || closureWatchesClosed) {
+              db.unregisterTrackedWatch(entry.watchId);
+              return;
+            }
             const commit = receipt.readSeq;
+            readCompleted = true;
             entry.hasTracked = true;
             entry.lastCommit = commit;
-            entry.dirty = false;
             if (slowWatch !== undefined && runStart !== null) {
               const runEnd = readMonotonic();
               if (runEnd !== null) {
@@ -1477,13 +1446,14 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
                 }
               }
             }
-            heard(receipt.value as T, commit);
+            if (!entry.stopped && !closureWatchesClosed) heard(receipt.value as T, commit);
           } catch (error) {
             const earsErr = toEarsError(error);
-            if (earsErr.code !== 'SNAPSHOT_EXPIRED') {
-              entry.dirty = false;
+            if (!readCompleted) {
+              if (earsErr.code === 'SNAPSHOT_EXPIRED') entry.dirty = true;
+              else readError = earsErr;
             }
-            if (isFatalHandleError(earsErr.code)) {
+            if (!readCompleted && isFatalHandleError(earsErr.code)) {
               entry.stopped = true;
               entry.timer.dispose();
               closureWatches.delete(entry);
@@ -1493,19 +1463,14 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
                 // Best-effort on closed handle.
               }
             }
-            try {
-              options.onWatchError?.(earsErr);
-            } catch {
-              // Isolate user error handler.
-            }
+            pump.reportWatchError(earsErr);
           } finally {
             entry.running = false;
-            if (!entry.stopped && !closureWatchesClosed && entry.dirty) {
-              // `heard()` itself committed new mutations; re-schedule while resolving pre-run waiters.
-              scheduleClosureWatch(entry, 1);
-            }
-            const settledWaiters = entry.waiters.splice(0, preRunWaiterCount);
-            for (const resolve of settledWaiters) resolve();
+            const delay = settleBarriers(entry, readError);
+            // A second handle may have committed without sending a local wake.
+            // An unmet target is itself sufficient reason to run again.
+            if (entry.waiters.size > 0) entry.dirty = true;
+            if (entry.dirty) scheduleClosureWatch(entry, delay);
             pump.notifyClosureSettled();
           }
         },
@@ -1524,8 +1489,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         } catch {
           // Best-effort if database was already closed.
         }
-        const pending = entry.waiters.splice(0);
-        for (const resolve of pending) resolve();
+        settleBarriers(entry);
         pump.notifyClosureSettled();
       };
       return {
@@ -1538,9 +1502,9 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
           let head = entry.lastCommit;
           try {
             head = db.lastCommit();
-          } catch {
-            // If closed, resolve cleanly.
-            return Promise.resolve();
+          } catch (error) {
+            const err = toEarsError(error);
+            return err.code === 'CLOSED' ? Promise.resolve() : Promise.reject(err);
           }
           if (!entry.dirty && !entry.running && entry.lastCommit === head) {
             return Promise.resolve();
@@ -1552,16 +1516,13 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
               return Promise.resolve();
             }
           }
-          if (!entry.running) {
-            if (opts?.soon) {
-              entry.timer.cancel();
-              scheduleClosureWatch(entry, 0);
-            } else if (!entry.timer.armed) {
-              scheduleClosureWatch(entry, 1);
+          const soon = opts?.soon === true;
+          return new Promise<void>((resolve, reject) => {
+            entry.waiters.add({ target: head, soon, resolve, reject });
+            if (!entry.running) {
+              entry.dirty = true;
+              scheduleClosureWatch(entry, soon ? 0 : 1);
             }
-          }
-          return new Promise<void>((resolve) => {
-            entry.waiters.push(resolve);
           });
         },
       };

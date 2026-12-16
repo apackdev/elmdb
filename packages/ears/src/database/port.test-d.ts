@@ -10,9 +10,9 @@ type Answer<M> = M extends (...args: never) => infer R ? R : M;
 
 type Held<Port, Binding> = {
   [K in keyof Port]-?: K extends keyof Binding
-    ? Same<Answer<Port[K]>, Answer<Binding[K]>> extends true
+    ? Same<Answer<Required<Port>[K]>, Answer<Binding[K]>> extends true
       ? true
-      : { port: Answer<Port[K]>; binding: Answer<Binding[K]> }
+      : { port: Answer<Required<Port>[K]>; binding: Answer<Binding[K]> }
     : 'no member of the binding';
 };
 

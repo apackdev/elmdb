@@ -15,6 +15,7 @@ pub struct ReadView<'a, 's> {
     pub(super) eng: &'a EngineHandle,
     pub(super) txn: ReadViewTxn<'a, 's>,
     pub(super) schema: &'a Arc<CompiledSchema>,
+    pub(super) observed_head: std::cell::Cell<bool>,
 }
 
 impl<'a, 's> ReadView<'a, 's> {
@@ -30,6 +31,7 @@ impl<'a, 's> ReadView<'a, 's> {
     /// snapshot sequence), never the uncommitted pending `commit_seq`.
     #[must_use]
     pub fn read_seq(&self) -> u64 {
+        self.observed_head.set(true);
         match self.txn {
             ReadViewTxn::Direct(ro) => ro.txnid(),
             ReadViewTxn::Active(tx) => tx.reads_from_seq().unwrap_or_else(|| tx.txnid()),
@@ -172,11 +174,12 @@ impl<'a, 's> ReadView<'a, 's> {
     }
 
     /// Reads projection cursor `name` within this pinned snapshot.
-    pub fn read_cursor(&self, name: &str) -> Result<Option<StoredCursorValue>> {
+    pub fn read_cursor(&self, name: &str) -> Result<Option<CursorReceipt>> {
         match self.txn {
             ReadViewTxn::Direct(ro) => ro.read_cursor(name).map_err(|e| ElmdbError::from(StorageError::from(e))),
             ReadViewTxn::Active(tx) => tx.read_cursor_in_tx(name).map_err(|e| ElmdbError::from(StorageError::from(e))),
         }
+        .map(|c| c.map(|value| self.db.cursor_receipt(value)))
     }
 
     /// Executes a compiled `LogicalPlan` within this pinned snapshot.
@@ -192,140 +195,77 @@ impl<'a, 's> ReadView<'a, 's> {
         }
     }
 
-    /// Compiles, executes, and materializes a `QuerySpec` within this pinned snapshot.
-    pub fn execute_query_spec(&self, spec: &QuerySpec, budgets: ExecBudgets<'_>) -> Result<QueryAnswer> {
-        let dbs = self.eng.dbs();
-        let mut noop = elmdb_query::NoopReadRecorder;
+    fn execute_spec(
+        &self,
+        spec: &QuerySpec,
+        literals: &[CanonicalValue],
+        budgets: ExecBudgets<'_>,
+    ) -> Result<(LogicalPlan, QueryOutput, PrefetchedExtIds)> {
         match self.txn {
-            ReadViewTxn::Direct(ro) => {
-                let pre = pre_resolve_source_ids_in_txn(ro, &dbs, &spec.source)?;
-                let (id_map_opt, seed_ext_ids) = match pre {
-                    Some((id_map, key_map)) => (Some(id_map), Some(key_map)),
-                    None => (None, None),
-                };
-                let mut lookup_ext = |ext_id: &str| {
-                    if let Some(ref id_map) = id_map_opt
-                        && let Some(&found) = id_map.get(ext_id)
-                    {
-                        return Ok(found);
-                    }
-                    lookup_ext_id_in_txn(ro, &dbs, ext_id)
-                };
-                let plan = compile_query_spec(self.schema, spec, &mut lookup_ext)?;
-                let out = self.db.query_engine.execute_in_txn(self.eng, ro, self.schema, &plan, budgets, &mut noop)?;
-                let mut prefetched =
-                    prefetch_unresolved_ext_ids_in_txn(ro, &dbs, &out.result, out.resolved_ext_ids, seed_ext_ids)?;
-                let explain = spec.explain.then_some(&out.explain);
-                let mut lookup_key = |ek: EntityKey| Ok(prefetched.resolve(ek));
-                materialize_query_answer(
-                    self.schema,
-                    &plan,
-                    out.result,
-                    explain,
-                    out.next_cursor.as_ref(),
-                    &mut lookup_key,
-                )
-            }
-            ReadViewTxn::Active(tx) => {
-                let pre = pre_resolve_source_ids_in_txn(tx, &dbs, &spec.source)?;
-                let (id_map_opt, seed_ext_ids) = match pre {
-                    Some((id_map, key_map)) => (Some(id_map), Some(key_map)),
-                    None => (None, None),
-                };
-                let mut lookup_ext = |ext_id: &str| {
-                    if let Some(ref id_map) = id_map_opt
-                        && let Some(&found) = id_map.get(ext_id)
-                    {
-                        return Ok(found);
-                    }
-                    lookup_ext_id_in_txn(tx, &dbs, ext_id)
-                };
-                let plan = compile_query_spec(self.schema, spec, &mut lookup_ext)?;
-                let out = self.db.query_engine.execute_in_txn(self.eng, tx, self.schema, &plan, budgets, &mut noop)?;
-                let mut prefetched =
-                    prefetch_unresolved_ext_ids_in_txn(tx, &dbs, &out.result, out.resolved_ext_ids, seed_ext_ids)?;
-                let explain = spec.explain.then_some(&out.explain);
-                let mut lookup_key = |ek: EntityKey| Ok(prefetched.resolve(ek));
-                materialize_query_answer(
-                    self.schema,
-                    &plan,
-                    out.result,
-                    explain,
-                    out.next_cursor.as_ref(),
-                    &mut lookup_key,
-                )
-            }
+            ReadViewTxn::Direct(tx) => self.execute_spec_in(tx, spec, literals, budgets),
+            ReadViewTxn::Active(tx) => self.execute_spec_in(tx, spec, literals, budgets),
         }
     }
 
-    /// Compiles, executes, and materializes a lossless `CanonicalQuerySpec` within this pinned snapshot.
+    // Keep all four combinations of snapshot and input format on a single
+    // compilation, allocation and external ID resolution path.
+    fn execute_spec_in<R: KvRead>(
+        &self,
+        tx: &R,
+        spec: &QuerySpec,
+        literals: &[CanonicalValue],
+        budgets: ExecBudgets<'_>,
+    ) -> Result<(LogicalPlan, QueryOutput, PrefetchedExtIds)> {
+        let dbs = self.eng.dbs();
+        let (ids, seed) = pre_resolve_source_ids_in_txn(tx, &dbs, &spec.source)?.unzip();
+        let lookup = |id: &str| {
+            if let Some(&key) = ids.as_ref().and_then(|index| index.get(id)) {
+                return Ok(key);
+            }
+            lookup_ext_id_in_txn(tx, &dbs, id)
+        };
+        let plan = crate::protocol::compile_budgeted(self.schema, spec, literals, lookup, budgets)?;
+        let mut out = self.db.query_engine.execute_in_txn(
+            self.eng,
+            tx,
+            self.schema,
+            &plan,
+            budgets,
+            &mut elmdb_query::NoopReadRecorder,
+        )?;
+        let prefetched =
+            prefetch_unresolved_ext_ids_in_txn(tx, &dbs, &out.result, std::mem::take(&mut out.resolved_ext_ids), seed)?;
+        Ok((plan, out, prefetched))
+    }
+
+    /// Compile, execute and materialize a query in this pinned snapshot.
+    pub fn execute_query_spec(&self, spec: &QuerySpec, budgets: ExecBudgets<'_>) -> Result<QueryAnswer> {
+        let (plan, out, mut ids) = self.execute_spec(spec, &[], budgets)?;
+        materialize_query_answer(
+            self.schema,
+            &plan,
+            out.result,
+            spec.explain.then_some(&out.explain),
+            crate::protocol::budgeted_cursor(out.next_cursor.as_ref(), out.remaining_heap_bytes)?,
+            |key| Ok(ids.resolve(key)),
+        )
+    }
+
+    /// Execute a query preserving native literals in this pinned snapshot.
     pub fn execute_query_spec_canonical(
         &self,
         spec: &CanonicalQuerySpec,
         budgets: ExecBudgets<'_>,
     ) -> Result<CanonicalQueryAnswer> {
-        let dbs = self.eng.dbs();
-        let mut noop = elmdb_query::NoopReadRecorder;
-        match self.txn {
-            ReadViewTxn::Direct(ro) => {
-                let pre = pre_resolve_source_ids_in_txn(ro, &dbs, &spec.spec.source)?;
-                let (id_map_opt, seed_ext_ids) = match pre {
-                    Some((id_map, key_map)) => (Some(id_map), Some(key_map)),
-                    None => (None, None),
-                };
-                let mut lookup_ext = |ext_id: &str| {
-                    if let Some(ref id_map) = id_map_opt
-                        && let Some(&found) = id_map.get(ext_id)
-                    {
-                        return Ok(found);
-                    }
-                    lookup_ext_id_in_txn(ro, &dbs, ext_id)
-                };
-                let plan = compile_query_spec_canonical(self.schema, spec, &mut lookup_ext)?;
-                let out = self.db.query_engine.execute_in_txn(self.eng, ro, self.schema, &plan, budgets, &mut noop)?;
-                let mut prefetched =
-                    prefetch_unresolved_ext_ids_in_txn(ro, &dbs, &out.result, out.resolved_ext_ids, seed_ext_ids)?;
-                let explain = spec.spec.explain.then_some(&out.explain);
-                let mut lookup_key = |ek: EntityKey| Ok(prefetched.resolve(ek));
-                materialize_query_answer_canonical(
-                    self.schema,
-                    &plan,
-                    out.result,
-                    explain,
-                    out.next_cursor.as_ref(),
-                    &mut lookup_key,
-                )
-            }
-            ReadViewTxn::Active(tx) => {
-                let pre = pre_resolve_source_ids_in_txn(tx, &dbs, &spec.spec.source)?;
-                let (id_map_opt, seed_ext_ids) = match pre {
-                    Some((id_map, key_map)) => (Some(id_map), Some(key_map)),
-                    None => (None, None),
-                };
-                let mut lookup_ext = |ext_id: &str| {
-                    if let Some(ref id_map) = id_map_opt
-                        && let Some(&found) = id_map.get(ext_id)
-                    {
-                        return Ok(found);
-                    }
-                    lookup_ext_id_in_txn(tx, &dbs, ext_id)
-                };
-                let plan = compile_query_spec_canonical(self.schema, spec, &mut lookup_ext)?;
-                let out = self.db.query_engine.execute_in_txn(self.eng, tx, self.schema, &plan, budgets, &mut noop)?;
-                let mut prefetched =
-                    prefetch_unresolved_ext_ids_in_txn(tx, &dbs, &out.result, out.resolved_ext_ids, seed_ext_ids)?;
-                let explain = spec.spec.explain.then_some(&out.explain);
-                let mut lookup_key = |ek: EntityKey| Ok(prefetched.resolve(ek));
-                materialize_query_answer_canonical(
-                    self.schema,
-                    &plan,
-                    out.result,
-                    explain,
-                    out.next_cursor.as_ref(),
-                    &mut lookup_key,
-                )
-            }
-        }
+        let (plan, out, mut ids) = self.execute_spec(&spec.spec, &spec.literals, budgets)?;
+        materialize_query_answer_canonical(
+            self.schema,
+            &plan,
+            out.result,
+            spec.spec.explain.then_some(&out.explain),
+            crate::protocol::budgeted_cursor(out.next_cursor.as_ref(), out.remaining_heap_bytes)?,
+            |key| Ok(ids.resolve(key)),
+        )
     }
 }
 
@@ -418,13 +358,25 @@ impl Database {
         let _read_scope = ReadScopeGuard::enter(self.id);
         if self.has_active_txn() {
             return self.with_active_ctx(|ctx| {
-                let view = ReadView { db: self, eng: &eng, txn: ReadViewTxn::Active(ctx.txn()), schema: ctx.schema() };
+                let view = ReadView {
+                    observed_head: Default::default(),
+                    db: self,
+                    eng: &eng,
+                    txn: ReadViewTxn::Active(ctx.txn()),
+                    schema: ctx.schema(),
+                };
                 f(&view)
             });
         }
         self.forbid_same_path_other_handle_read("read")?;
         eng.with_read_pinned(|ro, schema| {
-            let view = ReadView { db: self, eng: &eng, txn: ReadViewTxn::Direct(ro), schema };
+            let view = ReadView {
+                observed_head: Default::default(),
+                db: self,
+                eng: &eng,
+                txn: ReadViewTxn::Direct(ro),
+                schema,
+            };
             f(&view)
         })
     }

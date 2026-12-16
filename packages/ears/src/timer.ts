@@ -10,12 +10,14 @@ import type { AfterClock, EarsClock } from './watch.ts';
  */
 export class TimerSlot {
   readonly #clock: EarsClock | AfterClock;
+  readonly #onError: (error: unknown) => void;
   #cancel: (() => void) | undefined = undefined;
   #gen = 0;
   #disposed = false;
 
-  constructor(clock: EarsClock | AfterClock) {
+  constructor(clock: EarsClock | AfterClock, onError: (error: unknown) => void) {
     this.#clock = clock;
+    this.#onError = onError;
   }
 
   get armed(): boolean {
@@ -31,29 +33,35 @@ export class TimerSlot {
     this.cancel();
     const myGen = ++this.#gen;
     const safeDelay = Number.isFinite(delayMs) ? Math.max(0, Math.floor(delayMs)) : 0;
-    let firedSync = false;
+    let fired = false;
 
     const run = (): void => {
-      if (this.#disposed || this.#gen !== myGen) return;
-      firedSync = true;
+      if (fired || this.#disposed || this.#gen !== myGen) return;
+      fired = true;
       this.#cancel = undefined;
       onFire();
     };
 
     let cancelHandle: () => void;
-    if ('after' in this.#clock && typeof this.#clock.after === 'function') {
-      cancelHandle = this.#clock.after(safeDelay, run);
-    } else {
-      const clock = this.#clock as EarsClock;
-      const handle = clock.setTimeout(run, safeDelay);
-      cancelHandle = () => {
-        clock.clearTimeout(handle);
-      };
+    try {
+      if ('after' in this.#clock && typeof this.#clock.after === 'function') {
+        cancelHandle = this.#clock.after(safeDelay, run);
+      } else {
+        const clock = this.#clock as EarsClock;
+        const handle = clock.setTimeout(run, safeDelay);
+        cancelHandle = () => clock.clearTimeout(handle);
+      }
+    } catch (error) {
+      // A clock may enqueue the callback before throwing. Retire only this
+      // generation so a synchronous re-arm remains usable.
+      if (this.#gen === myGen) this.#gen++;
+      this.#onError(error);
+      return;
     }
 
     // Only store the returned cancel handle if the timer has NOT already fired synchronously,
     // has NOT been cancelled/re-armed inside `run()`, and this slot has NOT been disposed.
-    if (!firedSync && !this.#disposed && this.#gen === myGen) {
+    if (!fired && !this.#disposed && this.#gen === myGen) {
       this.#cancel = cancelHandle;
     }
   }

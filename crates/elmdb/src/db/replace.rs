@@ -35,6 +35,10 @@ impl Database {
         }
         self.registry.clear_all_build_failures();
         // Transfer hooks LAST so any fallible step above cannot strip `old_engine`'s hooks on error.
+        let (prior, next) = (old_engine.schema(), new_engine.schema());
+        for hook in self.host_hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter_mut() {
+            hook.filter.rebind(&prior, &next);
+        }
         new_engine.take_hooks_from(old_engine);
         Ok((new_engine, commit_seq, maint_seq, schema_epoch))
     }
@@ -88,7 +92,14 @@ impl Database {
         self.forbid_inside_txn("clear")?;
         // Omit `idx_state_*` keys so all declared indexes reset cleanly to empty `BuildState::Ready`
         // rather than retaining stale `Building`/`Rebuilding` progress over an empty database.
-        const PRESERVE_META_KEYS: &[&[u8]] = &[b"format_magic", b"format_version", b"schema", b"schema_epoch"];
+        const PRESERVE_META_KEYS: &[&[u8]] = &[
+            b"format_magic",
+            b"format_version",
+            b"schema",
+            b"schema_epoch",
+            b"dataset_id",
+            elmdb_storage::hook_catalog::META_HOOK_CATALOG,
+        ];
         self.lifecycle.with_exclusive_replace(|old_eng| {
             let _rc = self
                 .store
@@ -123,7 +134,14 @@ impl Database {
     pub fn adopt_replacement(&self, epoch: u64) -> Result<bool> {
         self.forbid_inside_txn("adoptReplacement")?;
         self.lifecycle.with_exclusive_replace(|old_eng| {
+            let typed_hooks = self
+                .host_hooks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|hook| hook.filter.requires_catalog());
             let adopted = retry_on_snapshot_expired(|| {
+                old_eng.validate_hook_adoption(epoch, typed_hooks)?;
                 self.store.adopt_replacement(epoch).map_err(|e| ElmdbError::from(StorageError::from(e)))
             })?;
             if adopted {

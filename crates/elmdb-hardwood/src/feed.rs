@@ -141,7 +141,7 @@ fn format_continuation_key(type_id: u16, entity_id: &str) -> String {
     format!("{type_id:04x}:{entity_id}")
 }
 
-fn parse_continuation_key(key: &str) -> Result<(u16, &str), HardwoodError> {
+pub(crate) fn parse_continuation_key(key: &str) -> Result<(u16, &str), HardwoodError> {
     let bytes = key.as_bytes();
     if bytes.len() < 5 || bytes[4] != b':' || !bytes[..4].iter().all(u8::is_ascii_hexdigit) {
         return Err(HardwoodError::InvalidArgument(format!("invalid changedSince continuation key '{key}'")));
@@ -345,7 +345,7 @@ fn scan_feed_bounded(
             destroyed: Vec::new(),
             done: true,
             next: end_next,
-            complete: true,
+            complete: position.sequence <= upper_seq,
         });
     };
     if mask.is_empty() {

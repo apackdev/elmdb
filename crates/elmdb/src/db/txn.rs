@@ -41,7 +41,7 @@ pub type HostBeforeCommitFn = Arc<dyn Fn(&HostHookDelta) -> Result<Option<Vec<u8
 
 pub(super) struct RegisteredHostHook {
     id: u64,
-    wants: TypeMask,
+    pub(super) filter: elmdb_engine::commit::HookFilter,
     callback: HostBeforeCommitFn,
 }
 
@@ -204,7 +204,35 @@ impl Database {
         f: impl FnOnce() -> Result<R>,
     ) -> Result<(R, u64, Option<ScopedCommitMeta>)> {
         if self.has_active_txn() {
-            let sp_depth = ACTIVE_TXNS.with(|m| -> Result<u32> {
+            struct NestedGuard {
+                db_id: u64,
+                sp_depth: u32,
+                cursors_touched: bool,
+                receipt_len: usize,
+                cursor_mark: (usize, usize),
+                armed: bool,
+            }
+            impl Drop for NestedGuard {
+                fn drop(&mut self) {
+                    if self.armed {
+                        let _ = try_with_active_txns(|m| {
+                            if let Ok(mut map) = m.try_borrow_mut()
+                                && let Some(slot) = map.get_mut(&self.db_id)
+                            {
+                                if let Some(ctx) = slot.ctx.as_mut() {
+                                    ctx.abort_savepoint(self.sp_depth);
+                                    slot.phase = ctx.phase();
+                                }
+                                slot.cursors_touched = self.cursors_touched;
+                                slot.cursor_receipts.truncate(self.receipt_len);
+                                slot.cursor_reads.restore(self.cursor_mark);
+                            }
+                        });
+                    }
+                }
+            }
+
+            let mut guard = ACTIVE_TXNS.with(|m| -> Result<NestedGuard> {
                 let mut map = m.try_borrow_mut().map_err(|_| {
                     ElmdbError::new(
                         ErrorCode::InvalidArgument,
@@ -222,83 +250,33 @@ impl Database {
                 })?;
                 let depth = ctx.push_savepoint()?;
                 slot.phase = ctx.phase();
-                let prev_touched = slot.cursors_touched;
-                slot.cursors_touched_stack.push(prev_touched);
-                Ok(depth)
+                Ok(NestedGuard {
+                    db_id: self.id,
+                    sp_depth: depth,
+                    cursors_touched: slot.cursors_touched,
+                    receipt_len: slot.cursor_receipts.len(),
+                    cursor_mark: slot.cursor_reads.mark(),
+                    armed: true,
+                })
             })?;
-
-            struct NestedGuard {
-                db_id: u64,
-                sp_depth: u32,
-                armed: bool,
-            }
-            impl Drop for NestedGuard {
-                fn drop(&mut self) {
-                    if self.armed {
-                        let _ = try_with_active_txns(|m| {
-                            if let Ok(mut map) = m.try_borrow_mut()
-                                && let Some(slot) = map.get_mut(&self.db_id)
-                            {
-                                if let Some(ctx) = slot.ctx.as_mut() {
-                                    ctx.abort_savepoint(self.sp_depth);
-                                    slot.phase = ctx.phase();
-                                }
-                                if let Some(prev) = slot.cursors_touched_stack.pop() {
-                                    slot.cursors_touched = prev;
-                                }
-                            }
-                        });
-                    }
-                }
-            }
-
-            let mut guard = NestedGuard { db_id: self.id, sp_depth, armed: true };
-            let res = f();
+            // One guard unwinds the engine and binding state on a callback
+            // error, a failed release, or a panic. Released children remain
+            // part of their parent's receipt range.
+            let val = f()?;
+            let read_seq = ACTIVE_TXNS.with(|m| -> Result<u64> {
+                let mut map = m.borrow_mut();
+                let slot = map
+                    .get_mut(&self.id)
+                    .ok_or_else(|| ElmdbError::new(ErrorCode::Closed, "active transaction was aborted"))?;
+                let ctx = slot.ctx.as_mut().ok_or_else(|| {
+                    ElmdbError::new(ErrorCode::Internal, "active txn ctx missing on savepoint commit")
+                })?;
+                ctx.commit_savepoint(guard.sp_depth)?;
+                slot.phase = ctx.phase();
+                Ok(slot.phase.reads_from())
+            })?;
             guard.armed = false;
-            return match res {
-                Ok(val) => {
-                    let read_seq = ACTIVE_TXNS.with(|m| -> Result<u64> {
-                        let mut map = m.borrow_mut();
-                        let Some(slot) = map.get_mut(&self.id) else {
-                            return Err(ElmdbError::new(ErrorCode::Closed, "active transaction was aborted"));
-                        };
-                        let (commit_res, read_seq) = match slot.ctx.as_mut() {
-                            Some(ctx) => {
-                                let res = ctx.commit_savepoint(sp_depth);
-                                let phase = ctx.phase();
-                                slot.phase = phase;
-                                (res, phase.reads_from())
-                            }
-                            None => (
-                                Err(ElmdbError::new(ErrorCode::Internal, "active txn ctx missing on savepoint commit")),
-                                slot.phase.reads_from(),
-                            ),
-                        };
-                        if let Some(prev) = slot.cursors_touched_stack.pop()
-                            && commit_res.is_err()
-                        {
-                            slot.cursors_touched = prev;
-                        }
-                        commit_res.map(|()| read_seq)
-                    })?;
-                    Ok((val, read_seq, None))
-                }
-                Err(err) => {
-                    ACTIVE_TXNS.with(|m| {
-                        let mut map = m.borrow_mut();
-                        if let Some(slot) = map.get_mut(&self.id) {
-                            if let Some(ctx) = slot.ctx.as_mut() {
-                                ctx.abort_savepoint(sp_depth);
-                                slot.phase = ctx.phase();
-                            }
-                            if let Some(prev) = slot.cursors_touched_stack.pop() {
-                                slot.cursors_touched = prev;
-                            }
-                        }
-                    });
-                    Err(err)
-                }
-            };
+            return Ok((val, read_seq, None));
         }
 
         let mut ctx = eng.arc().begin_owned_txn()?;
@@ -330,7 +308,8 @@ impl Database {
                     ctx: Some(ctx),
                     phase,
                     cursors_touched: false,
-                    cursors_touched_stack: Vec::new(),
+                    cursor_receipts: Vec::new(),
+                    cursor_reads: Default::default(),
                 },
             );
             Ok(())
@@ -387,15 +366,17 @@ impl Database {
             let Some(snap) = round_snap else {
                 return Ok(());
             };
-            let matching_host: Vec<HostBeforeCommitFn> = {
-                let guard = self.host_hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard
-                    .iter()
-                    .filter(|h| h.wants.intersects(&snap.touched_types))
-                    .map(|h| Arc::clone(&h.callback))
-                    .collect()
-            };
-            let has_rust = eng.has_matching_hooks(&snap.touched_types);
+            let (matching_host, has_rust) = self.with_active_ctx(|ctx| {
+                let has_rust = eng.has_matching_hooks_in_schema(ctx.schema(), &snap.touched_types);
+                let mut guard = self.host_hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut matching_host = Vec::new();
+                for hook in &mut *guard {
+                    if hook.filter.resolve(ctx.schema()).intersects(&snap.touched_types) {
+                        matching_host.push(Arc::clone(&hook.callback));
+                    }
+                }
+                Ok((matching_host, has_rust))
+            })?;
             if matching_host.is_empty() && !has_rust {
                 self.with_active_ctx_mut(|ctx| ctx.finish_hook_round())?;
                 return Ok(());
@@ -463,7 +444,7 @@ impl Database {
             return self.with_active_ctx_mut(|ctx| {
                 let created_ids = ctx.exec_batch_and_flush(ops)?;
                 Ok(BatchOutcome {
-                    commit_seq: ctx.commit_seq(),
+                    commit_seq: ctx.phase().reads_from(),
                     receipt: elmdb_storage::CommitReceipt { txnid: 0 },
                     created_ids,
                     summary: None,
@@ -501,7 +482,7 @@ impl Database {
         let decoded = decode_batch(payload)?;
         let outcome = self.execute_batch(&decoded.ops)?;
         Ok(BatchResult {
-            commit_seq: outcome.commit_seq,
+            commit_seq: (!self.has_active_txn()).then_some(outcome.commit_seq),
             txnid: outcome.receipt.txnid,
             created_ids: outcome.created_ids,
         })
@@ -596,7 +577,7 @@ impl Database {
         if self.lifecycle.closed.load(Ordering::SeqCst) {
             return Err(ElmdbError::new(ErrorCode::Closed, "database is closed"));
         }
-        guard.push(RegisteredHostHook { id, wants, callback });
+        guard.push(RegisteredHostHook { id, filter: elmdb_engine::commit::HookFilter::new(wants), callback });
         Ok(id)
     }
 
@@ -681,6 +662,24 @@ pub(super) fn build_host_hook_delta(
                 Some(HostEntityDelta { id, type_name, op })
             })
             .collect();
+    // A cascade removes the endpoint lookup before hooks run. Keep the original
+    // external IDs for this round without scanning all deltas for every edge.
+    let mut deleted = std::collections::HashMap::new();
+    if !snap.edge_deltas.is_empty() {
+        for d in &snap.entity_deltas {
+            if d.after.is_none()
+                && let Some(before) = &d.before
+            {
+                deleted.insert(d.key, &before.header.ext_id);
+            }
+        }
+    }
+    let endpoint_id = |key: EntityKey| -> Result<String> {
+        if let Some(id) = deleted.get(&key) {
+            return Ok((*id).clone());
+        }
+        Ok(ctx.resolve_ext_id(key)?.unwrap_or_else(|| format!("__deleted:{}", key.0)))
+    };
     let mut edges = Vec::with_capacity(snap.edge_deltas.len());
     for e in &snap.edge_deltas {
         if e.before.is_none() && e.after.is_none() {
@@ -694,10 +693,7 @@ pub(super) fn build_host_hook_delta(
         };
         let endpoints = e.after.as_ref().or(e.before.as_ref()).map(|pe| (pe.src, pe.dst));
         let (source_id, target_id) = match endpoints {
-            Some((src_key, dst_key)) => (
-                ctx.resolve_ext_id(src_key)?.unwrap_or_else(|| format!("__deleted:{}", src_key.0)),
-                ctx.resolve_ext_id(dst_key)?.unwrap_or_else(|| format!("__deleted:{}", dst_key.0)),
-            ),
+            Some((src_key, dst_key)) => (endpoint_id(src_key)?, endpoint_id(dst_key)?),
             None => (String::new(), String::new()),
         };
         edges.push(HostEdgeDelta { rel_kind, op, source_id, target_id });

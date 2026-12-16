@@ -9,6 +9,202 @@ fn default_heap_budget_is_64_mib() {
 }
 
 #[test]
+fn external_id_scan_pages_visible_rows_and_transfers_heap_charges() {
+    use elmdb_engine::{RawSchema, RawType};
+    use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
+    use elmdb_wire::{EntityTarget, WireOp};
+
+    let eng = Engine::open(SimKvStore::new(SimKvConfig::default()), SimClock::new(1_000)).unwrap();
+    let types = ["Doc", "Other"].map(|name| (name.into(), RawType::default())).into();
+    eng.set_schema(&RawSchema { types, relations: BTreeMap::new() }).unwrap();
+    let n = BATCH_SIZE + 5;
+    let id = |i: usize| format!("{i:04}");
+    let mut ops: Vec<_> = (0..n)
+        .rev()
+        .map(|i| WireOp::Create {
+            type_name: if i == 0 { "Other" } else { "Doc" }.into(),
+            external_id: Some(id(i)),
+            fields: vec![],
+        })
+        .collect();
+    ops.extend([1, n - 2].map(|i| WireOp::Trash { target: EntityTarget::ExternalId(id(i)) }));
+    eng.execute_batch(&ops).unwrap();
+
+    let qe = QueryEngine::new(8);
+    let run = |source, dir, after, limit, terminal, max_heap_bytes| {
+        let order = LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Source(source)),
+            order: OrderSpec::ExternalId(dir),
+            after,
+            limit,
+        };
+        let plan = LogicalPlan::new(LogicalNode::Terminal { input: Box::new(order), terminal });
+        qe.execute(&eng, &plan, ExecBudgets { max_heap_bytes, ..Default::default() })
+    };
+    let ids = |out: &QueryOutput| {
+        let QueryResult::Ids(keys) = &out.result else { panic!("expected IDs") };
+        keys.iter().map(|k| out.resolved_ext_ids[k].clone()).collect::<Vec<_>>()
+    };
+    let doc = eng.schema().type_by_name("Doc").unwrap().id;
+    let source = |include_trashed| SourceSpec::Type { type_id: doc, include_trashed };
+    let budget = DEFAULT_MAX_HEAP_BYTES;
+
+    // A single pull must find the first visible row even if the first candidates are hidden.
+    let exists = run(source(false), OrderDir::Asc, None, Some(1), TerminalSpec::Exists, budget).unwrap();
+    assert_eq!(exists.result, QueryResult::Exists(true));
+    assert_eq!(exists.explain.order_pushdown.as_deref(), Some("ext_id"));
+
+    // The first window loses two candidates. The refill reaches the end of the
+    // tree but fills the batch before consuming the last three candidates.
+    let full = run(source(false), OrderDir::Asc, None, None, TerminalSpec::Ids, budget).unwrap();
+    let expected: Vec<_> = (2..n).filter(|&i| i != n - 2).map(id).collect();
+    assert_eq!(ids(&full), expected);
+    assert_eq!(full.explain.order_pushdown.as_deref(), Some("ext_id"));
+    assert_eq!(full.explain.rows_scanned, (n + 3) as u64);
+    assert_eq!(full.explain.batches_pulled, 2);
+    assert_eq!(full.explain.rows_returned, expected.len() as u64);
+    // Only the returned pairs and their ID map survive the exhausted scan.
+    assert_eq!(budget - full.remaining_heap_bytes, expected.len() * (16 + 48 + id(0).len()));
+
+    // Neither the other type nor the trashed row can consume the offset.
+    let live = run(source(false), OrderDir::Asc, Some(Cursor::Offset(1)), Some(1), TerminalSpec::Ids, budget).unwrap();
+    assert_eq!(ids(&live), [id(3)]);
+    assert_eq!(live.explain.rows_scanned, 2 + 4);
+
+    let page = run(source(true), OrderDir::Desc, Some(Cursor::Offset(1)), Some(2), TerminalSpec::Ids, budget).unwrap();
+    assert_eq!(ids(&page), [id(n - 2), id(n - 3)]);
+    assert_eq!(page.explain.rows_scanned, 3);
+    let next = run(source(true), OrderDir::Desc, page.next_cursor, Some(2), TerminalSpec::Ids, budget).unwrap();
+    assert_eq!(ids(&next), [id(n - 4), id(n - 5)]);
+    assert_eq!(next.explain.rows_scanned, 2);
+
+    // Equal lexical IDs still compare their physical key in either direction.
+    let key = eng.get_row(&id(8)).unwrap().unwrap().key.0;
+    for (dir, token_key, expected) in [
+        (OrderDir::Asc, key - 1, 8),
+        (OrderDir::Asc, key, 9),
+        (OrderDir::Asc, key + 1, 9),
+        (OrderDir::Desc, key - 1, 7),
+        (OrderDir::Desc, key, 7),
+        (OrderDir::Desc, key + 1, 8),
+    ] {
+        let after = Cursor::Field { value: CanonicalValue::String(id(8)), key: EntityKey(token_key) };
+        let next = run(source(false), dir, Some(after), Some(1), TerminalSpec::Ids, budget).unwrap();
+        assert_eq!(ids(&next), [id(expected)]);
+        assert_eq!(next.explain.rows_scanned, 1);
+    }
+
+    let other = eng.schema().type_by_name("Other").unwrap().id;
+    for sparse in [
+        SourceSpec::Type { type_id: other, include_trashed: false },
+        SourceSpec::Types { type_ids: vec![other, other], include_trashed: false },
+    ] {
+        let rare = run(sparse, OrderDir::Desc, None, Some(1), TerminalSpec::Ids, budget).unwrap();
+        assert_eq!(rare.result, QueryResult::Ids(vec![eng.get_row(&id(0)).unwrap().unwrap().key]));
+        assert_eq!(rare.explain.order_pushdown, None);
+    }
+
+    // Four candidates overlap either the final growing ID map or the sorted
+    // header lookup. A count without visibility checks needs neither.
+    let after = Cursor::Field { value: CanonicalValue::String(id(1)), key: eng.get_row(&id(1)).unwrap().unwrap().key };
+    let bytes = id(0).len();
+    let window = 4 * (size_of::<(EntityKey, String, bool)>() + bytes);
+    let sort = 4 * (size_of::<usize>() + size_of::<[u8; 8]>());
+    for (include_trashed, terminal, peak) in [
+        (true, TerminalSpec::Ids, window + 4 * 48),
+        (true, TerminalSpec::Count, window + bytes),
+        (false, TerminalSpec::Count, window + sort),
+    ] {
+        let check = |max| {
+            run(
+                SourceSpec::AllEntities { include_trashed },
+                OrderDir::Asc,
+                Some(after.clone()),
+                Some(4),
+                terminal.clone(),
+                max,
+            )
+        };
+        // The input plan owns its boundary throughout execution. The
+        // physical scan releases its independent copy at the end of the page.
+        let out = check(peak + bytes).unwrap();
+        assert_eq!(out.explain.rows_scanned, 4);
+        if matches!(terminal, TerminalSpec::Count) {
+            assert_eq!(out.remaining_heap_bytes, peak, "a completed page retains no scan boundary");
+        }
+        assert_eq!(check(peak + bytes - 1).unwrap_err().code, ErrorCode::ResourceLimit);
+    }
+
+    // The two multisets have the same size and the same first row. Only
+    // the one that splits a run of duplicates needs a boxed boundary.
+    let a = eng.get_row(&id(2)).unwrap().unwrap().key;
+    let b = eng.get_row(&id(3)).unwrap().unwrap().key;
+    let literals = |last, after, limit, max| {
+        run(SourceSpec::LiteralKeys(vec![b, a, last]), OrderDir::Asc, after, Some(limit), TerminalSpec::Ids, max)
+    };
+    let single = literals(b, None, 1, budget).unwrap();
+    let peak = budget - single.remaining_heap_bytes + size_of::<Cursor>();
+    assert_eq!(literals(a, None, 1, peak - 1).unwrap_err().code, ErrorCode::ResourceLimit);
+    let split = literals(a, None, 1, peak).unwrap();
+    assert_eq!(split.remaining_heap_bytes, 0);
+    assert_eq!(
+        split.next_cursor,
+        Some(Cursor::Occurrence { boundary: Box::new(single.next_cursor.unwrap()), ordinal: 1 })
+    );
+    for limit in [2, TOP_K_HEAP_THRESHOLD as u64 + 1] {
+        let tail = literals(a, split.next_cursor.clone(), limit, budget).unwrap();
+        assert_eq!(tail.result, QueryResult::Ids(vec![a, b]));
+    }
+}
+
+#[test]
+fn external_id_union_reprices_a_tied_seek_after_an_unrelated_insert() {
+    use elmdb_engine::{RawSchema, RawType};
+    use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
+    use elmdb_wire::WireOp;
+
+    let eng = Engine::open(SimKvStore::new(SimKvConfig::default()), SimClock::default()).unwrap();
+    let types = ["A", "B", "Other"].map(|name| (name.into(), RawType::default())).into();
+    eng.set_schema(&RawSchema { types, relations: BTreeMap::new() }).unwrap();
+    let create =
+        |ty: &str, id: &str| WireOp::Create { type_name: ty.into(), external_id: Some(id.into()), fields: vec![] };
+    let mut ops = vec![create("A", "d"), create("B", "b"), create("A", "a"), create("B", "c")];
+    ops.extend((0..20).map(|i| create("Other", &format!("x{i}"))));
+    eng.execute_batch(&ops).unwrap();
+
+    let type_ids = ["A", "B", "A"].map(|name| eng.schema().type_by_name(name).unwrap().id).to_vec();
+    let plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Source(SourceSpec::Types { type_ids, include_trashed: false })),
+            order: OrderSpec::ExternalId(OrderDir::Asc),
+            after: None,
+            limit: Some(2),
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    let qe = QueryEngine::new(8);
+    // The global seek and two-leg merge each cost 12 visits at 4 matches
+    // among 24 rows. One extra unrelated ID breaks the tie in favor of the merge.
+    let seek = qe.execute(&eng, &plan, ExecBudgets::default()).unwrap();
+    assert_eq!(seek.explain.order_pushdown.as_deref(), Some("ext_id"));
+    assert_eq!(seek.explain.rows_scanned, 2);
+    eng.execute_batch(&[create("Other", "z")]).unwrap();
+    let local = qe.execute(&eng, &plan, ExecBudgets::default()).unwrap();
+    assert_eq!(local.explain.order_pushdown, None);
+    assert_eq!(local.result, seek.result);
+    assert_eq!(local.next_cursor, seek.next_cursor);
+
+    // A writing transaction must avoid the estimating reads even after the
+    // distribution changes. The same page and continuation still apply.
+    let writer = eng.store().begin_write().unwrap();
+    let in_tx =
+        qe.execute_in_txn(&eng, &writer, &eng.schema(), &plan, ExecBudgets::default(), &mut NoopReadRecorder).unwrap();
+    assert_eq!(in_tx.explain.order_pushdown.as_deref(), Some("ext_id"));
+    assert_eq!(in_tx.result, local.result);
+    assert_eq!(in_tx.next_cursor, local.next_cursor);
+}
+
+#[test]
 fn canonical_group_key_and_hash_unify_nested_numeric_variants() {
     let arr_int = CanonicalValue::Array(vec![CanonicalValue::Int(5), CanonicalValue::Int(0)]);
     let arr_flt = CanonicalValue::Array(vec![CanonicalValue::Float(5.0), CanonicalValue::Float(-0.0)]);
@@ -175,7 +371,6 @@ fn estimate_conjunct_cost_covers_all_filter_variants() {
         meta_cache: None,
         force_unoptimized: false,
         heap_used: 0,
-        row_cache: FxHashMap::default(),
         raw_row_cache: FxHashMap::default(),
         visibility_cache: FxHashMap::default(),
         resolved_ext_ids: FxHashMap::default(),
@@ -184,6 +379,7 @@ fn estimate_conjunct_cost_covers_all_filter_variants() {
         regex_cache: FxHashMap::default(),
         cached_strategy: None,
         order_plan_consumed: false,
+        last_page_ordinal: 0,
         last_emitted_pair: None,
         last_cursor_field_value: None,
         explain: ExplainPlan::default(),
@@ -399,7 +595,6 @@ fn stack3_cached_strategy_cursor_prefix_hits_and_bounds() {
         meta_cache: None,
         force_unoptimized: false,
         heap_used: 0,
-        row_cache: FxHashMap::default(),
         raw_row_cache: FxHashMap::default(),
         visibility_cache: FxHashMap::default(),
         resolved_ext_ids: FxHashMap::default(),
@@ -408,6 +603,7 @@ fn stack3_cached_strategy_cursor_prefix_hits_and_bounds() {
         regex_cache: FxHashMap::default(),
         cached_strategy: Some(&strat),
         order_plan_consumed: false,
+        last_page_ordinal: 0,
         last_emitted_pair: None,
         last_cursor_field_value: None,
         explain: ExplainPlan::default(),
@@ -2295,7 +2491,6 @@ fn try_bind_filtered_value_order_selects_matching_single_field_index() {
         meta_cache: None,
         force_unoptimized: false,
         heap_used: 0,
-        row_cache: FxHashMap::default(),
         raw_row_cache: FxHashMap::default(),
         visibility_cache: FxHashMap::default(),
         resolved_ext_ids: FxHashMap::default(),
@@ -2304,6 +2499,7 @@ fn try_bind_filtered_value_order_selects_matching_single_field_index() {
         regex_cache: FxHashMap::default(),
         cached_strategy: None,
         order_plan_consumed: false,
+        last_page_ordinal: 0,
         last_emitted_pair: None,
         last_cursor_field_value: None,
         explain: ExplainPlan::default(),
@@ -2822,7 +3018,6 @@ fn read_header_meta_caches_live_rows_and_skips_caching_trashed_rows() {
         recorder: &mut noop,
         explain: ExplainPlan::default(),
         heap_used: 0,
-        row_cache: FxHashMap::default(),
         raw_row_cache: FxHashMap::default(),
         visibility_cache: FxHashMap::default(),
         resolved_ext_ids: FxHashMap::default(),
@@ -2830,6 +3025,7 @@ fn read_header_meta_caches_live_rows_and_skips_caching_trashed_rows() {
         cache_raw_rows: true,
         regex_cache: FxHashMap::default(),
         force_unoptimized: false,
+        last_page_ordinal: 0,
         last_emitted_pair: None,
         last_cursor_field_value: None,
     };
@@ -3027,12 +3223,12 @@ fn eval_terminal_batch_fetch_cursor_field_fuzzy_dfa_and_rank_not_ready() {
         recorder: &mut noop,
         explain: ExplainPlan::default(),
         heap_used: 0,
-        row_cache: FxHashMap::default(),
         raw_row_cache: FxHashMap::default(),
         visibility_cache: FxHashMap::default(),
         cache_raw_rows: true,
         regex_cache: FxHashMap::default(),
         force_unoptimized: false,
+        last_page_ordinal: 0,
         last_emitted_pair: None,
         last_cursor_field_value: None,
         collect_ext_ids: false,
@@ -3111,12 +3307,12 @@ fn eval_terminal_batch_fetch_cursor_field_fuzzy_dfa_and_rank_not_ready() {
         recorder: &mut noop_spy,
         explain: ExplainPlan::default(),
         heap_used: 0,
-        row_cache: FxHashMap::default(),
         raw_row_cache: FxHashMap::default(),
         visibility_cache: FxHashMap::default(),
         cache_raw_rows: true,
         regex_cache: FxHashMap::default(),
         force_unoptimized: false,
+        last_page_ordinal: 0,
         last_emitted_pair: None,
         last_cursor_field_value: None,
         collect_ext_ids: false,
@@ -3153,12 +3349,12 @@ fn eval_terminal_batch_fetch_cursor_field_fuzzy_dfa_and_rank_not_ready() {
         recorder: &mut noop_tight,
         explain: ExplainPlan::default(),
         heap_used: 0,
-        row_cache: FxHashMap::default(),
         raw_row_cache: FxHashMap::default(),
         visibility_cache: FxHashMap::default(),
         cache_raw_rows: true,
         regex_cache: FxHashMap::default(),
         force_unoptimized: false,
+        last_page_ordinal: 0,
         last_emitted_pair: None,
         last_cursor_field_value: None,
         collect_ext_ids: false,
@@ -3189,12 +3385,12 @@ fn eval_terminal_batch_fetch_cursor_field_fuzzy_dfa_and_rank_not_ready() {
         recorder: &mut noop_score,
         explain: ExplainPlan::default(),
         heap_used: 0,
-        row_cache: FxHashMap::default(),
         raw_row_cache: FxHashMap::default(),
         visibility_cache: FxHashMap::default(),
         cache_raw_rows: true,
         regex_cache: FxHashMap::default(),
         force_unoptimized: false,
+        last_page_ordinal: 0,
         last_emitted_pair: None,
         last_cursor_field_value: None,
         collect_ext_ids: false,
@@ -3240,12 +3436,12 @@ fn eval_terminal_batch_fetch_cursor_field_fuzzy_dfa_and_rank_not_ready() {
         recorder: &mut noop2,
         explain: ExplainPlan::default(),
         heap_used: 0,
-        row_cache: FxHashMap::default(),
         raw_row_cache: FxHashMap::default(),
         visibility_cache: FxHashMap::default(),
         cache_raw_rows: true,
         regex_cache: FxHashMap::default(),
         force_unoptimized: false,
+        last_page_ordinal: 0,
         last_emitted_pair: None,
         last_cursor_field_value: None,
         collect_ext_ids: false,
@@ -3666,6 +3862,21 @@ fn stage3a_covering_preview_zero_primary_gets_and_untruncated_order_cursor() {
     });
     let p1 = qe.execute_in_txn(&eng, &ro, &sc, &page1_plan, ExecBudgets::default(), &mut NoopReadRecorder).unwrap();
     assert_eq!(p1.explain.order_pushdown.as_deref(), Some("idx_a"));
+    // In a full sort the hydration pass itself must preserve the full
+    // boundary before projecting the shortened row.
+    let scan = qe
+        .execute_in_txn_with_mode(
+            &eng,
+            &ro,
+            &sc,
+            &page1_plan,
+            ExecBudgets::default(),
+            &mut NoopReadRecorder,
+            ExecMode::ForceUnoptimizedScan,
+        )
+        .unwrap();
+    assert_eq!(scan.result, p1.result);
+    assert_eq!(scan.next_cursor, p1.next_cursor);
     let QueryResult::Rows(r1) = &p1.result else { panic!("expected Rows") };
     assert_eq!(r1[0].fields.get(&f_k), Some(&CanonicalValue::String("alpha".into())));
     let next_cur = p1.next_cursor.expect("expected next_cursor");
@@ -4108,21 +4319,17 @@ fn stage3b_covering_minmax_types_merge_isnull_and_topk_refund() {
     assert_eq!(out_ord.explain.order_pushdown.as_deref(), Some("ord_label"));
     assert!(out_ord.explain.batches_pulled >= 1, "OrderIndex stream must increment batches_pulled");
 
-    // 7. `TopKFieldEntry` exact heap-budget arithmetic (kills all `- -> + /` mutants on both shrink and grow!):
-    //    Sequence on unindexed `B.label` (`Asc, limit: 1`):
-    //      - `b-big` ("z"*400, est 424 B): initial push -> heap_used = 32 + 424 = 456 B
-    //      - `b-tiny` ("m", est 25 B): shrink refund -> 456 - (424 - 25) = 57 B
-    //      - `b-grow` ("a"*420, est 444 B): grow charge -> 57 + (444 - 25) = 476 B
-    //    Peak = 476 + 16 (`collect_all_pairs` `(EntityKey, f64)`) = 492 B:
-    //    Budget 496 MUST PASS (492 <= 496), killing grow `+` (526) & shrink `/` (859).
-    //    Budget 488 MUST FAIL (492 > 488), killing shrink `+` (442) & grow `/` (90).
+    // Keep these values below FIELD_ZSTD_THRESHOLD to isolate the TopK
+    // replacement arithmetic from the separate decompression scratch limit.
+    // One slot grows to 256 B, shrinks to 57 B and grows to 276 B.
+    // Collecting the last pair costs 16 B and reuses the retained boundary.
     drop(ro);
     eng.execute_batch(&[
         WireOp::Destroy { target: elmdb_wire::EntityTarget::ExternalId("b1".into()) },
         WireOp::Create {
             type_name: "B".into(),
             external_id: Some("b-big".into()),
-            fields: vec![("label".into(), CanonicalValue::String("z".repeat(400)))],
+            fields: vec![("label".into(), CanonicalValue::String("z".repeat(200)))],
         },
         WireOp::Create {
             type_name: "B".into(),
@@ -4132,7 +4339,7 @@ fn stage3b_covering_minmax_types_merge_isnull_and_topk_refund() {
         WireOp::Create {
             type_name: "B".into(),
             external_id: Some("b-grow".into()),
-            fields: vec![("label".into(), CanonicalValue::String("a".repeat(420)))],
+            fields: vec![("label".into(), CanonicalValue::String("a".repeat(220)))],
         },
     ])
     .unwrap();
@@ -4153,7 +4360,7 @@ fn stage3b_covering_minmax_types_merge_isnull_and_topk_refund() {
             &ro,
             &sc,
             &plan_topk_exact,
-            ExecBudgets { max_heap_bytes: 496, ..ExecBudgets::default() },
+            ExecBudgets { max_heap_bytes: 292, ..ExecBudgets::default() },
             &mut NoopReadRecorder,
         )
         .unwrap();
@@ -4165,7 +4372,7 @@ fn stage3b_covering_minmax_types_merge_isnull_and_topk_refund() {
             &ro,
             &sc,
             &plan_topk_exact,
-            ExecBudgets { max_heap_bytes: 488, ..ExecBudgets::default() },
+            ExecBudgets { max_heap_bytes: 291, ..ExecBudgets::default() },
             &mut NoopReadRecorder,
         )
         .unwrap_err();
@@ -4416,7 +4623,8 @@ fn stage3b_covering_minmax_types_merge_isnull_and_topk_refund() {
     let spans = hl_hits[0].highlights.as_ref().unwrap().get("lines").unwrap();
     assert_eq!(spans, &vec![(0, 0, 16), (0, 17, 21), (1, 0, 10)]);
     // Find exact heap peak by verifying tight pass/fail bounds around `hl_bytes = 109 B`
-    // (exact peak = 370 B once index-ID `Fuse([Bm25f, Bm25f])` skips full-table `cand_set`!):
+    // The two strings in the list each occupy a full CanonicalValue slot,
+    // in addition to the 322 bytes of payloads, row, scores and highlights.
     let mut peak = 300usize;
     while qe
         .execute_in_txn(
@@ -4432,7 +4640,7 @@ fn stage3b_covering_minmax_types_merge_isnull_and_topk_refund() {
         peak += 1;
         assert!(peak < 600, "unexpectedly high highlight heap peak");
     }
-    assert_eq!(peak, 370, "exact highlight peak must equal 370 B (kills hl_bytes arithmetic mutants)");
+    assert_eq!(peak, 322 + 2 * size_of::<CanonicalValue>(), "exact highlight peak");
     assert!(
         qe.execute_in_txn(
             &eng,
@@ -4999,7 +5207,6 @@ fn stage_d2_scan_budgets_count_pushdown_and_rrf_ta_exactness() {
             recorder: &mut noop,
             explain: ExplainPlan::default(),
             heap_used: 0,
-            row_cache: FxHashMap::default(),
             raw_row_cache: FxHashMap::default(),
             visibility_cache: FxHashMap::default(),
             resolved_ext_ids: FxHashMap::default(),
@@ -5007,6 +5214,7 @@ fn stage_d2_scan_budgets_count_pushdown_and_rrf_ta_exactness() {
             cache_raw_rows: false,
             regex_cache: FxHashMap::default(),
             force_unoptimized: false,
+            last_page_ordinal: 0,
             last_emitted_pair: None,
             last_cursor_field_value: None,
         };
@@ -5064,7 +5272,6 @@ fn stage_d2_scan_budgets_count_pushdown_and_rrf_ta_exactness() {
             recorder: &mut noop2,
             explain: ExplainPlan::default(),
             heap_used: 0,
-            row_cache: FxHashMap::default(),
             raw_row_cache: FxHashMap::default(),
             visibility_cache: FxHashMap::default(),
             resolved_ext_ids: FxHashMap::default(),
@@ -5072,6 +5279,7 @@ fn stage_d2_scan_budgets_count_pushdown_and_rrf_ta_exactness() {
             cache_raw_rows: false,
             regex_cache: FxHashMap::default(),
             force_unoptimized: false,
+            last_page_ordinal: 0,
             last_emitted_pair: None,
             last_cursor_field_value: None,
         };
@@ -5595,7 +5803,6 @@ fn stage_d2_spilled_blobs_covering_no_ext_id_dup_rows_and_ext_id_budgets() {
             recorder: &mut noop,
             explain: ExplainPlan::default(),
             heap_used: 0,
-            row_cache: FxHashMap::default(),
             raw_row_cache: FxHashMap::default(),
             visibility_cache: FxHashMap::default(),
             resolved_ext_ids: FxHashMap::default(),
@@ -5603,6 +5810,7 @@ fn stage_d2_spilled_blobs_covering_no_ext_id_dup_rows_and_ext_id_budgets() {
             cache_raw_rows: false,
             regex_cache: FxHashMap::default(),
             force_unoptimized: false,
+            last_page_ordinal: 0,
             last_emitted_pair: None,
             last_cursor_field_value: None,
         };

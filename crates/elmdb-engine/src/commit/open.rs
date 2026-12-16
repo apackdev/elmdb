@@ -49,7 +49,10 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
             }
         };
 
-        if has_orphaned_staging && !read_only {
+        if has_orphaned_staging
+            && !read_only
+            && let Some(_lease) = store.try_staging_reclaim()?
+        {
             let _guard = writer_lock.lock_arc();
             let mut txn = store.begin_write()?;
             txn.mark_maintains()?;
@@ -82,16 +85,52 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         self.store.lock_scope_id()
     }
 
+    /// Check before lifting a stale handle's write fence. A handle that missed
+    /// multiple catalog replacements must explicitly register its filters again.
+    pub fn validate_hook_adoption(&self, epoch: u64, has_typed_host_hooks: bool) -> Result<()> {
+        let prior = self.schema();
+        if epoch <= prior.replacement_epoch
+            || !(has_typed_host_hooks || self.hooks.lock().hooks.iter().any(|hook| hook.filter.requires_catalog()))
+        {
+            return Ok(());
+        }
+        self.store.with_read(|ro| {
+            // A stale target is a no-op for the adoption caller.
+            if read_generation(ro, &self.dbs, b"replacement_epoch")? != epoch {
+                return Ok(());
+            }
+            let next = load_schema(ro, &self.dbs)?;
+            let old = prior.hook_catalog.as_ref().map_or(0, |c| c.epoch);
+            let known = match &next.hook_catalog {
+                Some(c) => c.epoch == old || c.previous_epoch == old,
+                // A legacy writer can replace a dataset without publishing
+                // the outgoing name table. Never rebind from a cached name.
+                None => prior.hook_catalog.is_none() && prior.dataset_id == next.dataset_id,
+            };
+            if !known {
+                return Err(ElmdbError::new(
+                    ErrorCode::DataReplaced,
+                    "missing catalog transition. Unregister typed hooks before adopting and register them again",
+                ));
+            }
+            Ok(())
+        })
+    }
+
     /// Transfers all registered Rust `beforeCommit` hooks from `old` into `self` during an
     /// in-place whole-DB replacement / clear / reset reload so hooks are never silently dropped.
     ///
     /// Releases `old.hooks` before acquiring `self.hooks` so both engines sharing the same
     /// `LockScopeId` never violate debug `MetaLock` non-reentrancy checks.
     pub fn take_hooks_from(&self, old: &Self) {
-        let (next_id, hooks) = {
+        let (next_id, mut hooks) = {
             let mut src = old.hooks.lock();
             (src.next_id, std::mem::take(&mut src.hooks))
         };
+        let (prior, next) = (old.schema(), self.schema());
+        for registration in &mut hooks {
+            registration.filter.rebind(&prior, &next);
+        }
         let mut dst = self.hooks.lock();
         dst.next_id = next_id;
         dst.hooks = hooks;
@@ -115,7 +154,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         let mut reg = self.hooks.lock();
         let id = reg.next_id;
         reg.next_id += 1;
-        reg.hooks.push(RegisteredHook { id, hook });
+        reg.hooks.push(RegisteredHook { id, filter: HookFilter::new(hook.wants), callback: hook.callback });
         id
     }
 
@@ -127,8 +166,11 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
     }
 
     pub fn has_matching_hooks(&self, touched: &TypeMask) -> bool {
-        let reg = self.hooks.lock();
-        reg.hooks.iter().any(|h| h.hook.wants.intersects(touched))
+        self.has_matching_hooks_in_schema(&self.schema(), touched)
+    }
+
+    pub fn has_matching_hooks_in_schema(&self, schema: &CompiledSchema, touched: &TypeMask) -> bool {
+        self.hooks.lock().hooks.iter_mut().any(|h| h.filter.resolve(schema).intersects(touched))
     }
 
     pub fn has_any_hooks(&self) -> bool {
@@ -138,10 +180,11 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
     /// Returns the union of all `TypeMask`s registered across Rust `beforeCommit` hooks
     /// (`TypeMask::empty()` when no Rust hooks are registered).
     pub fn hook_type_mask(&self) -> TypeMask {
-        let reg = self.hooks.lock();
+        let schema = self.schema();
+        let mut reg = self.hooks.lock();
         let mut mask = TypeMask::empty();
-        for h in &reg.hooks {
-            mask.union_with(&h.hook.wants);
+        for h in &mut reg.hooks {
+            mask.union_with(h.filter.resolve(&schema));
         }
         mask
     }
@@ -241,7 +284,10 @@ pub(super) fn finish_open_under_write_lock<S: KvStore>(
     let dbs = SystemDbs::open_or_create(&mut txn)?;
     txn.put(dbs.meta, META_FORMAT_MAGIC_KEY, DB_FORMAT_MAGIC)?;
     txn.put(dbs.meta, META_FORMAT_VERSION_KEY, &DB_FORMAT_VERSION.to_le_bytes())?;
-    let empty = CompiledSchema::empty();
+    let mut empty = CompiledSchema::empty();
+    getrandom::fill(&mut empty.dataset_id)
+        .map_err(|e| ElmdbError::new(ErrorCode::Internal, format!("cannot initialize dataset ID: {e}")))?;
+    txn.put(dbs.meta, b"dataset_id", &empty.dataset_id)?;
     let encoded = serde_json::to_vec(&empty).map_err(|e| ElmdbError::new(ErrorCode::Internal, e.to_string()))?;
     txn.put(dbs.meta, META_SCHEMA_KEY, &encoded)?;
     txn.put(dbs.meta, META_SCHEMA_EPOCH_KEY, &empty.epoch.to_le_bytes())?;
@@ -304,8 +350,24 @@ pub(super) fn load_schema<R: KvRead>(txn: &R, dbs: &SystemDbs) -> Result<Compile
     let bytes = txn
         .get(dbs.meta, META_SCHEMA_KEY)?
         .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "missing meta schema"))?;
-    let schema: CompiledSchema = serde_json::from_slice(&bytes)
+    let mut schema: CompiledSchema = serde_json::from_slice(&bytes)
         .map_err(|e| ElmdbError::new(ErrorCode::Corrupted, format!("corrupt meta schema: {e}")))?;
+    // Earlier v3 databases have no dataset ID and keep the legacy zero identity.
+    if let Some(id) = txn.get(dbs.meta, b"dataset_id")? {
+        schema.dataset_id =
+            id.as_ref().try_into().map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid dataset ID"))?;
+    }
+    schema.replacement_epoch = read_generation(txn, dbs, b"replacement_epoch")?;
+    if schema.replacement_epoch != 0
+        && let Some(catalog) = txn.get(dbs.meta, elmdb_storage::hook_catalog::META_HOOK_CATALOG)?
+    {
+        schema.hook_catalog = Some(Arc::new(
+            serde_json::from_slice(&catalog)
+                .map_err(|e| ElmdbError::new(ErrorCode::Corrupted, format!("invalid hook catalog: {e}")))?,
+        ));
+    }
+    // Before cursor_epoch was persisted the fingerprint included the physical fence.
+    schema.cursor_epoch = read_optional_generation(txn, dbs, b"cursor_epoch")?.unwrap_or(schema.replacement_epoch);
     Ok(schema)
 }
 

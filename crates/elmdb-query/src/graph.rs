@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrd};
 
 use elmdb_engine::{
-    EntityKey, RelKindId, SystemDbs, TypeId, row::decode_row_header_ref, scan_adj_out_raw, visit_adj_in_with_cursor,
+    EntityKey, RelKindId, SystemDbs, TypeId, row::decode_row_header_ref, visit_adj_in_with_cursor,
     visit_adj_out_with_cursor,
 };
 use elmdb_storage::{KvCursor, KvRead, LockScopeId, MetaLock};
@@ -420,32 +420,68 @@ impl CsrGraph {
         let mut targets = Vec::new();
         let mut weights = weighted.then(Vec::new);
 
+        let mut adj_cur = txn.cursor(dbs.adj)?;
+        // For small induced subsets, a handful of point probes can rule out
+        // every internal edge without walking (and paging in) large fanouts.
+        let mut may_have_edges = n > 8;
+        if !may_have_edges {
+            for &node in &nodes {
+                sink.on_adj_read(node, EdgeDir::In);
+                if elmdb_engine::has_incoming_edges(&mut adj_cur, node)? {
+                    may_have_edges = true;
+                    break;
+                }
+            }
+        }
         for (step_idx, &u_key) in nodes.iter().enumerate() {
             if step_idx & 63 == 0 {
                 check_cancel(opts.cancel)?;
             }
             sink.on_adj_read(u_key, EdgeDir::Out);
-            let mut edges = scan_adj_out_raw(txn, dbs, u_key, rel_kinds)?;
-            // Deterministic edge ordering by target EntityKey ascending.
-            edges.sort_by_key(|(dst, _, _)| *dst);
-            for (dst, w, _) in edges {
-                if let Ok(v_idx) = nodes.binary_search(&dst) {
-                    let ew = if weighted { if w.is_finite() && w > 0.0 { w } else { 0.0 } } else { 1.0 };
-                    if weighted && ew <= 0.0 {
-                        continue;
-                    }
-                    targets.push(v_idx as u32);
-                    if let Some(ref mut ws) = weights {
-                        ws.push(ew);
-                    }
-                    approx_bytes = approx_bytes.saturating_add(if weighted { 12 } else { 4 });
-                    if approx_bytes > opts.max_heap_bytes {
-                        return Err(ElmdbError::new(
-                            ErrorCode::ResourceLimit,
-                            "graph projection edges exceed memory budget",
-                        ));
-                    }
+            if !may_have_edges {
+                offsets.push(0);
+                continue;
+            }
+            // Keep only induced edges. A vertex may have millions of neighbors
+            // outside this projection. Poll even when every edge is rejected.
+            let begin = targets.len();
+            let mut edges = Vec::new();
+            let mut examined = 0usize;
+            visit_adj_out_with_cursor(&mut adj_cur, u_key, rel_kinds, |dst, w, _| {
+                examined += 1;
+                if examined & 255 == 0 {
+                    check_cancel(opts.cancel)?;
                 }
+                let Ok(v_idx) = nodes.binary_search(&dst) else {
+                    return Ok(());
+                };
+                if weighted && (!w.is_finite() || w <= 0.0) {
+                    return Ok(());
+                }
+                approx_bytes = approx_bytes.saturating_add(if weighted { 12 } else { 4 });
+                let scratch =
+                    if weighted { (edges.len() + 1).saturating_mul(std::mem::size_of::<(u32, f64)>()) } else { 0 };
+                if approx_bytes.saturating_add(scratch) > opts.max_heap_bytes {
+                    return Err(ElmdbError::new(
+                        ErrorCode::ResourceLimit,
+                        "graph projection edges exceed memory budget",
+                    ));
+                }
+                if weighted {
+                    edges.push((v_idx as u32, w));
+                } else {
+                    targets.push(v_idx as u32);
+                }
+                Ok(())
+            })?;
+            if let Some(ref mut ws) = weights {
+                edges.sort_by_key(|&(v, _)| v);
+                for (idx, weight) in edges {
+                    targets.push(idx);
+                    ws.push(weight);
+                }
+            } else {
+                targets[begin..].sort_unstable();
             }
             offsets.push(
                 u32::try_from(targets.len())

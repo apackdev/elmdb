@@ -31,6 +31,8 @@ pub const TOP_K_HEAP_THRESHOLD: usize = 16_384;
 pub enum OrderPlan {
     /// Direct `TAG_TYPE_LIVE` / `TAG_TYPE_TRASHED` scan for `OrderSpec::EntityKey(Asc | Desc)`.
     TypeKeyOrder,
+    /// Seek through the external ID map, applying type and trash visibility before the limit.
+    ExternalIdOrder,
     /// Direct ICU-collated `Order` index scan (`None | Offset | Cursor::Field`).
     OrderIndex(IndexId),
     /// Direct single-field `Value` index scan or keyset seek (`None | Offset | Cursor::Field`).
@@ -51,7 +53,9 @@ impl OrderPlan {
     pub fn order_index_id(self) -> Option<IndexId> {
         match self {
             Self::OrderIndex(id) | Self::ValueIndex(id) | Self::CompoundValueOrder(id) => Some(id),
-            Self::TypeKeyOrder | Self::ScoreLimit { .. } | Self::TopKHeap | Self::FullSort => None,
+            Self::TypeKeyOrder | Self::ExternalIdOrder | Self::ScoreLimit { .. } | Self::TopKHeap | Self::FullSort => {
+                None
+            }
         }
     }
 }
@@ -154,6 +158,7 @@ pub enum GraphAnalyzeShape {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum OrderShape {
     EntityKey(OrderDir),
+    ExternalId(OrderDir),
     Score(OrderDir),
     Field { field: FieldId, dir: OrderDir, locale: Option<String> },
 }
@@ -336,6 +341,7 @@ fn shape_node(node: &LogicalNode) -> NodeShape {
             input: Box::new(shape_node(input)),
             order: match order {
                 OrderSpec::EntityKey(d) => OrderShape::EntityKey(*d),
+                OrderSpec::ExternalId(d) => OrderShape::ExternalId(*d),
                 OrderSpec::Score(d) => OrderShape::Score(*d),
                 OrderSpec::Field { field, dir, locale } => {
                     OrderShape::Field { field: *field, dir: *dir, locale: locale.clone() }

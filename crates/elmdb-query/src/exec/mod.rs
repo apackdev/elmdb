@@ -10,8 +10,7 @@ use std::sync::{Arc, OnceLock};
 use elmdb_engine::{
     Cardinality, CompiledSchema, DecodedFieldRef, EXTRA_BLOB_FIELD_ID, Engine, EntityKey, FieldDirProbe, FieldId,
     FieldKind, FieldMask, IndexDef, IndexId, IndexKind, PackedRow, PackedRowLayout, PackedRowRef, RelKindId, ScalarRef,
-    SystemDbs, TypeId, count_type_keys, decode_spilled_blob_value, decode_spilled_extra_blob_into, read_commit_seq,
-    read_maint_seq, read_packed_field,
+    SystemDbs, TypeId, count_type_keys, read_commit_seq, read_maint_seq,
     row::{blob_key, decode_row_header_ref},
     scan_adj_in_raw, scan_adj_out_raw, scan_all_type_keys_directed, scan_live_type_keys_by_offset,
     scan_live_type_keys_directed, visit_adj_in_with_cursor, visit_adj_out_with_cursor,
@@ -55,6 +54,7 @@ mod covering;
 mod ctx;
 mod filter;
 mod graph_eval;
+mod hydrate;
 mod order_slice;
 mod score;
 mod stream;
@@ -72,6 +72,7 @@ use self::covering::*;
 use self::ctx::*;
 use self::filter::*;
 use self::graph_eval::*;
+use self::hydrate::HydrationBatch;
 use self::order_slice::*;
 use self::score::*;
 use self::stream::*;
@@ -238,6 +239,8 @@ pub struct QueryOutput {
     pub result: QueryResult,
     pub explain: ExplainPlan,
     pub next_cursor: Option<Cursor>,
+    /// Allowance left for the caller to encode the continuation (if any).
+    pub remaining_heap_bytes: usize,
     /// External string IDs captured directly from index postings (`store_ext_id: true`) so
     /// boundary materialization (`Ids` / `Hits` / cursors) avoids secondary primary-row lookups.
     pub resolved_ext_ids: FxHashMap<EntityKey, String>,
@@ -283,7 +286,7 @@ impl QueryEngine {
         let Some(scope) = scope else {
             return Ok(None);
         };
-        if !txn.is_read_only() {
+        if !txn.is_read_only() || txn.tracks_reads() {
             return Ok(None);
         }
         let txnid = txn.txnid();
@@ -405,6 +408,8 @@ impl QueryEngine {
         recorder: &mut dyn QueryReadRecorder,
         mode: ExecMode,
     ) -> Result<QueryOutput> {
+        let mut heap_used = 0;
+        charge_plan_cursors(&plan.root, &mut ScanBudget::new(&mut heap_used, budgets.max_heap_bytes, budgets.cancel))?;
         let meta_arc = self.snapshot_meta_for(scope, txn, &dbs, schema)?;
         let meta_ref = meta_arc.as_deref();
         let force_unoptimized = mode == ExecMode::ForceUnoptimizedScan;
@@ -444,15 +449,14 @@ impl QueryEngine {
             schema,
             dbs,
             collators: &self.collators,
-            csr_cache: scope.map(|_| &self.csr_cache),
+            csr_cache: scope.filter(|_| !txn.tracks_reads()).map(|_| &self.csr_cache),
             meta_cache: meta_ref,
             cached_strategy: strategy_opt.as_deref(),
             order_plan_consumed: false,
             budgets,
             recorder,
             explain,
-            heap_used: 0,
-            row_cache: FxHashMap::default(),
+            heap_used,
             raw_row_cache: FxHashMap::default(),
             visibility_cache: FxHashMap::default(),
             resolved_ext_ids: FxHashMap::default(),
@@ -460,6 +464,7 @@ impl QueryEngine {
             cache_raw_rows: plan_benefits_from_raw_cache(&plan.root),
             regex_cache,
             force_unoptimized,
+            last_page_ordinal: 0,
             last_emitted_pair: None,
             last_cursor_field_value: None,
         };
@@ -491,6 +496,7 @@ impl QueryEngine {
             let cnt = value::count_eq(ctx.txn, db, &[val])?;
             ctx.explain.rows_returned = 1;
             return Ok(QueryOutput {
+                remaining_heap_bytes: ctx.remaining_heap(),
                 result: QueryResult::Count(cnt),
                 explain: ctx.explain,
                 next_cursor: None,
@@ -512,6 +518,7 @@ impl QueryEngine {
                         ctx.explain.count_pushdown = true;
                         ctx.explain.rows_returned = 1;
                         return Ok(QueryOutput {
+                            remaining_heap_bytes: ctx.remaining_heap(),
                             result: QueryResult::Count(cnt),
                             explain: ctx.explain,
                             next_cursor: None,
@@ -543,6 +550,7 @@ impl QueryEngine {
                             ctx.explain.count_pushdown = true;
                             ctx.explain.rows_returned = 1;
                             return Ok(QueryOutput {
+                                remaining_heap_bytes: ctx.remaining_heap(),
                                 result: QueryResult::Count(total),
                                 explain: ctx.explain,
                                 next_cursor: None,
@@ -564,7 +572,13 @@ impl QueryEngine {
 
         let result = eval_root(&mut ctx, &plan.root)?;
         let next_cursor = compute_next_cursor(&mut ctx, &plan.root)?;
-        Ok(QueryOutput { result, explain: ctx.explain, next_cursor, resolved_ext_ids: ctx.resolved_ext_ids })
+        Ok(QueryOutput {
+            remaining_heap_bytes: ctx.remaining_heap(),
+            result,
+            explain: ctx.explain,
+            next_cursor,
+            resolved_ext_ids: ctx.resolved_ext_ids,
+        })
     }
 }
 
@@ -576,7 +590,7 @@ fn compute_next_cursor<R: KvRead>(ctx: &mut ExecCtx<'_, R>, root: &LogicalNode) 
         } => input.as_ref(),
         other => other,
     };
-    let LogicalNode::OrderSlice { order, limit: Some(lim), .. } = order_node else {
+    let LogicalNode::OrderSlice { input, order, limit: Some(lim), .. } = order_node else {
         return Ok(None);
     };
     if *lim == 0 {
@@ -585,17 +599,37 @@ fn compute_next_cursor<R: KvRead>(ctx: &mut ExecCtx<'_, R>, root: &LogicalNode) 
     let Some((last_key, last_score)) = ctx.last_emitted_pair else {
         return Ok(None);
     };
-    match order {
-        OrderSpec::EntityKey(_) => Ok(Some(Cursor::EntityKey(last_key))),
-        OrderSpec::Score(_) => Ok(last_score.is_finite().then_some(Cursor::Score { score: last_score, key: last_key })),
+    let boundary = match order {
+        OrderSpec::EntityKey(_) => Cursor::EntityKey(last_key),
+        OrderSpec::ExternalId(_) => {
+            let id = ctx.read_external_id(last_key)?;
+            ctx.charge_heap(id.len())?;
+            Cursor::Field { value: CanonicalValue::String(id), key: last_key }
+        }
+        OrderSpec::Score(_) if !last_score.is_finite() => return Ok(None),
+        OrderSpec::Score(_) => Cursor::Score { score: last_score, key: last_key },
         OrderSpec::Field { field, .. } => {
             let val = match ctx.last_cursor_field_value.take() {
                 Some((k, f, v)) if k == last_key && f == *field => v,
-                _ => ctx.read_field(last_key, *field)?.flatten().unwrap_or(CanonicalValue::Null),
+                _ => {
+                    let value = ctx.read_field(last_key, *field)?.flatten().unwrap_or(CanonicalValue::Null);
+                    ctx.charge_heap(value_payload_bytes(&value))?;
+                    value
+                }
             };
-            Ok(Some(Cursor::Field { value: val, key: last_key }))
+            Cursor::Field { value: val, key: last_key }
         }
+    };
+    // Only the boundary key can straddle a page. Avoid a set of every ID in
+    // the input and retain ordinary keysets when the boundary is unique.
+    if ctx.last_page_ordinal > 0
+        && let Some(keys) = order_slice::literal_input(input)
+        && keys.iter().filter(|&&key| key == last_key).nth(1).is_some()
+    {
+        ctx.charge_heap(size_of::<Cursor>())?;
+        return Ok(Some(Cursor::Occurrence { boundary: Box::new(boundary), ordinal: ctx.last_page_ordinal }));
     }
+    Ok(Some(boundary))
 }
 
 // ---------------------------------------------------------------------------

@@ -208,6 +208,16 @@ try {
   for (const w of workloads) {
     const answer = w.exec();
     w.check(answer);
+    if (w.name === 'page' || w.name === 'page_projected') {
+      // See tests/support/reads.rs. Verify the scoped token on its own store
+      // before normalizing the 16-byte fingerprint for the comparison.
+      assert.match(answer.nextCursor, /^ec1:[0-9a-f]{50}$/);
+      const next = pageSpec(w.name === 'page' ? undefined : ['title', 'sender']);
+      next.steps[1].afterCursor = answer.nextCursor;
+      const rows = db.query(next).rows;
+      assert.deepEqual(rows.map(row => row.id), Array.from({ length: 50 }, (_, i) => id(7 * PER_CHANNEL + 50 + i)));
+      answer.nextCursor = 'ec1:' + '0'.repeat(32) + answer.nextCursor.slice(36);
+    }
     const canonical = Buffer.from(
       JSON.stringify(answer, (_k, v) => (v instanceof Uint8Array ? Array.from(v) : v)),
       'utf8',

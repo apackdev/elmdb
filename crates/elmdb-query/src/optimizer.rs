@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 /// collator stamp checks, and opened index `SubDbHandle`s for a single read-only `(scope, txnid,
 /// schema_epoch)` snapshot.
 pub(crate) struct SnapshotMetaCache {
+    pub(crate) cut_cache: value::CutCache,
     scope: LockScopeId,
     txnid: u64,
     schema_epoch: u64,
@@ -39,6 +40,7 @@ impl SnapshotMetaCache {
             txnid,
             schema_epoch,
             maint_seq,
+            cut_cache: Default::default(),
             ready: RwLock::new(FxHashMap::default()),
             order_stamps: RwLock::new(FxHashMap::default()),
             handles: RwLock::new(FxHashMap::default()),
@@ -836,6 +838,15 @@ pub(crate) fn plan_order_slice<R: KvRead>(
     let has_nonzero_offset = matches!(after, Some(Cursor::Offset(o)) if *o > 0);
     let supports_entity_key_after = is_none_or_offset || matches!(after, Some(Cursor::EntityKey(_)));
     let supports_field_after = is_none_or_offset || matches!(after, Some(Cursor::Field { .. }));
+
+    if matches!(
+        input,
+        LogicalNode::Source(SourceSpec::Type { .. } | SourceSpec::Types { .. } | SourceSpec::AllEntities { .. })
+    ) && matches!(order, OrderSpec::ExternalId(_))
+        && supports_field_after
+    {
+        return Ok((OrderPlan::ExternalIdOrder, None));
+    }
 
     // 1. Direct `TAG_TYPE_LIVE` / `TAG_TYPE_TRASHED` scan for `OrderSpec::EntityKey(Asc | Desc)`.
     if let LogicalNode::Source(SourceSpec::Type { include_trashed, .. }) = input

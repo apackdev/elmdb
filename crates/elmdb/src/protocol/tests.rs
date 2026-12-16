@@ -60,6 +60,49 @@ fn stack3_protocol_cursor_codec_index_status_and_bounds() {
     let ord_sc = OrderSpec::Score(OrderDir::Desc);
     let ord_f = OrderSpec::Field { field: FieldId(1), dir: OrderDir::Asc, locale: None };
 
+    for dir in [OrderDir::Asc, OrderDir::Desc] {
+        let legacy = OrderSpec::Field { field: FieldId(u16::MAX), dir, locale: None };
+        let nested = |order| LogicalNode::Distinct {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(src.clone()),
+                order,
+                after: None,
+                limit: Some(7),
+            }),
+        };
+        // Same outer order, different inputs. A token from a nested
+        // order must never resume the unfiltered source or the reverse order.
+        let nested_hash = |dir| plan_cursor_fingerprint(&schema, &nested(OrderSpec::ExternalId(dir)), &ord_sc);
+        let hash = nested_hash(dir);
+        // Captured with the ec1 encoder from 68e9970d before changing
+        // the formatter. Freeze bytes in both directions and both positions.
+        let (nested_token, direct_token) = match dir {
+            OrderDir::Asc => (
+                "ec1:d5c864e79e9244fd96ea49556be618b0020700000000000000000000000000f03f",
+                "ec1:05fe7f3f235999ae3767c6a2a8e40abb0307000000000000000802000000c3a9",
+            ),
+            OrderDir::Desc => (
+                "ec1:67be98345f7ce560deb675583db85e43020700000000000000000000000000f03f",
+                "ec1:f24953535562f79ecd914c7a154258750307000000000000000802000000c3a9",
+            ),
+        };
+        let direct = OrderSpec::ExternalId(dir);
+        let fingerprint = plan_cursor_fingerprint(&schema, &src, &direct);
+        let boundary = Cursor::Field { value: CanonicalValue::String("é".into()), key: EntityKey(7) };
+        assert_eq!(decode_opaque_cursor(direct_token, &fingerprint, &direct).unwrap(), boundary);
+        assert_eq!(encode_opaque_cursor(&fingerprint, &boundary), direct_token);
+        assert_eq!(hash, plan_cursor_fingerprint(&schema, &nested(legacy.clone()), &ord_sc));
+        let token = encode_opaque_cursor(&hash, &Cursor::Score { score: 1.0, key: EntityKey(7) });
+        assert_eq!(token, nested_token);
+        assert!(decode_opaque_cursor(&token, &plan_cursor_fingerprint(&schema, &src, &ord_sc), &ord_sc).is_err());
+        if dir == OrderDir::Asc {
+            assert!(decode_opaque_cursor(&token, &nested_hash(OrderDir::Desc), &ord_sc).is_err());
+        }
+        assert_eq!(
+            plan_cursor_fingerprint(&schema, &src, &legacy),
+            plan_cursor_fingerprint(&schema, &src, &OrderSpec::ExternalId(dir))
+        );
+    }
     let h_ek = plan_cursor_fingerprint(&schema, &src, &ord_ek);
     let h_sc = plan_cursor_fingerprint(&schema, &src, &ord_sc);
     let h_f = plan_cursor_fingerprint(&schema, &src, &ord_f);
@@ -76,6 +119,22 @@ fn stack3_protocol_cursor_codec_index_status_and_bounds() {
     mutated_schema.types[0].additional_fields = !mutated_schema.types[0].additional_fields;
     assert_ne!(h_ek, plan_cursor_fingerprint(&mutated_schema, &src, &ord_ek));
 
+    // The value, temporary bytes and hex string have different lifetimes.
+    // Prove the exact wire charge independently of the execution plan.
+    for cursor in [
+        Cursor::EntityKey(EntityKey(42)),
+        Cursor::Offset(123),
+        Cursor::Score { score: 1.25, key: EntityKey(7) },
+        Cursor::Occurrence {
+            boundary: Box::new(Cursor::Field { value: CanonicalValue::String("λ".into()), key: EntityKey(42) }),
+            ordinal: 1,
+        },
+    ] {
+        let token = encode_opaque_cursor(&h_ek, &cursor);
+        let bytes = token.len() + (token.len() - OPAQUE_CURSOR_PREFIX.len()) / 2;
+        assert_eq!(budgeted_cursor(Some(&cursor), bytes).unwrap(), Some(&cursor));
+        assert_eq!(budgeted_cursor(Some(&cursor), bytes - 1).unwrap_err().code, ErrorCode::ResourceLimit);
+    }
     let t_ek = encode_opaque_cursor(&h_ek, &Cursor::EntityKey(EntityKey(42)));
     assert_eq!(decode_opaque_cursor(&t_ek, &h_ek, &ord_ek).unwrap(), Cursor::EntityKey(EntityKey(42)));
     let t_sc = encode_opaque_cursor(&h_sc, &Cursor::Score { score: 1.25, key: EntityKey(7) });
@@ -1339,4 +1398,44 @@ fn protocol_coerce_comprehensive_boundaries() {
         .code,
         ErrorCode::ValidationFailed
     );
+}
+
+#[test]
+fn occurrence_cursor_requires_a_complete_positive_ordinal_on_a_keyset() {
+    let hash = [7; 16];
+    let order = OrderSpec::EntityKey(OrderDir::Asc);
+    let encode =
+        |boundary, ordinal| encode_opaque_cursor(&hash, &Cursor::Occurrence { boundary: Box::new(boundary), ordinal });
+    let decode = |token: &str| decode_opaque_cursor(token, &hash, &order);
+    let key = Cursor::EntityKey(EntityKey(11));
+    let valid = encode(key.clone(), 3);
+    assert_eq!(decode(&valid).unwrap(), Cursor::Occurrence { boundary: Box::new(key.clone()), ordinal: 3 });
+    assert_eq!(decode(&encode(key, 0)).unwrap_err().code, ErrorCode::InvalidArgument);
+    // Reject each partial suffix without borrowing bytes from the key.
+    for missing in 1..=8 {
+        let truncated = &valid[..valid.len() - 2 * missing];
+        assert_eq!(decode(truncated).unwrap_err().code, ErrorCode::InvalidArgument);
+    }
+    assert_eq!(decode(&encode(Cursor::Offset(11), 3)).unwrap_err().code, ErrorCode::InvalidArgument);
+}
+
+#[test]
+fn resume_reserves_scratch_and_retains_only_the_decoded_key() {
+    let hash = [3; 16];
+    let order = OrderSpec::ExternalId(OrderDir::Asc);
+    let field = Cursor::Field { key: EntityKey(17), value: CanonicalValue::String("é界".into()) };
+    let payload = "é界".len();
+    let occurrence = Cursor::Occurrence { boundary: Box::new(field.clone()), ordinal: 2 };
+    for (expected, retained) in [(field, payload), (occurrence, payload + size_of::<Cursor>())] {
+        let token = encode_opaque_cursor(&hash, &expected);
+        let scratch = (token.len() - OPAQUE_CURSOR_PREFIX.len()) / 2;
+        let run = |max| {
+            let mut used = 0;
+            let mut budget = elmdb_wire::ScanBudget::new(&mut used, max, None);
+            let value = decode_cursor_budgeted(&token, &hash, &order, &mut budget)?;
+            Ok::<_, ElmdbError>((value, used))
+        };
+        assert_eq!(run(scratch + retained - 1).unwrap_err().code, ErrorCode::ResourceLimit);
+        assert_eq!(run(scratch + retained).unwrap(), (expected, retained));
+    }
 }

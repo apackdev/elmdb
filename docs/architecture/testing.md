@@ -223,7 +223,9 @@ produces a fast wrong number:
 - **Rust/Node cross-validated read profile (`crates/elmdb/examples/read-allocations.rs`,
   `crates/elmdb-node/bench/reads.mjs`, `scripts/{check-read-profile.py,test-read-profile.py}`):** runs in `ci.yml`'s
   `repo` job (`read-profile-smoke` artifact) and asserts byte-identical canonical answer SHA-256 digests between Rust
-  `dhat` allocation counts and Node N-API timing runs.
+  `dhat` allocation counts and Node N-API timing runs. Each independently created store has a different dataset ID.
+  The page workloads verify that their unmodified cursors return the next 50 IDs, then normalize only the 16-byte
+  cursor fingerprint in the comparison. The cursor kind, key, and row payloads remain in the digest.
 - **Head-to-head SQLite & recovery benchmarks (`crates/elmdb-node/bench/against-sqlite.mjs`,
   `scripts/measure-recovery.mjs`):** compares elmdb v2 against Node's built-in `node:sqlite` (WAL + FTS5) with exact
   answer agreement (`--notes 2000` smoke-tested in `ci.yml`'s `repo` job), and profiles fresh-process recovery, rebuild,

@@ -91,8 +91,18 @@ const THEN: &[Step] = &[
     step("tests", &["cargo", "nextest", "run", "--workspace"]),
     step("tests (diagnostics)", &["cargo", "nextest", "run", "-p", "elmdb", "--features", "diagnostics"]),
     step(
-        "tests (op-counts: read_counts)",
-        &["cargo", "nextest", "run", "-p", "elmdb", "--features", "op-counts", "-E", "binary(read_counts)"],
+        "tests (op-counts)",
+        &[
+            "cargo",
+            "nextest",
+            "run",
+            "-p",
+            "elmdb",
+            "--features",
+            "op-counts",
+            "-E",
+            "binary(read_counts) | binary(review_cut)",
+        ],
     ),
     step(
         "tests (failpoints)",

@@ -32,12 +32,17 @@ mod reports;
 mod schema;
 
 #[cfg(test)]
+mod query_boundaries;
+
+#[cfg(test)]
 #[path = "tests.rs"]
 mod stack3_protocol_tests;
 
 use self::coerce::*;
 pub use self::coerce::{canonical_to_json, json_to_canonical, parse_edge_dir};
+pub(crate) use self::compile::compile_budgeted;
 pub use self::compile::{compile_query_spec, compile_query_spec_canonical};
+pub(crate) use self::cursor::budgeted_cursor;
 use self::cursor::*;
 use self::materialize::*;
 pub use self::materialize::{

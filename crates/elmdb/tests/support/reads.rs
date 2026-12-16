@@ -71,8 +71,29 @@ impl Workload {
     /// Executes, checks every row/field value against the deterministic oracle, and returns the
     /// canonical JSON bytes (byte-identical to `JSON.stringify` on `elmdb-node`).
     pub fn assert_answer(&self, db: &Database, rows: usize) -> Vec<u8> {
-        let value = self.execute_json(db);
+        let mut value = self.execute_json(db);
         (self.check)(&value, rows);
+        if let ReadOp::Query(spec) = &self.op
+            && let Some(QueryStep::OrderSlice { limit: Some(50), .. }) = spec.steps.last()
+        {
+            // Independently seeded fixtures have different dataset IDs. Prove
+            // the actual continuation first, then normalize only the 16-byte
+            // scope fingerprint for the cross-language digest (reads.mjs).
+            let token = value["nextCursor"].as_str().expect("page cursor");
+            let hex = token.strip_prefix("ec1:").unwrap();
+            assert_eq!(hex.len(), 50);
+            assert!(hex.bytes().all(|c| c.is_ascii_hexdigit()));
+            let mut next = spec.clone();
+            let Some(QueryStep::OrderSlice { after_cursor, .. }) = next.steps.last_mut() else { unreachable!() };
+            *after_cursor = Some(token.to_owned());
+            let answer = db.execute_query_spec(&next, ExecBudgets::default()).unwrap();
+            let QueryAnswerBody::Rows { rows } = answer.body else { panic!("expected next page") };
+            assert_eq!(rows.len(), 50);
+            for (offset, row) in rows.iter().enumerate() {
+                assert_eq!(row.id, id(7 * PER_CHANNEL + 50 + offset));
+            }
+            value["nextCursor"] = json!(format!("ec1:{}{}", "0".repeat(32), &hex[32..]));
+        }
         serde_json::to_vec(&value).unwrap()
     }
 }

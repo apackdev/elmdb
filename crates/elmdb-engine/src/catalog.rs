@@ -619,6 +619,11 @@ impl Eq for CompiledSchemaCache {}
 
 #[derive(Debug)]
 struct CompiledSchemaLookup {
+    // Unscoped queries bind names above the physical slot range. These IDs
+    // only exist in query plans, never in a stored row or index definition.
+    max_slot: u16,
+    aliases: rustc_hash::FxHashMap<String, FieldId>,
+    alias_names: Vec<String>,
     active_types_by_name: rustc_hash::FxHashMap<String, usize>,
     any_types_by_name: rustc_hash::FxHashMap<String, usize>,
     types_by_id: Vec<Option<std::num::NonZeroU32>>,
@@ -669,7 +674,24 @@ impl CompiledSchemaLookup {
             indexes_by_type.entry(idx.type_id).or_default().push(i);
         }
 
+        let max_slot = types.iter().flat_map(TypeDef::fields).map(|f| f.id.0).max().unwrap_or(0);
+        let mut aliases = rustc_hash::FxHashMap::default();
+        let mut alias_names = Vec::new();
+        if types.len() > 1 {
+            for f in types.iter().flat_map(TypeDef::fields).filter(|f| !f.archived) {
+                if !aliases.contains_key(&f.name)
+                    && alias_names.len() < usize::from((u16::MAX - 1).saturating_sub(max_slot))
+                {
+                    let id = FieldId(u16::MAX - 1 - alias_names.len() as u16);
+                    alias_names.push(f.name.clone());
+                    aliases.insert(f.name.clone(), id);
+                }
+            }
+        }
         Self {
+            max_slot,
+            aliases,
+            alias_names,
             active_types_by_name,
             any_types_by_name,
             types_by_id,
@@ -684,6 +706,18 @@ impl CompiledSchemaLookup {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompiledSchema {
+    /// Generation of the dataset in the snapshot. Never import this from serialized schema.
+    #[serde(skip)]
+    pub replacement_epoch: u64,
+    /// Logical pagination generation. Backups retain it across a physical fence reset.
+    #[serde(skip)]
+    pub cursor_epoch: u64,
+    /// Random identity of the initialized database. A backup shares its history.
+    #[serde(skip)]
+    pub dataset_id: [u8; 16],
+    /// Local hook continuity is independent of portable schema metadata.
+    #[serde(skip)]
+    pub(crate) hook_catalog: Option<std::sync::Arc<elmdb_storage::hook_catalog::HookCatalog>>,
     pub epoch: u64,
     pub next_type_id: u16,
     pub next_rel_kind_id: u16,
@@ -717,6 +751,10 @@ impl CompiledSchema {
             types,
             relations,
             indexes,
+            replacement_epoch: 0,
+            cursor_epoch: 0,
+            dataset_id: [0; 16],
+            hook_catalog: None,
             lookup: CompiledSchemaCache::default(),
         }
     }
@@ -726,6 +764,34 @@ impl CompiledSchema {
     }
 
     #[inline]
+    pub fn query_field(&self, name: &str) -> Option<FieldId> {
+        self.lookup().aliases.get(name).copied()
+    }
+
+    pub fn is_query_binding(&self, field: FieldId) -> bool {
+        field.0 > self.lookup().max_slot
+    }
+
+    pub fn physical_field(&self, ty: TypeId, binding: FieldId) -> Option<FieldId> {
+        if !self.is_query_binding(binding) {
+            return Some(binding);
+        }
+        let idx = usize::from((u16::MAX - 1).checked_sub(binding.0)?);
+        let name = self.lookup().alias_names.get(idx)?;
+        self.type_by_id(ty)?.field_by_name(name).map(|f| f.id)
+    }
+
+    pub fn projects_field(&self, ty: TypeId, mask: &FieldMask, slot: FieldId) -> bool {
+        mask.contains(slot)
+            || (self.types.len() > 1
+                && self
+                    .type_by_id(ty)
+                    .and_then(|t| t.field_by_id(slot))
+                    .filter(|f| !f.archived)
+                    .and_then(|f| self.query_field(&f.name))
+                    .is_some_and(|id| mask.contains(id)))
+    }
+
     fn lookup(&self) -> &CompiledSchemaLookup {
         self.lookup.0.get_or_init(|| {
             std::sync::Arc::new(CompiledSchemaLookup::build(&self.types, &self.relations, &self.indexes))
@@ -1306,10 +1372,13 @@ impl CompiledSchema {
 
         let epoch = prev.map_or(1, |p| p.epoch.saturating_add(1));
 
-        Ok((
-            CompiledSchema::from_parts(epoch, next_type_id, next_rel_kind_id, next_index_id, types, relations, indexes),
-            diff,
-        ))
+        let mut next =
+            CompiledSchema::from_parts(epoch, next_type_id, next_rel_kind_id, next_index_id, types, relations, indexes);
+        next.replacement_epoch = prev.map_or(0, |p| p.replacement_epoch);
+        next.cursor_epoch = prev.map_or(0, |p| p.cursor_epoch);
+        next.dataset_id = prev.map_or([0; 16], |p| p.dataset_id);
+        next.hook_catalog = prev.and_then(|p| p.hook_catalog.clone());
+        Ok((next, diff))
     }
 
     /// O(1) metadata rename of a field on an active type (0 rows rewritten, 0 indexes rebuilt).

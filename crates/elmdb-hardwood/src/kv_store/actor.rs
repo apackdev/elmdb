@@ -107,6 +107,7 @@ pub(super) fn run_write_loop(
     commit_seq: u64,
     trimmed_through: Option<Seq>,
     depth: u32,
+    issued: &mut u64,
     queue: &Queue<WriteCmd>,
 ) -> Result<WriteLoopExit, WriteLoopErr> {
     while let Some(cmd) = queue.recv() {
@@ -255,6 +256,7 @@ pub(super) fn run_write_loop(
                         commit_seq,
                         trimmed_through,
                         next_depth,
+                        issued,
                         queue,
                     )
                 }) {
@@ -311,7 +313,7 @@ pub(super) fn run_write_loop(
                 reply.send(read_cursor_tx(tx, &name));
             }
             WriteCmd::AdvanceCursor { name, expected, spec, reply } => {
-                reply.send(advance_cursor_tx(tx, &name, expected.as_ref(), &spec));
+                reply.send(advance_cursor_in_unit(tx, &name, expected.as_ref(), &spec, issued));
             }
             WriteCmd::ResetCursor { name, reply } => {
                 reply.send(reset_cursor_tx(tx, &name));
@@ -457,6 +459,9 @@ pub(super) fn run_actor_thread(
     };
     startup_reply.send(Ok(info));
 
+    // Rolling back the root restores the persisted cursor counter, too.
+    // Keep one issuance floor for every eager and lazy unit on this actor.
+    let mut issued_cursor_rev = 0;
     while let Some(cmd) = cmd_queue.recv() {
         match cmd {
             ActorCmd::BeginRead { kept, ro_queue, reply } => {
@@ -516,7 +521,17 @@ pub(super) fn run_actor_thread(
                             phase: elmdb_storage::UnitPhase::Writing { reads_from, commit_seq },
                         }));
                     }
-                    match run_write_loop(tx, registry, &mut overlay, reads_from, commit_seq, trimmed, 0, &unit_queue)? {
+                    match run_write_loop(
+                        tx,
+                        registry,
+                        &mut overlay,
+                        reads_from,
+                        commit_seq,
+                        trimmed,
+                        0,
+                        &mut issued_cursor_rev,
+                        &unit_queue,
+                    )? {
                         WriteLoopExit::CommitRoot(cr) => {
                             commit_reply_slot = Some(cr);
                             Ok(())
@@ -564,7 +579,7 @@ pub(super) fn run_actor_thread(
                     continue;
                 }
                 let trimmed = store.known_trimmed_through();
-                run_lazy_unit_loop(&store, trimmed, &unit_queue, reply);
+                run_lazy_unit_loop(&store, trimmed, &unit_queue, reply, &mut issued_cursor_rev);
             }
             ActorCmd::Committed { reply } => {
                 reply.send(store.committed());

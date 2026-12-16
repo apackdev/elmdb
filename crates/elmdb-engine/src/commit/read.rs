@@ -346,9 +346,11 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
     /// [`Self::publish_schema_monotonic`] *outside* the snapshot without violating lock order.
     pub fn resolve_schema_for_tracked_txn<R: KvRead>(&self, ro: &R) -> Result<(Arc<CompiledSchema>, bool)> {
         let _ = read_maint_seq(ro, &self.dbs)?;
-        let _ = ro.get(self.dbs.meta, b"replacement_epoch")?;
-        let disk_epoch = read_schema_epoch(ro, &self.dbs)?;
         let cached = self.schema();
+        if let Some(snapshot) = schema_after_reset(ro, &self.dbs, &cached)? {
+            return Ok((snapshot, false));
+        }
+        let disk_epoch = read_schema_epoch(ro, &self.dbs)?;
         match disk_epoch.cmp(&cached.epoch) {
             std::cmp::Ordering::Equal => Ok((cached, false)),
             std::cmp::Ordering::Greater => Ok((Arc::new(load_schema(ro, &self.dbs)?), true)),
@@ -399,6 +401,10 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                     let func = f.take().expect("with_read_pinned closure invoked once");
                     return Ok(Step::Done(func(ro, &cached)?));
                 }
+                if let Some(snapshot) = schema_after_reset(ro, &self.dbs, &cached)? {
+                    let func = f.take().expect("with_read_pinned closure invoked once");
+                    return Ok(Step::Done(func(ro, &snapshot)?));
+                }
                 let disk_epoch = read_schema_epoch(ro, &self.dbs)?;
                 if cached.epoch == disk_epoch {
                     if seq != 0 {
@@ -445,6 +451,9 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
             let seq = ro.txnid();
             if seq != 0 && verified_seq.load(Ordering::Acquire) == seq {
                 return Ok((ro, cached));
+            }
+            if let Some(snapshot) = schema_after_reset(&ro, &self.dbs, &cached)? {
+                return Ok((ro, snapshot));
             }
             let disk_epoch = read_schema_epoch(&ro, &self.dbs)?;
             if cached.epoch == disk_epoch {
@@ -809,6 +818,55 @@ pub(super) fn bump_maint_seq<W: KvMut>(txn: &mut W, dbs: &SystemDbs) -> Result<u
     let next = read_maint_seq(txn, dbs)?.saturating_add(1);
     txn.put(dbs.meta, META_MAINT_SEQ_KEY, &next.to_le_bytes())?;
     Ok(next)
+}
+
+pub(super) fn read_generation<R: KvRead>(txn: &R, dbs: &SystemDbs, key: &[u8]) -> Result<u64> {
+    Ok(read_optional_generation(txn, dbs, key)?.unwrap_or(0))
+}
+
+pub(super) fn read_optional_generation<R: KvRead>(txn: &R, dbs: &SystemDbs, key: &[u8]) -> Result<Option<u64>> {
+    txn.get(dbs.meta, key)?
+        .map(|bytes| {
+            bytes
+                .as_ref()
+                .try_into()
+                .map(u64::from_be_bytes)
+                .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid generation counter"))
+        })
+        .transpose()
+}
+
+// Readers of a reset database can continue when the entire catalog is
+// unchanged. The reset snapshot must stay local: publishing it would also
+// advance the handle's write fence without an explicit adoption.
+fn schema_after_reset<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    cached: &CompiledSchema,
+) -> Result<Option<Arc<CompiledSchema>>> {
+    let generation = read_generation(txn, dbs, b"replacement_epoch")?;
+    if generation == cached.replacement_epoch {
+        return Ok(None);
+    }
+    let mut snapshot = load_schema(txn, dbs)?;
+    let cursor_epoch = std::mem::replace(&mut snapshot.cursor_epoch, cached.cursor_epoch);
+    snapshot.replacement_epoch = cached.replacement_epoch;
+    if &snapshot != cached {
+        return Err(ElmdbError::new(ErrorCode::DataReplaced, "catalog replaced; adopt the replacement before reading"));
+    }
+    snapshot.replacement_epoch = generation;
+    snapshot.cursor_epoch = cursor_epoch;
+    Ok(Some(Arc::new(snapshot)))
+}
+
+pub(super) fn verify_dataset<R: KvRead>(txn: &R, dbs: &SystemDbs, schema: &CompiledSchema) -> Result<()> {
+    if read_generation(txn, dbs, b"replacement_epoch")? != schema.replacement_epoch {
+        return Err(ElmdbError::new(
+            ErrorCode::DataReplaced,
+            "database replaced; adopt the replacement before continuing",
+        ));
+    }
+    Ok(())
 }
 
 pub fn read_schema_epoch<R: KvRead>(txn: &R, dbs: &SystemDbs) -> Result<u64> {
@@ -1386,6 +1444,14 @@ where
     F: FnMut(EntityKey, f64, RelKindId) -> Result<()>,
 {
     visit_adj_raw_with_cursor(cur, TAG_ADJ_OUT, src, kinds, f)
+}
+
+/// A single lower-bound probe, independent of the degree of this vertex.
+pub fn has_incoming_edges<'a, C: KvCursor<'a>>(cur: &mut C, node: EntityKey) -> Result<bool> {
+    let mut prefix = [0; 9];
+    prefix[0] = TAG_ADJ_IN;
+    prefix[1..].copy_from_slice(&node.to_be_bytes());
+    Ok(cur.seek_ge(&prefix)?.is_some_and(|(key, _)| key.starts_with(&prefix)))
 }
 
 /// Visits incoming edges `(source_entity, weight, kind)` into `dst` using a caller-owned cursor on `dbs.adj`.

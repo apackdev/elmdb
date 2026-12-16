@@ -145,7 +145,18 @@ pub(super) fn resolve_field_def<'a>(
             break;
         }
     }
-    found.ok_or_else(|| ElmdbError::new(ErrorCode::UnknownField, format!("unknown field '{field}'")))
+    let (slot, kind) =
+        found.ok_or_else(|| ElmdbError::new(ErrorCode::UnknownField, format!("unknown field '{field}'")))?;
+    if schema.types.iter().any(|ty| ty.field_by_id(slot).is_some_and(|f| f.archived || f.name != field)) {
+        let binding = schema.query_field(field).ok_or_else(|| {
+            ElmdbError::new(
+                ErrorCode::InvalidArgument,
+                "mixed field binding exceeds available slots; scope the query to a type",
+            )
+        })?;
+        return Ok((binding, kind));
+    }
+    Ok((slot, kind))
 }
 
 pub(super) fn resolve_field_id(

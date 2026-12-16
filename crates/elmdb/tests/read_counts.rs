@@ -2759,17 +2759,11 @@ fn stage_d1_single_partition_value_and_keyset_bounds_counts() {
             }))
         });
         assert_eq!(paged_tag_ids, expected_tag_ids, "Path 1 by_tag (with >240B cut ties) {dir_str} mismatch");
-        let mut saw_cut_tie_reads = false;
+        // The full query above warmed this snapshot's six-row collision group.
+        // Resuming inside it should only need to resolve the last emitted cursor.
         for (idx, c_t) in tag_counts.iter().enumerate() {
-            if c_t.entity_gets > 1 {
-                saw_cut_tie_reads = true;
-            }
-            assert!(
-                c_t.entity_gets <= 7,
-                "Path 1 by_tag {dir_str} page {idx} must read primary rows ONLY for the 6-row cut tie group: {c_t:?}"
-            );
+            assert!(c_t.entity_gets <= 1, "Path 1 by_tag {dir_str} page {idx} reread a warm tie group: {c_t:?}");
         }
-        assert!(saw_cut_tie_reads, "Path 1 by_tag {dir_str} limit=4 must split and drain the 6-row cut tie group");
 
         // -----------------------------------------------------------------------
         // Path 2: `CompoundValueOrder` (`WHERE threadId = 't1' ORDER BY seq Asc/Desc LIMIT 20` -> `ids()`)

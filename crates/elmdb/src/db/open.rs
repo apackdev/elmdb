@@ -142,6 +142,9 @@ impl Database {
         self.forbid_inside_txn(op_name)?;
         let prev_epoch = eng.schema().epoch;
         let (compiled, diff) = f(&eng)?;
+        for hook in self.host_hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter_mut() {
+            hook.filter.resolve(&compiled);
+        }
         if compiled.epoch != prev_epoch {
             let (seq, maint_seq, epoch) = retry_on_snapshot_expired(|| {
                 eng.with_read_pinned(|ro, ro_schema| {

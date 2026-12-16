@@ -13,7 +13,10 @@ op-counts = []
 
 [dependencies]
 elmdb-storage.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 hardwood.workspace = true
+getrandom.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

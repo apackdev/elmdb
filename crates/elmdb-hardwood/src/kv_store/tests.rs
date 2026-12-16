@@ -621,6 +621,32 @@ fn stage1b_holds_in_tx_eager_lazy_poison_and_recovery() {
 }
 
 #[test]
+fn cursor_revision_survives_aborted_roots_across_lazy_and_eager_units() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = HardwoodKvStore::open(dir.path(), false).unwrap();
+    let spec = CursorAdvanceSpec {
+        position: crate::CursorPositionTarget::ThisCommit,
+        pass: crate::CursorPassTarget::None,
+        version: 1,
+    };
+    let mut lazy = store.begin_lazy_write().unwrap();
+    let aborted = lazy.advance_cursor_in_tx("p", None, &spec).unwrap();
+    lazy.abort();
+    let mut eager = store.begin_write().unwrap();
+    let second = eager.advance_cursor_in_tx("p", None, &spec).unwrap();
+    eager.abort();
+    let mut next = store.begin_lazy_write().unwrap();
+    let live = next.advance_cursor_in_tx("p", None, &spec).unwrap();
+    assert_eq!(aborted.native_pin, live.native_pin);
+    assert!(aborted.rev < second.rev && second.rev < live.rev);
+    for stale in [aborted, second] {
+        assert!(matches!(next.advance_cursor_in_tx("p", Some(&stale), &spec), Err(HardwoodError::CursorMoved)));
+    }
+    next.commit().unwrap();
+    store.close();
+}
+
+#[test]
 fn stage1c2b_list_cursors_for_dump_tracks_caught_up_behind_pass_reset_and_foreign_thread() {
     let dir = tempfile::tempdir().unwrap();
     let store = std::sync::Arc::new(HardwoodKvStore::open(dir.path(), false).unwrap());
@@ -694,7 +720,7 @@ fn stage1c2b_list_cursors_for_dump_tracks_caught_up_behind_pass_reset_and_foreig
             &CursorAdvanceSpec {
                 position: crate::CursorPositionTarget::Concrete(crate::ChangedPosition {
                     sequence: c_caught.position.sequence,
-                    key: Some("e2".into()),
+                    key: Some("0001:e2".into()),
                 }),
                 pass: crate::CursorPassTarget::None,
                 version: 5,

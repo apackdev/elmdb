@@ -87,23 +87,24 @@ Concurrency models execute production code on deterministic schedulers instead o
   equally across uniform random schedules, PCT depth 2, and PCT depth 3, printing any failing schedule for
   `shuttle::replay`.
 
-All modelable synchronization primitives live in `crates/elmdb-storage/src/locks.rs` (`elmdb_storage::locks::sync::*`
-and the L1–L5 ordered locks `SchemaEpochLock`, `MapGate`, `WriterLock`, `DbiPublishGate`, `MetaLock`, `MetaRwLock`).
-In default/release builds these compile directly to `parking_lot` and `std::sync` with zero overhead; under `--cfg loom`
-or `--cfg shuttle`, Loom/Shuttle replace the underlying mutexes, rwlocks, condvars, atomics, and thread-locals (with
-L1–L5 lock-order tracking active even in `--release` model builds).
+The lock hierarchy in `crates/elmdb-storage/src/locks.rs` has three domains. A thread may take the schema epoch,
+writer and metadata locks in that order within a database. Under `--cfg loom` or `--cfg shuttle` the models use the
+scheduler's locks, condition variables, atomics and thread-locals through `elmdb_storage::locks::sync`. Normal builds
+use `parking_lot` and `std::sync`.
 
 Four production concurrency models run in CI (`ci.yml` `loom` and `shuttle` jobs) and deep runs (`models.yml`):
 
-1. **Lock hierarchy (`crates/elmdb-storage/src/locks_model.rs` — Loom + Shuttle):** L1–L5 ordering,
+1. **Lock hierarchy (`crates/elmdb-storage/src/locks_model.rs` — Loom + Shuttle):** L1–L3 ordering,
    `SchemaEpochLock`, `WriterLock`, `MetaLock`, `MetaRwLock`, and cross-database `LockScopeId` isolation.
 2. **Durability worker (`crates/elmdb-hardwood/src/durability_model.rs` — Shuttle):** real `DurabilityWorker`
    under concurrent waiter coalescing, cross-epoch `Lost`/watermark isolation, uncommitted future sequence rejection,
    sync refusals, shutdown races, and callback/backend panic isolation.
-3. **Database close & drain lifecycle (`crates/elmdb/src/lifecycle.rs` & `crates/elmdb/src/db_lifecycle_model.rs` — Loom + Shuttle):**
+3. **Database close and replacement (`crates/elmdb/src/lifecycle.rs` & `crates/elmdb/src/db_lifecycle_model.rs` — Loom + Shuttle):**
    real `DbLifecycle<T>` `enter_op()`/`LifecycleGuard`/`close()` `SeqCst` + `Condvar` drain handshake guaranteeing
    `Arc::strong_count == 1` before handle teardown, concurrent `close()` waiter outcome sharing, zero-timeout &
-   bounded-yield behavior, and `MarkCloseDone` panic safety.
+   bounded-yield behavior, and `MarkCloseDone` panic safety. The replacement model holds an active operation while
+   another thread requests replacement. It checks that the callback runs with the claim held after the last guard
+   drops and that the next operation sees the new handle after the claim clears.
 4. **Live-query hub & scheduler (`crates/elmdb-invalidation/src/model.rs` — Shuttle):** real `LiveQueryHub` +
    `Engine<SimKvStore, SimClock>` + `QueryEngine` verifying zero-false-negative concurrent registration/commit,
    overlapping `rerun_query_watch` `run_id` + 3-clock fencing, and race-free `stop_watches()` / `unregister_watch()`.
@@ -176,10 +177,14 @@ workspace target directory.
   verified killed or removed. `.github/workflows/release.yml` fails closed on `v*` release tags while any `mutants` or
   `mutants-model` issue remains open.
 - **Concurrency-model mutants (`.github/workflows/model-mutants.yml`, `scripts/mutants-models.py`):** runs on a weekly
-  cron schedule and on demand (`workflow_dispatch`); mutates each file guarded by the five Shuttle models (`locks`,
-  `durability`, `lifecycle`, `group_commit`, `invalidation`) under `--cfg shuttle` and tests each mutant against its
+  cron schedule and on demand (`workflow_dispatch`); mutates the code covered by the four Shuttle models (`locks`,
+  `durability`, `lifecycle`, `invalidation`) under `--cfg shuttle` and tests each mutant against its
   Shuttle model alone (200,000 schedules, re-tested at 2,000,000 schedules if missed). `cargo xtask check-model-parity`
   enforces exact model-list parity across `ci.yml`, `models.yml`, `model-mutants.yml`, and `scripts/mutants-models.py`.
+
+The old LMDB `UnitSlot` and its `wait_while_open` method are gone in v3. Its test-only `is_being_claimed` probe was
+compiled out under both schedulers. For [#327](https://github.com/spankyed/elmdb/issues/327), the relevant v3
+models are `locks::model` for writer exclusion and `lifecycle::model` for the replacement claim and drain.
 
 ```sh
 # Test diff mutants against a base ref (two-stage by default)

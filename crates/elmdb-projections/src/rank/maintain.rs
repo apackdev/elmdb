@@ -483,14 +483,18 @@ impl<'a> RankWorkingSet<'a> {
         }
         // Rewiring can seed both signs. A key-ordered cyclic sweep coalesces
         // opposing waves before pushing, instead of chasing the largest
-        // residual back and forth. Use it only with the complete frontier.
+        // residual back and forth. Sinks cannot propagate any mass, so
+        // a sink-only frontier should always absorb the largest change first.
         // Priorities are the negated sweep number, then ascending entity key.
         self.sweep = None;
         if next_dirty_ek.is_none()
             && let Some(first) = self.heap.entries.first()
         {
             let sign = self.nodes[first.idx.as_usize()].node.r.is_sign_positive();
-            if self.heap.entries.iter().any(|v| self.nodes[v.idx.as_usize()].node.r.is_sign_positive() != sign) {
+            let mut frontier = self.heap.entries.iter().map(|v| &self.nodes[v.idx.as_usize()].node);
+            if frontier.clone().any(|node| node.r.is_sign_positive() != sign)
+                && frontier.any(|node| node.out_weight != 0.0)
+            {
                 self.sweep = Some(0.0);
                 for entry in &mut self.heap.entries {
                     entry.priority = 0.0;
@@ -754,7 +758,9 @@ pub fn flush_rank<S: KvStore, C: Clock>(engine: &Engine<S, C>, index_id: IndexId
     Ok(total)
 }
 
-/// Runs in-memory Gauss-Southwell / cyclic ZLG pushes over a CSR graph, preserving the exact
+pub(super) const EAGER_PUSH_CAP: usize = 1_000_000;
+
+/// Runs bounded FIFO pushes over a fresh CSR graph, preserving the exact
 /// linear residual invariant `r(v) = (1 - α) + α * Σ (w/out_w) * x(u) - x(v)`.
 pub(super) fn converge_in_memory(
     offsets: &[usize],
@@ -763,9 +769,15 @@ pub(super) fn converge_in_memory(
     alpha: f64,
     eps: f64,
     max_pushes: usize,
-) -> (Vec<f64>, Vec<f64>, usize) {
+) -> Result<(Vec<f64>, Vec<f64>, usize)> {
     let n = offsets.len().saturating_sub(1);
     let teleport = 1.0 - alpha;
+    // Fresh residuals are nonnegative. Absorbing d adds d to the estimates
+    // and removes d from the residuals at a sink, or (1 - alpha) * d elsewhere.
+    // This O(1) hint avoids fixed-point arithmetic on every edge. Only a
+    // verified balance can terminate the build before the work cap.
+    let rate = RankBudget::rate(alpha);
+    let mut balance = teleport * n as f64;
     let mut x = vec![0.0f64; n];
     let mut r = vec![teleport; n];
     let mut queue: VecDeque<usize> = (0..n).collect();
@@ -780,27 +792,48 @@ pub(super) fn converge_in_memory(
         if pushes >= max_pushes {
             break;
         }
-        x[u] += delta;
+        // A unit-probability self-loop has no external effects. Sum its
+        // geometric series in one push, including any later arrivals.
+        let edges = offsets[u]..offsets[u + 1];
+        let self_loop = targets[edges.clone()] == [u];
+        let absorbed = if self_loop { delta / teleport } else { delta };
+        x[u] += absorbed;
         r[u] = 0.0;
         pushes += 1;
-        let mass = alpha * delta;
-        for e in offsets[u]..offsets[u + 1] {
-            let v = targets[e];
-            r[v] += mass * probs[e];
-            if r[v].abs() > eps && !in_queue[v] {
-                debug_assert!(!in_queue[v], "node enqueued twice in ZLG work queue");
-                debug_assert!(r[v].abs() > eps, "sub-epsilon node enqueued in ZLG work queue");
-                in_queue[v] = true;
-                queue.push_back(v);
-                debug_assert!(queue.len() <= n, "ZLG work queue exceeded vertex count");
+        balance -= absorbed * (rate + if edges.is_empty() { 1.0 } else { teleport });
+        if !self_loop {
+            let mass = alpha * delta;
+            for e in edges {
+                let v = targets[e];
+                r[v] += mass * probs[e];
+                if r[v].abs() > eps && !in_queue[v] {
+                    debug_assert!(!in_queue[v], "node enqueued twice in ZLG work queue");
+                    debug_assert!(r[v].abs() > eps, "sub-epsilon node enqueued in ZLG work queue");
+                    in_queue[v] = true;
+                    queue.push_back(v);
+                    debug_assert!(queue.len() <= n, "ZLG work queue exceeded vertex count");
+                }
             }
         }
+        if balance.is_sign_negative() {
+            let mut budget = RankBudget::new(RankMeta { damping: alpha, epsilon: eps, node_count: n as u64 });
+            for (&estimate, &residual) in x.iter().zip(&r) {
+                budget.replace(0.0, 0.0, estimate, residual)?;
+            }
+            if budget.settled() {
+                break;
+            }
+            // Rounding gave a premature signal. Fall back to the queue or
+            // push cap, keeping verification to one linear scan per rebuild.
+            balance = f64::INFINITY;
+        }
     }
-    (x, r, pushes)
+    Ok((x, r, pushes))
 }
 
-/// Initializes a Push PageRank index from primary entities + adjacency (exact ZLG invariant holds immediately!).
-/// When `converge_now == true`, also runs ZLG pushes to convergence synchronously in memory before writing LMDB once.
+/// Initializes a Push PageRank index from primary entities and adjacency.
+/// An eager build is queryable when published. If its synchronous push cap
+/// runs out before convergence, background maintenance or flush resumes it.
 pub fn rebuild_in_txn<W: KvMut>(
     txn: &mut W,
     dbs: &SystemDbs,
@@ -862,8 +895,8 @@ pub fn rebuild_in_txn<W: KvMut>(
     }
 
     let (x, r) = if converge_now {
-        let max_total = n.saturating_mul(500).min(1_000_000);
-        let (x, r, _) = converge_in_memory(&offsets, &targets, &probs, meta.damping, meta.epsilon, max_total);
+        let max_total = n.saturating_mul(500).min(EAGER_PUSH_CAP);
+        let (x, r, _) = converge_in_memory(&offsets, &targets, &probs, meta.damping, meta.epsilon, max_total)?;
         (x, r)
     } else {
         (vec![0.0f64; n], vec![teleport; n])

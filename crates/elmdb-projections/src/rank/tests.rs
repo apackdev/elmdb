@@ -19,28 +19,28 @@ fn converge_in_memory_enforces_budget_eps_and_requeue() {
     let probs = [0.5, 0.5, 1.0];
 
     // Exact push budget cutoff: max_pushes = 2 stops after exactly 2 pushes (kills += -> -=/*=, >= -> >/<).
-    let (x2, r2, pushes2) = converge_in_memory(&offsets, &targets, &probs, 0.85, 1e-6, 2);
+    let (x2, r2, pushes2) = converge_in_memory(&offsets, &targets, &probs, 0.85, 1e-6, 2).unwrap();
     assert_eq!(pushes2, 2);
     assert!(x2[0] > 0.0 && x2[1] > 0.0);
     assert!(r2[0] > 1e-6);
 
     // Zero budget: 0 pushes, x stays 0.0, r stays 1 - alpha.
-    let (x0, r0, pushes0) = converge_in_memory(&offsets, &targets, &probs, 0.85, 1e-6, 0);
+    let (x0, r0, pushes0) = converge_in_memory(&offsets, &targets, &probs, 0.85, 1e-6, 0).unwrap();
     assert_eq!(pushes0, 0);
     assert_eq!(x0, vec![0.0, 0.0]);
     assert!((r0[0] - 0.15).abs() < 1e-12);
 
     // Exact eps cutoff: when eps == (1.0 - alpha), delta.abs() <= eps skips all pushes (kills <= -> <).
     let exact_teleport = 1.0 - 0.85_f64;
-    let (xe, _, pushese) = converge_in_memory(&offsets, &targets, &probs, 0.85, exact_teleport, 100);
+    let (xe, _, pushese) = converge_in_memory(&offsets, &targets, &probs, 0.85, exact_teleport, 100).unwrap();
     assert_eq!(pushese, 0);
     assert_eq!(xe, vec![0.0, 0.0]);
 
-    // Full convergence: every residual |r[v]| <= eps, and exact stationary distribution holds:
+    // Global convergence: normalized error is bounded, and the residual invariant holds:
     // x0 = 0.15 + 0.85*(0.5*x0 + x1), x1 = 0.15 + 0.85*(0.5*x0) => x0 > x1 > 0.
-    let (xf, rf, pushes_full) = converge_in_memory(&offsets, &targets, &probs, 0.85, 1e-6, 10_000);
+    let (xf, rf, pushes_full) = converge_in_memory(&offsets, &targets, &probs, 0.85, DEFAULT_EPSILON, 10_000).unwrap();
     assert!(pushes_full > 10);
-    assert!(rf.iter().all(|v| v.abs() <= 1e-6), "unconverged residuals: {rf:?}");
+    assert!(2.0 * rf.iter().sum::<f64>() <= DEFAULT_TOLERANCE * 0.15 * xf.iter().sum::<f64>());
     assert!(xf[0] > xf[1] && xf[1] > 0.0);
     let expected_x0 = 0.15 + 0.85 * (0.5 * xf[0] + xf[1]);
     let expected_x1 = 0.15 + 0.85 * (0.5 * xf[0]);
@@ -50,14 +50,43 @@ fn converge_in_memory_enforces_budget_eps_and_requeue() {
     // Exact power-of-two IEEE-754 boundary (`alpha = 0.5, eps = 0.375`) on a 2-cycle:
     // push 0 -> r[1] = 0.75; push 1 -> r[0] = 0.5 * 0.75 = 0.375 == eps must NOT requeue node 0
     // (kills `r[v].abs() > eps` -> `>=`).
-    let (x_eq, r_eq, pushes_eq) = converge_in_memory(&[0, 1, 2], &[1, 0], &[1.0, 1.0], 0.5, 0.375, 100);
+    let (x_eq, r_eq, pushes_eq) = converge_in_memory(&[0, 1, 2], &[1, 0], &[1.0, 1.0], 0.5, 0.375, 100).unwrap();
     assert_eq!(pushes_eq, 2);
     assert_eq!(x_eq, vec![0.5, 0.75]);
     assert_eq!(r_eq, vec![0.375, 0.0]);
 
     // Empty graph: 0 pushes, empty outputs.
-    let (x_empty, r_empty, p_empty) = converge_in_memory(&[0], &[], &[], 0.85, 1e-6, 100);
+    let (x_empty, r_empty, p_empty) = converge_in_memory(&[0], &[], &[], 0.85, 1e-6, 100).unwrap();
     assert_eq!((x_empty.len(), r_empty.len(), p_empty), (0, 0, 0));
+}
+
+#[test]
+fn eager_rank_build_obeys_global_budget_and_hard_cap() {
+    // Two vertices in a cycle plus one sink. Exact residuals after p
+    // cycle pushes sum to 0.15 * (1 + 0.85) * 0.85^(p - 1).
+    let (_, _, pushes) =
+        converge_in_memory(&[0, 1, 2, 2], &[1, 0], &[1.0, 1.0], DEFAULT_DAMPING, DEFAULT_EPSILON, EAGER_PUSH_CAP)
+            .unwrap();
+    assert_eq!(pushes, 77);
+
+    // This many independent self-loops used to exhaust the eager cap.
+    let n = 13_500;
+    let offsets = (0..=n).collect::<Vec<_>>();
+    let targets = (0..n).collect::<Vec<_>>();
+    let probs = vec![1.0; n];
+    let (x, r, pushes) =
+        converge_in_memory(&offsets, &targets, &probs, DEFAULT_DAMPING, DEFAULT_EPSILON, EAGER_PUSH_CAP).unwrap();
+    assert_eq!(pushes, n);
+    assert!(x.iter().all(|&x| x == 1.0));
+    assert!(r.iter().all(|&r| r == 0.0));
+
+    // A backwards ring moves one hop per pass, exhausting the real cap.
+    let ring = (0..n).map(|u| (u + n - 1) % n).collect::<Vec<_>>();
+    let (x, r, pushes) =
+        converge_in_memory(&offsets, &ring, &probs, DEFAULT_DAMPING, DEFAULT_EPSILON, EAGER_PUSH_CAP).unwrap();
+    assert_eq!(pushes, 1_000_000);
+    assert!(2.0 * r.iter().sum::<f64>() > DEFAULT_TOLERANCE * 0.15 * x.iter().sum::<f64>());
+    assert!(r.iter().any(|&v| v > DEFAULT_EPSILON));
 }
 
 #[test]
@@ -1155,6 +1184,44 @@ fn legacy_rank_meta_remains_readable_until_rebuild_and_checks_validate_the_exten
             Ok(())
         })
         .unwrap();
+}
+
+#[test]
+fn sink_only_frontier_absorbs_the_dominant_change_in_either_key_order() {
+    // Adding one edge moves ~1.18e-4 to the new target and removes ~1.09e-7
+    // from each old target. Only the new target needs a push to meet the bound.
+    let n = 1_080;
+    for new_target in [1, n + 1] {
+        let engine = open_rank_test_sim("/sim-rank-sinks");
+        let mut ops = Vec::new();
+        for i in 0..=n + 1 {
+            ops.push(WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some(i.to_string()),
+                fields: vec![("name".into(), CanonicalValue::String(i.to_string()))],
+            });
+        }
+        let link = |i: usize| WireOp::Link {
+            source: EntityTarget::ExternalId("0".into()),
+            rel_kind: "refs".into(),
+            target: EntityTarget::ExternalId(i.to_string()),
+            weight: None,
+            info: None,
+        };
+        ops.extend((1..=n + 1).filter(|&i| i != new_target).map(link));
+        engine.execute_batch(&ops).unwrap();
+        let schema = engine.schema();
+        let def = schema.indexes.iter().find(|i| i.name == "r").unwrap();
+        flush_rank(&engine, def.id).unwrap();
+        engine.execute_batch(&[link(new_target)]).unwrap();
+        assert_eq!(flush_rank(&engine, def.id).unwrap(), 1);
+
+        let key = engine.get_row(&new_target.to_string()).unwrap().unwrap().key;
+        let (ro, _) = engine.begin_read_pinned().unwrap();
+        let db = ro.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let expected = 0.15 + 0.1275 / (n + 1) as f64;
+        assert!((rank_of(&ro, db, key).unwrap().unwrap() - expected).abs() < 1e-12);
+    }
 }
 
 #[test]

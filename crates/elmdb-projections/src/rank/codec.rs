@@ -53,8 +53,12 @@ pub(super) struct RankBudget {
 impl RankBudget {
     const SCALE: f64 = (1_u64 << 48) as f64;
 
+    pub(super) fn rate(damping: f64) -> f64 {
+        (DEFAULT_TOLERANCE * (1.0 - damping) * 0.5).next_down()
+    }
+
     pub(super) fn new(meta: RankMeta) -> Self {
-        Self { rate: (DEFAULT_TOLERANCE * (1.0 - meta.damping) * 0.5).next_down(), balance: Some(0) }
+        Self { rate: Self::rate(meta.damping), balance: Some(0) }
     }
 
     pub(super) fn decode(meta: RankMeta, raw: &[u8]) -> Self {

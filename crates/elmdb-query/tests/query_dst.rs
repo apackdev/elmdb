@@ -5403,6 +5403,114 @@ fn similarity_matches_independent_relations_oracle_across_random_graphs() {
 }
 
 #[test]
+fn open_lowest_ten_order_index_drive_scans_bounded_batches() {
+    use elmdb_query::ExecMode;
+    let (engine, _reg, ids) = open_sim(BuildPolicy::EagerInSchemaChange);
+    let qe = QueryEngine::new(16);
+    let ops: Vec<_> = (0..2000i64)
+        .map(|i| {
+            // Half the tags alternate. The "tail" probe encounters two early
+            // hits, then a long run of misses before the other matches.
+            let tag = if i % 2 == 0 {
+                "open"
+            } else if !(4..1364).contains(&i) {
+                "tail"
+            } else if i == 7 {
+                "rare"
+            } else {
+                "other"
+            };
+            WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some(format!("n-{i:04}")),
+                fields: vec![
+                    ("tag".into(), CanonicalValue::String(tag.into())),
+                    ("score".into(), CanonicalValue::Int(i / 16)),
+                ],
+            }
+        })
+        .collect();
+    engine.execute_batch(&ops).unwrap();
+
+    let make_plan = |tag: &str, dir, after, limit, terminal| {
+        LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(LogicalNode::Filter {
+                    input: Box::new(LogicalNode::Source(SourceSpec::Type {
+                        type_id: ids.note_type,
+                        include_trashed: false,
+                    })),
+                    expr: FilterExpr::Eq(ids.tag, CanonicalValue::String(tag.into())),
+                }),
+                order: OrderSpec::Field { field: ids.score, dir, locale: None },
+                after,
+                limit: Some(limit),
+            }),
+            terminal,
+        })
+    };
+    let run = |tag: &str, dir, after, limit| {
+        let plan = make_plan(tag, dir, after, limit, TerminalSpec::Ids);
+        let out = qe.execute(&engine, &plan, ExecBudgets::default()).unwrap();
+        let reference =
+            qe.execute_with_mode(&engine, &plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+        assert_eq!(out.result, reference.result);
+        assert_eq!(out.next_cursor, reference.next_cursor);
+        out
+    };
+
+    for dir in [OrderDir::Asc, OrderDir::Desc] {
+        let mut after = None;
+        for _ in 0..2 {
+            let page = run("open", dir, after, 10);
+            assert_eq!(page.explain.order_pushdown.as_deref(), Some("note_score"));
+            // One posting batch, one output batch. At most 20 predicate
+            // reads and a single read of the cursor field, including ties.
+            assert!(page.explain.batches_pulled <= 2, "{:?}", page.explain);
+            assert!(page.explain.rows_scanned <= 21, "{:?}", page.explain);
+            assert_eq!(page.resolved_ext_ids.len(), 10);
+            after = page.next_cursor;
+            assert!(after.is_some());
+        }
+    }
+
+    // A budget that covers the winners needn't cover rejected postings.
+    let plan = make_plan("open", OrderDir::Asc, None, 10, TerminalSpec::Ids);
+    let bounded = |max_heap_bytes| ExecBudgets { max_heap_bytes, ..Default::default() };
+    qe.execute(&engine, &plan, bounded(1_024)).unwrap();
+    assert_eq!(qe.execute(&engine, &plan, bounded(128)).unwrap_err().code, ErrorCode::ResourceLimit);
+    let cancelled = AtomicBool::new(true);
+    let budgets = ExecBudgets { cancel: Some(&cancelled), ..Default::default() };
+    assert_eq!(qe.execute(&engine, &plan, budgets).unwrap_err().code, ErrorCode::Cancelled);
+
+    let exists = make_plan("open", OrderDir::Asc, None, 200, TerminalSpec::Exists);
+    let found = qe.execute(&engine, &exists, ExecBudgets::default()).unwrap();
+    assert_eq!(found.result, QueryResult::Exists(true));
+    assert!(found.explain.rows_scanned <= 2);
+
+    let sparse = run("rare", OrderDir::Asc, None, 10);
+    assert!(sparse.explain.plan_cache_hit);
+    assert!(sparse.explain.order_pushdown.is_none());
+    assert!(sparse.explain.pushed_filters.iter().any(|name| name == "TopKHeap"));
+    let skewed = run("tail", OrderDir::Asc, None, 8);
+    assert!(skewed.explain.order_pushdown.is_none());
+    assert!(skewed.explain.pushed_filters.iter().any(|name| name == "TopKHeap"));
+    // 160 ordered probes + 320 filter hits + at most 8 winner IDs.
+    assert!(skewed.explain.pushed_filters.iter().any(|name| name == "FilteredValueOrder(note_score)"));
+    assert!(skewed.explain.rows_scanned <= 488, "{:?}", skewed.explain);
+    assert_eq!(skewed.resolved_ext_ids.len(), 8);
+    let plan = make_plan("tail", OrderDir::Asc, None, 8, TerminalSpec::Ids);
+    assert_eq!(qe.execute(&engine, &plan, bounded(1_024)).unwrap().result, skewed.result);
+    run("tail", OrderDir::Asc, skewed.next_cursor, 8);
+    run("tail", OrderDir::Desc, None, 8);
+    // The strict cost threshold rejects ties (2 * 250 * 2000 == 1000²).
+    assert!(run("open", OrderDir::Asc, None, 249).explain.order_pushdown.is_some());
+    assert!(run("open", OrderDir::Asc, None, 250).explain.order_pushdown.is_none());
+    assert!(run("open", OrderDir::Asc, Some(Cursor::Offset(5)), 10).explain.order_pushdown.is_none());
+    run("open", OrderDir::Asc, Some(Cursor::Field { value: CanonicalValue::Int(124), key: EntityKey(1998) }), 10);
+}
+
+#[test]
 fn keyset_cursor_index_seeks_match_unoptimized_and_stay_bounded_with_watch_soundness() {
     use elmdb_query::ExecMode;
 

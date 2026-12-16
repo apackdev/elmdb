@@ -60,7 +60,7 @@ The storage primitives below are present on `hardwood` `master` at `82f2845` (in
 
 ### 2.5 Query Acceleration Enabled by `hardwood` Primitives
 - `Snap::count(tree) -> Result<u64, Error>` and `Snap::count_in(tree, range) -> Result<u64, Error>` give O(1) / O(log N) counts (sub-tree aggregate counts) without scanning keys or maintaining separate posting-header count totals.
-  - Further accelerates cost-based filter-vs-order pushdown for filtered Top-K queries (`openLowestTen`; initial LMDB cost model landed in PR `#316`, exact sub-tree counts arrive with `hardwood`).
+  - For filtered Top-K (`openLowestTen`, #303), an untracked snapshot can count type rows N and filter candidates F. When 2KN < F² the first pull requests ceil(KN/F) ordered candidates, capped at 256. If half the filter cardinality fails to fill the page, the filtered heap restarts at the original cursor. Tracked reads and writes skip speculation.
 - `Snap::rank(tree, key) -> Result<u64, Error>` and `Snap::select(tree, n) -> Result<Option<Row>, Error>` give O(log N) rank/offset queries on ordered value/rank trees.
 - `Db::stage(len)` + `Staged::{fill, seal}` + `Tx::link` allow large blobs/embeddings to be written outside the writer lock and linked atomically at commit; inside an open write (`#220`), `Tx::put` spills operations whose framed size exceeds `Record::OPS` (~1 MiB) directly into write-owned pages (synced and read back immediately, leasing nothing), while `Tx::append` chunks payloads exceeding `Record::OPS` into record-sized append operations inside a savepoint.
 - `Db::load()` + `Loading::{put, seal}` + `Tx::plant` enable bulk index builds and compactions outside the writer lock; inside a write, `Tx::load()` + `TxLoading::{put, seal}` + `Tx::drop_tree` + `Tx::plant` (`#219`) enable atomic multi-tree whole-database `replaceWith` / `load` (30–100+ trees) without hitting `LEASES = 64` (note: `Tx::load(&mut self)` borrows `&mut Tx` sequentially and `TxLoading::seal()` currently syncs once per sealed tree).
@@ -166,7 +166,7 @@ Each item below records the `hardwood` session's decision in [spankyed/hardwood#
 - **§2 (`WRITE_CONFLICT` census & caller contract):** Closed in [spankyed/apack-state#165](https://github.com/spankyed/apack-state/pull/165) (`apack-state/docs/deferred/step-replay-on-write-conflict.md` and `apack-state/checks/write-conflict-check.mts`).
 - **§14 (projection cursor ownership):** Closed in [api-decisions.md](api-decisions.md) §14 (no lease in `elmdb`; `Tx::advance` CAS + same-unit read requirement + direct `Tx::reads_from()` + rename to `cursor(name)`; single-consumer enforcement and bounded silent retry in `apack-host`/`apack-sdk`).
 - **Step 5 / pre-cutover performance items:**
-  - `#303` (cost-based filter-vs-order pushdown for `openLowestTen`): landed on `feat/elmdb-v3` in PR `#316` (will use exact `Snap::count` / `Snap::count_in` on `hardwood`).
+  - `#303` (cost-based filter-vs-order pushdown for `openLowestTen`): extends #316 with snapshot counts and bounded fallback under skew (§2.5).
   - `#306` (Push PageRank drain) builds on the indexed heap in `#312`. New and rebuilt indexes stop on a global normalized L1 error budget. Quantized `TAG_DIRTY` and `TAG_ORDER` keys remain a separate proposal in `#313`.
 
 ### 5.1 PageRank convergence and compatibility

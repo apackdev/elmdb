@@ -845,7 +845,7 @@ fn open_lowest_ten_count_in_selectivity_switches_between_order_and_filter_on_war
     let collators = CollatorCache::default();
     let mut dbs_opt = None;
 
-    // 600 tasks: 540 "open" (90%), 55 "closed", 5 "urgent" (0.83%).
+    // 600 tasks: 300 "open" (50%), 295 "closed", 5 "urgent" (0.83%).
     // Separate Value indexes on `status` and `priority` (no compound `(status, priority)` index).
     store
         .write_kv(|tx| {
@@ -881,7 +881,7 @@ fn open_lowest_ten_count_in_selectivity_switches_between_order_and_filter_on_war
             for i in 1u64..=600 {
                 let status = if i % 120 == 0 {
                     "urgent" // 5 rows: 120, 240, 360, 480, 600
-                } else if i % 11 == 0 {
+                } else if i % 2 == 0 {
                     "closed"
                 } else {
                     "open"
@@ -927,8 +927,7 @@ fn open_lowest_ten_count_in_selectivity_switches_between_order_and_filter_on_war
     let scope = Some(elmdb_storage::LockScopeId::fresh());
     store
         .read_kv(|ro| {
-            // 1. High-selectivity filter ("open" = ~90% of rows), small limit (10) ->
-            //    Snap::count_in picks FilteredValueOrder(idx_priority) and stops early!
+            // With alternating matches, a single pull of 20 postings fills the page.
             let open_asc = make_plan("open", OrderDir::Asc, 10);
             let opt_open = qe
                 .execute_with_dbs_scoped(
@@ -962,14 +961,11 @@ fn open_lowest_ten_count_in_selectivity_switches_between_order_and_filter_on_war
                 opt_open.explain
             );
             assert_eq!(opt_open.explain.order_pushdown.as_deref(), Some("idx_priority"));
-            assert!(
-                opt_open.explain.rows_scanned < 40,
-                "openLowestTen must stop early (~11 rows), got rows_scanned={}",
-                opt_open.explain.rows_scanned
-            );
+            assert_eq!(opt_open.explain.batches_pulled, 2);
+            assert_eq!(opt_open.explain.rows_scanned, 20); // 19 predicates + cursor
+            assert_eq!(opt_open.resolved_ext_ids.len(), 10);
 
-            // 2. Low-selectivity filter ("urgent" = 5 rows), SAME PlanShapeKey (warm PlanCache hit!) ->
-            //    Snap::count_in dynamically stays on idx_status + TopKHeap instead of scanning 600 rows!
+            // Reusing the cached plan with a rare literal should stay on the filter index.
             let urgent_asc = make_plan("urgent", OrderDir::Asc, 10);
             let opt_urgent = qe
                 .execute_with_dbs_scoped(
@@ -1012,7 +1008,7 @@ fn open_lowest_ten_count_in_selectivity_switches_between_order_and_filter_on_war
                 opt_urgent.explain.rows_scanned
             );
 
-            // 3. Reverse direction ("open" DESC LIMIT 10) exact parity with ForceUnoptimizedScan.
+            // The descending page starts with a miss and uses all 20 postings.
             let open_desc = make_plan("open", OrderDir::Desc, 10);
             let opt_desc = qe
                 .execute_with_dbs_scoped(
@@ -1039,9 +1035,12 @@ fn open_lowest_ten_count_in_selectivity_switches_between_order_and_filter_on_war
                 )
                 .unwrap();
             assert_eq!(extract_ids(&opt_desc), extract_ids(&raw_desc));
+            assert_eq!(opt_desc.explain.batches_pulled, 2);
+            assert_eq!(opt_desc.explain.rows_scanned, 21); // 20 predicates + cursor
+            assert_eq!(opt_desc.resolved_ext_ids.len(), 10);
             assert!(
                 opt_desc.explain.pushed_filters.iter().any(|p| p == "FilteredValueOrder(idx_priority)"),
-                "DESC high-selectivity query should also use FilteredValueOrder, got explain={:?}",
+                "descending query should also use FilteredValueOrder, got explain={:?}",
                 opt_desc.explain
             );
             Ok::<(), StorageError>(())

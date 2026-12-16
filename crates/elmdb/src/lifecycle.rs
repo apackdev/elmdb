@@ -126,7 +126,11 @@ impl<T> DbLifecycle<T> {
         let _reset = ResetReplacing(&self.replacing);
         {
             let mut lock = self.drain_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            while self.active_ops.load(Ordering::SeqCst) > 0 {
+            // Join the same modification order as the final guard's fetch_sub.
+            // Either we see zero, or that guard acquires the published claim
+            // and notifies us. This also holds under Loom's weaker load/store
+            // model. Only replacement pays for the read-modify-write.
+            while self.active_ops.fetch_add(0, Ordering::AcqRel) > 0 {
                 lock = self.drain_cv.wait(lock).unwrap_or_else(std::sync::PoisonError::into_inner);
             }
         }

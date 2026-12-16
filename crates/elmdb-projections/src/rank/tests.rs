@@ -61,14 +61,56 @@ fn converge_in_memory_enforces_budget_eps_and_requeue() {
 }
 
 #[test]
-fn eager_rank_build_obeys_global_budget_and_hard_cap() {
-    // Two vertices in a cycle plus one sink. Exact residuals after p
-    // cycle pushes sum to 0.15 * (1 + 0.85) * 0.85^(p - 1).
-    let (_, _, pushes) =
-        converge_in_memory(&[0, 1, 2, 2], &[1, 0], &[1.0, 1.0], DEFAULT_DAMPING, DEFAULT_EPSILON, EAGER_PUSH_CAP)
-            .unwrap();
-    assert_eq!(pushes, 77);
+fn eager_queue_orders_vertices_by_first_strict_threshold_crossing() {
+    // Nodes 0 and 1 have already absorbed their teleport. Node 2 sends
+    // exactly epsilon to 0, then three times epsilon to 1. Only node 3's
+    // contribution puts 0 over the threshold, so 1 gets the last push.
+    let (x, r, pushes) = converge_in_memory(&[0, 0, 0, 2, 3], &[0, 1, 0], &[0.25, 0.75, 1.0], 0.5, 0.0625, 5).unwrap();
+    assert_eq!(pushes, 5);
+    assert_eq!(x, [0.5, 0.6875, 0.5, 0.5]);
+    assert_eq!(r, [0.3125, 0.0, 0.0, 0.0]);
+}
 
+#[test]
+fn eager_build_stops_at_the_first_certified_residual_bound() {
+    // Two vertices form a cycle and the third is an isolated sink. After p
+    // cycle pushes the remaining mass is (1 - alpha²) * alpha^(p - 1).
+    for alpha in [0.5_f64, 0.75, DEFAULT_DAMPING] {
+        let teleport = 1.0 - alpha;
+        let (x, r, pushes) =
+            converge_in_memory(&[0, 1, 2, 2], &[1, 0], &[1.0, 1.0], alpha, DEFAULT_EPSILON, 256).unwrap();
+        let residual = |p: i32| (1.0 - alpha * alpha) * alpha.powi(p - 1);
+        let first = (2..256)
+            .find(|&p| {
+                let mass = residual(p);
+                let estimates = 2.0 - mass / teleport + teleport;
+                2.0 * mass <= DEFAULT_TOLERANCE * teleport * estimates
+            })
+            .unwrap();
+        assert_eq!(pushes, first as usize + 1, "two-cycle and sink at damping {alpha}");
+        assert_eq!(x[2], teleport);
+        assert!((r.iter().sum::<f64>() - residual(first)).abs() < 1e-14);
+    }
+
+    // A self-loop absorbs its own teleport and then a later arrival from
+    // node 1. Both geometric sums must accumulate into the same score.
+    let (x, r, pushes) = converge_in_memory(&[0, 1, 2], &[0, 0], &[1.0, 1.0], 0.5, DEFAULT_EPSILON, 3).unwrap();
+    assert_eq!((x, r, pushes), (vec![1.5, 0.5], vec![0.0, 0.0], 3));
+
+    // Send a fraction of node 1's mass back to 0 and the rest to sink 2.
+    // After three pushes R = 0.375 * fraction and S = 2.125 - R. At 1e-15
+    // below the floating cutoff, fixed-point rounding still requires a
+    // fourth push.
+    let rate = DEFAULT_TOLERANCE * 0.25;
+    let fraction = (2.125 * rate / (1.0 + rate) - 1e-15) / 0.375;
+    let (_, _, pushes) =
+        converge_in_memory(&[0, 1, 3, 3], &[1, 0, 2], &[1.0, fraction, 1.0 - fraction], 0.5, DEFAULT_EPSILON, 4)
+            .unwrap();
+    assert_eq!(pushes, 4);
+}
+
+#[test]
+fn eager_rank_build_obeys_hard_cap() {
     // This many independent self-loops used to exhaust the eager cap.
     let n = 13_500;
     let offsets = (0..=n).collect::<Vec<_>>();

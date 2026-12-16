@@ -762,7 +762,7 @@ impl HardwoodKvStore {
                     drop(handle);
                     return Err(HardwoodError::Closed);
                 }
-                ThreadReader { handle, _backup: backup, closed: Arc::clone(&self.actor.closed), epoch_gen: cur_epoch }
+                ThreadReader { handle, backup, closed: Arc::clone(&self.actor.closed), epoch_gen: cur_epoch }
             }
         };
         Ok(ThreadReaderGuard {

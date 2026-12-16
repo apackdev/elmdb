@@ -103,8 +103,9 @@ Four production concurrency models run in CI (`ci.yml` `loom` and `shuttle` jobs
    real `DbLifecycle<T>` `enter_op()`/`LifecycleGuard`/`close()` `SeqCst` + `Condvar` drain handshake guaranteeing
    `Arc::strong_count == 1` before handle teardown, concurrent `close()` waiter outcome sharing, zero-timeout &
    bounded-yield behavior, and `MarkCloseDone` panic safety. The replacement model holds an active operation while
-   another thread requests replacement. It checks that the callback runs with the claim held after the last guard
-   drops and that the next operation sees the new handle after the claim clears.
+   another thread requests replacement. A second reader races publication and must see the matching generation
+   outside the exclusive callback. The models check that the last guard drains before the callback, that the
+   claim clears on either outcome, and that failure preserves the original error and handle.
 4. **Live-query hub & scheduler (`crates/elmdb-invalidation/src/model.rs` — Shuttle):** real `LiveQueryHub` +
    `Engine<SimKvStore, SimClock>` + `QueryEngine` verifying zero-false-negative concurrent registration/commit,
    overlapping `rerun_query_watch` `run_id` + 3-clock fencing, and race-free `stop_watches()` / `unregister_watch()`.

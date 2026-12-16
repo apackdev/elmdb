@@ -1423,7 +1423,7 @@ fn refill_after_max_key_preserves_redirty_and_repairs_stale_buckets() {
             let dangling = bucketed(EntityKey(u64::MAX), 1.0);
             txn.put(db, dangling.bytes(), &[])?;
             assert_eq!(drain_pushes_in_txn(txn, dbs, db, relations, *weighted, 2)?, 2);
-            assert_eq!(LAST_DRAIN_REFILLS.with(|v| v.borrow().clone()), [(0, 2), (1, 1), (1, 1)]);
+            assert_eq!(LAST_DRAIN_REFILLS.with(|v| v.borrow().clone()), [(0, 2), (1, 1)]);
             assert!(txn.get(db, dangling.bytes())?.is_none());
             let residual = load_node(txn, db, b)?.unwrap().r;
             assert_eq!(residual, meta.damping * meta.damping);
@@ -1437,6 +1437,7 @@ fn refill_after_max_key_preserves_redirty_and_repairs_stale_buckets() {
             seed(txn, 0.0, 0.2)?;
             txn.del(db, bucketed(c, 0.2).bytes())?;
             txn.put(db, bucketed(c, 0.5).bytes(), &[])?;
+            assert_eq!(rank_health_in_txn(txn, db).unwrap_err().code, ErrorCode::Corrupted);
             assert_eq!(drain_pushes_in_txn(txn, dbs, db, relations, *weighted, 2)?, 2);
             assert!(txn.get(db, bucketed(c, 0.5).bytes())?.is_none());
             assert!(txn.get(db, bucketed(c, 0.2).bytes())?.is_some());
@@ -1452,6 +1453,42 @@ fn refill_after_max_key_preserves_redirty_and_repairs_stale_buckets() {
             Ok(())
         })
         .unwrap();
+}
+
+#[test]
+fn canceled_neighbors_share_one_refill() {
+    let engine = open_rank_test_sim("/sim-rank-cancel-refill");
+    let create = |i: usize| WireOp::Create {
+        type_name: "Doc".into(),
+        external_id: Some(i.to_string()),
+        fields: vec![("name".into(), CanonicalValue::String(i.to_string()))],
+    };
+    let id = |i: usize| EntityTarget::ExternalId(i.to_string());
+    let link =
+        |src, dst| WireOp::Link { source: id(src), rel_kind: "refs".into(), target: id(dst), weight: None, info: None };
+    let n = 64;
+    let larger = 3..3 + n;
+    let smaller = larger.end..larger.end + 2 * n;
+    let mut ops: Vec<_> = (1..smaller.end).map(create).collect();
+    ops.extend(larger.clone().map(|i| link(1, i)));
+    ops.extend(smaller.map(|i| link(2, i)));
+    engine.execute_batch(&ops).unwrap();
+    let schema = engine.schema();
+    let def = schema.indexes.iter().find(|i| i.name == "r").unwrap();
+    flush_rank(&engine, def.id).unwrap();
+
+    // The new source cancels all n larger residuals in its first push.
+    // Only one seed slot remains to reach the smaller residuals behind them.
+    let mut changes = vec![create(0)];
+    changes.extend([1, 2].map(|i| WireOp::Unlink { source: id(i), rel_kind: Some("refs".into()), target: None }));
+    changes.extend(larger.map(|i| link(0, i)));
+    engine.execute_batch(&changes).unwrap();
+    assert_eq!(drain_rank_chunk(&engine, def.id, 2).unwrap(), 2);
+    assert_eq!(LAST_DRAIN_REFILLS.with(|v| v.borrow().clone()), [(0, 2), (1, 1)]);
+
+    let (ro, _) = engine.begin_read_pinned().unwrap();
+    let db = ro.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+    assert_eq!(rank_health_in_txn(&ro, db).unwrap().dirty_count, (2 * n - 1) as u64);
 }
 
 #[test]
@@ -1851,8 +1888,8 @@ fn parallel_edges_coalesce_and_dense_drain_bounds_indexed_heap_and_refill() {
         .0;
     assert!(mismatches.is_empty(), "dense partial drain check_rank mismatches: {mismatches:?}");
 
-    // 2. Refill slice bound: 30 isolated nodes; converge all, then make 22 dirty and leave 8 stale
-    // clean keys ahead of them in TAG_DIRTY. With `max_pushes = 10`, refill #1 scans 10 keys
+    // 2. Make 22 of 30 isolated nodes dirty and place 4 clean and 4 dangling
+    // keys ahead of them in TAG_DIRTY. With `max_pushes = 10`, refill #1 scans 10 keys
     // (8 stale + 2 dirty -> 2 pushes), and refill #2 MUST scan only `max_pushes - pushes = 8` keys!
     let eng_refill = open_rank_test_sim("/sim-rank-refill-bound");
     let r_ops: Vec<WireOp> = (0..30)
@@ -1872,8 +1909,11 @@ fn parallel_edges_coalesce_and_dense_drain_bounds_indexed_heap_and_refill() {
         .run_maintenance_write(|txn, schema, _dbs| {
             let def = schema.index_by_id(rid).unwrap();
             let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
-            for &ek in &rkeys[..8] {
-                txn.put(db, bucketed(ek, 1.0).bytes(), &[])?; // stale clean entry
+            for &ek in &rkeys[..4] {
+                txn.put(db, bucketed(ek, 1.0).bytes(), &[])?;
+            }
+            for i in 0..4 {
+                txn.put(db, bucketed(EntityKey(1_000 + i), 1.0).bytes(), &[])?;
             }
             let (meta, mut budget) = load_rank_state(txn, db)?;
             for &ek in &rkeys[8..] {

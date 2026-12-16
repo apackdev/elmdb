@@ -60,7 +60,7 @@ The storage primitives below are present on `hardwood` `master` at `82f2845` (in
 
 ### 2.5 Query Acceleration Enabled by `hardwood` Primitives
 - `Snap::count(tree) -> Result<u64, Error>` and `Snap::count_in(tree, range) -> Result<u64, Error>` give O(1) / O(log N) counts (sub-tree aggregate counts) without scanning keys or maintaining separate posting-header count totals.
-  - For filtered Top-K (`openLowestTen`, #303), an untracked snapshot can count type rows N and filter candidates F. When 2KN < F² the first pull requests ceil(KN/F) ordered candidates, capped at 256. If half the filter cardinality fails to fill the page, the filtered heap restarts at the original cursor. Tracked reads and writes skip speculation.
+  - For filtered Top-K (`openLowestTen`, #303), an untracked snapshot can count type rows N and filter candidates F. When 2KN < F² the first pull requests ceil(KN/F) ordered candidates, capped at 256. The probe uses only the ordered prefix before the first truncated key. If a truncated key or the F/2 probe bound interrupts the page, a bounded heap streams the exact filter range at the original cursor, retaining only K candidates. Tracked reads and writes skip speculation. For a nonempty page limit without a cursor, `Exists` needs only the first filter match.
 - `Snap::rank(tree, key) -> Result<u64, Error>` and `Snap::select(tree, n) -> Result<Option<Row>, Error>` give O(log N) rank/offset queries on ordered value/rank trees.
 - `Db::stage(len)` + `Staged::{fill, seal}` + `Tx::link` allow large blobs/embeddings to be written outside the writer lock and linked atomically at commit; inside an open write (`#220`), `Tx::put` spills operations whose framed size exceeds `Record::OPS` (~1 MiB) directly into write-owned pages (synced and read back immediately, leasing nothing), while `Tx::append` chunks payloads exceeding `Record::OPS` into record-sized append operations inside a savepoint.
 - `Db::load()` + `Loading::{put, seal}` + `Tx::plant` enable bulk index builds and compactions outside the writer lock; inside a write, `Tx::load()` + `TxLoading::{put, seal}` + `Tx::drop_tree` + `Tx::plant` (`#219`) enable atomic multi-tree whole-database `replaceWith` / `load` (30–100+ trees) without hitting `LEASES = 64` (note: `Tx::load(&mut self)` borrows `&mut Tx` sequentially and `TxLoading::seal()` currently syncs once per sealed tree).
@@ -168,7 +168,7 @@ Each item below records the `hardwood` session's decision in [spankyed/hardwood#
 - **Step 5 / pre-cutover performance items:**
   - `#303` (cost-based filter-vs-order pushdown for `openLowestTen`): extends #316 with snapshot counts and bounded fallback under skew (§2.5).
   - `#306` (Push PageRank drain) builds on the indexed heap in `#312`. New and rebuilt indexes stop on a global normalized L1 error budget. A correction inside the same score cell updates the node and keeps its original order key. Cells round the sortable score to nine mantissa bits. A sticky 64-bit mask flags groups of cells for exact reads. Aliases can add lookups, never change results. Unmarked cells keep direct Top-K and ordinal seeks. Marked cells fetch exact scores in batches, sorting within each cell and retaining only the best remaining rows at the page boundary.
-  - `#313` introduced bucketed dirty keys with 41-byte v1 metadata. The 11-byte dirty key sorts by decreasing residual magnitude (32 buckets per octave), then by entity key. Partial drains start with the largest bucket. New and rebuilt indexes use 49-byte v2 metadata and append an eight-byte original score only to nodes whose current score differs from the physical key. Existing 24-, 40- and 41-byte indexes keep their formats until rebuilt. Earlier binaries cannot read the new layout.
+  - `#313` prioritizes large residuals during partial PageRank drains. Bucketed dirty keys sort by decreasing magnitude (32 buckets per octave), then by entity key. See [rank formats and rollback](#51-pagerank-convergence-and-compatibility).
 
 ### 5.1 PageRank convergence and compatibility
 
@@ -178,6 +178,14 @@ The queue holds nodes above a local threshold of `1e-7`. This is below `toleranc
 
 An eager rebuild performs at most `min(500 × node_count, 1,000,000)` pushes. It sums a single outgoing self-loop as a geometric series and checks the same fixed-point budget before stopping early. `Ready` means the index is queryable. A rebuild that reaches the cap can still have pending residuals. Background maintenance resumes from the stored queue, and `flush()` drives it to convergence.
 
-The 24-byte `TAG_META` prefix still holds damping, local threshold and node count. New and rebuilt indexes append a signed 128-bit little-endian fixed-point balance with 48 fractional bits. Each node contributes its absolute residual rounded up minus its share of the allowed budget rounded down. Changes to nodes and the balance commit together. Integer differences prevent drift across drains and updates. The index checker independently recomputes the balance. Node, order and dirty keys are unchanged.
+The 24-byte `TAG_META` prefix holds damping, local threshold and node count. Indexes with a global budget append a signed 128-bit little-endian fixed-point balance with 48 fractional bits. Each node contributes its absolute residual rounded up minus its share of the allowed budget rounded down. Changes to nodes and the balance commit together. Integer differences prevent drift across drains and updates. The index checker independently recomputes the balance.
 
-Existing 24-byte indexes continue to drain at their stored per-node threshold. Rebuilding a rank index opts it into the new format. Older builds cannot decode 40-byte rank metadata. Keep a pre-upgrade backup if a downgrade is required.
+Reads, updates and drains preserve the stored layout. A rebuild replaces the whole index. All three layouts store 24-byte nodes and 17-byte order keys with the exact score and entity key.
+
+| Rank metadata | Dirty key (including tag) | When written | Reader compatibility |
+| --- | --- | --- | --- |
+| 24 bytes, per-node threshold | 9 bytes, entity key | Existing threshold indexes | All three readers |
+| 40 bytes, global budget | 9 bytes, entity key | Existing unversioned budget indexes | Requires a reader with global budget support |
+| 41 bytes, global budget and v1 tag | 11 bytes, inverted residual bucket then entity key | New or rebuilt indexes | Requires v1 for metadata and queue access |
+
+A reader that only understands 24- and 40-byte metadata can still scan v1 order keys directly, but fails when decoding v1 metadata. A successful ranking query alone cannot establish downgrade compatibility. Keep a backup from before creating or rebuilding a rank index if rollback is required.

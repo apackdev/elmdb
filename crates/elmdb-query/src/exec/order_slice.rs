@@ -111,6 +111,15 @@ impl Ord for TopKFieldEntry {
     }
 }
 
+/// Every posting in this range satisfies the complete filter. A downstream
+/// heap can consume it in index order, including for ranges and prefixes.
+pub(super) struct FilterRange<'a> {
+    idx: &'a IndexDef,
+    db: SubDbHandle,
+    start: Vec<u8>,
+    end: Vec<u8>,
+}
+
 /// Runtime-bound ordering plan produced by [`bind_order_plan`]: resolves index handles,
 /// encodes keyset cursor bytes once, verifies ICU collator stamps and aux-partition spillover,
 /// and drives both physical execution and `explain.order_pushdown` from one single source of truth.
@@ -155,12 +164,12 @@ pub(super) enum BoundOrderPlan<'a> {
     FilteredValueOrder {
         idx: &'a IndexDef,
         db: SubDbHandle,
-        field: FieldId,
+        filter: FilterRange<'a>,
         expr: FilterExpr,
         reverse: bool,
         first_pull: usize,
         probe_limit: u64,
-        bounds: Option<(Vec<u8>, Vec<u8>, Option<value::CutCursorFilter>)>,
+        bounds: Option<(Vec<u8>, Vec<u8>)>,
     },
     ScoreLimit {
         top_k_heap: bool,
@@ -503,7 +512,10 @@ pub(super) fn try_bind_filtered_value_order<'a, R: KvRead>(
     if !m.covers_all_conjuncts_exact(conjuncts.len()) {
         return Ok(None);
     }
-    let Some((f_start, f_end)) = &m.byte_range else {
+    let Some((f_start, f_end)) = m.byte_range else {
+        return Ok(None);
+    };
+    let Some(filter_idx) = ctx.schema.index_by_id(m.index_id) else {
         return Ok(None);
     };
     let Some(filter_db) = ctx.open_index_ro(m.index_id)? else {
@@ -528,18 +540,16 @@ pub(super) fn try_bind_filtered_value_order<'a, R: KvRead>(
     let bounds = if let Some(Cursor::Field { value: cv, key: ck }) = after {
         match value::tighten_value_keyset_bounds(value::RANGE_MAIN.0, value::RANGE_MAIN.1, &[], None, cv, *ck, reverse)
         {
-            value::ValueKeysetBounds::Range { start_inc, end_exc, cut_filter } => {
-                Some((start_inc, end_exc, cut_filter))
-            }
+            value::ValueKeysetBounds::Range { start_inc, end_exc, .. } => Some((start_inc, end_exc)),
             value::ValueKeysetBounds::Empty => None,
         }
     } else {
-        Some((value::RANGE_MAIN.0.to_vec(), value::RANGE_MAIN.1.to_vec(), None))
+        Some((value::RANGE_MAIN.0.to_vec(), value::RANGE_MAIN.1.to_vec()))
     };
     Ok(Some(BoundOrderPlan::FilteredValueOrder {
         idx: order_idx,
         db: order_db,
-        field: *field,
+        filter: FilterRange { idx: filter_idx, db: filter_db, start: f_start, end: f_end },
         expr: expr.clone(),
         reverse,
         first_pull,
@@ -548,8 +558,10 @@ pub(super) fn try_bind_filtered_value_order<'a, R: KvRead>(
     }))
 }
 
-/// Keep the speculative prefix private. If matches cluster beyond it, the
-/// normal filter + heap can restart at the original cursor with no duplicates.
+/// Probe physical keys only. A truncated prefix can hide an arbitrarily
+/// large tie or the cursor boundary, so only the ordinary rows before it
+/// have known order. If they do not fill the page, restart from the exact
+/// filter range and let the bounded heap compare full values.
 fn probe_filtered_order<R: KvRead>(
     ctx: &mut ExecCtx<'_, R>,
     db: SubDbHandle,
@@ -565,20 +577,24 @@ fn probe_filtered_order<R: KvRead>(
         ctx.check_cancel()?;
         batch.clear();
         let demand = remaining.min(pull as u64) as usize;
+        let mut hit_cut = false;
         let n = cursor.visit_budgeted(
             ctx.txn,
             db,
             demand,
             ctx.budgets.cut_scan(&mut ctx.heap_used, ctx.meta_cache),
-            |key, _, _, _| {
-                batch.push(key, 0.0);
+            |key, payload, _, _| {
+                hit_cut = hit_cut || value::payload_is_cut(payload, 1)?;
+                if !hit_cut {
+                    batch.push(key, 0.0);
+                }
                 Ok(())
             },
         )?;
         if n > 0 {
             ctx.explain.batches_pulled += 1;
         }
-        for &key in &batch.keys[..n] {
+        for &key in &batch.keys[..batch.len as usize] {
             ctx.check_cancel()?;
             let mut row = LazyPackedRow::Unloaded;
             if !eval_predicate_with_row(ctx, key, expr, false, &mut row)? {
@@ -596,6 +612,9 @@ fn probe_filtered_order<R: KvRead>(
             if winners.len() == cap {
                 return Ok(Some(StreamOp::from_vec(winners)));
             }
+        }
+        if hit_cut {
+            break;
         }
         if n < demand {
             return Ok(Some(StreamOp::from_vec(winners)));
@@ -713,7 +732,7 @@ pub(super) fn eval_order_slice<R: KvRead>(
     }
 
     let mut defer_ids = false;
-    let (score_hint, use_top_k_heap) = match bound {
+    let (mut stream, use_top_k_heap) = match bound {
         BoundOrderPlan::ExternalIdOrder(scan) => {
             if let Some(ids) = scan.types.specific_ids() {
                 if ids.is_empty() {
@@ -746,7 +765,7 @@ pub(super) fn eval_order_slice<R: KvRead>(
                         return Ok(StreamOp::from_vec(keys.into_iter().map(|k| (k, 0.0)).collect()));
                     }
                 }
-                (None, false)
+                (eval_stream(ctx, input, None)?, false)
             } else {
                 ctx.recorder.record_type_scan(type_id);
                 ctx.explain.pushed_filters.push("TypeKeyOrder".to_string());
@@ -1010,8 +1029,8 @@ pub(super) fn eval_order_slice<R: KvRead>(
             }
             return Ok(stream.with_limit(limit));
         }
-        BoundOrderPlan::FilteredValueOrder { idx, db, field, expr, reverse, first_pull, probe_limit, bounds } => {
-            let Some((start_inc, end_exc, cut_filter)) = bounds else {
+        BoundOrderPlan::FilteredValueOrder { idx, db, filter, expr, reverse, first_pull, probe_limit, bounds } => {
+            let Some((start_inc, end_exc)) = bounds else {
                 ctx.recorder.record_subdb_range(idx.id, value::RANGE_MAIN.0, value::RANGE_MAIN.1);
                 ctx.explain.pushed_filters.push(format!("FilteredValueOrder({})", idx.name));
                 return Ok(StreamOp::empty());
@@ -1019,8 +1038,7 @@ pub(super) fn eval_order_slice<R: KvRead>(
             ctx.recorder.record_subdb_range(idx.id, &start_inc, &end_exc);
             ctx.explain.pushed_filters.push(format!("FilteredValueOrder({})", idx.name));
             ctx.explain.residual_filters += 1;
-            let cursor =
-                ValueIndexChunkCursor::with_order(start_inc, end_exc, reverse, ctx.dbs, vec![field], cut_filter);
+            let cursor = ValueIndexChunkCursor::new(start_inc, end_exc, reverse);
             if let Some(stream) = probe_filtered_order(ctx, db, cursor, &expr, cap, first_pull, probe_limit)? {
                 return Ok(stream);
             }
@@ -1028,15 +1046,22 @@ pub(super) fn eval_order_slice<R: KvRead>(
             // The fallback may now touch a very broad filter. Keep IDs for
             // the K winners only, including any already found in the prefix.
             defer_ids = std::mem::take(&mut ctx.collect_ext_ids);
-            (None, true)
+            ctx.recorder.record_subdb_range(filter.idx.id, &filter.start, &filter.end);
+            ctx.explain.pushed_filters.push(format!("ValueStream({})", filter.idx.name));
+            let postings = StreamOp::ValueIndex {
+                db: filter.db,
+                cursor: Box::new(ValueIndexChunkCursor::new(filter.start, filter.end, false)),
+                tmp: Vec::new(),
+                is_covering: index_is_covering(filter.idx),
+                order_col: None,
+            };
+            (postings, true)
         }
         // Fast path #2: Push `limit` directly into `Score` when ordering by `Score(Desc)` with no cursor.
-        BoundOrderPlan::ScoreLimit { top_k_heap } => (limit, top_k_heap),
-        BoundOrderPlan::TopKHeap => (None, true),
-        BoundOrderPlan::FullSort => (None, false),
+        BoundOrderPlan::ScoreLimit { top_k_heap } => (eval_stream(ctx, input, limit)?, top_k_heap),
+        BoundOrderPlan::TopKHeap => (eval_stream(ctx, input, None)?, true),
+        BoundOrderPlan::FullSort => (eval_stream(ctx, input, None)?, false),
     };
-
-    let mut stream = eval_stream(ctx, input, score_hint)?;
 
     // Fast path #3: Bounded Top-K BinaryHeap pushdown (`O(N log K)` time, `O(K)` memory!).
     if use_top_k_heap {

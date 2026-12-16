@@ -317,7 +317,23 @@ pub(super) fn eval_terminal<R: KvRead>(
 ) -> Result<QueryResult> {
     match terminal {
         TerminalSpec::Exists => {
-            // Demand clamping: pull at most 1 key and stop immediately!
+            // A positive first page exists iff the filter has any match.
+            // Preserve demand one all the way to the filter, without reading
+            // sort keys. An offset or keyset can still exclude every match.
+            let input = if !ctx.force_unoptimized
+                && let LogicalNode::OrderSlice {
+                    input: filtered,
+                    order: OrderSpec::Field { locale: None, .. },
+                    after: None | Some(Cursor::Offset(0)),
+                    limit: None | Some(1..),
+                } = input
+                && let LogicalNode::Filter { input: src, .. } = filtered.as_ref()
+                && matches!(src.as_ref(), LogicalNode::Source(SourceSpec::Type { include_trashed: false, .. }))
+            {
+                filtered.as_ref()
+            } else {
+                input
+            };
             let mut stream = eval_stream(ctx, input, Some(1))?;
             let mut batch = KeyBatch::default();
             let found = stream.next_batch(ctx, 1, &mut batch)? && !batch.is_empty();

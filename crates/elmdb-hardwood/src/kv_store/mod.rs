@@ -293,16 +293,17 @@ impl HardwoodKvStore {
         }
         let path = &self.actor.canonical_dir;
         let test_no_sync = self.actor.test_no_sync;
-        if !self.actor.is_actor_alive() {
-            // OS process teardown (notably DLL_PROCESS_DETACH) may already have
-            // terminated the worker threads. No new threads can be started here.
+        let live = self.actor.is_actor_alive();
+        if !live && !*self.actor.shutdown_done.0.lock().unwrap_or_else(|e| e.into_inner()) {
+            // Only forced OS teardown can terminate the worker without running
+            // ActorExitGuard. Starting a thread during DLL_PROCESS_DETACH is unsafe.
             return Self::sync_without_actor(path, test_no_sync);
         }
         let (tx, rx) = oneshot();
-        if self.is_in_actor_read() || self.is_in_actor_write() {
-            // The actor is servicing this thread's snapshot or lazy unit. Do
-            // not enqueue work behind it. Keep the caller's wait bounded even
-            // if the unit has already acquired the writer lock.
+        if !live || self.is_in_actor_read() || self.is_in_actor_write() {
+            // A normally stopped actor or one serving this thread cannot handle
+            // another command. The fallback can still wait behind a sibling's
+            // writer, so bound the caller's wait in both cases.
             let path = path.clone();
             std::thread::Builder::new().name("elmdb-exit-sync".into()).spawn(move || {
                 tx.send(Self::sync_without_actor(&path, test_no_sync));

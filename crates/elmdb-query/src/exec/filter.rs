@@ -282,15 +282,37 @@ pub(super) fn eval_filter<R: KvRead>(
             index_lists.push(keys);
         }
 
-        // Order remaining conjuncts by O(1) estimated cardinality ascending (rarest first!).
-        let mut remaining_indices: Vec<(u64, usize)> = Vec::new();
+        // Cost probes in a tracked read become dependencies themselves.
+        // Use schema-only hints there, with a stable field tie-break so that
+        // permuting AND terms does not silently widen the read set.
+        let estimate = ctx.may_estimate();
+        let mut remaining_indices = Vec::new();
         for (ci, c) in conjuncts.iter().enumerate() {
             if !consumed[ci] {
-                let est = estimate_conjunct_cost(ctx, *type_id, c)?;
+                let est = if estimate { estimate_conjunct_cost(ctx, *type_id, c)? } else { u64::MAX };
                 remaining_indices.push((est, ci));
             }
         }
-        remaining_indices.sort_by_key(|&(est, ci)| (est, ci));
+        if estimate {
+            remaining_indices.sort_unstable();
+        } else {
+            remaining_indices.sort_by_cached_key(|&(_, ci)| {
+                use FilterExpr::*;
+                match &conjuncts[ci] {
+                    Eq(field, _) => {
+                        let unique = ctx.schema.indexes_for_type(*type_id).any(|idx| {
+                            matches!(&idx.kind, IndexKind::Value { fields, unique: true, .. } if fields.as_slice() == [*field])
+                        });
+                        (if unique { 0 } else { 1 }, *field)
+                    }
+                    IsNull(field) | In(field, _) => (2, *field),
+                    Range { field, .. } | StartsWith(field, _) => (3, *field),
+                    Ne(field, _) | IsPresent(field) => (4, *field),
+                    Contains(field, _) | Regex(field, _) => (5, *field),
+                    HasLink { .. } | And(_) | Or(_) | Not(_) => (6, FieldId(0)),
+                }
+            });
+        }
 
         for (est, ci) in remaining_indices {
             ctx.check_cancel()?;

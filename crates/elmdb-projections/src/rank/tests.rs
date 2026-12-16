@@ -19,28 +19,28 @@ fn converge_in_memory_enforces_budget_eps_and_requeue() {
     let probs = [0.5, 0.5, 1.0];
 
     // Exact push budget cutoff: max_pushes = 2 stops after exactly 2 pushes (kills += -> -=/*=, >= -> >/<).
-    let (x2, r2, pushes2) = converge_in_memory(&offsets, &targets, &probs, 0.85, 1e-6, 2);
+    let (x2, r2, pushes2) = converge_in_memory(&offsets, &targets, &probs, 0.85, 1e-6, 2).unwrap();
     assert_eq!(pushes2, 2);
     assert!(x2[0] > 0.0 && x2[1] > 0.0);
     assert!(r2[0] > 1e-6);
 
     // Zero budget: 0 pushes, x stays 0.0, r stays 1 - alpha.
-    let (x0, r0, pushes0) = converge_in_memory(&offsets, &targets, &probs, 0.85, 1e-6, 0);
+    let (x0, r0, pushes0) = converge_in_memory(&offsets, &targets, &probs, 0.85, 1e-6, 0).unwrap();
     assert_eq!(pushes0, 0);
     assert_eq!(x0, vec![0.0, 0.0]);
     assert!((r0[0] - 0.15).abs() < 1e-12);
 
     // Exact eps cutoff: when eps == (1.0 - alpha), delta.abs() <= eps skips all pushes (kills <= -> <).
     let exact_teleport = 1.0 - 0.85_f64;
-    let (xe, _, pushese) = converge_in_memory(&offsets, &targets, &probs, 0.85, exact_teleport, 100);
+    let (xe, _, pushese) = converge_in_memory(&offsets, &targets, &probs, 0.85, exact_teleport, 100).unwrap();
     assert_eq!(pushese, 0);
     assert_eq!(xe, vec![0.0, 0.0]);
 
-    // Full convergence: every residual |r[v]| <= eps, and exact stationary distribution holds:
+    // Global convergence: normalized error is bounded, and the residual invariant holds:
     // x0 = 0.15 + 0.85*(0.5*x0 + x1), x1 = 0.15 + 0.85*(0.5*x0) => x0 > x1 > 0.
-    let (xf, rf, pushes_full) = converge_in_memory(&offsets, &targets, &probs, 0.85, 1e-6, 10_000);
+    let (xf, rf, pushes_full) = converge_in_memory(&offsets, &targets, &probs, 0.85, DEFAULT_EPSILON, 10_000).unwrap();
     assert!(pushes_full > 10);
-    assert!(rf.iter().all(|v| v.abs() <= 1e-6), "unconverged residuals: {rf:?}");
+    assert!(2.0 * rf.iter().sum::<f64>() <= DEFAULT_TOLERANCE * 0.15 * xf.iter().sum::<f64>());
     assert!(xf[0] > xf[1] && xf[1] > 0.0);
     let expected_x0 = 0.15 + 0.85 * (0.5 * xf[0] + xf[1]);
     let expected_x1 = 0.15 + 0.85 * (0.5 * xf[0]);
@@ -50,14 +50,85 @@ fn converge_in_memory_enforces_budget_eps_and_requeue() {
     // Exact power-of-two IEEE-754 boundary (`alpha = 0.5, eps = 0.375`) on a 2-cycle:
     // push 0 -> r[1] = 0.75; push 1 -> r[0] = 0.5 * 0.75 = 0.375 == eps must NOT requeue node 0
     // (kills `r[v].abs() > eps` -> `>=`).
-    let (x_eq, r_eq, pushes_eq) = converge_in_memory(&[0, 1, 2], &[1, 0], &[1.0, 1.0], 0.5, 0.375, 100);
+    let (x_eq, r_eq, pushes_eq) = converge_in_memory(&[0, 1, 2], &[1, 0], &[1.0, 1.0], 0.5, 0.375, 100).unwrap();
     assert_eq!(pushes_eq, 2);
     assert_eq!(x_eq, vec![0.5, 0.75]);
     assert_eq!(r_eq, vec![0.375, 0.0]);
 
     // Empty graph: 0 pushes, empty outputs.
-    let (x_empty, r_empty, p_empty) = converge_in_memory(&[0], &[], &[], 0.85, 1e-6, 100);
+    let (x_empty, r_empty, p_empty) = converge_in_memory(&[0], &[], &[], 0.85, 1e-6, 100).unwrap();
     assert_eq!((x_empty.len(), r_empty.len(), p_empty), (0, 0, 0));
+}
+
+#[test]
+fn eager_queue_orders_vertices_by_first_strict_threshold_crossing() {
+    // Nodes 0 and 1 have already absorbed their teleport. Node 2 sends
+    // exactly epsilon to 0, then three times epsilon to 1. Only node 3's
+    // contribution puts 0 over the threshold, so 1 gets the last push.
+    let (x, r, pushes) = converge_in_memory(&[0, 0, 0, 2, 3], &[0, 1, 0], &[0.25, 0.75, 1.0], 0.5, 0.0625, 5).unwrap();
+    assert_eq!(pushes, 5);
+    assert_eq!(x, [0.5, 0.6875, 0.5, 0.5]);
+    assert_eq!(r, [0.3125, 0.0, 0.0, 0.0]);
+}
+
+#[test]
+fn eager_build_stops_at_the_first_certified_residual_bound() {
+    // Two vertices form a cycle and the third is an isolated sink. After p
+    // cycle pushes the remaining mass is (1 - alpha²) * alpha^(p - 1).
+    for alpha in [0.5_f64, 0.75, DEFAULT_DAMPING] {
+        let teleport = 1.0 - alpha;
+        let (x, r, pushes) =
+            converge_in_memory(&[0, 1, 2, 2], &[1, 0], &[1.0, 1.0], alpha, DEFAULT_EPSILON, 256).unwrap();
+        let residual = |p: i32| (1.0 - alpha * alpha) * alpha.powi(p - 1);
+        let first = (2..256)
+            .find(|&p| {
+                let mass = residual(p);
+                let estimates = 2.0 - mass / teleport + teleport;
+                2.0 * mass <= DEFAULT_TOLERANCE * teleport * estimates
+            })
+            .unwrap();
+        assert_eq!(pushes, first as usize + 1, "two-cycle and sink at damping {alpha}");
+        assert_eq!(x[2], teleport);
+        assert!((r.iter().sum::<f64>() - residual(first)).abs() < 1e-14);
+    }
+
+    // A self-loop absorbs its own teleport and then a later arrival from
+    // node 1. Both geometric sums must accumulate into the same score.
+    let (x, r, pushes) = converge_in_memory(&[0, 1, 2], &[0, 0], &[1.0, 1.0], 0.5, DEFAULT_EPSILON, 3).unwrap();
+    assert_eq!((x, r, pushes), (vec![1.5, 0.5], vec![0.0, 0.0], 3));
+
+    // Send a fraction of node 1's mass back to 0 and the rest to sink 2.
+    // After three pushes R = 0.375 * fraction and S = 2.125 - R. At 1e-15
+    // below the floating cutoff, fixed-point rounding still requires a
+    // fourth push.
+    let rate = DEFAULT_TOLERANCE * 0.25;
+    let fraction = (2.125 * rate / (1.0 + rate) - 1e-15) / 0.375;
+    let (_, _, pushes) =
+        converge_in_memory(&[0, 1, 3, 3], &[1, 0, 2], &[1.0, fraction, 1.0 - fraction], 0.5, DEFAULT_EPSILON, 4)
+            .unwrap();
+    assert_eq!(pushes, 4);
+}
+
+#[test]
+fn eager_rank_build_obeys_hard_cap() {
+    // This many independent self-loops used to exhaust the eager cap.
+    let n = 13_500;
+    let offsets = (0..=n).collect::<Vec<_>>();
+    let targets = (0..n).collect::<Vec<_>>();
+    let probs = vec![1.0; n];
+    let (x, r, pushes) =
+        converge_in_memory(&offsets, &targets, &probs, DEFAULT_DAMPING, DEFAULT_EPSILON, EAGER_PUSH_CAP).unwrap();
+    assert_eq!(pushes, n);
+    assert!(x.iter().all(|&x| x == 1.0));
+    assert!(r.iter().all(|&r| r == 0.0));
+
+    // A backwards ring moves one hop per pass, exhausting the real cap.
+    let ring = (0..n).map(|u| (u + n - 1) % n).collect::<Vec<_>>();
+    let (x, r, pushes) =
+        converge_in_memory(&offsets, &ring, &probs, DEFAULT_DAMPING, DEFAULT_EPSILON, EAGER_PUSH_CAP).unwrap();
+    assert_eq!(pushes, 1_000_000);
+    assert!(2.0 * r.iter().sum::<f64>() > DEFAULT_TOLERANCE * 0.15 * x.iter().sum::<f64>());
+    assert!(r.iter().any(|&v| v > DEFAULT_EPSILON));
 }
 
 #[test]
@@ -476,7 +547,7 @@ fn gauss_southwell_heap_ordering_and_residual_cancellation_clears_dirty_table() 
         (1..=21).map(|v| v as f64).collect::<Vec<_>>(),
     ] {
         for (i, &val) in vals.iter().enumerate() {
-            h.push_unheapified(DirtyQueueItem { abs_r: val, key: EntityKey(i as u64 + 1), idx: NodeIdx(i as u32) });
+            h.push_unheapified(DirtyQueueItem { priority: val, key: EntityKey(i as u64 + 1), idx: NodeIdx(i as u32) });
         }
         h.finish_heapify();
         assert_4ary_invariants(&h, "after finish_heapify");
@@ -484,7 +555,7 @@ fn gauss_southwell_heap_ordering_and_residual_cancellation_clears_dirty_table() 
         expected.sort_by(|a, b| b.total_cmp(a));
         let mut heapified = Vec::new();
         while let Some(it) = h.pop() {
-            heapified.push(it.abs_r);
+            heapified.push(it.priority);
         }
         assert_eq!(heapified, expected);
     }
@@ -502,7 +573,7 @@ fn gauss_southwell_heap_ordering_and_residual_cancellation_clears_dirty_table() 
     h.remove(NodeIdx(9)); // removing absent entry is a no-op
     let mut drained = Vec::new();
     while let Some(it) = h.pop() {
-        drained.push(it.abs_r);
+        drained.push(it.priority);
     }
     assert_eq!(drained, vec![10.0, 9.0, 8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.5, 2.0, 0.5, 0.25, 0.0]);
 
@@ -538,7 +609,7 @@ fn gauss_southwell_heap_ordering_and_residual_cancellation_clears_dirty_table() 
                 match (got, expected) {
                     (None, None) => {}
                     (Some(g), Some((ei, ek, er))) => {
-                        assert_eq!((g.idx, g.key, g.abs_r.to_bits()), (ei, ek, er.to_bits()));
+                        assert_eq!((g.idx, g.key, g.priority.to_bits()), (ei, ek, er.to_bits()));
                         oracle.remove(&ei);
                     }
                     (g, e) => panic!("heap pop mismatch: got {g:?}, expected {e:?}"),
@@ -956,7 +1027,8 @@ fn drain_pushes_true_max_abs_r_order_partial_check_rank_eps_edges_and_writeback_
             assert!((load_node(txn, db, ek_d)?.unwrap().x - 1.1).abs() < 1e-12, "d (1.1) must pop before c (1.0)");
             assert_eq!(load_node(txn, db, ek_c)?.unwrap().x, 0.0, "c (1.0) must wait behind b (2.2) and d (1.1)");
 
-            // 2. True decrease-key order: a=-4.0, b=2.5, c=2.0 (all 3 seeded), d=0.0 clean.
+            // 2. Partial frontier: a=-4.0, b=2.5, c=2.0 are seeded, d is clean,
+            // and z is beyond the three-key limit. Use magnitude priority.
             // Push 1 pops a (-4.0) -> lowers b from 2.5 to 0.5 < c (2.0).
             // Push 2 MUST pop c (2.0) before stale b (2.5->0.5) -> raises d to 1.0 > 0.5.
             // Push 3 MUST pop d (1.0) before b (0.5) -> b.x remains 0.0!
@@ -966,6 +1038,7 @@ fn drain_pushes_true_max_abs_r_order_partial_check_rank_eps_edges_and_writeback_
             save_node(txn, db, ek_b, None, RankNode { x: 0.0, r: 2.5, out_weight: 1.0 }, 0.1)?;
             save_node(txn, db, ek_c, None, RankNode { x: 0.0, r: 2.0, out_weight: 1.0 }, 0.1)?;
             save_node(txn, db, ek_d, None, RankNode { x: 0.0, r: 0.0, out_weight: 0.0 }, 0.1)?;
+            save_node(txn, db, ek_z, None, RankNode { x: 0.0, r: 0.125, out_weight: 0.0 }, 0.1)?;
             assert_eq!(drain_pushes_in_txn(txn, dbs, db, rel_ids, *weighted, 3)?, 3);
             assert_eq!(load_node(txn, db, ek_c)?.unwrap().x, 2.0, "c (2.0) must pop before lowered b (0.5)");
             assert_eq!(load_node(txn, db, ek_d)?.unwrap().x, 1.0, "d (1.0) must pop before lowered b (0.5)");
@@ -1001,27 +1074,201 @@ fn drain_pushes_true_max_abs_r_order_partial_check_rank_eps_edges_and_writeback_
 }
 
 #[test]
-#[ignore = "tracked in #306: awaits v3 global L1 budget early stop"]
+fn signed_sweep_defers_self_and_back_edges_and_updates_budget_across_removal() {
+    let engine = open_rank_test_sim("/sim-rank-sweep");
+    let mut ops = Vec::new();
+    for id in ["a", "b", "c"] {
+        ops.push(WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some(id.into()),
+            fields: vec![("name".into(), CanonicalValue::String(id.into()))],
+        });
+    }
+    for id in ["a", "b", "c"] {
+        ops.push(WireOp::Link {
+            source: EntityTarget::ExternalId("b".into()),
+            rel_kind: "refs".into(),
+            target: EntityTarget::ExternalId(id.into()),
+            weight: None,
+            info: None,
+        });
+    }
+    engine.execute_batch(&ops).unwrap();
+    let schema = engine.schema();
+    let def = schema.indexes.iter().find(|i| i.name == "r").unwrap();
+    let IndexKind::Rank { relations, weighted } = &def.kind else { unreachable!() };
+    let spec = RankSpec { type_id: def.type_id, relations, weighted: *weighted };
+    flush_rank(&engine, def.id).unwrap();
+    for op in [
+        WireOp::Trash { target: EntityTarget::ExternalId("b".into()) },
+        WireOp::Restore { target: EntityTarget::ExternalId("b".into()) },
+    ] {
+        engine.execute_batch(&[op]).unwrap();
+        let (ro, _) = engine.begin_read_pinned().unwrap();
+        let db = ro.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+        assert!(check_rank(&ro, &engine.dbs(), Some(db), def.id, &def.name, spec).unwrap().is_empty());
+    }
+
+    let [a, b, c] = ["a", "b", "c"].map(|id| engine.get_row(id).unwrap().unwrap().key);
+    engine
+        .run_maintenance_write(|txn, _, dbs| {
+            let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
+            txn.truncate(db)?;
+            let meta = RankMeta { damping: 0.5, epsilon: 0.1, node_count: 3 };
+            let mut budget = RankBudget::new(meta);
+            for (ek, r, out_weight) in [(a, 0.0, 0.0), (b, 6.0, 3.0), (c, -0.5, 0.0)] {
+                budget.replace(0.0, 0.0, 0.0, r)?;
+                save_node(txn, db, ek, None, RankNode { x: 0.0, r, out_weight }, meta.epsilon)?;
+            }
+            budget.save(txn, db, meta)?;
+            // B sends one unit to A, B and C. C (0.5) is ahead in this
+            // sweep. A and B (1.0 each) must wait until the next pass.
+            let mut ws = RankWorkingSet::new(meta.epsilon, budget, relations, *weighted);
+            assert_eq!(ws.seed_from_dirty(txn, db, 0, 2, &mut Vec::new())?, (2, None));
+            let (source, delta, _) = ws.pop_max()?.unwrap();
+            ws.push_to_neighbors(txn, dbs, db, source, delta * meta.damping)?;
+            for expected in [c, a, b] {
+                let (idx, _, _) = ws.pop_max()?.unwrap();
+                assert_eq!(ws.nodes[idx.as_usize()].key, expected);
+            }
+            // The same complete frontier with one sign uses maximum residual first.
+            let mut node = load_node(txn, db, c)?.unwrap();
+            budget.add_residual(&mut node, 8.5)?;
+            save_node(txn, db, c, Some(node.x), node, meta.epsilon)?;
+            budget.save(txn, db, meta)?;
+            let mut ws = RankWorkingSet::new(meta.epsilon, budget, relations, *weighted);
+            ws.seed_from_dirty(txn, db, 0, 3, &mut Vec::new())?;
+            let (idx, _, _) = ws.pop_max()?.unwrap();
+            assert_eq!(ws.nodes[idx.as_usize()].key, c);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn l1_budget_is_conservative_and_independent_of_update_order() {
+    let meta = RankMeta::default();
+    let rate = DEFAULT_TOLERANCE * (1.0 - meta.damping) / 2.0;
+    let mut budget = RankBudget::new(meta);
+    let empty = budget;
+    // One and a half units of credit round down to one. Exactly one unit of
+    // residual is covered, but the next representable magnitude costs two.
+    let unit = 2f64.powi(-48);
+    let x = 1.5 * unit / rate;
+    for sign in [-1.0, 1.0] {
+        let mut boundary = empty;
+        boundary.replace(0.0, 0.0, x, sign * unit).unwrap();
+        assert!(boundary.matches(empty));
+        assert!(boundary.settled());
+        boundary.replace(x, sign * unit, x, sign * unit.next_up()).unwrap();
+        assert!(!boundary.settled());
+    }
+
+    let mut a = RankNode { x: 2.0, r: rate, out_weight: 1.0 };
+    budget.replace(0.0, 0.0, a.x, a.r).unwrap();
+    assert!(budget.settled());
+    budget.add_residual(&mut a, -4.0 * rate).unwrap();
+    assert!(!budget.settled());
+    let before = budget;
+    // Distinct magnitude residuals and opposite signs cause cancellation.
+    // The fixed-point balance is computed from the current values alone.
+    for i in 0..1_000 {
+        let x = i as f64 + 1.0;
+        budget.replace(0.0, 0.0, x, -x).unwrap();
+        budget.replace(x, -x, 0.0, 0.0).unwrap();
+    }
+    assert!(budget.matches(before));
+    budget.replace(a.x, a.r, 0.0, 0.0).unwrap();
+    assert!(budget.matches(empty));
+    budget.replace(0.0, 0.0, 1.0, rate.next_up()).unwrap();
+    assert!(!budget.settled());
+}
+
+#[test]
+fn legacy_rank_meta_remains_readable_until_rebuild_and_checks_validate_the_extension() {
+    let engine = open_rank_test_sim("/sim-rank-legacy");
+    let schema = engine.schema();
+    let def = schema.indexes.iter().find(|i| i.name == "r").unwrap();
+    let IndexKind::Rank { relations, weighted } = &def.kind else { unreachable!() };
+    let spec = RankSpec { type_id: def.type_id, relations, weighted: *weighted };
+    engine
+        .run_maintenance_write(|txn, _, _| {
+            let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
+            let legacy = RankMeta { epsilon: 1e-6, ..RankMeta::default() };
+            txn.put(db, &[TAG_META], &legacy.encode())?;
+            Ok(())
+        })
+        .unwrap();
+    engine
+        .execute_batch(&[WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some("a".into()),
+            fields: vec![("name".into(), CanonicalValue::String("a".into()))],
+        }])
+        .unwrap();
+    assert_eq!(flush_rank(&engine, def.id).unwrap(), 1);
+    engine
+        .run_maintenance_write(|txn, _, dbs| {
+            let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
+            let check = |txn: &_| check_rank(txn, dbs, Some(db), def.id, &def.name, spec);
+            let old = txn.get(db, &[TAG_META])?.unwrap();
+            assert_eq!(old.len(), 24);
+            assert_eq!(RankMeta::decode(&old)?.epsilon, 1e-6);
+            assert!(check(txn)?.is_empty());
+            rebuild_in_txn(txn, dbs, db, def.type_id, relations, *weighted, true)?;
+            let mut raw = txn.get(db, &[TAG_META])?.unwrap().to_vec();
+            assert_eq!(raw.len(), 40);
+            assert!(check(txn)?.is_empty());
+            raw[24] ^= 1;
+            txn.put(db, &[TAG_META], &raw)?;
+            assert!(check(txn)?.iter().any(|m| m.detail.contains("L1 budget")));
+            assert_eq!(RankMeta::decode(&raw[..39]).unwrap_err().code, ErrorCode::Corrupted);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn sink_only_frontier_absorbs_the_dominant_change_in_either_key_order() {
+    // Adding one edge moves ~1.18e-4 to the new target and removes ~1.09e-7
+    // from each old target. Only the new target needs a push to meet the bound.
+    let n = 1_080;
+    for new_target in [1, n + 1] {
+        let engine = open_rank_test_sim("/sim-rank-sinks");
+        let mut ops = Vec::new();
+        for i in 0..=n + 1 {
+            ops.push(WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some(i.to_string()),
+                fields: vec![("name".into(), CanonicalValue::String(i.to_string()))],
+            });
+        }
+        let link = |i: usize| WireOp::Link {
+            source: EntityTarget::ExternalId("0".into()),
+            rel_kind: "refs".into(),
+            target: EntityTarget::ExternalId(i.to_string()),
+            weight: None,
+            info: None,
+        };
+        ops.extend((1..=n + 1).filter(|&i| i != new_target).map(link));
+        engine.execute_batch(&ops).unwrap();
+        let schema = engine.schema();
+        let def = schema.indexes.iter().find(|i| i.name == "r").unwrap();
+        flush_rank(&engine, def.id).unwrap();
+        engine.execute_batch(&[link(new_target)]).unwrap();
+        assert_eq!(flush_rank(&engine, def.id).unwrap(), 1);
+
+        let key = engine.get_row(&new_target.to_string()).unwrap().unwrap().key;
+        let (ro, _) = engine.begin_read_pinned().unwrap();
+        let db = ro.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let expected = 0.15 + 0.1275 / (n + 1) as f64;
+        assert!((rank_of(&ro, db, key).unwrap().unwrap() - expected).abs() < 1e-12);
+    }
+}
+
+#[test]
 fn spread_graph_drain_respects_global_l1_budget() {
-    let store = SimKvStore::new(SimKvConfig::default());
-    let clock = SimClock::new(1_000);
-    let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
-    let engine = Engine::open_with_options(store, clock, reg, false).unwrap();
-
-    let mut fields = BTreeMap::new();
-    fields.insert("name".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
-    let mut indexes = BTreeMap::new();
-    indexes
-        .insert("r".into(), RawIndex { kind: RawIndexKind::Rank { relations: vec!["refs".into()], weighted: false } });
-    let mut types = BTreeMap::new();
-    types.insert("Doc".into(), RawType { fields, indexes, ..Default::default() });
-    let mut relations = BTreeMap::new();
-    relations.insert(
-        "refs".into(),
-        RawRelation { cardinality: Cardinality::ManyToMany, acyclic: false, weighted: false, ..Default::default() },
-    );
-    engine.set_schema(&RawSchema { types, relations }).unwrap();
-
+    let engine = open_rank_test_sim("/sim-rank-spread");
     let n = 500usize;
     let mut ops = Vec::with_capacity(n * 4);
     for i in 0..n {
@@ -1057,6 +1304,47 @@ fn spread_graph_drain_respects_global_l1_budget() {
         .unwrap();
     let pushes = flush_rank(&engine, rank_id).unwrap();
     assert!(pushes <= 2_500, "expected global L1 budget stop to finish in <= 2500 pushes, took {pushes}");
+    assert!(pushes > 0);
+    assert_eq!(drain_rank_chunk_with_receipt(&engine, rank_id, 1).unwrap(), (0, None));
+
+    let (ro, schema) = engine.begin_read_pinned().unwrap();
+    let def = schema.index_by_id(rank_id).unwrap();
+    let db = ro.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+    assert_eq!(rank_health_in_txn(&ro, db).unwrap().dirty_count, 0);
+    let mut dirty = ro.cursor(db).unwrap();
+    assert!(dirty.seek_ge(&[TAG_DIRTY]).unwrap().is_some(), "a global stop leaves per-node work queued");
+    let scores = scan_ranked(&ro, db, false, None).unwrap();
+    let total = scores.iter().map(|(_, score)| score).sum::<f64>();
+    let bound = 2.0 * l1_error_bound(&ro, db).unwrap() / total;
+    eprintln!("spread graph: {pushes} pushes, normalized L1 error bound {bound}");
+    assert!(bound <= DEFAULT_TOLERANCE);
+
+    // Independent power iteration on the final graph, including the new link.
+    let mut reference = vec![1.0; n];
+    for _ in 0..200 {
+        let mut next = vec![1.0 - DEFAULT_DAMPING; n];
+        for (i, score) in reference.iter().enumerate() {
+            let mass = DEFAULT_DAMPING * score / if i == 0 { 4.0 } else { 3.0 };
+            for step in [1, 7, 29] {
+                next[(i + step) % n] += mass;
+            }
+            if i == 0 {
+                next[n / 2] += mass;
+            }
+        }
+        reference = next;
+    }
+    let by_key: BTreeMap<_, _> = scores.into_iter().collect();
+    let error: f64 = reference
+        .iter()
+        .enumerate()
+        .map(|(i, exact)| {
+            let raw = ro.get(engine.dbs().ext_id, format!("d{i}").as_bytes()).unwrap().unwrap();
+            let key = EntityKey(u64::from_le_bytes(raw.as_ref().try_into().unwrap()));
+            (by_key[&key] / total - exact / n as f64).abs()
+        })
+        .sum();
+    assert!(error <= bound + 1e-12, "normalized error {error} exceeds bound {bound}");
 }
 
 fn open_rank_test_sim(_dir: &str) -> Engine<SimKvStore, SimClock> {
@@ -1299,13 +1587,15 @@ fn parallel_edges_coalesce_and_dense_drain_bounds_indexed_heap_and_refill() {
             for &ek in &rkeys[..8] {
                 txn.put(db, &dirty_key(ek), &[])?; // stale clean entry
             }
+            let (meta, mut budget) = load_rank_state(txn, db)?;
             for &ek in &rkeys[8..] {
                 let mut node = load_node(txn, db, ek)?.expect("node");
+                budget.replace(node.x, node.r, node.x, 0.5)?;
                 node.r = 0.5;
                 txn.put(db, &node_key(ek), &node.encode())?;
                 txn.put(db, &dirty_key(ek), &[])?;
             }
-            Ok(())
+            budget.save(txn, db, meta)
         })
         .unwrap();
     let done = drain_rank_chunk(&eng_refill, rid, 10).unwrap();

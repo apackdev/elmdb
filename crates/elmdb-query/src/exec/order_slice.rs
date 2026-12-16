@@ -203,12 +203,12 @@ fn external_id_scan_types<R: KvRead>(
         SourceSpec::Type { type_id, include_trashed } => (std::slice::from_ref(type_id), *include_trashed),
         SourceSpec::Types { type_ids, include_trashed } => (type_ids.as_slice(), *include_trashed),
         SourceSpec::AllEntities { include_trashed } => return Ok(Some((TypeMask::all(), *include_trashed))),
-        SourceSpec::LiteralKeys(_) => return Ok(None),
+        SourceSpec::LiteralKeys(_) | SourceSpec::ResolvedIds { .. } => return Ok(None),
     };
 
     // Cardinalities are estimates only. Reading them on a tracked watch or
     // lazy write unit would turn unrelated inserts into invalidations/conflicts.
-    let mut matching = (ctx.txn.is_read_only() && !ctx.txn.tracks_reads()).then_some(0u64);
+    let mut matching = ctx.may_estimate().then_some(0u64);
     let mut types = TypeMask::empty();
     let mut legs = 0u128;
     for &id in ids {
@@ -458,7 +458,7 @@ pub(super) fn try_bind_filtered_value_order<'a, R: KvRead>(
     after: Option<&Cursor>,
     limit: Option<u64>,
 ) -> Result<Option<BoundOrderPlan<'a>>> {
-    if !(is_no_after(after) || matches!(after, Some(Cursor::Field { .. }))) {
+    if !ctx.may_estimate() || !(is_no_after(after) || matches!(after, Some(Cursor::Field { .. }))) {
         return Ok(None);
     }
     let Some(lim) = limit.filter(|&l| l > 0) else {
@@ -575,7 +575,7 @@ pub(super) fn literal_input(mut input: &LogicalNode) -> Option<&[EntityKey]> {
         input = inner;
     }
     match input {
-        LogicalNode::Source(SourceSpec::LiteralKeys(keys)) => Some(keys),
+        LogicalNode::Source(SourceSpec::LiteralKeys(keys) | SourceSpec::ResolvedIds { keys, .. }) => Some(keys),
         _ => None,
     }
 }

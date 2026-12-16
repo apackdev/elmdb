@@ -20,7 +20,7 @@ pub fn apply_deltas<W: KvMut>(
     let type_id = spec.type_id;
     let relations = spec.relations;
     let weighted = spec.weighted;
-    let mut meta = load_meta(txn, db)?;
+    let (mut meta, mut budget) = load_rank_state(txn, db)?;
     let alpha = meta.damping;
     let teleport = 1.0 - alpha;
     let rel_set: FxHashSet<RelKindId> = relations.iter().copied().collect();
@@ -130,6 +130,7 @@ pub fn apply_deltas<W: KvMut>(
     for &k in &newly_live {
         if load_node(txn, db, k)?.is_none() {
             let n = RankNode { x: 0.0, r: teleport, out_weight: 0.0 };
+            budget.replace(0.0, 0.0, n.x, n.r)?;
             save_node(txn, db, k, None, n, meta.epsilon)?;
             meta.node_count = meta.node_count.saturating_add(1);
         }
@@ -147,11 +148,12 @@ pub fn apply_deltas<W: KvMut>(
                         continue;
                     }
                     if let Some(mut dn) = load_node(txn, db, dst)? {
-                        dn.r -= mass * prob;
+                        budget.add_residual(&mut dn, -mass * prob)?;
                         save_node(txn, db, dst, Some(dn.x), dn, meta.epsilon)?;
                     }
                 }
             }
+            budget.replace(old_node.x, old_node.r, 0.0, 0.0)?;
             txn.del(db, &node_key(k))?;
             txn.del(db, &order_key(old_node.x, k))?;
             txn.del(db, &dirty_key(k))?;
@@ -197,13 +199,12 @@ pub fn apply_deltas<W: KvMut>(
             continue;
         }
         if let Some(mut dn) = load_node(txn, db, dst)? {
-            dn.r += delta_r;
+            budget.add_residual(&mut dn, delta_r)?;
             save_node(txn, db, dst, Some(dn.x), dn, meta.epsilon)?;
         }
     }
 
-    txn.put(db, &[TAG_META], &meta.encode())?;
-    Ok(())
+    budget.save(txn, db, meta)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -235,7 +236,7 @@ impl HeapSlot {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct DirtyQueueItem {
-    pub(super) abs_r: f64,
+    pub(super) priority: f64,
     pub(super) key: EntityKey,
     pub(super) idx: NodeIdx,
 }
@@ -243,7 +244,7 @@ pub(super) struct DirtyQueueItem {
 impl DirtyQueueItem {
     #[inline]
     pub(super) fn higher_than(self, other: Self) -> bool {
-        self.abs_r.total_cmp(&other.abs_r).then_with(|| other.key.cmp(&self.key)) == Ordering::Greater
+        self.priority.total_cmp(&other.priority).then_with(|| other.key.cmp(&self.key)) == Ordering::Greater
     }
 }
 
@@ -255,7 +256,7 @@ impl DirtyQueueItem {
 /// - `pos` stores 4-byte `HeapSlot` values (`HeapSlot::ABSENT` sentinel, 16 entries per cache line).
 /// - 4-ary branching (`parent = (i - 1) >> 2`, `children = (i << 2) + 1..=4`) halves tree height
 ///   for Push PageRank's `deg:1` `upsert:pop` asymmetry, using hole-sifting for half the writes.
-/// - Strict Gauss-Southwell ordering: largest `|r|` first, ties broken by smallest `EntityKey`.
+/// - Equal priorities break ties by smallest `EntityKey`, including during a cyclic sweep.
 #[derive(Debug, Default)]
 pub(super) struct IndexedMaxHeap {
     pub(super) entries: Vec<DirtyQueueItem>,
@@ -338,8 +339,8 @@ impl IndexedMaxHeap {
     }
 
     /// Inserts or updates `idx`'s priority in `O(log_4 |V|)`.
-    pub(super) fn upsert(&mut self, idx: NodeIdx, key: EntityKey, abs_r: f64) {
-        let item = DirtyQueueItem { abs_r, key, idx };
+    pub(super) fn upsert(&mut self, idx: NodeIdx, key: EntityKey, priority: f64) {
+        let item = DirtyQueueItem { priority, key, idx };
         let slot = self.pos[idx.as_usize()];
         if slot.is_present() {
             let s = slot.as_usize();
@@ -395,6 +396,8 @@ pub(super) struct WorkingNode {
 /// and every live neighbor is read from KV storage at most once and cached by dense `NodeIdx`.
 pub(super) struct RankWorkingSet<'a> {
     pub(super) eps: f64,
+    pub(super) budget: RankBudget,
+    sweep: Option<f64>,
     pub(super) relations: &'a [RelKindId],
     pub(super) weighted: bool,
     pub(super) nodes: Vec<WorkingNode>,
@@ -404,9 +407,11 @@ pub(super) struct RankWorkingSet<'a> {
 }
 
 impl<'a> RankWorkingSet<'a> {
-    pub(super) fn new(eps: f64, relations: &'a [RelKindId], weighted: bool) -> Self {
+    pub(super) fn new(eps: f64, budget: RankBudget, relations: &'a [RelKindId], weighted: bool) -> Self {
         Self {
             eps,
+            budget,
+            sweep: None,
             relations,
             weighted,
             nodes: Vec::new(),
@@ -439,23 +444,23 @@ impl<'a> RankWorkingSet<'a> {
     ) -> Result<(usize, Option<u64>)> {
         debug_assert!(self.heap.entries.is_empty());
         let mut seeded_count = 0usize;
-        let mut next_dirty_ek = Some(start_ek);
+        let mut next_dirty_ek = None;
         let mut cur = txn.cursor(db)?;
         let mut step = cur.seek_ge(&dirty_key(EntityKey(start_ek)))?;
-        for _ in 0..limit {
-            let Some((k, _)) = step else {
-                next_dirty_ek = None;
-                break;
-            };
+        while let Some((k, _)) = step {
             if k.first() != Some(&TAG_DIRTY) {
-                next_dirty_ek = None;
                 break;
             }
             if k.len() != 9 {
                 return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt dirty rank key"));
             }
             let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
-            next_dirty_ek = ek.0.checked_add(1);
+            // The cursor already sees the first unseeded key, if any. An
+            // exact fill at EOF still has the complete frontier.
+            if seeded_count == limit {
+                next_dirty_ek = Some(ek.0);
+                break;
+            }
             seeded_count += 1;
             if let Some(&idx) = self.key_to_idx.get(&ek) {
                 // Already loaded via neighbor push (and already cleaned if the heap is empty).
@@ -466,7 +471,7 @@ impl<'a> RankWorkingSet<'a> {
                         let ar = node.r.abs();
                         let idx = self.push_node(ek, node, true);
                         if ar > self.eps {
-                            self.heap.push_unheapified(DirtyQueueItem { abs_r: ar, key: ek, idx });
+                            self.heap.push_unheapified(DirtyQueueItem { priority: ar, key: ek, idx });
                         }
                     }
                     None => {
@@ -476,22 +481,47 @@ impl<'a> RankWorkingSet<'a> {
             }
             step = cur.next()?;
         }
+        // Rewiring can seed both signs. A key-ordered cyclic sweep coalesces
+        // opposing waves before pushing, instead of chasing the largest
+        // residual back and forth. Sinks cannot propagate any mass, so
+        // a sink-only frontier should always absorb the largest change first.
+        // Priorities are the negated sweep number, then ascending entity key.
+        self.sweep = None;
+        if next_dirty_ek.is_none()
+            && let Some(first) = self.heap.entries.first()
+        {
+            let sign = self.nodes[first.idx.as_usize()].node.r.is_sign_positive();
+            let mut frontier = self.heap.entries.iter().map(|v| &self.nodes[v.idx.as_usize()].node);
+            if frontier.clone().any(|node| node.r.is_sign_positive() != sign)
+                && frontier.any(|node| node.out_weight != 0.0)
+            {
+                self.sweep = Some(0.0);
+                for entry in &mut self.heap.entries {
+                    entry.priority = 0.0;
+                }
+            }
+        }
         self.heap.finish_heapify();
         Ok((seeded_count, next_dirty_ek))
     }
 
-    /// Atomically pops the max-`|r|` vertex, absorbs its residual into `x`, zeros `r`, and returns
+    /// Pops the next vertex, absorbs its residual into `x`, zeros `r`, and returns
     /// `(u_idx, delta, out_weight)`.
-    pub(super) fn pop_max(&mut self) -> Option<(NodeIdx, f64, f64)> {
-        let item = self.heap.pop()?;
+    pub(super) fn pop_max(&mut self) -> Result<Option<(NodeIdx, f64, f64)>> {
+        let Some(item) = self.heap.pop() else { return Ok(None) };
         let wn = &mut self.nodes[item.idx.as_usize()];
         debug_assert!(wn.node.r.abs() > self.eps);
-        debug_assert_eq!(wn.node.r.abs().to_bits(), item.abs_r.to_bits());
+        if self.sweep.is_some() {
+            self.sweep = Some(item.priority);
+        } else {
+            debug_assert_eq!(wn.node.r.abs().to_bits(), item.priority.to_bits());
+        }
         let delta = wn.node.r;
         let out_weight = wn.node.out_weight;
+        self.budget.replace(wn.node.x, delta, wn.node.x + delta, 0.0)?;
         wn.node.x += delta;
         wn.node.r = 0.0;
-        Some((item.idx, delta, out_weight))
+        Ok(Some((item.idx, delta, out_weight)))
     }
 
     /// Distributes `mass` across `u_idx`'s normalized out-neighbors, resolving each newly discovered
@@ -528,12 +558,14 @@ impl<'a> RankWorkingSet<'a> {
             self.adj_cache[u_idx.as_usize()] = Some(probs);
         }
         let probs = self.adj_cache[u_idx.as_usize()].as_deref().expect("populated adj_cache entry");
+        let src = self.nodes[u_idx.as_usize()].key;
         for &(v_idx, prob) in probs {
             let wn = &mut self.nodes[v_idx.as_usize()];
-            wn.node.r += mass * prob;
+            self.budget.add_residual(&mut wn.node, mass * prob)?;
             let ar = wn.node.r.abs();
             if ar > self.eps {
-                self.heap.upsert(v_idx, wn.key, ar);
+                let priority = self.sweep.map_or(ar, |pass| if wn.key > src { pass } else { pass - 1.0 });
+                self.heap.upsert(v_idx, wn.key, priority);
             } else {
                 self.heap.remove(v_idx);
             }
@@ -553,7 +585,7 @@ std::thread_local! {
 }
 
 /// Runs up to `max_pushes` Zhang-Lofgren-Goel residual pushes on dirty nodes inside the given write txn.
-/// Returns the number of pushes executed (`0` means fully converged within `epsilon`).
+/// Returns the number of pushes executed, bounded by the caller and the global error budget.
 pub fn drain_pushes_in_txn<W: KvMut>(
     txn: &mut W,
     dbs: &SystemDbs,
@@ -570,18 +602,18 @@ pub fn drain_pushes_in_txn<W: KvMut>(
     if max_pushes == 0 {
         return Ok(0);
     }
-    let meta = load_meta(txn, db)?;
+    let (meta, budget) = load_rank_state(txn, db)?;
     let alpha = meta.damping;
     let eps = meta.epsilon;
     // Read-through / write-back working set with a 4-ary indexed Gauss-Southwell heap seeded lazily
     // from `TAG_DIRTY` in bounded `O(max_pushes)` slices.
-    let mut ws = RankWorkingSet::new(eps, relations, weighted);
+    let mut ws = RankWorkingSet::new(eps, budget, relations, weighted);
     let mut next_dirty_ek: Option<u64> = Some(0);
     let mut missing_dirty: Vec<EntityKey> = Vec::new();
     let mut pushes = 0usize;
 
-    while pushes < max_pushes {
-        let (u_idx, delta, out_weight) = match ws.pop_max() {
+    while pushes < max_pushes && !ws.budget.settled() {
+        let (u_idx, delta, out_weight) = match ws.pop_max()? {
             Some(entry) => entry,
             None => {
                 let Some(start_ek) = next_dirty_ek else {
@@ -614,6 +646,9 @@ pub fn drain_pushes_in_txn<W: KvMut>(
 
     for u in missing_dirty {
         txn.del(db, &dirty_key(u))?;
+    }
+    if !budget.matches(ws.budget) {
+        ws.budget.save(txn, db, meta)?;
     }
     let mut nodes = ws.into_nodes();
     nodes.sort_unstable_by_key(|wn| wn.key);
@@ -652,6 +687,15 @@ pub fn drain_rank_chunk<S: KvStore, C: Clock>(
     Ok(drain_rank_chunk_with_receipt(engine, index_id, max_pushes)?.0)
 }
 
+/// Use the same decision on the read fast path and under the writer lock.
+fn needs_drain<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<bool> {
+    if load_rank_state(txn, db)?.1.settled() {
+        return Ok(false);
+    }
+    let mut cur = txn.cursor(db)?;
+    Ok(cur.seek_ge(&[TAG_DIRTY])?.is_some_and(|(k, _)| k.first() == Some(&TAG_DIRTY)))
+}
+
 /// Like `drain_rank_chunk`, also returning `Some(maint_receipt)` whenever a
 /// maintenance write actually committed (returning `None` without bumping `maint_seq` on 0-work races!).
 pub fn drain_rank_chunk_with_receipt<S: KvStore, C: Clock>(
@@ -672,9 +716,7 @@ pub fn drain_rank_chunk_with_receipt<S: KvStore, C: Clock>(
             return Ok((0, None));
         }
         if let Some(db) = ro.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT)? {
-            let mut cur = ro.cursor(db)?;
-            let has_dirty = cur.seek_ge(&[TAG_DIRTY])?.is_some_and(|(k, _)| k.first() == Some(&TAG_DIRTY));
-            if !has_dirty {
+            if !needs_drain(&ro, db)? {
                 return Ok((0, None));
             }
         } else {
@@ -690,12 +732,8 @@ pub fn drain_rank_chunk_with_receipt<S: KvStore, C: Clock>(
             return Err(ElmdbError::new(ErrorCode::InvalidArgument, "index is not a Rank index"));
         };
         let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
-        let has_dirty = {
-            let mut cur = txn.cursor(db)?;
-            cur.seek_ge(&[TAG_DIRTY])?.is_some_and(|(k, _)| k.first() == Some(&TAG_DIRTY))
-        };
-        if !has_dirty {
-            // Concurrent drainer already cleared `TAG_DIRTY`: abort cleanly without bumping `maint_seq`.
+        if !needs_drain(txn, db)? {
+            // A concurrent drainer may have reached the global bound or exhausted the queue.
             return Ok(None);
         }
         let pushes = drain_pushes_in_txn(txn, dbs, db, relations, *weighted, max_pushes)?;
@@ -707,7 +745,7 @@ pub fn drain_rank_chunk_with_receipt<S: KvStore, C: Clock>(
     }
 }
 
-/// Drains a Push PageRank index to full convergence (`|r(v)| <= epsilon` for all nodes).
+/// Drains to the global L1 budget, or to the per-node epsilon for legacy indexes.
 pub fn flush_rank<S: KvStore, C: Clock>(engine: &Engine<S, C>, index_id: IndexId) -> Result<usize> {
     let mut total = 0usize;
     loop {
@@ -720,7 +758,9 @@ pub fn flush_rank<S: KvStore, C: Clock>(engine: &Engine<S, C>, index_id: IndexId
     Ok(total)
 }
 
-/// Runs in-memory Gauss-Southwell / cyclic ZLG pushes over a CSR graph, preserving the exact
+pub(super) const EAGER_PUSH_CAP: usize = 1_000_000;
+
+/// Runs bounded FIFO pushes over a fresh CSR graph, preserving the exact
 /// linear residual invariant `r(v) = (1 - α) + α * Σ (w/out_w) * x(u) - x(v)`.
 pub(super) fn converge_in_memory(
     offsets: &[usize],
@@ -729,9 +769,15 @@ pub(super) fn converge_in_memory(
     alpha: f64,
     eps: f64,
     max_pushes: usize,
-) -> (Vec<f64>, Vec<f64>, usize) {
+) -> Result<(Vec<f64>, Vec<f64>, usize)> {
     let n = offsets.len().saturating_sub(1);
     let teleport = 1.0 - alpha;
+    // Fresh residuals are nonnegative. Absorbing d adds d to the estimates
+    // and removes d from the residuals at a sink, or (1 - alpha) * d elsewhere.
+    // This O(1) hint avoids fixed-point arithmetic on every edge. Only a
+    // verified balance can terminate the build before the work cap.
+    let rate = RankBudget::rate(alpha);
+    let mut balance = teleport * n as f64;
     let mut x = vec![0.0f64; n];
     let mut r = vec![teleport; n];
     let mut queue: VecDeque<usize> = (0..n).collect();
@@ -746,27 +792,48 @@ pub(super) fn converge_in_memory(
         if pushes >= max_pushes {
             break;
         }
-        x[u] += delta;
+        // A unit-probability self-loop has no external effects. Sum its
+        // geometric series in one push, including any later arrivals.
+        let edges = offsets[u]..offsets[u + 1];
+        let self_loop = targets[edges.clone()] == [u];
+        let absorbed = if self_loop { delta / teleport } else { delta };
+        x[u] += absorbed;
         r[u] = 0.0;
         pushes += 1;
-        let mass = alpha * delta;
-        for e in offsets[u]..offsets[u + 1] {
-            let v = targets[e];
-            r[v] += mass * probs[e];
-            if r[v].abs() > eps && !in_queue[v] {
-                debug_assert!(!in_queue[v], "node enqueued twice in ZLG work queue");
-                debug_assert!(r[v].abs() > eps, "sub-epsilon node enqueued in ZLG work queue");
-                in_queue[v] = true;
-                queue.push_back(v);
-                debug_assert!(queue.len() <= n, "ZLG work queue exceeded vertex count");
+        balance -= absorbed * (rate + if edges.is_empty() { 1.0 } else { teleport });
+        if !self_loop {
+            let mass = alpha * delta;
+            for e in edges {
+                let v = targets[e];
+                r[v] += mass * probs[e];
+                if r[v].abs() > eps && !in_queue[v] {
+                    debug_assert!(!in_queue[v], "node enqueued twice in ZLG work queue");
+                    debug_assert!(r[v].abs() > eps, "sub-epsilon node enqueued in ZLG work queue");
+                    in_queue[v] = true;
+                    queue.push_back(v);
+                    debug_assert!(queue.len() <= n, "ZLG work queue exceeded vertex count");
+                }
             }
         }
+        if balance.is_sign_negative() {
+            let mut budget = RankBudget::new(RankMeta { damping: alpha, epsilon: eps, node_count: n as u64 });
+            for (&estimate, &residual) in x.iter().zip(&r) {
+                budget.replace(0.0, 0.0, estimate, residual)?;
+            }
+            if budget.settled() {
+                break;
+            }
+            // Rounding gave a premature signal. Fall back to the queue or
+            // push cap, keeping verification to one linear scan per rebuild.
+            balance = f64::INFINITY;
+        }
     }
-    (x, r, pushes)
+    Ok((x, r, pushes))
 }
 
-/// Initializes a Push PageRank index from primary entities + adjacency (exact ZLG invariant holds immediately!).
-/// When `converge_now == true`, also runs ZLG pushes to convergence synchronously in memory before writing LMDB once.
+/// Initializes a Push PageRank index from primary entities and adjacency.
+/// An eager build is queryable when published. If its synchronous push cap
+/// runs out before convergence, background maintenance or flush resumes it.
 pub fn rebuild_in_txn<W: KvMut>(
     txn: &mut W,
     dbs: &SystemDbs,
@@ -828,18 +895,19 @@ pub fn rebuild_in_txn<W: KvMut>(
     }
 
     let (x, r) = if converge_now {
-        let max_total = n.saturating_mul(500).min(1_000_000);
-        let (x, r, _) = converge_in_memory(&offsets, &targets, &probs, meta.damping, meta.epsilon, max_total);
+        let max_total = n.saturating_mul(500).min(EAGER_PUSH_CAP);
+        let (x, r, _) = converge_in_memory(&offsets, &targets, &probs, meta.damping, meta.epsilon, max_total)?;
         (x, r)
     } else {
         (vec![0.0f64; n], vec![teleport; n])
     };
 
     meta.node_count = n as u64;
-    txn.put(db, &[TAG_META], &meta.encode())?;
+    let mut budget = RankBudget::new(meta);
     for (u, &ek) in live_keys.iter().enumerate() {
         let node = RankNode { x: x[u], r: r[u], out_weight: out_weights[u] };
+        budget.replace(0.0, 0.0, node.x, node.r)?;
         save_node(txn, db, ek, None, node, meta.epsilon)?;
     }
-    Ok(())
+    budget.save(txn, db, meta)
 }

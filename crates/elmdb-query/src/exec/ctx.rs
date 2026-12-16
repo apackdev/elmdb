@@ -41,6 +41,12 @@ pub(super) struct ExecCtx<'a, R: KvRead> {
 }
 
 impl<'a, R: KvRead> ExecCtx<'a, R> {
+    /// A cost probe is itself a read. Only ordinary snapshots can afford
+    /// to acquire dependencies on indexes the planner might discard.
+    pub(super) fn may_estimate(&self) -> bool {
+        self.txn.is_read_only() && !self.txn.tracks_reads()
+    }
+
     #[inline]
     pub(super) fn check_cancel(&self) -> Result<()> {
         if let Some(flag) = self.budgets.cancel

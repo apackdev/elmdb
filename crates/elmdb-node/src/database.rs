@@ -101,6 +101,9 @@ impl Database {
             process::claim().map_err(|e| code_err_to_raw(&env, e))?;
             let dir = strict_str(dir).map_err(|e| code_err_to_raw(&env, e))?;
             let (opts, schema) = parse_open_options(&env, options).map_err(|e| code_err_to_raw(&env, e))?;
+            if schema.is_some() {
+                elmdb::Database::check_schema_open().map_err(|e| to_js_error_raw(&env, e))?;
+            }
             let db = Arc::new(elmdb::Database::open(&dir, opts.clone()).map_err(|e| to_js_error_raw(&env, e))?);
             if let Some(s) = schema {
                 if opts.read_only {
@@ -138,6 +141,9 @@ impl Database {
             process::claim()?;
             let dir = strict_str(dir)?;
             let (mut opts, schema) = parse_open_options(&env, options)?;
+            if schema.is_some() {
+                elmdb::Database::check_schema_open().map_err(to_js)?;
+            }
             // Pin `owner_thread` to the JS event-loop thread (not the libuv worker thread that
             // runs `OpenTask::compute`) so synchronous JS reads use zero-hop direct snapshots and
             // libuv worker threads never cache leaked `ThreadReader` handles.

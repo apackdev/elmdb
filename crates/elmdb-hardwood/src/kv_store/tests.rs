@@ -1807,3 +1807,23 @@ fn open_existing_with_options_rejects_missing_empty_and_unmade_without_side_effe
     rw.commit().unwrap();
     reopened.close();
 }
+
+#[test]
+fn exit_sync_deadline_cannot_restart_a_wait_behind_the_callers_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = HardwoodKvStore::open(dir.path(), false).unwrap();
+    let peer = HardwoodKvStore::open(dir.path(), false).unwrap();
+    let mut tx = owner.begin_write().unwrap();
+    let db = tx.open_subdb("held", DbFlags::DEFAULT).unwrap();
+    tx.put(db, b"k", b"v").unwrap();
+    // The held writer makes the sync impossible. A timeout may not retry
+    // synchronously on the same thread, which must first release that writer.
+    let start = Instant::now();
+    let result = peer.sync_at_exit(Duration::from_millis(30));
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert!(matches!(result, Err(StorageError::Closed)));
+    tx.abort();
+    peer.sync_at_exit(Duration::from_secs(2)).unwrap();
+    peer.close();
+    owner.close();
+}

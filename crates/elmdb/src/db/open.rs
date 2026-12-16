@@ -265,6 +265,10 @@ impl Database {
                 }
             });
         }
+        // A sibling's writer cannot advance until this thread returns from Drop.
+        // Enqueue shutdown, leaving the actor to finish after the writer releases.
+        let timeout =
+            if !propagate_sync_err && self.sibling_transaction_on_path() { Some(Duration::ZERO) } else { timeout };
         let in_self_op = in_self_txn || in_self_read_scope;
         struct ClearHostHooksOnDrop<'a>(&'a Mutex<Vec<RegisteredHostHook>>);
         impl Drop for ClearHostHooksOnDrop<'_> {

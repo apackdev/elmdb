@@ -53,15 +53,22 @@ impl Database {
         try_with_active_txns(|m| m.try_borrow().map_or(true, |map| map.contains_key(&self.id))).unwrap_or(false)
     }
 
-    #[inline]
-    pub(super) fn has_other_active_txn(&self) -> bool {
-        try_with_active_txns(|m| m.try_borrow().map_or(true, |map| map.keys().any(|&other_id| other_id != self.id)))
-            .unwrap_or(false)
+    /// Bindings must reject schema application before constructing a second writable handle.
+    #[doc(hidden)]
+    pub fn check_schema_open() -> Result<()> {
+        Self::check_write_scope(None, "open with schema")
     }
 
     #[inline]
     pub(super) fn forbid_cross_db_write(&self, op_name: &str) -> Result<()> {
-        if self.has_other_active_txn() {
+        Self::check_write_scope(Some(self.id), op_name)
+    }
+
+    fn check_write_scope(owner: Option<u64>, op_name: &str) -> Result<()> {
+        let other =
+            try_with_active_txns(|m| m.try_borrow().map_or(true, |map| map.keys().any(|&id| Some(id) != owner)))
+                .unwrap_or(false);
+        if other {
             return Err(ElmdbError::new(
                 ErrorCode::InvalidArgument,
                 format!(

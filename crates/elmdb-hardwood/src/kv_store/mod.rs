@@ -256,12 +256,6 @@ impl HardwoodKvStore {
         self.actor.shutdown(budget);
     }
 
-    /// Bounded durability sync safe during process exit (`atexit` / Windows `DLL_PROCESS_DETACH`).
-    ///
-    /// Uses the live owner actor thread when available; if the OS already terminated background
-    /// threads (e.g. Windows `ExitProcess` before running DLL `atexit` handlers), opens a direct
-    /// threadless `HardwoodStore` handle on the exiting thread and syncs the committed tip without
-    /// spawning any threads or waiting on dead threads.
     fn is_in_actor_read(&self) -> bool {
         try_with_actor_reads(|map| map.try_borrow().ok().is_some_and(|m| m.contains_key(&self.actor.lock_scope)))
             .unwrap_or(false)
@@ -288,22 +282,41 @@ impl HardwoodKvStore {
         Ok(())
     }
 
+    /// A live actor may be waiting on the caller's writer. A timeout must end
+    /// the wait, never start a second synchronous wait on the very same writer.
     pub fn sync_at_exit(&self, budget: Duration) -> Result<(), StorageError> {
         if self.actor.read_only {
             return Ok(());
         }
-        if !self.is_in_actor_read() && !self.is_in_actor_write() && self.actor.is_actor_alive() {
-            let (tx, rx) = oneshot();
-            if self.actor.cmd_queue.send(ActorCmd::SyncCommitted { reply: tx }).is_ok()
-                && let Ok(res) = rx.recv_timeout(budget)
-            {
-                return res;
-            }
+        if budget.is_zero() {
+            return Err(StorageError::Closed);
         }
+        let path = &self.actor.canonical_dir;
+        let test_no_sync = self.actor.test_no_sync;
+        if !self.actor.is_actor_alive() {
+            // OS process teardown (notably DLL_PROCESS_DETACH) may already have
+            // terminated the worker threads. No new threads can be started here.
+            return Self::sync_without_actor(path, test_no_sync);
+        }
+        let (tx, rx) = oneshot();
+        if self.is_in_actor_read() || self.is_in_actor_write() {
+            // The actor is servicing this thread's snapshot or lazy unit. Do
+            // not enqueue work behind it. Keep the caller's wait bounded even
+            // if the unit has already acquired the writer lock.
+            let path = path.clone();
+            std::thread::Builder::new().name("elmdb-exit-sync".into()).spawn(move || {
+                tx.send(Self::sync_without_actor(&path, test_no_sync));
+            })?;
+        } else {
+            self.actor.cmd_queue.send(ActorCmd::SyncCommitted { reply: tx }).map_err(|_| StorageError::Closed)?;
+        }
+        rx.recv_timeout(budget)?
+    }
+
+    fn sync_without_actor(path: &Path, test_no_sync: bool) -> Result<(), StorageError> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let store =
-                HardwoodStore::open_existing_with_test_no_sync(&self.actor.canonical_dir, self.actor.test_no_sync)
-                    .map_err(StorageError::from)?;
+                HardwoodStore::open_existing_with_test_no_sync(path, test_no_sync).map_err(StorageError::from)?;
             let res = store.committed().and_then(|seq| store.wait_durable_strict(seq)).map_err(StorageError::from);
             store.close();
             res

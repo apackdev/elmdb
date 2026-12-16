@@ -1154,3 +1154,18 @@ test('Stage 1B: transact / transactWithReceipt { holds: seq } enforces history p
     (err) => err.code === 'READ_ONLY',
   );
 });
+
+test('a constructor with a schema refuses before opening a sibling during a write', (t) => {
+  const tmp = mkdtempSync(join(tmpdir(), 'elmdb-scope-'));
+  const db = Database.open(tmp, { schema: baseSchema });
+  t.after(() => {
+    try { db.close(); } finally { rmSync(tmp, { recursive: true, force: true }); }
+  });
+  db.transact(() => {
+    db.nextCounter('writer');
+    assert.throws(() => Database.open(tmp, { schema: baseSchema }), { code: 'INVALID_ARGUMENT' });
+    assert.throws(() => Database.openAsync(tmp, { schema: baseSchema }), { code: 'INVALID_ARGUMENT' });
+    assert.throws(() => Database.open(join(tmp, 'unused'), { schema: baseSchema }), { code: 'INVALID_ARGUMENT' });
+    assert.equal(existsSync(join(tmp, 'unused')), false);
+  });
+});

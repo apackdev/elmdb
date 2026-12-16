@@ -5,11 +5,16 @@
 //!
 //! Online L1 error bound: `||x_exact - x||_1 <= (Σ_v |r(v)|) / (1 - α)`.
 //!
-//! Layout inside the index's pooled `SubDbSlot`:
-//! - `0x00` -> `RankMeta { damping: f64, epsilon: f64, node_count: u64 }` plus an optional i128 L1 budget balance
+//! Layout inside the rank index tree:
+//! - `0x00` -> `RankMeta { damping: f64, epsilon: f64, node_count: u64 }` plus i128 L1 budget balance and layout byte 1
 //! - `0x01 || EntityKey(8B BE)` -> `RankNode { x: f64, r: f64, out_weight: f64 }` (24 B LE)
 //! - `0x02 || inv_sortable_f64(x)(8B BE) || EntityKey(8B BE)` -> `()` (descending score order!)
-//! - `0x03 || EntityKey(8B BE)` -> `()` (dirty nodes with `|r(v)| > epsilon` queued for bounded push drain)
+//! - `0x03 || inv_dirty_bucket(r)(2B BE) || EntityKey(8B BE)` -> `()` (queued when `|r(v)| > epsilon`)
+//!
+//! Partial drains seed the largest residual buckets first, then use exact
+//! magnitudes in the heap. An unversioned index (24-byte metadata, or 40
+//! with the L1 balance) omits the bucket field and retains its key order
+//! through reads, mutations and drains. Rebuilding upgrades the whole index.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};

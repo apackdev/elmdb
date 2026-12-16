@@ -21,11 +21,14 @@ pub fn rank_health_in_txn<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<RankHea
     let mut cur = txn.cursor(db)?;
     let mut step = cur.seek_ge(&[TAG_DIRTY])?;
     while let Some((k, _)) = step {
-        if k.len() != 9 || k[0] != TAG_DIRTY {
+        if k.first() != Some(&TAG_DIRTY) {
             break;
         }
-        let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
-        if let Some(node) = load_node(txn, db, ek)? {
+        let ek = DirtyKey::parse(budget.layout, &k)?;
+        if let Some(node) = load_node(txn, db, ek)?
+            && DirtyKey::queued(budget.layout, ek, node.r, meta.epsilon).as_ref().map(DirtyKey::bytes)
+                == Some(k.as_ref())
+        {
             dirty_count += 1;
             residual_l1 += node.r.abs();
         }
@@ -143,7 +146,7 @@ pub fn check_rank<R: KvRead>(
 
     let (meta, budget, meta_entries) = match txn.get(db, &[TAG_META])? {
         Some(raw) => match RankMeta::decode(&raw) {
-            Ok(m) => (m, RankBudget::decode(m, &raw), 1u64),
+            Ok((m, budget)) => (m, budget, 1u64),
             Err(e) => {
                 mismatches.push(IndexMismatch {
                     index_id,
@@ -267,15 +270,14 @@ pub fn check_rank<R: KvRead>(
                 break;
             }
             dirty_entry_count += 1;
-            if k.len() != 9 {
+            let Ok(ek) = DirtyKey::parse(budget.layout, &k) else {
                 push_mismatch(&mut mismatches, "corrupt dirty rank key".into());
                 step = cur.next()?;
                 continue;
-            }
+            };
             if !v.is_empty() {
                 push_mismatch(&mut mismatches, format!("non-empty dirty rank value ({}B)", v.len()));
             }
-            let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
             match nodes.get(&ek) {
                 None => {
                     push_mismatch(&mut mismatches, format!("dangling dirty rank entry for {ek:?}"));
@@ -285,6 +287,9 @@ pub fn check_rank<R: KvRead>(
                         &mut mismatches,
                         format!("spurious clean node {ek:?} (|r|={}) in TAG_DIRTY", n.r.abs()),
                     );
+                }
+                Some(n) if DirtyKey::new(budget.layout, ek, n.r).bytes() != k.as_ref() => {
+                    push_mismatch(&mut mismatches, format!("wrong TAG_DIRTY bucket for {ek:?}"));
                 }
                 Some(_) => {
                     dirty_keys.insert(ek);

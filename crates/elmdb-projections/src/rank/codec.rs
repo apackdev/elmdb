@@ -22,17 +22,36 @@ impl RankMeta {
         buf
     }
 
-    pub(super) fn decode(raw: &[u8]) -> Result<Self> {
-        if !matches!(raw.len(), 24 | 40) {
-            return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt rank meta"));
-        }
+    pub(super) fn decode(raw: &[u8]) -> Result<(Self, RankBudget)> {
+        let layout = match raw.len() {
+            24 | 40 => RankLayout::Legacy,
+            41 if raw[40] == RankLayout::Bucketed as u8 => RankLayout::Bucketed,
+            _ => return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt rank meta")),
+        };
         let damping = f64::from_le_bytes(raw[0..8].try_into().expect("8"));
         let epsilon = f64::from_le_bytes(raw[8..16].try_into().expect("8"));
         let node_count = u64::from_le_bytes(raw[16..24].try_into().expect("8"));
         if !damping.is_finite() || !(0.0..1.0).contains(&damping) || !epsilon.is_finite() || epsilon <= 0.0 {
             return Err(ElmdbError::new(ErrorCode::Corrupted, "invalid rank meta parameters"));
         }
-        Ok(Self { damping, epsilon, node_count })
+        let meta = Self { damping, epsilon, node_count };
+        let balance = raw.get(24..40).map(|bytes| i128::from_le_bytes(bytes.try_into().expect("16")));
+        Ok((meta, RankBudget { rate: RankBudget::rate(damping), balance, layout }))
+    }
+}
+
+/// An unversioned index keeps its physical keys and metadata width until
+/// an explicit rebuild. No bounded mutation ever has to rewrite the tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum RankLayout {
+    Legacy,
+    Bucketed = 1,
+}
+
+impl RankLayout {
+    pub(super) fn bucketed(self) -> bool {
+        self != Self::Legacy
     }
 }
 
@@ -48,6 +67,7 @@ impl RankMeta {
 pub(super) struct RankBudget {
     rate: f64,
     balance: Option<i128>,
+    pub(super) layout: RankLayout,
 }
 
 impl RankBudget {
@@ -58,12 +78,7 @@ impl RankBudget {
     }
 
     pub(super) fn new(meta: RankMeta) -> Self {
-        Self { rate: Self::rate(meta.damping), balance: Some(0) }
-    }
-
-    pub(super) fn decode(meta: RankMeta, raw: &[u8]) -> Self {
-        let balance = raw.get(24..40).map(|bytes| i128::from_le_bytes(bytes.try_into().expect("16")));
-        Self { balance, ..Self::new(meta) }
+        Self { rate: Self::rate(meta.damping), balance: Some(0), layout: RankLayout::Bucketed }
     }
 
     #[inline]
@@ -101,10 +116,12 @@ impl RankBudget {
 
     pub(super) fn save<W: KvMut>(self, txn: &mut W, db: SubDbHandle, meta: RankMeta) -> Result<()> {
         if let Some(balance) = self.balance {
-            let mut raw = [0; 40];
+            let mut raw = [0; 41];
             raw[..24].copy_from_slice(&meta.encode());
-            raw[24..].copy_from_slice(&balance.to_le_bytes());
-            txn.put(db, &[TAG_META], &raw)?;
+            raw[24..40].copy_from_slice(&balance.to_le_bytes());
+            raw[40] = self.layout as u8;
+            let bytes = if self.layout == RankLayout::Legacy { &raw[..40] } else { &raw[..] };
+            txn.put(db, &[TAG_META], bytes)?;
         } else {
             txn.put(db, &[TAG_META], &meta.encode())?;
         }
@@ -118,12 +135,7 @@ impl RankBudget {
 
 pub(super) fn load_rank_state<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<(RankMeta, RankBudget)> {
     let meta = RankMeta::default();
-    Ok(txn
-        .get_with(db, &[TAG_META], |raw| -> Result<_> {
-            let meta = RankMeta::decode(raw)?;
-            Ok((meta, RankBudget::decode(meta, raw)))
-        })?
-        .unwrap_or((meta, RankBudget::new(meta))))
+    Ok(txn.get_with(db, &[TAG_META], RankMeta::decode)?.unwrap_or((meta, RankBudget::new(meta))))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -190,11 +202,74 @@ pub(super) fn order_key(x: f64, key: EntityKey) -> [u8; 17] {
     k
 }
 
-pub(super) fn dirty_key(key: EntityKey) -> [u8; 9] {
-    let mut k = [0u8; 9];
-    k[0] = TAG_DIRTY;
-    k[1..9].copy_from_slice(&key.to_be_bytes());
-    k
+/// An inverted exponent and the first five significand bits give 32
+/// buckets per octave. Ties are ordered by the big-endian entity key.
+#[inline]
+pub(super) fn inv_dirty_bucket(r: f64) -> u16 {
+    !((r.abs().to_bits() >> 47) as u16)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum DirtyKey {
+    Legacy([u8; 9]),
+    Bucketed([u8; 11]),
+}
+
+impl DirtyKey {
+    pub(super) fn new(layout: RankLayout, key: EntityKey, r: f64) -> Self {
+        if layout.bucketed() {
+            let mut raw = [TAG_DIRTY; 11];
+            raw[1..3].copy_from_slice(&inv_dirty_bucket(r).to_be_bytes());
+            raw[3..].copy_from_slice(&key.to_be_bytes());
+            Self::Bucketed(raw)
+        } else {
+            let mut raw = [TAG_DIRTY; 9];
+            raw[1..].copy_from_slice(&key.to_be_bytes());
+            Self::Legacy(raw)
+        }
+    }
+
+    pub(super) fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Legacy(raw) => raw,
+            Self::Bucketed(raw) => raw,
+        }
+    }
+
+    pub(super) fn parse(layout: RankLayout, raw: &[u8]) -> Result<EntityKey> {
+        let suffix = match (layout.bucketed(), raw) {
+            (true, [TAG_DIRTY, _, _, tail @ ..]) | (false, [TAG_DIRTY, tail @ ..]) => tail,
+            _ => &[][..],
+        };
+        suffix
+            .try_into()
+            .map(EntityKey::from_be_bytes)
+            .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "corrupt dirty rank key"))
+    }
+
+    pub(super) fn queued(layout: RankLayout, key: EntityKey, r: f64, epsilon: f64) -> Option<Self> {
+        (r.abs() > epsilon).then(|| Self::new(layout, key, r))
+    }
+}
+
+/// Both mutation paths compare physical keys, so neither an unchanged
+/// bucket nor a sign flip of equal magnitude needs a secondary-index write.
+pub(super) fn update_dirty<W: KvMut>(
+    txn: &mut W,
+    db: SubDbHandle,
+    old: Option<DirtyKey>,
+    new: Option<DirtyKey>,
+    repair: bool,
+) -> Result<()> {
+    if old != new || repair {
+        if let Some(key) = old {
+            txn.del(db, key.bytes())?;
+        }
+        if let Some(key) = new {
+            txn.put(db, key.bytes(), &[])?;
+        }
+    }
+    Ok(())
 }
 
 #[inline]
@@ -209,7 +284,7 @@ pub(super) fn effective_weight(raw: f64, weighted: bool) -> f64 {
 }
 
 pub(super) fn load_meta<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<RankMeta> {
-    Ok(txn.get_with(db, &[TAG_META], RankMeta::decode)?.unwrap_or_default())
+    Ok(load_rank_state(txn, db)?.0)
 }
 
 pub(super) fn load_node<R: KvRead>(txn: &R, db: SubDbHandle, key: EntityKey) -> Result<Option<RankNode>> {
@@ -220,13 +295,15 @@ pub(super) fn save_node<W: KvMut>(
     txn: &mut W,
     db: SubDbHandle,
     key: EntityKey,
-    old_x: Option<f64>,
+    old: Option<RankNode>,
     node: RankNode,
     epsilon: f64,
+    layout: RankLayout,
 ) -> Result<()> {
     if !node.x.is_finite() || !node.r.is_finite() || !node.out_weight.is_finite() || node.out_weight < 0.0 {
         return Err(ElmdbError::new(ErrorCode::Internal, "non-finite Push PageRank node state"));
     }
+    let old_x = old.map(|n| n.x);
     if let Some(ox) = old_x
         && ox.to_bits() != node.x.to_bits()
     {
@@ -236,12 +313,8 @@ pub(super) fn save_node<W: KvMut>(
         txn.put(db, &order_key(node.x, key), &[])?;
     }
     txn.put(db, &node_key(key), &node.encode())?;
-    if node.r.abs() > epsilon {
-        txn.put(db, &dirty_key(key), &[])?;
-    } else {
-        txn.del(db, &dirty_key(key))?;
-    }
-    Ok(())
+    let before = old.and_then(|n| DirtyKey::queued(layout, key, n.r, epsilon));
+    update_dirty(txn, db, before, DirtyKey::queued(layout, key, node.r, epsilon), false)
 }
 
 /// Computes overflow- and underflow-proof normalized transition probabilities `(dst, prob)` summing to `1.0`,

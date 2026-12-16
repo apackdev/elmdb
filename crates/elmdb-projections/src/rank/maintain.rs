@@ -131,7 +131,7 @@ pub fn apply_deltas<W: KvMut>(
         if load_node(txn, db, k)?.is_none() {
             let n = RankNode { x: 0.0, r: teleport, out_weight: 0.0 };
             budget.replace(0.0, 0.0, n.x, n.r)?;
-            save_node(txn, db, k, None, n, meta.epsilon)?;
+            save_node(txn, db, k, None, n, meta.epsilon, budget.layout)?;
             meta.node_count = meta.node_count.saturating_add(1);
         }
     }
@@ -147,16 +147,18 @@ pub fn apply_deltas<W: KvMut>(
                     if dst == k || dead_set.contains(&dst) {
                         continue;
                     }
-                    if let Some(mut dn) = load_node(txn, db, dst)? {
+                    if let Some(old) = load_node(txn, db, dst)? {
+                        let mut dn = old;
                         budget.add_residual(&mut dn, -mass * prob)?;
-                        save_node(txn, db, dst, Some(dn.x), dn, meta.epsilon)?;
+                        save_node(txn, db, dst, Some(old), dn, meta.epsilon, budget.layout)?;
                     }
                 }
             }
             budget.replace(old_node.x, old_node.r, 0.0, 0.0)?;
             txn.del(db, &node_key(k))?;
             txn.del(db, &order_key(old_node.x, k))?;
-            txn.del(db, &dirty_key(k))?;
+            let old = DirtyKey::queued(budget.layout, k, old_node.r, meta.epsilon);
+            update_dirty(txn, db, old, None, false)?;
             meta.node_count = meta.node_count.saturating_sub(1);
         }
     }
@@ -190,17 +192,19 @@ pub fn apply_deltas<W: KvMut>(
             }
         }
 
+        let old = node;
         node.out_weight = new_out_w;
-        save_node(txn, db, src, Some(node.x), node, meta.epsilon)?;
+        save_node(txn, db, src, Some(old), node, meta.epsilon, budget.layout)?;
     }
 
     for (dst, delta_r) in residual_adjust {
         if delta_r == 0.0 {
             continue;
         }
-        if let Some(mut dn) = load_node(txn, db, dst)? {
+        if let Some(old) = load_node(txn, db, dst)? {
+            let mut dn = old;
             budget.add_residual(&mut dn, delta_r)?;
-            save_node(txn, db, dst, Some(dn.x), dn, meta.epsilon)?;
+            save_node(txn, db, dst, Some(old), dn, meta.epsilon, budget.layout)?;
         }
     }
 
@@ -388,7 +392,7 @@ pub(super) struct WorkingNode {
     pub(super) orig_x: f64,
     pub(super) orig_r: f64,
     pub(super) node: RankNode,
-    pub(super) was_in_dirty_table: bool,
+    repair_dirty: bool,
 }
 
 /// Encapsulated Push PageRank working set enforcing 1-to-1 invariants across `nodes`, `key_to_idx`,
@@ -422,62 +426,64 @@ impl<'a> RankWorkingSet<'a> {
     }
 
     #[inline]
-    pub(super) fn push_node(&mut self, key: EntityKey, node: RankNode, was_in_dirty_table: bool) -> NodeIdx {
+    pub(super) fn push_node(&mut self, key: EntityKey, node: RankNode) -> NodeIdx {
         debug_assert!(self.nodes.len() < u32::MAX as usize);
         let idx = NodeIdx(self.nodes.len() as u32);
-        self.nodes.push(WorkingNode { key, orig_x: node.x, orig_r: node.r, node, was_in_dirty_table });
+        self.nodes.push(WorkingNode { key, orig_x: node.x, orig_r: node.r, node, repair_dirty: false });
         self.key_to_idx.insert(key, idx);
         self.adj_cache.push(None);
         self.heap.register_node();
         idx
     }
 
-    /// Lazily seeds up to `limit` keys from `TAG_DIRTY` starting at `start_ek` into an empty heap
-    /// using `O(k)` Floyd heapify, returning `(seeded_count, next_dirty_ek)`.
-    pub(super) fn seed_from_dirty<R: KvRead>(
+    /// Heapify a bounded slice and resume at the first unseeded key.
+    /// Keeping that exact key handles both layouts, including u64::MAX at a
+    /// bucket boundary. At EOF even an exact fill is a complete frontier.
+    pub(super) fn seed_from_dirty<'txn, R: KvRead>(
         &mut self,
-        txn: &R,
+        txn: &'txn R,
         db: SubDbHandle,
-        start_ek: u64,
+        start: &[u8],
         limit: usize,
-        missing_dirty: &mut Vec<EntityKey>,
-    ) -> Result<(usize, Option<u64>)> {
+        stale_dirty: &mut Vec<Vec<u8>>,
+    ) -> Result<(usize, Option<elmdb_storage::KvBytes<'txn>>)> {
         debug_assert!(self.heap.entries.is_empty());
         let mut seeded_count = 0usize;
-        let mut next_dirty_ek = None;
+        let mut next_dirty = None;
         let mut cur = txn.cursor(db)?;
-        let mut step = cur.seek_ge(&dirty_key(EntityKey(start_ek)))?;
+        let mut step = cur.seek_ge(start)?;
         while let Some((k, _)) = step {
             if k.first() != Some(&TAG_DIRTY) {
                 break;
             }
-            if k.len() != 9 {
-                return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt dirty rank key"));
-            }
-            let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
-            // The cursor already sees the first unseeded key, if any. An
-            // exact fill at EOF still has the complete frontier.
             if seeded_count == limit {
-                next_dirty_ek = Some(ek.0);
+                next_dirty = Some(k);
                 break;
             }
             seeded_count += 1;
-            if let Some(&idx) = self.key_to_idx.get(&ek) {
-                // Already loaded via neighbor push (and already cleaned if the heap is empty).
-                self.nodes[idx.as_usize()].was_in_dirty_table = true;
-            } else {
-                match load_node(txn, db, ek)? {
-                    Some(node) => {
-                        let ar = node.r.abs();
-                        let idx = self.push_node(ek, node, true);
-                        if ar > self.eps {
-                            self.heap.push_unheapified(DirtyQueueItem { priority: ar, key: ek, idx });
-                        }
-                    }
-                    None => {
-                        missing_dirty.push(ek);
-                    }
+            let ek = DirtyKey::parse(self.budget.layout, &k)?;
+            let idx = if let Some(&idx) = self.key_to_idx.get(&ek) {
+                // A neighbor may have been changed since the last refill.
+                idx
+            } else if let Some(node) = load_node(txn, db, ek)? {
+                let idx = self.push_node(ek, node);
+                let ar = node.r.abs();
+                if ar > self.eps {
+                    self.heap.push_unheapified(DirtyQueueItem { priority: ar, key: ek, idx });
                 }
+                idx
+            } else {
+                stale_dirty.push(k.into_owned());
+                step = cur.next()?;
+                continue;
+            };
+            let wn = &mut self.nodes[idx.as_usize()];
+            // Compare with the on-disk residual, even if a previous push
+            // canceled it. The same node can become dirty again before writeback.
+            let original = DirtyKey::queued(self.budget.layout, ek, wn.orig_r, self.eps);
+            if original.as_ref().map(DirtyKey::bytes) != Some(k.as_ref()) {
+                stale_dirty.push(k.into_owned());
+                wn.repair_dirty = true;
             }
             step = cur.next()?;
         }
@@ -487,7 +493,7 @@ impl<'a> RankWorkingSet<'a> {
         // a sink-only frontier should always absorb the largest change first.
         // Priorities are the negated sweep number, then ascending entity key.
         self.sweep = None;
-        if next_dirty_ek.is_none()
+        if next_dirty.is_none()
             && let Some(first) = self.heap.entries.first()
         {
             let sign = self.nodes[first.idx.as_usize()].node.r.is_sign_positive();
@@ -502,7 +508,7 @@ impl<'a> RankWorkingSet<'a> {
             }
         }
         self.heap.finish_heapify();
-        Ok((seeded_count, next_dirty_ek))
+        Ok((seeded_count, next_dirty))
     }
 
     /// Pops the next vertex, absorbs its residual into `x`, zeros `r`, and returns
@@ -544,10 +550,7 @@ impl<'a> RankWorkingSet<'a> {
                 if ew > 0.0 {
                     let dst_idx = match self.key_to_idx.get(&dst).copied() {
                         Some(idx) => Some(idx),
-                        None => load_node(txn, db, dst)?.map(|node| {
-                            let was_dirty = node.r.abs() > self.eps;
-                            self.push_node(dst, node, was_dirty)
-                        }),
+                        None => load_node(txn, db, dst)?.map(|node| self.push_node(dst, node)),
                     };
                     if let Some(idx) = dst_idx {
                         edges.push((idx, ew));
@@ -608,20 +611,23 @@ pub fn drain_pushes_in_txn<W: KvMut>(
     // Read-through / write-back working set with a 4-ary indexed Gauss-Southwell heap seeded lazily
     // from `TAG_DIRTY` in bounded `O(max_pushes)` slices.
     let mut ws = RankWorkingSet::new(eps, budget, relations, weighted);
-    let mut next_dirty_ek: Option<u64> = Some(0);
-    let mut missing_dirty: Vec<EntityKey> = Vec::new();
+    let mut next_dirty = Some(std::borrow::Cow::Borrowed(&[TAG_DIRTY][..]));
+    let mut stale_dirty = Vec::new();
     let mut pushes = 0usize;
 
     while pushes < max_pushes && !ws.budget.settled() {
         let (u_idx, delta, out_weight) = match ws.pop_max()? {
             Some(entry) => entry,
             None => {
-                let Some(start_ek) = next_dirty_ek else {
+                let Some(start) = next_dirty else {
                     break;
                 };
-                let (seeded_count, next_ek) =
-                    ws.seed_from_dirty(txn, db, start_ek, max_pushes - pushes, &mut missing_dirty)?;
-                next_dirty_ek = next_ek;
+                let (seeded_count, resume) =
+                    ws.seed_from_dirty(txn, db, &start, max_pushes - pushes, &mut stale_dirty)?;
+                // Resume at the first unseeded physical key. This also
+                // crosses a bucket ending in EntityKey(u64::MAX).
+                debug_assert!(resume.as_ref().is_none_or(|next| next > &start));
+                next_dirty = resume;
                 #[cfg(test)]
                 if seeded_count > 0 {
                     LAST_DRAIN_REFILLS.with(|v| v.borrow_mut().push((pushes, seeded_count)));
@@ -644,8 +650,8 @@ pub fn drain_pushes_in_txn<W: KvMut>(
         }
     }
 
-    for u in missing_dirty {
-        txn.del(db, &dirty_key(u))?;
+    for key in stale_dirty {
+        txn.del(db, &key)?;
     }
     if !budget.matches(ws.budget) {
         ws.budget.save(txn, db, meta)?;
@@ -667,12 +673,9 @@ pub fn drain_pushes_in_txn<W: KvMut>(
             }
             txn.put(db, &node_key(ek), &node.encode())?;
         }
-        let now_dirty = node.r.abs() > eps;
-        if now_dirty && !wn.was_in_dirty_table {
-            txn.put(db, &dirty_key(ek), &[])?;
-        } else if !now_dirty && wn.was_in_dirty_table {
-            txn.del(db, &dirty_key(ek))?;
-        }
+        let before = DirtyKey::queued(budget.layout, ek, wn.orig_r, eps);
+        let after = DirtyKey::queued(budget.layout, ek, node.r, eps);
+        update_dirty(txn, db, before, after, wn.repair_dirty)?;
     }
 
     Ok(pushes)
@@ -907,7 +910,7 @@ pub fn rebuild_in_txn<W: KvMut>(
     for (u, &ek) in live_keys.iter().enumerate() {
         let node = RankNode { x: x[u], r: r[u], out_weight: out_weights[u] };
         budget.replace(0.0, 0.0, node.x, node.r)?;
-        save_node(txn, db, ek, None, node, meta.epsilon)?;
+        save_node(txn, db, ek, None, node, meta.epsilon, budget.layout)?;
     }
     budget.save(txn, db, meta)
 }

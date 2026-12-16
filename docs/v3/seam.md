@@ -167,7 +167,8 @@ Each item below records the `hardwood` session's decision in [spankyed/hardwood#
 - **§14 (projection cursor ownership):** Closed in [api-decisions.md](api-decisions.md) §14 (no lease in `elmdb`; `Tx::advance` CAS + same-unit read requirement + direct `Tx::reads_from()` + rename to `cursor(name)`; single-consumer enforcement and bounded silent retry in `apack-host`/`apack-sdk`).
 - **Step 5 / pre-cutover performance items:**
   - `#303` (cost-based filter-vs-order pushdown for `openLowestTen`): extends #316 with snapshot counts and bounded fallback under skew (§2.5).
-  - `#306` (Push PageRank drain) builds on the indexed heap in `#312`. New and rebuilt indexes stop on a global normalized L1 error budget. Quantized `TAG_DIRTY` and `TAG_ORDER` keys remain a separate proposal in `#313`.
+  - `#306` (Push PageRank drain) builds on the indexed heap in `#312`. New and rebuilt indexes stop on a global normalized L1 error budget. Quantized `TAG_ORDER` keys remain outstanding.
+  - `#313` gives new and rebuilt indexes 41-byte v1 metadata. The 11-byte dirty key sorts by decreasing residual magnitude (32 buckets per octave), then by entity key. Partial drains start with the largest bucket. Older 24- and 40-byte indexes keep their original keys and metadata until rebuilt.
 
 ### 5.1 PageRank convergence and compatibility
 

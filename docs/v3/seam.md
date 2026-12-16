@@ -167,4 +167,16 @@ Each item below records the `hardwood` session's decision in [spankyed/hardwood#
 - **§14 (projection cursor ownership):** Closed in [api-decisions.md](api-decisions.md) §14 (no lease in `elmdb`; `Tx::advance` CAS + same-unit read requirement + direct `Tx::reads_from()` + rename to `cursor(name)`; single-consumer enforcement and bounded silent retry in `apack-host`/`apack-sdk`).
 - **Step 5 / pre-cutover performance items:**
   - `#303` (cost-based filter-vs-order pushdown for `openLowestTen`): landed on `feat/elmdb-v3` in PR `#316` (will use exact `Snap::count` / `Snap::count_in` on `hardwood`).
-  - `#306` (Push PageRank drain): global L1 budget early stop landed on `feat/elmdb-v3` in PR `#312`; quantized `TAG_DIRTY` / `TAG_ORDER` storage key layout (`1A`) is parked in Draft PR `#313` for the `hardwood` cutover.
+  - `#306` (Push PageRank drain) builds on the indexed heap in `#312`. New and rebuilt indexes stop on a global normalized L1 error budget. Quantized `TAG_DIRTY` and `TAG_ORDER` keys remain a separate proposal in `#313`.
+
+### 5.1 PageRank convergence and compatibility
+
+With damping `α = 0.85`, residual mass `R = Σ|r(v)|` and estimate sum `S = Σx(v)`, the normalized L1 error is at most `2R / ((1 − α) S)` for a nonempty graph with positive `S`. The incremental drain stops at `R ≤ 1e-5 (1 − α) S / 2` or when it has exhausted the caller's push limit. Queued nodes retain their residuals so later mutations can resume work. A settled index reports zero **pending** residual mass and needs no maintenance write. The exact unnormalized error bound remains available through `l1_error_bound`.
+
+The queue holds nodes above a local threshold of `1e-7`. This is below `tolerance (1 − α)² / (2 + tolerance)`, which ensures that an empty queue meets the global budget even when every node is dangling. For a complete queue with residuals of both signs and at least one outgoing transition, the indexed heap uses cyclic entity-key order so contributions can cancel before the next push. Other queues use the largest absolute residual first. A queue of sinks has no mass to propagate, so the largest change can settle the index in a single push regardless of insertion order.
+
+An eager rebuild performs at most `min(500 × node_count, 1,000,000)` pushes. It sums a single outgoing self-loop as a geometric series and checks the same fixed-point budget before stopping early. `Ready` means the index is queryable. A rebuild that reaches the cap can still have pending residuals. Background maintenance resumes from the stored queue, and `flush()` drives it to convergence.
+
+The 24-byte `TAG_META` prefix still holds damping, local threshold and node count. New and rebuilt indexes append a signed 128-bit little-endian fixed-point balance with 48 fractional bits. Each node contributes its absolute residual rounded up minus its share of the allowed budget rounded down. Changes to nodes and the balance commit together. Integer differences prevent drift across drains and updates. The index checker independently recomputes the balance. Node, order and dirty keys are unchanged.
+
+Existing 24-byte indexes continue to drain at their stored per-node threshold. Rebuilding a rank index opts it into the new format. Older builds cannot decode 40-byte rank metadata. Keep a pre-upgrade backup if a downgrade is required.

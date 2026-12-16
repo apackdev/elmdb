@@ -11,6 +11,8 @@ pub(super) enum ThreadReaderHandle {
 
 pub(super) struct ThreadReader {
     pub(super) handle: ThreadReaderHandle,
+    // The storage handle and its generation lease must drop together.
+    pub(super) backup: Option<crate::backup::BackupLease>,
     pub(super) closed: Arc<AtomicBool>,
     pub(super) epoch_gen: u64,
 }
@@ -205,7 +207,10 @@ pub(super) struct ThreadReaderGuard {
 
 impl Drop for ThreadReaderGuard {
     fn drop(&mut self) {
+        // A foreign close cannot evict this thread's idle reader. Keeping a
+        // backup here would prevent publication until the owner thread wakes.
         if let Some(reader) = self.reader.take()
+            && reader.backup.is_none()
             && !self.closed.load(Ordering::Acquire)
             && reader.epoch_gen == self.epoch_gen.load(Ordering::Acquire)
         {

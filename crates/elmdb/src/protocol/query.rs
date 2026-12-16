@@ -275,6 +275,16 @@ pub enum QueryTerminal {
         #[cfg_attr(feature = "codegen", ts(as = "Option<BTreeMap<String, u16>>", optional))]
         preview_fields: BTreeMap<String, u16>,
     },
+    // Validate the caller's projection against the executing schema, but
+    // keep all row fields available until the local predicate has run.
+    RowsForLocalFilter {
+        #[serde(default)]
+        #[cfg_attr(feature = "codegen", ts(optional))]
+        fields: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        #[cfg_attr(feature = "codegen", ts(as = "Option<BTreeMap<String, u16>>", optional))]
+        preview_fields: BTreeMap<String, u16>,
+    },
     Hits {
         #[serde(default)]
         #[cfg_attr(feature = "codegen", ts(optional))]

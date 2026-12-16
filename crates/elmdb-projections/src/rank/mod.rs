@@ -6,7 +6,7 @@
 //! Online L1 error bound: `||x_exact - x||_1 <= (Σ_v |r(v)|) / (1 - α)`.
 //!
 //! Layout inside the index's pooled `SubDbSlot`:
-//! - `0x00` -> `RankMeta { damping: f64, epsilon: f64, node_count: u64 }`
+//! - `0x00` -> `RankMeta { damping: f64, epsilon: f64, node_count: u64 }` plus an optional i128 L1 budget balance
 //! - `0x01 || EntityKey(8B BE)` -> `RankNode { x: f64, r: f64, out_weight: f64 }` (24 B LE)
 //! - `0x02 || inv_sortable_f64(x)(8B BE) || EntityKey(8B BE)` -> `()` (descending score order!)
 //! - `0x03 || EntityKey(8B BE)` -> `()` (dirty nodes with `|r(v)| > epsilon` queued for bounded push drain)
@@ -45,6 +45,10 @@ pub const TAG_DIRTY: u8 = 0x03;
 pub const RANGE_ALL: (&[u8], &[u8]) = (&[TAG_META], &[TAG_DIRTY + 1]);
 
 pub const DEFAULT_DAMPING: f64 = 0.85;
-pub const DEFAULT_EPSILON: f64 = 1e-6;
+/// Maximum L1 error of the normalized scores after a flush on a newly built index.
+pub const DEFAULT_TOLERANCE: f64 = 1e-5;
+/// Queued nodes must include every residual above tolerance * (1 - damping)² / (2 + tolerance).
+/// Rounding that threshold down ensures a fully drained queue also satisfies the global bound.
+pub const DEFAULT_EPSILON: f64 = 1e-7;
 pub const DEFAULT_PUSH_BUDGET: usize = 512;
 pub const FLUSH_PUSH_BUDGET: usize = 65_536;

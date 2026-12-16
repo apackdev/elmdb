@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::hash_map::Entry;
 
 pub(super) fn score_index_id(spec: &ScoreSpec) -> Option<IndexId> {
     match spec {
@@ -86,8 +87,10 @@ pub(super) fn eval_score<R: KvRead>(
     spec: &ScoreSpec,
     limit_hint: Option<u64>,
 ) -> Result<StreamOp> {
-    // Allow direct index-driven BMW/HNSW/Rank/FuzzyLabel/Fuse ONLY when `input` is an unfiltered live
-    // single-type Source AND the target index(es) belong to that exact `type_id` (preventing cross-type leaks!).
+    // Score each distinct entity once and track only its extra occurrences.
+    let mut repeats = FxHashMap::<EntityKey, usize>::default();
+    // Skip candidate filtering only when the live source and every
+    // participating index refer to exactly the same type.
     let cand_set: Option<FxHashSet<EntityKey>> = match input {
         LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) if score_index_id(spec).is_some() => {
             let idx_id = score_index_id(spec).expect("checked");
@@ -118,7 +121,8 @@ pub(super) fn eval_score<R: KvRead>(
             SourceSpec::Type { .. }
             | SourceSpec::Types { .. }
             | SourceSpec::AllEntities { .. }
-            | SourceSpec::LiteralKeys(_),
+            | SourceSpec::LiteralKeys(_)
+            | SourceSpec::ResolvedIds { .. },
         )
         | LogicalNode::Filter { .. }
         | LogicalNode::Score { .. }
@@ -130,11 +134,45 @@ pub(super) fn eval_score<R: KvRead>(
             let stream = eval_stream(ctx, input, None)?;
             let pairs = collect_all_pairs(ctx, stream, BATCH_SIZE as u16)?;
             ctx.charge_heap(pairs.len().saturating_mul(16))?;
-            Some(pairs.into_iter().map(|(k, _)| k).collect())
+            if literal_input(input).is_none() {
+                Some(pairs.into_iter().map(|(key, _)| key).collect())
+            } else {
+                let mut candidates = FxHashSet::default();
+                for (key, _) in pairs {
+                    ctx.check_cancel()?;
+                    if candidates.insert(key) {
+                        continue;
+                    }
+                    match repeats.entry(key) {
+                        Entry::Vacant(slot) => {
+                            ctx.charge_heap(32)?;
+                            slot.insert(1);
+                        }
+                        Entry::Occupied(mut slot) => *slot.get_mut() += 1,
+                    }
+                }
+                Some(candidates)
+            }
         }
     };
 
-    let scored = eval_score_signal(ctx, input, spec, cand_set.as_ref(), limit_hint)?;
+    let mut scored = eval_score_signal(ctx, input, spec, cand_set.as_ref(), limit_hint)?;
+    if !repeats.is_empty() {
+        // Restore only the occurrences surviving the score. Expand backwards
+        // in place so an outer slice sees the correct order and multiplicity.
+        let extra: usize = scored.iter().filter_map(|(key, _)| repeats.get(key)).sum();
+        ctx.charge_heap(extra.saturating_mul(size_of::<(EntityKey, f64)>()))?;
+        let original = scored.len();
+        let mut end = original + extra;
+        scored.resize(end, (EntityKey(0), 0.0));
+        for i in (0..original).rev() {
+            ctx.check_cancel()?;
+            let pair = scored[i];
+            let start = end - 1 - repeats.get(&pair.0).copied().unwrap_or_default();
+            scored[start..end].fill(pair);
+            end = start;
+        }
+    }
     Ok(StreamOp::from_vec(scored))
 }
 

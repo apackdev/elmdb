@@ -647,6 +647,7 @@ dependencies = [
  "elmdb-wire",
  "getrandom 0.4.3",
  "hardwood",
+ "same-file",
  "serde",
  "serde_json",
  "shuttle",

@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use hardwood::{Commit, Db, Durability, Loading, Ranges, ReadOnly, Seq, Snap, Staged, Tx};
 
+use crate::backup::BackupLease;
 use crate::durability::{
     DurabilityCallback, DurabilityWaitHandle, DurabilityWorker, WaitDurableOutcome, fast_path_watermark,
 };
@@ -91,6 +92,8 @@ pub struct HardwoodStore {
     known_trimmed_through: elmdb_storage::locks::sync::Arc<elmdb_storage::locks::sync::Mutex<Option<Seq>>>,
     registry: elmdb_storage::locks::sync::Arc<elmdb_storage::locks::sync::RwLock<SubDbRegistry>>,
     closed: Cell<bool>,
+    // Declared last so the path lease outlives the storage handle.
+    _backup: Option<BackupLease>,
 }
 
 impl Drop for HardwoodStore {
@@ -459,6 +462,7 @@ impl HardwoodStore {
             preflight_open_dir(dir_path, OpenMode::OpenExisting, Some(expected_test_no_sync))?;
 
         let canonical_dir = std::fs::canonicalize(dir_path)?;
+        let backup = BackupLease::open(dir_path)?;
         let (ro, initial_head, epoch) = {
             let mut opened = None;
             for _ in 0..3 {
@@ -491,6 +495,7 @@ impl HardwoodStore {
                 SubDbRegistry::new(),
             )),
             closed: Cell::new(false),
+            _backup: backup,
         })
     }
 
@@ -558,6 +563,7 @@ impl HardwoodStore {
         }
         let (created_dir, _) = preflight_open_dir(dir_path, mode, Some(test_no_sync))?;
 
+        let backup = BackupLease::open(dir_path)?;
         let db = match Db::open_with(dir_path, options) {
             Ok(db) => db,
             Err(err) => {
@@ -597,6 +603,7 @@ impl HardwoodStore {
                 SubDbRegistry::new(),
             )),
             closed: Cell::new(false),
+            _backup: backup,
         })
     }
 

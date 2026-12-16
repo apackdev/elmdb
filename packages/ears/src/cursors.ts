@@ -289,20 +289,22 @@ export class CursorUnitTracker {
     this.#replaceSlot(meta.name);
   }
 
-  reset(name: string, readOnly: boolean, resetRaw: (cursorName: string) => boolean): void {
+  reset(name: string, readOnly: boolean, resetRaw: (cursorName: string) => boolean): boolean {
     if (readOnly) {
       throw new EarsError('READ_ONLY', 'cannot resetCursor on a read-only database');
     }
     if (typeof name !== 'string' || name.length === 0) {
       throw new EarsError('INVALID_ARGUMENT', 'cursor name must be a non-empty string');
     }
+    let existed: boolean;
     try {
-      resetRaw(name);
+      existed = resetRaw(name);
     } catch (error) {
       throw toEarsError(error);
     }
     if (this.#activeUnitId !== null) {
       this.#replaceSlot(name);
     }
+    return existed;
   }
 }

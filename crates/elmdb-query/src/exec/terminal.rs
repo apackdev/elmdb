@@ -698,14 +698,39 @@ pub(super) fn eval_terminal<R: KvRead>(
                     if let Some(Some(val)) = ctx.read_field(ek, *field)?
                         && !matches!(val, CanonicalValue::Null)
                     {
-                        if min_v.as_ref().is_none_or(|cur| compare_values_total(&val, cur) == Ordering::Less) {
-                            min_v = Some(val.clone());
-                        }
-                        if max_v.as_ref().is_none_or(|cur| compare_values_total(&val, cur) == Ordering::Greater) {
-                            max_v = Some(val);
+                        // A challenger is live alongside the retained extrema.
+                        // The first value serves both roles until a distinct
+                        // value appears. A two-value scan needs just two slots.
+                        ctx.charge_heap(value_payload_bytes(&val))?;
+                        let discarded = match (&min_v, &max_v) {
+                            (None, _) => min_v.replace(val),
+                            (Some(min), _) if compare_values_total(&val, min) == Ordering::Less => {
+                                let old = min_v.replace(val);
+                                if max_v.is_none() {
+                                    max_v = old;
+                                    None
+                                } else {
+                                    old
+                                }
+                            }
+                            (Some(min), max)
+                                if compare_values_total(&val, max.as_ref().unwrap_or(min)) == Ordering::Greater =>
+                            {
+                                max_v.replace(val)
+                            }
+                            _ => Some(val),
+                        };
+                        if let Some(old) = discarded {
+                            ctx.heap_used -= value_payload_bytes(&old);
                         }
                     }
                 }
+            }
+            if max_v.is_none()
+                && let Some(min) = &min_v
+            {
+                ctx.charge_heap(value_payload_bytes(min))?;
+                max_v = Some(min.clone());
             }
             ctx.explain.rows_returned = 1;
             Ok(QueryResult::MinMax { min: min_v, max: max_v })

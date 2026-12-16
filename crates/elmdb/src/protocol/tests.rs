@@ -1440,7 +1440,7 @@ fn resume_reserves_scratch_and_retains_only_the_decoded_key() {
         let run = |max| {
             let mut used = 0;
             let mut budget = elmdb_wire::ScanBudget::new(&mut used, max, None);
-            let value = decode_cursor_budgeted(&token, OPAQUE_CURSOR_PREFIX, &hash, &order, &mut budget)?;
+            let value = decode_cursor_budgeted(&token, OPAQUE_CURSOR_PREFIX, &hash, &order, &mut budget, |_| Ok(None))?;
             Ok::<_, ElmdbError>((value, used))
         };
         assert_eq!(run(scratch + retained - 1).unwrap_err().code, ErrorCode::ResourceLimit);

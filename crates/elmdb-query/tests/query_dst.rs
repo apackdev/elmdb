@@ -5402,52 +5402,166 @@ fn similarity_matches_independent_relations_oracle_across_random_graphs() {
     }
 }
 
-#[test]
-fn open_lowest_ten_order_index_drive_scans_bounded_batches() {
-    use elmdb_query::ExecMode;
-    let (engine, _reg, ids) = open_sim(BuildPolicy::EagerInSchemaChange);
-    let qe = QueryEngine::new(16);
-    let ops: Vec<_> = (0..2000i64)
+fn ordered_notes(
+    ids: &Ids,
+    expr: FilterExpr,
+    dir: OrderDir,
+    after: Option<Cursor>,
+    limit: u64,
+    terminal: TerminalSpec,
+) -> LogicalPlan {
+    LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Filter {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type {
+                    type_id: ids.note_type,
+                    include_trashed: false,
+                })),
+                expr,
+            }),
+            order: OrderSpec::Field { field: ids.score, dir, locale: None },
+            after,
+            limit: Some(limit),
+        }),
+        terminal,
+    })
+}
+
+fn seed_ordered_notes(row: impl Fn(i64) -> (&'static str, CanonicalValue)) -> SimHarness {
+    let (engine, reg, ids) = open_sim(BuildPolicy::EagerInSchemaChange);
+    let ops: Vec<_> = (0..2_000)
         .map(|i| {
-            // Half the tags alternate. The "tail" probe encounters two early
-            // hits, then a long run of misses before the other matches.
-            let tag = if i % 2 == 0 {
-                "open"
-            } else if !(4..1364).contains(&i) {
-                "tail"
-            } else if i == 7 {
-                "rare"
-            } else {
-                "other"
-            };
+            let (tag, score) = row(i);
             WireOp::Create {
                 type_name: "Note".into(),
                 external_id: Some(format!("n-{i:04}")),
-                fields: vec![
-                    ("tag".into(), CanonicalValue::String(tag.into())),
-                    ("score".into(), CanonicalValue::Int(i / 16)),
-                ],
+                fields: vec![("tag".into(), CanonicalValue::String(tag.into())), ("score".into(), score)],
             }
         })
         .collect();
     engine.execute_batch(&ops).unwrap();
+    (engine, reg, ids)
+}
 
+#[test]
+fn filtered_order_probe_stops_before_cut_and_restarts_from_the_exact_cursor() {
+    // The 25-key first pull sees 16 short keys, then a 1,984-row cut group
+    // whose logical order is the reverse of its physical entity-key order.
+    let (engine, _reg, ids) = seed_ordered_notes(|i| {
+        let score = if i < 16 { format!("a-{i:04}") } else { format!("{}{:04}", "z".repeat(240), 2000 - i) };
+        (if i % 25 == 0 { "open" } else { "closed" }, CanonicalValue::String(score))
+    });
+    let qe = QueryEngine::default();
+    let budget = ExecBudgets { max_heap_bytes: 8_192, ..Default::default() };
+    let expr = FilterExpr::Eq(ids.tag, CanonicalValue::String("open".into()));
+    for dir in [OrderDir::Asc, OrderDir::Desc] {
+        let mut after = None;
+        for page in 0..3 {
+            let plan = ordered_notes(&ids, expr.clone(), dir, after, 1, TerminalSpec::Ids);
+            let out = qe.execute(&engine, &plan, budget).unwrap();
+            let reference = qe
+                .execute_with_mode(&engine, &plan, ExecBudgets::default(), elmdb_query::ExecMode::ForceUnoptimizedScan)
+                .unwrap();
+            assert_eq!(out.result, reference.result);
+            assert_eq!(out.next_cursor, reference.next_cursor);
+            assert_eq!(out.resolved_ext_ids.len(), 1);
+            assert_eq!(out.explain.residual_filters, 1);
+            if dir == OrderDir::Asc && page == 0 {
+                assert_eq!(out.explain.order_pushdown.as_deref(), Some("note_score"));
+                assert!(out.explain.rows_scanned <= 2);
+            } else {
+                assert!(out.explain.order_pushdown.is_none());
+                assert!(out.explain.pushed_filters.iter().any(|name| name == "TopKHeap"));
+            }
+            after = out.next_cursor;
+            assert!(after.is_some());
+        }
+    }
+}
+
+#[test]
+fn filtered_order_skew_streams_exact_prefix_and_range_postings() {
+    let (engine, _reg, ids) = seed_ordered_notes(|i| (if i < 680 { "closed" } else { "open" }, CanonicalValue::Int(i)));
+    let qe = QueryEngine::default();
+    let budget = ExecBudgets { max_heap_bytes: 1_024, ..Default::default() };
+    for expr in [
+        FilterExpr::StartsWith(ids.tag, "op".into()),
+        FilterExpr::Range { field: ids.tag, low: Some((CanonicalValue::String("op".into()), true)), high: None },
+    ] {
+        for terminal in [TerminalSpec::Count, TerminalSpec::Ids, TerminalSpec::Exists] {
+            let plan = ordered_notes(&ids, expr.clone(), OrderDir::Asc, None, 8, terminal);
+            let out = qe.execute(&engine, &plan, budget).unwrap();
+            let reference = qe
+                .execute_with_mode(&engine, &plan, ExecBudgets::default(), elmdb_query::ExecMode::ForceUnoptimizedScan)
+                .unwrap();
+            assert_eq!(out.result, reference.result);
+            assert_eq!(out.next_cursor, reference.next_cursor);
+            assert!(out.explain.pushed_filters.iter().any(|name| name == "ValueStream(note_tag)"));
+            if matches!(out.result, QueryResult::Exists(_)) {
+                assert_eq!(out.explain.rows_scanned, 0);
+            } else {
+                // 660 misses, then all 1,320 postings, retaining only eight winners.
+                assert!(out.explain.pushed_filters.iter().any(|name| name == "FilteredValueOrder(note_score)"));
+                assert!(out.explain.rows_scanned <= 660 + 1320 + 8);
+            }
+        }
+    }
+}
+
+#[test]
+fn filtered_order_exists_needs_no_sort_key_until_a_cursor_excludes_rows() {
+    let (engine, _reg, ids) = seed_ordered_notes(|i| {
+        let score = if i < 680 {
+            CanonicalValue::Int(i)
+        } else {
+            CanonicalValue::String(format!("{i:06}-{}", "z".repeat(2048)))
+        };
+        (if i < 680 { "closed" } else { "open" }, score)
+    });
+    let qe = QueryEngine::default();
+    let plan = |after, limit| {
+        ordered_notes(
+            &ids,
+            FilterExpr::Eq(ids.tag, CanonicalValue::String("open".into())),
+            OrderDir::Asc,
+            after,
+            limit,
+            TerminalSpec::Exists,
+        )
+    };
+    let budget = ExecBudgets { max_heap_bytes: 1_024, ..Default::default() };
+    for after in [None, Some(Cursor::Offset(0))] {
+        let out = qe.execute(&engine, &plan(after, 8), budget).unwrap();
+        assert_eq!(out.result, QueryResult::Exists(true));
+        assert_eq!(out.remaining_heap_bytes, budget.max_heap_bytes);
+        assert_eq!(out.explain.rows_scanned, 0);
+    }
+    let past_end = Cursor::Field { value: CanonicalValue::String("z".into()), key: EntityKey(1) };
+    for query in [plan(None, 0), plan(Some(Cursor::Offset(1320)), 8), plan(Some(past_end), 8)] {
+        assert_eq!(qe.execute(&engine, &query, ExecBudgets::default()).unwrap().result, QueryResult::Exists(false));
+    }
+}
+
+#[test]
+fn open_lowest_ten_order_index_drive_scans_bounded_batches() {
+    use elmdb_query::ExecMode;
+    let (engine, _reg, ids) = seed_ordered_notes(|i| {
+        // Half the tags alternate. The "tail" probe encounters two early
+        // hits, then a long run of misses before the other matches.
+        let tag = if i % 2 == 0 {
+            "open"
+        } else if !(4..1364).contains(&i) {
+            "tail"
+        } else if i == 7 {
+            "rare"
+        } else {
+            "other"
+        };
+        (tag, CanonicalValue::Int(i / 16))
+    });
+    let qe = QueryEngine::new(16);
     let make_plan = |tag: &str, dir, after, limit, terminal| {
-        LogicalPlan::new(LogicalNode::Terminal {
-            input: Box::new(LogicalNode::OrderSlice {
-                input: Box::new(LogicalNode::Filter {
-                    input: Box::new(LogicalNode::Source(SourceSpec::Type {
-                        type_id: ids.note_type,
-                        include_trashed: false,
-                    })),
-                    expr: FilterExpr::Eq(ids.tag, CanonicalValue::String(tag.into())),
-                }),
-                order: OrderSpec::Field { field: ids.score, dir, locale: None },
-                after,
-                limit: Some(limit),
-            }),
-            terminal,
-        })
+        ordered_notes(&ids, FilterExpr::Eq(ids.tag, CanonicalValue::String(tag.into())), dir, after, limit, terminal)
     };
     let run = |tag: &str, dir, after, limit| {
         let plan = make_plan(tag, dir, after, limit, TerminalSpec::Ids);

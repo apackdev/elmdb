@@ -6115,6 +6115,10 @@ fn covering_aggregates_release_duplicate_postings_and_charge_both_extrema() {
         assert_eq!(result.result, QueryResult::GroupCounts(vec![(lo.clone(), 2), (hi.clone(), 3)]));
         if name == "short" {
             assert_eq!(budget - result.remaining_heap_bytes, 2 * (48 + estimate_value_bytes(&lo)));
+            let result = run(TerminalSpec::MinMax(field), 2).unwrap();
+            assert_eq!(result.result, QueryResult::MinMax { min: Some(lo), max: Some(hi) });
+            assert_eq!(result.remaining_heap_bytes, 0);
+            assert_eq!(run(TerminalSpec::MinMax(field), 1).unwrap_err().code, ErrorCode::ResourceLimit);
             continue;
         }
         assert_eq!(budget - result.remaining_heap_bytes, 2 * (256 + size_of::<(CanonicalValue, u64)>()));

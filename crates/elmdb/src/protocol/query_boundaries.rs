@@ -159,6 +159,11 @@ fn ordered_literal_tokens_bind_original_names_not_snapshot_membership() {
         let typed = json!({"kind":"type","typeName":"Doc"});
         let (_, legacy_token) = run_ids(db, typed, json!([step])).unwrap();
         assert!(legacy_token.unwrap().starts_with("ec1:"));
+        // Two absent names with the same concatenation must stay distinct.
+        let split = |x, y| json!({"kind":"ids","ids":["a","b","c",x,y]});
+        let (_, left) = run_ids(db, split("xy", "z"), json!([step])).unwrap();
+        let (_, right) = run_ids(db, split("x", "yz"), json!([step])).unwrap();
+        assert_ne!(left.unwrap(), right.unwrap());
         let (first, next) = run_ids(db, source.clone(), json!([step])).unwrap();
         assert_eq!(first, ["a", "b"]);
         let token = next.unwrap();
@@ -169,7 +174,8 @@ fn ordered_literal_tokens_bind_original_names_not_snapshot_membership() {
         let order = super::OrderSpec::ExternalId(super::OrderDir::Asc);
         let hash = super::plan_cursor_fingerprint(&db.schema().unwrap(), &legacy, &order);
         let boundary = super::Cursor::Field { key: keys[1], value: CanonicalValue::String("b".into()) };
-        step["afterCursor"] = json!(super::encode_opaque_cursor(&hash, &boundary));
+        let physical_token = super::encode_opaque_cursor(&hash, &boundary);
+        step["afterCursor"] = json!(physical_token);
         assert_eq!(run_ids(db, source.clone(), json!([step])).unwrap().0, ["c"]);
         step["afterCursor"] = json!(token);
         for ids in [json!(["a", "b", "c", "f"]), json!(["a", "b", "c", "e", "e"]), json!(["a", "b", "e", "c"])] {
@@ -177,6 +183,9 @@ fn ordered_literal_tokens_bind_original_names_not_snapshot_membership() {
             assert_eq!(run_ids(db, other, json!([step])).unwrap_err().code, ErrorCode::InvalidArgument);
         }
         db.execute_batch(&[WireOp::Destroy { target: crate::EntityTarget::ExternalId("a".into()) }]).unwrap();
+        step["afterCursor"] = json!(physical_token);
+        assert_eq!(run_ids(db, source.clone(), json!([step])).unwrap_err().code, ErrorCode::InvalidArgument);
+        step["afterCursor"] = json!(token);
         assert_eq!(run_ids(db, source.clone(), json!([step])).unwrap().0, ["c"]);
         for id in ["e", "a"] {
             db.execute_batch(&[WireOp::Create {

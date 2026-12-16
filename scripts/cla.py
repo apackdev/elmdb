@@ -1,0 +1,187 @@
+"""Check the PR's authors. Only default-branch events can prompt or record a signature."""
+import base64
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+REPO = os.environ.get("GITHUB_REPOSITORY", "spankyed/elmdb")
+ROOT = f"repos/{REPO}"
+BRANCH = "cla-signatures"
+LEDGER = f"{ROOT}/contents/signatures/version1/cla.json"
+SIGN = "I have read the CLA Document and I hereby sign the CLA"
+MARKER = "<!-- elmdb-cla-v1 -->"
+QUERY = """
+query($owner:String!, $repo:String!, $number:Int!, $endCursor:String) {
+  repository(owner:$owner, name:$repo) {
+    pullRequest(number:$number) {
+      headRefOid
+      commits(first:100, after:$endCursor) {
+        totalCount
+        nodes { commit { author { user { databaseId login } } } }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+}
+"""
+
+
+def api(path, *args, pages=False, method=None, data=None):
+    command = ["gh", "api", path, *args]
+    if pages:
+        command.extend(["--paginate", "--slurp"])
+    if method:
+        command.extend(["--method", method])
+    if data is not None:
+        command.extend(["--input", "-"])
+    output = subprocess.check_output(command, input=json.dumps(data) if data is not None else None, text=True)
+    return json.loads(output) if output.strip() else None
+
+
+def authors(number, head):
+    owner, repo = REPO.split("/")
+    pages = api("graphql", "-f", f"query={QUERY}", "-f", f"owner={owner}", "-f", f"repo={repo}",
+                "-F", f"number={number}", pages=True)
+    accounts = {}
+    count = 0
+    total = None
+    for page in pages:
+        pr = page["data"]["repository"]["pullRequest"]
+        commits = pr["commits"]
+        if pr["headRefOid"] != head or total not in (None, commits["totalCount"]):
+            raise ValueError("The PR changed during the CLA check. Check its latest revision.")
+        total = commits["totalCount"]
+        for node in commits["nodes"]:
+            author = node["commit"]["author"]
+            user = author and author["user"]
+            if not user or not user["databaseId"]:
+                raise ValueError("Link each commit author's email to a GitHub account before signing.")
+            accounts[user["databaseId"]] = user["login"]
+            count += 1
+    if not count or count != total:
+        raise ValueError(f"Read {count} of {total} commits. Cannot establish CLA coverage.")
+    print(f"PR #{number} at {head} — commits checked: {count}, authors: {len(accounts)}")
+    return accounts
+
+
+def contents(path):
+    blob = api(path)
+    return blob["sha"], json.loads(base64.b64decode(blob["content"]))
+
+
+def unsigned(accounts, corporate, ledger):
+    covered = {"spankyed"}
+    for company in corporate["corporations"]:
+        covered.update(login.lower() for login in company["accounts"])
+    signed = {int(entry["id"]) for entry in ledger["signedContributors"]}
+    return {uid: name for uid, name in accounts.items()
+            if uid not in signed and name.lower() not in covered and not name.endswith("[bot]")}
+
+
+def review(number, head):
+    accounts = authors(number, head)
+    _, corporate = contents(f"{ROOT}/contents/.github/cla-corporate.json?ref=main")
+    sha, ledger = contents(f"{LEDGER}?ref={BRANCH}")
+    return unsigned(accounts, corporate, ledger), sha, ledger
+
+
+def prompt(run):
+    # Fork runs may have no linked PRs. Use our run name and confirm its head.
+    match = re.fullmatch(r"CLA for PR #(\d+)", run["display_title"])
+    if not match:
+        return
+    number = int(match[1])
+    missing, _, _ = review(number, run["head_sha"])
+    if not missing:
+        return
+    path = f"{ROOT}/issues/{number}/comments"
+    for page in api(f"{path}?per_page=100", pages=True):
+        if any(c["user"]["login"] == "github-actions[bot]" and MARKER in c["body"] for c in page):
+            return
+    body = (f"{MARKER}\nPlease read the [Contributor License Agreement](https://github.com/{REPO}/blob/main/CLA.md). "
+            f"Each author listed in the CLAAssistant check can sign by posting the following comment on its own."
+            f"\n\n```text\n{SIGN}\n```\n\nIf you have already signed, comment `recheck`.")
+    api(path, method="POST", data={"body": body})
+
+
+def retry(number, head):
+    path = f"{ROOT}/actions/workflows/cla.yml/runs?event=pull_request&head_sha={head}&per_page=100"
+    for page in api(path, pages=True):
+        for run in page["workflow_runs"]:
+            if run["display_title"] == f"CLA for PR #{number}":
+                # A signature may arrive after the running check read the ledger.
+                while run["status"] == "in_progress":
+                    time.sleep(3)
+                    run = api(f"{ROOT}/actions/runs/{run['id']}")
+                if run["conclusion"] == "failure":
+                    api(f"{ROOT}/actions/runs/{run['id']}/rerun-failed-jobs", method="POST")
+                return
+    print("No CLA run on this revision. A maintainer can add a label to start one.")
+
+
+def sign(number, head, comment, repo_id):
+    uid = comment["user"]["id"]
+    missing, sha, ledger = review(number, head)
+    if uid not in missing:
+        return
+    entry = {
+        "name": missing[uid], "id": uid, "comment_id": comment["id"], "body": SIGN,
+        "created_at": comment["created_at"], "repoId": repo_id, "pullRequestNo": number,
+    }
+    # Concurrent signers share a file. Compare its SHA on every write and
+    # append to the newer ledger if another signer got there first.
+    for attempt in range(4):
+        ledger["signedContributors"].append(entry)
+        content = base64.b64encode((json.dumps(ledger, indent=2) + "\n").encode()).decode()
+        try:
+            api(LEDGER, method="PUT", data={
+                "branch": BRANCH, "sha": sha, "content": content,
+                "message": f"chore(cla): {missing[uid]} signed the CLA in {REPO}#{number}",
+            })
+            return
+        except subprocess.CalledProcessError as error:
+            if attempt == 3 or json.loads(error.output or "{}").get("status") != "409":
+                raise
+            sha, ledger = contents(f"{LEDGER}?ref={BRANCH}")
+            if any(int(row["id"]) == uid for row in ledger["signedContributors"]):
+                return
+
+
+def record(event):
+    comment = event["comment"]
+    body = comment["body"].strip()
+    if "pull_request" not in event["issue"] or body not in (SIGN, "recheck"):
+        return
+    number = event["issue"]["number"]
+    head = api(f"{ROOT}/pulls/{number}")["head"]["sha"]
+    if body == SIGN:
+        sign(number, head, comment, event["repository"]["id"])
+    retry(number, head)
+
+
+def main():
+    if len(sys.argv) == 3:
+        number, head = int(sys.argv[1]), sys.argv[2]
+    else:
+        event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+        kind = os.environ["GITHUB_EVENT_NAME"]
+        if kind == "issue_comment":
+            return record(event)
+        if kind == "workflow_run":
+            return prompt(event["workflow_run"])
+        if kind != "pull_request":
+            raise ValueError("Expected a pull request event")
+        number, head = event["number"], event["pull_request"]["head"]["sha"]
+    missing, _, _ = review(number, head)
+    if missing:
+        raise SystemExit("Please sign CLA.md as described in CONTRIBUTING.md. Missing accounts: "
+                         + ", ".join(sorted(missing.values())))
+    print("All commit authors are covered.")
+
+
+if __name__ == "__main__":
+    main()

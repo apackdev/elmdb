@@ -1,0 +1,51 @@
+name: CLA signatures
+
+# Both events use the default branch. Resolve authors and agreements through
+# GitHub. These jobs never check out a PR or download its artifacts.
+on:
+  workflow_run:
+    workflows: [CLA]
+    types: [completed]
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  prompt:
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - name: Ask unsigned authors to sign
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/cla.py
+
+  record:
+    if: >-
+      github.event.issue.pull_request &&
+      (contains(github.event.comment.body, 'recheck') ||
+       contains(github.event.comment.body, 'I have read the CLA Document and I hereby sign the CLA'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: read
+      actions: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - name: Record an exact signature and retry the current PR check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/cla.py

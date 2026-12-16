@@ -23,7 +23,7 @@ impl RankMeta {
     }
 
     pub(super) fn decode(raw: &[u8]) -> Result<Self> {
-        if raw.len() != 24 {
+        if !matches!(raw.len(), 24 | 40) {
             return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt rank meta"));
         }
         let damping = f64::from_le_bytes(raw[0..8].try_into().expect("8"));
@@ -34,6 +34,96 @@ impl RankMeta {
         }
         Ok(Self { damping, epsilon, node_count })
     }
+}
+
+/// For R = sum |r| and S = sum x, the normalized L1 error is at most
+/// 2R / ((1 - damping) S). Track R - rate * S as one additive balance, where
+/// rate = tolerance * (1 - damping) / 2. Round per-node costs up and credits
+/// down on a fixed-point grid. Updating by old/new contributions then has
+/// exactly zero drift, including across commits, deletion and cancellation.
+///
+/// A legacy 24-byte index keeps its per-node drain until rebuilt. This avoids
+/// an unbounded scan of the existing graph in an otherwise bounded write.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RankBudget {
+    rate: f64,
+    balance: Option<i128>,
+}
+
+impl RankBudget {
+    const SCALE: f64 = (1_u64 << 48) as f64;
+
+    pub(super) fn rate(damping: f64) -> f64 {
+        (DEFAULT_TOLERANCE * (1.0 - damping) * 0.5).next_down()
+    }
+
+    pub(super) fn new(meta: RankMeta) -> Self {
+        Self { rate: Self::rate(meta.damping), balance: Some(0) }
+    }
+
+    pub(super) fn decode(meta: RankMeta, raw: &[u8]) -> Self {
+        let balance = raw.get(24..40).map(|bytes| i128::from_le_bytes(bytes.try_into().expect("16")));
+        Self { balance, ..Self::new(meta) }
+    }
+
+    #[inline]
+    pub(super) fn settled(self) -> bool {
+        self.balance.is_some_and(|balance| balance <= 0)
+    }
+
+    #[inline]
+    fn cost(self, x: f64, r: f64) -> i128 {
+        let credit = (x * self.rate * Self::SCALE).next_down().max(0.0);
+        (r.abs() * Self::SCALE).ceil() as i128 - credit as i128
+    }
+
+    #[inline]
+    pub(super) fn replace(&mut self, x: f64, r: f64, new_x: f64, new_r: f64) -> Result<()> {
+        if let Some(balance) = self.balance {
+            self.balance = Some(
+                balance
+                    .checked_sub(self.cost(x, r))
+                    .and_then(|v| v.checked_add(self.cost(new_x, new_r)))
+                    .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "rank budget overflow"))?,
+            );
+        }
+        Ok(())
+    }
+
+    /// The estimate is unchanged on a neighbor update, so its credit cancels.
+    #[inline]
+    pub(super) fn add_residual(&mut self, node: &mut RankNode, mass: f64) -> Result<()> {
+        let updated = node.r + mass;
+        self.replace(0.0, node.r, 0.0, updated)?;
+        node.r = updated;
+        Ok(())
+    }
+
+    pub(super) fn save<W: KvMut>(self, txn: &mut W, db: SubDbHandle, meta: RankMeta) -> Result<()> {
+        if let Some(balance) = self.balance {
+            let mut raw = [0; 40];
+            raw[..24].copy_from_slice(&meta.encode());
+            raw[24..].copy_from_slice(&balance.to_le_bytes());
+            txn.put(db, &[TAG_META], &raw)?;
+        } else {
+            txn.put(db, &[TAG_META], &meta.encode())?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn matches(self, actual: Self) -> bool {
+        self.balance.is_none() || self.balance == actual.balance
+    }
+}
+
+pub(super) fn load_rank_state<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<(RankMeta, RankBudget)> {
+    let meta = RankMeta::default();
+    Ok(txn
+        .get_with(db, &[TAG_META], |raw| -> Result<_> {
+            let meta = RankMeta::decode(raw)?;
+            Ok((meta, RankBudget::decode(meta, raw)))
+        })?
+        .unwrap_or((meta, RankBudget::new(meta))))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

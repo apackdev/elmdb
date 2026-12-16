@@ -669,7 +669,11 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
   after(cursor: KeysetCursor): QueryBuilder<TResult>;
   /** Opaque keyset pagination cursor returned by `page().nextCursor` / `QueryAnswer.nextCursor`. */
   afterCursor(cursor: string): QueryBuilder<TResult>;
-  /** Skips the first `n` ordered results (O(log N) on counted `Value`/`Order` indexes; mutually exclusive with `after`/`afterCursor`). */
+  /**
+   * Skips the first `n` ordered results. Counted `Value` and `Order` indexes seek in O(log N).
+   * A cold group of G truncated keys adds O(G log G) sorting. External ID order skips visible rows.
+   * Use either an offset or a keyset (`after` or `afterCursor`).
+   */
   offset(n: number): QueryBuilder<TResult>;
   /** Caps the number of returned results (must be a non-negative safe integer). */
   limit(n: number): QueryBuilder<TResult>;

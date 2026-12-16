@@ -301,6 +301,7 @@ impl StoreInner {
 #[derive(Clone)]
 pub struct SimKvStore {
     inner: Arc<Mutex<StoreInner>>,
+    staging: Arc<elmdb_storage::locks::sync::RwLock<()>>,
     inject_commit_io_fails: Arc<AtomicU32>,
     inject_commit_corrupt_fails: Arc<AtomicU32>,
     inject_sync_io_fails: Arc<AtomicU32>,
@@ -327,6 +328,7 @@ impl SimKvStore {
                 commit_log: VecDeque::new(),
                 commit_log_evicted_through: 0,
             })),
+            staging: Arc::new(elmdb_storage::locks::sync::RwLock::new(())),
             inject_commit_io_fails: Arc::new(AtomicU32::new(0)),
             inject_commit_corrupt_fails: Arc::new(AtomicU32::new(0)),
             inject_sync_io_fails: Arc::new(AtomicU32::new(0)),
@@ -1423,6 +1425,14 @@ impl KvStore for SimKvStore {
     {
         let ro = self.begin_read().map_err(E::from)?;
         f(&ro)
+    }
+
+    fn staging_lease(&self) -> Result<impl Sized + '_, StorageError> {
+        Ok(self.staging.read().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
+    fn try_staging_reclaim(&self) -> Result<Option<impl Sized + '_>, StorageError> {
+        Ok(self.staging.try_write().ok())
     }
 
     fn begin_write(&self) -> Result<Self::RwTxn, StorageError> {

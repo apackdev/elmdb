@@ -15,6 +15,14 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         self.apply_schema_evolution(true, |cur| crate::catalog::merge_additive_schema(cur, partial))
     }
 
+    // A type that returns can be renamed before the next write. Bind the ID
+    // as soon as we observe the declaration, including a sibling's declaration.
+    fn resolve_hook_filters(&self, schema: &CompiledSchema) {
+        for hook in &mut self.hooks.lock().hooks {
+            hook.filter.resolve(schema);
+        }
+    }
+
     pub(super) fn apply_schema_evolution(
         &self,
         allow_noop: bool,
@@ -25,6 +33,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         let raw = build_raw(&cur_schema)?;
         if allow_noop && raw == cur_schema.to_raw_schema() {
             drop(txn);
+            self.resolve_hook_filters(&cur_schema);
             return Ok((Arc::new(cur_schema), SchemaDiff::default()));
         }
         let (compiled, diff) = CompiledSchema::compile(&raw, Some(&cur_schema))?;
@@ -65,6 +74,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         persist_schema(&mut *txn, &self.dbs, &compiled, seq)?;
         txn.commit()?;
 
+        self.resolve_hook_filters(&compiled);
         let arc = Arc::new(compiled);
         self.publish_schema_monotonic(Arc::clone(&arc));
         Ok((arc, diff))
@@ -105,7 +115,18 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
             .type_by_name(old_type)
             .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{old_type}'")))?;
         let type_id = cur_tdef.id;
-        let next = cur_schema.rename_type(old_type, new_type)?;
+        let mut next = cur_schema.rename_type(old_type, new_type)?;
+        self.resolve_hook_filters(&cur_schema);
+        if let Some(catalog) = next.hook_catalog.as_mut()
+            && catalog.owners.get(old_type) == Some(&None)
+        {
+            // Record only the first owner of a name eligible for a dormant
+            // subscription. A sibling may observe neither declare nor rename.
+            let catalog = Arc::make_mut(catalog);
+            catalog.owners.insert(old_type.to_owned(), Some(type_id.0));
+            let bytes = serde_json::to_vec(catalog).map_err(|e| ElmdbError::new(ErrorCode::Internal, e.to_string()))?;
+            txn.put(self.dbs.meta, elmdb_storage::hook_catalog::META_HOOK_CATALOG, &bytes)?;
+        }
         let seq = self.next_commit_seq(&*txn)?;
         let now_ms = self.clock.now_ms();
         let mut rewritten_pairs: Vec<(String, String)> = Vec::new();
@@ -360,6 +381,13 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
             return Ok(mr);
         }
 
+        if self.read_only {
+            return Err(StorageError::ReadOnly.into());
+        }
+        // Hold no writer lock between chunks. Only orphan reclamation on open
+        // needs to know that this builder is still alive.
+        let _lease = self.store.staging_lease()?;
+
         // The staging list has a single owner. Tree names can repeat after reclamation,
         // so pair the list with a monotonically increasing attempt in the same write.
         const OWNER: &[u8] = b"staging_attempt";
@@ -368,7 +396,9 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                 if read_generation(&*txn, &self.dbs, OWNER).ok() != Some(attempt) {
                     return;
                 }
-                let _ = txn.mark_maintains();
+                if txn.mark_maintains().is_err() {
+                    return;
+                }
                 let Ok(schema) = load_schema(&*txn, &self.dbs) else {
                     return;
                 };
@@ -381,8 +411,9 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                 let is_tracked_staging = staged.iter().any(|t| t == staging_name);
                 let is_live_index = schema.indexes.iter().any(|i| i.tree_name() == staging_name);
                 if is_tracked_staging {
-                    if !is_live_index {
-                        let _ = txn.drop_subdb(staging_name);
+                    if !is_live_index && txn.drop_subdb(staging_name).is_err() {
+                        // Keep the registration so a later open can retry.
+                        return;
                     }
                     staged.retain(|t| t != staging_name);
                     if write_staging_trees(&mut *txn, &self.dbs, &staged).is_ok() {

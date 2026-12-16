@@ -823,46 +823,48 @@ pub(super) fn eval_predicate_field<'a, R: KvRead, T>(
     key: EntityKey,
     field: FieldId,
     lazy_row: &mut LazyPackedRow<'a>,
-    eval: impl FnOnce(Option<ValueView<'_>>) -> Result<T>,
+    eval: impl FnOnce(Option<ValueView<'_>>, &FxHashMap<String, Regex>) -> Result<T>,
 ) -> Result<Option<T>> {
     let Some(field) = ctx.resolve_slot(key, field)? else {
-        return Ok(Some(eval(None)?));
+        return Ok(Some(eval(None, &ctx.regex_cache)?));
     };
-    let mut m = FieldMask::empty();
-    m.insert(field);
-    ctx.recorder.record_point_entity(key, &m);
-    if let Some(cached) = ctx.row_cache.get(&key) {
-        return Ok(Some(eval(cached.fields.get(&field).map(ValueView::Canon))?));
-    }
-    if let Some(raw) = ctx.raw_row_cache.get(&key) {
-        let row_ref = match lazy_row {
-            LazyPackedRow::CachedHit(layout) => layout.bind(raw)?,
-            _ => {
-                let layout = PackedRowLayout::parse(raw)?;
-                ctx.explain.rows_scanned += 1;
-                *lazy_row = LazyPackedRow::CachedHit(layout);
-                match lazy_row {
-                    LazyPackedRow::CachedHit(layout) => layout.bind(raw)?,
-                    _ => unreachable!(),
-                }
-            }
-        };
-        let val_opt = row_ref.get_field_ref(field, |fid| Ok(ctx.txn.get(ctx.dbs.blobs, &blob_key(key, fid))?))?;
-        let view = val_opt.as_ref().map(|d| match d {
-            DecodedFieldRef::Borrowed(vr) => ValueView::Ref(*vr),
-            DecodedFieldRef::Owned(cv) => ValueView::Canon(cv),
-        });
-        return Ok(Some(eval(view)?));
-    }
-    let Some(row_ref) = lazy_row.load(ctx.txn, ctx.dbs.entities, &mut ctx.explain.rows_scanned, key)? else {
+    let mut mask = FieldMask::empty();
+    mask.insert(field);
+    ctx.recorder.record_point_entity(key, &mask);
+    let row = if let Some(raw) = ctx.raw_row_cache.get(&key) {
+        if !matches!(lazy_row, LazyPackedRow::CachedHit(_)) {
+            *lazy_row = LazyPackedRow::CachedHit(PackedRowLayout::parse(raw)?);
+            ctx.explain.rows_scanned += 1;
+        }
+        let LazyPackedRow::CachedHit(layout) = lazy_row else { unreachable!() };
+        layout.bind(raw)?
+    } else if let Some(row) = lazy_row.load(ctx.txn, ctx.dbs.entities, &mut ctx.explain.rows_scanned, key)? {
+        row
+    } else {
         return Ok(None);
     };
-    let val_opt = row_ref.get_field_ref(field, |fid| Ok(ctx.txn.get(ctx.dbs.blobs, &blob_key(key, fid))?))?;
-    let view = val_opt.as_ref().map(|d| match d {
+    let mut used = 0;
+    let mut budget = ScanBudget::new(&mut used, ctx.remaining_heap(), ctx.budgets.cancel);
+    let decoded = match row.probe_field_dir(field)? {
+        None => None,
+        Some(FieldDirProbe::Inline { fflags, val_off }) => {
+            Some(row.decode_inline_dir_hit_budgeted(fflags, val_off, &mut budget)?)
+        }
+        Some(FieldDirProbe::SpilledBlob { expected_len }) => {
+            let value = ctx
+                .txn
+                .get_with(ctx.dbs.blobs, &blob_key(key, field), |raw| {
+                    elmdb_engine::row::decode_spilled_blob_budgeted(expected_len, raw, None, &mut budget)
+                })?
+                .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, format!("missing blob for {field:?}")))?;
+            Some(DecodedFieldRef::Owned(value))
+        }
+    };
+    let view = decoded.as_ref().map(|d| match d {
         DecodedFieldRef::Borrowed(vr) => ValueView::Ref(*vr),
         DecodedFieldRef::Owned(cv) => ValueView::Canon(cv),
     });
-    Ok(Some(eval(view)?))
+    Ok(Some(eval(view, &ctx.regex_cache)?))
 }
 
 pub(super) fn eval_predicate<R: KvRead>(
@@ -888,56 +890,58 @@ pub(super) fn eval_predicate_with_row<'a, R: KvRead>(
 ) -> Result<bool> {
     match expr {
         FilterExpr::Eq(field, target) => {
-            Ok(eval_predicate_field(ctx, key, *field, lazy_row, |val_opt| match val_opt {
+            Ok(eval_predicate_field(ctx, key, *field, lazy_row, |val_opt, _| match val_opt {
                 Some(v) => Ok(value_view_equal(v, target)),
                 None => Ok(matches!(target, CanonicalValue::Null)),
             })?
             .unwrap_or(false))
         }
         FilterExpr::Ne(field, target) => {
-            let eq = eval_predicate_field(ctx, key, *field, lazy_row, |val_opt| match val_opt {
+            let eq = eval_predicate_field(ctx, key, *field, lazy_row, |val_opt, _| match val_opt {
                 Some(v) => Ok(value_view_equal(v, target)),
                 None => Ok(matches!(target, CanonicalValue::Null)),
             })?
             .unwrap_or(false);
             Ok(!eq)
         }
-        FilterExpr::In(field, targets) => Ok(eval_predicate_field(ctx, key, *field, lazy_row, |val_opt| {
+        FilterExpr::In(field, targets) => Ok(eval_predicate_field(ctx, key, *field, lazy_row, |val_opt, _| {
             let val = val_opt.unwrap_or(ValueView::Ref(ScalarRef::Null));
             Ok(targets.iter().any(|t| value_view_equal(val, t)))
         })?
         .unwrap_or(false)),
-        FilterExpr::Range { field, low, high } => Ok(eval_predicate_field(ctx, key, *field, lazy_row, |val_opt| {
-            let Some(val) = val_opt else { return Ok(false) };
-            if val.is_null() {
-                return Ok(false);
-            }
-            if let Some((lb, inc)) = low {
-                match compare_value_view(val, lb) {
-                    Some(Ordering::Less) => return Ok(false),
-                    Some(Ordering::Equal) if !inc => return Ok(false),
-                    None => return Ok(false),
-                    _ => {}
+        FilterExpr::Range { field, low, high } => {
+            Ok(eval_predicate_field(ctx, key, *field, lazy_row, |val_opt, _| {
+                let Some(val) = val_opt else { return Ok(false) };
+                if val.is_null() {
+                    return Ok(false);
                 }
-            }
-            if let Some((hb, inc)) = high {
-                match compare_value_view(val, hb) {
-                    Some(Ordering::Greater) => return Ok(false),
-                    Some(Ordering::Equal) if !inc => return Ok(false),
-                    None => return Ok(false),
-                    _ => {}
+                if let Some((lb, inc)) = low {
+                    match compare_value_view(val, lb) {
+                        Some(Ordering::Less) => return Ok(false),
+                        Some(Ordering::Equal) if !inc => return Ok(false),
+                        None => return Ok(false),
+                        _ => {}
+                    }
                 }
-            }
-            Ok(true)
-        })?
-        .unwrap_or(false)),
-        FilterExpr::StartsWith(field, prefix) => Ok(eval_predicate_field(ctx, key, *field, lazy_row, |val_opt| {
+                if let Some((hb, inc)) = high {
+                    match compare_value_view(val, hb) {
+                        Some(Ordering::Greater) => return Ok(false),
+                        Some(Ordering::Equal) if !inc => return Ok(false),
+                        None => return Ok(false),
+                        _ => {}
+                    }
+                }
+                Ok(true)
+            })?
+            .unwrap_or(false))
+        }
+        FilterExpr::StartsWith(field, prefix) => Ok(eval_predicate_field(ctx, key, *field, lazy_row, |val_opt, _| {
             Ok(val_opt.and_then(ValueView::as_str).is_some_and(|s| s.starts_with(prefix.as_str())))
         })?
         .unwrap_or(false)),
         FilterExpr::Contains(field, needle) => {
             let low_needle = trigram::fold_case(needle);
-            Ok(eval_predicate_field(ctx, key, *field, lazy_row, |val_opt| match val_opt {
+            Ok(eval_predicate_field(ctx, key, *field, lazy_row, |val_opt, _| match val_opt {
                 Some(ValueView::Ref(ScalarRef::String(s))) => Ok(trigram::fold_case(s).contains(&low_needle)),
                 Some(ValueView::Canon(CanonicalValue::String(s))) => Ok(trigram::fold_case(s).contains(&low_needle)),
                 Some(ValueView::Canon(CanonicalValue::Array(items))) => Ok(items
@@ -947,68 +951,28 @@ pub(super) fn eval_predicate_with_row<'a, R: KvRead>(
             })?
             .unwrap_or(false))
         }
-        FilterExpr::Regex(field, pattern) => {
-            let Some(slot) = ctx.resolve_slot(key, *field)? else {
-                return Ok(false);
-            };
-            let field = &slot;
-            let mut m = FieldMask::empty();
-            m.insert(*field);
-            ctx.recorder.record_point_entity(key, &m);
-            let re = ctx.regex_cache.get(pattern).ok_or_else(|| {
+        FilterExpr::Regex(field, pattern) => Ok(eval_predicate_field(ctx, key, *field, lazy_row, |value, regexes| {
+            let re = regexes.get(pattern).ok_or_else(|| {
                 ElmdbError::new(ErrorCode::Internal, format!("missing precompiled regex '{pattern}'"))
             })?;
-            let eval_re = |val_opt: Option<ValueView<'_>>| match val_opt {
-                Some(ValueView::Ref(ScalarRef::String(s))) => re.is_match(s),
-                Some(ValueView::Canon(CanonicalValue::String(s))) => re.is_match(s),
+            Ok(match value {
                 Some(ValueView::Canon(CanonicalValue::Array(items))) => {
                     items.iter().any(|it| matches!(it, CanonicalValue::String(s) if re.is_match(s)))
                 }
-                _ => false,
-            };
-            if let Some(cached) = ctx.row_cache.get(&key) {
-                return Ok(eval_re(cached.fields.get(field).map(ValueView::Canon)));
-            }
-            if let Some(raw) = ctx.raw_row_cache.get(&key) {
-                let row_ref = match lazy_row {
-                    LazyPackedRow::CachedHit(layout) => layout.bind(raw)?,
-                    _ => {
-                        let layout = PackedRowLayout::parse(raw)?;
-                        ctx.explain.rows_scanned += 1;
-                        *lazy_row = LazyPackedRow::CachedHit(layout);
-                        match lazy_row {
-                            LazyPackedRow::CachedHit(layout) => layout.bind(raw)?,
-                            _ => unreachable!(),
-                        }
-                    }
-                };
-                let val_opt =
-                    row_ref.get_field_ref(*field, |fid| Ok(ctx.txn.get(ctx.dbs.blobs, &blob_key(key, fid))?))?;
-                let view = val_opt.as_ref().map(|d| match d {
-                    DecodedFieldRef::Borrowed(sr) => ValueView::Ref(*sr),
-                    DecodedFieldRef::Owned(cv) => ValueView::Canon(cv),
-                });
-                return Ok(eval_re(view));
-            }
-            let Some(row_ref) = lazy_row.load(ctx.txn, ctx.dbs.entities, &mut ctx.explain.rows_scanned, key)? else {
-                return Ok(false);
-            };
-            let val_opt =
-                row_ref.get_field_ref(*field, |fid| Ok(ctx.txn.get(ctx.dbs.blobs, &blob_key(key, fid))?))?;
-            let view = val_opt.as_ref().map(|d| match d {
-                DecodedFieldRef::Borrowed(sr) => ValueView::Ref(*sr),
-                DecodedFieldRef::Owned(cv) => ValueView::Canon(cv),
-            });
-            Ok(eval_re(view))
-        }
-        FilterExpr::IsNull(field) => {
-            Ok(eval_predicate_field(ctx, key, *field, lazy_row, |val_opt| Ok(val_opt.is_none_or(ValueView::is_null)))?
-                .unwrap_or(false))
-        }
+                Some(v) => v.as_str().is_some_and(|s| re.is_match(s)),
+                None => false,
+            })
+        })?
+        .unwrap_or(false)),
+        FilterExpr::IsNull(field) => Ok(eval_predicate_field(ctx, key, *field, lazy_row, |val_opt, _| {
+            Ok(val_opt.is_none_or(ValueView::is_null))
+        })?
+        .unwrap_or(false)),
         FilterExpr::IsPresent(field) => {
-            let is_null =
-                eval_predicate_field(ctx, key, *field, lazy_row, |val_opt| Ok(val_opt.is_none_or(ValueView::is_null)))?
-                    .unwrap_or(false);
+            let is_null = eval_predicate_field(ctx, key, *field, lazy_row, |val_opt, _| {
+                Ok(val_opt.is_none_or(ValueView::is_null))
+            })?
+            .unwrap_or(false);
             Ok(!is_null)
         }
         FilterExpr::HasLink { rel_kinds, dir, target } => {

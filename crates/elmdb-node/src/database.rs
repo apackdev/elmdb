@@ -398,31 +398,51 @@ impl Database {
 
             if read_only_opt {
                 let db_key = self.read_view_key();
-                let outcome: std::result::Result<(Unknown<'static>, u64, bool), ElmdbError> = if let Some(res) = self
-                    .with_active_read_view(|view| {
-                        let read_seq = view.read_seq();
-                        let val =
-                            self.invoke_sync_js_callback(label, raw_env, raw_fn, &mut thrown_raw_exc, &mut thrown_js)?;
-                        let durable = if with_receipt { self.inner.is_read_seq_durable(read_seq)? } else { false };
-                        Ok((val, read_seq, durable))
-                    }) {
-                    res
-                } else if with_receipt {
-                    self.inner
-                        .read_scoped_receipt(|view| {
-                            let _guard = ActiveReadViewGuard::push(db_key, view);
-                            self.invoke_sync_js_callback(label, raw_env, raw_fn, &mut thrown_raw_exc, &mut thrown_js)
-                        })
-                        .map(|r| (r.value, r.read_seq, r.durable))
-                } else {
-                    self.inner.read_scoped(|view| {
-                        let _guard = ActiveReadViewGuard::push(db_key, view);
-                        let read_seq = view.read_seq();
-                        let val =
-                            self.invoke_sync_js_callback(label, raw_env, raw_fn, &mut thrown_raw_exc, &mut thrown_js)?;
-                        Ok((val, read_seq, false))
-                    })
-                };
+                let outcome: std::result::Result<(Unknown<'static>, u64, bool), ElmdbError> =
+                    self.inner.with_cursor_read_scope(|| {
+                        if let Some(res) = self.with_active_read_view(|view| {
+                            // An ordinary nested read() has no receipt. Accessing read_seq()
+                            // would subscribe an enclosing tracked watch to every commit.
+                            let read_seq = if with_receipt { view.read_seq() } else { 0 };
+                            let val = self.invoke_sync_js_callback(
+                                label,
+                                raw_env,
+                                raw_fn,
+                                &mut thrown_raw_exc,
+                                &mut thrown_js,
+                            )?;
+                            let durable = if with_receipt { self.inner.is_read_seq_durable(read_seq)? } else { false };
+                            Ok((val, read_seq, durable))
+                        }) {
+                            res
+                        } else if with_receipt {
+                            self.inner
+                                .read_scoped_receipt(|view| {
+                                    let _guard = ActiveReadViewGuard::push(db_key, view);
+                                    self.invoke_sync_js_callback(
+                                        label,
+                                        raw_env,
+                                        raw_fn,
+                                        &mut thrown_raw_exc,
+                                        &mut thrown_js,
+                                    )
+                                })
+                                .map(|r| (r.value, r.read_seq, r.durable))
+                        } else {
+                            self.inner.read_scoped(|view| {
+                                let _guard = ActiveReadViewGuard::push(db_key, view);
+                                let read_seq = view.read_seq();
+                                let val = self.invoke_sync_js_callback(
+                                    label,
+                                    raw_env,
+                                    raw_fn,
+                                    &mut thrown_raw_exc,
+                                    &mut thrown_js,
+                                )?;
+                                Ok((val, read_seq, false))
+                            })
+                        }
+                    });
                 return match outcome {
                     Ok((value, read_seq, durable)) => {
                         if !with_receipt {
@@ -1631,8 +1651,20 @@ impl Database {
                 let n = raw_null(raw_env).map_err(map_e)?;
                 return unsafe { Unknown::from_napi_value(raw_env, n) }.map_err(map_e);
             };
-            let raw = stored_cursor_to_raw(raw_env, &cur)?;
+            let raw = stored_cursor_to_raw(raw_env, &cur, cur.pending_id())?;
             unsafe { Unknown::from_napi_value(raw_env, raw) }.map_err(map_e)
+        })
+    }
+
+    /// Read identity for typed cursors, including absence. Null outside a write unit.
+    #[napi]
+    pub fn cursor_read_receipt(
+        &self,
+        #[napi(ts_arg_type = "string")] name: napi::JsString<'_>,
+    ) -> Result<Option<f64>, Code> {
+        self.health.guarded("Database.cursorReadReceipt", || {
+            let name = strict_str(name)?;
+            self.inner.cursor_read_receipt(&name).map(js_safe_seq_f64).transpose().map_err(to_js)
         })
     }
 
@@ -1649,22 +1681,38 @@ impl Database {
             ts_arg_type = "{ position: { sequence: number; key?: string } | 'thisCommit' | 'readsFrom'; pass?: number | 'thisCommit' | 'readsFrom'; version: number }"
         )]
         spec: Unknown<'_>,
+        read_receipt: Option<f64>,
     ) -> Result<Unknown<'static>, Code> {
         self.health.guarded("Database.advanceCursorRaw", || {
             self.forbid_inside_read_view("advanceCursorRaw")?;
             let name = strict_str(name)?;
+            // Typed tokens expire with their native savepoint. Reject one
+            // before resolving its provisional revision or evaluating input getters.
+            let receipt = whole("readReceipt", read_receipt, 0.0)?;
+            if let Some(id) = receipt {
+                self.inner.check_cursor_read(&name, id).map_err(to_js)?;
+            }
             let expected = match (expected_native_pin, expected_rev) {
                 (Some(pin_f), Some(rev_f)) => {
                     let pin_u = whole("expectedNativePin", Some(pin_f), 0.0)?.expect("present");
-                    let rev_u = whole("expectedRev", Some(rev_f), 0.0)?.expect("present");
+                    let id = whole("expectedRev", Some(rev_f.abs()), 0.0)?.expect("present");
+                    let pending = (rev_f < 0.0).then_some(id);
+                    let rev_u = if pending.is_some() {
+                        self.inner.resolve_pending_cursor_receipt(id).map_err(to_js)?
+                    } else {
+                        id
+                    };
                     let pin_seq = js_safe_to_seq(pin_u).map_err(|e| to_js(elmdb::hardwood_error_to_elmdb(e)))?;
-                    Some(StoredCursorValue {
-                        position: ChangedPosition::at(pin_seq),
-                        pass: None,
-                        version: 0,
-                        native_pin: pin_seq,
-                        rev: rev_u,
-                    })
+                    Some(elmdb::CursorReceipt::from_raw(
+                        StoredCursorValue {
+                            position: ChangedPosition::at(pin_seq),
+                            pass: None,
+                            version: 0,
+                            native_pin: pin_seq,
+                            rev: rev_u,
+                        },
+                        pending,
+                    ))
                 }
                 (None, None) => None,
                 _ => return Err(bad_arg("expectedNativePin and expectedRev must both be provided or both omitted")),
@@ -1672,9 +1720,13 @@ impl Database {
             let mut budget = MAX_JS_JSON_NODES;
             let spec_val = js_to_strict_json(env.raw(), spec.raw(), 0, &mut budget)?;
             let parsed = parse_cursor_advance_spec(&spec_val)?;
+            // An input getter can advance and reset even an absent slot.
+            if let Some(id) = receipt {
+                self.inner.check_cursor_read(&name, id).map_err(to_js)?;
+            }
             let stored = self.inner.advance_cursor(&name, expected.as_ref(), &parsed).map_err(to_js)?;
             let raw_env = env.raw();
-            let raw = stored_cursor_to_raw(raw_env, &stored)?;
+            let raw = stored_cursor_to_raw(raw_env, &stored, stored.pending_id())?;
             unsafe { Unknown::from_napi_value(raw_env, raw) }
                 .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))
         })

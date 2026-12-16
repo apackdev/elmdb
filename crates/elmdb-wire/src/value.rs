@@ -706,12 +706,24 @@ impl<'a> Reader<'a> {
 
 /// Decodes one `CanonicalValue` from `buf`, returning `(value, bytes_consumed)`.
 pub fn decode_value(buf: &[u8]) -> Result<(CanonicalValue, usize)> {
+    decode_value_budgeted(buf, &mut crate::ScanBudget::unbounded())
+}
+
+fn owned_str(r: &mut Reader<'_>, budget: &mut crate::ScanBudget<'_>) -> Result<String> {
+    let s = r.read_str()?;
+    budget.charge(s.len())?;
+    Ok(s.to_owned())
+}
+
+/// Charges owned payloads and nested collection storage before allocating them.
+/// The caller accounts for the outermost value slot.
+pub fn decode_value_budgeted(buf: &[u8], budget: &mut crate::ScanBudget<'_>) -> Result<(CanonicalValue, usize)> {
     let mut r = Reader::new(buf);
-    let val = decode_inner(&mut r, 0)?;
+    let val = decode_inner(&mut r, 0, budget)?;
     Ok((val, r.pos))
 }
 
-fn decode_inner(r: &mut Reader<'_>, depth: usize) -> Result<CanonicalValue> {
+fn decode_inner(r: &mut Reader<'_>, depth: usize, budget: &mut crate::ScanBudget<'_>) -> Result<CanonicalValue> {
     if depth > MAX_VALUE_DEPTH {
         return Err(ElmdbError::new(ErrorCode::InvalidWireFrame, "value nesting depth exceeded"));
     }
@@ -740,11 +752,13 @@ fn decode_inner(r: &mut Reader<'_>, depth: usize) -> Result<CanonicalValue> {
             Ok(CanonicalValue::Timestamp { ms, ns })
         }
         ValueTag::EntityRef => Ok(CanonicalValue::EntityRef(r.read_u64()?)),
-        ValueTag::DanglingRef => Ok(CanonicalValue::DanglingRef(r.read_str()?.to_owned())),
-        ValueTag::String => Ok(CanonicalValue::String(r.read_str()?.to_owned())),
+        ValueTag::DanglingRef => Ok(CanonicalValue::DanglingRef(owned_str(r, budget)?)),
+        ValueTag::String => Ok(CanonicalValue::String(owned_str(r, budget)?)),
         ValueTag::Bytes => {
             let len = r.read_u32()? as usize;
-            Ok(CanonicalValue::Bytes(r.take(len)?.to_vec()))
+            let bytes = r.take(len)?;
+            budget.charge(len)?;
+            Ok(CanonicalValue::Bytes(bytes.to_vec()))
         }
         ValueTag::Array => {
             let byte_len = r.read_u32()? as usize;
@@ -754,9 +768,9 @@ fn decode_inner(r: &mut Reader<'_>, depth: usize) -> Result<CanonicalValue> {
             if count > byte_len {
                 return Err(ElmdbError::new(ErrorCode::InvalidWireFrame, "corrupt array count"));
             }
-            let mut items = Vec::with_capacity(count.min(256));
+            let mut items = Vec::with_capacity(budget.collection_capacity::<CanonicalValue>(count)?);
             for _ in 0..count {
-                items.push(decode_inner(&mut sub, depth + 1)?);
+                items.push(decode_inner(&mut sub, depth + 1, budget)?);
             }
             if sub.pos != payload.len() {
                 return Err(ElmdbError::new(ErrorCode::InvalidWireFrame, "trailing bytes in array"));
@@ -771,9 +785,10 @@ fn decode_inner(r: &mut Reader<'_>, depth: usize) -> Result<CanonicalValue> {
             if count > byte_len / 5 + 1 {
                 return Err(ElmdbError::new(ErrorCode::InvalidWireFrame, "corrupt object count"));
             }
-            let mut entries: Vec<(String, CanonicalValue)> = Vec::with_capacity(count.min(256));
+            let mut entries: Vec<(String, CanonicalValue)> =
+                Vec::with_capacity(budget.collection_capacity::<(String, CanonicalValue)>(count)?);
             for _ in 0..count {
-                let k = sub.read_str()?.to_owned();
+                let k = owned_str(&mut sub, budget)?;
                 if k == "__proto__" {
                     return Err(ElmdbError::new(
                         ErrorCode::InvalidWireFrame,
@@ -788,7 +803,7 @@ fn decode_inner(r: &mut Reader<'_>, depth: usize) -> Result<CanonicalValue> {
                         "object keys not strictly sorted and unique",
                     ));
                 }
-                let v = decode_inner(&mut sub, depth + 1)?;
+                let v = decode_inner(&mut sub, depth + 1, budget)?;
                 entries.push((k, v));
             }
             if sub.pos != payload.len() {

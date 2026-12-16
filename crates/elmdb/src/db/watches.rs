@@ -1,6 +1,128 @@
 use super::*;
 
+// A rolled-back persisted counter can be reused by another handle. Return an
+// opaque, unit-local receipt for pending revisions instead. Both columns are
+// monotonic, including across aborted savepoints, so either lookup is binary.
+static NEXT_CURSOR_RECEIPT: StdAtomicU64 = StdAtomicU64::new(1);
+
+/// Projection cursor and its compare-and-set identity. After advancing in a
+/// transaction, read again after commit to obtain a persistent receipt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CursorReceipt {
+    value: StoredCursorValue,
+    pending: Option<u64>,
+}
+
+impl std::ops::Deref for CursorReceipt {
+    type Target = StoredCursorValue;
+
+    fn deref(&self) -> &Self::Target {
+        &self.value
+    }
+}
+
+impl CursorReceipt {
+    /// Reconstruct a binding receipt. Validated against the issuing unit on use.
+    #[doc(hidden)]
+    pub fn from_raw(value: StoredCursorValue, pending: Option<u64>) -> Self {
+        Self { value, pending }
+    }
+
+    /// The binding transports pending IDs separately from committed revisions.
+    #[doc(hidden)]
+    pub fn pending_id(&self) -> Option<u64> {
+        self.pending
+    }
+}
+
+/// A reset cannot be detected by comparing two absent cursor values. For
+/// typed reads, track the first valid read per name, including raw mutations.
+#[derive(Default)]
+pub(super) struct CursorReads {
+    // Read callbacks borrow the active transaction immutably.
+    reads: RefCell<Vec<(u64, Box<str>)>>,
+    first_live: FxHashMap<Arc<str>, usize>,
+    undo: Vec<(Arc<str>, Option<usize>)>,
+}
+
+impl CursorReads {
+    pub(super) fn mark(&self) -> (usize, usize) {
+        (self.reads.borrow().len(), self.undo.len())
+    }
+
+    pub(super) fn restore(&mut self, (reads, changes): (usize, usize)) {
+        self.reads.get_mut().truncate(reads);
+        for (name, previous) in self.undo.drain(changes..).rev() {
+            if let Some(index) = previous {
+                self.first_live.insert(name, index);
+            } else {
+                self.first_live.remove(&name);
+            }
+        }
+    }
+
+    fn invalidate(&mut self, name: &str) {
+        let end = self.reads.get_mut().len();
+        if self.first_live.get(name).copied().unwrap_or_default() == end {
+            return;
+        }
+        let key: Arc<str> = name.into();
+        let old = self.first_live.insert(key.clone(), end);
+        self.undo.push((key, old));
+    }
+
+    fn valid(&self, name: &str, id: u64) -> bool {
+        let reads = self.reads.borrow();
+        reads.binary_search_by_key(&id, |(token, _)| *token).is_ok_and(|index| {
+            index >= self.first_live.get(name).copied().unwrap_or_default() && reads[index].1.as_ref() == name
+        })
+    }
+}
+
 impl Database {
+    /// Only a native transaction, including its read-only children, can issue a typed receipt.
+    #[doc(hidden)]
+    pub fn cursor_read_receipt(&self, name: &str) -> Option<u64> {
+        ACTIVE_TXNS.with(|m| {
+            let active = m.borrow();
+            let slot = active.get(&self.id)?;
+            let id = NEXT_CURSOR_RECEIPT.fetch_add(1, Ordering::Relaxed);
+            slot.cursor_reads.reads.borrow_mut().push((id, name.into()));
+            Some(id)
+        })
+    }
+
+    /// Read callbacks have no writer savepoint. Drop their receipts on error.
+    #[doc(hidden)]
+    pub fn with_cursor_read_scope<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        let start = ACTIVE_TXNS.with(|m| m.borrow().get(&self.id).map(|s| s.cursor_reads.mark().0));
+        let result = f();
+        if let Some(start) = start
+            && result.is_err()
+        {
+            ACTIVE_TXNS.with(|m| {
+                if let Some(slot) = m.borrow().get(&self.id) {
+                    slot.cursor_reads.reads.borrow_mut().truncate(start);
+                }
+            });
+        }
+        result
+    }
+
+    /// Check after binding input conversion, which can re-enter the database.
+    #[doc(hidden)]
+    pub fn check_cursor_read(&self, name: &str, id: u64) -> Result<()> {
+        if ACTIVE_TXNS.with(|m| m.borrow().get(&self.id).is_some_and(|s| s.cursor_reads.valid(name, id))) {
+            Ok(())
+        } else {
+            Err(ElmdbError::new(ErrorCode::InvalidArgument, "stale cursor or inactive savepoint"))
+        }
+    }
+
+    pub(super) fn cursor_receipt(&self, value: StoredCursorValue) -> CursorReceipt {
+        CursorReceipt { pending: self.pending_cursor_receipt(value.rev), value }
+    }
+
     /// Reads bounded entity deltas from `TREE_FEED` (`api-decisions.md` §14).
     ///
     /// Inside an active unit, strictly bounds the scan at `<= BE(read_seq)` and never calls
@@ -26,25 +148,58 @@ impl Database {
         })
     }
 
+    /// Returns a binding-local receipt for a revision staged in this unit.
+    /// Committed revisions keep their ordinary persisted representation.
+    #[doc(hidden)]
+    pub fn pending_cursor_receipt(&self, revision: u64) -> Option<u64> {
+        ACTIVE_TXNS.with(|m| {
+            let active = m.borrow();
+            let receipts = &active.get(&self.id)?.cursor_receipts;
+            let index = receipts.binary_search_by_key(&revision, |&(rev, _)| rev).ok()?;
+            Some(receipts[index].1)
+        })
+    }
+
+    /// Rejects provisional receipts outside their issuing transaction.
+    #[doc(hidden)]
+    pub fn resolve_pending_cursor_receipt(&self, token: u64) -> Result<u64> {
+        ACTIVE_TXNS
+            .with(|m| {
+                let active = m.borrow();
+                let receipts = &active.get(&self.id)?.cursor_receipts;
+                let index = receipts.binary_search_by_key(&token, |&(_, receipt)| receipt).ok()?;
+                Some(receipts[index].0)
+            })
+            .ok_or_else(|| ElmdbError::new(ErrorCode::CursorMoved, "pending cursor receipt belongs to another unit"))
+    }
+
     /// Reads projection cursor `name` (RYOW inside an active unit, snapshot read outside).
-    pub fn read_cursor(&self, name: &str) -> Result<Option<StoredCursorValue>> {
+    pub fn read_cursor(&self, name: &str) -> Result<Option<CursorReceipt>> {
         let _eng = self.enter_op()?;
         if self.has_active_txn() {
             return self.with_active_ctx(|ctx| {
-                ctx.txn().read_cursor_in_tx(name).map_err(|e| ElmdbError::from(StorageError::from(e)))
+                ctx.txn()
+                    .read_cursor_in_tx(name)
+                    .map(|c| c.map(|v| self.cursor_receipt(v)))
+                    .map_err(|e| ElmdbError::from(StorageError::from(e)))
             });
         }
         self.forbid_same_path_other_handle_read("cursor")?;
-        retry_on_snapshot_expired(|| self.store.read_cursor(name).map_err(|e| ElmdbError::from(StorageError::from(e))))
+        retry_on_snapshot_expired(|| {
+            self.store
+                .read_cursor(name)
+                .map(|c| c.map(|v| CursorReceipt::from_raw(v, None)))
+                .map_err(|e| ElmdbError::from(StorageError::from(e)))
+        })
     }
 
     /// Advances (or creates) projection cursor `name` inside an active unit with `(native_pin, rev)` CAS.
     pub fn advance_cursor(
         &self,
         name: &str,
-        expected: Option<&StoredCursorValue>,
+        expected: Option<&CursorReceipt>,
         spec: &CursorAdvanceSpec,
-    ) -> Result<StoredCursorValue> {
+    ) -> Result<CursorReceipt> {
         let _eng = self.enter_op()?;
         self.forbid_inside_read_scope("advanceCursor")?;
         self.require_writable()?;
@@ -54,21 +209,29 @@ impl Database {
                 "advanceCursor() must be called inside an active transact() unit",
             ));
         }
+        if let Some(receipt) = expected
+            && receipt.pending != self.pending_cursor_receipt(receipt.rev)
+        {
+            return Err(ElmdbError::new(ErrorCode::CursorMoved, "cursor belongs to a different transaction"));
+        }
         let stored = self.with_active_ctx_mut(|ctx| {
             ctx.ensure_write_ready()?;
             let stored = ctx
                 .txn_mut_clean()
-                .advance_cursor_in_tx(name, expected, spec)
+                .advance_cursor_in_tx(name, expected.map(|c| &c.value), spec)
                 .map_err(|e| ElmdbError::from(StorageError::from(e)))?;
             ctx.mark_dirty();
             Ok(stored)
         })?;
+        let token = NEXT_CURSOR_RECEIPT.fetch_add(1, Ordering::Relaxed);
         ACTIVE_TXNS.with(|m| {
-            if let Some(slot) = m.borrow_mut().get_mut(&self.id) {
-                slot.cursors_touched = true;
-            }
+            let mut active = m.borrow_mut();
+            let slot = active.get_mut(&self.id).expect("active advance");
+            slot.cursors_touched = true;
+            slot.cursor_receipts.push((stored.rev, token));
+            slot.cursor_reads.invalidate(name);
         });
-        Ok(stored)
+        Ok(CursorReceipt::from_raw(stored, Some(token)))
     }
 
     /// Resets (removes) projection cursor `name` (participating in savepoints inside an active unit,
@@ -89,13 +252,12 @@ impl Database {
                 }
                 Ok(existed)
             })?;
-            if existed {
-                ACTIVE_TXNS.with(|m| {
-                    if let Some(slot) = m.borrow_mut().get_mut(&self.id) {
-                        slot.cursors_touched = true;
-                    }
-                });
-            }
+            ACTIVE_TXNS.with(|m| {
+                let mut active = m.borrow_mut();
+                let slot = active.get_mut(&self.id).expect("active reset");
+                slot.cursors_touched |= existed;
+                slot.cursor_reads.invalidate(name);
+            });
             return Ok(existed);
         }
         self.store.reset_cursor_standalone(name).map_err(|e| ElmdbError::from(StorageError::from(e)))
@@ -294,7 +456,7 @@ impl Database {
                         &plan,
                         out.result,
                         explain,
-                        out.next_cursor.as_ref(),
+                        crate::protocol::budgeted_cursor(out.next_cursor.as_ref(), out.remaining_heap_bytes)?,
                         |ek| Ok(prefetched.resolve(ek)),
                     )?;
                     let h = ans.watch_hash_128();
@@ -369,7 +531,7 @@ impl Database {
                         &plan,
                         out.result,
                         explain,
-                        out.next_cursor.as_ref(),
+                        crate::protocol::budgeted_cursor(out.next_cursor.as_ref(), out.remaining_heap_bytes)?,
                         |ek| Ok(prefetched.resolve(ek)),
                     )?;
                     let h = ans.watch_hash_128();

@@ -422,3 +422,69 @@ fn m6_cursor_rev_hwm_does_not_force_full_cross_handle_watch_rebuild_and_low1_hoo
     assert!(saw_pending_in_host_hook.load(std::sync::atomic::Ordering::SeqCst));
     writer_arc.close().unwrap();
 }
+
+#[test]
+fn pending_cursor_receipt_cannot_be_replayed_on_another_handle() {
+    let dir = tempdir().unwrap();
+    let a = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    a.set_schema(&item_schema()).unwrap();
+    let b = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    let spec = elmdb::CursorAdvanceSpec {
+        position: elmdb::CursorPositionTarget::ThisCommit,
+        pass: elmdb::CursorPassTarget::None,
+        version: 1,
+    };
+    let mut aborted = None;
+    let outcome: Result<(), Error> = a.transact_scoped(TransactOptions::default(), || {
+        let stored = a.advance_cursor("p", None, &spec)?;
+        aborted = Some((stored.clone(), a.pending_cursor_receipt(stored.rev).unwrap()));
+        Err(Error::new(ErrorCode::Cancelled, "abort"))
+    });
+    assert_eq!(outcome.unwrap_err().code, ErrorCode::Cancelled);
+    let (aborted, expired) = aborted.unwrap();
+    let (pending, token) = b
+        .transact_scoped(TransactOptions::default(), || {
+            let pending = b.advance_cursor("p", None, &spec)?;
+            assert_eq!(pending.native_pin, aborted.native_pin);
+            assert_eq!(pending.rev, aborted.rev);
+            assert_eq!(b.advance_cursor("p", Some(&aborted), &spec).unwrap_err().code, ErrorCode::CursorMoved);
+            let token = b.pending_cursor_receipt(pending.rev).unwrap();
+            assert_ne!(expired, token);
+            assert_eq!(b.resolve_pending_cursor_receipt(expired).unwrap_err().code, ErrorCode::CursorMoved);
+            assert_eq!(b.resolve_pending_cursor_receipt(token)?, pending.rev);
+
+            let mut child = None;
+            let rollback: Result<(), Error> = b.transact_scoped(TransactOptions::default(), || {
+                let inner = b.advance_cursor("p", Some(&pending), &spec)?;
+                let receipt = b.pending_cursor_receipt(inner.rev).unwrap();
+                assert_eq!(b.resolve_pending_cursor_receipt(receipt)?, inner.rev);
+                child = Some(receipt);
+                Err(Error::new(ErrorCode::Cancelled, "rollback child"))
+            });
+            assert_eq!(rollback.unwrap_err().code, ErrorCode::Cancelled);
+            assert_eq!(b.read_cursor("p")?.as_ref(), Some(&pending));
+            assert_eq!(b.resolve_pending_cursor_receipt(token)?, pending.rev);
+            let retry = b.advance_cursor("p", Some(&pending), &spec)?;
+            let current = b.pending_cursor_receipt(retry.rev).unwrap();
+            assert_ne!(current, child.unwrap());
+            assert_eq!(b.resolve_pending_cursor_receipt(child.unwrap()).unwrap_err().code, ErrorCode::CursorMoved);
+            assert_eq!(b.resolve_pending_cursor_receipt(current)?, retry.rev);
+            Ok((retry, current))
+        })
+        .unwrap();
+    let committed = a.read_cursor("p").unwrap().unwrap();
+    assert_eq!(*committed, *pending);
+    assert_eq!(committed.pending_id(), None);
+    for stale in [&aborted, &pending] {
+        let result = a.transact_scoped(TransactOptions::default(), || a.advance_cursor("p", Some(stale), &spec));
+        assert_eq!(result.unwrap_err().code, ErrorCode::CursorMoved);
+    }
+    assert_eq!(b.pending_cursor_receipt(pending.rev), None);
+    for handle in [&a, &b] {
+        for receipt in [expired, token] {
+            assert_eq!(handle.resolve_pending_cursor_receipt(receipt).unwrap_err().code, ErrorCode::CursorMoved);
+        }
+    }
+    b.close().unwrap();
+    a.close().unwrap();
+}

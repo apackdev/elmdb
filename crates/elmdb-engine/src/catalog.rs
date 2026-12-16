@@ -709,9 +709,15 @@ pub struct CompiledSchema {
     /// Generation of the dataset in the snapshot. Never import this from serialized schema.
     #[serde(skip)]
     pub replacement_epoch: u64,
+    /// Logical pagination generation. Backups retain it across a physical fence reset.
+    #[serde(skip)]
+    pub cursor_epoch: u64,
     /// Random identity of the initialized database. A backup shares its history.
     #[serde(skip)]
     pub dataset_id: [u8; 16],
+    /// Local hook continuity is independent of portable schema metadata.
+    #[serde(skip)]
+    pub(crate) hook_catalog: Option<std::sync::Arc<elmdb_storage::hook_catalog::HookCatalog>>,
     pub epoch: u64,
     pub next_type_id: u16,
     pub next_rel_kind_id: u16,
@@ -724,22 +730,6 @@ pub struct CompiledSchema {
 }
 
 impl CompiledSchema {
-    /// Preserve subscriptions by type name when the catalog is replaced.
-    pub fn rebind_mask(&self, previous: &Self, mask: &mut crate::ids::TypeMask) {
-        if mask.is_all() {
-            return;
-        }
-        let mut rebound = crate::ids::TypeMask::empty();
-        for ty in &previous.types {
-            if mask.contains(ty.id)
-                && let Some(next) = self.type_by_name(&ty.name)
-            {
-                rebound.insert(next.id);
-            }
-        }
-        *mask = rebound;
-    }
-
     pub fn empty() -> Self {
         Self::from_parts(0, 1, 1, 1, Vec::new(), Vec::new(), Vec::new())
     }
@@ -762,7 +752,9 @@ impl CompiledSchema {
             relations,
             indexes,
             replacement_epoch: 0,
+            cursor_epoch: 0,
             dataset_id: [0; 16],
+            hook_catalog: None,
             lookup: CompiledSchemaCache::default(),
         }
     }
@@ -1383,7 +1375,9 @@ impl CompiledSchema {
         let mut next =
             CompiledSchema::from_parts(epoch, next_type_id, next_rel_kind_id, next_index_id, types, relations, indexes);
         next.replacement_epoch = prev.map_or(0, |p| p.replacement_epoch);
+        next.cursor_epoch = prev.map_or(0, |p| p.cursor_epoch);
         next.dataset_id = prev.map_or([0; 16], |p| p.dataset_id);
+        next.hook_catalog = prev.and_then(|p| p.hook_catalog.clone());
         Ok((next, diff))
     }
 

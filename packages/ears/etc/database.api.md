@@ -284,7 +284,7 @@ export interface EarsDatabase {
     // (undocumented)
     adoptReplacement(epoch: number): boolean;
     // (undocumented)
-    advanceCursorRaw(name: string, expectedNativePin: number | undefined | null, expectedRev: number | undefined | null, spec: CursorAdvanceInput): RawStoredCursor;
+    advanceCursorRaw(name: string, expectedNativePin: number | undefined | null, expectedRev: number | undefined | null, spec: CursorAdvanceInput, readReceipt?: number | undefined | null): RawStoredCursor;
     // (undocumented)
     backup(targetDir: string, overwriteBackup?: boolean | undefined | null): void;
     // (undocumented)
@@ -307,6 +307,7 @@ export interface EarsDatabase {
     clear(): void;
     // (undocumented)
     close(): void;
+    cursorReadReceipt?(name: string): number | null;
     // (undocumented)
     declareSchema(partial: Schema): SchemaChange;
     // (undocumented)
@@ -928,7 +929,6 @@ export interface RawStoredCursor {
     pass?: number;
     // (undocumented)
     position: ChangedPosition;
-    // (undocumented)
     rev: number;
     // (undocumented)
     version: number;

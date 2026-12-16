@@ -112,6 +112,12 @@ fn stage1a_txn_ctx_abort_savepoint_breaks_on_underlying_error() {
         ) -> std::result::Result<R, E> {
             self.inner.with_read(f)
         }
+        fn staging_lease(&self) -> std::result::Result<impl Sized + '_, StorageError> {
+            self.inner.staging_lease()
+        }
+        fn try_staging_reclaim(&self) -> std::result::Result<Option<impl Sized + '_>, StorageError> {
+            self.inner.try_staging_reclaim()
+        }
         fn begin_write(&self) -> std::result::Result<Self::RwTxn, StorageError> {
             Ok(WrapRw {
                 inner: self.inner.begin_write()?,

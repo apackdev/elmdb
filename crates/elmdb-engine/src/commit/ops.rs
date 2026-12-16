@@ -660,8 +660,8 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
 
     /// Decodes a row for `Patch` / `Unset` while skipping `dbs.blobs` fetches for untouched,
     /// unindexed, non-`Ref` spilled blobs strictly exceeding `INLINE_BLOB_THRESHOLD` (4 KiB)
-    /// when there are no Rust hooks. Preserve all fields changed earlier in this unit
-    /// so that folding deltas never loses part of a previously modified row.
+    /// when there are no Rust hooks. DeltaBatch carries earlier changes forward
+    /// without fetching the same untouched payload on every patch.
     pub(super) fn decode_row_for_partial_write(
         &self,
         key: EntityKey,
@@ -678,11 +678,6 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
         }
 
         let mut unskippable = FieldMask::empty();
-        for deltas in [&self.pending_deltas, &self.total_deltas] {
-            if let Some(previous) = deltas.entities.get(&key) {
-                unskippable.union_with(&previous.changed_fields);
-            }
-        }
         for &fname in touched_names {
             for f in tdef.fields() {
                 if f.name == fname {

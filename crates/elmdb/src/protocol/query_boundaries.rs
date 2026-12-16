@@ -80,6 +80,37 @@ fn keyset_pages_preserve_the_exact_multiset_for_every_order() {
 }
 
 #[test]
+fn external_id_pages_apply_visibility_before_offset_and_limit() {
+    with_db(|db| {
+        db.execute_batch(&[WireOp::Trash { target: crate::EntityTarget::ExternalId("b".into()) }]).unwrap();
+        for (source, expected) in [
+            (json!({"kind":"type","typeName":"Doc"}), vec!["a", "c"]),
+            (json!({"kind":"types","typeNames":["Doc","Doc","Other"]}), vec!["a", "c", "d"]),
+            (json!({"kind":"types","typeNames":[]}), vec![]),
+            (json!({"kind":"allEntities"}), vec!["a", "c", "d"]),
+            (json!({"kind":"allEntities","includeTrashed":true}), vec!["a", "b", "c", "d"]),
+        ] {
+            for dir in ["asc", "desc"] {
+                let mut ordered = expected.clone();
+                if dir == "desc" {
+                    ordered.reverse();
+                }
+                for offset in 0..=ordered.len() {
+                    let step = json!({"kind":"orderSlice","by":"externalId","dir":dir,"offset":offset,"limit":1});
+                    let spec: QuerySpec = serde_json::from_value(json!({
+                        "source":source, "steps":[step], "terminal":{"kind":"ids"}
+                    }))
+                    .unwrap();
+                    let ans = db.execute_query_spec(&spec, ExecBudgets::default()).unwrap();
+                    let QueryAnswerBody::Ids { ids } = ans.body else { panic!() };
+                    assert_eq!(ids, &ordered[offset..(offset + 1).min(ordered.len())], "{source} {dir} {offset}");
+                }
+            }
+        }
+    });
+}
+
+#[test]
 fn missing_seeds_neither_bypass_weight_checks_nor_trigger_global_rank() {
     with_db(|db| {
         for weight in [1.0, 0.0, -1.0, f64::INFINITY, f64::NAN] {

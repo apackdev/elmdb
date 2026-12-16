@@ -688,6 +688,64 @@ fn value_index_chunk_cursor_keyset_seek_inline_and_bucketed_asc_desc() {
 }
 
 #[test]
+fn ranked_offset_uses_logical_cut_order_and_charges_one_group_on_cache_hits() {
+    use elmdb_engine::{RowHeader, TypeId};
+    use elmdb_sim::{SimKvConfig, SimKvStore};
+    use elmdb_storage::{DbFlags, KvStore, KvWrite};
+
+    let store = SimKvStore::new(SimKvConfig::default());
+    let mut txn = store.begin_write().unwrap();
+    let dbs = SystemDbs::open_or_create(&mut txn).unwrap();
+    let db = txn.open_subdb("ranked", DbFlags::DEFAULT).unwrap();
+    txn.put(db, &[0], b"before range").unwrap();
+    let field = FieldId(1);
+    let prefix = "m".repeat(MAX_VALUE_PART_BYTES);
+    for (key, suffix) in [(1, "c"), (2, "a"), (3, "b")] {
+        let key = EntityKey(key);
+        let val = CanonicalValue::String(format!("{prefix}{suffix}"));
+        let payload = encode_compound_values(&[&val]).payload;
+        let row = PackedRow {
+            header: RowHeader::new(TypeId(1), 1, suffix.into(), 1, 1, 1, 0),
+            fields: [(field, val)].into(),
+            extra: Default::default(),
+        };
+        txn.put(dbs.entities, &key.to_ne_bytes(), &elmdb_engine::row::encode_row(&row).unwrap().row_bytes).unwrap();
+        insert_posting(&mut txn, db, &payload, key, suffix.as_bytes(), false, "ranked").unwrap();
+    }
+    txn.commit().unwrap();
+    let ro = store.begin_read().unwrap();
+    let cache = CutCache::default();
+    for (reverse, expected) in [(false, [EntityKey(3), EntityKey(1)]), (true, [EntityKey(3), EntityKey(2)])] {
+        let collect = |cache: Option<&CutCache>, max| -> Result<usize> {
+            let mut cur = ValueIndexChunkCursor::with_order(
+                RANGE_MAIN.0.to_vec(),
+                RANGE_MAIN.1.to_vec(),
+                reverse,
+                dbs,
+                vec![field],
+                None,
+            );
+            cur.skip_offset(&ro, db, 1)?;
+            let mut rows = Vec::new();
+            let mut used = 37;
+            let scan = crate::CutScan { cache, budget: crate::ScanBudget::new(&mut used, max, None) };
+            let n = cur.visit_budgeted(&ro, db, 4, scan, |key, _, _, _| {
+                rows.push(key);
+                Ok(())
+            })?;
+            assert_eq!(n, expected.len());
+            assert_eq!(rows, expected);
+            Ok(used)
+        };
+        assert_eq!(collect(None, usize::MAX).unwrap(), 37);
+        let peak = collect(Some(&cache), usize::MAX).unwrap();
+        assert!(peak > 37 + prefix.len() * 3);
+        assert_eq!(collect(Some(&cache), peak).unwrap(), peak);
+        assert_eq!(collect(Some(&cache), peak - 1).unwrap_err().code, ErrorCode::ResourceLimit);
+    }
+}
+
+#[test]
 fn single_partition_total_order_isomorphism_and_cut_null_invariants() {
     let samples: Vec<CanonicalValue> = vec![
         CanonicalValue::Null,

@@ -8,6 +8,7 @@
 pub mod clock;
 pub mod error;
 pub mod failpoints;
+pub mod hook_catalog;
 pub mod kv;
 pub mod locks;
 pub mod vfs;

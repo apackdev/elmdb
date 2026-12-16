@@ -1435,12 +1435,19 @@ pub(crate) fn canonical_answer_to_js_code(env: &Env, ans: &CanonicalQueryAnswer)
 pub(crate) fn stored_cursor_to_raw(
     raw_env: napi::sys::napi_env,
     cur: &StoredCursorValue,
+    pending_receipt: Option<u64>,
 ) -> Result<napi::sys::napi_value, Code> {
     let pos_seq_u = seq_to_js_safe(cur.position.sequence).map_err(|e| to_js(elmdb::hardwood_error_to_elmdb(e)))?;
     let pos_seq = js_safe_seq_f64(pos_seq_u).map_err(to_js)?;
     let pin_u = seq_to_js_safe(cur.native_pin).map_err(|e| to_js(elmdb::hardwood_error_to_elmdb(e)))?;
     let pin = js_safe_seq_f64(pin_u).map_err(to_js)?;
-    let rev = js_safe_seq_f64(cur.rev).map_err(to_js)?;
+    // Keep the JS-safe integer namespaces disjoint. Negative receipts are
+    // valid only while the issuing native unit is active.
+    let rev = if let Some(token) = pending_receipt {
+        -js_safe_seq_f64(token).map_err(to_js)?
+    } else {
+        js_safe_seq_f64(cur.rev).map_err(to_js)?
+    };
     let pass_f = match cur.pass {
         Some(p) => {
             let p_u = seq_to_js_safe(p).map_err(|e| to_js(elmdb::hardwood_error_to_elmdb(e)))?;

@@ -157,6 +157,7 @@ pub enum GraphAnalyzeSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OrderSpec {
     EntityKey(OrderDir),
+    ExternalId(OrderDir),
     Score(OrderDir),
     Field { field: FieldId, dir: OrderDir, locale: Option<String> },
 }

@@ -74,6 +74,20 @@ impl std::fmt::Debug for HardwoodKvStore {
 }
 
 impl HardwoodKvStore {
+    /// One stable inode per directory. Never unlink it while handles may
+    /// coexist. The OS releases the lock even if a builder crashes.
+    fn staging_lock_file(&self) -> Result<std::fs::File, StorageError> {
+        if self.actor.read_only {
+            return Err(StorageError::ReadOnly);
+        }
+        Ok(std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.dir().join("elmdb-staging.lock"))?)
+    }
+
     /// Opens (or creates, when `!read_only`) a `hardwood` database at `dir`.
     pub fn open(dir: impl AsRef<Path>, read_only: bool) -> Result<Self, StorageError> {
         Self::open_with_feed_cap(dir, read_only, None)
@@ -944,6 +958,21 @@ impl KvStore for HardwoodKvStore {
         F: for<'a> FnOnce(&Self::DirectRoTxn<'a>) -> Result<R, E>,
     {
         self.with_read_inner(true, f)
+    }
+
+    fn staging_lease(&self) -> Result<impl Sized + '_, StorageError> {
+        let file = self.staging_lock_file()?;
+        file.lock_shared()?;
+        Ok(file)
+    }
+
+    fn try_staging_reclaim(&self) -> Result<Option<impl Sized + '_>, StorageError> {
+        let file = self.staging_lock_file()?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(err)) => Err(err.into()),
+        }
     }
 
     fn begin_write(&self) -> Result<Self::RwTxn, StorageError> {

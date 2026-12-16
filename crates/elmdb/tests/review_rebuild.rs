@@ -7,7 +7,7 @@ use elmdb::{
 use elmdb_engine::Engine;
 use elmdb_hardwood::HardwoodKvStore as Hw;
 use elmdb_projections::ProjectionRegistry;
-use elmdb_storage::{KvStore, LockScopeId, StorageError, SystemClock};
+use elmdb_storage::{DbFlags, KvRead, KvStore, LockScopeId, StorageError, SystemClock};
 use serde_json::json;
 use std::sync::{
     Arc, Mutex,
@@ -41,6 +41,12 @@ impl KvStore for Paused {
         f: F,
     ) -> Result<R, E> {
         self.inner.with_read_kept(f)
+    }
+    fn staging_lease(&self) -> Result<impl Sized + '_, StorageError> {
+        self.inner.staging_lease()
+    }
+    fn try_staging_reclaim(&self) -> Result<Option<impl Sized + '_>, StorageError> {
+        self.inner.try_staging_reclaim()
     }
     fn begin_write(&self) -> Result<Self::RwTxn, StorageError> {
         if self.next.fetch_add(1, Ordering::SeqCst) == self.pause_on {
@@ -111,10 +117,55 @@ fn concurrent_rebuild_must_never_publish_an_incomplete_index() {
         let id = eng.schema().indexes[0].id;
         let run = move || {
             eng.store().next.store(1, Ordering::SeqCst);
-            reg.rebuild(&eng, Some(id))
+            reg.rebuild(&eng, Some(id)).map(|_| eng.store().next.load(Ordering::SeqCst) - 1)
         };
         (run, wait, go)
     };
+    // A writable open between chunks must not discard a live builder's work.
+    let (run, wait, go) = builder(3);
+    let active = std::thread::spawn(run);
+    wait.recv_timeout(Duration::from_secs(30)).unwrap();
+    let other = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    assert!(other.check(None).unwrap().clean);
+    drop(other);
+    go.send(()).unwrap();
+    assert_eq!(active.join().unwrap().unwrap(), 4, "an idle opener restarted the rebuild");
+
+    // Replacing during the next rebuild fences the builder. The old lease must
+    // never cause its half-built tree to survive in the restore or another copy.
+    let (run, wait, go) = builder(4);
+    let active = std::thread::spawn(run);
+    wait.recv_timeout(Duration::from_secs(30)).unwrap();
+    let copies = tempfile::tempdir().unwrap();
+    let backup = copies.path().join("copy");
+    let again = copies.path().join("again");
+    let staging = |path: &std::path::Path| {
+        let store = Hw::open(path, true).unwrap();
+        let ro = store.begin_read().unwrap();
+        let meta = ro.open_subdb_existing("meta", DbFlags::DEFAULT).unwrap().unwrap();
+        ro.get(meta, b"staging_trees").unwrap().map(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).unwrap())
+    };
+    let staged = staging(dir.path()).unwrap();
+    assert_eq!(staged.len(), 1);
+    // Also import an unfiltered source directly. Inspect it without opening
+    // a writable Engine, which would otherwise reclaim abandoned staging.
+    let imported = copies.path().join("imported");
+    Hw::open(&imported, false).unwrap().replace_with_dir(dir.path()).unwrap();
+    db.backup_into(&backup, elmdb::BackupInto::New).unwrap();
+    db.replace_with(&backup).unwrap();
+    go.send(()).unwrap();
+    assert_eq!(active.join().unwrap().unwrap_err().code, elmdb::ErrorCode::DataReplaced);
+    db.backup_into(&again, elmdb::BackupInto::New).unwrap();
+    for path in [imported.as_path(), backup.as_path(), dir.path(), again.as_path()] {
+        assert!(staging(path).is_none());
+        let store = Hw::open(path, true).unwrap();
+        let ro = store.begin_read().unwrap();
+        for name in &staged {
+            assert!(ro.open_subdb_existing(name, DbFlags::DEFAULT).unwrap().is_none());
+        }
+    }
+    assert_eq!(count(), 513);
+
     // Both handles are open before either starts. Each rebuild has
     // an initialization write, two 256-row writes and a final one-row write.
     let (run_a, wait_a, go_a) = builder(4);

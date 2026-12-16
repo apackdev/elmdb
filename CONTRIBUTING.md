@@ -11,6 +11,7 @@ I have read the CLA Document and I hereby sign the CLA
 
 The pull request's `CLAAssistant` check then passes, for this pull request and every later one. Your signature is
 recorded with your GitHub account in `signatures/version1/cla.json` on the repository's `cla-signatures` branch.
+If you have already signed and the check failed, post a new comment containing only `recheck`.
 
 The agreement grants licenses and transfers nothing: you keep the copyright in what you contribute. It gives the
 maintainer the right to license your contribution under other terms as well, and promises that it stays available

@@ -593,8 +593,15 @@ that is ready therefore merges only after the full tier passed on its head.
 request's commits has signed elmdb's Contributor License Agreement (`CLA.md`), is covered by a corporate one
 (`CLA-CORPORATE.md`, whose accounts `.github/cla-corporate.json` on `main` lists), or is the maintainer or a bot, and fails
 until each other author posts the agreement's sentence in the pull request. It records a signature in
-`signatures/version1/cla.json` on the `cla-signatures` branch, which it makes from `main` the first time. It runs on
-`pull_request_target`, in the base repository, and checks out nothing of the pull request.
+`signatures/version1/cla.json` on the existing `cla-signatures` branch. The read-only `pull_request` job checks the
+author of every commit on the event's head, including on forks and drafts. A maintainer can add a label to start
+this check on an existing pull request.
+
+`.github/workflows/cla-signatures.yml` uses only the default branch. After a failed check it asks unsigned authors
+to sign. A new comment containing the exact agreement sentence records the commenting author's GitHub ID. That
+comment or a separate `recheck` comment retries the failed CLA check on the same head. The read-only job computes
+the result again. To check a revision locally, run `python3 -B scripts/cla.py PR_NUMBER HEAD_SHA` with GitHub CLI
+access. Run `python3 -B scripts/test-cla.py` for the offline cases.
 
 Changing a pull request's base starts no workflow. Its checks stay the ones its head earned against the old base, the
 mutants of the old diff among them, so after a base change a push comes before the merge.

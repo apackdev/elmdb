@@ -168,7 +168,7 @@ Each item below records the `hardwood` session's decision in [spankyed/hardwood#
 - **Step 5 / pre-cutover performance items:**
   - `#303` (cost-based filter-vs-order pushdown for `openLowestTen`): extends #316 with snapshot counts and bounded fallback under skew (§2.5).
   - `#306` (Push PageRank drain) builds on the indexed heap in `#312`. New and rebuilt indexes stop on a global normalized L1 error budget. Quantized `TAG_ORDER` keys remain outstanding.
-  - `#313` gives new and rebuilt indexes 41-byte v1 metadata. The 11-byte dirty key sorts by decreasing residual magnitude (32 buckets per octave), then by entity key. Partial drains start with the largest bucket. Older 24- and 40-byte indexes keep their original keys and metadata until rebuilt.
+  - `#313` prioritizes large residuals during partial PageRank drains. Bucketed dirty keys sort by decreasing magnitude (32 buckets per octave), then by entity key. See [rank formats and rollback](#51-pagerank-convergence-and-compatibility).
 
 ### 5.1 PageRank convergence and compatibility
 
@@ -178,6 +178,14 @@ The queue holds nodes above a local threshold of `1e-7`. This is below `toleranc
 
 An eager rebuild performs at most `min(500 × node_count, 1,000,000)` pushes. It sums a single outgoing self-loop as a geometric series and checks the same fixed-point budget before stopping early. `Ready` means the index is queryable. A rebuild that reaches the cap can still have pending residuals. Background maintenance resumes from the stored queue, and `flush()` drives it to convergence.
 
-The 24-byte `TAG_META` prefix still holds damping, local threshold and node count. New and rebuilt indexes append a signed 128-bit little-endian fixed-point balance with 48 fractional bits. Each node contributes its absolute residual rounded up minus its share of the allowed budget rounded down. Changes to nodes and the balance commit together. Integer differences prevent drift across drains and updates. The index checker independently recomputes the balance. Node, order and dirty keys are unchanged.
+The 24-byte `TAG_META` prefix holds damping, local threshold and node count. Indexes with a global budget append a signed 128-bit little-endian fixed-point balance with 48 fractional bits. Each node contributes its absolute residual rounded up minus its share of the allowed budget rounded down. Changes to nodes and the balance commit together. Integer differences prevent drift across drains and updates. The index checker independently recomputes the balance.
 
-Existing 24-byte indexes continue to drain at their stored per-node threshold. Rebuilding a rank index opts it into the new format. Older builds cannot decode 40-byte rank metadata. Keep a pre-upgrade backup if a downgrade is required.
+Reads, updates and drains preserve the stored layout. A rebuild replaces the whole index. All three layouts store 24-byte nodes and 17-byte order keys with the exact score and entity key.
+
+| Rank metadata | Dirty key (including tag) | When written | Reader compatibility |
+| --- | --- | --- | --- |
+| 24 bytes, per-node threshold | 9 bytes, entity key | Existing threshold indexes | All three readers |
+| 40 bytes, global budget | 9 bytes, entity key | Existing unversioned budget indexes | Requires a reader with global budget support |
+| 41 bytes, global budget and v1 tag | 11 bytes, inverted residual bucket then entity key | New or rebuilt indexes | Requires v1 for metadata and queue access |
+
+A reader that only understands 24- and 40-byte metadata can still scan v1 order keys directly, but fails when decoding v1 metadata. A successful ranking query alone cannot establish downgrade compatibility. Keep a backup from before creating or rebuilding a rank index if rollback is required.

@@ -26,11 +26,16 @@ pub fn rank_health_in_txn<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<RankHea
         }
         let ek = DirtyKey::parse(budget.layout, &k)?;
         if let Some(node) = load_node(txn, db, ek)?
-            && DirtyKey::queued(budget.layout, ek, node.r, meta.epsilon).as_ref().map(DirtyKey::bytes)
-                == Some(k.as_ref())
+            && let Some(expected) = DirtyKey::queued(budget.layout, ek, node.r, meta.epsilon)
         {
-            dirty_count += 1;
-            residual_l1 += node.r.abs();
+            if expected.bytes() == k.as_ref() {
+                dirty_count += 1;
+                residual_l1 += node.r.abs();
+            } else if txn.get(db, expected.bytes())?.is_none() {
+                // A stale duplicate is harmless here. A lone misplaced
+                // entry would hide pending work from health reports.
+                return Err(ElmdbError::new(ErrorCode::Corrupted, format!("wrong TAG_DIRTY bucket for {ek:?}")));
+            }
         }
         step = cur.next()?;
     }

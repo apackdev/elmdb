@@ -436,7 +436,7 @@ impl<'a> RankWorkingSet<'a> {
         idx
     }
 
-    /// Heapify a bounded slice and resume at the first unseeded key.
+    /// Bound node loads and stale repairs by `limit`, resuming at the first unseeded key.
     /// Keeping that exact key handles both layouts, including u64::MAX at a
     /// bucket boundary. At EOF even an exact fill is a complete frontier.
     pub(super) fn seed_from_dirty<'txn, R: KvRead>(
@@ -460,10 +460,9 @@ impl<'a> RankWorkingSet<'a> {
                 next_dirty = Some(k);
                 break;
             }
-            seeded_count += 1;
             let ek = DirtyKey::parse(self.budget.layout, &k)?;
-            let idx = if let Some(&idx) = self.key_to_idx.get(&ek) {
-                // A neighbor may have been changed since the last refill.
+            let cached = self.key_to_idx.get(&ek).copied();
+            let idx = if let Some(idx) = cached {
                 idx
             } else if let Some(node) = load_node(txn, db, ek)? {
                 let idx = self.push_node(ek, node);
@@ -473,6 +472,7 @@ impl<'a> RankWorkingSet<'a> {
                 }
                 idx
             } else {
+                seeded_count += 1;
                 stale_dirty.push(k.into_owned());
                 step = cur.next()?;
                 continue;
@@ -481,9 +481,15 @@ impl<'a> RankWorkingSet<'a> {
             // Compare with the on-disk residual, even if a previous push
             // canceled it. The same node can become dirty again before writeback.
             let original = DirtyKey::queued(self.budget.layout, ek, wn.orig_r, self.eps);
-            if original.as_ref().map(DirtyKey::bytes) != Some(k.as_ref()) {
+            let stale = original.as_ref().map(DirtyKey::bytes) != Some(k.as_ref());
+            if stale {
                 stale_dirty.push(k.into_owned());
                 wn.repair_dirty = true;
+            }
+            // The heap already tracks cached nodes. Skip canceled neighbors
+            // in this cursor pass while still charging every stale repair.
+            if cached.is_none() || stale {
+                seeded_count += 1;
             }
             step = cur.next()?;
         }
@@ -609,7 +615,7 @@ pub fn drain_pushes_in_txn<W: KvMut>(
     let alpha = meta.damping;
     let eps = meta.epsilon;
     // Read-through / write-back working set with a 4-ary indexed Gauss-Southwell heap seeded lazily
-    // from `TAG_DIRTY` in bounded `O(max_pushes)` slices.
+    // from `TAG_DIRTY` with at most the remaining push count in new loads per refill.
     let mut ws = RankWorkingSet::new(eps, budget, relations, weighted);
     let mut next_dirty = Some(std::borrow::Cow::Borrowed(&[TAG_DIRTY][..]));
     let mut stale_dirty = Vec::new();

@@ -1028,9 +1028,6 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     if (fields === undefined) return { terminal };
     // Leave names in the wire spec for validation against the same snapshot,
     // including when a schema change recompiles a running watch.
-    if (!Array.isArray(fields) || fields.length > MAX_INPUT_ARRAY_LEN) {
-      throw new EarsError('INVALID_ARGUMENT', 'Invalid projection field list');
-    }
     const project = new Set(fields);
     for (const name of Object.keys(previewFields ?? {})) project.add(name);
     return { terminal: { kind: 'rowsForLocalFilter', fields, ...(previewFields && { previewFields }) }, project };
@@ -1449,7 +1446,14 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     if (effectiveTerminal?.kind !== 'rows') {
       throw new EarsError('INVALID_ARGUMENT', 'filterLocal() requires a rows terminal for explain()');
     }
-    const { terminal: full, project } = this.#prepareRows(effectiveTerminal);
+    // Explicit terminals belong to the caller. Snapshot before observer.start
+    // can change the fields that native validation and local projection share.
+    const { fields, previewFields } = effectiveTerminal;
+    const { terminal: full, project } = this.#prepareRows({
+      kind: 'rows',
+      ...(fields !== undefined && { fields: copyBoundedArray(fields, 'explain() fields') }),
+      ...(previewFields !== undefined && { previewFields: { ...previewFields } }),
+    });
     const answer = this.#run(full, true);
     if (answer.kind !== 'rows') throw new EarsError('INTERNAL', 'Expected rows from explain()');
     return { ...answer, rows: this.#applyLocalFilters(answer.rows, project) };

@@ -725,6 +725,23 @@ it('local predicates read complete rows before projection, explanation and watch
   expect(seen).toEqual([projected, [], projected]);
 });
 
+it('snapshots an explicit local projection before a read observer can change it', () => {
+  const { database } = temps.open({ schema: querySchema });
+  const fields = ['typo'];
+  const engine = createEarsEngine({
+    database,
+    observer: {
+      start(op) {
+        if (op.kind === 'read') fields[0] = 'title';
+        return () => {};
+      },
+    },
+  });
+  const query = engine.query.of('Doc').filterLocal(() => true);
+  expect(() => query.explain({ kind: 'rows', fields })).toThrowError(expect.objectContaining({ code: 'UNKNOWN_FIELD' }));
+  expect(fields).toEqual(['title']);
+});
+
 it('projected local filters preserve field validation across empty results and schema changes', async () => {
   const { database } = temps.open({
     schema: { types: { Doc: { fields: { title: { type: 'string' }, score: { type: 'integer' } } } }, relations: {} },

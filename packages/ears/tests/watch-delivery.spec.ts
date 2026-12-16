@@ -1,5 +1,5 @@
 import { expect, test, type TestContext } from 'vitest';
-import { createEarsEngine, encodeBatch } from '../src/index.ts';
+import { createEarsEngine, encodeBatch, type WatchHandle } from '../src/index.ts';
 import { createTemporaryDatabases, openDatabase } from '../src/database/index.ts';
 import { createFakeClock } from './_support/clock.ts';
 
@@ -265,6 +265,34 @@ test('post-commit observers cannot turn successful writes into failures or mask 
   expect(clock.pendingTimers).toBe(0);
 });
 
+test('a new raw transaction in an abort observer owns its notification', t => {
+  const { a, b, db, clock } = fixture(t);
+  const writer = createEarsEngine({
+    database: db,
+    clock,
+    observer: {
+      start: op => result => {
+        if (op.kind === 'unit' && result.outcome === 'aborted') {
+          db.transact(() => b.nextCounter('post'));
+          throw new Error('observer failed');
+        }
+      },
+    },
+  });
+  const seen: number[] = [];
+  a.watch(() => a.getCounter('post'), value => seen.push(value));
+  clock.advance(0);
+  expect(() => writer.transact(() => {
+    writer.setCounter('post', 50);
+    throw new Error('original abort');
+  })).toThrow('original abort');
+  expect(a.getCounter('post')).toBe(1);
+  expect(a.watches.settled()).toBe(false);
+  clock.advance(1);
+  expect(seen).toEqual([0, 1]);
+  expect(a.watches.settled()).toBe(true);
+});
+
 test('raw and typed cursor resets dispatch only after a committed change', t => {
   const { a, b, db, clock } = fixture(t);
   const seed = () => b.transact(() => {
@@ -367,6 +395,109 @@ test('a stopped registration cannot deliver or revive itself after a callback re
     expect(watch.active).toBe(false);
     if (!close) expect(db.watchesSettled()).toBe(true);
   }
+});
+
+test('a local predicate can cancel its own query before initial or subsequent delivery', t => {
+  for (const op of ['stop', 'stopAll', 'close', 'initial-stopAll', 'initial-close']) {
+    const { a, b, errors } = fixture(t);
+    const initial = op.startsWith('initial');
+    const seen: number[] = [];
+    let watch: WatchHandle;
+    let remainingPredicates = 0;
+    watch = a.query.of('Doc')
+      .filterLocal(row => {
+        if (initial || row.fields['n'] === 1) {
+          if (op === 'stop') watch.stop();
+          else if (op.endsWith('close')) a.admin.close();
+          else a.admin.stopWatches();
+        }
+        return true;
+      })
+      .filterLocal(() => { remainingPredicates++; return true; })
+      .watch(rows => seen.push(Number(rows[0]!.fields['n'])), { minGapMs: 0, adaptiveMultiplier: 0 });
+    if (!initial) {
+      b.patch('d', { n: 1 });
+      a.watches.flushSync();
+    }
+    expect(watch.active).toBe(false);
+    expect(seen).toEqual(initial ? [] : [0]);
+    expect(remainingPredicates).toBe(seen.length);
+    expect(errors).toEqual([]);
+  }
+});
+
+test('a shared query barrier retries a failed owner and rejects if its clock is still unavailable', async t => {
+  for (const source of ['now', 'after']) {
+    const { a, b, db, clock } = fixture(t);
+    let fail = false;
+    const peer = createEarsEngine({
+      database: db,
+      clock: {
+        now() {
+          if (fail && source === 'now') throw new Error('clock unavailable');
+          return clock.now();
+        },
+        after(delay, run) {
+          if (fail && source === 'after') throw new Error('clock unavailable');
+          const id = clock.setTimeout(run, delay);
+          return () => clock.clearTimeout(id);
+        },
+      },
+    });
+    const local: number[] = [], remote: number[] = [];
+    const opts = { minGapMs: 0, adaptiveMultiplier: 0 };
+    a.query.of('Doc').watchCount(n => local.push(n), opts);
+    const watch = peer.query.of('Doc').watchCount(n => remote.push(n), opts);
+    fail = true;
+    b.create('Doc', { n: 2 }, 'second');
+    clock.advance(0);
+    expect(local).toEqual([1, 2]);
+    expect(remote).toEqual([1]);
+    expect(a.watches.settled()).toBe(false);
+    fail = false;
+    const recovered = a.watches.settledAsync();
+    clock.advance(0);
+    await recovered;
+    expect(remote).toEqual(local);
+
+    fail = true;
+    b.destroy('second');
+    await expect(a.watches.settledAsync()).rejects.toThrow('clock unavailable');
+    await expect(peer.watches.settledAsync()).rejects.toThrow('clock unavailable');
+    watch.stop();
+    clock.advance(0);
+    await a.watches.settledAsync();
+    expect(local).toEqual([1, 2, 1]);
+    expect(clock.pendingTimers).toBe(0);
+  }
+});
+
+test('foreign settlement defers inline clocks until the raw or sibling unit has unwound', async t => {
+  const { b, db } = fixture(t);
+  let calls = 0;
+  const owner = createEarsEngine({
+    database: db,
+    clock: {
+      now: Date.now,
+      after(_delay, run) {
+        if (++calls > 3) throw new Error('recursive wake');
+        run();
+        return () => {};
+      },
+    },
+  });
+  for (const writer of [b, db]) {
+    let pending: Promise<void> | undefined;
+    let events = 0;
+    writer.transact(() => {
+      pending = owner.watches.settledAsync();
+      owner.watches.onSettled(() => { events++; });
+      expect(events).toBe(0);
+    });
+    await pending;
+    expect(events).toBe(1);
+  }
+  expect(calls).toBe(0);
 });
 
 test('a clock failure preserves an earlier wake and never strands a closure barrier', async t => {

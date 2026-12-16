@@ -1814,18 +1814,27 @@ fn exit_sync_deadline_cannot_restart_a_wait_behind_the_callers_writer() {
     let dir = tempfile::tempdir().unwrap();
     let owner = HardwoodKvStore::open(dir.path(), false).unwrap();
     let peer = HardwoodKvStore::open(dir.path(), false).unwrap();
+    let stopped = HardwoodKvStore::open(dir.path(), false).unwrap();
+    stopped.close();
+    // Closing a peer can make the current tip durable. Publish another
+    // change so the next sync actually has a commit to flush.
+    let mut seed = owner.begin_write().unwrap();
+    let db = seed.open_subdb("held", DbFlags::DEFAULT).unwrap();
+    seed.put(db, b"k", b"seed").unwrap();
+    seed.commit().unwrap();
     let mut tx = owner.begin_write().unwrap();
-    let db = tx.open_subdb("held", DbFlags::DEFAULT).unwrap();
     tx.put(db, b"k", b"v").unwrap();
     // The held writer makes the sync impossible. A timeout may not retry
     // synchronously on the same thread, which must first release that writer.
     let start = Instant::now();
-    for store in [&owner, &peer] {
-        assert!(matches!(store.sync_at_exit(Duration::from_millis(30)), Err(StorageError::Closed)));
+    for (name, store) in [("owner", &owner), ("peer", &peer), ("stopped", &stopped)] {
+        let result = store.sync_at_exit(Duration::from_millis(30));
+        assert!(matches!(result, Err(StorageError::Closed)), "{name}: {result:?}");
     }
     assert!(start.elapsed() < Duration::from_secs(2));
     tx.abort();
     peer.sync_at_exit(Duration::from_secs(2)).unwrap();
+    stopped.sync_at_exit(Duration::from_secs(2)).unwrap();
     peer.close();
     owner.close();
 }

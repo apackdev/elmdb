@@ -210,10 +210,12 @@ const INITIAL_TRANSIENT_BACKOFF_MS = 50;
 const MAX_TRANSIENT_BACKOFF_MS = 30_000;
 const DEFAULT_TURN_SLICE_MS = 8;
 
+type DeliverAnswer = (answer: QueryAnswer, watch: Pick<WatchHandle, 'active'>) => void;
+
 interface WatchEntry {
   readonly id: number;
   readonly spec: QuerySpec;
-  readonly deliver: (answer: QueryAnswer) => void;
+  readonly deliver: DeliverAnswer;
   readonly onError: ((error: EarsError) => void) | undefined;
   active: boolean;
   /** Measured wall-clock duration (ms) of the previous rerun, fed into Rust's adaptive backoff. */
@@ -292,6 +294,7 @@ function hasDirectNativeWatchMethods(db: EarsDatabase): boolean {
 export class WatchGroup {
   readonly owners = new Set<WatchPump>();
   readonly waiting = new Set<WatchPump>();
+  readonly unscheduledQueries = new Set<WatchPump>();
   readonly maintenance = new Set<TimerSlot>();
   closed = false;
 
@@ -334,6 +337,7 @@ export class WatchPump implements WatchController {
   readonly #settledListeners = new Set<{ readonly run: () => void; readonly fail?: (err: EarsError) => void }>();
   #unsubscribeWake: (() => void) | undefined = undefined;
   #pumping = false;
+  #settlementQueued = false;
   #rescheduleAfterPump = false;
   #stopped = false;
   #stopGeneration = 0;
@@ -360,10 +364,7 @@ export class WatchPump implements WatchController {
     this.#db = db;
     this.#group = group;
     this.#clock = clock;
-    this.#timer = new TimerSlot(clock, error => {
-      if (!this.#timer.armed) this.rejectSettlement(toEarsError(error));
-      this.reportWatchError(error);
-    });
+    this.#timer = new TimerSlot(clock, error => this.#queryScheduleFailed(error));
     this.#onWatchError = onWatchError;
     this.#observer = observer;
     this.#turnSliceMs = turnSliceMs;
@@ -425,6 +426,7 @@ export class WatchPump implements WatchController {
 
   #teardownWakeSubscription(): void {
     this.#group.owners.delete(this);
+    this.#group.unscheduledQueries.delete(this);
     if (this.#unsubscribeWake !== undefined) {
       const unsub = this.#unsubscribeWake;
       this.#unsubscribeWake = undefined;
@@ -464,9 +466,9 @@ export class WatchPump implements WatchController {
 
   register(
     spec: QuerySpec,
-    deliver: (answer: QueryAnswer) => void,
+    deliver: DeliverAnswer,
     options?: WatchOptions,
-    onSuppressImmediate?: (answer: QueryAnswer) => void,
+    onSuppressImmediate?: DeliverAnswer,
   ): WatchHandle {
     if (this.#stopped || this.#group.closed) {
       throw new EarsError('CLOSED', 'Cannot register a watch after the engine has stopped');
@@ -526,7 +528,7 @@ export class WatchPump implements WatchController {
       const initial = immediate ? deliver : onSuppressImmediate;
       if (entry.active && initial !== undefined) {
         try {
-          initial(reg.answer);
+          initial(reg.answer, entry);
         } catch (error) {
           try {
             this.#reportError(entry, toEarsError(error), false);
@@ -558,7 +560,7 @@ export class WatchPump implements WatchController {
       if (!this.#stopped && this.#entries.size > 0) {
         try {
           if (!this.#db.watchesSettled()) {
-            this.#scheduleNext(this.#nowMs());
+            this.scheduleQueryWatches();
           }
         } catch (err) {
           this.#handlePumpReadError(err);
@@ -586,10 +588,10 @@ export class WatchPump implements WatchController {
     } catch (err) {
       this.reportWatchError(err);
     }
-    this.#scheduleQueryWatches();
+    this.scheduleQueryWatches();
   }
 
-  #scheduleQueryWatches(): void {
+  scheduleQueryWatches(): void {
     if (this.#stopped || this.#entries.size === 0) return;
     if (this.#pumping) {
       this.#rescheduleAfterPump = true;
@@ -598,16 +600,40 @@ export class WatchPump implements WatchController {
     try {
       this.#scheduleNext(this.#nowMs());
     } catch (err) {
-      this.reportWatchError(err);
+      this.#queryScheduleFailed(err);
     }
+  }
+
+  #queryScheduleFailed(error: unknown): void {
+    if (!this.#timer.armed && this.#entries.size > 0 && !this.#stopped) {
+      // All query owners wait for the same native scheduler. Closure-only
+      // owners settle independently and must retain their own waiters.
+      this.#group.unscheduledQueries.add(this);
+      const failure = toEarsError(error);
+      for (const owner of this.#group.waiting) owner.rejectSettlement(failure, true);
+    }
+    this.reportWatchError(error);
+  }
+
+  #resumeQuerySettlement(): void {
+    if (this.#entries.size === 0 || this.#settledListeners.size === 0) return;
+    // A transient clock failure may have left a peer dirty with no timer.
+    // Only that peer may claim its watches, using its own clock.
+    if (this.#group.unscheduledQueries.size > 0) {
+      for (const peer of [...this.#group.unscheduledQueries]) {
+        if (peer !== this) peer.scheduleQueryWatches();
+      }
+    }
+    if (!this.#pumping && !this.#timer.armed) this.scheduleQueryWatches();
   }
 
   notifyUnitFinished(didWrite: boolean, aborted = false): void {
     if (!didWrite) this.#closureBridge?.resumePending();
     if (didWrite) {
       this.notifyMutation();
-    } else if (aborted) {
-      this.#scheduleQueryWatches();
+    } else {
+      if (aborted) this.scheduleQueryWatches();
+      this.#resumeQuerySettlement();
     }
     if (!this.#pumping) {
       this.#notifySettledIfReady();
@@ -703,16 +729,7 @@ export class WatchPump implements WatchController {
       const token = { run: resolve, fail: reject };
       this.#settledListeners.add(token);
       this.#group.waiting.add(this);
-      if (!this.#pumping && !this.#isInWriteTxnNow()) {
-        try {
-          this.#closureBridge?.resumePending();
-          this.#scheduleNext(this.#nowMs());
-        } catch {
-          // Isolated; `#notifySettledIfReady` / error handler resolves or rejects waiters.
-        }
-      } else {
-        this.#armPostForeignUnitSettlementIfNeeded();
-      }
+      this.#resumeSettlement();
     });
   }
 
@@ -736,7 +753,7 @@ export class WatchPump implements WatchController {
     const token = { run: listener };
     this.#settledListeners.add(token);
     this.#group.waiting.add(this);
-    this.#armPostForeignUnitSettlementIfNeeded();
+    this.#resumeSettlement();
     return () => {
       this.#settledListeners.delete(token);
       if (this.#settledListeners.size === 0) this.#group.waiting.delete(this);
@@ -756,22 +773,25 @@ export class WatchPump implements WatchController {
     this.#notifySettledIfReady();
   }
 
-  #armPostForeignUnitSettlementIfNeeded(): void {
-    if (
-      this.#stopped
-      || this.#pumping
-      || this.#settledListeners.size === 0
-      || (this.#closureBridge?.ownsOuterUnit?.() ?? false)
-      || !this.#isInWriteTxnNow()
-      || this.#timer.armed
-    ) {
+  #resumeSettlement(): void {
+    if (this.#isInWriteTxnNow()) {
+      this.#deferForeignSettlement();
       return;
     }
-    this.#timer.arm(0, () => {
-      if (!this.#stopped && !this.#pumping) {
-        this.#scheduleQueryWatches();
-        this.#notifySettledIfReady();
-      }
+    this.#closureBridge?.resumePending();
+    this.#resumeQuerySettlement();
+  }
+
+  #deferForeignSettlement(): void {
+    if (this.#settlementQueued || this.#closureBridge?.ownsOuterUnit?.()) return;
+    // A clock may invoke a zero-delay wake inline, still inside the unit.
+    // One microtask lets a synchronous raw or sibling transaction unwind.
+    this.#settlementQueued = true;
+    queueMicrotask(() => {
+      this.#settlementQueued = false;
+      if (this.#settledListeners.size === 0) return;
+      this.#resumeSettlement();
+      this.checkSettlement();
     });
   }
 
@@ -788,7 +808,8 @@ export class WatchPump implements WatchController {
 
   // A failed scheduler must not strand promise waiters. Keep subscriptions
   // registered for the next successful drain or explicit flush.
-  rejectSettlement(error: EarsError): void {
+  rejectSettlement(error: EarsError, queriesOnly = false): void {
+    if (queriesOnly && this.#entries.size === 0) return;
     for (const listener of this.#settledListeners) {
       if (listener.fail === undefined) continue;
       this.#settledListeners.delete(listener);
@@ -800,7 +821,7 @@ export class WatchPump implements WatchController {
   #notifySettledIfReady(): void {
     if (this.#settledListeners.size === 0) return;
     if (this.#isInWriteTxnNow()) {
-      this.#armPostForeignUnitSettlementIfNeeded();
+      this.#deferForeignSettlement();
       return;
     }
     let isSettled: boolean;
@@ -845,6 +866,7 @@ export class WatchPump implements WatchController {
     }
     if (this.#entries.size === 0) {
       this.#timer.cancel();
+      this.#group.unscheduledQueries.delete(this);
       if (!this.#hasAnyWatches()) {
         this.#teardownWakeSubscription();
       }
@@ -900,6 +922,7 @@ export class WatchPump implements WatchController {
   }
 
   #scheduleNext(nowMs: number): void {
+    this.#group.unscheduledQueries.delete(this);
     if (this.#stopped || this.#entries.size === 0) {
       this.#timer.cancel();
       this.#notifySettledIfReady();
@@ -969,6 +992,7 @@ export class WatchPump implements WatchController {
 
   #drain(startNowMs: number, scheduleTail: boolean): number {
     if (this.#pumping || this.#stopped) return 0;
+    this.#group.unscheduledQueries.delete(this);
     this.#pumping = true;
     this.#rescheduleAfterPump = false;
     let ran = 0;
@@ -1049,7 +1073,7 @@ export class WatchPump implements WatchController {
             ran++;
             if (fastEntry.active && drained.changed) {
               try {
-                fastEntry.deliver(drained.answer);
+                fastEntry.deliver(drained.answer, fastEntry);
               } catch (callbackErr) {
                 this.#reportError(fastEntry, toEarsError(callbackErr), true);
               }
@@ -1290,7 +1314,7 @@ export class WatchPump implements WatchController {
         ran++;
         if (entry.active && rerun.changed) {
           try {
-            entry.deliver(rerun.answer);
+            entry.deliver(rerun.answer, entry);
           } catch (callbackErr) {
             this.#reportError(entry, toEarsError(callbackErr), true);
           }

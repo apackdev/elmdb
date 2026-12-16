@@ -476,7 +476,7 @@ fn gauss_southwell_heap_ordering_and_residual_cancellation_clears_dirty_table() 
         (1..=21).map(|v| v as f64).collect::<Vec<_>>(),
     ] {
         for (i, &val) in vals.iter().enumerate() {
-            h.push_unheapified(DirtyQueueItem { abs_r: val, key: EntityKey(i as u64 + 1), idx: NodeIdx(i as u32) });
+            h.push_unheapified(DirtyQueueItem { priority: val, key: EntityKey(i as u64 + 1), idx: NodeIdx(i as u32) });
         }
         h.finish_heapify();
         assert_4ary_invariants(&h, "after finish_heapify");
@@ -484,7 +484,7 @@ fn gauss_southwell_heap_ordering_and_residual_cancellation_clears_dirty_table() 
         expected.sort_by(|a, b| b.total_cmp(a));
         let mut heapified = Vec::new();
         while let Some(it) = h.pop() {
-            heapified.push(it.abs_r);
+            heapified.push(it.priority);
         }
         assert_eq!(heapified, expected);
     }
@@ -502,7 +502,7 @@ fn gauss_southwell_heap_ordering_and_residual_cancellation_clears_dirty_table() 
     h.remove(NodeIdx(9)); // removing absent entry is a no-op
     let mut drained = Vec::new();
     while let Some(it) = h.pop() {
-        drained.push(it.abs_r);
+        drained.push(it.priority);
     }
     assert_eq!(drained, vec![10.0, 9.0, 8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.5, 2.0, 0.5, 0.25, 0.0]);
 
@@ -538,7 +538,7 @@ fn gauss_southwell_heap_ordering_and_residual_cancellation_clears_dirty_table() 
                 match (got, expected) {
                     (None, None) => {}
                     (Some(g), Some((ei, ek, er))) => {
-                        assert_eq!((g.idx, g.key, g.abs_r.to_bits()), (ei, ek, er.to_bits()));
+                        assert_eq!((g.idx, g.key, g.priority.to_bits()), (ei, ek, er.to_bits()));
                         oracle.remove(&ei);
                     }
                     (g, e) => panic!("heap pop mismatch: got {g:?}, expected {e:?}"),
@@ -1001,27 +1001,150 @@ fn drain_pushes_true_max_abs_r_order_partial_check_rank_eps_edges_and_writeback_
 }
 
 #[test]
-#[ignore = "tracked in #306: awaits v3 global L1 budget early stop"]
+fn signed_sweep_defers_self_and_back_edges_and_updates_budget_across_removal() {
+    let engine = open_rank_test_sim("/sim-rank-sweep");
+    let mut ops = Vec::new();
+    for id in ["a", "b", "c"] {
+        ops.push(WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some(id.into()),
+            fields: vec![("name".into(), CanonicalValue::String(id.into()))],
+        });
+    }
+    for id in ["a", "b", "c"] {
+        ops.push(WireOp::Link {
+            source: EntityTarget::ExternalId("b".into()),
+            rel_kind: "refs".into(),
+            target: EntityTarget::ExternalId(id.into()),
+            weight: None,
+            info: None,
+        });
+    }
+    engine.execute_batch(&ops).unwrap();
+    let schema = engine.schema();
+    let def = schema.indexes.iter().find(|i| i.name == "r").unwrap();
+    let IndexKind::Rank { relations, weighted } = &def.kind else { unreachable!() };
+    let spec = RankSpec { type_id: def.type_id, relations, weighted: *weighted };
+    flush_rank(&engine, def.id).unwrap();
+    for op in [
+        WireOp::Trash { target: EntityTarget::ExternalId("b".into()) },
+        WireOp::Restore { target: EntityTarget::ExternalId("b".into()) },
+    ] {
+        engine.execute_batch(&[op]).unwrap();
+        let (ro, _) = engine.begin_read_pinned().unwrap();
+        let db = ro.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+        assert!(check_rank(&ro, &engine.dbs(), Some(db), def.id, &def.name, spec).unwrap().is_empty());
+    }
+
+    let [a, b, c] = ["a", "b", "c"].map(|id| engine.get_row(id).unwrap().unwrap().key);
+    engine
+        .run_maintenance_write(|txn, _, dbs| {
+            let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
+            txn.truncate(db)?;
+            let meta = RankMeta { damping: 0.5, epsilon: 0.1, node_count: 3 };
+            let mut budget = RankBudget::new(meta);
+            for (ek, r, out_weight) in [(a, 0.0, 0.0), (b, 6.0, 3.0), (c, -0.5, 0.0)] {
+                budget.replace(0.0, 0.0, 0.0, r)?;
+                save_node(txn, db, ek, None, RankNode { x: 0.0, r, out_weight }, meta.epsilon)?;
+            }
+            budget.save(txn, db, meta)?;
+            // B sends one unit to A, B and C. C (0.5) is ahead in this
+            // sweep. A and B (1.0 each) must wait until the next pass.
+            let mut ws = RankWorkingSet::new(meta.epsilon, budget, relations, *weighted);
+            ws.seed_from_dirty(txn, db, 0, 3, &mut Vec::new())?;
+            let (source, delta, _) = ws.pop_max()?.unwrap();
+            ws.push_to_neighbors(txn, dbs, db, source, delta * meta.damping)?;
+            for expected in [c, a, b] {
+                let (idx, _, _) = ws.pop_max()?.unwrap();
+                assert_eq!(ws.nodes[idx.as_usize()].key, expected);
+            }
+            // The same complete frontier with one sign uses maximum residual first.
+            let mut node = load_node(txn, db, c)?.unwrap();
+            budget.add_residual(&mut node, 8.5)?;
+            save_node(txn, db, c, Some(node.x), node, meta.epsilon)?;
+            budget.save(txn, db, meta)?;
+            let mut ws = RankWorkingSet::new(meta.epsilon, budget, relations, *weighted);
+            ws.seed_from_dirty(txn, db, 0, 3, &mut Vec::new())?;
+            let (idx, _, _) = ws.pop_max()?.unwrap();
+            assert_eq!(ws.nodes[idx.as_usize()].key, c);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn l1_budget_is_conservative_and_independent_of_update_order() {
+    let meta = RankMeta::default();
+    let rate = DEFAULT_TOLERANCE * (1.0 - meta.damping) / 2.0;
+    let mut budget = RankBudget::new(meta);
+    let empty = budget;
+    let mut a = RankNode { x: 2.0, r: rate, out_weight: 1.0 };
+    budget.replace(0.0, 0.0, a.x, a.r).unwrap();
+    assert!(budget.settled());
+    budget.add_residual(&mut a, -4.0 * rate).unwrap();
+    assert!(!budget.settled());
+    let before = budget;
+    // Distinct magnitude residuals and opposite signs cause cancellation.
+    // The fixed-point balance is computed from the current values alone.
+    for i in 0..1_000 {
+        let x = i as f64 + 1.0;
+        budget.replace(0.0, 0.0, x, -x).unwrap();
+        budget.replace(x, -x, 0.0, 0.0).unwrap();
+    }
+    assert!(budget.matches(before));
+    budget.replace(a.x, a.r, 0.0, 0.0).unwrap();
+    assert!(budget.matches(empty));
+    budget.replace(0.0, 0.0, 1.0, rate.next_up()).unwrap();
+    assert!(!budget.settled());
+}
+
+#[test]
+fn legacy_rank_meta_remains_readable_until_rebuild_and_checks_validate_the_extension() {
+    let engine = open_rank_test_sim("/sim-rank-legacy");
+    let schema = engine.schema();
+    let def = schema.indexes.iter().find(|i| i.name == "r").unwrap();
+    let IndexKind::Rank { relations, weighted } = &def.kind else { unreachable!() };
+    let spec = RankSpec { type_id: def.type_id, relations, weighted: *weighted };
+    engine
+        .run_maintenance_write(|txn, _, _| {
+            let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
+            let legacy = RankMeta { epsilon: 1e-6, ..RankMeta::default() };
+            txn.put(db, &[TAG_META], &legacy.encode())?;
+            Ok(())
+        })
+        .unwrap();
+    engine
+        .execute_batch(&[WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some("a".into()),
+            fields: vec![("name".into(), CanonicalValue::String("a".into()))],
+        }])
+        .unwrap();
+    assert_eq!(flush_rank(&engine, def.id).unwrap(), 1);
+    engine
+        .run_maintenance_write(|txn, _, dbs| {
+            let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
+            let check = |txn: &_| check_rank(txn, dbs, Some(db), def.id, &def.name, spec);
+            let old = txn.get(db, &[TAG_META])?.unwrap();
+            assert_eq!(old.len(), 24);
+            assert_eq!(RankMeta::decode(&old)?.epsilon, 1e-6);
+            assert!(check(txn)?.is_empty());
+            rebuild_in_txn(txn, dbs, db, def.type_id, relations, *weighted, true)?;
+            let mut raw = txn.get(db, &[TAG_META])?.unwrap().to_vec();
+            assert_eq!(raw.len(), 40);
+            assert!(check(txn)?.is_empty());
+            raw[24] ^= 1;
+            txn.put(db, &[TAG_META], &raw)?;
+            assert!(check(txn)?.iter().any(|m| m.detail.contains("L1 budget")));
+            assert_eq!(RankMeta::decode(&raw[..39]).unwrap_err().code, ErrorCode::Corrupted);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
 fn spread_graph_drain_respects_global_l1_budget() {
-    let store = SimKvStore::new(SimKvConfig::default());
-    let clock = SimClock::new(1_000);
-    let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
-    let engine = Engine::open_with_options(store, clock, reg, false).unwrap();
-
-    let mut fields = BTreeMap::new();
-    fields.insert("name".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
-    let mut indexes = BTreeMap::new();
-    indexes
-        .insert("r".into(), RawIndex { kind: RawIndexKind::Rank { relations: vec!["refs".into()], weighted: false } });
-    let mut types = BTreeMap::new();
-    types.insert("Doc".into(), RawType { fields, indexes, ..Default::default() });
-    let mut relations = BTreeMap::new();
-    relations.insert(
-        "refs".into(),
-        RawRelation { cardinality: Cardinality::ManyToMany, acyclic: false, weighted: false, ..Default::default() },
-    );
-    engine.set_schema(&RawSchema { types, relations }).unwrap();
-
+    let engine = open_rank_test_sim("/sim-rank-spread");
     let n = 500usize;
     let mut ops = Vec::with_capacity(n * 4);
     for i in 0..n {
@@ -1057,6 +1180,47 @@ fn spread_graph_drain_respects_global_l1_budget() {
         .unwrap();
     let pushes = flush_rank(&engine, rank_id).unwrap();
     assert!(pushes <= 2_500, "expected global L1 budget stop to finish in <= 2500 pushes, took {pushes}");
+    assert!(pushes > 0);
+    assert_eq!(drain_rank_chunk_with_receipt(&engine, rank_id, 1).unwrap(), (0, None));
+
+    let (ro, schema) = engine.begin_read_pinned().unwrap();
+    let def = schema.index_by_id(rank_id).unwrap();
+    let db = ro.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+    assert_eq!(rank_health_in_txn(&ro, db).unwrap().dirty_count, 0);
+    let mut dirty = ro.cursor(db).unwrap();
+    assert!(dirty.seek_ge(&[TAG_DIRTY]).unwrap().is_some(), "a global stop leaves per-node work queued");
+    let scores = scan_ranked(&ro, db, false, None).unwrap();
+    let total = scores.iter().map(|(_, score)| score).sum::<f64>();
+    let bound = 2.0 * l1_error_bound(&ro, db).unwrap() / total;
+    eprintln!("spread graph: {pushes} pushes, normalized L1 error bound {bound}");
+    assert!(bound <= DEFAULT_TOLERANCE);
+
+    // Independent power iteration on the final graph, including the new link.
+    let mut reference = vec![1.0; n];
+    for _ in 0..200 {
+        let mut next = vec![1.0 - DEFAULT_DAMPING; n];
+        for (i, score) in reference.iter().enumerate() {
+            let mass = DEFAULT_DAMPING * score / if i == 0 { 4.0 } else { 3.0 };
+            for step in [1, 7, 29] {
+                next[(i + step) % n] += mass;
+            }
+            if i == 0 {
+                next[n / 2] += mass;
+            }
+        }
+        reference = next;
+    }
+    let by_key: BTreeMap<_, _> = scores.into_iter().collect();
+    let error: f64 = reference
+        .iter()
+        .enumerate()
+        .map(|(i, exact)| {
+            let raw = ro.get(engine.dbs().ext_id, format!("d{i}").as_bytes()).unwrap().unwrap();
+            let key = EntityKey(u64::from_le_bytes(raw.as_ref().try_into().unwrap()));
+            (by_key[&key] / total - exact / n as f64).abs()
+        })
+        .sum();
+    assert!(error <= bound + 1e-12, "normalized error {error} exceeds bound {bound}");
 }
 
 fn open_rank_test_sim(_dir: &str) -> Engine<SimKvStore, SimClock> {
@@ -1299,13 +1463,15 @@ fn parallel_edges_coalesce_and_dense_drain_bounds_indexed_heap_and_refill() {
             for &ek in &rkeys[..8] {
                 txn.put(db, &dirty_key(ek), &[])?; // stale clean entry
             }
+            let (meta, mut budget) = load_rank_state(txn, db)?;
             for &ek in &rkeys[8..] {
                 let mut node = load_node(txn, db, ek)?.expect("node");
+                budget.replace(node.x, node.r, node.x, 0.5)?;
                 node.r = 0.5;
                 txn.put(db, &node_key(ek), &node.encode())?;
                 txn.put(db, &dirty_key(ek), &[])?;
             }
-            Ok(())
+            budget.save(txn, db, meta)
         })
         .unwrap();
     let done = drain_rank_chunk(&eng_refill, rid, 10).unwrap();

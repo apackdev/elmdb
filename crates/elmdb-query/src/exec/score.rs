@@ -700,7 +700,7 @@ pub(super) fn eval_score_signal<R: KvRead>(
                     }
                     // Progressive Fagin Threshold-Algorithm (TA) windowing when bounded by `limit_hint`:
                     // pulls small sorted windows (`max(16 * lim, 256)`) from index legs, resolves any
-                    // `RankIndex` point ranks for Top-`lim` contenders in O(log N) via `ordinal_rank_of`,
+                    // `RankIndex` point ranks for Top-`lim` contenders via a prefix count and a score-cell scan,
                     // and stops as soon as the `lim`-th exact score strictly dominates all outside upper bounds!
                     if !ctx.force_unoptimized
                         && let Some(lim_u64) = limit_hint
@@ -815,7 +815,7 @@ pub(super) fn eval_score_signal<R: KvRead>(
                                     (known, miss)
                                 };
 
-                                // O(log N) `RankIndex` ordinal rank resolution for Top-`lim` contenders.
+                                // Exact `RankIndex` ordinal rank resolution for Top-`lim` contenders.
                                 let mut prelim: Vec<(EntityKey, f64, f64)> = seen_keys
                                     .iter()
                                     .map(|&ek| {
@@ -826,7 +826,7 @@ pub(super) fn eval_score_signal<R: KvRead>(
                                 prelim.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                                 let floor_known = prelim[lim - 1].1;
                                 // mutant-skip: replace > with >= in eval_score_signal
-                                // Heuristic gate for O(log N) point rank resolution; strict final domination check below holds exactness either way.
+                                // Heuristic gate for point rank resolution, strict final domination check below holds exactness either way.
                                 if floor_known > threshold_unseen {
                                     for (i, &(sub_spec, _)) in active.iter().enumerate() {
                                         // mutant-skip: delete ! in eval_score_signal

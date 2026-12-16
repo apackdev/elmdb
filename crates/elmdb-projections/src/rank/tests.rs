@@ -5,7 +5,7 @@ use elmdb_engine::{
     Cardinality, Engine, RawField, RawFieldKind, RawIndex, RawIndexKind, RawRelation, RawSchema, RawType,
 };
 use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
-use elmdb_storage::KvRead;
+use elmdb_storage::{KvRead, StorageError};
 use elmdb_wire::{CanonicalValue, EntityTarget, WireOp};
 
 use super::*;
@@ -13,7 +13,7 @@ use crate::{BuildPolicy, ProjectionRegistry};
 
 fn save_legacy<W: KvMut>(txn: &mut W, db: SubDbHandle, key: EntityKey, node: RankNode, epsilon: f64) -> Result<()> {
     let old = load_node(txn, db, key)?;
-    save_node(txn, db, key, old, node, epsilon, RankLayout::Legacy)
+    save_node(txn, db, key, old, node, epsilon, &mut RankLayout::Legacy)
 }
 
 fn dirty_key(key: EntityKey) -> [u8; 9] {
@@ -779,78 +779,72 @@ fn gauss_southwell_heap_ordering_and_residual_cancellation_clears_dirty_table() 
         .unwrap();
 }
 
+struct CountingKvMut<'a, W: KvMut> {
+    inner: &'a mut W,
+    gets: std::cell::RefCell<Vec<Vec<u8>>>,
+    puts: Vec<Vec<u8>>,
+    dels: Vec<Vec<u8>>,
+}
+impl<W: KvMut> KvRead for CountingKvMut<'_, W> {
+    type Cursor<'c>
+        = W::Cursor<'c>
+    where
+        Self: 'c;
+    fn get(
+        &self,
+        db: SubDbHandle,
+        key: &[u8],
+    ) -> std::result::Result<Option<elmdb_storage::KvBytes<'_>>, StorageError> {
+        self.gets.borrow_mut().push(key.to_vec());
+        self.inner.get(db, key)
+    }
+    fn cursor(&self, db: SubDbHandle) -> std::result::Result<Self::Cursor<'_>, StorageError> {
+        self.inner.cursor(db)
+    }
+    fn entries(&self, db: SubDbHandle) -> std::result::Result<u64, StorageError> {
+        self.inner.entries(db)
+    }
+    fn txnid(&self) -> u64 {
+        self.inner.txnid()
+    }
+    fn open_subdb_existing(
+        &self,
+        name: &str,
+        flags: DbFlags,
+    ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
+        self.inner.open_subdb_existing(name, flags)
+    }
+    fn is_integer_key(&self, db: SubDbHandle) -> std::result::Result<bool, StorageError> {
+        self.inner.is_integer_key(db)
+    }
+}
+impl<W: KvMut> KvMut for CountingKvMut<'_, W> {
+    fn open_subdb(&mut self, name: &str, flags: DbFlags) -> std::result::Result<SubDbHandle, StorageError> {
+        self.inner.open_subdb(name, flags)
+    }
+    fn put(&mut self, db: SubDbHandle, key: &[u8], val: &[u8]) -> std::result::Result<(), StorageError> {
+        self.puts.push(key.to_vec());
+        self.inner.put(db, key, val)
+    }
+    fn put_no_overwrite(&mut self, db: SubDbHandle, key: &[u8], val: &[u8]) -> std::result::Result<bool, StorageError> {
+        self.puts.push(key.to_vec());
+        self.inner.put_no_overwrite(db, key, val)
+    }
+    fn del(&mut self, db: SubDbHandle, key: &[u8]) -> std::result::Result<bool, StorageError> {
+        self.dels.push(key.to_vec());
+        self.inner.del(db, key)
+    }
+    fn truncate(&mut self, db: SubDbHandle) -> std::result::Result<(), StorageError> {
+        self.inner.truncate(db)
+    }
+}
+
 #[test]
 fn drain_pushes_true_max_abs_r_order_partial_check_rank_eps_edges_and_writeback_skip() {
     use elmdb_engine::{Cardinality, RawField, RawFieldKind, RawIndex, RawIndexKind, RawRelation, RawSchema, RawType};
     use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
-    use elmdb_storage::StorageError;
     use elmdb_wire::{CanonicalValue, EntityTarget, WireOp};
     use std::collections::BTreeMap;
-
-    struct CountingKvMut<'a, W: KvMut> {
-        inner: &'a mut W,
-        gets: std::cell::RefCell<Vec<Vec<u8>>>,
-        puts: Vec<Vec<u8>>,
-        dels: Vec<Vec<u8>>,
-    }
-    impl<W: KvMut> KvRead for CountingKvMut<'_, W> {
-        type Cursor<'c>
-            = W::Cursor<'c>
-        where
-            Self: 'c;
-        fn get(
-            &self,
-            db: SubDbHandle,
-            key: &[u8],
-        ) -> std::result::Result<Option<elmdb_storage::KvBytes<'_>>, StorageError> {
-            self.gets.borrow_mut().push(key.to_vec());
-            self.inner.get(db, key)
-        }
-        fn cursor(&self, db: SubDbHandle) -> std::result::Result<Self::Cursor<'_>, StorageError> {
-            self.inner.cursor(db)
-        }
-        fn entries(&self, db: SubDbHandle) -> std::result::Result<u64, StorageError> {
-            self.inner.entries(db)
-        }
-        fn txnid(&self) -> u64 {
-            self.inner.txnid()
-        }
-        fn open_subdb_existing(
-            &self,
-            name: &str,
-            flags: DbFlags,
-        ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
-            self.inner.open_subdb_existing(name, flags)
-        }
-        fn is_integer_key(&self, db: SubDbHandle) -> std::result::Result<bool, StorageError> {
-            self.inner.is_integer_key(db)
-        }
-    }
-    impl<W: KvMut> KvMut for CountingKvMut<'_, W> {
-        fn open_subdb(&mut self, name: &str, flags: DbFlags) -> std::result::Result<SubDbHandle, StorageError> {
-            self.inner.open_subdb(name, flags)
-        }
-        fn put(&mut self, db: SubDbHandle, key: &[u8], val: &[u8]) -> std::result::Result<(), StorageError> {
-            self.puts.push(key.to_vec());
-            self.inner.put(db, key, val)
-        }
-        fn put_no_overwrite(
-            &mut self,
-            db: SubDbHandle,
-            key: &[u8],
-            val: &[u8],
-        ) -> std::result::Result<bool, StorageError> {
-            self.puts.push(key.to_vec());
-            self.inner.put_no_overwrite(db, key, val)
-        }
-        fn del(&mut self, db: SubDbHandle, key: &[u8]) -> std::result::Result<bool, StorageError> {
-            self.dels.push(key.to_vec());
-            self.inner.del(db, key)
-        }
-        fn truncate(&mut self, db: SubDbHandle) -> std::result::Result<(), StorageError> {
-            self.inner.truncate(db)
-        }
-    }
 
     let store = SimKvStore::new(SimKvConfig::default());
     let clock = SimClock::new(1_000);
@@ -1088,19 +1082,35 @@ fn drain_pushes_true_max_abs_r_order_partial_check_rank_eps_edges_and_writeback_
             let initial = RankNode { x: 1.0, r: 1.0, out_weight: 0.0 };
             let flipped = RankNode { r: -1.01, ..initial };
             let moved = RankNode { r: 1.03125, ..initial };
-            let layout = RankLayout::Bucketed;
-            save_node(txn, db, ek_a, None, initial, 0.1, layout)?;
+            let mut layout = RankLayout::Bucketed;
+            save_node(txn, db, ek_a, None, initial, 0.1, &mut layout)?;
             let mut counted = CountingKvMut {
                 inner: txn,
                 gets: std::cell::RefCell::new(Vec::new()),
                 puts: Vec::new(),
                 dels: Vec::new(),
             };
-            save_node(&mut counted, db, ek_a, Some(initial), flipped, 0.1, layout)?;
+            save_node(
+                &mut counted,
+                db,
+                ek_a,
+                Some(StoredNode { node: initial, indexed_x: initial.x }),
+                flipped,
+                0.1,
+                &mut layout,
+            )?;
             assert_eq!(counted.puts, [node_key(ek_a).to_vec()]);
             assert!(counted.dels.is_empty());
             counted.puts.clear();
-            save_node(&mut counted, db, ek_a, Some(flipped), moved, 0.1, layout)?;
+            save_node(
+                &mut counted,
+                db,
+                ek_a,
+                Some(StoredNode { node: flipped, indexed_x: flipped.x }),
+                moved,
+                0.1,
+                &mut layout,
+            )?;
             assert_eq!(counted.dels, [bucketed(ek_a, 1.0).bytes()]);
             assert_eq!(counted.puts, [node_key(ek_a).to_vec(), bucketed(ek_a, moved.r).bytes().to_vec()]);
             Ok(())
@@ -1153,7 +1163,7 @@ fn signed_sweep_defers_self_and_back_edges_and_updates_budget_across_removal() {
             let mut budget = RankBudget::new(meta);
             for (ek, r, out_weight) in [(a, 0.0, 0.0), (b, 6.0, 3.0), (c, -0.5, 0.0)] {
                 budget.replace(0.0, 0.0, 0.0, r)?;
-                save_node(txn, db, ek, None, RankNode { x: 0.0, r, out_weight }, meta.epsilon, budget.layout)?;
+                save_node(txn, db, ek, None, RankNode { x: 0.0, r, out_weight }, meta.epsilon, &mut budget.layout)?;
             }
             budget.save(txn, db, meta)?;
             // B sends one unit to A, B and C. C (0.5) is ahead in this
@@ -1167,10 +1177,10 @@ fn signed_sweep_defers_self_and_back_edges_and_updates_budget_across_removal() {
                 assert_eq!(ws.nodes[idx.as_usize()].key, expected);
             }
             // The same complete frontier with one sign uses maximum residual first.
-            let mut node = load_node(txn, db, c)?.unwrap();
-            let old = node;
+            let old = load_node(txn, db, c)?.unwrap();
+            let mut node = old.node;
             budget.add_residual(&mut node, 8.5)?;
-            save_node(txn, db, c, Some(old), node, meta.epsilon, budget.layout)?;
+            save_node(txn, db, c, Some(old), node, meta.epsilon, &mut budget.layout)?;
             budget.save(txn, db, meta)?;
             let mut ws = RankWorkingSet::new(meta.epsilon, budget, relations, *weighted);
             ws.seed_from_dirty(txn, db, &[TAG_DIRTY], 3, &mut Vec::new())?;
@@ -1222,7 +1232,7 @@ fn l1_budget_is_conservative_and_independent_of_update_order() {
 
 #[test]
 fn legacy_rank_meta_remains_readable_until_rebuild_and_checks_validate_the_extension() {
-    for width in [24, 40] {
+    for width in [24, 40, 41] {
         check_legacy_rebuild(width);
     }
 }
@@ -1239,6 +1249,9 @@ fn check_legacy_rebuild(width: usize) {
             let legacy = RankMeta { epsilon: 1e-6, ..RankMeta::default() };
             let mut raw = legacy.encode().to_vec();
             raw.resize(width, 0);
+            if width == 41 {
+                raw[40] = 1;
+            }
             txn.put(db, &[TAG_META], &raw)?;
             Ok(())
         })
@@ -1254,7 +1267,10 @@ fn check_legacy_rebuild(width: usize) {
     {
         let (txn, _) = engine.begin_read_pinned().unwrap();
         let db = txn.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
-        assert!(txn.get(db, &dirty_key(key)).unwrap().is_some());
+        let n = load_node(&txn, db, key).unwrap().unwrap();
+        let queued = if width == 41 { bucketed(key, n.r) } else { DirtyKey::Legacy(dirty_key(key)) };
+        assert!(txn.get(db, queued.bytes()).unwrap().is_some());
+        assert_eq!(scan_ranked(&txn, db, false, None).unwrap(), [(key, n.x)]);
         assert_eq!(rank_health_in_txn(&txn, db).unwrap().dirty_count, 1);
         assert!(check_rank(&txn, &engine.dbs(), Some(db), def.id, &def.name, spec).unwrap().is_empty());
     }
@@ -1273,8 +1289,8 @@ fn check_legacy_rebuild(width: usize) {
             assert!(txn.get(db, bucketed(key, node.r).bytes())?.is_some());
             assert!(txn.get(db, &dirty_key(key))?.is_none());
             let mut raw = txn.get(db, &[TAG_META])?.unwrap().to_vec();
-            assert_eq!(raw.len(), 41);
-            assert_eq!(raw[40], 1);
+            assert_eq!(raw.len(), 49);
+            assert_eq!(raw[40], 2);
             let mut unknown = raw.clone();
             unknown[40] = 255;
             assert_eq!(RankMeta::decode(&unknown).unwrap_err().code, ErrorCode::Corrupted);
@@ -1335,9 +1351,9 @@ fn partial_drain_prioritizes_high_keys_with_large_residuals_and_reports_wrong_bu
             let small = 2.0 * meta.epsilon;
             for &ek in &keys[..90] {
                 let old = load_node(txn, db, ek)?.unwrap();
-                let node = RankNode { x: 1.0 - meta.damping - small, r: small, ..old };
+                let node = RankNode { x: 1.0 - meta.damping - small, r: small, ..old.node };
                 budget.replace(old.x, old.r, node.x, node.r)?;
-                save_node(txn, db, ek, Some(old), node, meta.epsilon, budget.layout)?;
+                save_node(txn, db, ek, Some(old), node, meta.epsilon, &mut budget.layout)?;
             }
             budget.save(txn, db, meta)?;
             let check = |txn: &_| check_rank(txn, dbs, Some(db), def.id, &def.name, spec);
@@ -1394,7 +1410,7 @@ fn refill_after_max_key_preserves_redirty_and_repairs_stale_buckets() {
                 let mut budget = RankBudget::new(meta);
                 for (ek, r, out_weight) in [(a, 1.0, 1.0), (b, br, 0.0), (c, cr, 1.0)] {
                     budget.replace(0.0, 0.0, 0.0, r)?;
-                    save_node(txn, db, ek, None, RankNode { x: 0.0, r, out_weight }, meta.epsilon, budget.layout)?;
+                    save_node(txn, db, ek, None, RankNode { x: 0.0, r, out_weight }, meta.epsilon, &mut budget.layout)?;
                 }
                 budget.save(txn, db, meta)
             };
@@ -1477,9 +1493,13 @@ fn sink_only_frontier_absorbs_the_dominant_change_in_either_key_order() {
 }
 
 #[test]
-fn spread_graph_drain_respects_global_l1_budget() {
+fn spread_graph_drain_respects_global_l1_budget_and_quantized_order_writes() {
+    measure_spread(500);
+    measure_spread(5000);
+}
+
+fn measure_spread(n: usize) {
     let engine = open_rank_test_sim("/sim-rank-spread");
-    let n = 500usize;
     let mut ops = Vec::with_capacity(n * 4);
     for i in 0..n {
         ops.push(WireOp::Create {
@@ -1512,7 +1532,31 @@ fn spread_graph_drain_respects_global_l1_budget() {
             info: None,
         }])
         .unwrap();
-    let pushes = flush_rank(&engine, rank_id).unwrap();
+    let schema = engine.schema();
+    let def = schema.index_by_id(rank_id).unwrap();
+    let IndexKind::Rank { relations, weighted } = &def.kind else { unreachable!() };
+    let (pushes, _) = engine
+        .run_maintenance_write(|txn, _, dbs| {
+            let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
+            let before: BTreeMap<_, _> = scan_ranked(txn, db, false, None)?.into_iter().collect();
+            let mut counted = CountingKvMut { inner: txn, gets: Default::default(), puts: vec![], dels: vec![] };
+            let pushes = drain_pushes_in_txn(&mut counted, dbs, db, relations, *weighted, FLUSH_PUSH_BUDGET)?;
+            let puts = counted.puts.iter().filter(|k| k[0] == TAG_ORDER).count();
+            let deletes = counted.dels.iter().filter(|k| k[0] == TAG_ORDER).count();
+            assert_eq!(puts, deletes);
+            let after = scan_ranked(txn, db, false, None)?;
+            let moved = after.iter().filter(|(key, x)| before[key] != *x).count();
+            eprintln!("order rewrites: {puts} of {moved} changed scores");
+            assert!(puts > 0 && puts < moved);
+            if n == 5000 {
+                assert!(puts * 2 < moved, "over half the changed scores should stay in-cell");
+            }
+            for (key, score) in after {
+                assert_eq!(rank_of(txn, db, key)?, Some(score));
+            }
+            Ok(pushes)
+        })
+        .unwrap();
     assert!(pushes <= 2_500, "expected global L1 budget stop to finish in <= 2500 pushes, took {pushes}");
     assert!(pushes > 0);
     assert_eq!(drain_rank_chunk_with_receipt(&engine, rank_id, 1).unwrap(), (0, None));
@@ -1555,6 +1599,40 @@ fn spread_graph_drain_respects_global_l1_budget() {
         })
         .sum();
     assert!(error <= bound + 1e-12, "normalized error {error} exceeds bound {bound}");
+
+    // Remove a node whose secondary key is still at the original score.
+    // A deletion using the current score would orphan that key.
+    let (id, key) = (0..n)
+        .find_map(|i| {
+            let id = format!("d{i}");
+            let raw = ro.get(engine.dbs().ext_id, id.as_bytes()).unwrap().unwrap();
+            let key = EntityKey(u64::from_le_bytes(raw.as_ref().try_into().unwrap()));
+            let stored = load_node(&ro, db, key).unwrap().unwrap();
+            (stored.indexed_x != stored.x).then_some((id, key))
+        })
+        .unwrap();
+    let indexed_x = load_node(&ro, db, key).unwrap().unwrap().indexed_x;
+    let spec = RankSpec { type_id: def.type_id, relations, weighted: *weighted };
+    assert!(check_rank(&ro, &engine.dbs(), Some(db), def.id, &def.name, spec).unwrap().is_empty());
+    drop(ro);
+    if n == 500 {
+        engine
+            .run_maintenance_write(|txn, _, dbs| {
+                let (meta, budget) = load_rank_state(txn, db)?;
+                let mut unmarked = budget;
+                unmarked.layout = RankLayout::Cells(0);
+                unmarked.save(txn, db, meta)?;
+                let issues = check_rank(txn, dbs, Some(db), def.id, &def.name, spec)?;
+                assert!(issues.iter().any(|m| m.detail.contains("rank order score key mismatch")));
+                budget.save(txn, db, meta)
+            })
+            .unwrap();
+    }
+    engine.execute_batch(&[WireOp::Trash { target: EntityTarget::ExternalId(id) }]).unwrap();
+    let (ro, _) = engine.begin_read_pinned().unwrap();
+    assert!(ro.get(db, &order_key(indexed_x, key)).unwrap().is_none());
+    assert!(load_node(&ro, db, key).unwrap().is_none());
+    assert!(check_rank(&ro, &engine.dbs(), Some(db), def.id, &def.name, spec).unwrap().is_empty());
 }
 
 fn open_rank_test_sim(_dir: &str) -> Engine<SimKvStore, SimClock> {
@@ -1630,7 +1708,7 @@ fn check_rank_detects_spurious_dangling_and_corrupt_tag_dirty_entries() {
             let def = schema.index_by_id(rank_id).unwrap();
             let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
             let meta = load_meta(txn, db)?;
-            let mut n0 = load_node(txn, db, d0)?.expect("d0 node");
+            let mut n0 = load_node(txn, db, d0)?.expect("d0 node").node;
             orig_d0 = Some(n0);
             n0.r = meta.epsilon;
             txn.put(db, &node_key(d0), &n0.encode())?;
@@ -1684,7 +1762,7 @@ fn check_rank_detects_spurious_dangling_and_corrupt_tag_dirty_entries() {
                 txn.del(db, bucketed(EntityKey(999_000 + i), 0.5).bytes())?;
             }
             let meta = load_meta(txn, db)?;
-            let mut n0 = load_node(txn, db, d0)?.expect("d0 node");
+            let mut n0 = load_node(txn, db, d0)?.expect("d0 node").node;
             n0.r = meta.epsilon * 2.0;
             txn.put(db, &node_key(d0), &n0.encode())?;
             Ok(())
@@ -1799,7 +1877,7 @@ fn parallel_edges_coalesce_and_dense_drain_bounds_indexed_heap_and_refill() {
             }
             let (meta, mut budget) = load_rank_state(txn, db)?;
             for &ek in &rkeys[8..] {
-                let mut node = load_node(txn, db, ek)?.expect("node");
+                let mut node = load_node(txn, db, ek)?.expect("node").node;
                 budget.replace(node.x, node.r, node.x, 0.5)?;
                 node.r = 0.5;
                 txn.put(db, &node_key(ek), &node.encode())?;
@@ -2090,4 +2168,117 @@ fn decode_inv_sortable_f64_round_trips_and_scan_ranked_does_zero_node_gets() {
     assert_eq!(ordinal_rank_of(&ro2, db, EntityKey(999)).unwrap(), None);
     let unc = UncountedRankRead(&ro2);
     assert_eq!(ordinal_rank_of(&unc, db, EntityKey(2)).unwrap(), Some(None));
+}
+
+#[test]
+fn order_cells_match_full_sort_for_both_directions_ordinals_and_page_limits() {
+    use elmdb_storage::KvWrite;
+    let store = SimKvStore::new(SimKvConfig::default());
+    let mut txn = store.begin_write().unwrap();
+    let db = txn.open_subdb("exact-order", DbFlags::DEFAULT).unwrap();
+    let mut budget = RankBudget::new(RankMeta::default());
+    let mut expected = vec![];
+    // Multiple lookup batches per cell, ties, raw keys out of score order,
+    // clean cells before and after, and a late winner for the smallest page.
+    for i in 0..157u64 {
+        let key = EntityKey(if i == 156 { u64::MAX } else { i });
+        let base = match i {
+            0 => 3.125,
+            1 => -3.125,
+            2 => 0.0,
+            3..=79 => -1.0,
+            _ => 1.0,
+        };
+        let initial = RankNode { x: base, r: 0.0, out_weight: 0.0 };
+        save_node(&mut txn, db, key, None, initial, 0.1, &mut budget.layout).unwrap();
+        let score = if i < 3 { base } else { base + ((37 * i % 41) as f64 - 20.0) * 1e-5 };
+        for x in [(base + score) / 2.0, score] {
+            let old = load_node(&txn, db, key).unwrap().unwrap();
+            save_node(&mut txn, db, key, Some(old), RankNode { x, ..initial }, 0.1, &mut budget.layout).unwrap();
+        }
+        assert!(txn.get(db, &order_key(base, key)).unwrap().is_some());
+        expected.push((key, score));
+    }
+    budget.save(&mut txn, db, RankMeta::default()).unwrap();
+    txn.commit().unwrap();
+    let ro = store.begin_read().unwrap();
+    expected.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    for (rank, &(key, _)) in expected.iter().enumerate() {
+        assert_eq!(ordinal_rank_of(&ro, db, key).unwrap(), Some(Some(rank as u64)));
+    }
+    for reverse in [false, true] {
+        if reverse {
+            expected.reverse();
+        }
+        assert_eq!(scan_ranked(&ro, db, reverse, None).unwrap(), expected);
+        for k in 0..=expected.len() {
+            let mut used = 0;
+            let mut scan = crate::ScanBudget::new(&mut used, k * 16, None);
+            let got = scan_ranked_budgeted(&ro, db, reverse, Some(k), &mut scan).unwrap();
+            assert_eq!(got, expected[..k], "reverse={reverse}, limit={k}");
+            assert_eq!(used, k * 16);
+        }
+    }
+    let mut used = 0;
+    let mut scan = crate::ScanBudget::new(&mut used, 31, None);
+    assert_eq!(scan_ranked_budgeted(&ro, db, false, Some(2), &mut scan).unwrap_err().code, ErrorCode::ResourceLimit);
+    let cancel = std::sync::atomic::AtomicBool::new(true);
+    let mut scan = crate::ScanBudget::new(&mut used, 4096, Some(&cancel));
+    assert_eq!(scan_ranked_budgeted(&ro, db, false, Some(2), &mut scan).unwrap_err().code, ErrorCode::Cancelled);
+}
+
+#[test]
+fn same_cell_moves_only_touch_nodes_and_crossings_remove_the_original_key() {
+    let store = SimKvStore::new(SimKvConfig::default());
+    let mut txn = store.begin_write().unwrap();
+    let db = txn.open_subdb("rank-write-counts", DbFlags::DEFAULT).unwrap();
+    let mut budget = RankBudget::new(RankMeta::default());
+    let key = EntityKey(9);
+    let node = RankNode { x: 1.0, r: 0.0, out_weight: 0.0 };
+    save_node(&mut txn, db, key, None, node, 0.1, &mut budget.layout).unwrap();
+    let mut counted = CountingKvMut { inner: &mut txn, gets: Default::default(), puts: vec![], dels: vec![] };
+    for i in 1..=100 {
+        let old = load_node(&counted, db, key).unwrap().unwrap();
+        let updated = RankNode { x: node.x - i as f64 * 1e-6, ..node };
+        save_node(&mut counted, db, key, Some(old), updated, 0.1, &mut budget.layout).unwrap();
+    }
+    assert_eq!(counted.puts, vec![node_key(key).to_vec(); 100]);
+    assert!(counted.dels.is_empty());
+    assert!(cells::marked(budget.layout, 1.0));
+    assert!(!cells::marked(budget.layout, 1.0625));
+    budget.save(&mut counted, db, RankMeta::default()).unwrap();
+    assert_eq!(ordinal_rank_of(&counted, db, key).unwrap(), Some(None));
+    assert_eq!(scan_ranked(&counted, db, false, None).unwrap(), [(key, 0.9999)]);
+    let old = load_node(&counted, db, key).unwrap().unwrap();
+    let original = counted.get(db, &node_key(key)).unwrap().unwrap().into_owned();
+    counted.put(db, &node_key(key), &RankNode { x: 2.0, ..node }.encode()).unwrap();
+    assert_eq!(scan_ranked(&counted, db, false, None).unwrap_err().code, ErrorCode::Corrupted);
+    counted.put(db, &node_key(key), &original).unwrap();
+    let moved = RankNode { x: 1.0625, ..node };
+    counted.puts.clear();
+    save_node(&mut counted, db, key, Some(old), moved, 0.1, &mut budget.layout).unwrap();
+    assert_eq!(counted.dels, [order_key(1.0, key).to_vec()]);
+    assert_eq!(counted.puts, [order_key(moved.x, key).to_vec(), node_key(key).to_vec()]);
+    assert_eq!(counted.get(db, &node_key(key)).unwrap().unwrap().len(), 24);
+    assert_eq!(scan_ranked(&counted, db, true, None).unwrap(), [(key, moved.x)]);
+}
+
+#[test]
+fn order_cell_boundaries_and_invalid_extensions() {
+    let x = 1.0f64;
+    assert!(cells::same(x.next_down(), x.next_up()));
+    assert!(cells::same(-x.next_up(), -x.next_down()));
+    assert!(cells::same(-0.0, 0.0));
+    assert!(cells::same(x, x + 0.00095));
+    assert!(!cells::same(x, x + 0.001));
+    assert!(!cells::same(x, x + 1.0 / 512.0));
+    assert!(!cells::same(x - 1.0 / 1024.0, x));
+    assert!(!cells::same(f64::MIN, f64::MAX));
+    let node = RankNode { x, r: 0.0, out_weight: 1.0 };
+    for invalid in [x, 2.0, f64::INFINITY, f64::NAN] {
+        let mut bytes = node.encode().to_vec();
+        bytes.extend_from_slice(&invalid.to_le_bytes());
+        assert_eq!(StoredNode::decode(&bytes).unwrap_err().code, ErrorCode::Corrupted);
+    }
+    assert_eq!(cells::parse(&[TAG_ORDER; 16]).unwrap_err().code, ErrorCode::Corrupted);
 }

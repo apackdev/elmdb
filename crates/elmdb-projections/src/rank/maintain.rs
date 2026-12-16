@@ -123,7 +123,7 @@ pub fn apply_deltas<W: KvMut>(
                 }
             }
         }
-        old_state.insert(src, (node, old_edges));
+        old_state.insert(src, (node.node, old_edges));
     }
 
     // Step 1: Add newly-live nodes (initially x = 0, r = teleport) and remove newly-dead nodes.
@@ -131,7 +131,7 @@ pub fn apply_deltas<W: KvMut>(
         if load_node(txn, db, k)?.is_none() {
             let n = RankNode { x: 0.0, r: teleport, out_weight: 0.0 };
             budget.replace(0.0, 0.0, n.x, n.r)?;
-            save_node(txn, db, k, None, n, meta.epsilon, budget.layout)?;
+            save_node(txn, db, k, None, n, meta.epsilon, &mut budget.layout)?;
             meta.node_count = meta.node_count.saturating_add(1);
         }
     }
@@ -148,15 +148,15 @@ pub fn apply_deltas<W: KvMut>(
                         continue;
                     }
                     if let Some(old) = load_node(txn, db, dst)? {
-                        let mut dn = old;
+                        let mut dn = old.node;
                         budget.add_residual(&mut dn, -mass * prob)?;
-                        save_node(txn, db, dst, Some(old), dn, meta.epsilon, budget.layout)?;
+                        save_node(txn, db, dst, Some(old), dn, meta.epsilon, &mut budget.layout)?;
                     }
                 }
             }
             budget.replace(old_node.x, old_node.r, 0.0, 0.0)?;
             txn.del(db, &node_key(k))?;
-            txn.del(db, &order_key(old_node.x, k))?;
+            txn.del(db, &order_key(old_node.indexed_x, k))?;
             let old = DirtyKey::queued(budget.layout, k, old_node.r, meta.epsilon);
             update_dirty(txn, db, old, None, false)?;
             meta.node_count = meta.node_count.saturating_sub(1);
@@ -169,7 +169,7 @@ pub fn apply_deltas<W: KvMut>(
         if dead_set.contains(&src) {
             continue;
         }
-        let Some(mut node) = load_node(txn, db, src)? else {
+        let Some(node) = load_node(txn, db, src)? else {
             continue;
         };
         let new_edges = live_out_edges(txn, dbs, db, src, relations, weighted)?;
@@ -193,8 +193,8 @@ pub fn apply_deltas<W: KvMut>(
         }
 
         let old = node;
-        node.out_weight = new_out_w;
-        save_node(txn, db, src, Some(old), node, meta.epsilon, budget.layout)?;
+        let node = RankNode { out_weight: new_out_w, ..old.node };
+        save_node(txn, db, src, Some(old), node, meta.epsilon, &mut budget.layout)?;
     }
 
     for (dst, delta_r) in residual_adjust {
@@ -202,9 +202,9 @@ pub fn apply_deltas<W: KvMut>(
             continue;
         }
         if let Some(old) = load_node(txn, db, dst)? {
-            let mut dn = old;
+            let mut dn = old.node;
             budget.add_residual(&mut dn, delta_r)?;
-            save_node(txn, db, dst, Some(old), dn, meta.epsilon, budget.layout)?;
+            save_node(txn, db, dst, Some(old), dn, meta.epsilon, &mut budget.layout)?;
         }
     }
 
@@ -390,6 +390,7 @@ impl IndexedMaxHeap {
 pub(super) struct WorkingNode {
     pub(super) key: EntityKey,
     pub(super) orig_x: f64,
+    indexed_x: f64,
     pub(super) orig_r: f64,
     pub(super) node: RankNode,
     repair_dirty: bool,
@@ -426,10 +427,17 @@ impl<'a> RankWorkingSet<'a> {
     }
 
     #[inline]
-    pub(super) fn push_node(&mut self, key: EntityKey, node: RankNode) -> NodeIdx {
+    pub(super) fn push_node(&mut self, key: EntityKey, node: StoredNode) -> NodeIdx {
         debug_assert!(self.nodes.len() < u32::MAX as usize);
         let idx = NodeIdx(self.nodes.len() as u32);
-        self.nodes.push(WorkingNode { key, orig_x: node.x, orig_r: node.r, node, repair_dirty: false });
+        self.nodes.push(WorkingNode {
+            key,
+            orig_x: node.x,
+            orig_r: node.r,
+            node: node.node,
+            indexed_x: node.indexed_x,
+            repair_dirty: false,
+        });
         self.key_to_idx.insert(key, idx);
         self.adj_cache.push(None);
         self.heap.register_node();
@@ -653,9 +661,7 @@ pub fn drain_pushes_in_txn<W: KvMut>(
     for key in stale_dirty {
         txn.del(db, &key)?;
     }
-    if !budget.matches(ws.budget) {
-        ws.budget.save(txn, db, meta)?;
-    }
+    let mut updated = ws.budget;
     let mut nodes = ws.into_nodes();
     nodes.sort_unstable_by_key(|wn| wn.key);
     for wn in nodes {
@@ -667,15 +673,14 @@ pub fn drain_pushes_in_txn<W: KvMut>(
             if !node.x.is_finite() || !node.r.is_finite() {
                 return Err(ElmdbError::new(ErrorCode::Internal, "non-finite Push PageRank node state"));
             }
-            if x_changed {
-                txn.del(db, &order_key(wn.orig_x, ek))?;
-                txn.put(db, &order_key(node.x, ek), &[])?;
-            }
-            txn.put(db, &node_key(ek), &node.encode())?;
+            cells::write(txn, db, &mut updated.layout, ek, Some(wn.indexed_x), node)?;
         }
         let before = DirtyKey::queued(budget.layout, ek, wn.orig_r, eps);
         let after = DirtyKey::queued(budget.layout, ek, node.r, eps);
         update_dirty(txn, db, before, after, wn.repair_dirty)?;
+    }
+    if budget != updated {
+        updated.save(txn, db, meta)?;
     }
 
     Ok(pushes)
@@ -910,7 +915,7 @@ pub fn rebuild_in_txn<W: KvMut>(
     for (u, &ek) in live_keys.iter().enumerate() {
         let node = RankNode { x: x[u], r: r[u], out_weight: out_weights[u] };
         budget.replace(0.0, 0.0, node.x, node.r)?;
-        save_node(txn, db, ek, None, node, meta.epsilon, budget.layout)?;
+        save_node(txn, db, ek, None, node, meta.epsilon, &mut budget.layout)?;
     }
     budget.save(txn, db, meta)
 }

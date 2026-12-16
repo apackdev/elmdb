@@ -15,6 +15,8 @@ pub const BACKUP_MARKER: &str = ".elmdb-backup";
 #[must_use]
 pub struct BackupLease {
     _marker: Handle,
+    #[cfg(windows)]
+    _directory: Option<File>,
 }
 
 impl BackupLease {
@@ -26,7 +28,22 @@ impl BackupLease {
             Err(err) => return Err(err),
         };
         file.try_lock_shared()?;
-        Self::validate(file, &path).map(Some)
+        let lease = Self::validate(file, &path)?;
+        #[cfg(windows)]
+        let lease = {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Deny renaming the directory itself for the reader's lifetime,
+            // including the interval after a publisher closes its marker.
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            const SHARE_READ_WRITE: u32 = 3;
+            let pin = File::options()
+                .read(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .share_mode(SHARE_READ_WRITE)
+                .open(dir)?;
+            Self { _directory: Some(pin), ..lease }
+        };
+        Ok(Some(lease))
     }
 
     pub fn for_publication(path: &Path) -> io::Result<Self> {
@@ -42,13 +59,31 @@ impl BackupLease {
         if marker != Handle::from_path(path)? {
             return Err(io::Error::new(ErrorKind::WouldBlock, "backup generation changed"));
         }
-        Ok(Self { _marker: marker })
+        Ok(Self {
+            _marker: marker,
+            #[cfg(windows)]
+            _directory: None,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn readers_pin_the_directory_even_between_publication_checks_and_rename() {
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("backup");
+        let displaced = parent.path().join("old");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join(BACKUP_MARKER), b"one").unwrap();
+        let lease = BackupLease::open(&path).unwrap().unwrap();
+        assert!(std::fs::rename(&path, &displaced).is_err());
+        drop(lease);
+        std::fs::rename(&path, &displaced).unwrap();
+    }
 
     #[test]
     fn publication_excludes_new_openers_and_rejects_a_displaced_marker() {

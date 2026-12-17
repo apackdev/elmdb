@@ -2329,13 +2329,25 @@ fn try_bind_filtered_value_order_selects_matching_single_field_index() {
     use elmdb_engine::commit::Engine;
     use elmdb_projections::registry::{BuildPolicy, ProjectionRegistry};
     use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
-    use elmdb_storage::{DbFlags, KvBytes, KvCursor, KvRead, StorageError, SubDbHandle};
+    use elmdb_storage::{DbFlags, KvBytes, KvRead, StorageError, SubDbHandle};
     use elmdb_wire::WireOp;
+    use std::cell::Cell;
     use std::ops::Bound;
 
-    /// Thin `KvRead` wrapper that enables `count_in` over `SimKvStore` so selectivity-driven
-    /// `FilteredValueOrder` planning is directly exercised in `elmdb-query` unit tests.
-    struct CountedRead<'a, R: KvRead>(&'a R);
+    #[derive(Clone, Copy)]
+    enum Mode {
+        Snapshot,
+        Tracked,
+        Write,
+        NoFilterCount,
+    }
+
+    struct CountedRead<'a, R: KvRead> {
+        inner: &'a R,
+        mode: Cell<Mode>,
+        counts: Cell<usize>,
+        type_db: SubDbHandle,
+    }
 
     impl<'a, R: KvRead> KvRead for CountedRead<'a, R> {
         type Cursor<'c>
@@ -2344,15 +2356,15 @@ fn try_bind_filtered_value_order_selects_matching_single_field_index() {
             Self: 'c;
 
         fn get(&self, db: SubDbHandle, key: &[u8]) -> std::result::Result<Option<KvBytes<'_>>, StorageError> {
-            self.0.get(db, key)
+            self.inner.get(db, key)
         }
 
         fn cursor(&self, db: SubDbHandle) -> std::result::Result<Self::Cursor<'_>, StorageError> {
-            self.0.cursor(db)
+            self.inner.cursor(db)
         }
 
         fn entries(&self, db: SubDbHandle) -> std::result::Result<u64, StorageError> {
-            self.0.entries(db)
+            self.inner.entries(db)
         }
 
         fn count_in(
@@ -2361,37 +2373,23 @@ fn try_bind_filtered_value_order_selects_matching_single_field_index() {
             start: Bound<&[u8]>,
             end: Bound<&[u8]>,
         ) -> std::result::Result<Option<u64>, StorageError> {
-            let mut cur = self.0.cursor(db)?;
-            let mut entry = match start {
-                Bound::Unbounded => cur.first()?,
-                Bound::Included(k) => cur.seek_ge(k)?,
-                Bound::Excluded(k) => match cur.seek_ge(k)? {
-                    Some((found, _)) if found.as_ref() == k => cur.next()?,
-                    other => other,
-                },
-            };
-            let mut count = 0u64;
-            while let Some((k, _)) = entry {
-                let in_end = match end {
-                    Bound::Unbounded => true,
-                    Bound::Included(hi) => k.as_ref() <= hi,
-                    Bound::Excluded(hi) => k.as_ref() < hi,
-                };
-                if !in_end {
-                    break;
-                }
-                count += 1;
-                entry = cur.next()?;
+            self.counts.set(self.counts.get() + 1);
+            if matches!(self.mode.get(), Mode::NoFilterCount) && db != self.type_db {
+                return Ok(None);
             }
-            Ok(Some(count))
+            self.inner.count_in(db, start, end)
         }
 
         fn txnid(&self) -> u64 {
-            self.0.txnid()
+            self.inner.txnid()
         }
 
         fn is_read_only(&self) -> bool {
-            self.0.is_read_only()
+            !matches!(self.mode.get(), Mode::Write)
+        }
+
+        fn tracks_reads(&self) -> bool {
+            matches!(self.mode.get(), Mode::Tracked)
         }
 
         fn open_subdb_existing(
@@ -2399,11 +2397,11 @@ fn try_bind_filtered_value_order_selects_matching_single_field_index() {
             name: &str,
             flags: DbFlags,
         ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
-            self.0.open_subdb_existing(name, flags)
+            self.inner.open_subdb_existing(name, flags)
         }
 
         fn is_integer_key(&self, db: SubDbHandle) -> std::result::Result<bool, StorageError> {
-            self.0.is_integer_key(db)
+            self.inner.is_integer_key(db)
         }
     }
 
@@ -2476,7 +2474,8 @@ fn try_bind_filtered_value_order_selects_matching_single_field_index() {
     let f_status = task_t.field_by_name("status").unwrap().id;
     let f_priority = task_t.field_by_name("priority").unwrap().id;
 
-    let counted_ro = CountedRead(&ro);
+    let counted_ro =
+        CountedRead { inner: &ro, mode: Cell::new(Mode::Snapshot), counts: Cell::new(0), type_db: eng.dbs().adj };
     let mut noop = NoopReadRecorder;
     let collators = CollatorCache::default();
     let mut ctx = ExecCtx {
@@ -2519,12 +2518,23 @@ fn try_bind_filtered_value_order_selects_matching_single_field_index() {
         _ => panic!("expected FilteredValueOrder(z_idx_priority)"),
     }
 
+    assert_eq!(counted_ro.counts.get(), 2);
+
     // Low-selectivity filter ("urgent": 4 of 40 rows -> 2*5*40=400 >= 4*4=16) must decline.
     let urgent_filter = LogicalNode::Filter {
         input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: task_t.id, include_trashed: false })),
         expr: FilterExpr::Eq(f_status, CanonicalValue::String("urgent".into())),
     };
     assert!(try_bind_filtered_value_order(&mut ctx, &urgent_filter, &order, None, Some(5)).unwrap().is_none());
+
+    // Cardinality estimates must never add a tracked or write dependency.
+    // If only the type supports counting, don't enumerate filter postings.
+    for (mode, expected_counts) in [(Mode::Tracked, 0), (Mode::Write, 0), (Mode::NoFilterCount, 2)] {
+        counted_ro.mode.set(mode);
+        counted_ro.counts.set(0);
+        assert!(try_bind_filtered_value_order(&mut ctx, &open_filter, &order, None, Some(5)).unwrap().is_none());
+        assert_eq!(counted_ro.counts.get(), expected_counts);
+    }
 }
 
 #[test]

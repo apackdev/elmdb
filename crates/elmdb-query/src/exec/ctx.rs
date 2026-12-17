@@ -158,9 +158,13 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
         find_ready_trigram_index_with_meta(self.txn, &self.dbs, self.meta_cache, self.schema, type_id, field)
     }
 
-    /// Records an `ext_id` read directly from an index posting (`store_ext_id: true`), charging
+    /// Records an `ext_id` from an index posting or an already loaded row, charging
     /// its memory footprint against the query's `ExecBudgets::max_heap_bytes` (`64 MiB` default).
-    pub(super) fn record_resolved_ext_id(&mut self, key: EntityKey, ext_id: Option<String>) -> Result<()> {
+    pub(super) fn record_resolved_ext_id(
+        &mut self,
+        key: EntityKey,
+        ext_id: Option<impl AsRef<str> + Into<String>>,
+    ) -> Result<()> {
         if !self.collect_ext_ids {
             return Ok(());
         }
@@ -170,8 +174,8 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
         if self.resolved_ext_ids.contains_key(&key) {
             return Ok(());
         }
-        self.charge_heap(s.len().saturating_add(48))?;
-        self.resolved_ext_ids.insert(key, s);
+        self.charge_heap(s.as_ref().len().saturating_add(48))?;
+        self.resolved_ext_ids.insert(key, s.into());
         Ok(())
     }
 

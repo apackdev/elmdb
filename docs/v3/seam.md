@@ -89,7 +89,7 @@ Once `elmdb` cuts over to `hardwood`, the following v2 LMDB-specific subsystems 
 
 ## 4. Asks of `hardwood`'s Door
 
-This is the single canonical inventory of what `elmdb` needs at `hardwood`'s public door (referenced from [api-decisions.md](api-decisions.md)), split into what is decided in [spankyed/hardwood#202](https://github.com/spankyed/hardwood/pull/202) (alongside [spankyed/hardwood#212](https://github.com/spankyed/hardwood/pull/212), `#217`–`#220`, all on `hardwood` `master` `82f2845`) (§4.1) and the remaining open pre-stage-5 asks (§4.2).
+This is the single canonical inventory of what `elmdb` needs at `hardwood`'s public door (referenced from [api-decisions.md](api-decisions.md)), split into what is decided in [spankyed/hardwood#202](https://github.com/spankyed/hardwood/pull/202) (alongside [spankyed/hardwood#212](https://github.com/spankyed/hardwood/pull/212), `#217`–`#220`, all on `hardwood` `master` `82f2845`) (§4.1) and what has landed since, with what v3 does without (§4.2).
 
 ### 4.1 Decided in `spankyed/hardwood#202` (in `hardwood/docs/plan.md` on `master` `82f2845`)
 
@@ -146,7 +146,7 @@ Each item below records the `hardwood` session's decision in [spankyed/hardwood#
 
 ---
 
-### 4.2 Landed on `hardwood` `eb8bb89` & Remaining Performance Asks
+### 4.2 Landed on `hardwood`, and the Design Settled
 
 **Landed on `hardwood` `master` (`eb8bb89`) and wired in `elmdb` `feat/elmdb-v3`:**
 - **Open recovery report (`#217`, `#218`):** `Db::restored() -> Option<Commit>` with sync-free open (`open.syncs-nothing`).
@@ -154,10 +154,29 @@ Each item below records the `hardwood` session's decision in [spankyed/hardwood#
 - **Zero-write read-only open (`#263`):** `hardwood::ReadOnly::open` verified on read-only mounts (`scripts/check-read-only-mount.py`).
 - **Header classification (`NotADatabase`, `WrongFormat`, `Corrupted`), `Options::feed_cap_segments` (`unsafeTestFeedCapSegments`), `Options::test_no_sync` (`unsafeTestNoSync`), `Snap::seq()`, `Tx::seq()`, `Tx::holds()`, and `Db::durable` / `Db::wait_durable`.**
 
-**Remaining upstream performance asks (non-blocking for v3 cutover):**
-- `spankyed/hardwood#273`: Batched / resumed sorted descent (`k` sorted keys in one pass).
-- `spankyed/hardwood#274`: Zero-copy closure-based point reads and scans (`get_with` / `scan_with`).
-- `spankyed/hardwood#275`: Larger branch page fanout (16 KiB branches).
+**The last three performance asks, answered:**
+- `spankyed/hardwood#273`, many sorted keys in one descent: built as `get_many_with` and wired through `KvRead::get_many_with`.
+- `spankyed/hardwood#274`, reads that borrow a row's bytes: built as `get_with` and `scan_with` and wired through `KvRead`.
+- `spankyed/hardwood#275`, larger branch pages: decided 2026-12-17. The default page stays 4 KiB and the file format does not change. v3 opens its databases at that default, and its covering entries are capped at 900 B for it ([clustering-and-covering.md](clustering-and-covering.md) §1.2).
+
+**Settled (2026-12-17): `hardwood`'s door and file format serve v3 as they are**, at `hardwood` `master` `6765d59d` (format version 8). The pin in `Cargo.toml` is older (`45f2227d`); the door's signatures and the format version are the same at both. v3 asks for no change to the door or the format before its cutover.
+
+Do not pin a commit from `d6795da6` (`spankyed/hardwood#460`) up to the one before `6765d59d` (`spankyed/hardwood#475`). There a database kept up to 8 MiB of page buffers after a write, and `maintenance_heap_bounds` refuses it: `full_rebuild` grew 296 bytes an entity at `ee89f428`, where 256 are allowed. With the buffers given back it grows 72.
+
+Six things §4.1 records as decided are not on the door at `6765d59d`. v3 does not wait for them:
+- **A database shared across threads (Ask 2):** a `hardwood` database is still one thread's. The thread that opened `elmdb`'s keeps its own reader; every other thread reads through the store's actor thread, which serves one read scope at a time. So reads from worker threads wait for each other.
+- **The `Ranges::maintains` skip when a unit becomes a write (Asks 1 and 6):** a unit that read keys a maintenance commit then changed is refused as any conflict is, and the caller runs it again. Nothing wrong is committed. The commits v3 marks are an index build's staging and its cleanup, the reclaim at open, and feed pruning. How often a unit meets one has not been measured.
+- **Listing trees and cursors (`trees()`, `cursors()`, `Tx::cursor(name)`):** `elmdb` keeps its own list of trees (`META_TREE_MANIFEST`) and its own record of each cursor (in `meta`), which a snapshot read checks against `Snap::cursor`.
+- **`stat`:** `admin.stats()` answers from `elmdb`'s own trees and reports `freelist_pages` as `0`. Free and waiting pages, journal length and reader counts are not available.
+- **`export`:** `backup_to` copies from a `Db::read_kept` snapshot into a new database.
+- **`Db::vacuum`:** `spankyed/hardwood#194` was closed without merging, so there is no call to compact a file on demand.
+
+Three more that `hardwood` plans or that this repository asked for, and v3 does not wait for:
+- **`dump`:** v3 has its own (`crates/elmdb/src/dump.rs`).
+- **`verify`:** v3 has nothing in its place. `check()` holds `elmdb`'s rows and indexes against each other and does not check the pages of a `hardwood` file.
+- **Pages of long values in `Snap::pages_read()`:** still not counted (50 values of 2,000 bytes read, one page counted), so the page counts in `read_counts.rs` are of tree pages alone ([clustering-and-covering.md](clustering-and-covering.md) §4).
+
+`hardwood`'s format freezes when v3 ships. A need found before then is a new ask, added here.
 
 ---
 

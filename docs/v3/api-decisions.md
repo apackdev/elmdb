@@ -290,7 +290,7 @@ The database keeps the most recent catalog transition and at most 65,535 eligibl
 
 ## What v3 Asks of Hardwood's Door
 
-The complete, authoritative inventory of `elmdb`'s storage seam and remaining upstream performance asks on `hardwood` (pinned at `eb8bb89`) is maintained in **[seam.md](seam.md) §4** so both documents never drift. Nothing in `hardwood` is edited from the `elmdb` side.
+The complete, authoritative inventory of `elmdb`'s storage seam and of what it asks of `hardwood` is maintained in **[seam.md](seam.md) §4** so both documents never drift. Nothing in `hardwood` is edited from the `elmdb` side.
 
 ---
 

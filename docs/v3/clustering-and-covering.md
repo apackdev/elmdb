@@ -8,9 +8,9 @@
   - Put `ext_id` in postings **per index** (`Value`/`Order` default `true` with per-index opt-out; always `false` for `Text`, `Trigram`, `Vector`, `Rank`), acknowledging the ~2× posting-size / half-entries-per-leaf tradeoff on short-key `Value` indexes.
   - Keep `InvalidationIndex` for structured watches, use `hardwood::Db::{read_tracked, changes}` for closure watches, and defer incremental Top-K until after re-measuring (Section 3 approved).
 - **Related Upstream Asks:**
-  - `spankyed/hardwood#273` — Batched / resumed sorted descent (`k` sorted keys in one pass)
-  - `spankyed/hardwood#274` — Zero-copy closure-based point reads and scans (`get_with` / `scan_with`)
-  - `spankyed/hardwood#275` — Larger branch page fanout (open ask; **not** assumed in any figure below)
+  - `spankyed/hardwood#273` — Batched / resumed sorted descent (`k` sorted keys in one pass): built, wired as `KvRead::get_many_with`
+  - `spankyed/hardwood#274` — Zero-copy closure-based point reads and scans: built, wired as `KvRead::{get_with, scan_with}`
+  - `spankyed/hardwood#275` — Larger branch page fanout: decided 2026-12-17, the page stays 4 KiB (**not** assumed in any figure below)
   - `spankyed/hardwood#263` — Read-only open with in-memory journal replay (crash/SIGKILL durability requirement posted)
 
 ---
@@ -65,7 +65,7 @@ IndexKind::Value {
     - **Short messages (user prompts, placeholders, short replies where total entry `<= 900 B`, i.e. `text <= ~700 B`):** every `include` field (including full `text`) is stored inline (`has_deferred_fields = 0`). Served **100% from the covering scan, 0 primary lookups, 0 spills**.
     - **Median/long messages (where full covering entry would exceed `900 B`):** all non-text metadata fields (`sender`, `timestamp`, `status`, `responseTimestamp`, `forkable`, `isCommand`, `command`, `autoHide`, `asUser`, `compacted`, etc. — ~155 B) + `ext_id` (26 B) + optional 256 B UTF-8 preview (~440 B total, well under `900 B`!) are stored inline, and `text` carries a 1-byte `ReadFromPrimary` marker (`has_deferred_fields = 1`).
       - **Metadata / thread-preview / virtualized-list reads:** **0 primary lookups, 0 spills**.
-      - **Full-text reads of a `has_deferred_fields = 1` row:** reads `text` from primary `dbs.entities` (or `dbs.blobs` if `> 4 KiB`) on demand (or sorted-batched once `hardwood#273` lands).
+      - **Full-text reads of a `has_deferred_fields = 1` row:** reads `text` from primary `dbs.entities` (or `dbs.blobs` if `> 4 KiB`) on demand, sorted and batched through `get_many_with`.
       - **Zero spill duplication & zero spill rewrites on streaming folds!**
 
 ### 1.3 Whole Thread Open Across All 3 Queries (`messages` + `childrenOfMessages` + `textOf`)
@@ -154,7 +154,7 @@ Because a covering entry stores a second copy of selected primary fields:
   - Whole thread open (eager full text, 50 short 400 B + 50 median 2 KiB msgs + 100 blocks + 3 child probes):
     - `snapshots == 1`, `actor_hops == 0`
     - `hw_scans == 10`, `hw_scan_rows == 200`, `ext_id_gets == 0`, `entity_gets == 50` (0 for short msgs, 0 for blocks, 1 per >900 B msg)
-    - `pages_read <= 115` (`Snap::pages_read()` includes both tree and primary overflow spill pages; measured `91` total = `41` tree pages + `50` primary spill pages)
+    - `pages_read <= 115` (measured `91`; `Snap::pages_read()` counts tree pages alone, so the `50` pages the long messages' text lies in are not among them)
 
 ---
 
@@ -218,8 +218,8 @@ Extracted from `apack` `default-setup`'s `apack.json`, `@apackdev/sdk`'s `sdk-en
 
 ## 4. Integration with Upstream `hardwood` Asks
 
-1. **Batched / resumed sorted descent (`spankyed/hardwood#273`):** `TerminalSpec::Rows` (`crates/elmdb-query/src/exec/terminal.rs`) already sorts and deduplicates uncached `EntityKey`s per 256-key batch in ascending order. Once `hardwood#273` lands, replace the per-key `txn.get` loop inside `TerminalSpec::Rows` (and `ids()` fallback resolution on `Text`/`Trigram`) with a single `KvRead::get_many_sorted` call.
-2. **Closure reads & scans (`spankyed/hardwood#274`):** Eliminates per-row `Vec<u8>` allocation in `HardwoodSnapTxn::{get, hw_scan}` once `Snap::get_with` / `Snap::scan_with` lands.
-3. **Larger branch pages (`spankyed/hardwood#275`):** Open format ask (not assumed in any measurement above); would reduce 1M-row tree height from 4 to 3.
+1. **Batched / resumed sorted descent (`spankyed/hardwood#273`):** `TerminalSpec::Rows` (`crates/elmdb-query/src/exec/terminal.rs`) already sorts and deduplicates uncached `EntityKey`s per 256-key batch in ascending order. Built: `TerminalSpec::Rows` reads each batch with one `KvRead::get_many_with` call.
+2. **Closure reads & scans (`spankyed/hardwood#274`):** Built: `KvRead::{get_with, scan_with}` hand a closure the row's bytes, with no `Vec<u8>` for each row.
+3. **Larger branch pages (`spankyed/hardwood#275`):** Decided 2026-12-17: the default page stays 4 KiB and the format does not change ([seam.md](seam.md) §4.2). No measurement above assumed otherwise.
 4. **Read-only open with in-memory journal replay (`spankyed/hardwood#263`):** Unblocks read-only mounts (`EROFS`) without losing durable commits after a crash/SIGKILL prior to `close()`.
-5. **`Snap::pages_read()` spill accounting:** Note that `hardwood::Store::read_spilled()` currently does not increment `Store::read`, so overflow page reads for values `> page_size / 4` are tracked separately until `hardwood` includes them in `pages_read()`.
+5. **`Snap::pages_read()` spill accounting:** Note that `hardwood::Store::read_spilled()` currently does not increment `Store::read`, so overflow page reads for values `> page_size / 4` are not in any `pages_read` figure. v3 does not wait for `hardwood` to include them ([seam.md](seam.md) §4.2).

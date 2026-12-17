@@ -146,7 +146,7 @@ Each item below records the `hardwood` session's decision in [spankyed/hardwood#
 
 ---
 
-### 4.2 Landed on `hardwood` `eb8bb89` & Remaining Performance Asks
+### 4.2 Landed on `hardwood`, and the Design Settled
 
 **Landed on `hardwood` `master` (`eb8bb89`) and wired in `elmdb` `feat/elmdb-v3`:**
 - **Open recovery report (`#217`, `#218`):** `Db::restored() -> Option<Commit>` with sync-free open (`open.syncs-nothing`).
@@ -154,10 +154,20 @@ Each item below records the `hardwood` session's decision in [spankyed/hardwood#
 - **Zero-write read-only open (`#263`):** `hardwood::ReadOnly::open` verified on read-only mounts (`scripts/check-read-only-mount.py`).
 - **Header classification (`NotADatabase`, `WrongFormat`, `Corrupted`), `Options::feed_cap_segments` (`unsafeTestFeedCapSegments`), `Options::test_no_sync` (`unsafeTestNoSync`), `Snap::seq()`, `Tx::seq()`, `Tx::holds()`, and `Db::durable` / `Db::wait_durable`.**
 
-**Remaining upstream performance asks (non-blocking for v3 cutover):**
-- `spankyed/hardwood#273`: Batched / resumed sorted descent (`k` sorted keys in one pass).
-- `spankyed/hardwood#274`: Zero-copy closure-based point reads and scans (`get_with` / `scan_with`).
-- `spankyed/hardwood#275`: Larger branch page fanout (16 KiB branches).
+**The last three performance asks, answered:**
+- `spankyed/hardwood#273`, many sorted keys in one descent: built as `get_many_with` and wired through `KvRead::get_many_with`.
+- `spankyed/hardwood#274`, reads that borrow a row's bytes: built as `get_with` and `scan_with` and wired through `KvRead`.
+- `spankyed/hardwood#275`, larger branch pages: decided 2026-12-17. The default page stays 4 KiB and the file format does not change. v3 opens its databases at that default, and its covering entries are capped at 900 B for it ([clustering-and-covering.md](clustering-and-covering.md) §1.2).
+
+**Settled (2026-12-17): `hardwood`'s door and file format serve v3 as they are**, at `hardwood` `master` `ee89f428` (format version 8). The pin in `Cargo.toml` is older (`45f2227d`); the door's signatures and the format version are the same at both. v3 asks for no change to the door or the format before its cutover.
+
+Four things §4.1 records as decided are not on the door at that commit. v3 does not wait for them:
+- **Listing trees and cursors (`trees()`, `cursors()`, `Tx::cursor(name)`):** `elmdb` keeps its own list of trees (`META_TREE_MANIFEST`) and its own record of each cursor (in `meta`), which a snapshot read checks against `Snap::cursor`.
+- **`stat`:** `admin.stats()` answers from `elmdb`'s own trees and reports `freelist_pages` as `0`. Free and waiting pages, journal length and reader counts are not available.
+- **`export`:** `backup_to` copies from a `Db::read_kept` snapshot into a new database.
+- **`Db::vacuum`:** `spankyed/hardwood#194` was closed without merging, so there is no call to compact a file on demand.
+
+`hardwood`'s format freezes when v3 ships. A need found before then is a new ask, added here.
 
 ---
 

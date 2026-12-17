@@ -52,6 +52,35 @@ pub(super) fn score_leg_uses_limit_hint(spec: &ScoreSpec, has_candidates: bool) 
     }
 }
 
+/// Resolve point ranks only when all outstanding contenders fit one batch.
+/// For larger sets RRF widens its sorted window instead.
+fn resolve_rank_contenders<R: KvRead>(
+    ctx: &mut ExecCtx<'_, R>,
+    index_id: IndexId,
+    contenders: impl Iterator<Item = EntityKey>,
+    cache: &mut FxHashMap<EntityKey, Option<u64>>,
+) -> Result<()> {
+    let mut keys = [EntityKey(0); rank::ORDINAL_BATCH];
+    let mut len = 0;
+    for key in contenders.filter(|key| !cache.contains_key(key)) {
+        let Some(slot) = keys.get_mut(len) else {
+            return Ok(());
+        };
+        *slot = key;
+        len += 1;
+    }
+    if len == 0 {
+        return Ok(());
+    }
+    let Some(db) = ctx.open_index_ro(index_id)? else {
+        return Ok(());
+    };
+    let budget = ScanBudget::new(&mut ctx.heap_used, ctx.budgets.max_heap_bytes, ctx.budgets.cancel);
+    rank::ordinal_ranks_budgeted(ctx.txn, db, &keys[..len], &budget, |key, rank| {
+        cache.insert(key, rank);
+    })
+}
+
 pub(super) fn ctx_retained_cache_bytes<R: KvRead>(ctx: &ExecCtx<'_, R>) -> usize {
     let raw_bytes: usize = ctx.raw_row_cache.values().map(|b| b.len().saturating_add(48)).sum();
     let ext_bytes: usize = ctx.resolved_ext_ids.values().map(|s| s.len().saturating_add(48)).sum();
@@ -700,7 +729,7 @@ pub(super) fn eval_score_signal<R: KvRead>(
                     }
                     // Progressive Fagin Threshold-Algorithm (TA) windowing when bounded by `limit_hint`:
                     // pulls small sorted windows (`max(16 * lim, 256)`) from index legs, resolves any
-                    // `RankIndex` point ranks for Top-`lim` contenders in O(log N) via `ordinal_rank_of`,
+                    // `RankIndex` point ranks for Top-`lim` contenders sharing one scan per marked cell,
                     // and stops as soon as the `lim`-th exact score strictly dominates all outside upper bounds!
                     if !ctx.force_unoptimized
                         && let Some(lim_u64) = limit_hint
@@ -815,7 +844,7 @@ pub(super) fn eval_score_signal<R: KvRead>(
                                     (known, miss)
                                 };
 
-                                // O(log N) `RankIndex` ordinal rank resolution for Top-`lim` contenders.
+                                // Exact `RankIndex` ordinal rank resolution for Top-`lim` contenders.
                                 let mut prelim: Vec<(EntityKey, f64, f64)> = seen_keys
                                     .iter()
                                     .map(|&ek| {
@@ -826,7 +855,7 @@ pub(super) fn eval_score_signal<R: KvRead>(
                                 prelim.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                                 let floor_known = prelim[lim - 1].1;
                                 // mutant-skip: replace > with >= in eval_score_signal
-                                // Heuristic gate for O(log N) point rank resolution; strict final domination check below holds exactness either way.
+                                // Heuristic gate for point rank resolution, strict final domination check below holds exactness either way.
                                 if floor_known > threshold_unseen {
                                     for (i, &(sub_spec, _)) in active.iter().enumerate() {
                                         // mutant-skip: delete ! in eval_score_signal
@@ -834,28 +863,17 @@ pub(super) fn eval_score_signal<R: KvRead>(
                                         if !leg_exhausted[i]
                                             && let ScoreSpec::RankIndex { index_id } = sub_spec
                                         {
-                                            let contenders: Vec<EntityKey> = prelim
+                                            let contenders = prelim
                                                 .iter()
                                                 .filter(|&&(_, kn, ms)| kn + ms >= floor_known)
                                                 .map(|&(ek, _, _)| ek)
-                                                .filter(|ek| !rank_maps[i].contains_key(ek))
-                                                .filter(|ek| !rank_point_cache[i].contains_key(ek))
-                                                .collect();
-                                            if contenders.len() <= 64
-                                                && let Some(rdb) = ctx.open_index_ro(*index_id)?
-                                            {
-                                                for ek in contenders {
-                                                    match rank::ordinal_rank_of(ctx.txn, rdb, ek)? {
-                                                        None => {
-                                                            rank_point_cache[i].insert(ek, None);
-                                                        }
-                                                        Some(Some(r0)) => {
-                                                            rank_point_cache[i].insert(ek, Some(r0));
-                                                        }
-                                                        Some(None) => break,
-                                                    }
-                                                }
-                                            }
+                                                .filter(|ek| !rank_maps[i].contains_key(ek));
+                                            resolve_rank_contenders(
+                                                ctx,
+                                                *index_id,
+                                                contenders,
+                                                &mut rank_point_cache[i],
+                                            )?;
                                         }
                                     }
                                 }

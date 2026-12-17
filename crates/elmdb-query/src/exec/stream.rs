@@ -470,12 +470,11 @@ impl StreamOp {
                     cap,
                     ctx.budgets.cut_scan(&mut ctx.heap_used, ctx.meta_cache),
                     |ek, _, raw, _| {
-                        let ext = if ctx.collect_ext_ids {
-                            value::decode_ext_id_from_main_value(raw, *is_covering)?
+                        if ctx.collect_ext_ids {
+                            tmp.push((ek, value::decode_ext_id_from_main_value(raw, *is_covering)?));
                         } else {
-                            None
-                        };
-                        tmp.push((ek, ext));
+                            out.push(ek, 0.0);
+                        }
                         Ok(())
                     },
                 )?;
@@ -498,7 +497,7 @@ impl StreamOp {
             Self::Filter { input, expr, include_trashed, in_batch, in_pos } => {
                 // Scale initial upstream pull to downstream demand (`cap`) and double up to
                 // `BATCH_SIZE` only when refills are needed — avoids pulling 256 index keys to
-                // answer `LIMIT 10` on high-selectivity filters (`openLowestTen`).
+                // answer `LIMIT 10` when the filter passes most rows.
                 let mut pull = cap.clamp(16, BATCH_SIZE) as u16;
                 while (out.len as usize) < cap {
                     if *in_pos >= in_batch.len as usize {
@@ -668,7 +667,9 @@ pub(super) fn eval_stream<R: KvRead>(
             Ok(op.with_limit(limit_hint))
         }
         LogicalNode::OrderSlice { input, order, after, limit } => {
-            eval_order_slice(ctx, input, order, after.as_ref(), *limit)
+            // Exists needs only the first match even if an ordered page is larger.
+            let take = limit.map(|k| k.min(limit_hint.unwrap_or(k)));
+            eval_order_slice(ctx, input, order, after.as_ref(), take)
         }
         LogicalNode::GraphAnalyze { .. } | LogicalNode::Terminal { .. } => {
             Err(ElmdbError::new(ErrorCode::InvalidArgument, "unexpected terminal/graph node inside stream"))

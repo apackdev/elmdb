@@ -4,7 +4,9 @@
 //! Verifies:
 //! - `enter_op()` + `LifecycleGuard::drop()` + `close()` `SeqCst` + `Condvar` drain handshake
 //!   guarantees `on_drained_close` NEVER runs while any `LifecycleGuard` still holds an `Arc<T>`
-//!   (`Arc::strong_count == 1` at close time, guaranteeing deterministic `mdb_env_close()`).
+//!   (`Arc::strong_count == 1` at close time).
+//! - Replacement drains active operations, excludes new readers during the callback, and releases
+//!   its claim on both success and failure.
 //! - Concurrent `close()` callers block on `close_cv` until closing finishes and observe the
 //!   exact same completion outcome (both `Ok(())` and `Err(DurabilityFailed)`).
 //! - Winner zero-timeout and bounded-yield timeouts wake unbounded (`None`) concurrent `close()`
@@ -91,6 +93,71 @@ fn enter_op_and_close_never_drop_handle_while_op_active() {
         assert_eq!(close_calls.load(Ordering::SeqCst), 1);
         let err = lifecycle.enter_op().err().expect("enter_op after close must fail");
         assert_eq!(err.code, ErrorCode::Closed);
+    });
+}
+
+/// The last operation can leave before or after replacement starts waiting.
+/// A replacement must own the claim and be the only remaining user of the old handle.
+#[test]
+fn exclusive_replace_drains_active_operations_and_releases_its_claim() {
+    explore(|| {
+        let lifecycle = Arc::new(DbLifecycle::new(1usize));
+        let held = lifecycle.enter_op().unwrap();
+        // A reader can see the old generation or the new one. Zero denotes the
+        // exclusive callback, during which no reader may hold a guard.
+        let visible = Arc::new(AtomicUsize::new(1));
+        let replace = {
+            let lifecycle = Arc::clone(&lifecycle);
+            let visible = Arc::clone(&visible);
+            thread::spawn(move || {
+                lifecycle
+                    .with_exclusive_replace(|old| {
+                        assert!(lifecycle.replacing.load(Ordering::SeqCst));
+                        assert_eq!(lifecycle.active_ops.load(Ordering::SeqCst), 0);
+                        // Only the handle slot and the replacement callback retain the old handle.
+                        assert_eq!(StdArc::strong_count(old), 2);
+                        visible.store(0, Ordering::SeqCst);
+                        thread::yield_now();
+                        visible.store(2, Ordering::SeqCst);
+                        Ok((Some(**old + 1), ()))
+                    })
+                    .unwrap();
+            })
+        };
+        thread::yield_now();
+        assert_eq!(*held, 1);
+        drop(held);
+        // Race publication, before join establishes a happens-before edge.
+        let reader = lifecycle.enter_op().unwrap();
+        assert_eq!(*reader, visible.load(Ordering::SeqCst));
+        drop(reader);
+        replace.join().unwrap();
+        assert!(!lifecycle.replacing.load(Ordering::SeqCst));
+        assert_eq!(*lifecycle.enter_op().unwrap(), 2);
+    });
+}
+
+#[test]
+fn failed_exclusive_replace_releases_claim_and_preserves_handle() {
+    explore(|| {
+        let lifecycle = Arc::new(DbLifecycle::new(1usize));
+        let held = lifecycle.enter_op().unwrap();
+        let replace = {
+            let lifecycle = Arc::clone(&lifecycle);
+            thread::spawn(move || {
+                lifecycle.with_exclusive_replace::<()>(|_| {
+                    assert!(lifecycle.replacing.load(Ordering::SeqCst));
+                    assert_eq!(lifecycle.active_ops.load(Ordering::SeqCst), 0);
+                    Err(ElmdbError::new(ErrorCode::Internal, "replacement failed"))
+                })
+            })
+        };
+        drop(held);
+        let err = replace.join().unwrap().unwrap_err();
+        assert_eq!(err.code, ErrorCode::Internal);
+        assert_eq!(err.message, "replacement failed");
+        assert!(!lifecycle.replacing.load(Ordering::SeqCst));
+        assert_eq!(*lifecycle.enter_op().unwrap(), 1);
     });
 }
 

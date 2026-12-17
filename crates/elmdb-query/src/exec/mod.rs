@@ -241,8 +241,8 @@ pub struct QueryOutput {
     pub next_cursor: Option<Cursor>,
     /// Allowance left for the caller to encode the continuation (if any).
     pub remaining_heap_bytes: usize,
-    /// External string IDs captured directly from index postings (`store_ext_id: true`) so
-    /// boundary materialization (`Ids` / `Hits` / cursors) avoids secondary primary-row lookups.
+    /// External IDs retained from index postings or rows so materializing
+    /// `Ids`, `Hits` and cursors can reuse them without another lookup.
     pub resolved_ext_ids: FxHashMap<EntityKey, String>,
 }
 

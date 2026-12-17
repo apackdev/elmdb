@@ -674,6 +674,169 @@ fn scoring_bm25f_vector_rank_fuzzy_recency_and_hybrid_fusion() {
     assert_eq!(lin_hits[0].key, k_hybrid);
 }
 
+#[test]
+fn rrf_shares_marked_cell_and_honors_cancellation_inside_ordinal_scan() {
+    use elmdb_query::{ExecMode, NoopReadRecorder};
+    use elmdb_storage::{DbFlags, KvBytes, StorageError, SubDbHandle};
+    use std::{cell::Cell, ops::Bound, sync::atomic::Ordering};
+
+    // Start counting node gets at the first prefix count, after the initial
+    // Top-K window. Cancel either there or inside a later exact-score batch.
+    struct Observe<'a, R> {
+        inner: &'a R,
+        rank_db: SubDbHandle,
+        counts: Cell<usize>,
+        gets: Cell<usize>,
+        cancel_at: Option<usize>,
+        cancel: AtomicBool,
+    }
+    impl<R: KvRead> KvRead for Observe<'_, R> {
+        type Cursor<'a>
+            = R::Cursor<'a>
+        where
+            Self: 'a;
+        fn get(&self, db: SubDbHandle, key: &[u8]) -> Result<Option<KvBytes<'_>>, StorageError> {
+            if db == self.rank_db && self.counts.get() > 0 && key.first() == Some(&rank::TAG_NODES) {
+                self.gets.set(self.gets.get() + 1);
+                if self.cancel_at == Some(self.gets.get()) {
+                    self.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            self.inner.get(db, key)
+        }
+        fn count_in(
+            &self,
+            db: SubDbHandle,
+            start: Bound<&[u8]>,
+            end: Bound<&[u8]>,
+        ) -> Result<Option<u64>, StorageError> {
+            if db == self.rank_db {
+                self.counts.set(self.counts.get() + 1);
+                if self.cancel_at == Some(0) {
+                    self.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            self.inner.count_in(db, start, end)
+        }
+        fn cursor(&self, db: SubDbHandle) -> Result<Self::Cursor<'_>, StorageError> {
+            self.inner.cursor(db)
+        }
+        fn entries(&self, db: SubDbHandle) -> Result<u64, StorageError> {
+            self.inner.entries(db)
+        }
+        fn txnid(&self) -> u64 {
+            self.inner.txnid()
+        }
+        fn open_subdb_existing(&self, name: &str, flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {
+            self.inner.open_subdb_existing(name, flags)
+        }
+        fn is_integer_key(&self, db: SubDbHandle) -> Result<bool, StorageError> {
+            self.inner.is_integer_key(db)
+        }
+    }
+
+    // Only n1 is outside the large cell. The second edge moves n2
+    // within that cell, and all 64 text hits lie beyond the first window.
+    let (engine, _reg, ids) = open_sim(BuildPolicy::EagerInSchemaChange);
+    let edge = |target: &str, weight: f64| WireOp::Link {
+        source: EntityTarget::ExternalId("n0".into()),
+        rel_kind: "CITES".into(),
+        target: EntityTarget::ExternalId(target.into()),
+        weight: Some(weight.to_bits()),
+        info: None,
+    };
+    let mut ops: Vec<_> = (0..1152)
+        .map(|i| WireOp::Create {
+            type_name: "Note".into(),
+            external_id: Some(format!("n{i}")),
+            fields: vec![("body".into(), CanonicalValue::String(if i >= 1088 { "latehit" } else { "other" }.into()))],
+        })
+        .collect();
+    // Apply the small correction before adding the rest of the nodes.
+    // Otherwise it falls below the large graph's convergence tolerance.
+    let rest = ops.split_off(3);
+    ops.push(edge("n1", 1.0));
+    engine.execute_batch(&ops).unwrap();
+    rank::flush_rank(&engine, ids.idx_rank).unwrap();
+    engine.execute_batch(&[edge("n2", 0.0001)]).unwrap();
+    rank::flush_rank(&engine, ids.idx_rank).unwrap();
+    engine.execute_batch(&rest).unwrap();
+    rank::flush_rank(&engine, ids.idx_rank).unwrap();
+    let text = ScoreSpec::Bm25f {
+        index_id: ids.idx_text,
+        query: "latehit".into(),
+        require_all: true,
+        prefix: false,
+        phrase: None,
+        top_k: None,
+    };
+    let plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Score {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type {
+                    type_id: ids.note_type,
+                    include_trashed: false,
+                })),
+                spec: ScoreSpec::Fuse {
+                    inputs: vec![(text, 10.0), (ScoreSpec::RankIndex { index_id: ids.idx_rank }, 0.01)],
+                    method: FuseMethod::Rrf { k: 60.0 },
+                },
+            }),
+            order: OrderSpec::Score(OrderDir::Desc),
+            after: None,
+            limit: Some(64),
+        }),
+        terminal: TerminalSpec::Hits { fields: None, highlights: false },
+    });
+    let qe = QueryEngine::default();
+    let expected =
+        qe.execute_with_mode(&engine, &plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+    let (ro, schema) = engine.begin_read_pinned().unwrap();
+    let tree = schema.index_by_id(ids.idx_rank).unwrap().tree_name();
+    let rank_db = ro.open_subdb_existing(&tree, DbFlags::DEFAULT).unwrap().unwrap();
+    for cancel_at in [None, Some(0), Some(37)] {
+        let spy = Observe {
+            inner: &ro,
+            rank_db,
+            counts: Cell::new(0),
+            gets: Cell::new(0),
+            cancel_at,
+            cancel: AtomicBool::new(false),
+        };
+        let budgets = ExecBudgets { cancel: Some(&spy.cancel), ..Default::default() };
+        let result = qe.execute_in_txn(&engine, &spy, &schema, &plan, budgets, &mut NoopReadRecorder);
+        assert_eq!(spy.counts.get(), 1);
+        if let Some(at) = cancel_at {
+            assert_eq!(result.unwrap_err().code, ErrorCode::Cancelled);
+            assert!(spy.gets.get() <= at.div_ceil(32) * 32, "read past cancelled batch");
+        } else {
+            assert_eq!(result.unwrap().result, expected.result);
+            assert_eq!(spy.gets.get(), 1151);
+        }
+    }
+
+    // Once the last corrections are gone, even a large tie regains
+    // direct Top-1 and point-ordinal reads without a rebuild.
+    drop(ro);
+    engine
+        .execute_batch(&["n0", "n1", "n2"].map(|id| WireOp::Trash { target: EntityTarget::ExternalId(id.into()) }))
+        .unwrap();
+    rank::flush_rank(&engine, ids.idx_rank).unwrap();
+    let (ro, _) = engine.begin_read_pinned().unwrap();
+    let spy = Observe {
+        inner: &ro,
+        rank_db,
+        counts: Cell::new(1),
+        gets: Cell::new(0),
+        cancel_at: None,
+        cancel: AtomicBool::new(false),
+    };
+    let winner = rank::scan_ranked(&spy, rank_db, false, Some(1)).unwrap()[0].0;
+    assert_eq!(spy.gets.get(), 0);
+    assert_eq!(rank::ordinal_rank_of(&spy, rank_db, winner).unwrap(), Some(Some(0)));
+    assert_eq!(spy.gets.get(), 1);
+}
+
 // ---------------------------------------------------------------------------
 // 3. Traversals (Hops, ShortestPath) & ALL 7 Deterministic Graph Analytics
 // ---------------------------------------------------------------------------
@@ -5400,6 +5563,228 @@ fn similarity_matches_independent_relations_oracle_across_random_graphs() {
             }
         }
     }
+}
+
+fn ordered_notes(
+    ids: &Ids,
+    expr: FilterExpr,
+    dir: OrderDir,
+    after: Option<Cursor>,
+    limit: u64,
+    terminal: TerminalSpec,
+) -> LogicalPlan {
+    LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Filter {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type {
+                    type_id: ids.note_type,
+                    include_trashed: false,
+                })),
+                expr,
+            }),
+            order: OrderSpec::Field { field: ids.score, dir, locale: None },
+            after,
+            limit: Some(limit),
+        }),
+        terminal,
+    })
+}
+
+fn seed_ordered_notes(row: impl Fn(i64) -> (&'static str, CanonicalValue)) -> SimHarness {
+    let (engine, reg, ids) = open_sim(BuildPolicy::EagerInSchemaChange);
+    let ops: Vec<_> = (0..2_000)
+        .map(|i| {
+            let (tag, score) = row(i);
+            WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some(format!("n-{i:04}")),
+                fields: vec![("tag".into(), CanonicalValue::String(tag.into())), ("score".into(), score)],
+            }
+        })
+        .collect();
+    engine.execute_batch(&ops).unwrap();
+    (engine, reg, ids)
+}
+
+#[test]
+fn filtered_order_probe_stops_before_cut_and_restarts_from_the_exact_cursor() {
+    // The 25-key first pull sees 16 short keys, then a 1,984-row cut group
+    // whose logical order is the reverse of its physical entity-key order.
+    let (engine, _reg, ids) = seed_ordered_notes(|i| {
+        let score = if i < 16 { format!("a-{i:04}") } else { format!("{}{:04}", "z".repeat(240), 2000 - i) };
+        (if i % 25 == 0 { "open" } else { "closed" }, CanonicalValue::String(score))
+    });
+    let qe = QueryEngine::default();
+    let budget = ExecBudgets { max_heap_bytes: 8_192, ..Default::default() };
+    let expr = FilterExpr::Eq(ids.tag, CanonicalValue::String("open".into()));
+    for dir in [OrderDir::Asc, OrderDir::Desc] {
+        let mut after = None;
+        for page in 0..3 {
+            let plan = ordered_notes(&ids, expr.clone(), dir, after, 1, TerminalSpec::Ids);
+            let out = qe.execute(&engine, &plan, budget).unwrap();
+            let reference = qe
+                .execute_with_mode(&engine, &plan, ExecBudgets::default(), elmdb_query::ExecMode::ForceUnoptimizedScan)
+                .unwrap();
+            assert_eq!(out.result, reference.result);
+            assert_eq!(out.next_cursor, reference.next_cursor);
+            assert_eq!(out.resolved_ext_ids.len(), 1);
+            assert_eq!(out.explain.residual_filters, 1);
+            if dir == OrderDir::Asc && page == 0 {
+                assert_eq!(out.explain.order_pushdown.as_deref(), Some("note_score"));
+                assert!(out.explain.rows_scanned <= 2);
+            } else {
+                assert!(out.explain.order_pushdown.is_none());
+                assert!(out.explain.pushed_filters.iter().any(|name| name == "TopKHeap"));
+            }
+            after = out.next_cursor;
+            assert!(after.is_some());
+        }
+    }
+}
+
+#[test]
+fn filtered_order_skew_streams_exact_prefix_and_range_postings() {
+    let (engine, _reg, ids) = seed_ordered_notes(|i| (if i < 680 { "closed" } else { "open" }, CanonicalValue::Int(i)));
+    let qe = QueryEngine::default();
+    let budget = ExecBudgets { max_heap_bytes: 1_024, ..Default::default() };
+    for expr in [
+        FilterExpr::StartsWith(ids.tag, "op".into()),
+        FilterExpr::Range { field: ids.tag, low: Some((CanonicalValue::String("op".into()), true)), high: None },
+    ] {
+        for terminal in [TerminalSpec::Count, TerminalSpec::Ids, TerminalSpec::Exists] {
+            let plan = ordered_notes(&ids, expr.clone(), OrderDir::Asc, None, 8, terminal);
+            let out = qe.execute(&engine, &plan, budget).unwrap();
+            let reference = qe
+                .execute_with_mode(&engine, &plan, ExecBudgets::default(), elmdb_query::ExecMode::ForceUnoptimizedScan)
+                .unwrap();
+            assert_eq!(out.result, reference.result);
+            assert_eq!(out.next_cursor, reference.next_cursor);
+            assert!(out.explain.pushed_filters.iter().any(|name| name == "ValueStream(note_tag)"));
+            if matches!(out.result, QueryResult::Exists(_)) {
+                assert_eq!(out.explain.rows_scanned, 0);
+            } else {
+                // 660 misses, then all 1,320 postings, retaining only eight winners.
+                assert!(out.explain.pushed_filters.iter().any(|name| name == "FilteredValueOrder(note_score)"));
+                assert!(out.explain.rows_scanned <= 660 + 1320 + 8);
+            }
+        }
+    }
+}
+
+#[test]
+fn filtered_order_exists_needs_no_sort_key_until_a_cursor_excludes_rows() {
+    let (engine, _reg, ids) = seed_ordered_notes(|i| {
+        let score = if i < 680 {
+            CanonicalValue::Int(i)
+        } else {
+            CanonicalValue::String(format!("{i:06}-{}", "z".repeat(2048)))
+        };
+        (if i < 680 { "closed" } else { "open" }, score)
+    });
+    let qe = QueryEngine::default();
+    let plan = |after, limit| {
+        ordered_notes(
+            &ids,
+            FilterExpr::Eq(ids.tag, CanonicalValue::String("open".into())),
+            OrderDir::Asc,
+            after,
+            limit,
+            TerminalSpec::Exists,
+        )
+    };
+    let budget = ExecBudgets { max_heap_bytes: 1_024, ..Default::default() };
+    for after in [None, Some(Cursor::Offset(0))] {
+        let out = qe.execute(&engine, &plan(after, 8), budget).unwrap();
+        assert_eq!(out.result, QueryResult::Exists(true));
+        assert_eq!(out.remaining_heap_bytes, budget.max_heap_bytes);
+        assert_eq!(out.explain.rows_scanned, 0);
+    }
+    let past_end = Cursor::Field { value: CanonicalValue::String("z".into()), key: EntityKey(1) };
+    for query in [plan(None, 0), plan(Some(Cursor::Offset(1320)), 8), plan(Some(past_end), 8)] {
+        assert_eq!(qe.execute(&engine, &query, ExecBudgets::default()).unwrap().result, QueryResult::Exists(false));
+    }
+}
+
+#[test]
+fn open_lowest_ten_order_index_drive_scans_bounded_batches() {
+    use elmdb_query::ExecMode;
+    let (engine, _reg, ids) = seed_ordered_notes(|i| {
+        // Half the tags alternate. The "tail" probe encounters two early
+        // hits, then a long run of misses before the other matches.
+        let tag = if i % 2 == 0 {
+            "open"
+        } else if !(4..1364).contains(&i) {
+            "tail"
+        } else if i == 7 {
+            "rare"
+        } else {
+            "other"
+        };
+        (tag, CanonicalValue::Int(i / 16))
+    });
+    let qe = QueryEngine::new(16);
+    let make_plan = |tag: &str, dir, after, limit, terminal| {
+        ordered_notes(&ids, FilterExpr::Eq(ids.tag, CanonicalValue::String(tag.into())), dir, after, limit, terminal)
+    };
+    let run = |tag: &str, dir, after, limit| {
+        let plan = make_plan(tag, dir, after, limit, TerminalSpec::Ids);
+        let out = qe.execute(&engine, &plan, ExecBudgets::default()).unwrap();
+        let reference =
+            qe.execute_with_mode(&engine, &plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+        assert_eq!(out.result, reference.result);
+        assert_eq!(out.next_cursor, reference.next_cursor);
+        out
+    };
+
+    for dir in [OrderDir::Asc, OrderDir::Desc] {
+        let mut after = None;
+        for _ in 0..2 {
+            let page = run("open", dir, after, 10);
+            assert_eq!(page.explain.order_pushdown.as_deref(), Some("note_score"));
+            // One posting batch, one output batch. At most 20 predicate
+            // reads and a single read of the cursor field, including ties.
+            assert!(page.explain.batches_pulled <= 2, "{:?}", page.explain);
+            assert!(page.explain.rows_scanned <= 21, "{:?}", page.explain);
+            assert_eq!(page.resolved_ext_ids.len(), 10);
+            after = page.next_cursor;
+            assert!(after.is_some());
+        }
+    }
+
+    // A budget that covers the winners needn't cover rejected postings.
+    let plan = make_plan("open", OrderDir::Asc, None, 10, TerminalSpec::Ids);
+    let bounded = |max_heap_bytes| ExecBudgets { max_heap_bytes, ..Default::default() };
+    qe.execute(&engine, &plan, bounded(1_024)).unwrap();
+    assert_eq!(qe.execute(&engine, &plan, bounded(128)).unwrap_err().code, ErrorCode::ResourceLimit);
+    let cancelled = AtomicBool::new(true);
+    let budgets = ExecBudgets { cancel: Some(&cancelled), ..Default::default() };
+    assert_eq!(qe.execute(&engine, &plan, budgets).unwrap_err().code, ErrorCode::Cancelled);
+
+    let exists = make_plan("open", OrderDir::Asc, None, 200, TerminalSpec::Exists);
+    let found = qe.execute(&engine, &exists, ExecBudgets::default()).unwrap();
+    assert_eq!(found.result, QueryResult::Exists(true));
+    assert!(found.explain.rows_scanned <= 2);
+
+    let sparse = run("rare", OrderDir::Asc, None, 10);
+    assert!(sparse.explain.plan_cache_hit);
+    assert!(sparse.explain.order_pushdown.is_none());
+    assert!(sparse.explain.pushed_filters.iter().any(|name| name == "TopKHeap"));
+    let skewed = run("tail", OrderDir::Asc, None, 8);
+    assert!(skewed.explain.order_pushdown.is_none());
+    assert!(skewed.explain.pushed_filters.iter().any(|name| name == "TopKHeap"));
+    // 160 ordered probes + 320 filter hits + at most 8 winner IDs.
+    assert!(skewed.explain.pushed_filters.iter().any(|name| name == "FilteredValueOrder(note_score)"));
+    assert!(skewed.explain.rows_scanned <= 488, "{:?}", skewed.explain);
+    assert_eq!(skewed.resolved_ext_ids.len(), 8);
+    let plan = make_plan("tail", OrderDir::Asc, None, 8, TerminalSpec::Ids);
+    assert_eq!(qe.execute(&engine, &plan, bounded(1_024)).unwrap().result, skewed.result);
+    run("tail", OrderDir::Asc, skewed.next_cursor, 8);
+    run("tail", OrderDir::Desc, None, 8);
+    // The strict cost threshold rejects ties (2 * 250 * 2000 == 1000²).
+    assert!(run("open", OrderDir::Asc, None, 249).explain.order_pushdown.is_some());
+    assert!(run("open", OrderDir::Asc, None, 250).explain.order_pushdown.is_none());
+    assert!(run("open", OrderDir::Asc, Some(Cursor::Offset(5)), 10).explain.order_pushdown.is_none());
+    run("open", OrderDir::Asc, Some(Cursor::Field { value: CanonicalValue::Int(124), key: EntityKey(1998) }), 10);
 }
 
 #[test]

@@ -161,8 +161,9 @@ Each item below records the `hardwood` session's decision in [spankyed/hardwood#
 
 **Settled (2026-12-17): `hardwood`'s door and file format serve v3 as they are**, at `hardwood` `master` `ee89f428` (format version 8). The pin in `Cargo.toml` is older (`45f2227d`); the door's signatures and the format version are the same at both. v3 asks for no change to the door or the format before its cutover.
 
-Five things §4.1 records as decided are not on the door at that commit. v3 does not wait for them:
+Six things §4.1 records as decided are not on the door at that commit. v3 does not wait for them:
 - **A database shared across threads (Ask 2):** a `hardwood` database is still one thread's. The thread that opened `elmdb`'s keeps its own reader; every other thread reads through the store's actor thread, which serves one read scope at a time. So reads from worker threads wait for each other.
+- **The `Ranges::maintains` skip when a unit becomes a write (Asks 1 and 6):** a unit that read keys a maintenance commit then changed is refused as any conflict is, and the caller runs it again. Nothing wrong is committed. The commits v3 marks are an index build's staging and its cleanup, the reclaim at open, and feed pruning. How often a unit meets one has not been measured.
 - **Listing trees and cursors (`trees()`, `cursors()`, `Tx::cursor(name)`):** `elmdb` keeps its own list of trees (`META_TREE_MANIFEST`) and its own record of each cursor (in `meta`), which a snapshot read checks against `Snap::cursor`.
 - **`stat`:** `admin.stats()` answers from `elmdb`'s own trees and reports `freelist_pages` as `0`. Free and waiting pages, journal length and reader counts are not available.
 - **`export`:** `backup_to` copies from a `Db::read_kept` snapshot into a new database.

@@ -163,7 +163,7 @@ Each item below records the `hardwood` session's decision in [spankyed/hardwood#
 
 Do not pin a commit from `d6795da6` (`spankyed/hardwood#460`) up to the one before `6765d59d` (`spankyed/hardwood#475`). There a database kept up to 8 MiB of page buffers after a write, and `maintenance_heap_bounds` refuses it: `full_rebuild` grew 296 bytes an entity at `ee89f428`, where 256 are allowed. With the buffers given back it grows 72.
 
-Six things §4.1 records as decided are not on the door at that commit. v3 does not wait for them:
+Six things §4.1 records as decided are not on the door at `6765d59d`. v3 does not wait for them:
 - **A database shared across threads (Ask 2):** a `hardwood` database is still one thread's. The thread that opened `elmdb`'s keeps its own reader; every other thread reads through the store's actor thread, which serves one read scope at a time. So reads from worker threads wait for each other.
 - **The `Ranges::maintains` skip when a unit becomes a write (Asks 1 and 6):** a unit that read keys a maintenance commit then changed is refused as any conflict is, and the caller runs it again. Nothing wrong is committed. The commits v3 marks are an index build's staging and its cleanup, the reclaim at open, and feed pruning. How often a unit meets one has not been measured.
 - **Listing trees and cursors (`trees()`, `cursors()`, `Tx::cursor(name)`):** `elmdb` keeps its own list of trees (`META_TREE_MANIFEST`) and its own record of each cursor (in `meta`), which a snapshot read checks against `Snap::cursor`.

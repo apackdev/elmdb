@@ -89,7 +89,7 @@ Once `elmdb` cuts over to `hardwood`, the following v2 LMDB-specific subsystems 
 
 ## 4. Asks of `hardwood`'s Door
 
-This is the single canonical inventory of what `elmdb` needs at `hardwood`'s public door (referenced from [api-decisions.md](api-decisions.md)), split into what is decided in [spankyed/hardwood#202](https://github.com/spankyed/hardwood/pull/202) (alongside [spankyed/hardwood#212](https://github.com/spankyed/hardwood/pull/212), `#217`–`#220`, all on `hardwood` `master` `82f2845`) (§4.1) and the remaining open pre-stage-5 asks (§4.2).
+This is the single canonical inventory of what `elmdb` needs at `hardwood`'s public door (referenced from [api-decisions.md](api-decisions.md)), split into what is decided in [spankyed/hardwood#202](https://github.com/spankyed/hardwood/pull/202) (alongside [spankyed/hardwood#212](https://github.com/spankyed/hardwood/pull/212), `#217`–`#220`, all on `hardwood` `master` `82f2845`) (§4.1) and what has landed since, with what v3 does without (§4.2).
 
 ### 4.1 Decided in `spankyed/hardwood#202` (in `hardwood/docs/plan.md` on `master` `82f2845`)
 
@@ -161,11 +161,17 @@ Each item below records the `hardwood` session's decision in [spankyed/hardwood#
 
 **Settled (2026-12-17): `hardwood`'s door and file format serve v3 as they are**, at `hardwood` `master` `ee89f428` (format version 8). The pin in `Cargo.toml` is older (`45f2227d`); the door's signatures and the format version are the same at both. v3 asks for no change to the door or the format before its cutover.
 
-Four things §4.1 records as decided are not on the door at that commit. v3 does not wait for them:
+Five things §4.1 records as decided are not on the door at that commit. v3 does not wait for them:
+- **A database shared across threads (Ask 2):** a `hardwood` database is still one thread's. The thread that opened `elmdb`'s keeps its own reader; every other thread reads through the store's actor thread, which serves one read scope at a time. So reads from worker threads wait for each other.
 - **Listing trees and cursors (`trees()`, `cursors()`, `Tx::cursor(name)`):** `elmdb` keeps its own list of trees (`META_TREE_MANIFEST`) and its own record of each cursor (in `meta`), which a snapshot read checks against `Snap::cursor`.
 - **`stat`:** `admin.stats()` answers from `elmdb`'s own trees and reports `freelist_pages` as `0`. Free and waiting pages, journal length and reader counts are not available.
 - **`export`:** `backup_to` copies from a `Db::read_kept` snapshot into a new database.
 - **`Db::vacuum`:** `spankyed/hardwood#194` was closed without merging, so there is no call to compact a file on demand.
+
+Three more that `hardwood` plans or that this repository asked for, and v3 does not wait for:
+- **`dump`:** v3 has its own (`crates/elmdb/src/dump.rs`).
+- **`verify`:** v3 has nothing in its place. `check()` holds `elmdb`'s rows and indexes against each other and does not check the pages of a `hardwood` file.
+- **Pages of long values in `Snap::pages_read()`:** still not counted (50 values of 2,000 bytes read, one page counted), so the page counts in `read_counts.rs` are of tree pages alone ([clustering-and-covering.md](clustering-and-covering.md) §4).
 
 `hardwood`'s format freezes when v3 ships. A need found before then is a new ask, added here.
 

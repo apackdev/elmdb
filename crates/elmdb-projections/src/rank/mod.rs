@@ -6,15 +6,16 @@
 //! Online L1 error bound: `||x_exact - x||_1 <= (Σ_v |r(v)|) / (1 - α)`.
 //!
 //! Layout inside the rank index tree:
-//! - `0x00` -> `RankMeta { damping: f64, epsilon: f64, node_count: u64 }` plus i128 L1 budget balance and layout byte 1
-//! - `0x01 || EntityKey(8B BE)` -> `RankNode { x: f64, r: f64, out_weight: f64 }` (24 B LE)
-//! - `0x02 || inv_sortable_f64(x)(8B BE) || EntityKey(8B BE)` -> `()` (descending score order!)
+//! - `0x00` -> `RankMeta { damping: f64, epsilon: f64, node_count: u64 }` plus i128 L1 budget balance, layout byte 3, a u64 changed-cell mask and one u64 LE live count per set bit in ascending bit order
+//! - `0x01 || EntityKey(8B BE)` -> `RankNode { x: f64, r: f64, out_weight: f64 }` (24 B LE), plus original order score (8 B LE) only after an in-cell move
+//! - `0x02 || inv_sortable_f64(indexed_x)(8B BE) || EntityKey(8B BE)` -> `()`
 //! - `0x03 || inv_dirty_bucket(r)(2B BE) || EntityKey(8B BE)` -> `()` (queued when `|r(v)| > epsilon`)
 //!
 //! Partial drains seed the largest residual buckets first, then use exact
 //! magnitudes in the heap. An unversioned index (24-byte metadata, or 40
 //! with the L1 balance) omits the bucket field and retains its key order
-//! through reads, mutations and drains. Rebuilding upgrades the whole index.
+//! through reads, mutations and drains. Version 1 (41 bytes) has bucketed
+//! dirty keys. These earlier formats always have `indexed_x == x`. Rebuilding upgrades the whole index.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -29,6 +30,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::state::{IndexMismatch, KvMut};
 
+mod cells;
 mod codec;
 mod maintain;
 mod query;

@@ -52,14 +52,19 @@ pub fn l1_error_bound<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<f64> {
         if k.first() != Some(&TAG_NODES) {
             break;
         }
-        let node = RankNode::decode(&v)?;
+        let node = StoredNode::decode(&v)?;
         sum_abs_r += node.r.abs();
         step = cur.next()?;
     }
     Ok(sum_abs_r / (1.0 - meta.damping))
 }
 
-/// Streams top-`k` entities directly from `TAG_ORDER` in O(k) (highest PageRank first unless `reverse == true`).
+fn order_layout<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<RankLayout> {
+    Ok(txn.get_with(db, &[TAG_META], RankMeta::decode)?.map_or(RankLayout::Legacy, |(_, budget)| budget.layout))
+}
+
+/// Returns the exact top `k`, highest PageRank first unless reversed.
+/// Read through the boundary cell and retain at most `k` rows.
 pub fn scan_ranked<R: KvRead>(
     txn: &R,
     db: SubDbHandle,
@@ -82,6 +87,11 @@ pub fn scan_ranked_budgeted<R: KvRead>(
         return Ok(Vec::new());
     }
     budget.check_cancel()?;
+    if let RankLayout::Cells(changed) = order_layout(txn, db)?
+        && changed != 0
+    {
+        return cells::ranked(txn, db, changed, reverse, cap, budget);
+    }
     let mut out = Vec::new();
     txn.scan_bounded_with(
         db,
@@ -90,11 +100,7 @@ pub fn scan_ranked_budgeted<R: KvRead>(
         reverse,
         cap,
         |k, _| -> Result<std::ops::ControlFlow<()>> {
-            if k.len() != 17 {
-                return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt rank order key"));
-            }
-            let x = decode_inv_sortable_f64(k[1..9].try_into().expect("8"))?;
-            let ek = EntityKey::from_be_bytes(k[9..17].try_into().expect("8"));
+            let (ek, x) = cells::parse(k)?;
             budget.charge(16)?;
             out.push((ek, x));
             Ok(std::ops::ControlFlow::Continue(()))
@@ -109,17 +115,57 @@ pub fn rank_of<R: KvRead>(txn: &R, db: SubDbHandle, key: EntityKey) -> Result<Op
 }
 
 /// Returns a single entity's exact 0-based ordinal position in `TAG_ORDER` (`(PageRank DESC, EntityKey ASC)`)
-/// in O(log N) via `KvRead::count_in`:
+/// via an O(log N) prefix count and an exact pass over the target score cell.
 /// - `Ok(None)` if `key` is not present in `TAG_NODES`,
 /// - `Ok(Some(Some(rank_0)))` when the underlying store supports `count_in`,
 /// - `Ok(Some(None))` when `count_in` is unsupported (`UncountedRead`).
 pub fn ordinal_rank_of<R: KvRead>(txn: &R, db: SubDbHandle, key: EntityKey) -> Result<Option<Option<u64>>> {
-    let Some(node) = load_node(txn, db, key)? else {
-        return Ok(None);
-    };
-    let ok = order_key(node.x, key);
-    let cnt = txn.count_in(db, std::ops::Bound::Included(&[TAG_ORDER][..]), std::ops::Bound::Excluded(&ok[..]))?;
-    Ok(Some(cnt))
+    let mut result = Some(None);
+    ordinal_ranks_budgeted(txn, db, &[key], &crate::ScanBudget::unbounded(), |_, rank| result = rank.map(Some))?;
+    Ok(result)
+}
+
+/// Number of point ranks that can share a single pass over a score cell.
+pub const ORDINAL_BATCH: usize = 64;
+
+/// Visit exact zero-based ranks in unspecified order, including `None` for missing nodes.
+/// On stores without prefix counts the visit stops at the first unsupported count.
+/// Unvisited keys remain unresolved so a caller can widen its sorted window.
+pub fn ordinal_ranks_budgeted<R: KvRead>(
+    txn: &R,
+    db: SubDbHandle,
+    keys: &[EntityKey],
+    budget: &crate::ScanBudget<'_>,
+    mut visit: impl FnMut(EntityKey, Option<u64>),
+) -> Result<()> {
+    use std::ops::Bound;
+    budget.check_cancel()?;
+    let layout = order_layout(txn, db)?;
+    for batch in keys.chunks(ORDINAL_BATCH) {
+        let mut marked = [(EntityKey(0), 0.0); ORDINAL_BATCH];
+        let mut len = 0;
+        for &key in batch {
+            budget.check_cancel()?;
+            let Some(node) = load_node(txn, db, key)? else {
+                visit(key, None);
+                continue;
+            };
+            if cells::marked(layout, node.x) {
+                marked[len] = (key, node.x);
+                len += 1;
+            } else {
+                let end = order_key(node.x, key);
+                let Some(rank) = txn.count_in(db, Bound::Included(&[TAG_ORDER]), Bound::Excluded(&end))? else {
+                    return Ok(());
+                };
+                visit(key, Some(rank));
+            }
+        }
+        if !cells::ordinals(txn, db, &mut marked[..len], budget, &mut visit)? {
+            break;
+        }
+    }
+    budget.check_cancel()
 }
 
 /// Verifies every invariant of a Push PageRank index:
@@ -168,7 +214,7 @@ pub fn check_rank<R: KvRead>(
 
     // 1. Collect actual nodes from TAG_NODES and compare with primary live entities.
     let mut actual = RankBudget::new(meta);
-    let mut nodes: BTreeMap<EntityKey, RankNode> = BTreeMap::new();
+    let mut nodes: BTreeMap<EntityKey, StoredNode> = BTreeMap::new();
     {
         let mut cur = txn.cursor(db)?;
         let mut step = cur.seek_ge(&[TAG_NODES])?;
@@ -185,7 +231,7 @@ pub fn check_rank<R: KvRead>(
                 return Ok(mismatches);
             }
             let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
-            let node = match RankNode::decode(&v) {
+            let node = match StoredNode::decode(&v) {
                 Ok(n) => n,
                 Err(e) => {
                     mismatches.push(IndexMismatch {
@@ -197,6 +243,9 @@ pub fn check_rank<R: KvRead>(
                 }
             };
             actual.replace(0.0, 0.0, node.x, node.r)?;
+            if node.x != node.indexed_x {
+                cells::track(&mut actual, node.indexed_x, true)?;
+            }
             nodes.insert(ek, node);
             step = cur.next()?;
         }
@@ -219,6 +268,9 @@ pub fn check_rank<R: KvRead>(
         }
     };
 
+    if budget.counts != actual.counts {
+        push_mismatch(&mut mismatches, "rank cell counts disagree with stored nodes".into());
+    }
     if !budget.matches(actual) {
         push_mismatch(&mut mismatches, "rank L1 budget disagrees with stored nodes".into());
     }
@@ -247,7 +299,7 @@ pub fn check_rank<R: KvRead>(
                 step = cur.next()?;
                 continue;
             };
-            if k[1..9] != inv_sortable_f64(n.x) {
+            if k[1..9] != inv_sortable_f64(n.indexed_x) || (n.x != n.indexed_x && !cells::marked(budget.layout, n.x)) {
                 push_mismatch(&mut mismatches, format!("rank order score key mismatch for {ek:?}"));
             }
             step = cur.next()?;

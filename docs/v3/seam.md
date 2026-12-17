@@ -159,7 +159,9 @@ Each item below records the `hardwood` session's decision in [spankyed/hardwood#
 - `spankyed/hardwood#274`, reads that borrow a row's bytes: built as `get_with` and `scan_with` and wired through `KvRead`.
 - `spankyed/hardwood#275`, larger branch pages: decided 2026-12-17. The default page stays 4 KiB and the file format does not change. v3 opens its databases at that default, and its covering entries are capped at 900 B for it ([clustering-and-covering.md](clustering-and-covering.md) §1.2).
 
-**Settled (2026-12-17): `hardwood`'s door and file format serve v3 as they are**, at `hardwood` `master` `ee89f428` (format version 8). The pin in `Cargo.toml` is older (`45f2227d`); the door's signatures and the format version are the same at both. v3 asks for no change to the door or the format before its cutover.
+**Settled (2026-12-17): `hardwood`'s door and file format serve v3 as they are**, at `hardwood` `master` `6765d59d` (format version 8). The pin in `Cargo.toml` is older (`45f2227d`); the door's signatures and the format version are the same at both. v3 asks for no change to the door or the format before its cutover.
+
+Do not pin a commit from `d6795da6` (`spankyed/hardwood#460`) up to the one before `6765d59d` (`spankyed/hardwood#475`). There a database kept up to 8 MiB of page buffers after a write, and `maintenance_heap_bounds` refuses it: `full_rebuild` grew 296 bytes an entity at `ee89f428`, where 256 are allowed. With the buffers given back it grows 72.
 
 Six things §4.1 records as decided are not on the door at that commit. v3 does not wait for them:
 - **A database shared across threads (Ask 2):** a `hardwood` database is still one thread's. The thread that opened `elmdb`'s keeps its own reader; every other thread reads through the store's actor thread, which serves one read scope at a time. So reads from worker threads wait for each other.

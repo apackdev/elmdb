@@ -2,7 +2,7 @@
 
 Architectural map of `elmdb`'s storage seam on `hardwood` (`feat/elmdb-v3`), what replaced each legacy LMDB subsystem, what was deleted, and how `elmdb` maps onto `hardwood`'s public door to satisfy [api-decisions.md](api-decisions.md).
 
-- [Hardwood integration revision](https://github.com/spankyed/hardwood/commit/e25b85675a20c6111446356805c9015a3b5b8ce2) from [Hardwood #483](https://github.com/spankyed/hardwood/pull/483) on top of [#482](https://github.com/spankyed/hardwood/pull/482). The Git revision in [Cargo.toml](../../Cargo.toml) and both lockfiles must agree. See §4.2 for the current contract. Earlier revisions in §4.1 describe the original requests.
+- [Hardwood integration revision](https://github.com/spankyed/hardwood/commit/09977a8ce4cc904d90e2844c8da438832fa29daf) on Hardwood master after [#482](https://github.com/spankyed/hardwood/pull/482), including [#483](https://github.com/spankyed/hardwood/pull/483). The Git revision in [Cargo.toml](../../Cargo.toml) and both lockfiles must agree. See §4.2 for the current contract. Earlier revisions in §4.1 describe the original requests.
 - **Scope boundary:** This document specifies the seam on `elmdb`'s side and records `elmdb`'s asks of `hardwood`'s door. It does **not** design `hardwood`'s internals or prescribe `hardwood`'s implementation.
 
 ---

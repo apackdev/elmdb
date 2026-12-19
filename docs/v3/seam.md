@@ -2,7 +2,7 @@
 
 Architectural map of `elmdb`'s storage seam on `hardwood` (`feat/elmdb-v3`), what replaced each legacy LMDB subsystem, what was deleted, and how `elmdb` maps onto `hardwood`'s public door to satisfy [api-decisions.md](api-decisions.md).
 
-- [Hardwood integration revision](https://github.com/spankyed/hardwood/commit/4143b2c4d134145322cbf97c00c3f0456b6abf86) from [Hardwood #482](https://github.com/spankyed/hardwood/pull/482). The Git revision in [Cargo.toml](../../Cargo.toml) and both lockfiles must agree. See §4.2 for the current contract. Earlier revisions in §4.1 describe the original requests.
+- [Hardwood integration revision](https://github.com/spankyed/hardwood/commit/e25b85675a20c6111446356805c9015a3b5b8ce2) from [Hardwood #483](https://github.com/spankyed/hardwood/pull/483) on top of [#482](https://github.com/spankyed/hardwood/pull/482). The Git revision in [Cargo.toml](../../Cargo.toml) and both lockfiles must agree. See §4.2 for the current contract. Earlier revisions in §4.1 describe the original requests.
 - **Scope boundary:** This document specifies the seam on `elmdb`'s side and records `elmdb`'s asks of `hardwood`'s door. It does **not** design `hardwood`'s internals or prescribe `hardwood`'s implementation.
 
 ---
@@ -48,8 +48,8 @@ The storage primitives below are present on `hardwood` `master` at `82f2845` (in
 - **Tracked reads:** `Db::read_tracked(|snap| ...)` returns `Result<(T, Seq, Ranges), E>`, recording every key read (including absent keys) and every range scanned (including gaps).
   - Powers **both** v2's `query.watch*` AND v1's restored synchronous closure `engine.watch(read, heard)` ([api-decisions.md](api-decisions.md) §13) with zero manual `QueryReadRecorder` maintenance burden.
 - **Invalidation:**
-  - Normal catch-up: `Db::changes(after) -> Result<Option<Vec<(Seq, Ranges)>>, Error>` returns `Ok(Some(...))` for every commit published by any process after `after`. Watches check range intersection and skip commits where `Ranges::maintains()` is `true` (produced by `Tx::maintains()` on background HNSW/Rank/index folds).
-  - Fallback when behind journal: when `Db::changes(after)` returns `Ok(None)`, each watch checks `Snap::changed_since(tree, range, since) -> Result<bool, Error>` against its tracked ranges (`hardwood/docs/design.md`, *"Tracked reads"*).
+  - A closure watch uses `Db::changes(after)` to check every commit since its last snapshot. At the published head Hardwood validates the session and skips journal traversal. For a changed head the journal can require file reads. Any intersecting change, including maintenance, can invalidate the read.
+  - When the journal no longer covers the interval, pass the captured ranges intact to `Snap::ranges_changed_since`. Hardwood checks native cursor pins and user ranges together. A clean check advances the watermark only through the snapshot that performed it.
 - **Cross-process wake:** `Db::committed() -> Seq` provides O(1) `engine.lastCommit()`, and `Db::wait_for_commit(after) -> Result<Seq, Error>` powers `admin.onFoundElsewhere` and cross-process watch wakeups ([api-decisions.md](api-decisions.md) §11, §15).
 
 ### 2.4 Projection Cursors & Feed Catch-Up (§14)
@@ -82,7 +82,7 @@ Once `elmdb` cuts over to `hardwood`, the following v2 LMDB-specific subsystems 
 3. `elmdb-storage`'s `slot.rs` (deleted in Stage 2A-2a: `SubDbPool`, `MAX_POOLED_SLOTS`, slot recycling/quarantine).
 4. `crates/elmdb-storage/src/locks.rs` (`MapGate`, `DbiPublishGate`, `GroupCommitQueue` fsync batching, and the 5-domain LMDB lock hierarchy — deleted in Stage 2A-2b).
 5. `crates/elmdb-engine`'s `commit_log` sub-DB and `write_commit_summary` JSON serialization on every commit (deleted in Stage 2B; replaced by backend change journals `KvStore::journal_changes_since` / `Db::changes`).
-6. Closure-based `engine.watch(read, heard)` uses `hardwood`'s `Db::read_tracked`, `Db::changes`, and `Snap::changed_since` directly (wired in Stage 2B), while declarative `query.watch*` retains `InvalidationIndex`'s field-level + `TopKWatermark` pruning with zero persisted `commit_log` overhead.
+6. Closure-based `engine.watch(read, heard)` uses `hardwood`'s `Db::read_tracked`, `Db::changes`, and `Snap::ranges_changed_since` directly, while declarative `query.watch*` retains `InvalidationIndex`'s field-level + `TopKWatermark` pruning with zero persisted `commit_log` overhead.
 7. `crates/elmdb-engine`'s manual `dbs.blobs` 4 KiB spill table (once `hardwood`'s overflow/staging path is wired and benchmarked).
 
 ---
@@ -155,6 +155,9 @@ Elmdb v3 accepts **Hardwood format 8 and the 4 KiB creation default**. [Elmdb #3
 **Page size.** Existing databases keep the size in the header. Elmdb exposes no creation knob and keeps the [900-byte covering limit](clustering-and-covering.md). The [Hardwood comparison](https://github.com/spankyed/hardwood/blob/7a893f7d/docs/track.md#L4541-L4569) found that 16 KiB saved one level at two million short keys but increased a cold point read from 20 to 64 KiB and a single-key commit from 24 to 80 KiB. Test 8 KiB first if a representative workload larger than memory demonstrates a branch-read bottleneck. A separate branch-page size would need new allocator and recovery support.
 
 **Read and write behavior**
+
+- Hardwood validates a lazy upgrade after acquiring the writer and checking the original reader. An unchanged head skips the history scan while preserving savepoints. A tracked native cursor lookup depends on the requested pin and its elmdb envelope. The adapter never opens a reserved tree.
+- Read-only verification distinguishes the checkpoint walked (`Verified.seq`) from the replayed snapshot (`Verified.visible`). A report's page count belongs to the checkpoint. The creation default and file format are unchanged.
 
 - Sorted `get_many_with` batches share descents (#273). Direct `get_with` and `scan_with` callbacks can borrow inline bytes (#274). Overflow assembly and actor transfers can still allocate. The opening thread has a reader. Worker threads queue on a single actor.
 - A tracked read overlapping a maintenance change can receive `WRITE_CONFLICT` on upgrade. A maintenance marker does not remove a dependency. Retry only where the entire operation is safe to replay. The [apack-state commit path](https://github.com/spankyed/apack-state/blob/634de9ed/host/index.ts#L1476-L1498) can stop on a failed commit.

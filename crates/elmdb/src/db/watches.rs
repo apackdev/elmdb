@@ -293,7 +293,7 @@ impl Database {
 
     /// Runs a strictly-synchronous read-only callback inside ONE zero-hop tracked snapshot
     /// (`hardwood::Db::read_tracked`) on the owner thread and records its exact read ranges under
-    /// `watch_id` for O(1) commit-delta filtering via [`Self::tracked_watch_changed`].
+    /// `watch_id` for commit-delta filtering via [`Self::tracked_watch_changed`].
     ///
     /// Executes `f` at most once (never silently re-running an already-executed JS callback on
     /// mid-closure snapshot expiry). Returns `(value, read_seq)` where `read_seq` is the exact
@@ -342,7 +342,10 @@ impl Database {
             let mut watches = self.tracked_watches.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             // Metadata reads and bounded feed scans depend on future appends too.
             // Only opt these closures out of the key-range fast path.
-            watches.insert(watch_id, TrackedWatchEntry { last_seq: snap_seq, ranges, observed_head });
+            watches.insert(
+                watch_id,
+                TrackedWatchEntry { last_seq: snap_seq, ranges: ranges.map(Arc::new), observed_head },
+            );
         }
         Ok((value, seq_to_u64(snap_seq)))
     }
@@ -354,8 +357,8 @@ impl Database {
     ///   self-deadlock and duplicate TLS handles).
     /// - On `read_only` handles or watches without tracked ranges (`ranges == None`, e.g. after
     ///   replacement or foreign-thread capture), fails strictly safe with `Ok(true)`.
-    /// - Journal fast path: checks hardwood's in-memory `Db::changes(last_seq)` (0 page reads) and
-    ///   advances `entry.last_seq` to the verified commit watermark when unchanged.
+    /// - Hardwood skips journal traversal at the published head. Otherwise the journal or a fresh
+    ///   snapshot establishes the last commit checked. A replacement watch keeps its own watermark.
     pub fn tracked_watch_changed(&self, watch_id: u64) -> Result<bool> {
         let _eng = self.enter_op()?;
         self.forbid_inside_txn("trackedWatchChanged")?;
@@ -381,7 +384,8 @@ impl Database {
             let mut watches = self.tracked_watches.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(entry) = watches.get_mut(&watch_id)
                 && entry.last_seq == last_seq
-                && entry.ranges.is_some()
+                // A different closure can replace this watch at the very same commit.
+                && entry.ranges.as_ref().is_some_and(|current| Arc::ptr_eq(current, &ranges))
             {
                 entry.last_seq = checked_through;
             }

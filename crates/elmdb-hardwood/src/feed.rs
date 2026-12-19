@@ -553,14 +553,14 @@ impl HardwoodStore {
     /// cannot protect rows older than the journal. Only an entirely unpinned feed
     /// can lose additional rows to the cap. Always prune whole commits.
     pub fn prune_unretained_feed_maint(&self, unpinned_max_rows: Option<u64>) -> Result<Option<Seq>, HardwoodError> {
-        enum Cutoff {
-            Journal,
-            Unpinned(Seq),
-        }
+        let Some(plan) = self.plan_feed_prune(unpinned_max_rows)? else { return Ok(None) };
+        plan.apply()
+    }
 
+    fn plan_feed_prune(&self, unpinned_max_rows: Option<u64>) -> Result<Option<FeedPrune<'_>>, HardwoodError> {
         let Some(journal) = self.feed_journal()? else { return Ok(None) };
         let floor = journal.floor()?;
-        let (cutoff, _) = self.read(|snap| {
+        let (plan, _) = self.read(|snap| {
             let count = snap.count(TREE_FEED)?;
             if count == 0 {
                 return Ok::<_, HardwoodError>(None);
@@ -573,28 +573,39 @@ impl HardwoodStore {
                 // Choose the last excess row from the same snapshot as the count.
                 // Round out to its commit boundary, including for a zero cap.
                 let last = decode_feed_key(&key)?.0;
-                return Ok(Some(Cutoff::Unpinned(u64_to_seq(seq_to_u64(last).saturating_add(1)))));
+                let cap = u64_to_seq(seq_to_u64(last).saturating_add(1));
+                return Ok(Some(FeedPrune { store: self, floor, unpinned: Some(cap) }));
             }
             // No writer acquisition for a retained feed, even with a stale cursor.
             if floor != Seq::NONE
                 && let Some((key, _)) = snap.select(TREE_FEED, 0)?
                 && decode_feed_key(&key)?.0 < floor
             {
-                return Ok(Some(Cutoff::Journal));
+                return Ok(Some(FeedPrune { store: self, floor, unpinned: None }));
             }
             Ok(None)
         })?;
-        let Some(cutoff) = cutoff else { return Ok(None) };
+        Ok(plan)
+    }
+}
 
+/// The journal floor can only advance. A cap chosen without cursors is
+/// conditional until the writer rechecks the cursor catalog.
+struct FeedPrune<'a> {
+    store: &'a HardwoodStore,
+    floor: Seq,
+    unpinned: Option<Seq>,
+}
+
+impl FeedPrune<'_> {
+    fn apply(self) -> Result<Option<Seq>, HardwoodError> {
         // Store::write checks the replacement fence. A newly registered cursor
         // cancels only the cap. A concurrent prune can leave no work at all.
-        match self.write(|tx| {
+        match self.store.write(|tx| {
             tx.maintains()?;
-            let effective_cutoff = match cutoff {
-                Cutoff::Unpinned(cap) if tx.scan(TREE_META, &cursor_env_range(), false, 1)?.is_empty() => {
-                    floor.max(cap)
-                }
-                _ => floor,
+            let effective_cutoff = match self.unpinned {
+                Some(cap) if tx.scan(TREE_META, &cursor_env_range(), false, 1)?.is_empty() => self.floor.max(cap),
+                _ => self.floor,
             };
             match prune_feed_below_tx(tx, effective_cutoff)? {
                 Some(highest_deleted) => Ok(highest_deleted),
@@ -697,6 +708,37 @@ mod tests {
         assert!(!stale.complete);
         assert_eq!(stale.next, ChangedPosition::at(middle));
         assert_eq!(reader.known_trimmed_through(), Some(middle));
+    }
+
+    #[test]
+    fn a_cursor_registered_between_planning_and_writing_cancels_only_the_cap() {
+        use crate::{CursorAdvanceSpec, CursorPassTarget, CursorPositionTarget, advance_cursor_tx};
+
+        for trimmed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = HardwoodStore::open(dir.path()).unwrap();
+            let first = append(&store, &["a"]);
+            append(&store, &["b"]);
+            if trimmed {
+                expose_only_head(dir.path());
+            }
+
+            let plan = store.plan_feed_prune(Some(0)).unwrap().unwrap();
+            let spec = CursorAdvanceSpec {
+                position: CursorPositionTarget::Concrete(ChangedPosition::at(first)),
+                pass: CursorPassTarget::None,
+                version: 1,
+            };
+            let (_, registered) = store.write(|tx| advance_cursor_tx(tx, "new", None, &spec)).unwrap();
+            assert_eq!(plan.apply().unwrap(), trimmed.then_some(first));
+            assert_eq!(
+                store.read(|snap| snap.count(TREE_FEED).map_err(HardwoodError::from)).unwrap().0,
+                if trimmed { 1 } else { 2 }
+            );
+            if !trimmed {
+                assert_eq!(store.committed().unwrap(), registered.seq, "a cancelled pass publishes nothing");
+            }
+        }
     }
 
     #[test]

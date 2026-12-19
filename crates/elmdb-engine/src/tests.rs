@@ -64,6 +64,9 @@ fn stage1a_txn_ctx_abort_savepoint_breaks_on_underlying_error() {
         }
     }
     impl<W: KvWrite> KvWrite for WrapRw<W> {
+        fn started_non_empty(&mut self) -> std::result::Result<bool, StorageError> {
+            self.inner.started_non_empty()
+        }
         fn begin_savepoint(&mut self) -> std::result::Result<u32, StorageError> {
             self.inner.begin_savepoint()
         }
@@ -134,8 +137,8 @@ fn stage1a_txn_ctx_abort_savepoint_breaks_on_underlying_error() {
         fn page_size(&self) -> usize {
             self.inner.page_size()
         }
-        fn is_foreign_non_empty(&self, ro: &Self::DirectRoTxn<'_>) -> bool {
-            self.inner.is_foreign_non_empty(ro)
+        fn has_user_trees(&self, ro: &Self::DirectRoTxn<'_>) -> std::result::Result<bool, StorageError> {
+            self.inner.has_user_trees(ro)
         }
     }
 

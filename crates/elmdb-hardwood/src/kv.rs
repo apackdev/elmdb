@@ -521,12 +521,7 @@ trait SnapBridge {
     fn select(&mut self, tree: &[u8], n: u64) -> Result<Option<Row>, hardwood::Error>;
     fn made(&mut self, tree: &[u8]) -> Result<Option<Seq>, hardwood::Error>;
     fn has_catalog(&mut self) -> Result<bool, hardwood::Error>;
-    fn changed_since_range(
-        &mut self,
-        tree: &[u8],
-        range: &(Bound<Vec<u8>>, Bound<Vec<u8>>),
-        since: Seq,
-    ) -> Result<bool, hardwood::Error>;
+    fn ranges_changed_since(&mut self, ranges: &hardwood::Ranges, since: Seq) -> Result<bool, hardwood::Error>;
     fn changed_since(
         &mut self,
         type_ids: &[u16],
@@ -600,17 +595,10 @@ impl SnapBridge for Snap<'_> {
         Snap::made(self, tree)
     }
     fn has_catalog(&mut self) -> Result<bool, hardwood::Error> {
-        // `names_changed_since(_, Seq::MAX)` returns `Ok(true)` iff `commit.catalog.is_none()`
-        // (empty database with zero trees) and `Ok(false)` in O(1) with 0 page reads when any tree exists.
-        Ok(!Snap::names_changed_since(self, &(Bound::Unbounded, Bound::Unbounded), Seq::new(u32::MAX, u32::MAX))?)
+        Snap::has_user_trees(self)
     }
-    fn changed_since_range(
-        &mut self,
-        tree: &[u8],
-        range: &(Bound<Vec<u8>>, Bound<Vec<u8>>),
-        since: Seq,
-    ) -> Result<bool, hardwood::Error> {
-        Snap::changed_since(self, tree, range, since)
+    fn ranges_changed_since(&mut self, ranges: &hardwood::Ranges, since: Seq) -> Result<bool, hardwood::Error> {
+        Snap::ranges_changed_since(self, ranges, since)
     }
     fn changed_since(
         &mut self,
@@ -632,6 +620,7 @@ impl SnapBridge for Snap<'_> {
 
 /// Read-only `KvRead` view over an active `hardwood::Snap<'_>`.
 pub struct HardwoodSnapTxn<'s> {
+    pub(crate) feed_journal: Option<crate::feed::FeedJournal<'s>>,
     pub(crate) tracked: bool,
     snap: RefCell<&'s mut (dyn SnapBridge + 's)>,
     registry: &'s RwLock<SubDbRegistry>,
@@ -642,7 +631,14 @@ pub struct HardwoodSnapTxn<'s> {
 
 impl<'s> HardwoodSnapTxn<'s> {
     pub fn new<'r: 's>(snap: &'s mut Snap<'r>, registry: &'s RwLock<SubDbRegistry>, seq: Seq) -> Self {
-        Self { tracked: false, snap: RefCell::new(snap), registry, overlay: None, txnid: seq_to_u64(seq) }
+        Self {
+            feed_journal: None,
+            tracked: false,
+            snap: RefCell::new(snap),
+            registry,
+            overlay: None,
+            txnid: seq_to_u64(seq),
+        }
     }
 
     pub(crate) fn new_with_overlay<'r: 's>(
@@ -651,7 +647,7 @@ impl<'s> HardwoodSnapTxn<'s> {
         overlay: &'s WriteSubDbOverlay,
         seq: Seq,
     ) -> Self {
-        Self { tracked: false, snap: RefCell::new(snap), registry, overlay: Some(overlay), txnid: seq_to_u64(seq) }
+        Self { overlay: Some(overlay), ..Self::new(snap, registry, seq) }
     }
 
     pub(crate) fn resolve_arc(&self, db: SubDbHandle) -> Result<(Arc<Vec<u8>>, DbFlags), StorageError> {
@@ -668,9 +664,12 @@ impl<'s> HardwoodSnapTxn<'s> {
         position: &ChangedPosition,
         upper_seq: Seq,
         limit: usize,
-        trimmed_through: Option<Seq>,
     ) -> Result<ChangedEntities, HardwoodError> {
-        self.snap.borrow_mut().changed_since(type_ids, position, upper_seq, limit, trimmed_through)
+        let trimmed = match self.feed_journal {
+            Some(journal) => journal.trimmed_through(position.sequence)?,
+            None => None,
+        };
+        self.snap.borrow_mut().changed_since(type_ids, position, upper_seq, limit, trimmed)
     }
 
     pub fn read_cursor(&self, name: &str) -> Result<Option<StoredCursorValue>, HardwoodError> {
@@ -685,40 +684,13 @@ impl<'s> HardwoodSnapTxn<'s> {
         self.snap.borrow_mut().has_catalog().map_err(|e| StorageError::from(HardwoodError::from(e)))
     }
 
-    /// Checks whether any catalog or tree key range in `ranges` may have changed since `since`
-    /// using hardwood's B-tree node stamps (`Snap::changed_since` / `Snap::names_changed_since`).
-    ///
-    /// Follows hardwood's `live_query` stamp-check pattern: trees already checked via
-    /// `ranges.of_trees()` skip redundant point `names_changed_since` checks (since writing any
-    /// sibling tree updates the shared catalog leaf page, whereas `Snap::changed_since` already
-    /// falls back to the catalog when the tree itself is absent or empty).
+    /// Keep tracked dependencies opaque. They include native cursor pins whose tree cannot be
+    /// queried through the public user-tree interface.
     pub(crate) fn ranges_changed_since(&self, ranges: &hardwood::Ranges, since: Seq) -> Result<bool, StorageError> {
-        let mut snap = self.snap.borrow_mut();
-        let mut checked_trees: Vec<&[u8]> = Vec::new();
-        for (tree, tree_ranges) in ranges.of_trees() {
-            checked_trees.push(tree);
-            for r in tree_ranges {
-                if snap.changed_since_range(tree, r, since).map_err(|e| StorageError::from(HardwoodError::from(e)))? {
-                    return Ok(true);
-                }
-            }
-        }
-        let all = (Bound::Unbounded, Bound::Unbounded);
-        for cat_range in ranges.of_catalog() {
-            match cat_range {
-                (Bound::Included(one), Bound::Included(end)) if one == end => {
-                    if !checked_trees.contains(&one.as_slice())
-                        && snap
-                            .changed_since_range(one, &all, since)
-                            .map_err(|e| StorageError::from(HardwoodError::from(e)))?
-                    {
-                        return Ok(true);
-                    }
-                }
-                _ => return Ok(true),
-            }
-        }
-        Ok(false)
+        self.snap
+            .borrow_mut()
+            .ranges_changed_since(ranges, since)
+            .map_err(|e| StorageError::from(HardwoodError::from(e)))
     }
 }
 
@@ -1581,12 +1553,7 @@ mod borrowed_read_expiry_tests {
         fn has_catalog(&mut self) -> Result<bool, hardwood::Error> {
             Err(hardwood::Error::Expired)
         }
-        fn changed_since_range(
-            &mut self,
-            _: &[u8],
-            _: &(Bound<Vec<u8>>, Bound<Vec<u8>>),
-            _: Seq,
-        ) -> Result<bool, hardwood::Error> {
+        fn ranges_changed_since(&mut self, _: &hardwood::Ranges, _: Seq) -> Result<bool, hardwood::Error> {
             Err(hardwood::Error::Expired)
         }
         fn changed_since(
@@ -1613,8 +1580,14 @@ mod borrowed_read_expiry_tests {
         let h_bytes = reg.write().unwrap().register("bytes", DbFlags::DEFAULT).unwrap();
         let h_int = reg.write().unwrap().register("entities", DbFlags::INTEGER_KEY).unwrap();
         let mut mock = ExpiredAfterStaleCallSnap;
-        let txn =
-            HardwoodSnapTxn { tracked: false, snap: RefCell::new(&mut mock), registry: &reg, overlay: None, txnid: 1 };
+        let txn = HardwoodSnapTxn {
+            feed_journal: None,
+            tracked: false,
+            snap: RefCell::new(&mut mock),
+            registry: &reg,
+            overlay: None,
+            txnid: 1,
+        };
 
         let e1 = txn
             .get_with::<(), StorageError>(h_bytes, b"k", |_| Err(StorageError::Corrupted("stale decode".into())))

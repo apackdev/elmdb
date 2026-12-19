@@ -2,11 +2,11 @@ use super::*;
 
 pub(super) fn run_ro_loop(
     snap: &mut Snap<'_>,
-    registry: &RwLock<SubDbRegistry>,
+    store: &HardwoodStore,
     snap_seq: Seq,
-    trimmed_through: Option<Seq>,
     queue: &Queue<RoCmd>,
 ) -> Option<ReplyTx<Result<(), StorageError>>> {
+    let registry = store.registry();
     while let Some(cmd) = queue.recv() {
         match cmd {
             RoCmd::Get { db, key, reply } => {
@@ -84,7 +84,11 @@ pub(super) fn run_ro_loop(
                 reply.send(txn.is_integer_key(db));
             }
             RoCmd::ChangedSince { type_ids, position, upper_seq, limit, reply } => {
-                reply.send(changed_since_snap(snap, &type_ids, &position, upper_seq, limit, trimmed_through));
+                reply.send(
+                    store
+                        .feed_trimmed_through(position.sequence)
+                        .and_then(|trimmed| changed_since_snap(snap, &type_ids, &position, upper_seq, limit, trimmed)),
+                );
             }
             RoCmd::ReadCursor { name, reply } => {
                 reply.send(read_cursor_snap(snap, &name));
@@ -183,6 +187,9 @@ pub(super) fn run_write_loop(
                 let res = txn.scan_range_bounded(db, ref_bound(&start), ref_bound(&end), reverse, limit);
                 *overlay = txn.into_overlay();
                 reply.send(res);
+            }
+            WriteCmd::StartedNonEmpty { reply } => {
+                reply.send(tx.started_with_user_trees().map_err(HardwoodError::from));
             }
             WriteCmd::OpenSubDbExisting { name, flags, reply } => {
                 let ov = std::mem::take(overlay);
@@ -355,6 +362,7 @@ pub(super) struct ActorStartupInfo {
     pub(super) canonical_dir: PathBuf,
     pub(super) open_report: HardwoodOpenReport,
     pub(super) was_fresh: bool,
+    pub(super) page_size: u32,
     pub(super) wake_shared: Arc<WakeShared>,
     pub(super) registry: Arc<RwLock<SubDbRegistry>>,
     pub(super) known_trimmed_through: Arc<Mutex<Option<Seq>>>,
@@ -394,7 +402,7 @@ pub(super) fn run_actor_thread(
     epoch_gen: Arc<AtomicU64>,
     startup_reply: ReplyTx<Result<ActorStartupInfo, StorageError>>,
 ) {
-    let _exit_guard = ActorExitGuard { cmd_queue: Arc::clone(&cmd_queue), closed, shutdown_done };
+    let exit_guard = ActorExitGuard { cmd_queue: Arc::clone(&cmd_queue), closed, shutdown_done };
 
     // Check `read_only` / `existing_only` empty/missing directory (following directory symlinks) before
     // opening so `NO_DATABASE` is returned without creating any files (`api-decisions.md` §4 & `apack-contract.spec.ts`).
@@ -451,6 +459,7 @@ pub(super) fn run_actor_thread(
         canonical_dir: store.dir().to_path_buf(),
         open_report: store.open_report(),
         was_fresh: !data_existed,
+        page_size: store.page_size(),
         wake_shared: store.wake_shared_handle(),
         registry: Arc::clone(store.registry()),
         known_trimmed_through: store.known_trimmed_through_handle(),
@@ -462,11 +471,16 @@ pub(super) fn run_actor_thread(
     // Rolling back the root restores the persisted cursor counter, too.
     // Keep one issuance floor for every eager and lazy unit on this actor.
     let mut issued_cursor_rev = 0;
+    // Raw Hardwood handles must not treat a foreign tree named "feed" as elmdb
+    // data. Only the validated facade enables this countdown. It runs between
+    // units on the existing owner thread, with no idle timer or worker to join.
+    const FEED_MAINTENANCE_INTERVAL: u16 = 256;
+    const UNPINNED_FEED_MAX_ROWS: u64 = 65_536;
+    let mut writes_until_prune = 0;
     while let Some(cmd) = cmd_queue.recv() {
+        let mut published = false;
         match cmd {
             ActorCmd::BeginRead { kept, ro_queue, reply } => {
-                let trimmed = store.known_trimmed_through();
-                let registry = store.registry();
                 let mut reply_slot = Some(reply);
                 let mut end_reply_slot: Option<ReplyTx<Result<(), StorageError>>> = None;
                 crate::op_counts::record_snapshot();
@@ -476,8 +490,8 @@ pub(super) fn run_actor_thread(
                     if let Some(r) = reply_slot.take() {
                         r.send(Ok(txnid));
                     }
-                    end_reply_slot = run_ro_loop(snap, registry, snap_seq, trimmed, &ro_queue);
-                    crate::op_counts::record_pages_read_with(|| snap.pages_read());
+                    end_reply_slot = run_ro_loop(snap, &store, snap_seq, &ro_queue);
+                    crate::op_counts::record_reads(snap);
                     Ok(())
                 };
                 let res = if kept { store.read_kept(run_body) } else { store.read(run_body) };
@@ -534,7 +548,7 @@ pub(super) fn run_actor_thread(
                     )? {
                         WriteLoopExit::CommitRoot(cr) => {
                             commit_reply_slot = Some(cr);
-                            Ok(())
+                            Ok(base)
                         }
                         WriteLoopExit::CommitSavepoint(sp) => {
                             sp.send(Err(StorageError::SavepointMismatch { expected: 1, actual: 0 }));
@@ -544,7 +558,8 @@ pub(super) fn run_actor_thread(
                 });
 
                 match write_res {
-                    Ok(((), commit)) => {
+                    Ok((base, commit)) => {
+                        published = commit.seq > base;
                         if !overlay.is_empty() {
                             registry.write().unwrap_or_else(|e| e.into_inner()).commit_overlay(overlay);
                         }
@@ -578,8 +593,7 @@ pub(super) fn run_actor_thread(
                     reply.send(Err(StorageError::ReadOnly));
                     continue;
                 }
-                let trimmed = store.known_trimmed_through();
-                run_lazy_unit_loop(&store, trimmed, &unit_queue, reply, &mut issued_cursor_rev);
+                published = run_lazy_unit_loop(&store, &unit_queue, reply, &mut issued_cursor_rev);
             }
             ActorCmd::Committed { reply } => {
                 reply.send(store.committed());
@@ -645,6 +659,7 @@ pub(super) fn run_actor_thread(
             ActorCmd::BackupTo { target_dir, reply } => {
                 reply.send(store.backup_to(&target_dir, &[]));
             }
+            ActorCmd::FreePages { reply } => reply.send(store.free_pages()),
             ActorCmd::ReplacedElsewhere { reply } => {
                 reply.send(store.replaced_elsewhere());
             }
@@ -665,6 +680,20 @@ pub(super) fn run_actor_thread(
                 }
                 let res = store.write(|tx| reset_cursor_tx(tx, &name)).map(|(val, _)| val);
                 reply.send(res);
+            }
+            ActorCmd::StartFeedMaintenance { defer, reply } => {
+                if read_only {
+                    reply.send(Err(StorageError::ReadOnly));
+                } else if defer {
+                    writes_until_prune = 1;
+                    reply.send(Ok(()));
+                } else {
+                    let res = store.prune_unretained_feed_maint(Some(UNPINNED_FEED_MAX_ROWS));
+                    if res.is_ok() {
+                        writes_until_prune = FEED_MAINTENANCE_INTERVAL;
+                    }
+                    reply.send(res.map(|_| ()).map_err(StorageError::from));
+                }
             }
             ActorCmd::PruneUnretainedFeedMaint { unpinned_max_rows, reply } => {
                 if read_only {
@@ -698,6 +727,15 @@ pub(super) fn run_actor_thread(
                 return;
             }
         }
+        if published && writes_until_prune > 0 {
+            writes_until_prune -= 1;
+            if writes_until_prune == 0 && !exit_guard.closed.load(Ordering::Acquire) {
+                // The receipt is already delivered. A failure here cannot change
+                // that outcome. Retry from a fresh snapshot at the next interval.
+                writes_until_prune = FEED_MAINTENANCE_INTERVAL;
+                let _ = store.prune_unretained_feed_maint(Some(UNPINNED_FEED_MAX_ROWS));
+            }
+        }
     }
     store.close();
 }
@@ -714,6 +752,7 @@ pub(super) struct HardwoodActorHandle {
     pub(super) canonical_dir: PathBuf,
     pub(super) open_report: HardwoodOpenReport,
     pub(super) was_fresh: bool,
+    pub(super) page_size: u32,
     pub(super) read_only: bool,
     pub(super) feed_cap_segments: Option<u64>,
     pub(super) test_no_sync: bool,

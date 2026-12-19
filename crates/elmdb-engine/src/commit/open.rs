@@ -36,7 +36,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         // Try read-only fast path first so reopening an existing DB never performs an
         // unnecessary write transaction on startup. Also fail closed on unknown/corrupt
         // `format_magic`/`format_version`, incompatible system sub-DBs, or a non-empty foreign
-        // database (`ro.txnid() > 0` without elmdb `meta`).
+        // database without elmdb `meta`.
         let existing = open_existing_db_ro(&*store)?;
 
         let (dbs, schema, has_orphaned_staging) = match existing {
@@ -281,6 +281,11 @@ pub(super) fn finish_open_under_write_lock<S: KvStore>(
             ElmdbError::new(ErrorCode::Corrupted, "concurrently initialized database is missing elmdb metadata")
         });
     }
+    // The earlier read may predate a different consumer's first commit. Check the
+    // writer's own base before creating even a single system tree.
+    if txn.started_non_empty()? {
+        return Err(foreign_database());
+    }
     let dbs = SystemDbs::open_or_create(&mut txn)?;
     txn.put(dbs.meta, META_FORMAT_MAGIC_KEY, DB_FORMAT_MAGIC)?;
     txn.put(dbs.meta, META_FORMAT_VERSION_KEY, &DB_FORMAT_VERSION.to_le_bytes())?;
@@ -298,6 +303,10 @@ pub(super) fn finish_open_under_write_lock<S: KvStore>(
     Ok((dbs, empty, false))
 }
 
+fn foreign_database() -> ElmdbError {
+    ElmdbError::new(ErrorCode::Corrupted, "directory contains a non-empty foreign database, not an elmdb database")
+}
+
 pub(super) fn open_existing_db_ro<S: KvStore>(store: &S) -> Result<Option<(SystemDbs, CompiledSchema, bool)>> {
     store.with_read(|ro| {
         let meta_db_opt = open_subdb_ro_or_corrupt(ro, "meta", DbFlags::DEFAULT)?;
@@ -309,11 +318,8 @@ pub(super) fn open_existing_db_ro<S: KvStore>(store: &S) -> Result<Option<(Syste
             let schema = load_schema(ro, &dbs)?;
             let has_staging = !read_staging_trees(ro, &dbs)?.is_empty();
             Ok(Some((dbs, schema, has_staging)))
-        } else if store.is_foreign_non_empty(ro) {
-            Err(ElmdbError::new(
-                ErrorCode::Corrupted,
-                "directory contains a non-empty foreign database, not an elmdb database",
-            ))
+        } else if store.has_user_trees(ro)? {
+            Err(foreign_database())
         } else {
             Ok(None)
         }

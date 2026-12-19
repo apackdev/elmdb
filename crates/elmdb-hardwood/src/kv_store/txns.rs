@@ -6,7 +6,7 @@ use super::*;
 /// other thread through the actor (`Actor`) so foreign threads never leak cached `hardwood::Db`
 /// handles, memory maps, or `own-*` session files.
 pub enum HardwoodDirectReadTxn<'a> {
-    Snap(HardwoodSnapTxn<'a>, Option<Seq>),
+    Snap(HardwoodSnapTxn<'a>),
     Actor(HardwoodActorReadTxn),
 }
 
@@ -19,21 +19,21 @@ impl HardwoodDirectReadTxn<'_> {
         limit: usize,
     ) -> Result<ChangedEntities, HardwoodError> {
         match self {
-            Self::Snap(s, trimmed) => s.changed_since(type_ids, position, upper_seq, limit, *trimmed),
+            Self::Snap(s) => s.changed_since(type_ids, position, upper_seq, limit),
             Self::Actor(a) => a.changed_since(type_ids, position, upper_seq, limit),
         }
     }
 
     pub fn read_cursor(&self, name: &str) -> Result<Option<StoredCursorValue>, HardwoodError> {
         match self {
-            Self::Snap(s, _) => s.read_cursor(name),
+            Self::Snap(s) => s.read_cursor(name),
             Self::Actor(a) => a.read_cursor(name),
         }
     }
 
     pub fn list_cursors_for_dump(&self) -> Result<Vec<DumpCursorEntry>, HardwoodError> {
         match self {
-            Self::Snap(s, _) => s.list_cursors_for_dump(),
+            Self::Snap(s) => s.list_cursors_for_dump(),
             Self::Actor(a) => a.list_cursors_for_dump(),
         }
     }
@@ -42,7 +42,7 @@ impl HardwoodDirectReadTxn<'_> {
 impl HardwoodAccess for HardwoodDirectReadTxn<'_> {
     fn hw_get(&self, tree: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
         match self {
-            Self::Snap(s, _) => s.hw_get(tree, key),
+            Self::Snap(s) => s.hw_get(tree, key),
             Self::Actor(a) => a.hw_get(tree, key),
         }
     }
@@ -55,7 +55,7 @@ impl HardwoodAccess for HardwoodDirectReadTxn<'_> {
         limit: usize,
     ) -> Result<Vec<Row>, StorageError> {
         match self {
-            Self::Snap(s, _) => s.hw_scan(tree, range, reverse, limit),
+            Self::Snap(s) => s.hw_scan(tree, range, reverse, limit),
             Self::Actor(a) => a.hw_scan(tree, range, reverse, limit),
         }
     }
@@ -125,7 +125,7 @@ impl KvRead for HardwoodDirectReadTxn<'_> {
 
     fn get(&self, db: SubDbHandle, key: &[u8]) -> Result<Option<KvBytes<'_>>, StorageError> {
         match self {
-            Self::Snap(s, _) => s.get(db, key),
+            Self::Snap(s) => s.get(db, key),
             Self::Actor(a) => a.get(db, key),
         }
     }
@@ -135,7 +135,7 @@ impl KvRead for HardwoodDirectReadTxn<'_> {
         E: From<StorageError>,
     {
         match self {
-            Self::Snap(s, _) => s.get_with(db, key, f),
+            Self::Snap(s) => s.get_with(db, key, f),
             Self::Actor(a) => a.get_with(db, key, f),
         }
     }
@@ -151,7 +151,7 @@ impl KvRead for HardwoodDirectReadTxn<'_> {
         E: From<StorageError>,
     {
         match self {
-            Self::Snap(s, _) => s.get_many_with(db, keys, each),
+            Self::Snap(s) => s.get_many_with(db, keys, each),
             Self::Actor(a) => a.get_many_with(db, keys, each),
         }
     }
@@ -168,7 +168,7 @@ impl KvRead for HardwoodDirectReadTxn<'_> {
         E: From<StorageError>,
     {
         match self {
-            Self::Snap(s, _) => s.scan_with(db, start, end, reverse, each),
+            Self::Snap(s) => s.scan_with(db, start, end, reverse, each),
             Self::Actor(a) => a.scan_with(db, start, end, reverse, each),
         }
     }
@@ -186,14 +186,14 @@ impl KvRead for HardwoodDirectReadTxn<'_> {
         E: From<StorageError>,
     {
         match self {
-            Self::Snap(s, _) => s.scan_bounded_with(db, start, end, reverse, limit, each),
+            Self::Snap(s) => s.scan_bounded_with(db, start, end, reverse, limit, each),
             Self::Actor(a) => a.scan_bounded_with(db, start, end, reverse, limit, each),
         }
     }
 
     fn cursor(&self, db: SubDbHandle) -> Result<Self::Cursor<'_>, StorageError> {
         let (tree, flags) = match self {
-            Self::Snap(s, _) => s.resolve_arc(db)?,
+            Self::Snap(s) => s.resolve_arc(db)?,
             Self::Actor(a) => {
                 let (t, f) = a.ro_queue.call(|reply| RoCmd::ResolveSubDb { db, reply })??;
                 (Arc::new(t), f)
@@ -204,28 +204,28 @@ impl KvRead for HardwoodDirectReadTxn<'_> {
 
     fn entries(&self, db: SubDbHandle) -> Result<u64, StorageError> {
         match self {
-            Self::Snap(s, _) => s.entries(db),
+            Self::Snap(s) => s.entries(db),
             Self::Actor(a) => a.entries(db),
         }
     }
 
     fn count_in(&self, db: SubDbHandle, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Option<u64>, StorageError> {
         match self {
-            Self::Snap(s, _) => s.count_in(db, start, end),
+            Self::Snap(s) => s.count_in(db, start, end),
             Self::Actor(a) => a.count_in(db, start, end),
         }
     }
 
     fn rank(&self, db: SubDbHandle, key: &[u8]) -> Result<Option<u64>, StorageError> {
         match self {
-            Self::Snap(s, _) => s.rank(db, key),
+            Self::Snap(s) => s.rank(db, key),
             Self::Actor(a) => a.rank(db, key),
         }
     }
 
     fn select(&self, db: SubDbHandle, n: u64) -> Result<Option<Option<KvEntry<'_>>>, StorageError> {
         match self {
-            Self::Snap(s, _) => s.select(db, n),
+            Self::Snap(s) => s.select(db, n),
             Self::Actor(a) => a.select(db, n),
         }
     }
@@ -239,20 +239,20 @@ impl KvRead for HardwoodDirectReadTxn<'_> {
         limit: usize,
     ) -> Result<Option<Vec<elmdb_storage::OwnedKvEntry>>, StorageError> {
         match self {
-            Self::Snap(s, _) => s.scan_range_bounded(db, start, end, reverse, limit),
+            Self::Snap(s) => s.scan_range_bounded(db, start, end, reverse, limit),
             Self::Actor(a) => a.scan_range_bounded(db, start, end, reverse, limit),
         }
     }
 
     fn txnid(&self) -> u64 {
         match self {
-            Self::Snap(s, _) => s.txnid(),
+            Self::Snap(s) => s.txnid(),
             Self::Actor(a) => a.txnid(),
         }
     }
 
     fn tracks_reads(&self) -> bool {
-        matches!(self, Self::Snap(s, _) if s.tracks_reads())
+        matches!(self, Self::Snap(s) if s.tracks_reads())
     }
     fn is_read_only(&self) -> bool {
         true
@@ -260,21 +260,21 @@ impl KvRead for HardwoodDirectReadTxn<'_> {
 
     fn open_subdb_existing(&self, name: &str, flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {
         match self {
-            Self::Snap(s, _) => s.open_subdb_existing(name, flags),
+            Self::Snap(s) => s.open_subdb_existing(name, flags),
             Self::Actor(a) => a.open_subdb_existing(name, flags),
         }
     }
 
     fn open_subdb_ro(&self, name: &str, flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {
         match self {
-            Self::Snap(s, _) => s.open_subdb_ro(name, flags),
+            Self::Snap(s) => s.open_subdb_ro(name, flags),
             Self::Actor(a) => a.open_subdb_ro(name, flags),
         }
     }
 
     fn is_integer_key(&self, db: SubDbHandle) -> Result<bool, StorageError> {
         match self {
-            Self::Snap(s, _) => s.is_integer_key(db),
+            Self::Snap(s) => s.is_integer_key(db),
             Self::Actor(a) => a.is_integer_key(db),
         }
     }
@@ -283,14 +283,14 @@ impl KvRead for HardwoodDirectReadTxn<'_> {
 impl HardwoodDirectReadTxn<'_> {
     pub(crate) fn has_catalog(&self) -> Result<bool, StorageError> {
         match self {
-            Self::Snap(s, _) => s.has_catalog(),
+            Self::Snap(s) => s.has_catalog(),
             Self::Actor(a) => a.has_catalog(),
         }
     }
 
     pub(crate) fn ranges_changed_since(&self, ranges: &Ranges, since: Seq) -> Result<bool, StorageError> {
         match self {
-            Self::Snap(s, _) => s.ranges_changed_since(ranges, since),
+            Self::Snap(s) => s.ranges_changed_since(ranges, since),
             Self::Actor(a) => a.ranges_changed_since(ranges, since),
         }
     }
@@ -838,6 +838,11 @@ impl KvMut for HardwoodActorWriteTxn {
 }
 
 impl KvWrite for HardwoodActorWriteTxn {
+    fn started_non_empty(&mut self) -> Result<bool, StorageError> {
+        self.ensure_write_upgraded()?;
+        self.unit_queue.call(|reply| WriteCmd::StartedNonEmpty { reply })?.map_err(StorageError::from)
+    }
+
     fn begin_savepoint(&mut self) -> Result<u32, StorageError> {
         let (tx, rx) = oneshot();
         self.unit_queue.send(WriteCmd::BeginSavepoint { reply: tx })?;

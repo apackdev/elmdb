@@ -99,11 +99,11 @@ fn cursor_env_key(name: &str) -> Vec<u8> {
     key
 }
 
-fn cursor_env_upper_bound() -> Vec<u8> {
+pub(crate) fn cursor_env_range() -> (Bound<Vec<u8>>, Bound<Vec<u8>>) {
     // Prefix is `b"cursor_env/"` (ends with `/` = 0x2f); exclusive upper bound is `b"cursor_env0"` (0x30).
     let mut end = META_CURSOR_ENV_PREFIX.to_vec();
     *end.last_mut().expect("non-empty prefix") += 1;
-    end
+    (Bound::Included(META_CURSOR_ENV_PREFIX.to_vec()), Bound::Excluded(end))
 }
 
 fn encode_envelope(env: &CursorEnvelope) -> Result<Vec<u8>, HardwoodError> {
@@ -380,7 +380,7 @@ pub fn reset_cursor_tx(tx: &mut Tx<'_>, name: &str) -> Result<bool, HardwoodErro
 /// cursor pins behind.
 pub(crate) fn end_all_cursors_for_replacement_tx(tx: &mut Tx<'_>) -> Result<Option<u64>, HardwoodError> {
     let mut max_rev = read_cursor_rev_hwm_tx(tx)?;
-    let range = (Bound::Included(META_CURSOR_ENV_PREFIX.to_vec()), Bound::Excluded(cursor_env_upper_bound()));
+    let range = cursor_env_range();
     let mut lower = range.0;
     loop {
         let rows = tx.scan(TREE_META, &(lower, range.1.clone()), false, 64)?;
@@ -408,7 +408,7 @@ pub(crate) fn end_all_cursors_for_replacement_tx(tx: &mut Tx<'_>) -> Result<Opti
 
 /// Returns the minimum `native_pin` across all active projection cursors in a `Snap`.
 pub fn min_active_cursor_pin_snap(snap: &mut Snap<'_>) -> Result<Option<Seq>, HardwoodError> {
-    let range = (Bound::Included(META_CURSOR_ENV_PREFIX.to_vec()), Bound::Excluded(cursor_env_upper_bound()));
+    let range = cursor_env_range();
     let mut min_pin: Option<Seq> = None;
     let mut lower = range.0;
     loop {
@@ -436,7 +436,7 @@ pub fn min_active_cursor_pin_snap(snap: &mut Snap<'_>) -> Result<Option<Seq>, Ha
 
 /// Returns the minimum `native_pin` across all active projection cursors in an open `Tx`.
 pub fn min_active_cursor_pin_tx(tx: &mut Tx<'_>) -> Result<Option<Seq>, HardwoodError> {
-    let range = (Bound::Included(META_CURSOR_ENV_PREFIX.to_vec()), Bound::Excluded(cursor_env_upper_bound()));
+    let range = cursor_env_range();
     let mut min_pin: Option<Seq> = None;
     let mut lower = range.0;
     loop {
@@ -473,7 +473,7 @@ pub struct DumpCursorEntry {
 /// Lists every active projection cursor in `snap` together with a `caught_up` flag (`true` iff
 /// `pass == None`, `position.key == None`, and no `TREE_FEED` entries exist after `position.sequence`).
 pub fn list_cursors_for_dump_snap(snap: &mut Snap<'_>) -> Result<Vec<DumpCursorEntry>, HardwoodError> {
-    let range = (Bound::Included(META_CURSOR_ENV_PREFIX.to_vec()), Bound::Excluded(cursor_env_upper_bound()));
+    let range = cursor_env_range();
     let mut out = Vec::new();
     let mut lower = range.0;
     loop {

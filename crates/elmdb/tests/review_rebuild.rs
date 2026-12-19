@@ -64,6 +64,9 @@ impl KvStore for Paused {
     fn last_txnid(&self) -> Result<u64, StorageError> {
         self.inner.last_txnid()
     }
+    fn has_user_trees(&self, ro: &Self::DirectRoTxn<'_>) -> Result<bool, StorageError> {
+        self.inner.has_user_trees(ro)
+    }
     fn page_size(&self) -> usize {
         self.inner.page_size()
     }

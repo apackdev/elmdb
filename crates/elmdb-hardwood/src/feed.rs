@@ -12,8 +12,10 @@
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
-use hardwood::{Seq, Snap, Tx};
+use elmdb_storage::locks::sync::Mutex;
+use hardwood::{Db, Seq, Snap, Tx};
 
+use crate::cursors::cursor_env_range;
 use crate::error::HardwoodError;
 use crate::layout::{
     META_FEED_DELETED_THROUGH, TREE_FEED, TREE_META, seq_from_be_bytes, seq_to_be_bytes, seq_to_u64, u64_to_seq,
@@ -442,15 +444,6 @@ pub fn prune_feed_below_tx(tx: &mut Tx<'_>, cursor_floor: Seq) -> Result<Option<
     Ok(Some(highest_deleted_seq))
 }
 
-enum MaintPrunePlan {
-    /// Journal trimmed through at least `unretained_through`; prune all entries `<= unretained_through`
-    /// even if an abandoned cursor is still pinned inside the unretained range.
-    Unretained { through: Seq },
-    /// Zero active cursors & feed exceeded `unpinned_max_rows`; prune entries `< cutoff_exclusive`
-    /// only if zero active cursors still exist under the writer lock.
-    UnpinnedCap { cutoff_exclusive: Seq },
-}
-
 enum MaintTxErr {
     NoOp,
     Store(HardwoodError),
@@ -468,9 +461,46 @@ impl From<hardwood::Error> for MaintTxErr {
     }
 }
 
+/// Borrowed only by snapshots and pre-upgrade units. An open writer must
+/// use the last observed trim instead of borrowing the journal again.
+#[derive(Clone, Copy)]
+pub(crate) struct FeedJournal<'a> {
+    pub(crate) db: &'a Db,
+    pub(crate) trimmed: &'a Mutex<Option<Seq>>,
+}
+
+impl FeedJournal<'_> {
+    fn floor(self) -> Result<Seq, HardwoodError> {
+        let floor = self.db.changes_floor()?;
+        // The cache is inclusive. A continuation at the floor is still valid.
+        if let Some(through) = seq_to_u64(floor).checked_sub(1) {
+            let mut known = self.trimmed.lock().unwrap_or_else(|e| e.into_inner());
+            *known = (*known).max(Some(u64_to_seq(through)));
+        }
+        Ok(floor)
+    }
+
+    pub(crate) fn trimmed_through(self, since: Seq) -> Result<Option<Seq>, HardwoodError> {
+        let known = *self.trimmed.lock().unwrap_or_else(|e| e.into_inner());
+        if known.is_some_and(|t| since <= t) || since == self.db.committed() {
+            return Ok(known);
+        }
+        self.floor()?;
+        Ok(*self.trimmed.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
 impl HardwoodStore {
+    /// Read-only media have no journal. They rely on the durable feed watermark.
+    pub(crate) fn feed_trimmed_through(&self, since: Seq) -> Result<Option<Seq>, HardwoodError> {
+        match self.feed_journal()? {
+            Some(journal) => journal.trimmed_through(since),
+            None => Ok(None),
+        }
+    }
+
     /// Reads a bounded `changedSince` page outside `Db::write`, combining
-    /// `meta["feed_deleted_through"]` with `hardwood`'s journal retention check (`Db::changes(P)`
+    /// `meta["feed_deleted_through"]` with `hardwood`'s journal retention check (`Db::changes_floor()`
     /// + monotonic `known_trimmed_through`).
     pub fn changed_since(
         &self,
@@ -484,9 +514,9 @@ impl HardwoodStore {
         if let Some(ref k) = position.key {
             let _ = parse_continuation_key(k)?;
         }
-        // Check hardwood journal retention outside `Db::write` (including `Seq::NONE`, since
-        // `Hold::changes(Seq::NONE)` returns `None` once segment 0 is trimmed).
-        if !self.check_journal_retains(position.sequence)? {
+        // Check retention outside the writer, including the initial position after a trim.
+        let trimmed = self.feed_trimmed_through(position.sequence)?;
+        if trimmed.is_some_and(|seq| position.sequence <= seq) {
             return Ok(ChangedEntities {
                 ids: Vec::new(),
                 sequences: Vec::new(),
@@ -496,7 +526,6 @@ impl HardwoodStore {
                 complete: false,
             });
         }
-        let trimmed = self.known_trimmed_through();
         let (mut page, snap_seq) = self.read(|snap| {
             // `snap` is snapshot-isolated at `snap_seq`, so scanning up to `u64::MAX` never
             // observes rows beyond `snap_seq`; we validate `position.sequence <= snap_seq` below.
@@ -520,130 +549,63 @@ impl HardwoodStore {
         Ok(page)
     }
 
-    /// Checks whether `hardwood`'s retained journal still covers commits after `since`, caching
-    /// only the strictly monotonic `known_trimmed_through` floor (and short-circuiting the
-    /// always-retained `since == committed()` case) so background checkpoint trims are never missed.
-    pub(crate) fn check_journal_retains(&self, since: Seq) -> Result<bool, HardwoodError> {
-        if self.known_trimmed_through().is_some_and(|t| since <= t) {
-            return Ok(false);
-        }
-        if self.is_read_only() {
-            // `hardwood::ReadOnly` holds a point-in-time snapshot without a journal changes feed;
-            // rely on `META_FEED_DELETED_THROUGH` inside `changed_since_snap` without poisoning
-            // `known_trimmed_through`.
-            return Ok(true);
-        }
-        if since == self.committed()? {
-            return Ok(true);
-        }
-        match self.changes(since)? {
-            Some(_) => Ok(true),
-            None => {
-                self.record_trimmed_through(since);
-                Ok(false)
-            }
-        }
+    /// Part-2 maintenance pruner (`api-decisions.md` §14 item 4). An abandoned cursor
+    /// cannot protect rows older than the journal. Only an entirely unpinned feed
+    /// can lose additional rows to the cap. Always prune whole commits.
+    pub fn prune_unretained_feed_maint(&self, unpinned_max_rows: Option<u64>) -> Result<Option<Seq>, HardwoodError> {
+        let Some(plan) = self.plan_feed_prune(unpinned_max_rows)? else { return Ok(None) };
+        plan.apply()
     }
 
-    /// Part-2 maintenance pruner (`api-decisions.md` §14 item 4): removes `TREE_FEED` entries
-    /// whose commits have fallen behind `hardwood`'s retained journal (or exceed
-    /// `unpinned_max_rows` when zero active cursors exist) inside a **`Tx::maintains()`** write.
-    ///
-    /// Aborts cleanly without writing an empty commit if nothing can be pruned under the write lock.
-    pub fn prune_unretained_feed_maint(&self, unpinned_max_rows: Option<u64>) -> Result<Option<Seq>, HardwoodError> {
-        // 1. Inspect oldest/newest feed entry and active cursor state outside `Db::write`.
-        let ((oldest_opt, newest_opt, total_rows, has_active_cursors), _) = self.read(|snap| {
-            let oldest = snap.scan(TREE_FEED, &(Bound::Unbounded, Bound::Unbounded), false, 1)?;
-            let oldest_seq = match oldest.into_iter().next() {
-                Some((k, _)) => Some(decode_feed_key(&k)?.0),
-                None => None,
-            };
-            let newest = snap.scan(TREE_FEED, &(Bound::Unbounded, Bound::Unbounded), true, 1)?;
-            let newest_seq = match newest.into_iter().next() {
-                Some((k, _)) => Some(decode_feed_key(&k)?.0),
-                None => None,
-            };
+    fn plan_feed_prune(&self, unpinned_max_rows: Option<u64>) -> Result<Option<FeedPrune<'_>>, HardwoodError> {
+        let Some(journal) = self.feed_journal()? else { return Ok(None) };
+        let floor = journal.floor()?;
+        let (plan, _) = self.read(|snap| {
             let count = snap.count(TREE_FEED)?;
-            let has_cursors = crate::cursors::min_active_cursor_pin_snap(snap)?.is_some();
-            Ok::<_, HardwoodError>((oldest_seq, newest_seq, count, has_cursors))
-        })?;
-
-        let (Some(oldest_seq), Some(newest_seq)) = (oldest_opt, newest_opt) else {
-            return Ok(None);
-        };
-
-        // 2. Determine prune plan strictly outside `Db::write` (so `self.changes()` never runs inside `write`).
-        let plan = if !self.check_journal_retains(oldest_seq)? {
-            // Binary-search the highest feed row index whose `Seq` is proven unretained by `changes(seq) == None`
-            // so we prune the entire unretained prefix in one maintenance pass without ever evicting retained rows.
-            let mut lo = 0u64;
-            let mut hi = total_rows.saturating_sub(1);
-            let mut highest_unretained = oldest_seq;
-            while lo < hi {
-                let mid = lo + (hi - lo).div_ceil(2);
-                let (mid_seq_opt, _) = self.read(|snap| match snap.select(TREE_FEED, mid)? {
-                    Some((k, _)) => Ok::<_, HardwoodError>(Some(decode_feed_key(&k)?.0)),
-                    None => Ok(None),
-                })?;
-                let Some(mid_seq) = mid_seq_opt else {
-                    hi = mid.saturating_sub(1);
-                    continue;
-                };
-                if !self.check_journal_retains(mid_seq)? {
-                    highest_unretained = highest_unretained.max(mid_seq);
-                    lo = mid;
-                } else {
-                    hi = mid.saturating_sub(1);
-                }
+            if count == 0 {
+                return Ok::<_, HardwoodError>(None);
             }
-            Some(MaintPrunePlan::Unretained { through: highest_unretained })
-        } else if !has_active_cursors
-            && let Some(max_rows) = unpinned_max_rows
-            && total_rows > max_rows
-        {
-            let cutoff_exclusive = if max_rows == 0 {
-                Some(u64_to_seq(seq_to_u64(newest_seq).saturating_add(1)))
-            } else {
-                let drop_count = total_rows - max_rows;
-                let (pivot_opt, _) = self.read(|snap| match snap.select(TREE_FEED, drop_count)? {
-                    Some((k, _)) => Ok::<_, HardwoodError>(Some(decode_feed_key(&k)?.0)),
-                    None => Ok(None),
-                })?;
-                match pivot_opt {
-                    Some(pivot_seq) if pivot_seq > oldest_seq => Some(pivot_seq),
-                    // If a single commit at `oldest_seq` has more rows than `max_rows`, drop `oldest_seq`.
-                    Some(_) => Some(u64_to_seq(seq_to_u64(oldest_seq).saturating_add(1))),
-                    // Concurrent prune/clear already shrank `TREE_FEED` below `drop_count`: re-evaluate next pass.
-                    None => None,
-                }
-            };
-            cutoff_exclusive.map(|c| MaintPrunePlan::UnpinnedCap { cutoff_exclusive: c })
-        } else {
-            None
-        };
+            if let Some(max_rows) = unpinned_max_rows
+                && count > max_rows
+                && snap.scan(TREE_META, &cursor_env_range(), false, 1)?.is_empty()
+                && let Some((key, _)) = snap.select(TREE_FEED, count - max_rows - 1)?
+            {
+                // Choose the last excess row from the same snapshot as the count.
+                // Round out to its commit boundary, including for a zero cap.
+                let last = decode_feed_key(&key)?.0;
+                let cap = u64_to_seq(seq_to_u64(last).saturating_add(1));
+                return Ok(Some(FeedPrune { store: self, floor, unpinned: Some(cap) }));
+            }
+            // No writer acquisition for a retained feed, even with a stale cursor.
+            if floor != Seq::NONE
+                && let Some((key, _)) = snap.select(TREE_FEED, 0)?
+                && decode_feed_key(&key)?.0 < floor
+            {
+                return Ok(Some(FeedPrune { store: self, floor, unpinned: None }));
+            }
+            Ok(None)
+        })?;
+        Ok(plan)
+    }
+}
 
-        let Some(plan) = plan else {
-            return Ok(None);
-        };
+/// The journal floor can only advance. A cap chosen without cursors is
+/// conditional until the writer rechecks the cursor catalog.
+struct FeedPrune<'a> {
+    store: &'a HardwoodStore,
+    floor: Seq,
+    unpinned: Option<Seq>,
+}
 
-        // 3. Apply prune inside a `Tx::maintains()` write; abort with `NoOp` if nothing is deleted
-        //    under the writer lock (zero spurious empty maintenance commits).
-        match self.write(|tx| {
+impl FeedPrune<'_> {
+    fn apply(self) -> Result<Option<Seq>, HardwoodError> {
+        // Store::write checks the replacement fence. A newly registered cursor
+        // cancels only the cap. A concurrent prune can leave no work at all.
+        match self.store.write(|tx| {
             tx.maintains()?;
-            let effective_cutoff = match plan {
-                MaintPrunePlan::Unretained { through } => {
-                    // Entries `<= through` are already gone from hardwood's journal, so prune them
-                    // unconditionally even if an abandoned cursor is pinned at or below `through`.
-                    u64_to_seq(seq_to_u64(through).saturating_add(1))
-                }
-                MaintPrunePlan::UnpinnedCap { cutoff_exclusive } => {
-                    // Unpinned cap only applies when zero active cursors exist: abort if a cursor
-                    // was registered concurrently so we never evict rows retained for an active cursor.
-                    if crate::cursors::min_active_cursor_pin_tx(tx)?.is_some() {
-                        return Err(MaintTxErr::NoOp);
-                    }
-                    cutoff_exclusive
-                }
+            let effective_cutoff = match self.unpinned {
+                Some(cap) if tx.scan(TREE_META, &cursor_env_range(), false, 1)?.is_empty() => self.floor.max(cap),
+                _ => self.floor,
             };
             match prune_feed_below_tx(tx, effective_cutoff)? {
                 Some(highest_deleted) => Ok(highest_deleted),
@@ -661,6 +623,190 @@ impl HardwoodStore {
 #[cfg(not(loom))]
 mod tests {
     use super::*;
+
+    fn append(store: &HardwoodStore, ids: &[&str]) -> Seq {
+        let entries: Vec<_> =
+            ids.iter().map(|id| FeedDeltaEntry { entity_id: (*id).to_owned(), type_id: 1, destroyed: false }).collect();
+        let (_, commit) = store
+            .write(|tx| {
+                let seq = crate::tx_commit_seq(tx)?;
+                write_feed_entries_tx(tx, seq, &entries)
+            })
+            .unwrap();
+        commit.seq
+    }
+
+    // Hardwood reads only the newest contiguous run of journal segments. An empty
+    // run puts the floor at the committed head without writing multiple 16 MiB segments.
+    // Leave the live segment intact so the store can still read its current snapshot.
+    fn expose_only_head(dir: &std::path::Path) {
+        use std::io::{Read, Write};
+
+        let mut header = [0; crate::layout::HARDWOOD_JOURNAL_HEADER_BYTES];
+        std::fs::File::open(dir.join("journal-0000000000000000")).unwrap().read_exact(&mut header).unwrap();
+        header[32..40].copy_from_slice(&3u64.to_le_bytes());
+        let crc = crate::layout::crc32c_castagnoli(&header[..40]);
+        header[40..].copy_from_slice(&crc.to_le_bytes());
+        std::fs::File::create_new(dir.join("journal-0000000000000003")).unwrap().write_all(&header).unwrap();
+    }
+
+    #[test]
+    fn deferred_maintenance_waits_for_a_published_write() {
+        use elmdb_storage::{DbFlags, KvMut, KvStore, KvWrite};
+
+        use crate::HardwoodKvStore;
+
+        for begin in [HardwoodKvStore::begin_write, HardwoodKvStore::begin_lazy_write] {
+            let dir = tempfile::tempdir().unwrap();
+            let raw = HardwoodStore::open(dir.path()).unwrap();
+            append(&raw, &["first"]);
+            let head = append(&raw, &["second"]);
+            let store = HardwoodKvStore::open(dir.path(), false).unwrap();
+            expose_only_head(dir.path());
+            store.start_feed_maintenance(true).unwrap();
+            let deleted_through = || {
+                // The actor replies to a commit before it runs maintenance. Queue
+                // a snapshot behind it so the watermark check cannot race the pass.
+                drop(store.begin_read().unwrap());
+                raw.read(read_feed_deleted_through_snap).unwrap().0
+            };
+            let empty = begin(&store).unwrap().commit().unwrap();
+            assert_eq!(u64_to_seq(empty.txnid), head);
+            assert_eq!(deleted_through(), Seq::NONE);
+
+            let mut tx = begin(&store).unwrap();
+            let meta = tx.open_subdb("meta", DbFlags::DEFAULT).unwrap();
+            tx.put(meta, b"key", b"value").unwrap();
+            tx.commit().unwrap();
+            assert_eq!(deleted_through(), head);
+        }
+    }
+
+    #[test]
+    fn changed_since_refreshes_unknown_positions_and_preserves_a_continuation_at_the_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = HardwoodStore::open(dir.path()).unwrap();
+        let first = append(&writer, &["a"]);
+        let reader = HardwoodStore::open_existing(dir.path()).unwrap();
+        let middle = append(&writer, &["b"]);
+        let head = append(&writer, &["c", "d"]);
+        let page = reader.changed_since(&[1], &ChangedPosition::at(middle), 1).unwrap();
+        assert_eq!(page.ids, ["c"]);
+        assert_eq!(page.next.sequence, head);
+
+        expose_only_head(dir.path());
+        // Polling proves only the reader's last observed commit fell behind.
+        assert!(reader.poll_external_changes().unwrap().changes.is_none());
+        assert_eq!(reader.known_trimmed_through(), Some(first));
+        assert!(!reader.changed_since(&[1], &ChangedPosition::at(first), 1).unwrap().complete);
+        let rest = reader.changed_since(&[1], &page.next, 1).unwrap();
+        assert!(rest.complete && rest.done);
+        assert_eq!(rest.ids, ["d"]);
+        assert_eq!(reader.known_trimmed_through(), Some(first), "both positions were already decidable");
+
+        let stale = reader.changed_since(&[1], &ChangedPosition::at(middle), 1).unwrap();
+        assert!(!stale.complete);
+        assert_eq!(stale.next, ChangedPosition::at(middle));
+        assert_eq!(reader.known_trimmed_through(), Some(middle));
+    }
+
+    #[test]
+    fn a_cursor_registered_between_planning_and_writing_cancels_only_the_cap() {
+        use crate::{CursorAdvanceSpec, CursorPassTarget, CursorPositionTarget, advance_cursor_tx};
+
+        for trimmed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = HardwoodStore::open(dir.path()).unwrap();
+            let first = append(&store, &["a"]);
+            append(&store, &["b"]);
+            if trimmed {
+                expose_only_head(dir.path());
+            }
+
+            let plan = store.plan_feed_prune(Some(0)).unwrap().unwrap();
+            let spec = CursorAdvanceSpec {
+                position: CursorPositionTarget::Concrete(ChangedPosition::at(first)),
+                pass: CursorPassTarget::None,
+                version: 1,
+            };
+            let (_, registered) = store.write(|tx| advance_cursor_tx(tx, "new", None, &spec)).unwrap();
+            assert_eq!(plan.apply().unwrap(), trimmed.then_some(first));
+            assert_eq!(
+                store.read(|snap| snap.count(TREE_FEED).map_err(HardwoodError::from)).unwrap().0,
+                if trimmed { 1 } else { 2 }
+            );
+            if !trimmed {
+                assert_eq!(store.committed().unwrap(), registered.seq, "a cancelled pass publishes nothing");
+            }
+        }
+    }
+
+    #[test]
+    fn stale_cursor_allows_only_the_prefix_strictly_below_the_journal_floor_to_be_pruned() {
+        use crate::{CursorAdvanceSpec, CursorPassTarget, CursorPositionTarget, advance_cursor_tx};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = HardwoodStore::open(dir.path()).unwrap();
+        let old = append(&store, &["a"]);
+        let spec =
+            CursorAdvanceSpec { position: CursorPositionTarget::ReadsFrom, pass: CursorPassTarget::None, version: 1 };
+        store.write(|tx| advance_cursor_tx(tx, "projection", None, &spec)).unwrap();
+        let head = append(&store, &["b", "c"]);
+        assert_eq!(store.prune_unretained_feed_maint(Some(0)).unwrap(), None);
+        assert_eq!(store.committed().unwrap(), head);
+
+        expose_only_head(dir.path());
+        assert_eq!(store.prune_unretained_feed_maint(Some(0)).unwrap(), Some(old));
+        assert_eq!(store.read(read_feed_deleted_through_snap).unwrap().0, old);
+        let (kept, _) =
+            store.read(|snap| changed_since_snap(snap, &[1], &ChangedPosition::at(old), head, 2, None)).unwrap();
+        assert_eq!(kept.ids, ["b", "c"]);
+    }
+
+    #[test]
+    fn oldest_row_at_the_floor_does_not_acquire_the_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale = HardwoodStore::open(dir.path()).unwrap();
+        let writer = HardwoodStore::open_existing(dir.path()).unwrap();
+        writer.write_replacement(|_, _| Ok::<_, HardwoodError>(())).unwrap();
+        append(&writer, &["at-floor"]);
+        expose_only_head(dir.path());
+
+        // The replacement fence would reject a write, even one that ultimately deletes nothing.
+        assert_eq!(stale.prune_unretained_feed_maint(None).unwrap(), None);
+        assert!(matches!(stale.prune_unretained_feed_maint(Some(0)), Err(HardwoodError::DataReplaced { .. })));
+    }
+
+    #[test]
+    fn unpinned_cap_cannot_retain_more_history_than_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HardwoodStore::open(dir.path()).unwrap();
+        append(&store, &["a"]);
+        let middle = append(&store, &["b"]);
+        append(&store, &["c"]);
+        expose_only_head(dir.path());
+        // The cap alone would remove only "a".
+        assert_eq!(store.prune_unretained_feed_maint(Some(2)).unwrap(), Some(middle));
+    }
+
+    #[test]
+    fn unpinned_cap_selects_the_last_excess_row_and_removes_its_entire_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HardwoodStore::open(dir.path()).unwrap();
+        append(&store, &["a", "b"]);
+        let middle = append(&store, &["c"]);
+        let head = append(&store, &["d", "e"]);
+
+        assert_eq!(store.prune_unretained_feed_maint(Some(5)).unwrap(), None);
+        assert_eq!(store.committed().unwrap(), head);
+        assert_eq!(store.prune_unretained_feed_maint(Some(2)).unwrap(), Some(middle));
+        let page = store.changed_since(&[1], &ChangedPosition::at(middle), 1).unwrap();
+        assert_eq!(page.ids, ["d"]);
+        assert!(!page.done);
+        assert_eq!(store.prune_unretained_feed_maint(Some(1)).unwrap(), Some(head));
+        assert!(!store.changed_since(&[1], &page.next, 1).unwrap().complete);
+        assert_eq!(store.prune_unretained_feed_maint(Some(0)).unwrap(), None);
+    }
 
     #[test]
     fn feed_type_mask_key_value_and_continuation_codec_boundaries() {

@@ -188,7 +188,7 @@ impl<'a> LazyUnitState<'a> {
         let overlay = &self.overlay;
         match u.read(|snap| {
             let out = f(snap, overlay).map_err(LazyDoorErr::Inner);
-            crate::op_counts::record_pages_read_with(|| snap.pages_read());
+            crate::op_counts::record_reads(snap);
             out
         }) {
             Ok(v) => Ok(v),
@@ -242,18 +242,18 @@ impl<'a> LazyUnitState<'a> {
     }
 }
 
+/// Returns true only when the unit actually published a write.
 pub(super) fn run_lazy_unit_loop(
     store: &HardwoodStore,
-    trimmed_through: Option<Seq>,
     queue: &Queue<WriteCmd>,
     start_reply: ReplyTx<Result<WriteStartInfo, StorageError>>,
     issued: &mut u64,
-) {
+) -> bool {
     let mut unit = match store.begin_unit() {
         Ok(u) => u,
         Err(err) => {
             start_reply.send(Err(StorageError::from(err)));
-            return;
+            return false;
         }
     };
     crate::op_counts::record_snapshot();
@@ -262,7 +262,7 @@ pub(super) fn run_lazy_unit_loop(
         Err(err) => {
             let _ = unit.abort();
             start_reply.send(Err(StorageError::from(err)));
-            return;
+            return false;
         }
     };
     let read_seq = match seq_to_js_safe(snap_seq) {
@@ -270,7 +270,7 @@ pub(super) fn run_lazy_unit_loop(
         Err(err) => {
             let _ = unit.abort();
             start_reply.send(Err(StorageError::from(err)));
-            return;
+            return false;
         }
     };
     start_reply.send(Ok(WriteStartInfo { phase: elmdb_storage::UnitPhase::Reading { read_seq } }));
@@ -376,6 +376,9 @@ pub(super) fn run_lazy_unit_loop(
                 });
                 reply.send(res);
             }
+            WriteCmd::StartedNonEmpty { reply } => {
+                reply.send(state.run_write_hw(|tx| tx.started_with_user_trees().map_err(HardwoodError::from)));
+            }
             WriteCmd::OpenSubDbExisting { name, flags, reply } => {
                 // Always verify live existence in the unit's MVCC snapshot (`snap.made` /
                 // `snap.count`) first so dropped or future-snapshot trees never return ghost
@@ -422,8 +425,16 @@ pub(super) fn run_lazy_unit_loop(
                     reply.send(Err(HardwoodError::Closed));
                     continue;
                 };
+                // Only the read phase may borrow the journal. The writer sees
+                // any trim observed here without having to borrow it again.
+                let trimmed = if state.upgraded_commit_seq.is_some() {
+                    Ok(store.known_trimmed_through())
+                } else {
+                    store.feed_trimmed_through(position.sequence)
+                };
                 let res = match u.read(|snap| {
-                    changed_since_snap(snap, &type_ids, &position, upper_seq, limit, trimmed_through)
+                    let trimmed = trimmed.map_err(LazyDoorErr::Inner)?;
+                    changed_since_snap(snap, &type_ids, &position, upper_seq, limit, trimmed)
                         .map_err(LazyDoorErr::Inner)
                 }) {
                     Ok(page) => Ok(page),
@@ -652,12 +663,12 @@ pub(super) fn run_lazy_unit_loop(
                     let err = p.to_storage_error();
                     state.abort_inner();
                     reply.send(Err(err));
-                    return;
+                    return false;
                 }
                 let Some(u) = state.unit.take() else {
                     state.abort_inner();
                     reply.send(Err(StorageError::Closed));
-                    return;
+                    return false;
                 };
                 match u.commit() {
                     Ok(commit) => {
@@ -672,17 +683,18 @@ pub(super) fn run_lazy_unit_loop(
                             Ok(txnid) => reply.send(Ok(CommitReceipt { txnid })),
                             Err(err) => reply.send(Err(StorageError::from(err))),
                         }
+                        return state.upgraded_commit_seq == Some(seq_to_u64(commit.seq));
                     }
                     Err(err) => {
                         state.abort_inner();
                         reply.send(Err(StorageError::from(HardwoodError::from(err))));
                     }
                 }
-                return;
+                return false;
             }
             WriteCmd::AbortRoot => {
                 state.abort_inner();
-                return;
+                return false;
             }
             WriteCmd::Holds { seq, reply } => {
                 let res = (|| -> Result<(bool, u64, u64), HardwoodError> {
@@ -700,4 +712,5 @@ pub(super) fn run_lazy_unit_loop(
         }
     }
     state.abort_inner();
+    false
 }

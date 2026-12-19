@@ -197,7 +197,7 @@ pub enum DrainDueWatch {
 struct TrackedWatchEntry {
     observed_head: bool,
     last_seq: Seq,
-    ranges: Option<Ranges>,
+    ranges: Option<Arc<Ranges>>,
 }
 
 /// Stored compiled watch spec + last measured run cost for single-crossing `drain_due_watch`.

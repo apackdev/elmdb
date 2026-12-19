@@ -49,7 +49,7 @@ impl Database {
         let lifecycle = Arc::new(DbLifecycle::new(engine));
 
         let canonical_dir = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
-        Ok(Self {
+        let db = Self {
             id: NEXT_DB_ID.fetch_add(1, Ordering::Relaxed),
             store,
             lifecycle,
@@ -65,7 +65,14 @@ impl Database {
             canonical_dir,
             read_only: opts.read_only,
             open_report,
-        })
+        };
+        if !db.read_only {
+            // Only a validated elmdb may prune the feed. Never take a second
+            // writer while this thread owns a transaction, even on another path.
+            let defer = Self::has_other_transaction(None);
+            retry_on_snapshot_expired(|| db.store.start_feed_maintenance(defer).map_err(ElmdbError::from))?;
+        }
+        Ok(db)
     }
 
     #[inline]

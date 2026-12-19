@@ -119,10 +119,15 @@ fn spec(v: serde_json::Value) -> QuerySpec {
 
 fn log_counts(label: &str, c: OpCounts) {
     eprintln!(
-        "[op-counts] {label}: snapshots={} actor_hops={} pages_read={} hw_gets={} (meta={} ext_id={} entities={}) hw_scans={} scan_rows={} hw_counts={}",
+        "[op-counts] {label}: snapshots={} actor_hops={} pages_read={} page_bytes={} partial_bytes={} \
+         overflow_reads={} overflow_bytes={} hw_gets={} (meta={} ext_id={} entities={}) hw_scans={} scan_rows={} hw_counts={}",
         c.snapshots,
         c.actor_hops,
         c.pages_read,
+        c.page_bytes,
+        c.partial_bytes,
+        c.overflow_reads,
+        c.overflow_bytes,
         c.hw_gets,
         c.meta_gets,
         c.ext_id_gets,
@@ -758,6 +763,26 @@ fn rank_select_and_second_thread_readers_are_zero_hop_o_log_n() {
     assert!(worker_counts.actor_hops >= 1, "foreign thread must route through actor: {worker_counts:?}");
     assert_eq!(worker_counts.hw_gets, 1);
     assert!(worker_counts.pages_read <= 4);
+
+    // Hold the verified leaf in one reader. A second reader shares those
+    // checks but needs to copy the requested part into its own empty cache.
+    store
+        .with_read(|outer| {
+            let key = 999u32.to_be_bytes();
+            assert!(outer.get(tree, &key)?.is_some());
+            let ((value, _, _), counts) = measure(|| {
+                store
+                    .with_read_tracked(|inner| {
+                        Ok::<_, elmdb_storage::StorageError>(inner.get(tree, &key)?.map(|v| v.into_owned()))
+                    })
+                    .expect("tracked read")
+            });
+            assert_eq!(value, Some(999u32.to_le_bytes().to_vec()));
+            assert!(counts.partial_bytes > 0, "{counts:?}");
+            Ok::<_, elmdb_storage::StorageError>(())
+        })
+        .unwrap();
+
     let own_files = std::fs::read_dir(dir.path())
         .expect("read_dir")
         .filter_map(|e| e.ok())
@@ -1150,7 +1175,38 @@ fn whole_thread_open_covering_indexes_meet_v3_page_and_op_count_targets() {
         db.close().expect("close");
     }
 
-    // 2. Seed 20 interleaved threads × 100 messages (50 short 400 B + 50 median 2 KiB) + 100 Blocks (300 B props)
+    check_covering_thread_open(false);
+    check_covering_thread_open(true);
+}
+
+fn check_covering_thread_open(varied: bool) {
+    let shape = if varied { "varied" } else { "repeated" };
+    let message_text = |thread: usize, seq: usize| {
+        let mut text = format!("msg-{thread:02}-{seq:03} ");
+        if thread != 1 && seq.is_multiple_of(2) {
+            text.push_str(&"s".repeat(380));
+        } else if varied {
+            // Deterministic, high-entropy printable ASCII keeps the encoded primary above 1 KiB.
+            let mut state = 732_901_859_133_711u64 ^ ((seq * 20 + thread + 1) as u64 * 139_771);
+            for _ in 0..2000 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                text.push(char::from(b'!' + (state % 94) as u8));
+            }
+        } else {
+            text.push_str(&"L".repeat(2000));
+        }
+        text
+    };
+    let log_open = |mode: &str, counts: OpCounts, rows: usize| {
+        let bytes = counts.page_bytes + counts.partial_bytes + counts.overflow_bytes;
+        let per_row = bytes as f64 / rows as f64;
+        log_counts(&format!("whole_thread_open_covering_{mode}({shape}, {per_row:.1} B/row)"), counts);
+        assert_eq!(counts.page_bytes, counts.pages_read * 4096);
+    };
+
+    // Seed 20 interleaved threads × 100 messages (50 short 400 B + 50 median 2 KiB) + 100 Blocks (300 B props)
     //    using inline-capped (<= 900 B) covering INCLUDE indexes across all 5 thread-open types.
     let dir_cov = tempfile::tempdir().expect("tempdir cov");
     {
@@ -1241,8 +1297,6 @@ fn whole_thread_open_covering_indexes_meet_v3_page_and_op_count_targets() {
         .expect("covering schema");
         db.set_schema(&schema).expect("set_schema");
 
-        let short_body = "s".repeat(380);
-        let long_body = "L".repeat(2000);
         let block_props = "p".repeat(280);
         for chunk_start in (0..100i64).step_by(5) {
             let mut ops = Vec::with_capacity(200);
@@ -1253,11 +1307,7 @@ fn whole_thread_open_covering_indexes_meet_v3_page_and_op_count_targets() {
                     let blk_id = format!("blk-{t:02}-{seq:03}");
                     // `thr-01` = 100 median 2 KiB messages (Scenario A preview/viewport);
                     // `thr-00` = 50 short 400 B + 50 median 2 KiB messages (Scenario B mixed eager full-text).
-                    let body = if t != 1 && seq % 2 == 0 {
-                        format!("{msg_id} {short_body}")
-                    } else {
-                        format!("{msg_id} {long_body}")
-                    };
+                    let body = message_text(t, seq as usize);
                     ops.push(WireOp::Create {
                         type_name: "Message".into(),
                         external_id: Some(msg_id.clone()),
@@ -1381,7 +1431,8 @@ fn whole_thread_open_covering_indexes_meet_v3_page_and_op_count_targets() {
             .expect("preview whole open")
         });
         assert_eq!(counts_tuple, (100, 100, 0, 0, 0));
-        log_counts("whole_thread_open_covering_preview(100x2KiB + 100 blocks + 3 probes)", c_preview);
+        log_open("preview", c_preview, counts_tuple.0 + counts_tuple.1);
+        assert_eq!((c_preview.overflow_reads, c_preview.overflow_bytes), (0, 0));
         assert_eq!(c_preview.snapshots, 1, "preview whole open snapshots: {c_preview:?}");
         assert_eq!(c_preview.actor_hops, 0, "preview whole open actor_hops: {c_preview:?}");
         assert_eq!(c_preview.ext_id_gets, 0, "preview whole open ext_id_gets: {c_preview:?}");
@@ -1398,11 +1449,11 @@ fn whole_thread_open_covering_indexes_meet_v3_page_and_op_count_targets() {
         db.close().expect("close A");
     }
 
-    // Scenario B: Cold reopen -> mixed eager full-text whole thread open (50 short inline + 50 long deferred = 50 entity_gets, 0 ext_id_gets, pages_read <= 65).
+    // Scenario B: Cold reopen -> eager full text. The 50 deferred messages need primary reads in both fixtures.
     {
         let db = Database::open(dir_cov.path(), OpenOptions::default()).expect("reopen cold B");
         let _ = db.execute_query_spec(&q_warm_other_thread, ExecBudgets::default()).expect("warm meta B");
-        let ((n_m, n_b, long_len_ok), c_full) = measure(|| {
+        let ((n_m, n_b, text_ok), c_full) = measure(|| {
             db.read_scoped(|ro| {
                 let m = ro.execute_query_spec(&q_msgs_full, ExecBudgets::default())?;
                 let b = ro.execute_query_spec(&q_blocks, ExecBudgets::default())?;
@@ -1412,8 +1463,7 @@ fn whole_thread_open_covering_indexes_meet_v3_page_and_op_count_targets() {
                 let (n_m, ok) = match &m.body {
                     QueryAnswerBody::Rows { rows } => {
                         let ok = rows.iter().enumerate().all(|(i, r)| {
-                            let expected_min = if i % 2 == 0 { 380 } else { 2000 };
-                            r.fields.get("text").and_then(|v| v.as_str()).is_some_and(|s| s.len() >= expected_min)
+                            r.fields.get("text").and_then(|v| v.as_str()).is_some_and(|s| s == message_text(0, i))
                         });
                         (rows.len(), ok)
                     }
@@ -1427,8 +1477,8 @@ fn whole_thread_open_covering_indexes_meet_v3_page_and_op_count_targets() {
             })
             .expect("full-text whole open")
         });
-        assert_eq!((n_m, n_b, long_len_ok), (100, 100, true));
-        log_counts("whole_thread_open_covering_eager_full(50x400B+50x2KiB + 100 blocks + 3 probes)", c_full);
+        assert_eq!((n_m, n_b, text_ok), (100, 100, true));
+        log_open("eager_full", c_full, n_m + n_b);
         assert_eq!(c_full.snapshots, 1, "full whole open snapshots: {c_full:?}");
         assert_eq!(c_full.actor_hops, 0, "full whole open actor_hops: {c_full:?}");
         assert_eq!(c_full.ext_id_gets, 0, "full whole open ext_id_gets: {c_full:?}");
@@ -1441,14 +1491,20 @@ fn whole_thread_open_covering_indexes_meet_v3_page_and_op_count_targets() {
             c_full.hw_scan_rows, 200,
             "full whole open must scan exact 200 rows (0 prefetch overshoot): {c_full:?}"
         );
-        // `Snap::pages_read()` includes both B-tree pages (~41) and the 50 primary overflow spill
-        // pages for the 50 >900 B messages (measured 91 total vs design target 54 tree + 50 spill = 104).
-        assert!(c_full.pages_read <= 115, "full whole open total pages_read (tree + 50 spill) <= 115: {c_full:?}");
+        // The cover defers text above 900 B. Hardwood spills only when the encoded primary exceeds 1 KiB
+        // at the default 4 KiB page size. Neither partial reads nor overflow count as whole tree pages.
+        assert!(c_full.pages_read <= 115, "eager whole tree pages <= 115: {c_full:?}");
+        if varied {
+            assert_eq!(c_full.overflow_reads, 50, "one overflow read per deferred message: {c_full:?}");
+            assert!((50 * 1024..50 * 4096).contains(&c_full.overflow_bytes), "{c_full:?}");
+        } else {
+            assert_eq!((c_full.overflow_reads, c_full.overflow_bytes), (0, 0));
+        }
 
         // Streaming fold append on a 2 KiB message + `ids()` query on covering index (0 entity_gets) + `check()` clean!
         db.execute_batch(&[WireOp::Patch {
             target: elmdb::EntityTarget::ExternalId("msg-00-001".into()),
-            fields: vec![("text".into(), CanonicalValue::String(format!("msg-00-001 {}", "L".repeat(2500))))],
+            fields: vec![("text".into(), CanonicalValue::String(message_text(0, 1) + &"L".repeat(500)))],
         }])
         .expect("streaming fold patch");
         assert!(db.check(None).expect("check after fold").is_clean());

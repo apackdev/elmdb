@@ -3592,8 +3592,7 @@ fn phase3_health_telemetry_sq4_and_freelist_pages() {
     assert_eq!(st_after.hnsw_pending_count, 0);
     assert_eq!(st_after.rank_residual_l1, 0.0);
 
-    // Create a tombstone on `a` and churn pages on an UNRELATED field (`note`) to verify
-    // tombstone_ratio stays 0.5 (unrelated field edits do NOT retire `b`'s embedding) and freelist_pages > 0!
+    // Destroy a and churn b's unrelated note. Its embedding stays live and freed pages may be reused.
     db.execute_batch(&[WireOp::Destroy { target: EntityTarget::ExternalId("a".into()) }]).unwrap();
     for i in 0..8 {
         db.execute_batch(&[WireOp::Patch {
@@ -3604,7 +3603,8 @@ fn phase3_health_telemetry_sq4_and_freelist_pages() {
     }
     let st_churn = db.stats().unwrap();
     assert!((st_churn.hnsw_tombstone_ratio - 0.5).abs() < 1e-6);
-    assert_eq!(st_churn.freelist_pages, 0, "hardwood does not expose an LMDB freelist page count");
+    let free = st_churn.freelist_pages.expect("writable database reports reusable pages");
+    assert!(free <= st_churn.map_size_bytes / st_churn.page_size_bytes);
     // Editing the declared vector source field (`title`) MUST retire `b`'s stale embedding!
     db.execute_batch(&[WireOp::Patch {
         target: EntityTarget::ExternalId("b".into()),

@@ -146,7 +146,8 @@ pub struct DatabaseStats {
     pub hnsw_pending_count: u64,
     pub hnsw_tombstone_ratio: f64,
     pub rank_residual_l1: f64,
-    pub freelist_pages: u64,
+    // Pages ready for reuse at the latest commit. Unavailable for read-only handles.
+    pub freelist_pages: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

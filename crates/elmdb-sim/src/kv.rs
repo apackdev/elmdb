@@ -1490,7 +1490,8 @@ impl KvStore for SimKvStore {
             is_lazy: true,
             upgraded: false,
             reads_from,
-            started_non_empty: !snap.dbs.is_empty(),
+            // The writer's base is established only on upgrade.
+            started_non_empty: false,
             pending_commit_seq: None,
             read_set: Mutex::new(Some(SimReadSet::default())),
             poison: None,
@@ -1572,6 +1573,21 @@ impl KvStore for SimKvStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lazy_writer_checks_the_catalog_at_upgrade_even_if_the_new_tree_is_empty() {
+        let store = SimKvStore::default();
+        let mut lazy = store.begin_lazy_write().unwrap();
+        let mut peer = store.begin_write().unwrap();
+        peer.open_subdb("foreign", DbFlags::DEFAULT).unwrap();
+        assert!(!peer.started_non_empty().unwrap());
+        peer.commit().unwrap();
+
+        assert!(lazy.started_non_empty().unwrap());
+        assert!(matches!(store.begin_write(), Err(StorageError::InvalidState(_))));
+        drop(lazy);
+        assert!(store.begin_write().unwrap().started_non_empty().unwrap());
+    }
 
     #[test]
     fn commit_fault_injections_and_power_loss_rollback() {

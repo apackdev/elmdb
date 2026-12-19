@@ -425,7 +425,8 @@ test('PR #268 Batch 3: unified JSON-to-JS numbers (> u32::MAX, no BigInt) and be
 
   const st = db.stats();
   assert.equal(typeof st.mapSizeBytes, 'number');
-  assert.equal(typeof st.pageSizeBytes, 'number');
+  assert.equal(st.pageSizeBytes, 4096);
+  assert.ok(Number.isSafeInteger(st.freelistPages) && st.freelistPages >= 0);
   assert.doesNotThrow(() => JSON.stringify(st));
 
   const rep = db.openReport;
@@ -964,6 +965,8 @@ test('zero-hop read() and transact({ readOnly: true }) share one snapshot and re
   // 4. Works on a readOnly: true database handle.
   const roDb = Database.open(dir, { readOnly: true });
   t.after(() => roDb.close());
+  assert.equal(roDb.stats().pageSizeBytes, 4096);
+  assert.equal(roDb.stats().freelistPages, null);
   const roVal = roDb.read(() => roDb.get('i1').fields.title);
   assert.equal(roVal, 'alpha');
 });

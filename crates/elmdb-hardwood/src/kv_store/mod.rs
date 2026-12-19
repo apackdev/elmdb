@@ -196,6 +196,7 @@ impl HardwoodKvStore {
                     canonical_dir: info.canonical_dir,
                     open_report: info.open_report,
                     was_fresh: info.was_fresh,
+                    page_size: info.page_size,
                     read_only,
                     feed_cap_segments,
                     test_no_sync,
@@ -547,6 +548,23 @@ impl HardwoodKvStore {
         rx.recv().map_err(|_| HardwoodError::Closed)?
     }
 
+    /// Reusable pages at the latest commit. Only a writable attachment has access
+    /// to the allocator. A read-only caller gets no estimate.
+    pub fn free_pages(&self) -> Result<Option<u64>, StorageError> {
+        self.ensure_not_in_actor_read().map_err(StorageError::from)?;
+        self.ensure_not_in_actor_write().map_err(StorageError::from)?;
+        if thread_reader::try_current_thread_id() == Some(self.actor.owner_thread) {
+            let guard = self.acquire_owner_reader()?;
+            return match &guard.reader.as_ref().expect("reader present").handle {
+                ThreadReaderHandle::ReadWrite(db) => Ok(Some(db.stat().map_err(HardwoodError::from)?.free)),
+                ThreadReaderHandle::ReadOnly(_) => Ok(None),
+            };
+        }
+        let (tx, rx) = oneshot();
+        self.actor.cmd_queue.send(ActorCmd::FreePages { reply: tx })?;
+        rx.recv()?.map_err(StorageError::from)
+    }
+
     pub fn replaced_elsewhere(&self) -> Result<Option<u64>, HardwoodError> {
         self.ensure_not_in_actor_read()?;
         let (tx, rx) = oneshot();
@@ -600,6 +618,14 @@ impl HardwoodKvStore {
             .send(ActorCmd::ResetCursorStandalone { name: name.to_owned(), reply: tx })
             .map_err(|_| HardwoodError::Closed)?;
         rx.recv().map_err(|_| HardwoodError::Closed)?
+    }
+
+    /// Called only after the facade verifies this is a writable elmdb. If the
+    /// caller is in a transaction, defer the first pass to the next commit.
+    #[doc(hidden)]
+    pub fn start_feed_maintenance(&self, defer: bool) -> Result<(), StorageError> {
+        self.ensure_not_in_actor_read().map_err(StorageError::from)?;
+        self.actor.cmd_queue.call(|reply| ActorCmd::StartFeedMaintenance { defer, reply })?
     }
 
     pub fn prune_unretained_feed_maint(&self, unpinned_max_rows: Option<u64>) -> Result<Option<Seq>, HardwoodError> {
@@ -802,7 +828,7 @@ impl HardwoodKvStore {
             let res = f(&txn);
             let finish_res = match txn {
                 HardwoodDirectReadTxn::Actor(ro) => ro.finish(),
-                HardwoodDirectReadTxn::Snap(_, _) => unreachable!(),
+                HardwoodDirectReadTxn::Snap(_) => unreachable!(),
             };
             // Post-closure `Reader::check()` errors (especially `SnapshotExpired` on torn reads or
             // recycled pages) MUST override both `Ok` and inner `Err` so callers retry cleanly.
@@ -817,20 +843,28 @@ impl HardwoodKvStore {
         // refreshes transparently before invoking the caller's closure (keeping `epoch_gen` in sync).
         self.refresh_owner_readonly_if_expired(&mut guard).map_err(|e| E::from(StorageError::from(e)))?;
         let registry = &self.actor.registry;
-        let trimmed = *self.actor.known_trimmed_through.lock().unwrap_or_else(|e| e.into_inner());
+        let reader = &guard.reader.as_ref().expect("reader present").handle;
+        let journal = match reader {
+            ThreadReaderHandle::ReadWrite(db) => {
+                Some(crate::feed::FeedJournal { db, trimmed: &self.actor.known_trimmed_through })
+            }
+            ThreadReaderHandle::ReadOnly(_) => None,
+        };
         let run_body = |snap: &mut Snap<'_>| -> Result<R, DirectReadErrAdapter<E>> {
             crate::op_counts::record_snapshot();
             let snap_seq = snap.seq().map_err(DirectReadErrAdapter::from)?;
             let _ =
                 seq_to_js_safe(snap_seq).map_err(|e| DirectReadErrAdapter::Inner(E::from(StorageError::from(e))))?;
             let out = {
-                let txn = HardwoodDirectReadTxn::Snap(HardwoodSnapTxn::new(snap, registry, snap_seq), trimmed);
+                let mut read = HardwoodSnapTxn::new(snap, registry, snap_seq);
+                read.feed_journal = journal;
+                let txn = HardwoodDirectReadTxn::Snap(read);
                 f(&txn).map_err(DirectReadErrAdapter::Inner)
             };
-            crate::op_counts::record_pages_read_with(|| snap.pages_read());
+            crate::op_counts::record_reads(snap);
             out
         };
-        let res = match &guard.reader.as_ref().expect("reader present").handle {
+        let res = match reader {
             ThreadReaderHandle::ReadWrite(db) => {
                 if kept {
                     db.read_kept(run_body)
@@ -875,7 +909,9 @@ impl HardwoodKvStore {
         }
         let guard = self.acquire_owner_reader().map_err(E::from)?;
         let registry = &self.actor.registry;
-        let trimmed = *self.actor.known_trimmed_through.lock().unwrap_or_else(|e| e.into_inner());
+        let ThreadReaderHandle::ReadWrite(db) = &guard.reader.as_ref().expect("reader present").handle else {
+            unreachable!("read_only checked above");
+        };
         let run_body = |snap: &mut Snap<'_>| -> Result<R, DirectReadErrAdapter<E>> {
             crate::op_counts::record_snapshot();
             let snap_seq = snap.seq().map_err(DirectReadErrAdapter::from)?;
@@ -884,14 +920,12 @@ impl HardwoodKvStore {
             let out = {
                 let mut read = HardwoodSnapTxn::new(snap, registry, snap_seq);
                 read.tracked = true;
-                let txn = HardwoodDirectReadTxn::Snap(read, trimmed);
+                read.feed_journal = Some(crate::feed::FeedJournal { db, trimmed: &self.actor.known_trimmed_through });
+                let txn = HardwoodDirectReadTxn::Snap(read);
                 f(&txn).map_err(DirectReadErrAdapter::Inner)
             };
-            crate::op_counts::record_pages_read_with(|| snap.pages_read());
+            crate::op_counts::record_reads(snap);
             out
-        };
-        let ThreadReaderHandle::ReadWrite(db) = &guard.reader.as_ref().expect("reader present").handle else {
-            unreachable!("read_only checked above");
         };
         match db.read_tracked(run_body) {
             Ok((out, seq, ranges)) => Ok((out, seq, Some(ranges))),
@@ -907,8 +941,8 @@ impl HardwoodKvStore {
     ///
     /// - On `read_only` handles (`hardwood::ReadOnly` has no commit journal and pins `seq()` until
     ///   refreshed), fails strictly safe with `(true, since)`.
-    /// - Fast path (1 actor hop, 0 disk reads): queries hardwood's in-memory `Db::changes(since)`
-    ///   journal; when unchanged, `checked_through` is the newest commit verified clean.
+    /// - Journal path (one actor hop) uses Hardwood's `Db::changes(since)`
+    ///   to find the newest commit verified clean when the tracked ranges are unchanged.
     /// - Fallback when `since` fell behind the journal: checks B-tree node stamps via `with_read`.
     pub fn ranges_changed_since(&self, ranges: &Ranges, since: Seq) -> Result<(bool, Seq), StorageError> {
         if self.actor.read_only {
@@ -1058,11 +1092,11 @@ impl KvStore for HardwoodKvStore {
     }
 
     fn page_size(&self) -> usize {
-        4096
+        self.actor.page_size as usize
     }
 
-    fn is_foreign_non_empty(&self, ro: &Self::DirectRoTxn<'_>) -> bool {
-        ro.has_catalog().unwrap_or(true)
+    fn has_user_trees(&self, ro: &Self::DirectRoTxn<'_>) -> std::result::Result<bool, StorageError> {
+        ro.has_catalog()
     }
 
     fn journal_changes_since(&self, after_txnid: u64) -> Result<Option<Vec<JournalCommitChanges>>, StorageError> {

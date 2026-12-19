@@ -429,6 +429,7 @@ pub struct SimRwTxn {
     is_lazy: bool,
     upgraded: bool,
     reads_from: u64,
+    started_non_empty: bool,
     pending_commit_seq: Option<u64>,
     read_set: Mutex<Option<SimReadSet>>,
     poison: Option<SimUnitPoison>,
@@ -1007,6 +1008,7 @@ impl SimRwTxn {
         rebased.pending_write_log = SimCommitWriteLog::default();
         self.stack = vec![rebased; depth];
         self.reads_from = new_reads_from;
+        self.started_non_empty = !inner.mem_snap.dbs.is_empty();
         self.pending_commit_seq = Some(next_seq);
         self.upgraded = true;
         Ok(())
@@ -1285,6 +1287,11 @@ impl KvMut for SimRwTxn {
 }
 
 impl KvWrite for SimRwTxn {
+    fn started_non_empty(&mut self) -> Result<bool, StorageError> {
+        self.upgrade_if_lazy()?;
+        Ok(self.started_non_empty)
+    }
+
     fn begin_savepoint(&mut self) -> Result<u32, StorageError> {
         if let Some(ref p) = self.poison {
             return Err(p.to_storage_error());
@@ -1457,6 +1464,7 @@ impl KvStore for SimKvStore {
             is_lazy: false,
             upgraded: true,
             reads_from,
+            started_non_empty: !snap.dbs.is_empty(),
             pending_commit_seq: Some(next_seq),
             read_set: Mutex::new(None),
             poison: None,
@@ -1482,6 +1490,7 @@ impl KvStore for SimKvStore {
             is_lazy: true,
             upgraded: false,
             reads_from,
+            started_non_empty: !snap.dbs.is_empty(),
             pending_commit_seq: None,
             read_set: Mutex::new(Some(SimReadSet::default())),
             poison: None,
@@ -1546,8 +1555,9 @@ impl KvStore for SimKvStore {
         self.inner.lock().config.page_size
     }
 
-    fn is_foreign_non_empty(&self, ro: &Self::DirectRoTxn<'_>) -> bool {
-        !ro.snapshot.dbs.is_empty()
+    fn has_user_trees(&self, ro: &Self::DirectRoTxn<'_>) -> std::result::Result<bool, StorageError> {
+        ro.check_live()?;
+        Ok(!ro.snapshot.dbs.is_empty())
     }
 
     fn journal_changes_since(&self, after_txnid: u64) -> Result<Option<Vec<JournalCommitChanges>>, StorageError> {
@@ -2028,11 +2038,11 @@ mod tests {
         let store = SimKvStore::default();
 
         // 1. Fresh DB starts at packed `(epoch = 1, place = 1)` (`(1 << 32) | 1`), while still
-        //    reporting `is_foreign_non_empty == false` before any tree exists.
+        //    reporting `has_user_trees == false` before any tree exists.
         store
             .with_read(|ro| {
                 assert_eq!(ro.txnid(), (1u64 << 32) | 1);
-                assert!(!store.is_foreign_non_empty(ro));
+                assert!(!store.has_user_trees(ro).unwrap());
                 Ok::<_, StorageError>(())
             })
             .unwrap();
@@ -2042,7 +2052,9 @@ mod tests {
         let (h0, c1) = {
             let mut w = store.begin_write().unwrap();
             assert!(w.open_subdb("\0internal", DbFlags::DEFAULT).is_err());
+            assert!(!w.started_non_empty().unwrap());
             let h = w.open_subdb("items", DbFlags::DEFAULT).unwrap();
+            assert!(!w.started_non_empty().unwrap(), "opening a tree cannot change the writer's base");
             assert_eq!(h.raw(), 0, "first SubDbHandle must be 0-based matching SubDbRegistry");
             let sp = w.begin_savepoint().unwrap();
             let h_aborted = w.open_subdb("rolled_back_tree", DbFlags::DEFAULT).unwrap();
@@ -2063,11 +2075,11 @@ mod tests {
         store.sync_seq(c1).unwrap();
 
         let ro = store.begin_read().unwrap();
-        assert!(store.is_foreign_non_empty(&ro), "non-empty SimKvStore must report is_foreign_non_empty == true");
+        assert!(store.has_user_trees(&ro).unwrap(), "non-empty SimKvStore must report has_user_trees == true");
         {
             let empty_store = SimKvStore::new(SimKvConfig::default());
             let empty_ro = empty_store.begin_read().unwrap();
-            assert!(!empty_store.is_foreign_non_empty(&empty_ro));
+            assert!(!empty_store.has_user_trees(&empty_ro).unwrap());
         }
         assert_eq!(unpack_sim_seq(pack_sim_seq(7, 42)), (7, 42));
         assert_eq!(ro.count_in(h0, Bound::Included(b"a"), Bound::Excluded(b"c")).unwrap(), Some(2));

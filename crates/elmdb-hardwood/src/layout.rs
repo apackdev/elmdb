@@ -87,7 +87,7 @@ pub const HARDWOOD_JOURNAL_MAGIC: &[u8; 8] = b"hwjournl";
 /// Length in bytes of a `hardwood` journal segment header (`magic[8] | version[4] | reserved[4] | db_id[16] | seg_num[8] | crc32c[4]`).
 pub const HARDWOOD_JOURNAL_HEADER_BYTES: usize = 44;
 
-/// On-disk `hardwood` data and journal format version expected by pinned `hardwood` `45f2227d`.
+/// On-disk `hardwood` data and journal format version expected by the pinned engine.
 pub const HARDWOOD_FORMAT_VERSION: u32 = 8;
 
 /// Minimum `hardwood` page size (4 KiB); `Store::create` checks the first page for zeros.
@@ -393,6 +393,46 @@ pub fn decode_tree_manifest(bytes: &[u8]) -> Result<Vec<Vec<u8>>, HardwoodError>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preflight_matches_the_pinned_engines_data_and_journal_headers() {
+        use std::io::Read;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = hardwood::Db::open(dir.path()).unwrap();
+        let (_, commit) = db.write(|tx| tx.put(b"items", b"key", b"value")).unwrap();
+        db.wait_durable(commit.seq).unwrap();
+        drop(db);
+
+        let mut data = [0; HARDWOOD_HEADER_BYTES];
+        std::fs::File::open(dir.path().join("data")).unwrap().read_exact(&mut data).unwrap();
+        let HeaderCheck::Valid { db_id, test_no_sync: false } = validate_hardwood_data_header(&data) else {
+            panic!("the pinned engine must emit the expected data header");
+        };
+        let segment = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|f| f.unwrap())
+            .find(|f| f.file_name().to_string_lossy().starts_with("journal-"))
+            .unwrap();
+        let name = segment.file_name().into_string().unwrap();
+        let number = u64::from_str_radix(name.strip_prefix("journal-").unwrap(), 16).unwrap();
+        let mut journal = [0; HARDWOOD_JOURNAL_HEADER_BYTES];
+        std::fs::File::open(segment.path()).unwrap().read_exact(&mut journal).unwrap();
+        validate_hardwood_journal_header(&journal, db_id, number, &name).unwrap();
+
+        for version in [HARDWOOD_FORMAT_VERSION - 1, HARDWOOD_FORMAT_VERSION + 1] {
+            for header in [&mut data[..], &mut journal[..]] {
+                header[8..12].copy_from_slice(&version.to_le_bytes());
+                let (bytes, checksum) = header.split_at_mut(header.len() - 4);
+                checksum.copy_from_slice(&crc32c_castagnoli(bytes).to_le_bytes());
+            }
+            assert_eq!(validate_hardwood_data_header(&data), HeaderCheck::WrongFormat(version));
+            assert!(matches!(
+                validate_hardwood_journal_header(&journal, db_id, number, &name),
+                Err(HardwoodError::WrongFormat(_))
+            ));
+        }
+    }
 
     #[test]
     fn partial_journal_header_matches_zeros_and_exact_prefix_only() {

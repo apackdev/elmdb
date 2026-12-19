@@ -64,11 +64,13 @@ impl Database {
         Self::check_write_scope(Some(self.id), op_name)
     }
 
+    pub(super) fn has_other_transaction(owner: Option<u64>) -> bool {
+        try_with_active_txns(|m| m.try_borrow().map_or(true, |map| map.keys().any(|&id| Some(id) != owner)))
+            .unwrap_or(false)
+    }
+
     fn check_write_scope(owner: Option<u64>, op_name: &str) -> Result<()> {
-        let other =
-            try_with_active_txns(|m| m.try_borrow().map_or(true, |map| map.keys().any(|&id| Some(id) != owner)))
-                .unwrap_or(false);
-        if other {
+        if Self::has_other_transaction(owner) {
             return Err(ElmdbError::new(
                 ErrorCode::InvalidArgument,
                 format!(

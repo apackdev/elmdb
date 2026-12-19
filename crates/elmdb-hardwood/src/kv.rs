@@ -600,9 +600,7 @@ impl SnapBridge for Snap<'_> {
         Snap::made(self, tree)
     }
     fn has_catalog(&mut self) -> Result<bool, hardwood::Error> {
-        // `names_changed_since(_, Seq::MAX)` returns `Ok(true)` iff `commit.catalog.is_none()`
-        // (empty database with zero trees) and `Ok(false)` in O(1) with 0 page reads when any tree exists.
-        Ok(!Snap::names_changed_since(self, &(Bound::Unbounded, Bound::Unbounded), Seq::new(u32::MAX, u32::MAX))?)
+        Snap::has_user_trees(self)
     }
     fn changed_since_range(
         &mut self,
@@ -632,6 +630,7 @@ impl SnapBridge for Snap<'_> {
 
 /// Read-only `KvRead` view over an active `hardwood::Snap<'_>`.
 pub struct HardwoodSnapTxn<'s> {
+    pub(crate) feed_journal: Option<crate::feed::FeedJournal<'s>>,
     pub(crate) tracked: bool,
     snap: RefCell<&'s mut (dyn SnapBridge + 's)>,
     registry: &'s RwLock<SubDbRegistry>,
@@ -642,7 +641,14 @@ pub struct HardwoodSnapTxn<'s> {
 
 impl<'s> HardwoodSnapTxn<'s> {
     pub fn new<'r: 's>(snap: &'s mut Snap<'r>, registry: &'s RwLock<SubDbRegistry>, seq: Seq) -> Self {
-        Self { tracked: false, snap: RefCell::new(snap), registry, overlay: None, txnid: seq_to_u64(seq) }
+        Self {
+            feed_journal: None,
+            tracked: false,
+            snap: RefCell::new(snap),
+            registry,
+            overlay: None,
+            txnid: seq_to_u64(seq),
+        }
     }
 
     pub(crate) fn new_with_overlay<'r: 's>(
@@ -651,7 +657,7 @@ impl<'s> HardwoodSnapTxn<'s> {
         overlay: &'s WriteSubDbOverlay,
         seq: Seq,
     ) -> Self {
-        Self { tracked: false, snap: RefCell::new(snap), registry, overlay: Some(overlay), txnid: seq_to_u64(seq) }
+        Self { overlay: Some(overlay), ..Self::new(snap, registry, seq) }
     }
 
     pub(crate) fn resolve_arc(&self, db: SubDbHandle) -> Result<(Arc<Vec<u8>>, DbFlags), StorageError> {
@@ -668,9 +674,12 @@ impl<'s> HardwoodSnapTxn<'s> {
         position: &ChangedPosition,
         upper_seq: Seq,
         limit: usize,
-        trimmed_through: Option<Seq>,
     ) -> Result<ChangedEntities, HardwoodError> {
-        self.snap.borrow_mut().changed_since(type_ids, position, upper_seq, limit, trimmed_through)
+        let trimmed = match self.feed_journal {
+            Some(journal) => journal.trimmed_through(position.sequence)?,
+            None => None,
+        };
+        self.snap.borrow_mut().changed_since(type_ids, position, upper_seq, limit, trimmed)
     }
 
     pub fn read_cursor(&self, name: &str) -> Result<Option<StoredCursorValue>, HardwoodError> {
@@ -1613,8 +1622,14 @@ mod borrowed_read_expiry_tests {
         let h_bytes = reg.write().unwrap().register("bytes", DbFlags::DEFAULT).unwrap();
         let h_int = reg.write().unwrap().register("entities", DbFlags::INTEGER_KEY).unwrap();
         let mut mock = ExpiredAfterStaleCallSnap;
-        let txn =
-            HardwoodSnapTxn { tracked: false, snap: RefCell::new(&mut mock), registry: &reg, overlay: None, txnid: 1 };
+        let txn = HardwoodSnapTxn {
+            feed_journal: None,
+            tracked: false,
+            snap: RefCell::new(&mut mock),
+            registry: &reg,
+            overlay: None,
+            txnid: 1,
+        };
 
         let e1 = txn
             .get_with::<(), StorageError>(h_bytes, b"k", |_| Err(StorageError::Corrupted("stale decode".into())))

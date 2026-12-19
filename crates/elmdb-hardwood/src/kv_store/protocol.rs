@@ -184,6 +184,9 @@ pub(super) fn bulk_load_sorted_tx(
 }
 
 pub(super) enum WriteCmd {
+    StartedNonEmpty {
+        reply: ReplyTx<Result<bool, HardwoodError>>,
+    },
     Get {
         db: SubDbHandle,
         key: Vec<u8>,
@@ -400,6 +403,9 @@ pub(super) enum ActorCmd {
         target_dir: PathBuf,
         reply: ReplyTx<Result<BackupReceipt, HardwoodError>>,
     },
+    FreePages {
+        reply: ReplyTx<Result<Option<u64>, HardwoodError>>,
+    },
     ReplacedElsewhere {
         reply: ReplyTx<Result<Option<u64>, HardwoodError>>,
     },
@@ -420,6 +426,10 @@ pub(super) enum ActorCmd {
     ResetCursorStandalone {
         name: String,
         reply: ReplyTx<Result<bool, HardwoodError>>,
+    },
+    StartFeedMaintenance {
+        defer: bool,
+        reply: ReplyTx<Result<(), StorageError>>,
     },
     PruneUnretainedFeedMaint {
         unpinned_max_rows: Option<u64>,

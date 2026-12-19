@@ -499,6 +499,22 @@ impl HardwoodStore {
         })
     }
 
+    /// Page size selected by the file, including on a read-only mount.
+    pub(crate) fn page_size(&self) -> u32 {
+        match &self.handle {
+            HardwoodHandle::ReadWrite(db) => db.page_size(),
+            HardwoodHandle::ReadOnly(ro) => ro.borrow().page_size(),
+        }
+    }
+
+    pub(crate) fn free_pages(&self) -> Result<Option<u64>, HardwoodError> {
+        self.check_not_reentrant()?;
+        match &self.handle {
+            HardwoodHandle::ReadWrite(db) => Ok(Some(db.stat()?.free)),
+            HardwoodHandle::ReadOnly(_) => Ok(None),
+        }
+    }
+
     /// Returns `true` when this store was opened via [`Self::open_read_only`].
     #[must_use]
     pub fn is_read_only(&self) -> bool {
@@ -1124,6 +1140,16 @@ impl HardwoodStore {
     pub fn changes(&self, after: Seq) -> Result<Option<Vec<(Seq, Ranges)>>, HardwoodError> {
         self.check_not_reentrant()?;
         Ok(self.require_rw()?.changes(after)?)
+    }
+
+    pub(crate) fn feed_journal(&self) -> Result<Option<crate::feed::FeedJournal<'_>>, HardwoodError> {
+        self.check_not_reentrant()?;
+        Ok(match &self.handle {
+            HardwoodHandle::ReadWrite(db) => {
+                Some(crate::feed::FeedJournal { db, trimmed: &self.known_trimmed_through })
+            }
+            HardwoodHandle::ReadOnly(_) => None,
+        })
     }
 
     /// Blocks until `committed() != after` (published by any process) or `within` elapses,

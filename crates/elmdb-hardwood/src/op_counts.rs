@@ -29,8 +29,16 @@ pub struct OpCounts {
     pub entity_gets: u64,
     /// Subset of `hw_gets` targeting `blobs`.
     pub blob_gets: u64,
-    /// Total `hardwood` pages read across snapshots (`hardwood::Snap::pages_read()`).
+    /// Whole tree pages copied across snapshots (`hardwood::Snap::pages_read()`).
     pub pages_read: u64,
+    /// Bytes in those whole pages, using each file's actual page size.
+    pub page_bytes: u64,
+    /// Bytes copied by Hardwood's partial tree page reads.
+    pub partial_bytes: u64,
+    /// Copies of spilled values and keys, which can each span multiple pages.
+    pub overflow_reads: u64,
+    /// Bytes in those copies, without rounding up to a page boundary.
+    pub overflow_bytes: u64,
 }
 
 impl OpCounts {
@@ -48,6 +56,10 @@ impl OpCounts {
             entity_gets: self.entity_gets.saturating_sub(earlier.entity_gets),
             blob_gets: self.blob_gets.saturating_sub(earlier.blob_gets),
             pages_read: self.pages_read.saturating_sub(earlier.pages_read),
+            page_bytes: self.page_bytes.saturating_sub(earlier.page_bytes),
+            partial_bytes: self.partial_bytes.saturating_sub(earlier.partial_bytes),
+            overflow_reads: self.overflow_reads.saturating_sub(earlier.overflow_reads),
+            overflow_bytes: self.overflow_bytes.saturating_sub(earlier.overflow_bytes),
         }
     }
 }
@@ -69,6 +81,10 @@ mod imp {
     static ENTITY_GETS: AtomicU64 = AtomicU64::new(0);
     static BLOB_GETS: AtomicU64 = AtomicU64::new(0);
     static PAGES_READ: AtomicU64 = AtomicU64::new(0);
+    static PAGE_BYTES: AtomicU64 = AtomicU64::new(0);
+    static PARTIAL_BYTES: AtomicU64 = AtomicU64::new(0);
+    static OVERFLOW_READS: AtomicU64 = AtomicU64::new(0);
+    static OVERFLOW_BYTES: AtomicU64 = AtomicU64::new(0);
 
     pub fn snapshot() -> OpCounts {
         OpCounts {
@@ -83,6 +99,10 @@ mod imp {
             entity_gets: ENTITY_GETS.load(Ordering::Relaxed),
             blob_gets: BLOB_GETS.load(Ordering::Relaxed),
             pages_read: PAGES_READ.load(Ordering::Relaxed),
+            page_bytes: PAGE_BYTES.load(Ordering::Relaxed),
+            partial_bytes: PARTIAL_BYTES.load(Ordering::Relaxed),
+            overflow_reads: OVERFLOW_READS.load(Ordering::Relaxed),
+            overflow_bytes: OVERFLOW_BYTES.load(Ordering::Relaxed),
         }
     }
 
@@ -125,8 +145,13 @@ mod imp {
     }
 
     #[inline(always)]
-    pub fn record_pages_read_with(f: impl FnOnce() -> u64) {
-        PAGES_READ.fetch_add(f(), Ordering::Relaxed);
+    pub fn record_reads(snap: &hardwood::Snap<'_>) {
+        let counts = snap.read_counts();
+        PAGES_READ.fetch_add(counts.pages_read, Ordering::Relaxed);
+        PAGE_BYTES.fetch_add(counts.page_bytes, Ordering::Relaxed);
+        PARTIAL_BYTES.fetch_add(counts.partial_bytes, Ordering::Relaxed);
+        OVERFLOW_READS.fetch_add(counts.overflow_reads, Ordering::Relaxed);
+        OVERFLOW_BYTES.fetch_add(counts.overflow_bytes, Ordering::Relaxed);
     }
 }
 
@@ -148,6 +173,10 @@ mod delta_tests {
             entity_gets: 9,
             blob_gets: 10,
             pages_read: 11,
+            page_bytes: 12,
+            partial_bytes: 13,
+            overflow_reads: 14,
+            overflow_bytes: 15,
         };
         let later = OpCounts {
             snapshots: 11,
@@ -161,6 +190,10 @@ mod delta_tests {
             entity_gets: 99,
             blob_gets: 110,
             pages_read: 121,
+            page_bytes: 132,
+            partial_bytes: 143,
+            overflow_reads: 154,
+            overflow_bytes: 165,
         };
         let d = later.delta_since(earlier);
         assert_eq!(
@@ -177,6 +210,10 @@ mod delta_tests {
                 entity_gets: 90,
                 blob_gets: 100,
                 pages_read: 110,
+                page_bytes: 120,
+                partial_bytes: 130,
+                overflow_reads: 140,
+                overflow_bytes: 150,
             }
         );
     }
@@ -187,13 +224,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn op_counts_record_hw_scan_and_pages_read() {
+    fn op_counts_record_hw_scan_and_snapshot_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = hardwood::Db::open_with(dir.path(), hardwood::Options::default().page_size(8192)).unwrap();
+        db.write(|tx| tx.put(b"t", b"k", &[7; 3000])).unwrap();
         let before = snapshot();
         record_hw_get(TREE_BLOBS);
         record_hw_get_many(TREE_ENTITIES, 3);
         record_hw_get_many(TREE_ENTITIES, 0);
         record_hw_scan(7);
-        record_pages_read_with(|| 5);
+        db.read(|snap| {
+            snap.get(b"t", b"k")?;
+            record_reads(snap);
+            // Another reader shares the checks of the first reader but has no cached leaf,
+            // so its get reads the leaf by parts. Record each reader's work once.
+            db.read(|other| {
+                other.get(b"t", b"k")?;
+                record_reads(other);
+                Ok::<_, hardwood::Error>(())
+            })?;
+            Ok::<_, hardwood::Error>(())
+        })
+        .unwrap();
         let after = snapshot();
         let delta = after.delta_since(before);
         assert!(delta.blob_gets >= 1);
@@ -201,7 +253,11 @@ mod tests {
         assert!(delta.hw_gets >= 4);
         assert!(delta.hw_scans >= 1);
         assert!(delta.hw_scan_rows >= 7);
-        assert!(delta.pages_read >= 5);
+        assert!(delta.pages_read > 0);
+        assert!(delta.page_bytes >= 8192);
+        assert!(delta.partial_bytes > 0);
+        assert!(delta.overflow_reads >= 2);
+        assert!(delta.overflow_bytes >= 6000);
     }
 }
 
@@ -226,13 +282,12 @@ mod imp {
     #[inline(always)]
     pub fn record_hw_count() {}
     #[inline(always)]
-    pub fn record_pages_read_with(_f: impl FnOnce() -> u64) {}
+    pub fn record_reads(_snap: &hardwood::Snap<'_>) {}
 }
 
 pub use imp::snapshot;
 pub(crate) use imp::{
-    record_actor_hop, record_hw_count, record_hw_get, record_hw_get_many, record_hw_scan, record_pages_read_with,
-    record_snapshot,
+    record_actor_hop, record_hw_count, record_hw_get, record_hw_get_many, record_hw_scan, record_reads, record_snapshot,
 };
 
 /// Zero-overhead row counter for [`HardwoodSnapTxn::scan_with`] and [`HardwoodWriteTxn::scan_with`].

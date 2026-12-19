@@ -147,7 +147,7 @@ fn maintenance_heap_bounds() {
     }
 
     // Eight 250-byte Value indexes per entity (~2 KiB indexed data/entity); streaming rebuild and check
-    // stay well below 256 B/entity growth (measured ~10-13 B/entity).
+    // must stay below 256 B/entity growth, including storage buffers retained across operations.
     let wide = [Fixture::with_tags(6_000, 250, false, false), Fixture::with_tags(12_000, 250, false, false)];
     measure_growth_on("full_rebuild", 256, [6_000, 12_000], &wide, |fixture| fixture.db.rebuild(None).unwrap());
     measure_growth_on("full_check", 256, [6_000, 12_000], &wide, |fixture| {

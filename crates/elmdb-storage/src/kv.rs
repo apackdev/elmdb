@@ -488,6 +488,10 @@ fn collect_keys_in_range<R: KvRead + ?Sized>(
 
 /// Write transaction interface with native LIFO nested savepoints and streaming sorted bulk load.
 pub trait KvWrite: KvMut + Sized {
+    /// Called under the writer lock before creating the first elmdb trees. A store without
+    /// elmdb metadata must refuse initialization if another consumer has already used it.
+    fn started_non_empty(&mut self) -> Result<bool, StorageError>;
+
     /// Opens a native nested savepoint and returns its 1-based depth.
     fn begin_savepoint(&mut self) -> Result<u32, StorageError>;
     /// Commits (merges into parent) the top-most savepoint at `depth`.
@@ -634,11 +638,10 @@ pub trait KvStore: Send + Sync {
     }
     fn page_size(&self) -> usize;
 
-    /// Returns `true` when the store had pre-existing non-elmdb state at open (used to fail
-    /// closed with `Corrupted` when elmdb's `"meta"` sub-DB is absent on open).
-    fn is_foreign_non_empty(&self, ro: &Self::DirectRoTxn<'_>) -> bool {
-        ro.txnid() > 0
-    }
+    /// Whether this snapshot contains any user trees, including empty named trees.
+    /// An epoch or sequence number alone cannot establish catalog presence. Propagate
+    /// snapshot errors so an expired read can be retried before deciding to initialize.
+    fn has_user_trees(&self, ro: &Self::DirectRoTxn<'_>) -> Result<bool, StorageError>;
 
     /// Returns per-commit key-change records published after `after_txnid`, or `Ok(None)` when
     /// this backend does not expose an in-memory change journal or `after_txnid` fell behind the
@@ -862,6 +865,9 @@ mod kv_read_default_tests {
     }
 
     impl KvWrite for MemRw {
+        fn started_non_empty(&mut self) -> Result<bool, StorageError> {
+            Ok(true) // The fixture always includes the named tree "present".
+        }
         fn begin_savepoint(&mut self) -> Result<u32, StorageError> {
             self.sp_depth += 1;
             Ok(self.sp_depth)
@@ -928,6 +934,9 @@ mod kv_read_default_tests {
         fn last_txnid(&self) -> Result<u64, StorageError> {
             Ok(0)
         }
+        fn has_user_trees(&self, ro: &Self::DirectRoTxn<'_>) -> Result<bool, StorageError> {
+            Ok(ro.open_subdb_ro("present", DbFlags::DEFAULT)?.is_some())
+        }
         fn page_size(&self) -> usize {
             4096
         }
@@ -950,15 +959,11 @@ mod kv_read_default_tests {
         assert!(base.commit_seq_override().is_none());
         assert!(base.unit_poison_error().is_none());
 
-        // 2. Default `KvStore` delegations (`with_read_kept`, `begin_lazy_write`, `sync_seq`, `map_size`, `is_foreign_non_empty`, `copy_compacted`).
+        // 2. Default `KvStore` delegations (`with_read_kept`, `begin_lazy_write`, `sync_seq`, `map_size`, `copy_compacted`).
         let store =
             DefaultMethodStore { syncs: AtomicUsize::new(0), reads: AtomicUsize::new(0), writes: AtomicUsize::new(0) };
         assert_eq!(store.map_size(), 0);
-        let zero_txnid = MemRw { txnid: 0, ..MemRw::empty() };
-        let one_txnid = MemRw { txnid: 1, ..MemRw::empty() };
-        assert!(!store.is_foreign_non_empty(&zero_txnid));
-        assert!(store.is_foreign_non_empty(&one_txnid));
-        assert!(store.is_foreign_non_empty(&base));
+        assert!(store.has_user_trees(&MemRw { txnid: 0, ..MemRw::empty() }).unwrap());
         assert_eq!(store.journal_changes_since(0).unwrap(), None);
         store.with_read_kept::<(), StorageError, _>(|_| Ok(())).unwrap();
         assert_eq!(store.reads.load(Ordering::SeqCst), 1);

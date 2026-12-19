@@ -365,7 +365,6 @@ impl Database {
             index_count,
             txnid,
             commit_seq,
-            freelist_pages,
             type_counts,
             hnsw_pending_count,
             hnsw_tombstone_ratio,
@@ -375,7 +374,6 @@ impl Database {
                 let dbs = eng.dbs();
                 let txnid = ro.txnid();
                 let commit_seq = txnid;
-                let freelist_pages = 0u64;
                 let mut type_counts = BTreeMap::new();
                 for td in &schema.types {
                     let cnt = match count_type_keys(ro, &dbs, td.id, true)? {
@@ -410,7 +408,6 @@ impl Database {
                     schema.indexes.len(),
                     txnid,
                     commit_seq,
-                    freelist_pages,
                     type_counts,
                     hnsw_pending_count,
                     hnsw_tombstone_ratio,
@@ -437,7 +434,7 @@ impl Database {
             hnsw_pending_count,
             hnsw_tombstone_ratio,
             rank_residual_l1,
-            freelist_pages,
+            freelist_pages: store.free_pages()?,
         })
     }
 

@@ -890,7 +890,45 @@ fn stage2a_drop_subdb_drops_tree_and_unregisters_dynamic_manifest() {
 }
 
 #[test]
-fn stage2b_open_subdb_ro_and_is_foreign_non_empty_regression() {
+fn file_geometry_and_catalog_survive_reopen_on_both_kinds_of_attachment() {
+    use elmdb_storage::{KvStore, KvWrite};
+
+    for bytes in [4096, 8192, 16384, 65536] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = hardwood::Db::open_with(dir.path(), hardwood::Options::default().page_size(bytes)).unwrap();
+        db.write(|tx| tx.put(b"foreign", b"key", b"value")).unwrap();
+        let (_, commit) = db.write(|tx| tx.delete(b"foreign", b"key")).unwrap();
+        db.wait_durable(commit.seq).unwrap();
+        drop(db);
+        for ro in [true, false] {
+            let store = HardwoodKvStore::open(dir.path(), ro).unwrap();
+            assert_eq!(store.page_size(), bytes as usize);
+            let available = store.free_pages().unwrap();
+            assert_eq!(available.is_none(), ro);
+            std::thread::scope(|scope| {
+                let worker = scope.spawn(|| store.free_pages().unwrap());
+                assert_eq!(worker.join().unwrap(), available);
+            });
+            store
+                .with_read(|snap| -> Result<(), StorageError> {
+                    assert!(store.has_user_trees(snap).unwrap());
+                    Ok(())
+                })
+                .unwrap();
+            if !ro {
+                let mut write = store.begin_write().unwrap();
+                assert!(write.started_non_empty().unwrap());
+                drop(write);
+                let mut lazy = store.begin_lazy_write().unwrap();
+                assert!(lazy.started_non_empty().unwrap());
+            }
+            store.close();
+        }
+    }
+}
+
+#[test]
+fn stage2b_open_subdb_ro_and_has_user_trees_regression() {
     use elmdb_storage::{DbFlags, KvMut, KvRead, KvStore, KvWrite};
 
     // 1. Existing 0-commit directory (simulating crash before first elmdb meta commit) must
@@ -903,7 +941,7 @@ fn stage2b_open_subdb_ro_and_is_foreign_non_empty_regression() {
     assert!(!store.was_fresh());
     store
         .with_read(|ro| -> Result<(), StorageError> {
-            assert!(!store.is_foreign_non_empty(ro), "0-commit existing dir must not brick reopen");
+            assert!(!store.has_user_trees(ro).unwrap(), "0-commit existing dir must not brick reopen");
             assert!(ro.open_subdb_ro("meta", DbFlags::DEFAULT)?.is_none());
             assert!(ro.open_subdb_ro("entities", DbFlags::INTEGER_KEY)?.is_none());
             Ok(())
@@ -913,7 +951,7 @@ fn stage2b_open_subdb_ro_and_is_foreign_non_empty_regression() {
     std::thread::spawn(move || {
         store_off
             .with_read(|ro| -> Result<(), StorageError> {
-                assert!(!store_off.is_foreign_non_empty(ro), "off-thread 0-commit dir must return false");
+                assert!(!store_off.has_user_trees(ro).unwrap(), "off-thread 0-commit dir must return false");
                 Ok(())
             })
             .unwrap();
@@ -952,7 +990,7 @@ fn stage2b_open_subdb_ro_and_is_foreign_non_empty_regression() {
     store.close();
 
     // 3. A non-empty foreign hardwood directory (committed non-elmdb tree, no `meta`) MUST
-    //    report `is_foreign_non_empty == true`.
+    //    report `has_user_trees == true`.
     let foreign_dir = tempfile::tempdir().unwrap();
     {
         let raw = HardwoodStore::open(foreign_dir.path()).unwrap();
@@ -964,7 +1002,7 @@ fn stage2b_open_subdb_ro_and_is_foreign_non_empty_regression() {
     foreign_kv
         .with_read(|ro| -> Result<(), StorageError> {
             assert!(ro.open_subdb_ro("meta", DbFlags::DEFAULT)?.is_none());
-            assert!(foreign_kv.is_foreign_non_empty(ro));
+            assert!(foreign_kv.has_user_trees(ro).unwrap());
             Ok(())
         })
         .unwrap();
@@ -973,7 +1011,7 @@ fn stage2b_open_subdb_ro_and_is_foreign_non_empty_regression() {
     std::thread::spawn(move || {
         foreign_off
             .with_read(|ro| -> Result<(), StorageError> {
-                assert!(foreign_off.is_foreign_non_empty(ro));
+                assert!(foreign_off.has_user_trees(ro).unwrap());
                 Ok(())
             })
             .unwrap();

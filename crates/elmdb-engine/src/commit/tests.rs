@@ -3,6 +3,28 @@ use crate::catalog::{RawField, RawFieldKind, RawSchema, RawType};
 use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
 
 #[test]
+fn initialization_rechecks_the_store_after_another_consumer_commits() {
+    let store = SimKvStore::new(SimKvConfig::default());
+    let writer_lock = WriterLock::new_in_scope(store.lock_scope_id(), ());
+    assert!(open_existing_db_ro(&store).unwrap().is_none());
+
+    let mut other = store.begin_write().unwrap();
+    let db = other.open_subdb("foreign", DbFlags::DEFAULT).unwrap();
+    other.put(db, b"k", b"v").unwrap();
+    other.commit().unwrap();
+
+    let before = store.last_txnid().unwrap();
+    let Err(err) = finish_open_under_write_lock(&store, &writer_lock) else {
+        panic!("foreign store was initialized");
+    };
+    assert_eq!(err.code, ErrorCode::Corrupted);
+    assert_eq!(store.last_txnid().unwrap(), before);
+    let ro = store.begin_read().unwrap();
+    assert!(ro.open_subdb_existing("meta", DbFlags::DEFAULT).unwrap().is_none());
+    assert_eq!(ro.get(db, b"k").unwrap().as_deref(), Some(&b"v"[..]));
+}
+
+#[test]
 fn read_packed_row_projected_loads_selected_spilled_blob_and_returns_none_for_missing() {
     let engine = Engine::open(SimKvStore::new(SimKvConfig::default()), SimClock::new(1)).unwrap();
 
@@ -271,8 +293,8 @@ fn open_existing_db_ro_maps_incompatible_subdb_flags_to_corrupted() {
         fn page_size(&self) -> usize {
             self.0.page_size()
         }
-        fn is_foreign_non_empty(&self, ro: &Self::DirectRoTxn<'_>) -> bool {
-            self.0.is_foreign_non_empty(&ro.0)
+        fn has_user_trees(&self, ro: &Self::DirectRoTxn<'_>) -> std::result::Result<bool, StorageError> {
+            self.0.has_user_trees(&ro.0)
         }
     }
 
@@ -1592,8 +1614,8 @@ fn with_read_pinned_caches_verified_seq_for_nonzero_txnid() {
         fn page_size(&self) -> usize {
             self.inner.page_size()
         }
-        fn is_foreign_non_empty(&self, ro: &Self::DirectRoTxn<'_>) -> bool {
-            self.inner.is_foreign_non_empty(&ro.inner)
+        fn has_user_trees(&self, ro: &Self::DirectRoTxn<'_>) -> std::result::Result<bool, StorageError> {
+            self.inner.has_user_trees(&ro.inner)
         }
     }
 
@@ -3041,6 +3063,9 @@ fn stage3a_partial_write_blob_skip_multi_op_deltas_hooks_and_index_guards() {
         }
     }
     impl KvWrite for BlobCountingRw {
+        fn started_non_empty(&mut self) -> std::result::Result<bool, StorageError> {
+            self.inner.started_non_empty()
+        }
         fn begin_savepoint(&mut self) -> std::result::Result<u32, StorageError> {
             self.inner.begin_savepoint()
         }
@@ -3100,8 +3125,8 @@ fn stage3a_partial_write_blob_skip_multi_op_deltas_hooks_and_index_guards() {
         fn page_size(&self) -> usize {
             self.inner.page_size()
         }
-        fn is_foreign_non_empty(&self, ro: &Self::DirectRoTxn<'_>) -> bool {
-            self.inner.is_foreign_non_empty(&ro.inner)
+        fn has_user_trees(&self, ro: &Self::DirectRoTxn<'_>) -> std::result::Result<bool, StorageError> {
+            self.inner.has_user_trees(&ro.inner)
         }
     }
 

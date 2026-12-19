@@ -91,13 +91,13 @@ All 5 types carry `threadId` and declare inline-capped (`<= 900 B`) covering `Va
 
 > **Ordering note (`CONTAINS` edge `rel_key` & `relinkQueuedToEnd`):** `apack` currently relies on `CONTAINS` edge insertion order (`rel_key`) when queued messages are relinked to the end of a thread (`relinkQueuedToEnd`). Switching the thread-open query from `CONTAINS` traversal to a covering index scan on `Message` requires updating the message's sort key (`timestamp` or monotonic per-thread `orderKey`) in the same relink transaction so index order matches edge order.
 
-#### Counted Page Visits on Current `hardwood` (`34e1336`, 4 KiB pages, cold cache)
+#### Historical page estimates (`34e1336`, 4 KiB pages, cold reader cache)
 
 Measured on a database with **20 interleaved threads × 100 messages + 100 blocks** (2,000 messages + 2,000 blocks total, round-robin interleaved so the target thread's rows are genuinely scattered in `dbs.entities`), reopening a fresh `hardwood::Db` before every measurement so the reader page cache (`kept`) is 100% cold.
 
-> **Measurement note on `hardwood::Snap::pages_read()`:** `Store::page()` increments `pages_read()` for every B-tree page loaded from disk, whereas `Store::read_spilled()` (`hardwood_kernel::store`) reads overflow pages without incrementing `pages_read()`. Every figure below reports **both** `tree_pages_read` (from `Snap::pages_read()`) AND `spill_pages_read` (`ceil(len / 4096)` for every value `> 1,024 B`), plus their sum = total actual 4 KiB pages read.
+> The table combines measured whole-page copies (`Snap::pages_read`) with estimated spill pages assuming incompressible values and one overflow extent per long message. Partial copies and compression can change the actual byte count. Device reads depend on filesystem caching.
 
-| Scenario (100 messages + 100 `Block`s + 3 child checks, ONE `read_scoped` snapshot) | `snapshots` | `actor_hops` | `hw_scans` | `ext_id_gets` | `entity_gets` | `tree_pages` (`Snap::pages_read`) | `spill_pages` (`>1 KiB`) | **Total 4 KiB Pages Read** |
+| Scenario (100 messages + 100 `Block`s + 3 child checks, ONE `read_scoped` snapshot) | `snapshots` | `actor_hops` | `hw_scans` | `ext_id_gets` | `entity_gets` | `tree_pages` (`Snap::pages_read`) | `spill_pages` (`>1 KiB`) | **Estimated 4 KiB pages** |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **Today (unclustered baseline):** 100 × 2 KiB median msgs + 100 blocks (3 queries in `read_scoped`) | 1 | 0 | 210 | 207 | 410 | 138 | 100 | **238** |
 | **Rejected (uncapped full-text covering, msgs only):** 100 × 2 KiB msgs | 1 | 0 | 1 | 0 | 0 | 3 | **100** | **103** *(+100 dup spill pages on disk)* |
@@ -106,9 +106,19 @@ Measured on a database with **20 interleaved threads × 100 messages + 100 block
 | **Proposed (capped `<= 900 B`, eager full-text whole open):** 100 × 2 KiB msgs + 100 blocks + 3 child probes | 1 | 0 | **5** | **0** | **100** *(long msgs only)* | 49 | 100 | **149** *(all 100 blocks inline; 0 `ext_id` gets)* |
 | **Proposed (capped `<= 900 B`, eager full-text whole open):** 50 × 400 B + 50 × 2 KiB msgs + 100 blocks + 3 child probes | 1 | 0 | **5** | **0** | **50** *(long msgs only)* | 54 | 50 | **104** *(short msgs + all blocks inline)* |
 
-**Why the `100` spill pages in eager full-text open are irreducible:** 100 × 2 KiB messages hold 200 KiB of incompressible text; because each 2 KiB value exceeds `hardwood`'s 1,024 B leaf cap, those 100 values occupy 100 distinct 4 KiB overflow pages in `dbs.entities`. Keeping covering entries `<= 900 B` eliminates 100% of `ext_id` lookups (`207 -> 0`), 100% of `Block`/child row lookups (`100 -> 0`), 100% of short-message lookups, and 98% of scans (`210 -> 5`), while enabling viewport-first thread opens (`29` pages total + only the `~10–15` visible long replies on screen!).
+**Check the encoded bytes.** A deferred text field needs a primary lookup. Hardwood tests the encoded value against a quarter page, so compressible text can fit inline. In the [current regression](../../crates/elmdb/tests/read_counts.rs) repeated and varied text each required 86 whole pages on one local run. Only the varied case needed overflow copies (50 calls, 94,422 bytes). The preview avoided both primary lookups and overflow copies in both cases.
 
-### 1.4 Measured Write Amplification on Current `hardwood` (`34e1336`, 4 KiB pages)
+A separate local comparison at elmdb `f5e388c1` used the same thread layout with varied 2,000-byte bodies, 50 long and 50 short in the eager read. The counters below measure copies from the data file on a reopened handle, and writes to that file averaged over 20 one-character patches on different threads. They exclude the journal, synchronization and device caching. Each configuration ran once. Treat the figures as workload evidence, not thresholds.
+
+| Page size | Preview, KiB copied | Eager, whole pages | Eager, overflow calls | Eager, KiB copied | KiB written per patch |
+|---|---:|---:|---:|---:|---:|
+| 4 KiB | 124 | 86 | 50 | 436.2 | 36.8 |
+| 8 KiB | 160 | 74 | 0 | 592 | 66.4 |
+| 16 KiB | 176 | 62 | 0 | 992 | 114.4 |
+
+Larger pages eliminated these overflow calls while increasing bytes copied and written. Keep the preview covered and fetch visible bodies in sorted batches.
+
+### 1.4 Historical Write Amplification on `hardwood` (`34e1336`, 4 KiB pages)
 
 All counts below are **exact measured 4 KiB pages modified/appended in `hardwood`'s `data` file per commit** (diffing `data` before vs. after each synced commit on current `hardwood` with 4 KiB pages — **no assumed fanout and no `#275` 16 KiB branch-page projection**).
 
@@ -219,7 +229,7 @@ Extracted from `apack` `default-setup`'s `apack.json`, `@apackdev/sdk`'s `sdk-en
 ## 4. Integration with Upstream `hardwood` Asks
 
 1. **Batched / resumed sorted descent (`spankyed/hardwood#273`):** `TerminalSpec::Rows` (`crates/elmdb-query/src/exec/terminal.rs`) already sorts and deduplicates uncached `EntityKey`s per 256-key batch in ascending order. Built: `TerminalSpec::Rows` reads each batch with one `KvRead::get_many_with` call.
-2. **Closure reads & scans (`spankyed/hardwood#274`):** Built: `KvRead::{get_with, scan_with}` hand a closure the row's bytes, with no `Vec<u8>` for each row.
+2. **Closure reads and scans (#274).** `KvRead::{get_with, scan_with}` can borrow inline bytes on the direct path. Assembling overflow values and transferring rows through the actor may require allocations.
 3. **Larger branch pages (`spankyed/hardwood#275`):** Decided 2026-12-17: the default page stays 4 KiB and the format does not change ([seam.md](seam.md) §4.2). No measurement above assumed otherwise.
 4. **Read-only open with in-memory journal replay (`spankyed/hardwood#263`):** Unblocks read-only mounts (`EROFS`) without losing durable commits after a crash/SIGKILL prior to `close()`.
-5. **`Snap::pages_read()` spill accounting:** Note that `hardwood::Store::read_spilled()` currently does not increment `Store::read`, so overflow page reads for values `> page_size / 4` are not in any `pages_read` figure. v3 does not wait for `hardwood` to include them ([seam.md](seam.md) §4.2).
+5. **Read accounting.** `Snap::pages_read()` counts whole-page copies. Use `Snap::read_counts()` to distinguish those bytes from partial and overflow copies. Elmdb's `op-counts` feature reports all three in `read_counts.rs`.

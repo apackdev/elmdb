@@ -1056,7 +1056,7 @@ dependencies = [
 [[package]]
 name = "hardwood"
 version = "0.0.0"
-source = "git+https://github.com/spankyed/hardwood?rev=4143b2c4d134145322cbf97c00c3f0456b6abf86#4143b2c4d134145322cbf97c00c3f0456b6abf86"
+source = "git+https://github.com/spankyed/hardwood?rev=e25b85675a20c6111446356805c9015a3b5b8ce2#e25b85675a20c6111446356805c9015a3b5b8ce2"
 dependencies = [
  "hardwood-format",
  "hardwood-kernel",
@@ -1066,12 +1066,12 @@ dependencies = [
 [[package]]
 name = "hardwood-format"
 version = "0.0.0"
-source = "git+https://github.com/spankyed/hardwood?rev=4143b2c4d134145322cbf97c00c3f0456b6abf86#4143b2c4d134145322cbf97c00c3f0456b6abf86"
+source = "git+https://github.com/spankyed/hardwood?rev=e25b85675a20c6111446356805c9015a3b5b8ce2#e25b85675a20c6111446356805c9015a3b5b8ce2"
 
 [[package]]
 name = "hardwood-kernel"
 version = "0.0.0"
-source = "git+https://github.com/spankyed/hardwood?rev=4143b2c4d134145322cbf97c00c3f0456b6abf86#4143b2c4d134145322cbf97c00c3f0456b6abf86"
+source = "git+https://github.com/spankyed/hardwood?rev=e25b85675a20c6111446356805c9015a3b5b8ce2#e25b85675a20c6111446356805c9015a3b5b8ce2"
 dependencies = [
  "hardwood-format",
 ]
@@ -1079,7 +1079,7 @@ dependencies = [
 [[package]]
 name = "hardwood-sys"
 version = "0.0.0"
-source = "git+https://github.com/spankyed/hardwood?rev=4143b2c4d134145322cbf97c00c3f0456b6abf86#4143b2c4d134145322cbf97c00c3f0456b6abf86"
+source = "git+https://github.com/spankyed/hardwood?rev=e25b85675a20c6111446356805c9015a3b5b8ce2#e25b85675a20c6111446356805c9015a3b5b8ce2"
 dependencies = [
  "hardwood-kernel",
  "libc",

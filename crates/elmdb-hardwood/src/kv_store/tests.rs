@@ -1310,8 +1310,6 @@ fn stage2d_read_tracked_ranges_changed_since_and_journal_changes() {
         store.with_read_tracked(|ro| ro.open_subdb_ro("idx/future/0", DbFlags::DEFAULT)).unwrap();
     assert!(absent_tree.is_none());
     let absent_tree_ranges = absent_tree_ranges.unwrap();
-    // Before creating `"idx/future/0"`, `!checked_trees.contains` is true while `changed_since_range`
-    // is false -> kills `&& -> ||` in `HardwoodSnapTxn::ranges_changed_since`!
     assert!(!store.with_read(|ro| ro.ranges_changed_since(&absent_tree_ranges, seq_absent_tree)).unwrap());
     {
         let mut w = store.begin_write().unwrap();
@@ -1975,4 +1973,37 @@ fn exit_sync_deadline_cannot_restart_a_wait_behind_the_callers_writer() {
     stopped.sync_at_exit(Duration::from_secs(2)).unwrap();
     peer.close();
     owner.close();
+}
+
+#[test]
+fn a_tracked_cursor_can_be_checked_after_the_journal_is_trimmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = HardwoodKvStore::open_with_feed_cap(dir.path(), false, Some(1)).unwrap();
+    let raw = hardwood::Db::open_with(dir.path(), hardwood::Options::default().feed_cap_segments(1)).unwrap();
+    let spec = CursorAdvanceSpec {
+        position: crate::CursorPositionTarget::ThisCommit,
+        pass: crate::CursorPassTarget::None,
+        version: 1,
+    };
+    raw.write(|tx| crate::cursors::advance_cursor_tx(tx, "observed", None, &spec)).unwrap();
+    let read = |ro: &HardwoodDirectReadTxn<'_>| ro.read_cursor("observed").map_err(StorageError::from);
+    let (value, since, ranges) = store.with_read_tracked(read).unwrap();
+    let pin = value.unwrap();
+    let ranges = ranges.unwrap();
+    assert_eq!(store.ranges_changed_since(&ranges, since).unwrap(), (false, since));
+
+    // A different pin changes both the native cursor tree and the envelope tree.
+    raw.write(|tx| crate::cursors::advance_cursor_tx(tx, "other", None, &spec)).unwrap();
+    assert_eq!(store.ranges_changed_since(&ranges, since).unwrap(), (false, raw.committed()));
+    // Capture again after the other pin moved. Only unrelated data changes from here to the trim.
+    let (_, since, ranges) = store.with_read_tracked(read).unwrap();
+    let ranges = ranges.unwrap();
+    for n in 0..120u32 {
+        raw.write(|tx| tx.put(b"ordinary", &n.to_be_bytes(), &[n as u8; 300 << 10])).unwrap();
+    }
+    assert!(store.changes(since).unwrap().is_none(), "the journal no longer covers the read");
+    assert_eq!(store.with_read(read).unwrap().as_ref(), Some(&pin));
+    assert_eq!(store.ranges_changed_since(&ranges, since).unwrap(), (false, raw.committed()));
+    raw.write(|tx| crate::cursors::advance_cursor_tx(tx, "observed", Some(&pin), &spec)).unwrap();
+    assert!(store.ranges_changed_since(&ranges, since).unwrap().0);
 }

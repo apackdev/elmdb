@@ -521,12 +521,7 @@ trait SnapBridge {
     fn select(&mut self, tree: &[u8], n: u64) -> Result<Option<Row>, hardwood::Error>;
     fn made(&mut self, tree: &[u8]) -> Result<Option<Seq>, hardwood::Error>;
     fn has_catalog(&mut self) -> Result<bool, hardwood::Error>;
-    fn changed_since_range(
-        &mut self,
-        tree: &[u8],
-        range: &(Bound<Vec<u8>>, Bound<Vec<u8>>),
-        since: Seq,
-    ) -> Result<bool, hardwood::Error>;
+    fn ranges_changed_since(&mut self, ranges: &hardwood::Ranges, since: Seq) -> Result<bool, hardwood::Error>;
     fn changed_since(
         &mut self,
         type_ids: &[u16],
@@ -602,13 +597,8 @@ impl SnapBridge for Snap<'_> {
     fn has_catalog(&mut self) -> Result<bool, hardwood::Error> {
         Snap::has_user_trees(self)
     }
-    fn changed_since_range(
-        &mut self,
-        tree: &[u8],
-        range: &(Bound<Vec<u8>>, Bound<Vec<u8>>),
-        since: Seq,
-    ) -> Result<bool, hardwood::Error> {
-        Snap::changed_since(self, tree, range, since)
+    fn ranges_changed_since(&mut self, ranges: &hardwood::Ranges, since: Seq) -> Result<bool, hardwood::Error> {
+        Snap::ranges_changed_since(self, ranges, since)
     }
     fn changed_since(
         &mut self,
@@ -694,40 +684,13 @@ impl<'s> HardwoodSnapTxn<'s> {
         self.snap.borrow_mut().has_catalog().map_err(|e| StorageError::from(HardwoodError::from(e)))
     }
 
-    /// Checks whether any catalog or tree key range in `ranges` may have changed since `since`
-    /// using hardwood's B-tree node stamps (`Snap::changed_since` / `Snap::names_changed_since`).
-    ///
-    /// Follows hardwood's `live_query` stamp-check pattern: trees already checked via
-    /// `ranges.of_trees()` skip redundant point `names_changed_since` checks (since writing any
-    /// sibling tree updates the shared catalog leaf page, whereas `Snap::changed_since` already
-    /// falls back to the catalog when the tree itself is absent or empty).
+    /// Keep tracked dependencies opaque. They include native cursor pins whose tree cannot be
+    /// queried through the public user-tree interface.
     pub(crate) fn ranges_changed_since(&self, ranges: &hardwood::Ranges, since: Seq) -> Result<bool, StorageError> {
-        let mut snap = self.snap.borrow_mut();
-        let mut checked_trees: Vec<&[u8]> = Vec::new();
-        for (tree, tree_ranges) in ranges.of_trees() {
-            checked_trees.push(tree);
-            for r in tree_ranges {
-                if snap.changed_since_range(tree, r, since).map_err(|e| StorageError::from(HardwoodError::from(e)))? {
-                    return Ok(true);
-                }
-            }
-        }
-        let all = (Bound::Unbounded, Bound::Unbounded);
-        for cat_range in ranges.of_catalog() {
-            match cat_range {
-                (Bound::Included(one), Bound::Included(end)) if one == end => {
-                    if !checked_trees.contains(&one.as_slice())
-                        && snap
-                            .changed_since_range(one, &all, since)
-                            .map_err(|e| StorageError::from(HardwoodError::from(e)))?
-                    {
-                        return Ok(true);
-                    }
-                }
-                _ => return Ok(true),
-            }
-        }
-        Ok(false)
+        self.snap
+            .borrow_mut()
+            .ranges_changed_since(ranges, since)
+            .map_err(|e| StorageError::from(HardwoodError::from(e)))
     }
 }
 
@@ -1590,12 +1553,7 @@ mod borrowed_read_expiry_tests {
         fn has_catalog(&mut self) -> Result<bool, hardwood::Error> {
             Err(hardwood::Error::Expired)
         }
-        fn changed_since_range(
-            &mut self,
-            _: &[u8],
-            _: &(Bound<Vec<u8>>, Bound<Vec<u8>>),
-            _: Seq,
-        ) -> Result<bool, hardwood::Error> {
+        fn ranges_changed_since(&mut self, _: &hardwood::Ranges, _: Seq) -> Result<bool, hardwood::Error> {
             Err(hardwood::Error::Expired)
         }
         fn changed_since(

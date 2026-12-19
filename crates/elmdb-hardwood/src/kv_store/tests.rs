@@ -742,7 +742,14 @@ fn stage1c2b_list_cursors_for_dump_tracks_caught_up_behind_pass_reset_and_foreig
     };
 
     // Owner-thread `Snap` path:
-    let direct = store.with_read(|ro| Ok::<_, StorageError>(ro.list_cursors_for_dump().unwrap())).unwrap();
+    let direct = store
+        .with_read(|ro| {
+            let list = ro.list_cursors_for_dump().unwrap();
+            let oldest = list.iter().find(|c| c.name == "behind").unwrap();
+            assert_eq!(ro.read_cursor("behind").unwrap().as_ref(), Some(&oldest.value));
+            Ok::<_, StorageError>(list)
+        })
+        .unwrap();
     check_list(direct);
 
     // Foreign-thread `Actor` path (`RoCmd::ListCursorsForDump`):
@@ -890,6 +897,88 @@ fn stage2a_drop_subdb_drops_tree_and_unregisters_dynamic_manifest() {
 }
 
 #[test]
+fn a_cursor_past_the_first_page_pins_history_until_replacement() {
+    use crate::cursors::{advance_cursor_tx, min_active_cursor_pin_snap, min_active_cursor_pin_tx};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = HardwoodStore::open(dir.path()).unwrap();
+    let spec = CursorAdvanceSpec {
+        position: crate::CursorPositionTarget::ThisCommit,
+        pass: crate::CursorPassTarget::None,
+        version: 1,
+    };
+    let (first, _) = store.write(|tx| advance_cursor_tx(tx, "z", None, &spec)).unwrap();
+    // Cursor scans read at most 64 names at a time. Put the oldest pin last.
+    let (max_rev, _) = store
+        .write(|tx| {
+            let mut last = first.rev;
+            for i in 0..64 {
+                last = advance_cursor_tx(tx, &format!("a{i:02}"), None, &spec)?.rev;
+            }
+            assert_eq!(min_active_cursor_pin_tx(tx)?, Some(first.native_pin));
+            Ok::<_, HardwoodError>(last)
+        })
+        .unwrap();
+    assert_eq!(store.read(min_active_cursor_pin_snap).unwrap().0, Some(first.native_pin));
+    store.clear(&[], &[]).unwrap();
+    store
+        .read(|snap| {
+            assert_eq!(min_active_cursor_pin_snap(snap)?, None);
+            assert_eq!(snap.cursor(b"z")?, None);
+            Ok::<_, HardwoodError>(())
+        })
+        .unwrap();
+    let (again, _) = store.write(|tx| advance_cursor_tx(tx, "z", None, &spec)).unwrap();
+    assert!(again.rev > max_rev, "a replacement preserves all previously issued revisions");
+}
+
+#[test]
+fn lazy_catalog_entries_and_counts_agree_before_and_after_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = HardwoodKvStore::open(dir.path(), false).unwrap();
+    let mut tx = store.begin_lazy_write().unwrap();
+    let items = tx.open_subdb("items", DbFlags::DEFAULT).unwrap();
+    for key in [b"a", b"b", b"c"] {
+        tx.put(items, key, key).unwrap();
+    }
+    // The first count resolves the handle through the uncommitted catalog overlay.
+    assert_eq!(tx.entries(items).unwrap(), 3);
+    let integers = tx.open_subdb("ints", DbFlags::INTEGER_KEY).unwrap();
+    tx.put(integers, &3_u64.to_ne_bytes(), b"third").unwrap();
+    let committed = tx.commit().unwrap().txnid;
+    store
+        .with_read_tracked(|ro| {
+            assert!(ro.tracks_reads());
+            assert_eq!(ro.txnid(), committed);
+            ro.entries(items)
+        })
+        .unwrap();
+    let check = || {
+        store
+            .with_read(|ro| -> Result<(), StorageError> {
+                assert_eq!(ro.txnid(), committed);
+                assert!(!ro.tracks_reads());
+                assert!(ro.is_integer_key(integers)?);
+                assert_eq!(ro.open_subdb_existing("items", DbFlags::DEFAULT)?, Some(items));
+                assert!(!ro.is_integer_key(items)?);
+                assert_eq!(ro.entries(items)?, 3);
+                assert_eq!(ro.count_in(items, Bound::Included(b"b"), Bound::Unbounded)?, Some(2));
+                assert_eq!(ro.rank(items, b"c")?, Some(2));
+                let (key, value) = ro.select(items, 1)?.unwrap().unwrap();
+                assert_eq!((key.as_ref(), value.as_ref()), (&b"b"[..], &b"b"[..]));
+                assert_eq!(ro.hw_get(b"items", b"b")?, Some(b"b".to_vec()));
+                let rows = ro.hw_scan(b"items", &(Bound::Unbounded, Bound::Unbounded), true, 2)?;
+                assert_eq!(rows, [(b"c".to_vec(), b"c".to_vec()), (b"b".to_vec(), b"b".to_vec())]);
+                Ok(())
+            })
+            .unwrap();
+    };
+    check();
+    std::thread::scope(|scope| scope.spawn(check).join().unwrap());
+    store.close();
+}
+
+#[test]
 fn file_geometry_and_catalog_survive_reopen_on_both_kinds_of_attachment() {
     use elmdb_storage::{KvStore, KvWrite};
 
@@ -906,7 +995,15 @@ fn file_geometry_and_catalog_survive_reopen_on_both_kinds_of_attachment() {
             let available = store.free_pages().unwrap();
             assert_eq!(available.is_none(), ro);
             std::thread::scope(|scope| {
-                let worker = scope.spawn(|| store.free_pages().unwrap());
+                let worker = scope.spawn(|| {
+                    let pages = store.free_pages().unwrap();
+                    assert_eq!(
+                        try_with_thread_readers(|m| m.borrow().contains_key(&store.actor.lock_scope)),
+                        Some(false),
+                        "a stats call on a worker must not keep a thread-local database open"
+                    );
+                    pages
+                });
                 assert_eq!(worker.join().unwrap(), available);
             });
             store
@@ -964,6 +1061,8 @@ fn stage2b_open_subdb_ro_and_has_user_trees_regression() {
         assert!(ro.open_subdb_ro("entities", DbFlags::INTEGER_KEY).unwrap().is_none());
     }
 
+    assert!(!store.begin_lazy_write().unwrap().started_non_empty().unwrap());
+
     // 2. Once `meta` exists (even if empty primary trees like `entities` are absent after `clear`),
     //    `open_subdb_ro` returns `Some` for primary trees and `None` for non-primary trees on
     //    both direct and actor read paths.
@@ -971,6 +1070,7 @@ fn stage2b_open_subdb_ro_and_has_user_trees_regression() {
         let mut w = store.begin_write().unwrap();
         let meta = w.open_subdb("meta", DbFlags::DEFAULT).unwrap();
         w.put(meta, b"v", b"1").unwrap();
+        assert!(!w.started_non_empty().unwrap(), "uncommitted metadata is outside the base catalog");
         w.commit().unwrap();
     }
     store

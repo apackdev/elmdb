@@ -7,6 +7,10 @@
 use crate::layout::{TREE_BLOBS, TREE_ENTITIES, TREE_EXT_ID, TREE_META};
 
 /// Snapshot of hardwood storage and actor-crossing operation counts.
+///
+/// Read costs are summed per completed snapshot. Hardwood includes nested reads
+/// on the same store in the outer snapshot's totals. Measure the inner call
+/// separately when comparing copy costs across nested readers.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct OpCounts {
     /// Number of `hardwood::Db::read` / `read_kept` snapshots opened.

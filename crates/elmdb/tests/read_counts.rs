@@ -763,6 +763,26 @@ fn rank_select_and_second_thread_readers_are_zero_hop_o_log_n() {
     assert!(worker_counts.actor_hops >= 1, "foreign thread must route through actor: {worker_counts:?}");
     assert_eq!(worker_counts.hw_gets, 1);
     assert!(worker_counts.pages_read <= 4);
+
+    // Hold the verified leaf in one reader. A second reader shares those
+    // checks but needs to copy the requested part into its own empty cache.
+    store
+        .with_read(|outer| {
+            let key = 999u32.to_be_bytes();
+            assert!(outer.get(tree, &key)?.is_some());
+            let ((value, _, _), counts) = measure(|| {
+                store
+                    .with_read_tracked(|inner| {
+                        Ok::<_, elmdb_storage::StorageError>(inner.get(tree, &key)?.map(|v| v.into_owned()))
+                    })
+                    .expect("tracked read")
+            });
+            assert_eq!(value, Some(999u32.to_le_bytes().to_vec()));
+            assert!(counts.partial_bytes > 0, "{counts:?}");
+            Ok::<_, elmdb_storage::StorageError>(())
+        })
+        .unwrap();
+
     let own_files = std::fs::read_dir(dir.path())
         .expect("read_dir")
         .filter_map(|e| e.ok())

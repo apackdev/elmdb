@@ -382,6 +382,9 @@ fn cursor_reset_and_schema_opens_respect_the_transaction_owner() {
     db.transact_scoped(TransactOptions::default(), || db.advance_cursor("p", None, &spec)).unwrap();
     let check = || {
         assert_eq!(Database::check_schema_open().unwrap_err().code, ErrorCode::InvalidArgument);
+        assert_eq!(db.check_async_query().unwrap_err().code, ErrorCode::InvalidArgument);
+        assert_eq!(sibling.check_async_query().unwrap_err().code, ErrorCode::InvalidArgument);
+        different.check_async_query().unwrap();
         assert_eq!(sibling.read_cursor("p").unwrap_err().code, ErrorCode::InvalidArgument);
         assert!(different.read_cursor("p").unwrap().is_none());
         assert_eq!(sibling.close().unwrap_err().code, ErrorCode::InvalidArgument);
@@ -406,4 +409,153 @@ fn cursor_reset_and_schema_opens_respect_the_transaction_owner() {
     assert_eq!(sibling.read_cursor("p").unwrap().unwrap().version, 7);
     assert_eq!(db.get_counter("writer").unwrap(), 0);
     Database::check_schema_open().unwrap();
+}
+
+#[test]
+fn rewrite_ids_reports_resolved_references_and_both_edge_directions_once() {
+    use crate::{CanonicalValue, EntityTarget};
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    let schema: Schema = serde_json::from_value(json!({
+        "types": {
+            "Author":{"fields":{}},
+            "Post":{"fields":{"writer":{"type":"ref","to":["Author"],"onDelete":"restrict","optional":true}}}
+        },
+        "relations":{"by":{"cardinality":"manyToMany","endpoints":[
+            {"source":"Post","target":"Author"},{"source":"Author","target":"Post"}
+        ]}}
+    }))
+    .unwrap();
+    db.set_schema(&schema).unwrap();
+    insert(&db, "Author", "Author-1");
+    insert(&db, "Author", "stable");
+    for id in ["ref", "both"] {
+        db.execute_batch(&[WireOp::Create {
+            type_name: "Post".into(),
+            external_id: Some(id.into()),
+            fields: vec![("writer".into(), CanonicalValue::String("Author-1".into()))],
+        }])
+        .unwrap();
+    }
+    for id in ["from", "to", "unaffected"] {
+        insert(&db, "Post", id);
+    }
+    for (src, dst) in [("both", "Author-1"), ("from", "Author-1"), ("Author-1", "to"), ("stable", "unaffected")] {
+        db.execute_batch(&[WireOp::Link {
+            source: EntityTarget::ExternalId(src.into()),
+            target: EntityTarget::ExternalId(dst.into()),
+            rel_kind: "by".into(),
+            weight: None,
+            info: None,
+        }])
+        .unwrap();
+    }
+    let start = ChangedPosition::at(u64_to_seq(db.last_commit().unwrap()));
+    db.rename_type("Author", "Person", true).unwrap();
+    let seq = u64_to_seq(db.last_commit().unwrap());
+    assert_eq!(db.get_field("ref", "writer").unwrap(), Some(CanonicalValue::String("Person-1".into())));
+    let delta = db.changed_since(&["Post"], &start, 8).unwrap();
+    assert!(delta.complete && delta.done);
+    assert_eq!(delta.ids, ["both", "from", "ref", "to"]);
+    assert_eq!(delta.sequences, [seq; 4]);
+    assert!(delta.destroyed.is_empty());
+    db.rename_type("Person", "Member", false).unwrap();
+    assert!(db.changed_since(&["Post"], &delta.next, 8).unwrap().ids.is_empty());
+}
+
+#[test]
+fn clear_leaves_locale_order_ready_before_the_next_insert() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    let schema: Schema = serde_json::from_value(json!({
+        "types":{"Doc":{
+            "fields":{"title":{"type":"string"}},
+            "indexes":{"by_title":{"kind":"order","field":"title","locale":"en"}}
+        }},
+        "relations":{}
+    }))
+    .unwrap();
+    db.set_schema(&schema).unwrap();
+    let create = || {
+        db.execute_batch(&[WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some("d".into()),
+            fields: vec![("title".into(), crate::CanonicalValue::String("apple".into()))],
+        }])
+        .unwrap()
+    };
+    create();
+    db.clear().unwrap();
+    assert_eq!(db.index_status().unwrap()[0].state, "ready");
+    assert!(db.check(None).unwrap().is_clean());
+    create();
+    assert!(db.check(None).unwrap().is_clean());
+}
+
+#[test]
+fn reset_drains_callbacks_without_blocking_their_nested_calls() {
+    use elmdb_storage::locks::sync::AtomicBool;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    fn wait_until(ready: impl Fn() -> bool, failure: &str) {
+        let start = Instant::now();
+        while !ready() {
+            assert!(start.elapsed() < Duration::from_secs(5), "{failure}");
+            thread::yield_now();
+        }
+    }
+
+    for read_only in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(open(dir.path(), &["Doc"]));
+        db.next_counter("k").unwrap();
+        let active = Arc::new(AtomicBool::new(false));
+        let entered = Arc::clone(&active);
+        let callback = Arc::clone(&db);
+        let operation = thread::spawn(move || {
+            let run = || {
+                assert_eq!(callback.get_counter("k")?, 1);
+                entered.store(true, Ordering::Release);
+                // The outer guard guarantees that replacement cannot finish yet.
+                wait_until(|| callback.lifecycle.replacement_pending(), "reset never started");
+                assert_eq!(callback.get_counter("k")?, 1);
+                if !read_only {
+                    assert_eq!(callback.next_counter("k")?, 2);
+                }
+                Ok(())
+            };
+            if read_only {
+                callback.read_scoped(|_| run())
+            } else {
+                callback.transact_scoped(TransactOptions::default(), run)
+            }
+        });
+        wait_until(|| active.load(Ordering::Acquire), "callback never entered");
+        let reset = Arc::clone(&db);
+        let replacement = thread::spawn(move || reset.reset());
+        wait_until(|| operation.is_finished(), "nested call blocked by reset");
+        operation.join().unwrap().unwrap();
+        replacement.join().unwrap().unwrap();
+        assert_eq!(db.get_counter("k").unwrap(), 0);
+    }
+}
+
+#[test]
+fn primary_visitors_reject_close_and_writes_without_retiring_the_handle() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path(), &["Doc"]);
+    insert(&db, "Doc", "d");
+    let mut visited = false;
+    db.visit_primary(|_| {
+        visited = true;
+        assert_eq!(db.close_within(Some(std::time::Duration::ZERO)).unwrap_err().code, ErrorCode::ReadOnly);
+        assert_eq!(db.next_counter("k").unwrap_err().code, ErrorCode::ReadOnly);
+        assert_eq!(db.clear().unwrap_err().code, ErrorCode::ReadOnly);
+        Ok(())
+    })
+    .unwrap();
+    assert!(visited);
+    assert_eq!(db.next_counter("k").unwrap(), 1);
+    db.close().unwrap();
 }

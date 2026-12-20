@@ -165,9 +165,8 @@ impl<S: KvStore> ProjectionRegistry<S> {
         Ok(state)
     }
 
-    /// Scans `Order` indexes on writable DB open and transitions any index whose persisted ICU
-    /// collator stamp no longer matches to `BuildState::Rebuilding` (zero write lock / fsync when
-    /// all stamps already match!).
+    /// On writable open, initialize empty order indexes and schedule mismatched
+    /// nonempty ones for rebuild. A matching catalog needs no write transaction.
     pub fn mark_mismatched_order_indexes_rebuilding<C: Clock>(&self, engine: &Engine<S, C>) -> Result<()> {
         let mut any_mismatched = false;
         {
@@ -202,13 +201,19 @@ impl<S: KvStore> ProjectionRegistry<S> {
                         let cached = self.collators.get_or_build(locale)?;
                         let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
                         if !order::stamp_matches(txn, db, &cached)? {
-                            let hw = max_type_key(txn, dbs, def.type_id)?.unwrap_or(EntityKey(0));
-                            write_build_state(
-                                txn,
-                                dbs,
-                                def.id,
-                                &BuildState::Rebuilding { built_up_to: EntityKey(0), high_water: hw },
-                            )?;
+                            let high_water = max_type_key(txn, dbs, def.type_id)?;
+                            // A clear discards the stamp along with the keys. Only initialize
+                            // directly when neither the type nor its index contains any data.
+                            let next = if high_water.is_none() && txn.entries(db)? == 0 {
+                                order::write_stamp(txn, db, &cached)?;
+                                BuildState::Ready
+                            } else {
+                                BuildState::Rebuilding {
+                                    built_up_to: EntityKey(0),
+                                    high_water: high_water.unwrap_or(EntityKey(0)),
+                                }
+                            };
+                            write_build_state(txn, dbs, def.id, &next)?;
                             changed = true;
                         }
                     }
@@ -1098,6 +1103,53 @@ mod streaming_check_tests {
     use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
     use elmdb_wire::{CanonicalValue, WireOp};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn missing_stamp_requires_rebuild_unless_both_type_and_order_index_are_empty() {
+        for (has_rows, has_keys) in [(false, false), (true, false), (false, true), (true, true)] {
+            let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+            let eng = Engine::open_with_projections(
+                SimKvStore::new(SimKvConfig::default()),
+                SimClock::default(),
+                Arc::clone(&reg) as _,
+            )
+            .unwrap();
+            let mut ty = RawType::default();
+            ty.fields.insert("name".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: false });
+            ty.indexes.insert(
+                "ord".into(),
+                RawIndex {
+                    kind: RawIndexKind::Order { field: "name".into(), locale: "en".into(), store_ext_id: false },
+                },
+            );
+            eng.set_schema(&RawSchema { types: BTreeMap::from([("Doc".into(), ty)]), relations: BTreeMap::new() })
+                .unwrap();
+            if has_rows {
+                eng.execute_batch(&[WireOp::Create {
+                    type_name: "Doc".into(),
+                    external_id: Some("a".into()),
+                    fields: vec![],
+                }])
+                .unwrap();
+            }
+            eng.run_maintenance_write(|txn, schema, _| {
+                let db = txn.open_subdb(&schema.indexes[0].tree_name(), DbFlags::DEFAULT)?;
+                txn.truncate(db)?;
+                if has_keys {
+                    txn.put(db, b"old", b"key")?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            reg.mark_mismatched_order_indexes_rebuilding(&eng).unwrap();
+            let (ro, schema) = eng.begin_read_pinned().unwrap();
+            let def = &schema.indexes[0];
+            let db = ro.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+            let ready = !has_rows && !has_keys;
+            assert_eq!(order::stamp_matches(&ro, db, &reg.collators().get_or_build("en").unwrap()).unwrap(), ready);
+            assert_eq!(matches!(read_build_state(&ro, &eng.dbs(), def.id).unwrap(), Some(BuildState::Ready)), ready);
+        }
+    }
 
     #[test]
     fn streaming_check_detects_clean_missing_value_mismatch_extra_and_stamp_corruption() {

@@ -53,6 +53,7 @@ pub use self::read::{
     scan_edges_by_kind, scan_live_type_keys_by_offset, scan_live_type_keys_directed, scan_live_type_keys_in_range,
     scan_type_keys, scan_type_keys_in_range, set_counter_in_txn, visit_adj_in_with_cursor, visit_adj_out_with_cursor,
 };
+pub use self::refs::visit_referrers_with_cursor;
 use self::refs::*;
 use self::restore::*;
 pub use self::restore::{LoadedEntitySpec, LoadedRelationSpec, read_auto_id_hwms_in_txn, read_sequence_hwms_in_txn};

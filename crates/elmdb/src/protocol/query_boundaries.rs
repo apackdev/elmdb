@@ -455,3 +455,72 @@ fn unused_order_index_cannot_expand_tracked_or_upgradable_reads() {
     assert_eq!(concurrent(row(-1, "open")).unwrap_err().code, ErrorCode::WriteConflict);
     assert!(db.tracked_watch_changed(1).unwrap());
 }
+
+#[test]
+fn mixed_filters_find_archived_fields_even_when_the_live_slot_is_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    let mut schema: Schema = serde_json::from_value(json!({"types":{
+        "Doc":{"fields":{"author":{"type":"string"},"title":{"type":"string"}}},
+        "Old":{"fields":{"title":{"type":"string"}}}
+    },"relations":{}}))
+    .unwrap();
+    db.set_schema(&schema).unwrap();
+    db.execute_batch(&[WireOp::Create {
+        type_name: "Old".into(),
+        external_id: Some("old".into()),
+        fields: vec![("title".into(), CanonicalValue::String("blue".into()))],
+    }])
+    .unwrap();
+    let old = schema.types.remove("Old").unwrap();
+    let filter = json!({"kind":"filter","expr":{"op":"eq","field":"title","value":"blue"}});
+    let scoped = json!({"kind":"type","typeName":"Old"});
+    let ids = json!({"kind":"ids","ids":["old"]});
+    for unrelated in [false, true] {
+        if unrelated {
+            schema.types.insert(
+                "Other".into(),
+                serde_json::from_value(json!({"fields":{"a":{"type":"string"},"b":{"type":"string"}}})).unwrap(),
+            );
+        }
+        db.set_schema(&schema).unwrap();
+        for source in [scoped.clone(), ids.clone(), json!({"kind":"allEntities"})] {
+            assert_eq!(run_ids(&db, source, json!([filter])).unwrap().0, ["old"]);
+        }
+        let hops = json!({"kind":"hops","dir":"out","minHops":0,"maxHops":1});
+        assert_eq!(run_ids(&db, scoped.clone(), json!([hops, filter])).unwrap().0, ["old"]);
+    }
+    // After revival two live slots are ambiguous. A scoped query remains valid.
+    schema.types.insert("Old".into(), old);
+    db.set_schema(&schema).unwrap();
+    assert_eq!(run_ids(&db, ids, json!([filter])).unwrap_err().code, ErrorCode::InvalidArgument);
+    assert_eq!(run_ids(&db, scoped, json!([filter])).unwrap().0, ["old"]);
+}
+
+#[test]
+fn input_order_uses_positions_for_interleaved_literal_duplicates() {
+    with_db(|db| {
+        let source = json!({"kind":"ids","ids":["c","a","c","b","a"]});
+        let run = |order| run_ids(db, source.clone(), json!([order]));
+        let mut order = json!({"kind":"orderSlice","by":"input","dir":"asc","limit":2});
+        let (first, token) = run(order.clone()).unwrap();
+        assert_eq!(first, ["c", "a"]);
+        order["afterCursor"] = json!(token.unwrap());
+        let (next, token) = run(order.clone()).unwrap();
+        assert_eq!(next, ["c", "b"]);
+        order["afterCursor"] = json!(token.unwrap());
+        let (last, token) = run(order.clone()).unwrap();
+        assert_eq!(last, ["a"]);
+        order["afterCursor"] = json!(token.unwrap());
+        assert_eq!(run(order.clone()).unwrap(), (Vec::new(), None));
+
+        order["by"] = json!("id");
+        assert_eq!(run(order).unwrap_err().code, ErrorCode::InvalidArgument);
+        for params in [json!({"dir":"desc"}), json!({"dir":"asc","afterId":"c"})] {
+            let mut step = params;
+            step["kind"] = json!("orderSlice");
+            step["by"] = json!("input");
+            assert_eq!(run(step).unwrap_err().code, ErrorCode::InvalidArgument);
+        }
+    });
+}

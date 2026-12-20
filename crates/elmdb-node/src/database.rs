@@ -11,6 +11,7 @@ use crate::read_view::*;
 pub struct Database {
     pub(crate) inner: Held,
     health: Health,
+    async_checker: AsyncChecker,
     /// Tracks `(engine_hook_id, js_hook_key)` registered on this JS thread so `close()`/`Drop` cleans them up.
     js_hooks: RefCell<Vec<(u64, u64)>>,
     /// Tracks `onFoundElsewhere` listener IDs registered on this handle so `close()`/`Drop` drops their TSFNs.
@@ -71,10 +72,11 @@ impl Task for OpenTask {
         })
     }
 
-    fn resolve(&mut self, _env: Env, db: Self::Output) -> napi::Result<Self::JsValue> {
+    fn resolve(&mut self, env: Env, db: Self::Output) -> napi::Result<Self::JsValue> {
         Ok(Database {
             inner: Held::new(db),
             health: Health::default(),
+            async_checker: AsyncChecker::new(&env)?,
             js_hooks: RefCell::new(Vec::new()),
             found_elsewhere_subs: RefCell::new(Vec::new()),
         })
@@ -124,6 +126,7 @@ impl Database {
             Ok(Database {
                 inner: Held::new(db),
                 health: Health::default(),
+                async_checker: AsyncChecker::new(&env)?,
                 js_hooks: RefCell::new(Vec::new()),
                 found_elsewhere_subs: RefCell::new(Vec::new()),
             })
@@ -398,6 +401,7 @@ impl Database {
                 return Err(napi::Error::from(JsError::from(to_js(err)).into_unknown(*env)));
             }
             let raw_env = env.raw();
+            self.async_checker.check(env, callback.to_unknown())?;
             let raw_fn = callback.raw();
             let mut thrown_raw_exc: Option<napi::sys::napi_value> = None;
             let mut thrown_js: Option<napi::Error> = None;
@@ -683,6 +687,8 @@ impl Database {
                 }
             };
 
+            let async_hook = self.async_checker.is_async(&env, callback.to_unknown())
+                .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason.clone()))?;
             let func_ref = callback
                 .create_ref()
                 .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason.clone()))?;
@@ -750,6 +756,9 @@ impl Database {
                             match maybe_func? {
                                 None => Ok(None),
                                 Some(func) => {
+                                    if async_hook {
+                                        return Err(async_callback_error());
+                                    }
                                     let call_res = call_js_hook_sync(&js_env, func, payload);
                                     if let Some(refused) = hook_health.refusal("Database.beforeCommit") {
                                         return Err(refused);
@@ -921,6 +930,7 @@ impl Database {
         #[napi(ts_arg_type = "QuerySpec")] spec: Unknown<'_>,
     ) -> Result<AsyncTask<Job<CanonicalQueryAnswer, Unknown<'static>>>, Code> {
         self.health.guarded("Database.queryAsync", || {
+            self.inner.check_async_query().map_err(to_js)?;
             let parsed = parse_query_spec_js(&env, spec)?;
             Ok(AsyncTask::new(Job::new(
                 self.inner.again(),
@@ -1195,6 +1205,7 @@ impl Database {
                 .map_err(|e| napi::Error::from(JsError::from(e).into_unknown(*env)))?
                 .expect("required");
             let raw_env = env.raw();
+            self.async_checker.check(env, callback.to_unknown())?;
             let raw_fn = callback.raw();
             let db_key = self.read_view_key();
             let mut thrown_raw_exc: Option<napi::sys::napi_value> = None;
@@ -1283,7 +1294,7 @@ impl Database {
     #[napi(ts_return_type = "Promise<void>")]
     pub fn sync_async(&self) -> Result<AsyncTask<Job<(), ()>>, Code> {
         self.health.guarded("Database.syncAsync", || {
-            self.forbid_inside_read_view("syncAsync")?;
+            self.inner.forbid_inside_txn("syncAsync").map_err(to_js)?;
             Ok(AsyncTask::new(Job::new(
                 self.inner.again(),
                 self.health.clone(),
@@ -1305,7 +1316,7 @@ impl Database {
     #[napi(ts_return_type = "Promise<void>")]
     pub fn flush_async(&self) -> Result<AsyncTask<Job<(), ()>>, Code> {
         self.health.guarded("Database.flushAsync", || {
-            self.forbid_inside_read_view("flushAsync")?;
+            self.inner.forbid_inside_txn("flushAsync").map_err(to_js)?;
             Ok(AsyncTask::new(Job::new(
                 self.inner.again(),
                 self.health.clone(),
@@ -1336,7 +1347,7 @@ impl Database {
         #[napi(ts_arg_type = "string | null | undefined")] index_name: Option<napi::JsString<'_>>,
     ) -> Result<AsyncTask<Job<serde_json::Value, Unknown<'static>>>, Code> {
         self.health.guarded("Database.checkAsync", || {
-            self.forbid_inside_read_view("checkAsync")?;
+            self.inner.forbid_inside_txn("checkAsync").map_err(to_js)?;
             let index_name = strict_opt_str(index_name)?;
             Ok(AsyncTask::new(Job::new(
                 self.inner.again(),
@@ -1370,7 +1381,7 @@ impl Database {
         #[napi(ts_arg_type = "string | null | undefined")] index_name: Option<napi::JsString<'_>>,
     ) -> Result<AsyncTask<Job<(), ()>>, Code> {
         self.health.guarded("Database.rebuildAsync", || {
-            self.forbid_inside_read_view("rebuildAsync")?;
+            self.inner.forbid_inside_txn("rebuildAsync").map_err(to_js)?;
             let index_name = strict_opt_str(index_name)?;
             Ok(AsyncTask::new(Job::new(
                 self.inner.again(),
@@ -1421,7 +1432,7 @@ impl Database {
         overwrite_backup: Option<bool>,
     ) -> Result<AsyncTask<Job<(), ()>>, Code> {
         self.health.guarded("Database.backupAsync", || {
-            self.forbid_inside_read_view("backupAsync")?;
+            self.inner.forbid_inside_txn("backupAsync").map_err(to_js)?;
             let target_dir = strict_str(target_dir)?;
             let mode = if overwrite_backup.unwrap_or(false) { BackupInto::Backups } else { BackupInto::New };
             Ok(AsyncTask::new(Job::new(
@@ -1471,6 +1482,7 @@ impl Database {
     )]
     pub fn wait_durable(&self, env: Env, seq: f64) -> Result<Unknown<'static>, Code> {
         self.health.guarded("Database.waitDurable", || {
+            self.inner.forbid_inside_txn("waitDurable").map_err(to_js)?;
             let seq = whole("seq", Some(seq), 0.0)?.expect("present");
             let (deferred, promise) = env
                 .create_deferred::<Unknown<'static>, _>()

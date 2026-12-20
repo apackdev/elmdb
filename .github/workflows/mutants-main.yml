@@ -2,9 +2,8 @@ name: main mutants
 
 # Asynchronous exhaustive mutation sweep on `main` (push + weekly schedule + manual dispatch).
 #
-# Oversized PRs (> 150 mutants) run a fast deterministic stratified sample on the PR gate so PR CI stays
-# under ~15 minutes; this workflow runs the full exhaustive diff sweep (Linux + Windows-only) off the critical
-# path:
+# The PR gate samples oversized changes and replays failures. This sweep covers every Linux and Windows-only
+# mutant in the diff. Limit the 40 possible Linux shards to the same 20 concurrent runners.
 #   - Every push to `main` runs in its own concurrency group (never evicting earlier pushes).
 #   - Any failing sweep opens a dedicated per-commit GitHub issue labelled `mutants` with a machine-readable
 #     survivor list (never overwriting or auto-closing earlier commits' open `mutants` issues).
@@ -52,6 +51,8 @@ jobs:
       shard_count: ${{ steps.plan.outputs.shard_count }}
       total: ${{ steps.plan.outputs.total }}
       has_windows: ${{ steps.plan.outputs.has_windows }}
+      linux_digest: ${{ steps.plan.outputs.linux_digest }}
+      windows_digest: ${{ steps.plan.outputs.windows_digest }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -91,11 +92,13 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${{ steps.base.outputs.rust }}" != "true" ]; then
-            echo "base=$BASE" >> "$GITHUB_OUTPUT"
-            echo "shards=[0]" >> "$GITHUB_OUTPUT"
-            echo "shard_count=0" >> "$GITHUB_OUTPUT"
-            echo "total=0" >> "$GITHUB_OUTPUT"
-            echo "has_windows=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "base=$BASE"
+              echo "shards=[0]"
+              echo "shard_count=0"
+              echo "total=0"
+              echo "has_windows=false"
+            } >> "$GITHUB_OUTPUT"
             exit 0
           fi
           file_flags=()
@@ -105,8 +108,8 @@ jobs:
               file_flags+=(--file "$glob")
             done
           fi
-          plan_json=$(python3 scripts/mutants-in-diff.py "$BASE" --plan --max-mutants 0 --per-shard 30 --max-shards 20 "${file_flags[@]}")
-          win_plan_json=$(python3 scripts/mutants-in-diff.py "$BASE" --windows-only --plan --max-mutants 0 "${file_flags[@]}")
+          plan_json=$(python3 scripts/mutants-in-diff.py "$BASE" --plan --max-mutants 0 --per-shard 30 --max-shards 40 "${file_flags[@]}")
+          win_plan_json=$(python3 scripts/mutants-in-diff.py "$BASE" --windows-only --plan --max-shards 1 --max-mutants 0 "${file_flags[@]}")
           echo "Linux plan: $plan_json"
           echo "Windows plan: $win_plan_json"
           PLAN_JSON="$plan_json" WIN_PLAN_JSON="$win_plan_json" BASE="$BASE" python3 - <<'PY'
@@ -115,6 +118,7 @@ jobs:
           win_plan = json.loads(os.environ["WIN_PLAN_JSON"])
           matrix_shards = plan["shards"] if plan["shards"] else [0]
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"linux_digest={plan['digest']}\nwindows_digest={win_plan['digest']}\n")
               out.write(f"base={os.environ['BASE']}\n")
               out.write(f"shards={json.dumps(matrix_shards)}\n")
               out.write(f"shard_count={plan['shard_count']}\n")
@@ -128,6 +132,7 @@ jobs:
     if: needs.plan.outputs.shard_count != '0'
     strategy:
       fail-fast: false
+      max-parallel: 20
       matrix:
         shard: ${{ fromJson(needs.plan.outputs.shards) }}
     runs-on: ubuntu-24.04
@@ -156,6 +161,7 @@ jobs:
           args=(
             "$BASE" 2
             --copy-target
+            --expect-plan "${{ needs.plan.outputs.linux_digest }}"
             --shard "${{ matrix.shard }}/${{ needs.plan.outputs.shard_count }}"
             --max-mutants 0
           )
@@ -200,7 +206,7 @@ jobs:
       - env:
           MUTANT_FILES: ${{ inputs.files }}
         run: |
-          args=("$BASE" 2 --windows-only --copy-target --max-mutants 0)
+          args=("$BASE" 2 --windows-only --copy-target --max-mutants 0 --expect-plan "${{ needs.plan.outputs.windows_digest }}")
           if [ -n "$MUTANT_FILES" ]; then
             read -ra file_globs <<< "$MUTANT_FILES"
             for glob in "${file_globs[@]}"; do

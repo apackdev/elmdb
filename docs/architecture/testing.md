@@ -161,17 +161,35 @@ workspace target directory.
 
 ## Mutation testing
 
-- **Per-PR diff gate (`.github/workflows/mutants.yml`, `scripts/mutants-in-diff.py`):** runs a fast `plan` job to
-  count exact in-scope mutants and dynamically size Linux shards (`0..8`, spawning 0 runners when no Rust changed),
-  plus a dedicated Windows job when `#[cfg(windows)]`-only code changed. Each runner uses `mold`, pre-warms
-  `target/mutants` for `--copy-target true`, and executes **two-stage mutation testing** (owning crate `--lib` unit
-  tests first, then integration + `LAYERED_TEST_PACKAGES` only for Stage-1 survivors) under a 25-minute PR SLA.
-  Normal PRs (`<= 150` mutants) run 100% exhaustively; oversized PRs (`> 150` mutants) run a deterministic
-  stratified sample of 150 mutants across every touched crate so PR CI never hangs. Exclusions live in
-  `.cargo/mutants.toml` (file-wide, never line-numbered) or inline `// mutant-skip: PATTERN` comments checked by
-  `cargo xtask check-mutant-exclusions`.
+- **Per-PR diff gate** (`.github/workflows/mutants.yml`, `scripts/mutants-in-diff.py`). The planner lists the
+  Linux and Windows-only mutations in the diff. A change without Rust spawns no mutation workers. Each worker
+  checks its assignment digest before testing. It runs the owning crate’s unit tests first, then the full suite and
+  downstream packages on survivors. Linux uses up to eight concurrent shards with a 25-minute limit per job.
+- **Stable sample.** Each lane tests up to 150 sampled cases, divided proportionally among touched crates with
+  one place per crate when possible. The seed is `pr-<number>`. Ranking uses file, operation, function and occurrence
+  within identical names. Moving lines or changing discovery order leaves the sample unchanged. A production
+  change can change the population or a crate’s quota.
+- **Required replays.** Add every matching case in [the regression list](../../scripts/mutant-regressions.txt)
+  and the PR’s earlier final misses or damaged builds to the sample, counting overlaps once. A replay must be
+  caught. A timeout, unviable build or missing outcome cannot clear it. Other timeouts are reported separately.
+  Stage 1 misses that downstream suites catch stay out of history. The plan reads the latest `mutant-replay-<number>`
+  Actions artifact. Each completed run carries the list forward, including failures and cases since caught.
+  Failed lookups and invalid archives fail the plan. A cancelled job can preserve only results already uploaded.
+  For permanent coverage, copy the final cargo-mutants name and run reference into the regression list.
+  The PR artifact lasts only as long as Actions retains it.
+- **Scope.** Replay matches only cases listed in this platform’s current diff after the normal filters.
+  Prefer the exact location. When lines move, match file, operation and function, preferring the same column
+  and keeping all ties. Review renamed files or functions when the plan reports an unmatched case. Exclusions
+  live in `.cargo/mutants.toml` or inline `// mutant-skip: PATTERN` comments checked by `cargo xtask check-mutant-exclusions`.
+- **Scheduling.** The Linux estimates in `COSTS` come from [run 50501939013](https://github.com/spankyed/elmdb/actions/runs/50501939013)
+  and [run 50593420349](https://github.com/spankyed/elmdb/actions/runs/50593420349). Charge the owning crate’s
+  mean baseline once per shard. Divide the remaining time, including second stages, by the first-stage cases.
+  The query estimate includes an allowance for an interrupted second stage. Budget 205 seconds for a live
+  PR miss, the mean of the two observed second-stage survivor costs. These estimates exclude runner startup.
+  Sort by crate and location, then binary-search the smallest time budget that fits all contiguous groups.
+  Cutting a group can duplicate one crate setup. A manual exhaustive dispatch can use 40 shards with 12 at once.
 - **Post-merge & weekly exhaustive sweep (`.github/workflows/mutants-main.yml`):** runs exhaustive (`--max-mutants 0`,
-  Linux up to 20 shards + Windows-only) two-stage mutation testing on every push to `main` (per-commit concurrency
+  up to 40 Linux shards with 20 at once, plus Windows-only) two-stage mutation testing on every push to `main` (per-commit concurrency
   group so back-to-back merges are never evicted) and on a weekly schedule. Failing sweeps open a commit-scoped GitHub
   issue labelled `mutants` with a machine-readable survivor list; `verify-open-issues` re-tests open `mutants` issues'
   exact recorded survivors against `HEAD` via `--mutants-file` and closes an issue only once every recorded survivor is
@@ -192,7 +210,7 @@ models are `locks::model` for writer exclusion and `lifecycle::model` for the re
 python3 scripts/mutants-in-diff.py origin/main
 
 # Print dynamic sharding / sampling plan without building
-python3 scripts/mutants-in-diff.py origin/main --plan --max-mutants 150
+python3 scripts/mutants-in-diff.py origin/main --plan --max-mutants 150 --seed pr-299
 
 # Test Shuttle model mutants for one model
 python3 scripts/mutants-models.py durability

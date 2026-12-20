@@ -1,11 +1,10 @@
 """Mutate what a change touches, each crate against its own suite, and fail on a survivor.
 
-`python3 scripts/mutants-in-diff.py BASE [JOBS] [--shard K/N] [--windows-only] [--resume] [--file GLOB ...] [--re PATTERN ...] [--test-filter EXPR] [--plan] [--max-mutants N] [--seed STR] [--per-shard N] [--max-shards N] [--copy-target] [--single-stage] [--mutants-file PATH]`:
+`python3 scripts/mutants-in-diff.py BASE [JOBS] [--shard K/N] [--windows-only] [--resume] [--file GLOB ...] [--re PATTERN ...] [--test-filter EXPR] [--plan] [--max-mutants N] [--seed STR] [--history PATH] [--expect-plan DIGEST] [--per-shard N] [--max-shards N] [--copy-target] [--single-stage] [--mutants-file PATH]`:
 cargo-mutants over `git diff BASE...HEAD`, what HEAD changed since it left BASE, once per workspace crate, testing each
 crate against its own suite (plus downstream integration/DST test packages for internal v2 layered crates). Exits
 nonzero when a mutant is missed, or when cargo-mutants itself fails (a bad diff, a baseline that doesn't pass): a
-survivor is a test missing, or an equivalent mutant a `// mutant-skip:` names with why. A timeout is listed
-and doesn't fail the run, since load alone can cause one. In GitHub Actions each is annotated on its line and written
+survivor is a test missing, or an equivalent mutant a `// mutant-skip:` names with why. A timeout is reported separately. Required replays fail without a recorded catch. In GitHub Actions each is annotated on its line and written
 to the step summary.
 
 The configuration every run here reads is the one `cargo xtask mutant-exclusions` writes: `.cargo/mutants.toml` with an
@@ -41,7 +40,6 @@ import json
 import math
 import os
 from pathlib import Path, PurePosixPath
-import random
 import re
 import shutil
 import subprocess
@@ -900,45 +898,150 @@ def stratified_sample(per_crate, max_mutants, seed="default"):
         elif q >= len(items):
             sampled[c] = items
         else:
-            rng_seed = hashlib.sha256(f"{seed}:{c}".encode("utf-8")).digest()
-            rng = random.Random(rng_seed)
-            indices = sorted(rng.sample(range(len(items)), q))
+            indices = sorted(ranked_indices(items, f"{seed}:{c}")[:q])
             sampled[c] = [items[i] for i in indices]
     return sampled
 
 
-def assign_global_shard(per_crate, shard_spec):
-    """Distribute `(crate, mutant)` globally round-robin across `N` shards and return shard `K`'s map."""
-    if not shard_spec:
-        return {c: list(mutants) for c, mutants in per_crate.items()}
-    k, n = parse_shard_spec(shard_spec)
-    out = {c: [] for c in per_crate}
-    idx = 0
-    for c in sorted(per_crate):
-        for mutant in per_crate[c]:
-            if idx % n == k:
-                out[c].append(mutant)
-            idx += 1
-    return out
+# Per runner and crate, in seconds (baseline, marginal time including second stages).
+# Linux runs 50501939013 and 50593420349 on #299. See docs/architecture/testing.md.
+COSTS = {
+    "elmdb": (57, 40), "elmdb-cli": (27, 1), "elmdb-engine": (19, 21),
+    "elmdb-hardwood": (47, 69), "elmdb-invalidation": (31, 14), "elmdb-node": (28, 2),
+    "elmdb-os": (5, 1), "elmdb-projections": (26, 44), "elmdb-query": (37, 50),
+    "elmdb-sim": (9, 2), "elmdb-storage": (7, 1), "elmdb-vec": (23, 17), "elmdb-wire": (8, 26),
+}
 
 
-def compute_plan(per_crate, max_mutants=0, per_shard=20, max_shards=8, seed="default"):
-    """Compute a dynamic sharding and sampling plan for CI without running builds."""
-    total = sum(len(v) for v in per_crate.values())
-    selected = stratified_sample(per_crate, max_mutants, seed=seed)
-    effective = sum(len(v) for v in selected.values())
-    if effective == 0:
-        shard_count = 0
-    else:
-        shard_count = max(1, min(max_shards, math.ceil(effective / max(1, per_shard))))
-    return {
+def identity(mutant):
+    """Keep the path and mutation, independent of line movement and platform separators."""
+    match = re.fullmatch(r"([^:]+):\d+:\d+: (.+)", mutant)
+    if not match:
+        return mutant
+    return match[1].replace("\\", "/") + ": " + match[2]
+
+
+def ranked_indices(items, seed):
+    # Occurrence numbers distinguish identical operators within a function without hashing source positions.
+    occurrences = {}
+    ranks = []
+    for i, item in enumerate(items):
+        key = identity(item)
+        ordinal = occurrences.get(key, 0)
+        occurrences[key] = ordinal + 1
+        ranks.append((hashlib.sha256(f"{seed}\0{key}\0{ordinal}".encode()).digest(), i))
+    return [i for _, i in sorted(ranks)]
+
+
+def balance(selected, count, required=()):
+    """Minimize the slowest predicted shard among contiguous cuts of a crate-ordered list.
+
+    With a fixed time limit, taking the longest fitting prefix always leaves the cheapest suffix.
+    Each cut can duplicate just one crate's setup. Force a cut when each remaining shard needs one item.
+    """
+    if not count:
+        return [], []
+    work = []
+    for crate in sorted(selected):
+        setup, unit = COSTS.get(crate, (30, 30))
+        for name in selected[crate]:
+            # The two confirmed survivors spent 191s and 219s in Stage 2 alone.
+            work.append((crate, name, setup, max(unit, 205) if name in required else unit))
+    shards = [{c: [] for c in selected} for _ in range(count)]
+    loads = [0] * count
+    if not work:
+        return shards, loads
+
+    def split(limit, write=False):
+        shard = load = 0
+        previous = None
+        for i, (crate, name, setup, unit) in enumerate(work):
+            cost = unit + (setup if previous != crate else 0)
+            if load and (load + cost > limit or len(work) - i <= count - shard - 1):
+                shard += 1
+                if shard >= count:
+                    return False
+                load = 0
+                cost = setup + unit
+            load += cost
+            previous = crate
+            if write:
+                shards[shard][crate].append(name)
+                loads[shard] = load
+        return True
+
+    low = max(setup + unit for _, _, setup, unit in work)
+    high = sum(setup + unit for _, _, setup, unit in work)
+    while low < high:
+        mid = (low + high) // 2
+        if split(mid):
+            high = mid
+        else:
+            low = mid + 1
+    split(low, write=True)
+    return shards, loads
+
+
+def site_key(name):
+    """Sort sightings by file and numeric position, even if discovery order differs."""
+    path, line, column, action = name.split(":", 3) if name.count(":") >= 3 else (name, 0, 0, "")
+    return path.replace("\\", "/"), int(line), int(column), action
+
+
+def resolve_regressions(per_crate, regressions):
+    """Use the current location if present. On a move, keep all equally good matches in scope."""
+    if not regressions:
+        return set()
+    by_action = {}
+    for entries in per_crate.values():
+        for m in entries:
+            by_action.setdefault(identity(m), []).append(m)
+    matched = set()
+    for old in regressions:
+        candidates = by_action.get(identity(old), [])
+        if not candidates:
+            continue
+        site = site_key(old)
+        exact = [m for m in candidates if site_key(m) == site]
+        same_column = [m for m in candidates if site_key(m)[2] == site[2]]
+        matched.update(exact or same_column or candidates)
+    return matched
+
+
+def plan_mutants(per_crate, max_mutants=0, per_shard=20, max_shards=8, seed="default",
+                 regressions=(), history=(), shard_count=None):
+    ordered = {c: sorted(items, key=site_key) for c, items in sorted(per_crate.items())}
+    total = sum(map(len, ordered.values()))
+    sampled = stratified_sample(ordered, max_mutants, seed)
+    active = resolve_regressions(ordered, history)
+    required = resolve_regressions(ordered, regressions) | active
+    selected = {}
+    for crate, entries in ordered.items():
+        chosen = required.union(sampled[crate])
+        selected[crate] = [m for m in entries if m in chosen]
+    effective = sum(map(len, selected.values()))
+    if shard_count is None:
+        shard_count = min(max_shards, math.ceil(effective / per_shard))
+        # A live PR miss previously needed a second stage. Historical, fixed cases use the crate average.
+        if max_mutants and effective:
+            _, single = balance(selected, 1, active)
+            shard_count = min(max_shards, effective, max(shard_count, math.ceil(single[0] / 1100)))
+    shards, loads = balance(selected, shard_count, active)
+    # Workers independently enumerate the tree. Reject even a single shifted assignment.
+    manifest = [[site_key(m) for items in shard.values() for m in items] for shard in shards]
+    digest = hashlib.sha256(json.dumps([manifest, sorted(map(site_key, required))]).encode()).hexdigest()
+    plan = {
         "total": total,
         "effective": effective,
         "sampled": total > effective,
+        "required": len(required),
+        "digest": digest,
+        "seconds": loads,
         "shard_count": shard_count,
         "shards": list(range(shard_count)),
-        "crates": {c: len(v) for c, v in sorted(selected.items()) if v},
+        "crates": {c: len(v) for c, v in selected.items() if v},
     }
+    return plan, shards, required
 
 
 def supports_two_stage(crate_name, target_kinds):
@@ -1119,7 +1222,10 @@ def parse_args(argv=None):
     parser.add_argument("--plan", action="store_true",
                         help="list in-scope mutants, print dynamic sharding/sampling JSON plan, and exit without building")
     parser.add_argument("--max-mutants", type=int, default=0,
-                        help="cap total mutants via deterministic stratified sampling across crates (0 = exhaustive)")
+                        help="sample size before mandatory replays (0 = exhaustive)")
+    parser.add_argument("--history", type=Path, default=os.environ.get("MUTANT_HISTORY_FILE") or None,
+                        help="prior PR failures to replay in addition to this sample")
+    parser.add_argument("--expect-plan", help="reject a worker selection that differs from the planner digest")
     parser.add_argument("--seed", default="default", help="deterministic seed for --max-mutants stratified sampling")
     parser.add_argument("--per-shard", type=int, default=20, help="target mutants per runner shard in --plan mode")
     parser.add_argument("--max-shards", type=int, default=8, help="maximum runner shards in --plan mode")
@@ -1286,10 +1392,6 @@ def main(argv=None):
 
     has_work = any(crate_files.values())
 
-    if args.plan and not has_work:
-        print(json.dumps({"total": 0, "effective": 0, "sampled": False, "shard_count": 0, "shards": [], "crates": {}}))
-        return
-
     if has_work and not args.plan and not os.environ.get("CI"):
         tmp_dir = tempfile.gettempdir()
         swept = sweep_orphaned_copies(Path(tmp_dir))
@@ -1329,7 +1431,7 @@ def main(argv=None):
         crate_features_args[name] = ["--features", ",".join(feat_args)] if feat_args else []
 
     # List exact in-scope mutants per touched crate (~0.2s/crate, zero compilation) so planning,
-    # stratified sampling, global round-robin sharding, and two-stage execution all operate over one exact list.
+    # stratified sampling, cost-balanced sharding, and two-stage execution all operate over one exact list.
     per_crate_all = {}
     if has_work:
         for name, _, _, _ in crates:
@@ -1353,26 +1455,25 @@ def main(argv=None):
                 listed = [m for m in listed if m in target_mutants_set]
             per_crate_all[name] = listed
 
-    if args.plan:
-        plan = compute_plan(
-            per_crate_all,
-            max_mutants=args.max_mutants,
-            per_shard=args.per_shard,
-            max_shards=args.max_shards,
-            seed=args.seed,
-        )
-        print(json.dumps(plan))
-        return
-
-    plan_info = compute_plan(
-        per_crate_all,
-        max_mutants=args.max_mutants,
-        per_shard=args.per_shard,
-        max_shards=args.max_shards,
-        seed=args.seed,
+    regressions = []
+    if args.max_mutants and not args.mutants_file:
+        pinned = Path(__file__).with_name("mutant-regressions.txt")
+        regressions = [m for m in pinned.read_text(encoding="utf-8").splitlines() if m and not m.startswith("#")]
+    history = json.loads(args.history.read_text(encoding="utf-8")) if args.history else []
+    index, count = parse_shard_spec(args.shard) if args.shard else (0, 1)
+    plan_info, shards, required = plan_mutants(
+        per_crate_all, args.max_mutants, args.per_shard, args.max_shards, args.seed,
+        regressions, history, shard_count=None if args.plan else count,
     )
-    selected_by_crate = stratified_sample(per_crate_all, args.max_mutants, seed=args.seed)
-    assigned_by_crate = assign_global_shard(selected_by_crate, args.shard)
+    if args.plan:
+        unresolved = {identity(m) for m in history} - {identity(m) for m in required}
+        for case in sorted(unresolved):
+            print(f"Prior failure outside this lane's current diff: {case}", file=sys.stderr)
+        print(json.dumps(plan_info))
+        return
+    if args.expect_plan and args.expect_plan != plan_info["digest"]:
+        sys.exit("The shard assignments changed since planning. Refusing to report incomplete coverage.")
+    assigned_by_crate = shards[index]
     if plan_info["sampled"]:
         print(
             f"Sampled {plan_info['effective']} of {plan_info['total']} mutants "
@@ -1380,7 +1481,17 @@ def main(argv=None):
             flush=True,
         )
 
-    missed, timeouts, damaged = [], [], []
+    missed, timeouts, damaged, unconfirmed = [], [], [], []
+    replay = out / "failures.json"
+    replay.write_text("[]", encoding="utf-8")
+
+    def final_results(results, expected):
+        # Save completed work before checking the process status. A later build failure must not erase a miss.
+        missed.extend(filter_to_expected(lines_of(results / "missed.txt"), expected))
+        timeouts.extend(filter_to_expected(lines_of(results / "timeout.txt"), expected))
+        damaged.extend(filter_to_expected(_collect_damaged(results), expected))
+        replay.write_text(json.dumps(sorted(set(missed + damaged))), encoding="utf-8")
+
     for name, _, _, target_kinds in crates:
         files = crate_files[name]
         assigned = assigned_by_crate.get(name, [])
@@ -1415,6 +1526,7 @@ def main(argv=None):
         )
         file_args = [arg for file in files for arg in ("--file", file)]
         assigned_set = set(assigned)
+        caught_now = set()
 
         if use_two_stage:
             # Stage 1: fast owning-crate `--lib` unit tests only (kills ~85-90% without compiling downstream suites).
@@ -1429,6 +1541,7 @@ def main(argv=None):
             run1 = subprocess.run(cmd1, env=env)
             s1_out = stage1_dir / "mutants.out"
             s1_caught = set(filter_to_expected(lines_of(s1_out / "caught.txt"), assigned_set))
+            caught_now.update(s1_caught)
             # Persist Stage-1 catches immediately so `--resume` never loses them if Stage 1/2 stops early.
             kept.parent.mkdir(parents=True, exist_ok=True)
             kept.write_text("".join(f"{mutant}\n" for mutant in sorted(caught | s1_caught)))
@@ -1439,6 +1552,8 @@ def main(argv=None):
             s1_damaged = filter_to_expected(_collect_damaged(s1_out), assigned_set)
             timeouts += s1_timeouts
             damaged += s1_damaged
+            if s1_damaged:
+                replay.write_text(json.dumps(sorted(set(missed + damaged))), encoding="utf-8")
 
             if s1_missed:
                 # Stage 2: run full crate + LAYERED_TEST_PACKAGES ONLY on Stage-1 survivors.
@@ -1457,13 +1572,12 @@ def main(argv=None):
                 )
                 run2 = subprocess.run(cmd2, env=env)
                 s2_caught = set(filter_to_expected(lines_of(results / "caught.txt"), s1_missed_set))
+                caught_now.update(s2_caught)
                 all_caught = caught | s1_caught | s2_caught
                 kept.write_text("".join(f"{mutant}\n" for mutant in sorted(all_caught)))
+                final_results(results, s1_missed_set)
                 if run2.returncode not in TESTED:
                     sys.exit(f"cargo-mutants Stage 2 failed for {name} with exit code {run2.returncode}")
-                missed += filter_to_expected(lines_of(results / "missed.txt"), s1_missed_set)
-                timeouts += filter_to_expected(lines_of(results / "timeout.txt"), s1_missed_set)
-                damaged += filter_to_expected(_collect_damaged(results), s1_missed_set)
             else:
                 print(
                     f"[{name}] Stage 1 finished ({len(s1_caught)} caught, {len(s1_timeouts)} timeout(s), "
@@ -1480,16 +1594,18 @@ def main(argv=None):
             )
             run = subprocess.run(cmd, env=env)
             s_caught = set(filter_to_expected(lines_of(results / "caught.txt"), assigned_set))
+            caught_now.update(s_caught)
             kept.parent.mkdir(parents=True, exist_ok=True)
             kept.write_text("".join(f"{mutant}\n" for mutant in sorted(caught | s_caught)))
+            final_results(results, assigned_set)
             if run.returncode not in TESTED:
                 sys.exit(f"cargo-mutants failed for {name} with exit code {run.returncode}")
-            missed += filter_to_expected(lines_of(results / "missed.txt"), assigned_set)
-            timeouts += filter_to_expected(lines_of(results / "timeout.txt"), assigned_set)
-            damaged += filter_to_expected(_collect_damaged(results), assigned_set)
+
+        # Only final misses enter history. Stage 1 survivors may still be caught by a downstream test.
+        unconfirmed.extend(sorted((required & assigned_set) - caught_now))
 
     (out / "summary.json").write_text(
-        json.dumps({"missed": missed, "timeouts": timeouts, "damaged": damaged}, indent=2) + "\n",
+        json.dumps({"missed": missed, "timeouts": timeouts, "damaged": damaged, "unconfirmed": unconfirmed}, indent=2) + "\n",
         encoding="utf-8",
     )
 
@@ -1504,6 +1620,8 @@ def main(argv=None):
         print(f"TIMEOUT {line}")
     for line in damaged:
         print(f"UNTESTED {line}")
+    for line in unconfirmed:
+        print(f"REPLAY NOT CAUGHT  {line}")
     if damaged:
         print(f"{len(damaged)} mutants were never tested: the tree they were built in lacked a file. Run again with --resume")
 
@@ -1523,12 +1641,12 @@ def main(argv=None):
                     f"> Deterministic stratified sample of **{plan_info['effective']} / {plan_info['total']}** mutants "
                     f"(seed `{args.seed}`). Exhaustive mutation sweep runs asynchronously on `main`.\n\n"
                 )
-            for heading, lines in (("Missed", missed), ("Untested", damaged), ("Timeouts", timeouts)):
+            for heading, lines in (("Missed", missed), ("Untested", damaged), ("Timeouts", timeouts), ("Replays without a catch", unconfirmed)):
                 if lines:
                     written.write(f"### {heading}\n\n" + "".join(f"- `{line}`\n" for line in lines) + "\n")
 
     # A survivor fails the run: kill it with a test, or name it in a `// mutant-skip:` with why it is equivalent
-    sys.exit(1 if missed or damaged else 0)
+    sys.exit(1 if missed or damaged or unconfirmed else 0)
 
 
 if __name__ == "__main__":

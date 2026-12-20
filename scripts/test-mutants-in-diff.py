@@ -2,6 +2,7 @@
 import contextlib
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -652,7 +653,7 @@ class TwoStageSamplingAndPlanTests(unittest.TestCase):
 
     def test_assign_global_shard_balances_across_single_mutant_crates(self):
         per_crate = {"c0": ["m0"], "c1": ["m1"], "c2": ["m2"], "c3": ["m3"]}
-        shards = [mid.assign_global_shard(per_crate, f"{k}/4") for k in range(4)]
+        shards, _ = mid.balance(per_crate, 4)
         counts = [sum(len(v) for v in sh.values()) for sh in shards]
         self.assertEqual(counts, [1, 1, 1, 1])
         combined = sorted(m for sh in shards for v in sh.values() for m in v)
@@ -664,19 +665,19 @@ class TwoStageSamplingAndPlanTests(unittest.TestCase):
                     mid.parse_shard_spec(bad)
 
     def test_compute_plan_dynamic_sharding_and_sampling(self):
-        empty = mid.compute_plan({"a": []}, max_mutants=150, per_shard=20, max_shards=8)
+        empty, _, _ = mid.plan_mutants({"a": []}, max_mutants=150, per_shard=20, max_shards=8)
         self.assertEqual(empty["shard_count"], 0)
         self.assertEqual(empty["shards"], [])
         self.assertFalse(empty["sampled"])
 
-        small = mid.compute_plan({"a": [f"a:{i}" for i in range(35)]}, max_mutants=150, per_shard=20, max_shards=8)
+        small, _, _ = mid.plan_mutants({"a": [f"a:{i}" for i in range(35)]}, max_mutants=150, per_shard=20, max_shards=8)
         self.assertEqual(small["total"], 35)
         self.assertEqual(small["effective"], 35)
         self.assertFalse(small["sampled"])
         self.assertEqual(small["shard_count"], 2)
         self.assertEqual(small["shards"], [0, 1])
 
-        huge = mid.compute_plan(
+        huge, _, _ = mid.plan_mutants(
             {"a": [f"a:{i}" for i in range(600)], "b": [f"b:{i}" for i in range(400)]},
             max_mutants=150, per_shard=20, max_shards=8, seed="abc",
         )
@@ -686,6 +687,132 @@ class TwoStageSamplingAndPlanTests(unittest.TestCase):
         self.assertEqual(huge["shard_count"], 8)
         self.assertEqual(huge["shards"], list(range(8)))
         self.assertEqual(sum(huge["crates"].values()), 150)
+
+    def test_sample_ignores_test_line_movement_and_discovery_order(self):
+        def candidates(offset):
+            return [f"src/file.rs:{line + offset}:8: replace + with * in repeated" for line in range(1, 501)]
+
+        def plan(names, seed="pr-299"):
+            return mid.plan_mutants({"a": names}, 50, seed=seed)
+
+        def sites(shards, shift):
+            return [[mid.site_key(m)[1] - shift for m in sh["a"]] for sh in shards]
+
+        original, shards, _ = plan(candidates(0))
+        self.assertEqual(original, plan(list(reversed(candidates(0))))[0])
+        self.assertEqual(sites(shards, 0), sites(plan(candidates(90))[1], 90))
+        self.assertNotEqual(sites(shards, 0), sites(plan(candidates(0), "pr-300")[1], 0))
+        self.assertNotEqual(original["digest"], plan(candidates(90))[0]["digest"])
+        self.assertEqual(original, plan([m.replace("/", "\\") for m in candidates(0)])[0])
+
+    def test_replays_are_additive_in_scope_and_resolve_line_moves(self):
+        population = [f"src/a.rs:{i}:5: change in f{i}" for i in range(1, 301)]
+        crates = {"a": population}
+        sample = set(mid.stratified_sample(crates, 150)["a"])
+        overlap = next(iter(sample))
+        extra = next(m for m in population if m not in sample)
+        moved = extra.replace(".rs:", ".rs:9")
+        plan, shards, required = mid.plan_mutants(
+            crates, 150, regressions=[overlap, moved], history=[moved, "win.rs:1:1: other"],
+        )
+        self.assertEqual(required, {overlap, extra})
+        self.assertEqual(plan["effective"], 151)
+        self.assertEqual(plan["required"], 2)
+        self.assertEqual([m for shard in shards for m in shard["a"]], [m for m in population if m in sample | {extra}])
+        self.assertEqual(mid.plan_mutants(crates, 0, history=[extra])[0]["effective"], len(population))
+        self.assertEqual(mid.plan_mutants({}, history=[extra])[0]["shards"], [])
+
+    def test_ambiguous_replay_keeps_every_matching_site(self):
+        a, b, c = [f"x.rs:{pos}: + in f" for pos in ("10:3", "20:3", "30:8")]
+        crates = {"a": [a, b, c]}
+        self.assertEqual(mid.resolve_regressions(crates, [a]), {a})
+        self.assertEqual(mid.resolve_regressions(crates, ["x.rs:13:3: + in f"]), {a, b})
+        self.assertEqual(mid.resolve_regressions(crates, ["x.rs:13:1: + in f"]), {a, b, c})
+
+    def test_balancing_minimizes_the_largest_contiguous_cost(self):
+        from itertools import combinations
+        crates = {"elmdb-hardwood": ["a", "b", "c"], "elmdb-wire": ["d", "e", "f", "g"], "other": ["h"]}
+        work = [(crate, m) for crate, mutants in crates.items() for m in mutants]
+
+        def seconds(rows):
+            setup = sum(mid.COSTS.get(crate, (30, 30))[0] for crate in {c for c, m in rows})
+            return setup + sum(205 if m == "b" else mid.COSTS.get(c, (30, 30))[1] for c, m in rows)
+
+        for count in range(1, len(work) + 1):
+            shards, loads = mid.balance(crates, count, {"b"})
+            actual = [[(c, m) for c, items in sh.items() for m in items] for sh in shards]
+            self.assertEqual([row for rows in actual for row in rows], work)
+            self.assertEqual([seconds(rows) for rows in actual], loads)
+            self.assertTrue(all(loads))
+            costs = []
+            for cuts in combinations(range(1, len(work)), count - 1):
+                costs.append(max(seconds(work[a:b]) for a, b in zip((0, *cuts), (*cuts, len(work)))))
+            self.assertEqual(max(loads), min(costs))
+
+    def test_live_regressions_size_shards_by_seconds_and_preserve_coverage(self):
+        names = [f"f.rs:{i}:3: change {i}" for i in range(1, 31)]
+        crates = {"elmdb-query": names}
+        plan, shards, _ = mid.plan_mutants(crates, 150, history=names)
+        self.assertGreater(plan["shard_count"], 2)
+        self.assertEqual(plan["digest"], mid.plan_mutants(crates, 150, history=names, shard_count=len(shards))[0]["digest"])
+        self.assertEqual([m for sh in shards for m in sh["elmdb-query"]], names)
+
+    def test_checked_in_regressions_are_unique_cargo_mutants_names(self):
+        cases = Path(__file__).with_name("mutant-regressions.txt").read_text(encoding="utf-8").splitlines()
+        cases = [line for line in cases if line and not line.startswith("#")]
+        self.assertGreater(len(cases), 0)
+        self.assertEqual(len(set(cases)), len(cases))
+        for case in cases:
+            self.assertRegex(case, r"^crates/[^:]+\.rs:\d+:\d+: .+")
+
+    def test_worker_replays_need_an_actual_catch_and_only_final_misses_persist(self):
+        name = "crates/a/src/lib.rs:1:1: delete ! in f"
+        cases = [
+            (["caught"], 0, []),
+            (["missed", "caught"], 0, []),
+            (["missed", "missed"], 1, [name]),
+            (["timeout"], 1, []),
+            (["missed", "timeout"], 1, []),
+            (["unviable"], 1, []),
+            (["absent"], 1, []),
+            (["missed", "interrupted"], "cargo-mutants Stage 2 failed", [name]),
+        ]
+        for outcomes, status, history in cases:
+            with self.subTest(outcomes=outcomes), tempfile.TemporaryDirectory() as directory, contextlib.chdir(directory):
+                src = Path("crates/a/src/lib.rs")
+                src.parent.mkdir(parents=True)
+                src.write_text("fn f() -> bool { !false }\n")
+                Path("prior.json").write_text(json.dumps([name]))
+                Path("base.toml").write_text("")
+                metadata = {"packages": [{
+                    "name": "a", "manifest_path": str(Path.cwd() / "crates/a/Cargo.toml"),
+                    "features": {}, "targets": [{"kind": ["lib"]}, {"kind": ["test"]}],
+                }]}
+                calls = iter(outcomes)
+
+                def run(args, **kwargs):
+                    outcome = next(calls)
+                    folder = Path(args[args.index("-o") + 1]) / "mutants.out"
+                    folder.mkdir(parents=True)
+                    kind = "missed" if outcome == "interrupted" else outcome
+                    (folder / f"{kind}.txt").write_text(name + "\n")
+                    return subprocess.CompletedProcess(args, {"missed": 2, "timeout": 3, "interrupted": 1}.get(outcome, 0))
+
+                outputs = [json.dumps(metadata), b"change", str(src), "base.toml"]
+                with (
+                    mock.patch.dict(os.environ, {"CI": "1", "MUTANT_HISTORY_FILE": "prior.json"}, clear=True),
+                    mock.patch.object(mid, "_list_crate_mutants", return_value=[name]),
+                    mock.patch.object(subprocess, "check_output", side_effect=outputs),
+                    mock.patch.object(subprocess, "run", side_effect=run),
+                    contextlib.redirect_stdout(io.StringIO()),
+                    self.assertRaises(SystemExit) as stopped,
+                ):
+                    mid.main(["HEAD", "--max-mutants", "150"])
+                if isinstance(status, int):
+                    self.assertEqual(stopped.exception.code, status)
+                else:
+                    self.assertIn(status, str(stopped.exception.code))
+                self.assertEqual(json.loads(Path("target/mutants-in-diff/failures.json").read_text()), history)
 
     def test_write_examine_config_valid_toml(self):
         import tomllib

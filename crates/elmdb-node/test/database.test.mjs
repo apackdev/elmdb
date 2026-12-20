@@ -1172,3 +1172,88 @@ test('a constructor with a schema refuses before opening a sibling during a writ
     assert.equal(existsSync(join(tmp, 'unused')), false);
   });
 });
+
+test('worker jobs enforce the caller’s transaction and snapshot before dispatch', async t => {
+  const tmp = mkdtempSync(join(tmpdir(), 'elmdb-worker-scope-'));
+  const dir = join(tmp, 'db');
+  const db = Database.open(dir, { schema: baseSchema });
+  const peer = Database.open(dir);
+  const other = Database.open(join(tmp, 'other'));
+  t.after(() => {
+    db.close();
+    peer.close();
+    other.close();
+    rmSync(tmp, { recursive: true, force: true });
+  });
+  const spec = { source: { kind: 'allEntities' }, steps: [], terminal: { kind: 'ids' } };
+  const target = join(tmp, 'copy');
+  const refused = (handle, code) => {
+    for (const attempt of [
+      () => handle.queryAsync(spec),
+      () => handle.checkAsync(),
+      () => handle.backupAsync(target),
+      () => handle.rebuildAsync(),
+      () => handle.flushAsync(),
+      () => handle.syncAsync(),
+      () => handle.waitDurable(0),
+    ]) assert.throws(attempt, { code });
+  };
+
+  let independent;
+  const rollback = new Error('rollback');
+  assert.throws(() => db.transact(() => {
+    refused(db, 'INVALID_ARGUMENT');
+    refused(peer, 'INVALID_ARGUMENT');
+    independent = other.queryAsync(spec);
+    db.nextCounter('pending');
+    refused(db, 'INVALID_ARGUMENT');
+    refused(peer, 'INVALID_ARGUMENT');
+    throw rollback;
+  }), error => error === rollback);
+  assert.deepEqual((await independent).ids, []);
+  assert.equal(db.getCounter('pending'), 0);
+  db.read(() => refused(db, 'READ_ONLY'));
+  const hook = db.registerBeforeCommit(['Note'], () => {
+    refused(db, 'INVALID_ARGUMENT');
+    refused(peer, 'INVALID_ARGUMENT');
+  });
+  db.executeWireBatch(buildWireBatch(b => b.create('Note', { title: 'committed' }, 'n')));
+  db.unregisterBeforeCommit(hook);
+  assert.deepEqual((await db.queryAsync(spec)).ids, ['n']);
+  assert.equal((await db.waitDurable(0)).state, 'durable');
+  assert.equal(existsSync(target), false);
+});
+
+test('async callbacks are declined before invocation and rejected results are observed', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'elmdb-sync-callback-'));
+  const db = await Database.openAsync(dir, { schema: baseSchema });
+  t.after(() => {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  let invoked = 0;
+  const asyncCallback = async () => {
+    invoked++;
+    await Promise.resolve();
+    db.nextCounter('late');
+  };
+  const forbidden = { code: 'ASYNC_CALLBACK_FORBIDDEN' };
+  for (const invoke of [
+    fn => db.read(fn),
+    fn => db.transact(fn),
+    fn => db.transactWithReceipt(fn),
+    fn => db.readTrackedWatch(1, fn),
+  ]) {
+    assert.throws(() => invoke(asyncCallback), forbidden);
+    assert.throws(() => invoke(() => Promise.reject(new Error('late rejection'))), forbidden);
+  }
+  for (const fn of [asyncCallback, () => Promise.reject('aborted')]) {
+    const hook = db.registerBeforeCommit(['Note'], fn);
+    assert.throws(() => db.executeWireBatch(buildWireBatch(b => b.create('Note', { title: 'aborted' }, 'n'))), forbidden);
+    db.unregisterBeforeCommit(hook);
+  }
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(invoked, 0);
+  assert.equal(db.getCounter('late'), 0);
+  assert.equal(db.get('n'), null);
+});

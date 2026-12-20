@@ -81,8 +81,24 @@ impl Database {
         Ok(())
     }
 
+    /// Check scope on the calling thread, before dispatching work to another thread.
+    /// A query on an unrelated database remains independent of this transaction.
+    #[doc(hidden)]
+    pub fn check_async_query(&self) -> Result<()> {
+        self.forbid_active_scope("queryAsync")?;
+        self.forbid_same_path_other_handle_read("queryAsync")
+    }
+
+    /// Maintenance jobs obey their synchronous admission rules on the originating thread.
+    #[doc(hidden)]
     #[inline]
-    pub(super) fn forbid_inside_txn(&self, op_name: &str) -> Result<()> {
+    pub fn forbid_inside_txn(&self, op_name: &str) -> Result<()> {
+        self.forbid_active_scope(op_name)?;
+        self.forbid_cross_db_write(op_name)
+    }
+
+    #[inline]
+    fn forbid_active_scope(&self, op_name: &str) -> Result<()> {
         self.forbid_inside_read_scope(op_name)?;
         if self.has_active_txn() {
             return Err(ElmdbError::new(
@@ -90,7 +106,7 @@ impl Database {
                 format!("'{op_name}' cannot be called inside an active transact() or beforeCommit hook"),
             ));
         }
-        self.forbid_cross_db_write(op_name)
+        Ok(())
     }
 
     pub(super) fn with_active_ctx<R>(

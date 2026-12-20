@@ -131,6 +131,24 @@ export function createBatchWriter(): BatchWriter {
   return new WireBatchWriterImpl();
 }
 
+/** A synchronous operation cannot consume a Promise returned from its callback. */
+export type SyncCallback<T> = () => T & (T extends Promise<unknown> ? never : unknown);
+
+// Browser-compatible. Checking before invocation stops declared async functions,
+// including bound callbacks, from scheduling writes beyond the unit's lifetime.
+const asyncFunctionPrototype = Object.getPrototypeOf(async () => undefined) as object;
+
+export function observeRejection(value: unknown, onError: (error: unknown) => void): void {
+  if (value === null || typeof value !== 'object') return;
+  try {
+    // Use the intrinsic on genuine Promises, without calling arbitrary thenables
+    // or reading a user-provided .then getter a second time.
+    Promise.prototype.then.call(value, undefined, onError);
+  } catch {
+    // Other returned objects have no native Promise rejection to observe.
+  }
+}
+
 /** Internal helper detecting Promise/thenable return values from synchronous-only callbacks. */
 export function isThenable(value: unknown): boolean {
   if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return false;
@@ -146,7 +164,11 @@ export function runSyncCallback<TArg, TResult>(
   fn: (arg: TArg) => TResult,
   arg: TArg,
   asyncErrorMessage: string,
+  original: Function = fn,
 ): TResult {
+  if (Object.prototype.isPrototypeOf.call(asyncFunctionPrototype, original)) {
+    throw new EarsError('ASYNC_CALLBACK_FORBIDDEN', asyncErrorMessage);
+  }
   const returned = fn(arg);
   let thenable: boolean;
   try {
@@ -155,6 +177,7 @@ export function runSyncCallback<TArg, TResult>(
     throw toEarsError(error, 'INVALID_ARGUMENT');
   }
   if (thenable) {
+    observeRejection(returned, () => undefined);
     throw new EarsError('ASYNC_CALLBACK_FORBIDDEN', asyncErrorMessage);
   }
   return returned;

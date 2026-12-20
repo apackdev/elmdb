@@ -99,7 +99,7 @@ impl Database {
 
     #[inline]
     pub(super) fn enter_op(&self) -> Result<OpGuard<'_>> {
-        self.lifecycle.enter_op()
+        self.lifecycle.enter_scoped_op(|| self.has_active_txn() || self.has_active_read_scope())
     }
 
     #[inline]

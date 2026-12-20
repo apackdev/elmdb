@@ -170,10 +170,16 @@ pub enum GraphAnalyzeSpec {
 /// Ordering criterion for `OrderSlice` (Operator #7).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OrderSpec {
+    /// Preserve the upstream order, including repeated IDs and graph path positions.
+    Input,
     EntityKey(OrderDir),
     ExternalId(OrderDir),
     Score(OrderDir),
-    Field { field: FieldId, dir: OrderDir, locale: Option<String> },
+    Field {
+        field: FieldId,
+        dir: OrderDir,
+        locale: Option<String>,
+    },
 }
 
 /// Pagination cursor for `OrderSlice`: keyset cursor or 0-based positional offset.

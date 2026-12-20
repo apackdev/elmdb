@@ -1,6 +1,7 @@
 /// <reference lib="esnext.disposable" />
 import type { QueryAnswer, QuerySpec, WatchPolicyOptions } from 'elmdb';
 import type { EarsDatabase } from './database.ts';
+import { observeRejection } from './batch.ts';
 import { EarsError, isFatalHandleError, toEarsError, type EarsErrorCode } from './errors.ts';
 import type { EarsOperationObserver } from './observer.ts';
 import { TimerSlot } from './timer.ts';
@@ -509,7 +510,12 @@ export class WatchPump implements WatchController {
       const entry: WatchEntry = {
         id: reg.watchId,
         spec,
-        deliver,
+        deliver: (answer, watch) => {
+          const delivered: unknown = deliver(answer, watch);
+          if (delivered !== undefined) {
+            observeRejection(delivered, error => this.#reportError(entry, toEarsError(error), true));
+          }
+        },
         onError,
         active: true,
         lastCostMs: 1,
@@ -525,7 +531,7 @@ export class WatchPump implements WatchController {
         this.#ensureWakeSubscribed();
       }
 
-      const initial = immediate ? deliver : onSuppressImmediate;
+      const initial = immediate ? entry.deliver : onSuppressImmediate;
       if (entry.active && initial !== undefined) {
         try {
           initial(reg.answer, entry);

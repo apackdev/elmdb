@@ -587,10 +587,12 @@ impl Database {
     }
 
     /// Streams all primary entities and outgoing relations from a single pinned MVCC read snapshot
-    /// with O(out_degree) working memory per entity.
+    /// with O(out_degree) working memory per entity. As with [`Self::read_scoped`],
+    /// callbacks cannot mutate, replace or close this database.
     pub fn visit_primary(&self, mut on_record: impl FnMut(PrimaryRecord) -> Result<()>) -> Result<()> {
         let eng = self.enter_op()?;
         self.forbid_inside_txn("visit_primary")?;
+        let _read_scope = ReadScopeGuard::enter(self.id);
         eng.with_read_pinned_kept(|ro, schema| {
             let dbs = eng.dbs();
             let mut cur = ro.cursor(dbs.entities)?;

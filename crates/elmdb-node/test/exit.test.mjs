@@ -14,6 +14,12 @@ const binding = fileURLToPath(new URL('../index.js', import.meta.url));
 const clientPath = fileURLToPath(new URL('../client.js', import.meta.url));
 const { Database } = createRequire(import.meta.url)('../index.js');
 
+// A blocked synchronous child prevents the test's own event loop from handling a timeout.
+// Fail that case even if the child is stuck in native shutdown.
+function runChild(args, timeout = 30_000) {
+  return execFileSync(process.execPath, args, { encoding: 'utf8', timeout, killSignal: 'SIGKILL' });
+}
+
 test('an open hardwood database creates no LMDB lock.mdb and reopens cleanly after close', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'elmdb-sem-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -55,7 +61,7 @@ for (const [ends, child] of Object.entries(endings)) {
   test(`a database left open where Node ${ends} closes cleanly and reopens without stale locks`, (t) => {
     const dir = mkdtempSync(join(tmpdir(), 'elmdb-exit-'));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
-    execFileSync(process.execPath, ['-e', child(dir)]);
+    runChild(['-e', child(dir)]);
     assert.equal(existsSync(join(dir, 'lock.mdb')), false);
     const db = Database.open(dir);
     try {
@@ -78,7 +84,7 @@ test('a process that exits with a grouped write persists it cleanly on exit', (t
     'process.stdout.write(String(db.stats().commitSeq));',
     'process.exit(0);',
   ].join('\n');
-  const seq = Number(execFileSync(process.execPath, ['-e', child], { encoding: 'utf8', timeout: 30_000 }));
+  const seq = Number(runChild(['-e', child]));
   const db = Database.open(dir);
   const reopened = db.stats().commitSeq;
   const row = db.get('Note-1');
@@ -101,7 +107,7 @@ test('a database opened via openAsync registers for exit cleanup and flushes gro
     `  process.exit(0);`,
     `})();`,
   ].join('\n');
-  const seq = Number(execFileSync(process.execPath, ['-e', child], { encoding: 'utf8', timeout: 30_000 }));
+  const seq = Number(runChild(['-e', child]));
   assert.equal(existsSync(join(dir, 'lock.mdb')), false);
   const db = Database.open(dir);
   try {
@@ -141,7 +147,7 @@ test('handles that ran async jobs are collected by V8 once dropped', (t) => {
       '  })();',
       '});',
     ].join('\n');
-    said[what] = execFileSync(process.execPath, ['--expose-gc', '-e', child], { encoding: 'utf8', timeout: 60_000 });
+    said[what] = runChild(['--expose-gc', '-e', child], 60_000);
   }
   assert.deepEqual(said, { query: 'collected', flush: 'collected', check: 'collected', rebuild: 'collected', backup: 'collected' });
 });

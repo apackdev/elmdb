@@ -1111,6 +1111,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn l2_norm_preserves_magnitude_across_scales() {
+        // Powers of two keep the 3-4-5 triangle exact even when squaring in f32 would overflow or underflow.
+        for scale in [2.0f32.powi(-100), 1.0, 2.0f32.powi(100)] {
+            assert_eq!(l2_norm(&[-3.0 * scale, 4.0 * scale]), 5.0 * f64::from(scale));
+        }
+    }
+
+    #[test]
+    fn sq8_rejects_dimension_mismatch_and_nonfinite_minimum_independently() {
+        let mut bytes = Vec::new();
+        QuantVec::from_f32(&[-1.0, 1.0], Quantization::Sq8).encode(&mut bytes);
+        let mut pos = 0;
+        assert_eq!(QuantVecRef::decode(&bytes, &mut pos, 3).unwrap_err().code, ErrorCode::Corrupted);
+
+        bytes[1..5].copy_from_slice(&f32::NAN.to_le_bytes());
+        let mut pos = 0;
+        assert_eq!(QuantVecRef::decode(&bytes, &mut pos, 2).unwrap_err().code, ErrorCode::Corrupted);
+    }
+
+    #[test]
     fn empty_vectors_end_exactly_at_the_header_boundary() {
         for (mode, header_len) in
             [(Quantization::Sq4, 13), (Quantization::Sq8, 13), (Quantization::F16, 5), (Quantization::F32, 5)]

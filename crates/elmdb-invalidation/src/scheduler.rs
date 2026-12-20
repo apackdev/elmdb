@@ -611,9 +611,12 @@ mod stack4_scheduler_tests {
 
         // Outlier recovery strictly via `tick` and `next_due` (P0 #2 regression):
         let mut sched = WatchScheduler::new(8);
+        assert_eq!(sched.turn_slice_ms(), 8);
+        assert_eq!(sched.active_count(), 0);
         let wid = WatchId(1);
         let pol = WatchPolicy { mode: WatchMode::Imperative, min_gap_ms: 25, adaptive_multiplier: 1 };
         sched.register(wid, pol, u64::MAX, 1, true, None);
+        assert_eq!(sched.active_count(), 1);
         let real_now = 1_700_000_000_000u64;
         sched.mark_dirty(&[wid], real_now);
         assert_eq!(sched.tick(real_now).due_ids, Vec::<WatchId>::new());

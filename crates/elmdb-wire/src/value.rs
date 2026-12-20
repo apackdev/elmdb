@@ -1187,6 +1187,27 @@ mod tests {
     }
 
     #[test]
+    fn numeric_accessors_preserve_integer_and_float_domains() {
+        use CanonicalValue::{Float, Int};
+        assert_eq!(Int(-7).as_i64(), Some(-7));
+        assert_eq!(Int(-7).as_f64(), Some(-7.0));
+        assert_eq!(Float(1.5).as_i64(), None);
+        assert_eq!(Float(1.5).as_f64(), Some(1.5));
+    }
+
+    #[test]
+    fn nested_values_distinguish_internal_references_from_reserved_keys() {
+        use CanonicalValue::{Array, EntityRef, Null, Object};
+        let refs = Array(vec![Object(vec![("owner".into(), EntityRef(7))])]);
+        assert!(refs.contains_internal_ref());
+        assert!(!refs.contains_proto_key());
+        let reserved = Array(vec![Object(vec![("__proto__".into(), Null)])]);
+        assert!(reserved.contains_proto_key());
+        assert!(!reserved.contains_internal_ref());
+        assert_eq!(reserved.validate_canonical().unwrap_err().code, ErrorCode::ValidationFailed);
+    }
+
+    #[test]
     fn stage_e_ecma_timestamp_bounds_and_proto_object_rejection() {
         // 1. CanonicalValue::object rejects "__proto__"
         assert_eq!(

@@ -444,6 +444,18 @@ mod tests {
     }
 
     #[test]
+    fn batch_distinguishes_missing_operations_from_an_excessive_count() {
+        let mut frame = encode_batch(CommitReturnFlags::NONE, &[]);
+        let len = frame.len() as u32;
+        for (count, reason) in [(len, "EOF"), (len + 1, "op count")] {
+            frame[5..9].copy_from_slice(&count.to_le_bytes());
+            let err = decode_batch(&frame).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidWireFrame);
+            assert!(err.message.contains(reason), "{err}");
+        }
+    }
+
+    #[test]
     fn golden_bytes_ewb2_frame() {
         let ops = vec![WireOp::Create {
             type_name: "T".into(),

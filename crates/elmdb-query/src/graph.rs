@@ -23,6 +23,8 @@ use crate::ir::EdgeDir;
 
 #[inline]
 fn check_cancel(cancel: Option<&AtomicBool>) -> Result<()> {
+    #[cfg(test)]
+    phase2_graph_tests::CANCEL_POLLS.set(phase2_graph_tests::CANCEL_POLLS.get() + 1);
     if let Some(flag) = cancel
         && flag.load(AtomicOrd::Relaxed)
     {
@@ -1921,6 +1923,22 @@ pub(crate) fn adamic_adar_similar_with_sink<R: KvRead, S: GraphReadSink>(
 mod phase2_graph_tests {
     use super::*;
 
+    std::thread_local! {
+        pub(super) static CANCEL_POLLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn weak_components_polls_for_cancellation_in_both_passes() {
+        let cancel = AtomicBool::new(false);
+        for (nodes, expected) in [(1024, 3), (1025, 5)] {
+            // One check on entry plus one per block of 1024 nodes in each pass.
+            let graph = tiny_graph(nodes);
+            CANCEL_POLLS.set(0);
+            weak_components_cancellable(&graph, Some(&cancel)).unwrap();
+            assert_eq!(CANCEL_POLLS.get(), expected);
+        }
+    }
+
     fn tiny_graph(n: usize) -> Arc<CsrGraph> {
         let keys: Vec<EntityKey> = (1..=n as u64).map(EntityKey).collect();
         let offsets: Vec<u32> = (0..=n as u32).collect();
@@ -1953,6 +1971,18 @@ mod phase2_graph_tests {
 
         let cancel = AtomicBool::new(true);
         assert_eq!(weak_components_cancellable(&g, Some(&cancel)).unwrap_err().code, ErrorCode::Cancelled);
+    }
+
+    #[test]
+    fn scc_separates_a_cycle_from_its_one_way_predecessor() {
+        // 1 → 2 ⇄ 3
+        let graph = CsrGraph {
+            keys: vec![EntityKey(1), EntityKey(2), EntityKey(3)],
+            offsets: vec![0, 1, 2, 3],
+            targets: vec![1, 2, 1],
+            weights: None,
+        };
+        assert_eq!(scc(&graph), vec![vec![EntityKey(2), EntityKey(3)], vec![EntityKey(1)]]);
     }
 
     #[test]

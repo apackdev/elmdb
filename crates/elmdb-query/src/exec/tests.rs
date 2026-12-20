@@ -209,6 +209,8 @@ fn canonical_group_key_and_hash_unify_nested_numeric_variants() {
     let arr_int = CanonicalValue::Array(vec![CanonicalValue::Int(5), CanonicalValue::Int(0)]);
     let arr_flt = CanonicalValue::Array(vec![CanonicalValue::Float(5.0), CanonicalValue::Float(-0.0)]);
     assert_eq!(canonical_group_key(&arr_int), canonical_group_key(&arr_flt));
+    let reversed = CanonicalValue::Array(vec![CanonicalValue::Int(0), CanonicalValue::Int(5)]);
+    assert_ne!(canonical_group_key(&arr_int), canonical_group_key(&reversed));
     assert_eq!(hash_canonical_value(&arr_int), hash_canonical_value(&arr_flt));
 
     let obj_int = CanonicalValue::object(vec![("n".into(), CanonicalValue::Int(42))]).unwrap();
@@ -1258,21 +1260,29 @@ fn order_plan_aux_spillover_fallback_topk_cache_split_and_nested_order() {
 
     // 5. `OrderSpec::Score(Asc)` over `LogicalNode::Score` must NOT select `OrderPlan::ScoreLimit`!
     let (ro2, sc2) = eng.begin_read_pinned().unwrap();
-    let score_asc_plan = LogicalPlan::new(LogicalNode::Terminal {
-        input: Box::new(LogicalNode::OrderSlice {
-            input: Box::new(LogicalNode::Score {
-                input: Box::new(src()),
-                spec: ScoreSpec::RecencyDecay { field: fu, half_life_ms: 1_000.0, now_ms: 100 },
+    let score_page = |after, limit| {
+        LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(LogicalNode::Score {
+                    input: Box::new(src()),
+                    spec: ScoreSpec::RecencyDecay { field: fu, half_life_ms: 1_000.0, now_ms: 100 },
+                }),
+                order: OrderSpec::Score(OrderDir::Asc),
+                after,
+                limit,
             }),
-            order: OrderSpec::Score(OrderDir::Asc),
-            after: None,
-            limit: Some(2),
-        }),
-        terminal: TerminalSpec::Ids,
-    });
+            terminal: TerminalSpec::Ids,
+        })
+    };
+    let score_asc_plan = score_page(None, Some(2));
     let (strat_asc, _) =
         optimize_plan(&ro2, &eng.dbs(), &sc2, &CollatorCache::default(), &score_asc_plan, None).unwrap();
     assert_eq!(strat_asc.order_plan, Some(OrderPlan::TopKHeap));
+
+    // Continue from a bounded heap page with an unbounded sort. The newest item scores highest.
+    let page = qe.execute(&eng, &score_asc_plan, ExecBudgets::default()).unwrap();
+    let tail = score_page(page.next_cursor, None);
+    assert_eq!(qe.execute(&eng, &tail, ExecBudgets::default()).unwrap().result, QueryResult::Ids(vec![k1]));
 }
 
 #[test]

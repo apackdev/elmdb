@@ -936,6 +936,33 @@ fn a_cursor_past_the_first_page_pins_history_until_replacement() {
 }
 
 #[test]
+fn a_lazy_writer_without_reads_checks_for_replacement_at_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = HardwoodKvStore::open(dir.path(), false).unwrap();
+    let peer = HardwoodKvStore::open(dir.path(), false).unwrap();
+
+    // With no tracked reads, the writer can upgrade without a key conflict.
+    // It still has to reject the old handle, even on a fresh snapshot.
+    let before = store.begin_lazy_write().unwrap();
+    let reset = peer.reset().unwrap();
+    let reject = |mut tx: HardwoodActorWriteTxn| {
+        assert!(matches!(
+            tx.ensure_write_upgraded_hw(),
+            Err(HardwoodError::DataReplaced { known_epoch: 0, current_epoch }) if current_epoch == reset.replacement_epoch
+        ));
+        assert!(matches!(tx.commit(), Err(StorageError::DataReplaced(_))));
+        assert_eq!(peer.committed().unwrap(), reset.seq);
+    };
+    reject(before);
+    reject(store.begin_lazy_write().unwrap());
+
+    assert!(store.adopt_replacement(reset.replacement_epoch).unwrap());
+    let mut current = store.begin_lazy_write().unwrap();
+    current.ensure_write_upgraded().unwrap();
+    current.abort();
+}
+
+#[test]
 fn lazy_catalog_entries_and_counts_agree_before_and_after_publication() {
     let dir = tempfile::tempdir().unwrap();
     let store = HardwoodKvStore::open(dir.path(), false).unwrap();

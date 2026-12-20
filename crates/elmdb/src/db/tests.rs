@@ -705,7 +705,7 @@ fn read_only_open_propagates_to_lmdb_store_and_backup_cleans_stray_dirs() {
     fs::create_dir(&keep_other).unwrap();
 
     let active_lock = crate::fs_publish::BackupRunLock::acquire(bak_parent.path(), 888_888, 7).unwrap();
-    let active_tmp = bak_parent.path().join(".elmdb-backup-tmp-888888-7");
+    let active_tmp = bak_parent.path().join(format!(".elmdb-backup-tmp-{}", active_lock.run_key()));
     fs::create_dir(&active_tmp).unwrap();
 
     let bak_target = bak_parent.path().join("live-bak");

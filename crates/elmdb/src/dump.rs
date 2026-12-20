@@ -673,8 +673,12 @@ mod stage1c2b_dump_tests {
         for pair in ["[]", "{}"] {
             check_dump_depth(pair.repeat(limit + 1).as_bytes()).unwrap();
         }
-        let quoted = serde_json::to_vec(&"a\\\"[{".repeat(limit)).unwrap();
-        check_dump_depth(&quoted).unwrap();
+        // Ignore delimiters inside an escaped string, then resume counting
+        // at the next value in the same array.
+        let quoted = serde_json::to_string(&"a\\\"[{".repeat(limit)).unwrap();
+        let siblings = |n| format!("[{quoted},{}0{}]", "[".repeat(n), "]".repeat(n));
+        check_dump_depth(siblings(limit - 1).as_bytes()).unwrap();
+        assert!(check_dump_depth(siblings(limit).as_bytes()).is_err());
     }
 
     #[test]

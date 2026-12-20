@@ -494,46 +494,48 @@ fn clear_leaves_locale_order_ready_before_the_next_insert() {
 
 #[test]
 fn reset_drains_callbacks_without_blocking_their_nested_calls() {
-    use std::sync::mpsc;
+    use elmdb_storage::locks::sync::AtomicBool;
     use std::thread;
     use std::time::{Duration, Instant};
 
-    let timeout = Duration::from_secs(5);
+    fn wait_until(ready: impl Fn() -> bool, failure: &str) {
+        let start = Instant::now();
+        while !ready() {
+            assert!(start.elapsed() < Duration::from_secs(5), "{failure}");
+            thread::yield_now();
+        }
+    }
+
     for read_only in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(open(dir.path(), &["Doc"]));
         db.next_counter("k").unwrap();
-        let (entered, active) = mpsc::channel();
-        let (finished, done) = mpsc::channel();
+        let active = Arc::new(AtomicBool::new(false));
+        let entered = Arc::clone(&active);
         let callback = Arc::clone(&db);
         let operation = thread::spawn(move || {
             let run = || {
                 assert_eq!(callback.get_counter("k")?, 1);
-                entered.send(()).unwrap();
+                entered.store(true, Ordering::Release);
                 // The outer guard guarantees that replacement cannot finish yet.
-                let start = Instant::now();
-                while !callback.lifecycle.replacement_pending() {
-                    assert!(start.elapsed() < timeout);
-                    thread::yield_now();
-                }
+                wait_until(|| callback.lifecycle.replacement_pending(), "reset never started");
                 assert_eq!(callback.get_counter("k")?, 1);
                 if !read_only {
                     assert_eq!(callback.next_counter("k")?, 2);
                 }
                 Ok(())
             };
-            let result = if read_only {
+            if read_only {
                 callback.read_scoped(|_| run())
             } else {
                 callback.transact_scoped(TransactOptions::default(), run)
-            };
-            finished.send(result).unwrap();
+            }
         });
-        active.recv_timeout(timeout).unwrap();
+        wait_until(|| active.load(Ordering::Acquire), "callback never entered");
         let reset = Arc::clone(&db);
         let replacement = thread::spawn(move || reset.reset());
-        done.recv_timeout(timeout).expect("nested call blocked by reset").unwrap();
-        operation.join().unwrap();
+        wait_until(|| operation.is_finished(), "nested call blocked by reset");
+        operation.join().unwrap().unwrap();
         replacement.join().unwrap().unwrap();
         assert_eq!(db.get_counter("k").unwrap(), 0);
     }

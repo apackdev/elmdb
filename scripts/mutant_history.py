@@ -30,7 +30,6 @@ def read_archive(data):
 
 def history(repo, event):
     number = event["number"]
-    head = event["pull_request"]["head"]
     name = f"mutant-replay-{number}"
     root = f"repos/{repo}/actions"
     pages = json.loads(subprocess.check_output([
@@ -41,7 +40,18 @@ def history(repo, event):
         raise ValueError(f"Incomplete artifact listing for {name}")
     if not artifacts:
         return []
-    artifact = max(artifacts, key=lambda a: a["id"])
+    # Artifact IDs do not follow publication order. GitHub reports UTC creation times to the second.
+    latest = max(artifact["created_at"] for artifact in artifacts)
+    names = set()
+    for artifact in artifacts:
+        if artifact["created_at"] == latest:
+            names.update(snapshot(root, event, name, artifact))
+    return sorted(names)
+
+
+def snapshot(root, event, name, artifact):
+    number = event["number"]
+    head = event["pull_request"]["head"]
     if artifact["name"] != name or artifact["expired"] or artifact["size_in_bytes"] > MAX_BYTES:
         raise ValueError(f"Unexpected, expired or oversized artifact for {name}")
 

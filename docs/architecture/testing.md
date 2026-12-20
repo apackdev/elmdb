@@ -173,7 +173,8 @@ workspace target directory.
   and the PR’s earlier final misses or damaged builds to the sample, counting overlaps once. A replay must be
   caught. A timeout, unviable build or missing outcome cannot clear it. Other timeouts are reported separately.
   Stage 1 misses that downstream suites catch stay out of history. The plan reads the latest `mutant-replay-<number>`
-  Actions artifact. Each completed run carries the list forward, including failures and cases since caught.
+  Actions artifact by creation time, combining ties. Each completed run carries the list forward, including
+  failures and cases since caught.
   Failed lookups and invalid archives fail the plan. A cancelled job can preserve only results already uploaded.
   For permanent coverage, copy the final cargo-mutants name and run reference into the regression list.
   The PR artifact lasts only as long as Actions retains it.

@@ -24,6 +24,7 @@ RUN = {
     "head_repository": {"id": 20}, "head_branch": "feat/elmdb-v3", "head_sha": "old", "pull_requests": [],
 }
 ARTIFACT = {
+    "created_at": "2026-12-20T19:56:11Z",
     "id": 99, "name": "mutant-replay-299", "expired": False, "size_in_bytes": 200, "workflow_run": {"id": 42},
 }
 FIRST = "crates/elmdb-hardwood/src/store.rs:895:9: replace check -> Result<(), Error> with Ok(())"
@@ -45,7 +46,8 @@ def archive(files):
 class HistoryTests(unittest.TestCase):
     @patch("subprocess.check_output")
     def test_latest_snapshot_survives_a_new_commit_and_merges_every_worker(self, gh):
-        older = dict(ARTIFACT, id=78, expired=True, workflow_run={"id": 41})
+        # On #391, the older snapshot had the larger ID.
+        older = dict(ARTIFACT, id=105, created_at="2026-12-20T19:49:10Z", expired=True, workflow_run={"id": 41})
         pages = [{"total_count": 2, "artifacts": [a]} for a in (older, ARTIFACT)]
         gh.side_effect = [
             json.dumps(pages).encode(), json.dumps(RUN).encode(),
@@ -64,6 +66,16 @@ class HistoryTests(unittest.TestCase):
         ])
 
     @patch("subprocess.check_output")
+    def test_snapshots_created_in_the_same_second_keep_both_sets_of_cases(self, gh):
+        tied = dict(ARTIFACT, id=98, workflow_run={"id": 43})
+        gh.side_effect = [
+            listing(ARTIFACT, tied),
+            json.dumps(RUN), archive({"previous.json": [FIRST]}),
+            json.dumps(dict(RUN, id=43)), archive({"another.json": [SECOND]}),
+        ]
+        self.assertEqual(history.history(REPO, EVENT), [FIRST, SECOND])
+
+    @patch("subprocess.check_output")
     def test_first_run_and_clean_snapshot(self, gh):
         gh.side_effect = [
             listing(), listing(ARTIFACT), json.dumps(dict(RUN, pull_requests=[{"number": 299}])),
@@ -75,7 +87,7 @@ class HistoryTests(unittest.TestCase):
     @patch("subprocess.check_output")
     def test_missing_history_is_distinct_from_failed_lookup(self, gh):
         for response in (b"[]", b'[{"total_count":1,"artifacts":[]}]',
-                         listing(dict(ARTIFACT, id=98), dict(ARTIFACT, expired=True)),
+                         listing(dict(ARTIFACT, id=98, created_at="2026-12-19T00:00:00Z"), dict(ARTIFACT, expired=True)),
                          listing(dict(ARTIFACT, name="mutant-replay-300")),
                          listing(dict(ARTIFACT, size_in_bytes=history.MAX_BYTES + 1))):
             with self.subTest(response=response), self.assertRaises(ValueError):

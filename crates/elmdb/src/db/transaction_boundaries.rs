@@ -459,3 +459,98 @@ fn rewrite_ids_reports_resolved_references_and_both_edge_directions_once() {
     db.rename_type("Person", "Member", false).unwrap();
     assert!(db.changed_since(&["Post"], &delta.next, 8).unwrap().ids.is_empty());
 }
+
+#[test]
+fn clear_leaves_locale_order_ready_before_the_next_insert() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    let schema: Schema = serde_json::from_value(json!({
+        "types":{"Doc":{
+            "fields":{"title":{"type":"string"}},
+            "indexes":{"by_title":{"kind":"order","field":"title","locale":"en"}}
+        }},
+        "relations":{}
+    }))
+    .unwrap();
+    db.set_schema(&schema).unwrap();
+    let create = || {
+        db.execute_batch(&[WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some("d".into()),
+            fields: vec![("title".into(), crate::CanonicalValue::String("apple".into()))],
+        }])
+        .unwrap()
+    };
+    create();
+    db.clear().unwrap();
+    assert_eq!(db.index_status().unwrap()[0].state, "ready");
+    assert!(db.check(None).unwrap().is_clean());
+    create();
+    assert!(db.check(None).unwrap().is_clean());
+}
+
+#[test]
+fn reset_drains_callbacks_without_blocking_their_nested_calls() {
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let timeout = Duration::from_secs(5);
+    for read_only in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(open(dir.path(), &["Doc"]));
+        db.next_counter("k").unwrap();
+        let (entered, active) = mpsc::channel();
+        let (finished, done) = mpsc::channel();
+        let callback = Arc::clone(&db);
+        let operation = thread::spawn(move || {
+            let run = || {
+                assert_eq!(callback.get_counter("k")?, 1);
+                entered.send(()).unwrap();
+                // The outer guard guarantees that replacement cannot finish yet.
+                let start = Instant::now();
+                while !callback.lifecycle.replacement_pending() {
+                    assert!(start.elapsed() < timeout);
+                    thread::yield_now();
+                }
+                assert_eq!(callback.get_counter("k")?, 1);
+                if !read_only {
+                    assert_eq!(callback.next_counter("k")?, 2);
+                }
+                Ok(())
+            };
+            let result = if read_only {
+                callback.read_scoped(|_| run())
+            } else {
+                callback.transact_scoped(TransactOptions::default(), run)
+            };
+            finished.send(result).unwrap();
+        });
+        active.recv_timeout(timeout).unwrap();
+        let reset = Arc::clone(&db);
+        let replacement = thread::spawn(move || reset.reset());
+        done.recv_timeout(timeout).expect("nested call blocked by reset").unwrap();
+        operation.join().unwrap();
+        replacement.join().unwrap().unwrap();
+        assert_eq!(db.get_counter("k").unwrap(), 0);
+    }
+}
+
+#[test]
+fn primary_visitors_reject_close_and_writes_without_retiring_the_handle() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path(), &["Doc"]);
+    insert(&db, "Doc", "d");
+    let mut visited = false;
+    db.visit_primary(|_| {
+        visited = true;
+        assert_eq!(db.close_within(Some(std::time::Duration::ZERO)).unwrap_err().code, ErrorCode::ReadOnly);
+        assert_eq!(db.next_counter("k").unwrap_err().code, ErrorCode::ReadOnly);
+        assert_eq!(db.clear().unwrap_err().code, ErrorCode::ReadOnly);
+        Ok(())
+    })
+    .unwrap();
+    assert!(visited);
+    assert_eq!(db.next_counter("k").unwrap(), 1);
+    db.close().unwrap();
+}

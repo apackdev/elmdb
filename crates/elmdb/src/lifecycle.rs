@@ -21,6 +21,7 @@ struct CloseSync {
 pub(crate) struct DbLifecycle<T> {
     pub(crate) handle: RwLock<Option<Arc<T>>>,
     pub(crate) closed: AtomicBool,
+    replace_mu: Mutex<()>,
     replacing: AtomicBool,
     active_ops: AtomicUsize,
     drain_mu: Mutex<()>,
@@ -71,6 +72,7 @@ impl<T> DbLifecycle<T> {
         Self {
             handle: RwLock::new(Some(Arc::new(handle))),
             closed: AtomicBool::new(false),
+            replace_mu: Mutex::new(()),
             replacing: AtomicBool::new(false),
             active_ops: AtomicUsize::new(0),
             drain_mu: Mutex::new(()),
@@ -80,15 +82,34 @@ impl<T> DbLifecycle<T> {
         }
     }
 
-    #[inline]
+    #[cfg(test)]
     pub(crate) fn enter_op(&self) -> Result<LifecycleGuard<'_, T>> {
+        self.enter_scoped_op(|| false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replacement_pending(&self) -> bool {
+        self.replacing.load(Ordering::SeqCst)
+    }
+
+    /// A nested read or transaction already holds an operation guard. During
+    /// replacement it must be allowed to finish against that same generation.
+    #[inline]
+    pub(crate) fn enter_scoped_op(&self, in_scope: impl FnOnce() -> bool) -> Result<LifecycleGuard<'_, T>> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(ElmdbError::new(ErrorCode::Closed, "database is closed"));
         }
         // Hold `handle.read()` across the `active_ops` increment and `closed` re-check so
         // `close()` (which takes `handle.write()` after setting `closed = true`) can
         // never race past an entering operation on weakly-ordered CPUs.
-        let guard = self.handle.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self.handle.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.replacing.load(Ordering::SeqCst) && !in_scope() {
+            // Wait without the handle lock, then reacquire it before admitting
+            // the next replacement. Only a contended call needs the scope lookup.
+            drop(guard);
+            let _admission = self.replace_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard = self.handle.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
         if self.closed.load(Ordering::SeqCst) {
             return Err(ElmdbError::new(ErrorCode::Closed, "database is closed"));
         }
@@ -109,13 +130,10 @@ impl<T> DbLifecycle<T> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(ElmdbError::new(ErrorCode::Closed, "database is closed"));
         }
-        let mut guard = self.handle.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.closed.load(Ordering::SeqCst) {
-            return Err(ElmdbError::new(ErrorCode::Closed, "database is closed"));
-        }
-        let Some(old_handle) = guard.as_ref().map(Arc::clone) else {
-            return Err(ElmdbError::new(ErrorCode::Closed, "database is closed"));
-        };
+        // Serialize replacements. Publish the admission change under the same
+        // lock that readers hold across incrementing active_ops.
+        let _exclusive = self.replace_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = self.handle.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         struct ResetReplacing<'a>(&'a AtomicBool);
         impl Drop for ResetReplacing<'_> {
             fn drop(&mut self) {
@@ -124,6 +142,8 @@ impl<T> DbLifecycle<T> {
         }
         self.replacing.store(true, Ordering::SeqCst);
         let _reset = ResetReplacing(&self.replacing);
+        // Keep the gate closed to new roots while existing callbacks re-enter.
+        drop(guard);
         {
             let mut lock = self.drain_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             // Join the same modification order as the final guard's fetch_sub.
@@ -134,6 +154,15 @@ impl<T> DbLifecycle<T> {
                 lock = self.drain_cv.wait(lock).unwrap_or_else(std::sync::PoisonError::into_inner);
             }
         }
+        let mut guard = self.handle.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A close can take the handle during the drain. Never keep another
+        // reference across that wait or resurrect the handle after close.
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(ElmdbError::new(ErrorCode::Closed, "database is closed"));
+        }
+        let Some(old_handle) = guard.as_ref().map(Arc::clone) else {
+            return Err(ElmdbError::new(ErrorCode::Closed, "database is closed"));
+        };
         let (maybe_new, out) = f(&old_handle)?;
         if let Some(new_handle) = maybe_new {
             *guard = Some(Arc::new(new_handle));
@@ -428,15 +457,63 @@ mod unit_tests {
         while !lc_rep.replacing.load(Ordering::SeqCst) {
             std::thread::yield_now();
         }
-        std::thread::sleep(Duration::from_millis(20));
+        let (arrived, blocked) = std::sync::mpsc::channel();
+        let reader = Arc::clone(&lc_rep);
+        let pending = std::thread::spawn(move || {
+            let next = reader
+                .enter_scoped_op(|| {
+                    arrived.send(()).unwrap();
+                    false
+                })
+                .unwrap();
+            *next
+        });
+        blocked.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(!started.load(Ordering::SeqCst), "with_exclusive_replace must wait for active_ops == 0");
         drop(held);
         rep_thread.join().unwrap();
+        assert_eq!(pending.join().unwrap(), 2, "new operations must see the replacement");
         assert!(started.load(Ordering::SeqCst));
         assert!(
             !lc_rep.replacing.load(Ordering::SeqCst),
             "ResetReplacing::drop must clear replacing after with_exclusive_replace returns",
         );
         assert_eq!(*lc_rep.enter_op().unwrap(), 2);
+    }
+
+    #[cfg(not(any(loom, shuttle)))]
+    #[test]
+    fn close_during_replacement_drain_cannot_republish_a_handle() {
+        use super::*;
+
+        let lc = DbLifecycle::new(1usize);
+        let held = lc.enter_op().unwrap();
+        std::thread::scope(|s| {
+            let replacing = s.spawn(|| lc.with_exclusive_replace(|_| Ok((Some(2), ()))));
+            while !lc.replacement_pending() {
+                std::thread::yield_now();
+            }
+            let closing = s.spawn(|| {
+                lc.close(
+                    None,
+                    true,
+                    false,
+                    false,
+                    || {},
+                    |old| {
+                        assert_eq!(Arc::strong_count(&old), 1);
+                        assert_eq!(*old, 1);
+                        Ok(())
+                    },
+                )
+            });
+            while !lc.closed.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            drop(held);
+            assert_eq!(replacing.join().unwrap().unwrap_err().code, ErrorCode::Closed);
+            closing.join().unwrap().unwrap();
+        });
+        assert!(lc.handle.read().unwrap().is_none());
     }
 }

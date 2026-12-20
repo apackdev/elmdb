@@ -810,7 +810,7 @@ pub(super) fn eval_score_signal<R: KvRead>(
                                     for &c in &leg_charged {
                                         ctx.heap_used = ctx.heap_used.saturating_sub(c);
                                     }
-                                    return Ok(out);
+                                    return checked_fusion(out);
                                 }
 
                                 let ub_leg: Vec<f64> = active
@@ -899,7 +899,7 @@ pub(super) fn eval_score_signal<R: KvRead>(
                                         for &c in &leg_charged {
                                             ctx.heap_used = ctx.heap_used.saturating_sub(c);
                                         }
-                                        return Ok(out);
+                                        return checked_fusion(out);
                                     }
                                 }
 
@@ -996,12 +996,22 @@ pub(super) fn eval_score_signal<R: KvRead>(
                 }
                 let mut out: Vec<(EntityKey, f64)> = heap.into_iter().map(|WorstFirstPair(k, s)| (k, s)).collect();
                 out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                Ok(out)
+                checked_fusion(out)
             } else {
                 let mut out: Vec<(EntityKey, f64)> = fused.into_iter().collect();
                 out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                Ok(out)
+                checked_fusion(out)
             }
         }
     }
+}
+
+// Fusion inputs are finite and nonnegative after normalization. All paths
+// return best-first, so any sum that overflowed must lead the page. Check
+// before a parent fusion consumes these scores or a cursor is constructed.
+fn checked_fusion(hits: Vec<(EntityKey, f64)>) -> Result<Vec<(EntityKey, f64)>> {
+    if hits.first().is_some_and(|(_, score)| !score.is_finite()) {
+        return Err(ElmdbError::new(ErrorCode::ResourceLimit, "fused score exceeds the finite range"));
+    }
+    Ok(hits)
 }

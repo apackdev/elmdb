@@ -45,8 +45,10 @@ pub(super) fn collect_bm25f_from_score<'a>(spec: &'a ScoreSpec, out: &mut Vec<Bm
             out.push((*index_id, query.as_str(), phrase.as_deref(), *prefix));
         }
         ScoreSpec::Fuse { inputs, .. } => {
-            for (sub, _) in inputs {
-                collect_bm25f_from_score(sub, out);
+            for (sub, weight) in inputs {
+                if *weight != 0.0 {
+                    collect_bm25f_from_score(sub, out);
+                }
             }
         }
         ScoreSpec::VectorNear { .. }

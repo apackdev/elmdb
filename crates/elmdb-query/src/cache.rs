@@ -29,6 +29,8 @@ pub const TOP_K_HEAP_THRESHOLD: usize = 16_384;
 /// and bound at execution time against runtime cursor bytes and collator stamps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OrderPlan {
+    /// Only skip and take from the input stream, without sorting.
+    Input,
     /// Direct `TAG_TYPE_LIVE` / `TAG_TYPE_TRASHED` scan for `OrderSpec::EntityKey(Asc | Desc)`.
     TypeKeyOrder,
     /// Seek through the external ID map, applying type and trash visibility before the limit.
@@ -53,9 +55,12 @@ impl OrderPlan {
     pub fn order_index_id(self) -> Option<IndexId> {
         match self {
             Self::OrderIndex(id) | Self::ValueIndex(id) | Self::CompoundValueOrder(id) => Some(id),
-            Self::TypeKeyOrder | Self::ExternalIdOrder | Self::ScoreLimit { .. } | Self::TopKHeap | Self::FullSort => {
-                None
-            }
+            Self::Input
+            | Self::TypeKeyOrder
+            | Self::ExternalIdOrder
+            | Self::ScoreLimit { .. }
+            | Self::TopKHeap
+            | Self::FullSort => None,
         }
     }
 }
@@ -157,6 +162,7 @@ pub enum GraphAnalyzeShape {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum OrderShape {
+    Input,
     EntityKey(OrderDir),
     ExternalId(OrderDir),
     Score(OrderDir),
@@ -342,6 +348,7 @@ fn shape_node(node: &LogicalNode) -> NodeShape {
         LogicalNode::OrderSlice { input, order, after, limit } => NodeShape::OrderSlice {
             input: Box::new(shape_node(input)),
             order: match order {
+                OrderSpec::Input => OrderShape::Input,
                 OrderSpec::EntityKey(d) => OrderShape::EntityKey(*d),
                 OrderSpec::ExternalId(d) => OrderShape::ExternalId(*d),
                 OrderSpec::Score(d) => OrderShape::Score(*d),

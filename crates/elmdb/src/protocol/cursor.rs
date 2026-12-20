@@ -16,6 +16,7 @@ const WITH_ORDINAL: u8 = 0x80;
 fn write_v1_order(out: &mut impl std::fmt::Write, order: &OrderSpec) -> std::fmt::Result {
     match order {
         OrderSpec::ExternalId(dir) => write!(out, "Field {{ field: FieldId(65535), dir: {dir:?}, locale: None }}"),
+        OrderSpec::Input => out.write_str("Input"),
         OrderSpec::EntityKey(dir) => write!(out, "EntityKey({dir:?})"),
         OrderSpec::Score(dir) => write!(out, "Score({dir:?})"),
         OrderSpec::Field { field, dir, locale } => {

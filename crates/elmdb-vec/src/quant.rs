@@ -1111,6 +1111,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn empty_vectors_end_exactly_at_the_header_boundary() {
+        for (mode, header_len) in
+            [(Quantization::Sq4, 13), (Quantization::Sq8, 13), (Quantization::F16, 5), (Quantization::F32, 5)]
+        {
+            let mut bytes = Vec::new();
+            QuantVec::from_f32(&[], mode).encode(&mut bytes);
+            assert_eq!(bytes.len(), header_len, "{mode:?}");
+
+            let mut pos = 0;
+            let decoded = QuantVecRef::decode(&bytes, &mut pos, 0).unwrap();
+            assert_eq!(pos, bytes.len(), "{mode:?}");
+            assert!(decoded.to_f32().is_empty());
+
+            let mut pos = 0;
+            let error = QuantVecRef::decode(&bytes[..header_len - 1], &mut pos, 0).unwrap_err();
+            assert_eq!(error.code, ErrorCode::Corrupted, "{mode:?}");
+        }
+    }
+
+    #[test]
     fn f16_roundtrip_extreme_scales_and_sq8_sq4_payloads() {
         for &v in &[0.0f32, -0.0, 1.0, -1.0, 0.5, -0.125, 3.25, 1e-4, 65504.0] {
             let h = f32_to_f16(v);
@@ -1358,16 +1378,7 @@ mod tests {
         assert_eq!(finish_quant_pair_distance(4, 1.0, 0.0, f32::INFINITY, 0.0, 0, 0, 0, 0, 0), 1.0);
         assert_eq!(finish_quant_pair_distance(4, 1e-200_f64 as f32, 0.0, 1e-200_f64 as f32, 0.0, 0, 0, 0, 0, 0), 1.0);
 
-        // 5. Shard-1 `quant.rs` kills:
-        // (a) Exact 12-byte 0-dim SQ4 decode (`*pos + 12 == raw.len()` kills `>` -> `>=` in `QuantVecRef::decode`).
-        let mut sq4_zero = Vec::new();
-        QuantVec::from_f32(&[], Quantization::Sq4).encode(&mut sq4_zero);
-        assert_eq!(sq4_zero.len(), 13); // 1-byte tag + 12-byte header
-        let mut p0 = 0;
-        let r0 = QuantVecRef::decode(&sq4_zero, &mut p0, 0).unwrap();
-        assert_eq!(r0.to_f32(), Vec::<f32>::new());
-
-        // (b) `cosine_similarity_f32` mixed normal + underflow/zero/inf (kills `&& -> ||` and exact_f64 `|| -> &&`).
+        // 5. Cosine similarity with mixed magnitudes, zero and infinite inputs.
         let ones8 = [1.0f32; 8];
         let tiny8 = [1e-25f32; 8];
         let zeros8 = [0.0f32; 8];
@@ -1381,7 +1392,7 @@ mod tests {
         assert!((cosine_similarity_f32(&[f32::MAX; 8], &[f32::MAX; 8]) - 1.0).abs() < 1e-5);
         assert!((cosine_similarity_f32(&[f32::from_bits(1); 8], &[f32::from_bits(1); 8]) - 1.0).abs() < 1e-5);
 
-        // (c) `cosine_similarity_prepared_vs_f32_le` extreme-scale f64 fallback: zero, inf, negative, non-collinear!
+        // Prepared queries also use the f64 fallback at extreme scales.
         let pq8 = PreparedQuery::new(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
         let to_le = |xs: &[f32]| xs.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
         assert_eq!(cosine_similarity_prepared_vs_f32_le(&pq8, &to_le(&zeros8)), 0.0);
@@ -1395,7 +1406,7 @@ mod tests {
             "expected ~0.7071 for diagonal extreme vector, got {sim_diag}"
         );
 
-        // (d) Stack 5 kills for non-equivalent fast-path mutants (`+= -> -=`, `> -> <`, `< -> >`):
+        // Compare the fast paths against the reference results.
         // 9-dim remainder-dominant vectors keep `na_s`/`nb_s` positive even if chunk `+=` mutates to `-=`,
         // causing the fast path to return the wrong cosine instead of falling back to f64!
         let rem_dom = [1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0];

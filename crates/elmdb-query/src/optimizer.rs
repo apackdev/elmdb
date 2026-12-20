@@ -663,6 +663,9 @@ pub fn leapfrog_intersect(mut lists: Vec<Vec<EntityKey>>) -> Vec<EntityKey> {
                     if next_idx >= lists[i].len() {
                         return out;
                     }
+                    // A seek below its target can stall the intersection indefinitely.
+                    #[cfg(test)]
+                    assert!(lists[i][next_idx] >= target);
                     pos[i] = next_idx;
                     if lists[i][next_idx] > max_key {
                         max_key = lists[i][next_idx];
@@ -683,6 +686,8 @@ pub fn leapfrog_intersect(mut lists: Vec<Vec<EntityKey>>) -> Vec<EntityKey> {
             if next_idx >= lists[p].len() {
                 return out;
             }
+            #[cfg(test)]
+            assert!(lists[p][next_idx] >= max_key);
             pos[p] = next_idx;
             if lists[p][next_idx] > max_key {
                 max_key = lists[p][next_idx];

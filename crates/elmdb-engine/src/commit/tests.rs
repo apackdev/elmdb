@@ -1663,10 +1663,17 @@ fn with_read_pinned_caches_verified_seq_for_nonzero_txnid() {
     let reader = Arc::downgrade(&eng);
     let winner = Arc::clone(&newer);
     *eng.store.before_read.lock().unwrap() = Some(Box::new(move || {
-        reader.upgrade().unwrap().publish_schema_monotonic(winner);
+        let reader = reader.upgrade().unwrap();
+        reader.publish_schema_monotonic(winner);
+        reader.with_read_pinned(|_, _| Ok(())).unwrap();
+
+        // Count only the retry, after the stale reader has finished reloading the catalog.
+        let gets = Arc::clone(&reader.store.meta_gets);
+        *reader.store.before_read.lock().unwrap() = Some(Box::new(move || gets.store(0, AtomicOrdering::Relaxed)));
     }));
     let (_ro, pinned) = eng.begin_read_pinned().unwrap();
     assert!(Arc::ptr_eq(&pinned, &newer));
+    assert_eq!(meta_gets.load(AtomicOrdering::Relaxed), 0, "retry must reuse the winner's verified sequence");
 }
 
 #[test]

@@ -57,7 +57,7 @@ class HistoryTests(unittest.TestCase):
             event = Path(directory, "event.json")
             event.write_text(json.dumps(EVENT))
             with patch.dict(os.environ, GITHUB_REPOSITORY=REPO, GITHUB_EVENT_PATH=str(event)):
-                history.main()
+                history.main([])
         self.assertEqual(json.loads(output.getvalue()), [FIRST, SECOND])
         self.assertEqual(gh.call_args_list, [
             call(["gh", "api", f"{ROOT}/artifacts?name=mutant-replay-299&per_page=100", "--paginate", "--slurp"]),
@@ -70,10 +70,65 @@ class HistoryTests(unittest.TestCase):
         tied = dict(ARTIFACT, id=98, workflow_run={"id": 43})
         gh.side_effect = [
             listing(ARTIFACT, tied),
-            json.dumps(RUN), archive({"previous.json": [FIRST]}),
-            json.dumps(dict(RUN, id=43)), archive({"another.json": [SECOND]}),
+            json.dumps(RUN), archive({"mutant-cases-linux-0/failures.json": [FIRST]}),
+            json.dumps(dict(RUN, id=43)), archive({"mutant-cases-windows/failures.json": [SECOND]}),
         ]
-        self.assertEqual(history.history(REPO, EVENT), [FIRST, SECOND])
+        recent = set()
+        self.assertEqual(history.history(REPO, EVENT, recent=recent), [FIRST, SECOND])
+        self.assertEqual(recent, {FIRST, SECOND})
+
+    @patch("subprocess.check_output")
+    def test_only_last_worker_failures_incur_another_second_stage_estimate(self, gh):
+        gh.side_effect = [
+            listing(ARTIFACT), json.dumps(RUN), archive({
+                "mutant-cases-base/prior.json": [FIRST],
+                "mutant-cases-base/recent.json": [FIRST],
+                "mutant-cases-linux-0/failures.json": [SECOND],
+                "mutant-cases-windows/failures.json": [],
+            }),
+            listing(ARTIFACT), json.dumps(RUN), archive({"previous.json": [FIRST]}),
+            listing(),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            event = Path(directory, "event.json")
+            event.write_text(json.dumps(EVENT))
+            recent = Path(directory, "recent.json")
+            for expected_prior, expected_recent in (([FIRST, SECOND], [SECOND]), ([FIRST], []), ([], [])):
+                with (
+                    patch.dict(os.environ, GITHUB_REPOSITORY=REPO, GITHUB_EVENT_PATH=str(event)),
+                    redirect_stdout(StringIO()) as output,
+                ):
+                    history.main(["--recent", str(recent)])
+                self.assertEqual(json.loads(output.getvalue()), expected_prior)
+                self.assertEqual(json.loads(recent.read_text()), expected_recent)
+
+    def test_previous_cost_hints_cannot_create_replay_obligations(self):
+        data = archive({"mutant-cases-base/prior.json": [], "mutant-cases-base/recent.json": [FIRST]})
+        self.assertEqual(history.read_archive(data), [])
+
+    def test_partial_retry_cannot_pass_with_an_older_plan(self):
+        # A stale worker may exit zero on a timeout, an unviable build or no result.
+        # The gate needs a fresh plan even when that worker reported no more misses.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prior = root / "mutant-cases-base" / "prior.json"
+            prior.parent.mkdir()
+            prior.write_text(json.dumps([FIRST]))
+            worker = "mutant-cases-linux-0/failures.json"
+            previous = archive({"mutant-cases-base/prior.json": [FIRST], worker: [SECOND]})
+            args = ["--check-retry", directory]
+            for _ in range(2):
+                latest = history.read_archive(previous)
+                self.assertEqual(latest, [FIRST, SECOND])
+                (root / "latest.json").write_text(json.dumps(latest))
+                previous = archive({"mutant-cases-base/prior.json": [FIRST], worker: [], "latest.json": latest})
+                with self.assertRaisesRegex(SystemExit, "Re-run all jobs"):
+                    history.main(args)
+            # Replanning with the cumulative snapshot makes the retry eligible to pass.
+            prior.write_text(json.dumps(history.read_archive(previous)))
+            history.main(args)
+            (root / "latest.json").write_text("[]")
+            history.main(args)
 
     @patch("subprocess.check_output")
     def test_first_run_and_clean_snapshot(self, gh):

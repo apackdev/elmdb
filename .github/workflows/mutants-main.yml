@@ -7,8 +7,8 @@ name: main mutants
 #   - Every push to `main` runs in its own concurrency group (never evicting earlier pushes).
 #   - Any failing sweep opens a dedicated per-commit GitHub issue labelled `mutants` with a machine-readable
 #     survivor list (never overwriting or auto-closing earlier commits' open `mutants` issues).
-#   - `verify-open-issues` re-tests every open `mutants` issue's exact recorded surviving mutants against HEAD
-#     and closes an issue ONLY once 100% of its recorded survivors are verified killed or gone on HEAD.
+#   - `verify-open-issues` re-tests recorded Linux survivors against HEAD, following moved sites
+#     and closes an issue only after every recorded case has a confirmed catch.
 #   - `.github/workflows/release.yml` fails closed on `v*` release tags while any `mutants` or `mutants-model`
 #     issue remains open.
 on:
@@ -261,8 +261,8 @@ jobs:
           expected_linux_shards = int(os.environ.get("SHARD_COUNT") or "0")
           expect_windows = os.environ.get("HAS_WINDOWS") == "true"
 
-          linux_missed = set()
-          win_missed = set()
+          linux_cases = set()
+          win_cases = set()
           damaged = set()
           linux_summaries = 0
           win_summary_present = False
@@ -271,13 +271,16 @@ jobs:
           if reports.is_dir():
               for summary_path in sorted(reports.glob("mutants-main-*/summary.json")):
                   data = json.loads(summary_path.read_text(encoding="utf-8"))
+                  # A required timeout or missing outcome also needs proof before auto-close.
+                  cases = set(data["missed"]) | set(data["unconfirmed"])
+                  cases.difference_update(data["damaged"])
                   if summary_path.parent.name == "mutants-main-windows":
                       win_summary_present = True
-                      win_missed.update(data.get("missed", []))
+                      win_cases.update(cases)
                   else:
                       linux_summaries += 1
-                      linux_missed.update(data.get("missed", []))
-                  damaged.update(data.get("damaged", []))
+                      linux_cases.update(cases)
+                  damaged.update(data["damaged"])
 
           all_shards_reported = (
               os.environ["PLAN_RESULT"] == "success"
@@ -309,8 +312,8 @@ jobs:
                       lines.append(f"- `{m}`")
                   lines.append("")
 
-          emit_grouped("Surviving Linux mutants", linux_missed)
-          emit_grouped("Surviving Windows-only mutants", win_missed)
+          emit_grouped("Linux survivors and unconfirmed replays", linux_cases)
+          emit_grouped("Windows-only survivors and unconfirmed replays", win_cases)
           emit_grouped("Untested / damaged mutants", damaged)
 
           if not all_shards_reported:
@@ -320,19 +323,19 @@ jobs:
                   "were uploaded (likely timeout or infrastructure failure); auto-verification disabled until re-run."
               )
               lines.append("")
-          elif not linux_missed and not win_missed and not damaged:
+          elif not linux_cases and not win_cases and not damaged:
               lines.append("Sweep failed without reporting surviving mutants; inspect the run logs.")
               lines.append("")
           else:
               # Machine-readable blocks used by `verify-open-issues` to close this issue only once every
               # recorded survivor is verified killed on HEAD (only emitted when all shards reported cleanly).
-              if linux_missed and not damaged:
+              if linux_cases and not damaged:
                   lines.append("<!-- mutants-linux-list")
-                  lines.extend(sorted(linux_missed))
+                  lines.extend(sorted(linux_cases))
                   lines.append("-->")
-              if win_missed and not damaged:
+              if win_cases and not damaged:
                   lines.append("<!-- mutants-windows-list")
-                  lines.extend(sorted(win_missed))
+                  lines.extend(sorted(win_cases))
                   lines.append("-->")
 
           body_path = pathlib.Path("body.md")
@@ -445,10 +448,10 @@ jobs:
                   subprocess.run(
                       [
                           "gh", "issue", "close", str(num), "--comment",
-                          f"Verified all {len(item['mutants'])} recorded mutant(s) are now killed or removed on `{commit}`: {run_url}",
+                          f"Verified all {len(item['mutants'])} recorded mutant(s) have confirmed catches on `{commit}`: {run_url}",
                       ],
                       check=True,
                   )
               else:
-                  print(f"Issue #{num} still has surviving mutant(s) on {commit}; leaving open.", flush=True)
+                  print(f"Issue #{num} has unresolved cases on {commit}; leaving open.", flush=True)
           PY

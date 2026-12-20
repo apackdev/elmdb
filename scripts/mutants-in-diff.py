@@ -1,6 +1,6 @@
 """Mutate what a change touches, each crate against its own suite, and fail on a survivor.
 
-`python3 scripts/mutants-in-diff.py BASE [JOBS] [--shard K/N] [--windows-only] [--resume] [--file GLOB ...] [--re PATTERN ...] [--test-filter EXPR] [--plan] [--max-mutants N] [--seed STR] [--history PATH] [--expect-plan DIGEST] [--per-shard N] [--max-shards N] [--copy-target] [--single-stage] [--mutants-file PATH]`:
+`python3 scripts/mutants-in-diff.py BASE [JOBS] [--shard K/N] [--windows-only] [--resume] [--file GLOB ...] [--re PATTERN ...] [--test-filter EXPR] [--plan] [--max-mutants N] [--seed STR] [--history PATH] [--recent PATH] [--expect-plan DIGEST] [--per-shard N] [--max-shards N] [--copy-target] [--single-stage] [--mutants-file PATH]`:
 cargo-mutants over `git diff BASE...HEAD`, what HEAD changed since it left BASE, once per workspace crate, testing each
 crate against its own suite (plus downstream integration/DST test packages for internal v2 layered crates). Exits
 nonzero when a mutant is missed, or when cargo-mutants itself fails (a bad diff, a baseline that doesn't pass): a
@@ -933,7 +933,7 @@ def ranked_indices(items, seed):
     return [i for _, i in sorted(ranks)]
 
 
-def balance(selected, count, required=()):
+def balance(selected, count, expensive=()):
     """Minimize the slowest predicted shard among contiguous cuts of a crate-ordered list.
 
     With a fixed time limit, taking the longest fitting prefix always leaves the cheapest suffix.
@@ -946,7 +946,7 @@ def balance(selected, count, required=()):
         setup, unit = COSTS.get(crate, (30, 30))
         for name in selected[crate]:
             # The two confirmed survivors spent 191s and 219s in Stage 2 alone.
-            work.append((crate, name, setup, max(unit, 205) if name in required else unit))
+            work.append((crate, name, setup, max(unit, 205) if name in expensive else unit))
     shards = [{c: [] for c in selected} for _ in range(count)]
     loads = [0] * count
     if not work:
@@ -988,41 +988,70 @@ def site_key(name):
     return path.replace("\\", "/"), int(line), int(column), action
 
 
-def resolve_regressions(per_crate, regressions):
-    """Keep every in-scope match at each recorded column, even when the old line is occupied."""
-    if not regressions:
-        return set()
+def resolve_regressions(per_crate, regressions, *, strict=False):
+    """Keep same-column ties. If a column loses a recorded site, keep all plausible sites."""
     requested = {}
     for old in regressions:
-        requested.setdefault(identity(old), set()).add(site_key(old)[2])
+        _, line, column, _ = site_key(old)
+        requested.setdefault(identity(old), {}).setdefault(column, set()).add(line)
+    if not requested:
+        return set()
 
-    # Repeated operators can move onto one another's old lines. Group by
-    # column once, independent of line numbers and duplicate history entries.
     candidates = {key: {} for key in requested}
     for entries in per_crate.values():
-        for m in entries:
-            by_column = candidates.get(identity(m))
+        for name in entries:
+            by_column = candidates.get(identity(name))
             if by_column is not None:
-                by_column.setdefault(site_key(m)[2], []).append(m)
+                by_column.setdefault(site_key(name)[2], set()).add(name)
 
     matched = set()
     for key, by_column in candidates.items():
-        columns = requested[key]
-        # If any recorded column disappeared, every remaining site is plausible.
-        if not columns.issubset(by_column):
-            columns = by_column.keys()
-        for column in columns:
+        sites = requested[key]
+        # Another operator can still occupy a column after one of its sites moved.
+        short = any(len(by_column.get(col, ())) < len(lines) for col, lines in sites.items())
+        if strict and short and sum(map(len, by_column.values())) < sum(map(len, sites.values())):
+            sys.exit(f"Cannot account for every recorded site of {key}. Review renamed or removed sites manually.")
+        for column in by_column if short else sites:
             matched.update(by_column[column])
     return matched
 
 
+def recent_costs(required, recent):
+    """Allocate at most one second-stage allowance per distinct observed failure."""
+    observations = {}
+    for name in recent:
+        observations.setdefault(identity(name), set()).add(site_key(name))
+    if not observations:
+        return set()
+
+    groups = {}
+    for name in required:
+        key = identity(name)
+        if key in observations:
+            groups.setdefault(key, []).append(name)
+
+    expensive = set()
+    for key, names in groups.items():
+        sites = observations[key]
+        columns = {site[2] for site in sites}
+
+        # Prefer the actual site, then the same column. Break any remaining ties
+        # by source order so every runner prices the same work after a line move.
+        def priority(name):
+            site = site_key(name)
+            return site not in sites, site[2] not in columns, site
+
+        expensive.update(sorted(names, key=priority)[:len(sites)])
+    return expensive
+
+
 def plan_mutants(per_crate, max_mutants=0, per_shard=20, max_shards=8, seed="default",
-                 regressions=(), history=(), shard_count=None):
+                 regressions=(), history=(), shard_count=None, recent=None):
     ordered = {c: sorted(items, key=site_key) for c, items in sorted(per_crate.items())}
     total = sum(map(len, ordered.values()))
     sampled = stratified_sample(ordered, max_mutants, seed)
-    active = resolve_regressions(ordered, history)
-    required = resolve_regressions(ordered, regressions) | active
+    required = resolve_regressions(ordered, set(regressions).union(history))
+    expensive = recent_costs(required, history if recent is None else recent)
     selected = {}
     for crate, entries in ordered.items():
         chosen = required.union(sampled[crate])
@@ -1032,9 +1061,9 @@ def plan_mutants(per_crate, max_mutants=0, per_shard=20, max_shards=8, seed="def
         shard_count = min(max_shards, math.ceil(effective / per_shard))
         # A live PR miss previously needed a second stage. Historical, fixed cases use the crate average.
         if max_mutants and effective:
-            _, single = balance(selected, 1, active)
+            _, single = balance(selected, 1, expensive)
             shard_count = min(max_shards, effective, max(shard_count, math.ceil(single[0] / 1100)))
-    shards, loads = balance(selected, shard_count, active)
+    shards, loads = balance(selected, shard_count, expensive)
     # Workers independently enumerate the tree. Reject even a single shifted assignment.
     manifest = [[site_key(m) for items in shard.values() for m in items] for shard in shards]
     digest = hashlib.sha256(json.dumps([manifest, sorted(map(site_key, required))]).encode()).hexdigest()
@@ -1233,6 +1262,8 @@ def parse_args(argv=None):
                         help="sample size before mandatory replays (0 = exhaustive)")
     parser.add_argument("--history", type=Path, default=os.environ.get("MUTANT_HISTORY_FILE") or None,
                         help="prior PR failures to replay in addition to this sample")
+    parser.add_argument("--recent", type=Path, default=os.environ.get("MUTANT_RECENT_FILE") or None,
+                        help="latest worker failures for cost estimates only (default: history)")
     parser.add_argument("--expect-plan", help="reject a worker selection that differs from the planner digest")
     parser.add_argument("--seed", default="default", help="deterministic seed for --max-mutants stratified sampling")
     parser.add_argument("--per-shard", type=int, default=20, help="target mutants per runner shard in --plan mode")
@@ -1242,7 +1273,7 @@ def parse_args(argv=None):
     parser.add_argument("--single-stage", action="store_true",
                         help="run full crate + layered suites on every mutant instead of two-stage (--lib then survivors)")
     parser.add_argument("--mutants-file",
-                        help="verify only the exact mutant names listed in PATH (one per line) against HEAD")
+                        help="require catches for the recorded cases listed in PATH (one per line) against HEAD")
     args = parser.parse_args(argv)
     if args.windows_only and args.patterns:
         parser.error("--re cannot be combined with --windows-only (cargo-mutants ORs multiple --re filters)")
@@ -1342,6 +1373,8 @@ def main(argv=None):
             if ln.strip() and not ln.strip().startswith("#")
         ]
         target_mutants_set = set(raw_lines)
+        if not target_mutants_set:
+            sys.exit("An empty mutant list cannot verify an issue.")
         rust = sorted({
             rel
             for m in raw_lines
@@ -1459,19 +1492,22 @@ def main(argv=None):
                 include_patterns=args.patterns,
                 exclude_patterns=base_exclude_re,
             )
-            if target_mutants_set is not None:
-                listed = [m for m in listed if m in target_mutants_set]
             per_crate_all[name] = listed
 
-    regressions = []
-    if args.max_mutants and not args.mutants_file:
+    if target_mutants_set is not None:
+        # Resolve before narrowing. A location change alone cannot prove that a
+        # survivor was removed, and every rediscovered site needs a recorded catch.
+        regressions = resolve_regressions(per_crate_all, target_mutants_set, strict=True)
+        per_crate_all = {c: [m for m in rows if m in regressions] for c, rows in per_crate_all.items()}
+    else:
         pinned = Path(__file__).with_name("mutant-regressions.txt")
         regressions = [m for m in pinned.read_text(encoding="utf-8").splitlines() if m and not m.startswith("#")]
     history = json.loads(args.history.read_text(encoding="utf-8")) if args.history else []
+    recent = json.loads(args.recent.read_text(encoding="utf-8")) if args.recent else None
     index, count = parse_shard_spec(args.shard) if args.shard else (0, 1)
     plan_info, shards, required = plan_mutants(
         per_crate_all, args.max_mutants, args.per_shard, args.max_shards, args.seed,
-        regressions, history, shard_count=None if args.plan else count,
+        regressions, history, shard_count=None if args.plan else count, recent=recent,
     )
     if args.plan:
         unresolved = {identity(m) for m in history} - {identity(m) for m in required}
@@ -1553,8 +1589,6 @@ def main(argv=None):
             # Persist Stage-1 catches immediately so `--resume` never loses them if Stage 1/2 stops early.
             kept.parent.mkdir(parents=True, exist_ok=True)
             kept.write_text("".join(f"{mutant}\n" for mutant in sorted(caught | s1_caught)))
-            if run1.returncode not in TESTED:
-                sys.exit(f"cargo-mutants Stage 1 failed for {name} with exit code {run1.returncode}")
             s1_missed = filter_to_expected(lines_of(s1_out / "missed.txt"), assigned_set)
             s1_timeouts = filter_to_expected(lines_of(s1_out / "timeout.txt"), assigned_set)
             s1_damaged = filter_to_expected(_collect_damaged(s1_out), assigned_set)
@@ -1562,6 +1596,8 @@ def main(argv=None):
             damaged += s1_damaged
             if s1_damaged:
                 replay.write_text(json.dumps(sorted(set(missed + damaged))), encoding="utf-8")
+            if run1.returncode not in TESTED:
+                sys.exit(f"cargo-mutants Stage 1 failed for {name} with exit code {run1.returncode}")
 
             if s1_missed:
                 # Stage 2: run full crate + LAYERED_TEST_PACKAGES ONLY on Stage-1 survivors.

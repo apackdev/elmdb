@@ -746,6 +746,35 @@ class TwoStageSamplingAndPlanTests(unittest.TestCase):
                 self.assertEqual(plan["effective"], len(shifted))
                 self.assertEqual([m for shard in shards for m in shard["elmdb-invalidation"]], shifted)
 
+    def test_same_column_replays_do_not_collapse_after_reindentation(self):
+        def case(line, column):
+            return f"src/index.rs:{line}:{column}: delete ! in notify"
+
+        first, second = case(1375, 12), case(1446, 12)
+        moved, other = case(1446, 16), case(1375, 44)
+        crates = {"a": [first, other, moved]}
+        for options in ({"regressions": [first, second]}, {"history": [first, second]},
+                        {"regressions": [first], "history": [second]}):
+            with self.subTest(options=options):
+                plan, _, required = mid.plan_mutants(crates, 1, **options)
+                self.assertEqual(required, {first, moved, other})
+                self.assertEqual(plan["effective"], 3)
+        self.assertEqual(mid.resolve_regressions(crates, [first, first]), {first})
+
+    def test_only_actual_recent_misses_get_the_second_stage_allowance(self):
+        cases = [f"q.rs:{i}:17: replace + with - in dot" for i in range(1, 29)]
+        crates = {"elmdb-vec": cases}
+        setup, unit = mid.COSTS["elmdb-vec"]
+        for records in ([cases[7]], [cases[7], cases[7]], ["q.rs:88:17: replace + with - in dot"]):
+            with self.subTest(records=records):
+                plan, _, required = mid.plan_mutants(crates, 1, history=records, shard_count=1)
+                self.assertEqual(required, set(cases))
+                self.assertEqual(plan["seconds"], [setup + 27 * unit + 205])
+        for count in (0, 2):
+            plan, _, required = mid.plan_mutants(crates, 1, history=cases, recent=cases[:count], shard_count=1)
+            self.assertEqual(required, set(cases))
+            self.assertEqual(plan["seconds"], [setup + (28 - count) * unit + count * 205])
+
     def test_balancing_minimizes_the_largest_contiguous_cost(self):
         from itertools import combinations
         crates = {"elmdb-hardwood": ["a", "b", "c"], "elmdb-wire": ["d", "e", "f", "g"], "other": ["h"]}
@@ -782,6 +811,57 @@ class TwoStageSamplingAndPlanTests(unittest.TestCase):
         for case in cases:
             self.assertRegex(case, r"^crates/[^:]+\.rs:\d+:\d+: .+")
 
+    def worker_result(self, name, outcomes, *, prior=(), cap=None, explicit=None):
+        with tempfile.TemporaryDirectory() as temp, contextlib.chdir(temp):
+            path, line, _, _ = mid.site_key(name)
+            src = Path(path)
+            src.parent.mkdir(parents=True)
+            src.write_text("\n" * (line - 1) + "fn f() -> bool { !false }\n")
+            owner = src.parts[1]
+            package = Path("crates", owner).resolve()
+            metadata = {"packages": [{
+                "name": owner, "manifest_path": str(package / "Cargo.toml"),
+                "features": {}, "targets": [{"kind": ["lib"]}, {"kind": ["test"]}]}]}
+            Path("prior.json").write_text(json.dumps(prior))
+            Path("base.toml").write_text("")
+            args = ["HEAD"]
+            if cap is not None:
+                args += ["--max-mutants", str(cap)]
+            responses = [json.dumps(metadata)]
+            if explicit is not None:
+                Path("list.txt").write_text(explicit + "\n")
+                args += ["--mutants-file", "list.txt"]
+            else:
+                responses += [b"change", path]
+            responses += ["base.toml"]
+            results = iter(outcomes)
+
+            def run(argv, **kwargs):
+                outcome = next(results)
+                folder = Path(argv[argv.index("-o") + 1]) / "mutants.out"
+                folder.mkdir(parents=True)
+                if outcome == "damaged_then_interrupted":
+                    (folder / "log.txt").write_text("No such file or directory")
+                    record = {"summary": "Unviable", "log_path": "log.txt",
+                              "scenario": {"Mutant": {"name": name}}}
+                    (folder / "outcomes.json").write_text(json.dumps({"outcomes": [record]}))
+                    return subprocess.CompletedProcess(argv, 1)
+                kind = "missed" if outcome == "interrupted" else outcome
+                (folder / (kind + ".txt")).write_text(name + "\n")
+                return subprocess.CompletedProcess(argv, {"missed": 2, "timeout": 3, "interrupted": 1}.get(outcome, 0))
+
+            with (
+                mock.patch.dict(os.environ, {"CI": "1", "MUTANT_HISTORY_FILE": "prior.json"}, clear=True),
+                mock.patch.object(mid, "_list_crate_mutants", return_value=[name]),
+                mock.patch.object(subprocess, "check_output", side_effect=responses),
+                mock.patch.object(subprocess, "run", side_effect=run),
+                contextlib.redirect_stdout(io.StringIO()),
+                self.assertRaises(SystemExit) as stopped,
+            ):
+                mid.main(args)
+            saved = Path("target/mutants-in-diff/failures.json")
+            return stopped.exception.code, json.loads(saved.read_text()) if saved.exists() else None
+
     def test_worker_replays_need_an_actual_catch_and_only_final_misses_persist(self):
         name = "crates/a/src/lib.rs:1:1: delete ! in f"
         cases = [
@@ -793,43 +873,38 @@ class TwoStageSamplingAndPlanTests(unittest.TestCase):
             (["unviable"], 1, []),
             (["absent"], 1, []),
             (["missed", "interrupted"], "cargo-mutants Stage 2 failed", [name]),
+            (["damaged_then_interrupted"], "cargo-mutants Stage 1 failed", [name]),
+            (["interrupted"], "cargo-mutants Stage 1 failed", []),
         ]
-        for outcomes, status, history in cases:
-            with self.subTest(outcomes=outcomes), tempfile.TemporaryDirectory() as directory, contextlib.chdir(directory):
-                src = Path("crates/a/src/lib.rs")
-                src.parent.mkdir(parents=True)
-                src.write_text("fn f() -> bool { !false }\n")
-                Path("prior.json").write_text(json.dumps([name]))
-                Path("base.toml").write_text("")
-                metadata = {"packages": [{
-                    "name": "a", "manifest_path": str(Path.cwd() / "crates/a/Cargo.toml"),
-                    "features": {}, "targets": [{"kind": ["lib"]}, {"kind": ["test"]}],
-                }]}
-                calls = iter(outcomes)
-
-                def run(args, **kwargs):
-                    outcome = next(calls)
-                    folder = Path(args[args.index("-o") + 1]) / "mutants.out"
-                    folder.mkdir(parents=True)
-                    kind = "missed" if outcome == "interrupted" else outcome
-                    (folder / f"{kind}.txt").write_text(name + "\n")
-                    return subprocess.CompletedProcess(args, {"missed": 2, "timeout": 3, "interrupted": 1}.get(outcome, 0))
-
-                outputs = [json.dumps(metadata), b"change", str(src), "base.toml"]
-                with (
-                    mock.patch.dict(os.environ, {"CI": "1", "MUTANT_HISTORY_FILE": "prior.json"}, clear=True),
-                    mock.patch.object(mid, "_list_crate_mutants", return_value=[name]),
-                    mock.patch.object(subprocess, "check_output", side_effect=outputs),
-                    mock.patch.object(subprocess, "run", side_effect=run),
-                    contextlib.redirect_stdout(io.StringIO()),
-                    self.assertRaises(SystemExit) as stopped,
-                ):
-                    mid.main(["HEAD", "--max-mutants", "150"])
+        for outcomes, status, saved in cases:
+            with self.subTest(outcomes=outcomes):
+                code, actual = self.worker_result(name, outcomes, prior=[name], cap=150)
                 if isinstance(status, int):
-                    self.assertEqual(stopped.exception.code, status)
+                    self.assertEqual(code, status)
                 else:
-                    self.assertIn(status, str(stopped.exception.code))
-                self.assertEqual(json.loads(Path("target/mutants-in-diff/failures.json").read_text()), history)
+                    self.assertIn(status, str(code))
+                self.assertEqual(actual, saved)
+
+    def test_uncapped_workers_also_require_pinned_catches(self):
+        pin = next(s for s in Path(__file__).with_name("mutant-regressions.txt").read_text().splitlines()
+                   if s and not s.startswith("#"))
+        for cap in (None, 0, 150):
+            with self.subTest(cap=cap):
+                self.assertEqual(self.worker_result(pin, ["timeout"], cap=cap), (1, []))
+                self.assertEqual(self.worker_result(pin, ["caught"], cap=cap), (0, []))
+        self.assertEqual(self.worker_result("crates/a/src/lib.rs:1:1: delete ! in f", ["timeout"]), (0, []))
+
+    def test_explicit_survivors_follow_moves_and_require_proof(self):
+        old = "crates/a/src/lib.rs:1:1: delete ! in f"
+        current = old.replace(":1:1:", ":2:4:")
+        for outcome in ("timeout", "unviable", "absent"):
+            self.assertEqual(self.worker_result(current, [outcome], explicit=old), (1, []))
+        self.assertEqual(self.worker_result(current, ["missed", "missed"], explicit=old), (1, [current]))
+        self.assertEqual(self.worker_result(current, ["caught"], explicit=old), (0, []))
+        for targets in ("", old + "oo", old + "\n" + current):
+            with self.subTest(targets=targets):
+                code, _ = self.worker_result(current, ["caught"], explicit=targets)
+                self.assertNotEqual(code, 0)
 
     def test_write_examine_config_valid_toml(self):
         import tomllib

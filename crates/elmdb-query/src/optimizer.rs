@@ -834,6 +834,9 @@ pub(crate) fn plan_order_slice<R: KvRead>(
     after: Option<&Cursor>,
     limit: Option<u64>,
 ) -> Result<(OrderPlan, Option<CompoundIndexMatch>)> {
+    if matches!(order, OrderSpec::Input) {
+        return Ok((OrderPlan::Input, None));
+    }
     let is_none_or_offset = after.is_none() || matches!(after, Some(Cursor::Offset(_)));
     let has_nonzero_offset = matches!(after, Some(Cursor::Offset(o)) if *o > 0);
     let supports_entity_key_after = is_none_or_offset || matches!(after, Some(Cursor::EntityKey(_)));

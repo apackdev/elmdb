@@ -592,7 +592,7 @@ fn compute_next_cursor<R: KvRead>(ctx: &mut ExecCtx<'_, R>, root: &LogicalNode) 
         } => input.as_ref(),
         other => other,
     };
-    let LogicalNode::OrderSlice { input, order, limit: Some(lim), .. } = order_node else {
+    let LogicalNode::OrderSlice { input, order, limit: Some(lim), after } = order_node else {
         return Ok(None);
     };
     if *lim == 0 {
@@ -602,6 +602,15 @@ fn compute_next_cursor<R: KvRead>(ctx: &mut ExecCtx<'_, R>, root: &LogicalNode) 
         return Ok(None);
     };
     let boundary = match order {
+        // Equal keys can appear at unrelated positions in a literal list.
+        // Advance by the number emitted, including a short final page.
+        OrderSpec::Input => {
+            let skipped = match after {
+                Some(Cursor::Offset(n)) => *n,
+                _ => 0,
+            };
+            return Ok(Some(Cursor::Offset(skipped + ctx.explain.rows_returned)));
+        }
         OrderSpec::EntityKey(_) => Cursor::EntityKey(last_key),
         OrderSpec::ExternalId(_) => {
             let id = ctx.read_external_id(last_key)?;

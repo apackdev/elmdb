@@ -906,6 +906,22 @@ fn stage3a_protocol_preview_fields_validates_string_and_auto_includes_mask() {
     assert!(fm.contains(f_title), "previewFields key must be auto-included in FieldMask");
     assert_eq!(preview_fields.get(&f_title), Some(&128));
 
+    // A local predicate sees the full value before EARS applies the projection.
+    let local = QuerySpec {
+        terminal: Some(QueryTerminal::RowsForLocalFilter {
+            fields: Some(vec!["seq".into()]),
+            preview_fields: BTreeMap::from([("title".into(), 128)]),
+        }),
+        ..ok_spec.clone()
+    };
+    let plan = compile_query_spec(&compiled, &local, &mut |_: &str| Ok(None)).unwrap();
+    assert!(matches!(
+        plan.root,
+        elmdb_query::LogicalNode::Terminal {
+            terminal: elmdb_query::TerminalSpec::Rows { fields: None, preview_fields }, ..
+        } if preview_fields.is_empty()
+    ));
+
     // 2. Non-String previewField rejected on BOTH typed (`QuerySource::Type`) and untyped (`QuerySource::Ids`)!
     let bad_typed = QuerySpec {
         source: QuerySource::Type { type_name: "Item".into(), include_trashed: false },

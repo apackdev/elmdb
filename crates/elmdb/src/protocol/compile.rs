@@ -166,6 +166,7 @@ where
                 let odir = parse_order_dir(dir)?;
                 let mut order_field_kind: Option<&FieldKind> = None;
                 let order = match by.as_str() {
+                    "input" if odir == OrderDir::Asc => OrderSpec::Input,
                     "id" | "entityKey" => OrderSpec::EntityKey(odir),
                     "externalId" => OrderSpec::ExternalId(odir),
                     "score" => OrderSpec::Score(odir),
@@ -235,6 +236,12 @@ where
                         ElmdbError::new(ErrorCode::EntityNotFound, format!("cursor entity '{aid}' not found"))
                     })?;
                     match &order {
+                        OrderSpec::Input => {
+                            return Err(ElmdbError::new(
+                                ErrorCode::InvalidArgument,
+                                "input order requires an opaque continuation or an explicit sort before afterId",
+                            ));
+                        }
                         OrderSpec::EntityKey(_) => Some(Cursor::EntityKey(key)),
                         OrderSpec::Score(_) => {
                             let score = after_score.ok_or_else(|| {
@@ -387,7 +394,11 @@ where
                             format!("previewFields entry '{name}' must reference a String field"),
                         ));
                     }
-                    compiled_previews.insert(fid, max_bytes);
+                    // Local predicates need the entire value. Validate on the
+                    // pinned schema but leave truncation to the final projection.
+                    if matches!(term, QueryTerminal::Rows { .. }) {
+                        compiled_previews.insert(fid, max_bytes);
+                    }
                 }
                 let mask = match fields {
                     Some(names) => {

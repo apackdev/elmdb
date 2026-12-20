@@ -124,6 +124,9 @@ pub(super) struct FilterRange<'a> {
 /// encodes keyset cursor bytes once, verifies ICU collator stamps and aux-partition spillover,
 /// and drives both physical execution and `explain.order_pushdown` from one single source of truth.
 pub(super) enum BoundOrderPlan<'a> {
+    Input {
+        skip: u64,
+    },
     ExternalIdOrder(ExternalIdScan),
     TypeKeyOrder {
         type_id: TypeId,
@@ -192,7 +195,8 @@ impl BoundOrderPlan<'_> {
             }
             Self::CompoundValueOrder { matched, .. } => Some(matched.index_name.clone()),
             Self::ExternalIdOrder(_) => Some("ext_id".into()),
-            Self::TypeKeyOrder { .. }
+            Self::Input { .. }
+            | Self::TypeKeyOrder { .. }
             | Self::TypesKeyOrder { .. }
             | Self::ScoreLimit { .. }
             | Self::TopKHeap
@@ -282,6 +286,7 @@ pub(super) fn bind_order_plan<'a, R: KvRead>(
     };
 
     match chosen {
+        OrderPlan::Input => Ok(BoundOrderPlan::Input { skip: offset }),
         OrderPlan::ExternalIdOrder => {
             let (LogicalNode::Source(source), OrderSpec::ExternalId(dir)) = (input, order) else {
                 return Ok(fallback);
@@ -733,6 +738,19 @@ pub(super) fn eval_order_slice<R: KvRead>(
 
     let mut defer_ids = false;
     let (mut stream, use_top_k_heap) = match bound {
+        BoundOrderPlan::Input { mut skip } => {
+            // An ordered input has no sort key. Consume the prefix one batch
+            // at a time, without materializing or reordering the suffix.
+            let mut stream = eval_stream(ctx, input, None)?;
+            let mut batch = KeyBatch::default();
+            while skip != 0 {
+                if !stream.next_batch(ctx, skip.min(BATCH_SIZE as u64) as u16, &mut batch)? {
+                    return Ok(StreamOp::empty());
+                }
+                skip -= u64::from(batch.len);
+            }
+            return Ok(stream.with_limit(limit));
+        }
         BoundOrderPlan::ExternalIdOrder(scan) => {
             if let Some(ids) = scan.types.specific_ids() {
                 if ids.is_empty() {
@@ -1068,6 +1086,7 @@ pub(super) fn eval_order_slice<R: KvRead>(
         ctx.explain.pushed_filters.push("TopKHeap".to_string());
         let mut batch = KeyBatch::default();
         match order {
+            OrderSpec::Input => unreachable!("input order never uses a heap"),
             OrderSpec::EntityKey(dir) => {
                 let desc = *dir == OrderDir::Desc;
                 let mut heap: BinaryHeap<TopKKeyEntry> = BinaryHeap::with_capacity(cap.min(256) + 1);
@@ -1206,6 +1225,7 @@ pub(super) fn eval_order_slice<R: KvRead>(
     let mut pairs = collect_all_pairs(ctx, stream, BATCH_SIZE as u16)?;
 
     match order {
+        OrderSpec::Input => {} // Reference execution truncates the materialized input below.
         OrderSpec::EntityKey(dir) => {
             pairs.sort_by(|a, b| match dir {
                 OrderDir::Asc => a.0.cmp(&b.0),

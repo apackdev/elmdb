@@ -358,6 +358,7 @@ function isRealBinaryBuffer(value: unknown): boolean {
 }
 
 type RowsTerminal = Extract<QueryTerminal, { kind: 'rows' }>;
+type LocalProjection = (row: Row) => Row;
 
 function copyBoundedArray<T>(values: readonly T[], label: string): T[] {
   if (!Array.isArray(values)) {
@@ -963,16 +964,15 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
         this.#warnUnindexedWalk,
       );
     }
-    // Scan backwards to the most recent order-defining step (score, hops, shortestPath, or prior orderSlice)
-    // so `search().hops().limit(n)` does not reverse hop order AND `orderBy(...).where(...).limit(n)`
-    // preserves the explicit `orderBy(...)` ordering instead of clobbering it with `id asc`!
+    // A traversal defines a new order. Filters preserve the upstream one,
+    // including a user sort, literal list, or score order.
     let priorOrder: Extract<QueryStep, { kind: 'orderSlice' }> | undefined;
-    let hasScoreSinceReset = false;
+    let order = this.#source.kind === 'ids' ? 'input' : 'id';
     for (let i = this.#steps.length - 1; i >= 0; i--) {
       const s = this.#steps[i];
       if (!s) continue;
       if (s.kind === 'score') {
-        hasScoreSinceReset = true;
+        order = 'score';
         break;
       }
       if (s.kind === 'orderSlice') {
@@ -980,34 +980,23 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
         break;
       }
       if (s.kind === 'hops' || s.kind === 'shortestPath') {
+        order = 'input';
         break;
       }
     }
-    const created: Extract<QueryStep, { kind: 'orderSlice' }> = priorOrder
-      ? {
-          kind: 'orderSlice',
-          by: priorOrder.by,
-          dir: priorOrder.dir,
-          ...(priorOrder.field !== undefined && { field: priorOrder.field }),
-          ...(priorOrder.locale !== undefined && { locale: priorOrder.locale }),
-          ...(patch.afterId !== undefined && { afterId: patch.afterId }),
-          ...(patch.afterScore !== undefined && { afterScore: patch.afterScore }),
-          ...(patch.afterValue !== undefined && { afterValue: patch.afterValue }),
-          ...(patch.afterCursor !== undefined && { afterCursor: patch.afterCursor }),
-          ...(patch.offset !== undefined && { offset: patch.offset }),
-          ...(patch.limit !== undefined && { limit: patch.limit }),
-        }
-      : {
-          kind: 'orderSlice',
-          by: hasScoreSinceReset ? 'score' : 'id',
-          dir: hasScoreSinceReset ? 'desc' : 'asc',
-          ...(patch.afterId !== undefined && { afterId: patch.afterId }),
-          ...(patch.afterScore !== undefined && { afterScore: patch.afterScore }),
-          ...(patch.afterValue !== undefined && { afterValue: patch.afterValue }),
-          ...(patch.afterCursor !== undefined && { afterCursor: patch.afterCursor }),
-          ...(patch.offset !== undefined && { offset: patch.offset }),
-          ...(patch.limit !== undefined && { limit: patch.limit }),
-        };
+    const created: Extract<QueryStep, { kind: 'orderSlice' }> = {
+      kind: 'orderSlice',
+      by: priorOrder?.by ?? order,
+      dir: priorOrder?.dir ?? (order === 'score' ? 'desc' : 'asc'),
+      ...(priorOrder?.field !== undefined && { field: priorOrder.field }),
+      ...(priorOrder?.locale !== undefined && { locale: priorOrder.locale }),
+      ...(patch.afterId !== undefined && { afterId: patch.afterId }),
+      ...(patch.afterScore !== undefined && { afterScore: patch.afterScore }),
+      ...(patch.afterValue !== undefined && { afterValue: patch.afterValue }),
+      ...(patch.afterCursor !== undefined && { afterCursor: patch.afterCursor }),
+      ...(patch.offset !== undefined && { offset: patch.offset }),
+      ...(patch.limit !== undefined && { limit: patch.limit }),
+    };
     return this.#withStep(created, priorOrder === undefined);
   }
 
@@ -1022,18 +1011,35 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
 
   // A local predicate can observe any field. Keep the full row in the native
   // read (and its watch dependencies), then project only the matching rows.
-  #prepareRows(terminal: RowsTerminal): { terminal: QueryTerminal; project?: ReadonlySet<string> } {
-    if (this.#localFilters.length === 0) return { terminal };
+  #prepareRows(terminal: RowsTerminal): { terminal: QueryTerminal; project?: LocalProjection } {
     const { fields, previewFields } = terminal;
-    if (fields === undefined) return { terminal };
-    // Leave names in the wire spec for validation against the same snapshot,
-    // including when a schema change recompiles a running watch.
-    const project = new Set(fields);
-    for (const name of Object.keys(previewFields ?? {})) project.add(name);
-    return { terminal: { kind: 'rowsForLocalFilter', fields, ...(previewFields && { previewFields }) }, project };
+    if (this.#localFilters.length === 0 || (fields === undefined && previewFields === undefined)) return { terminal };
+    // Leave names and byte limits in the wire spec for snapshot validation.
+    const selected = fields === undefined ? undefined : new Set(fields);
+    const previews = Object.entries(previewFields ?? {});
+    for (const [name] of previews) selected?.add(name);
+    // encodeInto stops at a complete code point. Reuse a single bounded
+    // buffer, even when a predicate reads a multi-megabyte string.
+    let scratch: Uint8Array | undefined;
+    let encoder: TextEncoder | undefined;
+    const project = (row: Row): Row => {
+      const output = selected
+        ? Object.fromEntries(Object.entries(row.fields).filter(([name]) => selected.has(name)))
+        : { ...row.fields };
+      for (const [name, bytes] of previews) {
+        const value = output[name];
+        if (typeof value !== 'string') continue;
+        if (!scratch || scratch.length < bytes) scratch = new Uint8Array(bytes);
+        encoder ??= new TextEncoder();
+        const { read } = encoder.encodeInto(value, scratch.subarray(0, bytes));
+        output[name] = value.slice(0, read);
+      }
+      return { ...row, fields: output };
+    };
+    return { terminal: { ...terminal, kind: 'rowsForLocalFilter' }, project };
   }
 
-  #applyLocalFilters(rows: Row[], project?: ReadonlySet<string>, watch?: Pick<WatchHandle, 'active'>): Row[] {
+  #applyLocalFilters(rows: Row[], project?: LocalProjection, watch?: Pick<WatchHandle, 'active'>): Row[] {
     if (this.#localFilters.length === 0) return rows.slice();
     const result: Row[] = [];
     rows: for (const row of rows) {
@@ -1042,11 +1048,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
         if (watch && !watch.active) return [];
         if (!keep) continue rows;
       }
-      if (project === undefined) result.push(row);
-      else {
-        const fields = Object.fromEntries(Object.entries(row.fields).filter(([name]) => project.has(name)));
-        result.push({ ...row, fields });
-      }
+      result.push(project ? project(row) : row);
     }
     return result;
   }
@@ -1849,7 +1851,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
           if (serialized === lastFilteredJson) return;
           lastFilteredJson = serialized;
         }
-        if (watch.active) deliver(filtered);
+        if (watch.active) return deliver(filtered);
       },
       opts,
       dedupPostFilter
@@ -1868,7 +1870,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
         if (answer.kind !== 'ids') {
           throw new EarsError('INTERNAL', `Expected 'ids' watch answer, got '${answer.kind}'`);
         }
-        callback(answer.ids);
+        return callback(answer.ids);
       },
       opts,
     );
@@ -1882,7 +1884,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
         if (answer.kind !== 'hits') {
           throw new EarsError('INTERNAL', `Expected 'hits' watch answer, got '${answer.kind}'`);
         }
-        callback(answer.hits);
+        return callback(answer.hits);
       },
       opts,
     );
@@ -1896,7 +1898,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
         if (answer.kind !== 'count') {
           throw new EarsError('INTERNAL', `Expected 'count' watch answer, got '${answer.kind}'`);
         }
-        callback(answer.count);
+        return callback(answer.count);
       },
       opts,
     );

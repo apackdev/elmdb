@@ -1009,6 +1009,7 @@ fn order_plan_aux_spillover_fallback_topk_cache_split_and_nested_order() {
 
     // Verify `OrderPlan::order_index_id()` across all variants.
     let sample_id = IndexId(7);
+    assert_eq!(OrderPlan::Input.order_index_id(), None);
     assert_eq!(OrderPlan::TypeKeyOrder.order_index_id(), None);
     assert_eq!(OrderPlan::OrderIndex(sample_id).order_index_id(), Some(sample_id));
     assert_eq!(OrderPlan::ValueIndex(sample_id).order_index_id(), Some(sample_id));
@@ -6152,5 +6153,106 @@ fn covering_aggregates_release_duplicate_postings_and_charge_both_extrema() {
         assert_eq!(result.result, QueryResult::MinMax { min: Some(lo), max: Some(hi) });
         assert_eq!(budget - result.remaining_heap_bytes, 2 * 256);
         assert_eq!(run(TerminalSpec::MinMax(field), 3 * 256 - 1).unwrap_err().code, ErrorCode::ResourceLimit);
+    }
+}
+
+#[test]
+fn fusion_ignores_disabled_highlights_and_rejects_overflow_before_pagination() {
+    use elmdb_engine::{RawField, RawFieldKind, RawIndex, RawIndexKind, RawSchema, RawType};
+    use elmdb_projections::{BuildPolicy, ProjectionRegistry};
+    use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
+    use elmdb_wire::WireOp;
+
+    let fields = [("body".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false })].into();
+    let indexes = [("fts".into(), RawIndex { kind: RawIndexKind::Text { fields: vec![("body".into(), 1)] } })].into();
+    let types = [("Doc".into(), RawType { fields, indexes, ..Default::default() })].into();
+    let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+    let engine =
+        Engine::open_with_options(SimKvStore::new(SimKvConfig::default()), SimClock::default(), reg, false).unwrap();
+    engine.set_schema(&RawSchema { types, relations: BTreeMap::new() }).unwrap();
+    engine
+        .execute_batch(&["a", "b"].map(|id| WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some(id.into()),
+            fields: vec![("body".into(), CanonicalValue::String("red blue".into()))],
+        }))
+        .unwrap();
+    let schema = engine.schema();
+    let type_id = schema.type_by_name("Doc").unwrap().id;
+    let index_id = schema.indexes[0].id;
+    let leg = |term: &str| ScoreSpec::Bm25f {
+        index_id,
+        query: term.into(),
+        require_all: false,
+        prefix: false,
+        phrase: None,
+        top_k: None,
+    };
+    let qe = QueryEngine::default();
+    for method in [FuseMethod::Rrf { k: 0.5 }, FuseMethod::LinearNormalized] {
+        let run = |inputs, mode| {
+            let src = LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false });
+            let scored = LogicalNode::Score { input: Box::new(src), spec: ScoreSpec::Fuse { method, inputs } };
+            let input = LogicalNode::OrderSlice {
+                input: Box::new(scored),
+                order: OrderSpec::Score(OrderDir::Desc),
+                after: None,
+                limit: Some(1),
+            };
+            let plan = LogicalPlan::new(LogicalNode::Terminal {
+                input: Box::new(input),
+                terminal: TerminalSpec::Hits { fields: None, highlights: true },
+            });
+            qe.execute_with_mode(&engine, &plan, ExecBudgets::default(), mode)
+        };
+        for mode in [ExecMode::Optimized, ExecMode::ForceUnoptimizedScan] {
+            let single = run(vec![(leg("red"), 1.0)], mode).unwrap();
+            let pair = run(vec![(leg("red"), 1.0), (leg("blue"), 0.0)], mode).unwrap();
+            assert_eq!(single.result, pair.result);
+            assert!(pair.next_cursor.is_some());
+            let active = run(vec![(leg("red"), 1.0), (leg("blue"), 1.0)], mode).unwrap();
+            let QueryResult::Hits(hits) = &pair.result else { panic!("expected hits") };
+            assert_eq!(hits[0].highlights.as_ref().unwrap()["body"], [(0, 0, 3)]);
+            let QueryResult::Hits(hits) = &active.result else { panic!("expected hits") };
+            assert_eq!(hits[0].highlights.as_ref().unwrap()["body"], [(0, 0, 3), (0, 4, 8)]);
+            let err = run(vec![(leg("red"), f64::MAX), (leg("blue"), f64::MAX)], mode).unwrap_err();
+            assert_eq!(err.code, ErrorCode::ResourceLimit);
+        }
+    }
+}
+
+#[test]
+fn input_order_skips_batches_and_pages_without_sorting() {
+    use elmdb_engine::{RawSchema, RawType};
+    use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
+    use elmdb_wire::WireOp;
+
+    let eng = Engine::open(SimKvStore::new(SimKvConfig::default()), SimClock::new(1_000)).unwrap();
+    let types = [("Doc".into(), RawType::default())].into();
+    eng.set_schema(&RawSchema { types, relations: BTreeMap::new() }).unwrap();
+    eng.execute_batch(&["a", "b", "c"].map(|id| WireOp::Create {
+        type_name: "Doc".into(),
+        external_id: Some(id.into()),
+        fields: vec![],
+    }))
+    .unwrap();
+    let qe = QueryEngine::new(8);
+    let keys: Vec<_> = [EntityKey(3), EntityKey(2), EntityKey(1)].into_iter().cycle().take(BATCH_SIZE + 7).collect();
+    for mode in [ExecMode::Optimized, ExecMode::ForceUnoptimizedScan] {
+        for skip in [0, BATCH_SIZE + 1, keys.len(), keys.len() + 1] {
+            let source = LogicalNode::Source(SourceSpec::LiteralKeys(keys.clone()));
+            let slice = LogicalNode::OrderSlice {
+                input: Box::new(source),
+                order: OrderSpec::Input,
+                after: (skip != 0).then_some(Cursor::Offset(skip as u64)),
+                limit: Some(3),
+            };
+            let plan = LogicalPlan::new(LogicalNode::Terminal { input: Box::new(slice), terminal: TerminalSpec::Ids });
+            let output = qe.execute_with_mode(&eng, &plan, ExecBudgets::default(), mode).unwrap();
+            let expected: Vec<_> = keys.iter().skip(skip).take(3).copied().collect();
+            let cursor = (!expected.is_empty()).then_some(Cursor::Offset((skip + expected.len()) as u64));
+            assert_eq!(output.result, QueryResult::Ids(expected));
+            assert_eq!(output.next_cursor, cursor);
+        }
     }
 }

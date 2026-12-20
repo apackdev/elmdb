@@ -396,7 +396,7 @@ describe('@elmdb/ears algebraic QueryBuilder', () => {
     const hopLimitSpec = engine.query.of('Doc').search('fts', 'Alpha').hops({ relKinds: ['cites'], maxHops: 2 }).limit(2).toSpec();
     const hopSteps = hopLimitSpec.steps ?? [];
     const lastStep = hopSteps[hopSteps.length - 1];
-    expect(lastStep).toEqual({ kind: 'orderSlice', by: 'id', dir: 'asc', limit: 2 });
+    expect(lastStep).toEqual({ kind: 'orderSlice', by: 'input', dir: 'asc', limit: 2 });
 
     // P1-14 / Stage 1C: normalizeQueryValue rejects NaN, Infinity, -Infinity, and out-of-range BigInt with INVALID_ARGUMENT,
     // while accepting signed 64-bit BigInt literals cleanly.
@@ -767,4 +767,58 @@ it('projected local filters preserve field validation across empty results and s
   expect(seen).toEqual([{ title: 'Report' }]);
   expect(errors).toEqual(['UNKNOWN_FIELD']);
   expect(handle.active).toBe(false);
+});
+
+it('filters and watches full strings before projecting UTF-8 previews', async () => {
+  const { database } = temps.open({ schema: querySchema });
+  const engine = createEarsEngine({ database });
+  engine.create('Doc', { title: 'a🌲:public', category: 'eng', score: 1, body: '日本語' }, 'd');
+  const base = engine.query.of('Doc');
+  const q = base.preview('title', 4).preview('body', 6).filterLocal(row => String(row.fields['title']).endsWith('public'));
+  const expected = [{ id: 'd', typeName: 'Doc', trashed: false, fields: { title: 'a', score: 1, body: '日本' } }];
+  expect(q.all(['score'])).toEqual(expected);
+  expect(await q.allAsync(['score'])).toEqual(expected);
+  expect(q.first()).toEqual(base.preview('title', 4).preview('body', 6).first());
+  expect(q.explain({ kind: 'rows', fields: ['score'], previewFields: { title: 4, body: 6 } }))
+    .toMatchObject({ rows: expected });
+  expect(() => q.explain({ kind: 'rows', previewFields: { score: 1 } }))
+    .toThrowError(expect.objectContaining({ code: 'INVALID_ARGUMENT' }));
+
+  const seen: unknown[] = [];
+  const handle = q.watch(rows => seen.push(rows), { fields: ['score'], minGapMs: 0, adaptiveMultiplier: 0 });
+  for (const title of ['a🌲:draft', 'a🌲:public', 'a🌲:also-public']) {
+    engine.patch('d', { title });
+    engine.watches.flushSync();
+  }
+  handle.stop();
+  expect(seen).toEqual([expected, [], expected]);
+});
+
+it('slices literal and traversal results in their original order across pages', async () => {
+  const { database } = temps.open({ schema: querySchema });
+  const e = createEarsEngine({ database });
+  e.batch(b => {
+    for (const id of ['a', 'z', 'b']) b.create('Doc', { title: id, category: 'eng', score: 1, body: id }, id);
+    b.link('z', 'cites', 'b');
+    b.link('b', 'cites', 'a');
+  });
+  const seed = e.query.ids(['z']);
+  const graph = { relKinds: ['cites'], dir: 'out' as const, maxHops: 3 };
+  const literals = e.query.ids(['z', 'b', 'z', 'a']).where('score', 1);
+  const path = seed.shortestPath('a', graph);
+  const hops = seed.hops({ ...graph, minHops: 1 });
+  expect(literals.ids()).toEqual(['z', 'b', 'z', 'a']);
+  expect(path.ids()).toEqual(['z', 'b', 'a']);
+  expect(hops.ids()).toEqual(['b', 'a']);
+  for (const q of [literals, path, hops]) {
+    const ids = q.all().map(row => row.id);
+    expect(q.first()?.id).toBe(ids[0]);
+    expect((await q.firstAsync())?.id).toBe(ids[0]);
+    expect(q.limit(2).ids()).toEqual(ids.slice(0, 2));
+    expect(q.offset(1).limit(2).ids()).toEqual(ids.slice(1, 3));
+    expect(q.orderById().limit(2).ids()).toEqual([...ids].sort().slice(0, 2));
+    const first = q.limit(1).page();
+    expect(first.rows.map(row => row.id)).toEqual(ids.slice(0, 1));
+    expect(q.afterCursor(first.nextCursor!).ids()).toEqual(ids.slice(1));
+  }
 });

@@ -99,7 +99,7 @@ impl Database {
 
     #[inline]
     pub(super) fn enter_op(&self) -> Result<OpGuard<'_>> {
-        self.lifecycle.enter_op()
+        self.lifecycle.enter_scoped_op(|| self.has_active_txn() || self.has_active_read_scope())
     }
 
     #[inline]
@@ -173,8 +173,24 @@ impl Database {
         let compiled =
             eng.rename_type_with_before_commit(old_type, new_type, rewrite_ids, |hw_tx, seq, type_id, rewritten| {
                 if !rewritten.is_empty() {
+                    let dbs = eng.dbs();
                     let mut entries = Vec::new();
+                    let mut dependents = FxHashSet::default();
+                    let mut adj = hw_tx.cursor(dbs.adj)?;
                     for (old_ext, new_ext) in rewritten {
+                        // The physical keys did not change, but users see the new ID in
+                        // references and on both ends of a relation.
+                        let target = lookup_ext_id_in_txn(hw_tx, &dbs, new_ext)?
+                            .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "missing rewritten entity"))?;
+                        elmdb_engine::visit_referrers_with_cursor(&mut adj, target, |key, _| {
+                            dependents.insert(key);
+                        })?;
+                        let mut record_peer = |peer, _, _| {
+                            dependents.insert(peer);
+                            Ok(())
+                        };
+                        elmdb_engine::visit_adj_in_with_cursor(&mut adj, target, &[], &mut record_peer)?;
+                        elmdb_engine::visit_adj_out_with_cursor(&mut adj, target, &[], &mut record_peer)?;
                         entries.push(FeedDeltaEntry {
                             entity_id: old_ext.clone(),
                             type_id: type_id.0,
@@ -186,6 +202,10 @@ impl Database {
                             destroyed: false,
                         });
                     }
+                    drop(adj);
+                    let mut keys: Vec<_> = dependents.into_iter().collect();
+                    keys.sort_unstable();
+                    append_feed_rows(hw_tx, &dbs, &keys, &mut entries)?;
                     hw_tx
                         .write_feed_entries_in_tx(u64_to_seq(seq), entries)
                         .map_err(|e| ElmdbError::from(StorageError::from(e)))?;

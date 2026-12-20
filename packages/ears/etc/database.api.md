@@ -451,14 +451,14 @@ export interface EarsEngine {
     patch(id: string, fields: Record<string, unknown>): BatchResult;
     // (undocumented)
     readonly query: QueryRoot;
-    read<T>(fn: () => T): T;
+    read<T>(fn: SyncCallback<T>): T;
     // (undocumented)
     restore(id: string): BatchResult;
     setCounter(name: string, value: number): void;
     // (undocumented)
     setEmbeddings(indexName: string, id: string, vectors: ReadonlyArray<ReadonlyArray<number>>): void;
-    transact<T>(fn: () => T, opts?: TransactOptions): T;
-    transactWithReceipt<T>(fn: () => T, opts?: TransactOptions): TransactReceipt<T>;
+    transact<T>(fn: SyncCallback<T>, opts?: TransactOptions): T;
+    transactWithReceipt<T>(fn: SyncCallback<T>, opts?: TransactOptions): TransactReceipt<T>;
     // (undocumented)
     trash(id: string): BatchResult;
     // (undocumented)
@@ -469,7 +469,7 @@ export interface EarsEngine {
     upsert(typeName: string, row: {
         readonly id: string;
     } & Record<string, unknown>): BatchResult;
-    watch<T>(read: () => T, heard: (value: T, commit: number) => void): ClosureWatchHandle;
+    watch<T>(read: SyncCallback<T>, heard: (value: T, commit: number) => void): ClosureWatchHandle;
     // (undocumented)
     readonly watches: WatchController;
 }
@@ -1006,6 +1006,9 @@ export interface SourceOptions {
     // (undocumented)
     readonly includeTrashed?: boolean;
 }
+
+// @public
+export type SyncCallback<T> = () => T & (T extends Promise<unknown> ? never : unknown);
 
 // @public
 export interface TemporaryDatabaseHandle {

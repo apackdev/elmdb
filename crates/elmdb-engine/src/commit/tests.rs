@@ -4380,3 +4380,21 @@ fn aborting_parent_restores_active_hook_round_and_queued_changes() {
     assert_eq!(ctx.take_hook_round().unwrap().unwrap().entity_deltas[0].key, second);
     assert_eq!(ctx.edge_deltas()[0].key, edge);
 }
+
+#[test]
+fn incoming_references_stop_at_the_next_target_and_keep_each_field() {
+    let store = SimKvStore::new(SimKvConfig::default());
+    let mut txn = store.begin_write().unwrap();
+    let dbs = SystemDbs::open_or_create(&mut txn).unwrap();
+    for (target, source, field) in [(5, 6, 1), (5, 6, 257), (6, 7, 2)] {
+        txn.put(dbs.adj, &ref_in_key(EntityKey(target), EntityKey(source), FieldId(field)), &[]).unwrap();
+    }
+    let truncated = ref_in_key(EntityKey(8), EntityKey(6), FieldId(1));
+    txn.put(dbs.adj, &truncated[..18], &[]).unwrap();
+    let mut cursor = txn.cursor(dbs.adj).unwrap();
+    let mut refs = Vec::new();
+    visit_referrers_with_cursor(&mut cursor, EntityKey(5), |src, field| refs.push((src, field))).unwrap();
+    assert_eq!(refs, [(EntityKey(6), FieldId(1)), (EntityKey(6), FieldId(257))]);
+    let err = visit_referrers_with_cursor(&mut cursor, EntityKey(8), |_, _| unreachable!()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::Corrupted);
+}

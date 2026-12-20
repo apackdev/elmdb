@@ -476,12 +476,13 @@ fn randomized_optimizer_equivalence_oracle() {
             let mut order_for_cursor: Option<(OrderSpec, LogicalNode)> = None;
             if rng.gen_bool(3, 5) {
                 let dir = if rng.gen_bool(1, 2) { OrderDir::Asc } else { OrderDir::Desc };
-                let order = match rng.gen_range(6) {
+                let order = match rng.gen_range(7) {
                     0 => OrderSpec::EntityKey(dir),
                     1 => OrderSpec::Field { field: f_score, dir, locale: None },
                     2 => OrderSpec::Field { field: f_cat, dir, locale: None },
                     3 => OrderSpec::Field { field: f_num, dir, locale: None },
                     4 => OrderSpec::ExternalId(dir),
+                    5 => OrderSpec::Input,
                     _ => {
                         let loc = match rng.gen_range(3) {
                             0 => None,
@@ -558,6 +559,7 @@ fn randomized_optimizer_equivalence_oracle() {
                     && let Some(last) = rows.last()
                 {
                     let cursor = match &order_spec {
+                        OrderSpec::Input => Cursor::Offset(rows.len() as u64),
                         OrderSpec::EntityKey(_) => Cursor::EntityKey(last.key),
                         OrderSpec::ExternalId(_) => {
                             Cursor::Field { value: CanonicalValue::String(last.id.clone()), key: last.key }

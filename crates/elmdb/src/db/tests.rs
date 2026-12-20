@@ -2389,3 +2389,43 @@ fn database_open_existing_rejects_missing_and_raw_hardwood_and_opens_initialized
     assert!(!reopened.is_read_only());
     reopened.close().unwrap();
 }
+
+#[test]
+fn explicit_rerun_cannot_retarget_a_stored_watch() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    let schema = serde_json::from_value(serde_json::json!({
+        "types":{"Doc":{"fields":{}},"Other":{"fields":{}}}
+    }))
+    .unwrap();
+    db.set_schema(&schema).unwrap();
+    let query = |name: &str| -> QuerySpec {
+        serde_json::from_value(serde_json::json!({
+            "source":{"kind":"type","typeName":name},"steps":[],"terminal":{"kind":"ids"}
+        }))
+        .unwrap()
+    };
+    let policy = WatchPolicy { min_gap_ms: 0, adaptive_multiplier: 0, ..WatchPolicy::default() };
+    let (id, _) = db.register_query_watch(&query("Doc"), policy, 100).unwrap();
+    let add = |ty: &str, key: &str| {
+        db.execute_batch(&[WireOp::Create { type_name: ty.into(), external_id: Some(key.into()), fields: vec![] }])
+            .unwrap();
+    };
+    add("Doc", "d");
+    assert_eq!(db.next_due_watch(200, 0).watch_id, Some(id));
+    let err = db.rerun_query_watch(id, &query("Other"), 200, 1).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidArgument);
+    let DrainDueWatch::Ran { answer, changed, .. } = db.drain_due_watch(1_000, 0, Some(1)) else {
+        panic!("the rejected claim must be requeued")
+    };
+    assert!(changed);
+    assert_eq!(answer.into_json().body, crate::QueryAnswerBody::Ids { ids: vec!["d".into()] });
+    add("Other", "o");
+    assert!(db.watches_settled());
+    add("Doc", "e");
+    assert!(!db.watches_settled());
+    let (ans, changed) = db.rerun_query_watch(id, &query("Doc"), 1_100, 1).unwrap();
+    assert!(changed);
+    assert_eq!(ans.body, crate::QueryAnswerBody::Ids { ids: vec!["d".into(), "e".into()] });
+    assert!(db.watches_settled());
+}

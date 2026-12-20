@@ -327,6 +327,51 @@ pub fn dump(db: &Database, target: impl AsRef<Path>) -> Result<DumpReport> {
     Ok(report)
 }
 
+// An entity field starts under four containers (payload, entities, entity,
+// fields/extra). Each tagged object adds three (tag, entries, key/value pair).
+// The deepest scalar, a timestamp, needs two. Serde's default 128 cannot
+// represent every legal wire value. Enforce our physical bound before decode.
+const MAX_DUMP_DEPTH: usize = 4 + 3 * elmdb_wire::MAX_VALUE_DEPTH + 2;
+
+fn check_dump_depth(raw: &[u8]) -> Result<()> {
+    let mut depth = 0;
+    let mut bytes = raw.iter();
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'"' => {
+                while let Some(c) = bytes.next() {
+                    match c {
+                        b'\\' => {
+                            bytes.next();
+                        }
+                        b'"' => break,
+                        _ => {}
+                    }
+                }
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > MAX_DUMP_DEPTH {
+                    return Err(ElmdbError::new(ErrorCode::InvalidArgument, "dump nesting exceeds the format limit"));
+                }
+            }
+            // Leave syntax errors to the JSON decoder.
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn parse_dump(raw: &[u8]) -> Result<DumpPayload> {
+    check_dump_depth(raw)?;
+    let mut decoder = serde_json::Deserializer::from_slice(raw);
+    decoder.disable_recursion_limit();
+    DumpPayload::deserialize(&mut decoder)
+        .and_then(|payload| decoder.end().map(|()| payload))
+        .map_err(|e| ElmdbError::new(ErrorCode::InvalidArgument, format!("invalid dump file: {e}")))
+}
+
 /// Atomically loads a v3 dump file into a brand-new database at `target_dir` (staged beside `target_dir`
 /// so failures never leave a half-populated DB), rebuilding every derived index and verifying cleanliness.
 pub fn load(dump_file: impl AsRef<Path>, target_dir: impl AsRef<Path>) -> Result<DumpReport> {
@@ -352,8 +397,7 @@ pub fn load(dump_file: impl AsRef<Path>, target_dir: impl AsRef<Path>) -> Result
     }
 
     let raw = fs::read(dump_file).map_err(|e| ElmdbError::new(ErrorCode::Io, e.to_string()))?;
-    let payload: DumpPayload = serde_json::from_slice(&raw)
-        .map_err(|e| ElmdbError::new(ErrorCode::InvalidArgument, format!("invalid dump file: {e}")))?;
+    let payload = parse_dump(&raw)?;
     if payload.format_version != DUMP_FORMAT_VERSION {
         return Err(ElmdbError::new(
             ErrorCode::InvalidArgument,
@@ -550,7 +594,7 @@ fn hex_nibble(c: u8) -> Result<u8> {
 /// Exercises dump payload JSON deserialization and canonical value coercion without panicking.
 #[doc(hidden)]
 pub fn fuzz_parse_dump_payload(data: &[u8]) -> bool {
-    let Ok(payload) = serde_json::from_slice::<DumpPayload>(data) else {
+    let Ok(payload) = parse_dump(data) else {
         return false;
     };
     if payload.format_version != DUMP_FORMAT_VERSION {
@@ -577,6 +621,65 @@ pub fn fuzz_parse_dump_payload(data: &[u8]) -> bool {
 mod stage1c2b_dump_tests {
     use super::*;
     use crate::protocol::{RelationDefinition, TypeDefinition};
+
+    #[test]
+    fn dump_round_trips_the_full_wire_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Database::open(dir.path().join("src"), OpenOptions::default()).unwrap();
+        let schema = serde_json::from_value(serde_json::json!({
+            "types":{"Doc":{"additionalFields":true,"fields":{}}},"relations":{}
+        }))
+        .unwrap();
+        source.set_schema(&schema).unwrap();
+        let mut fields = Vec::new();
+        for (id, depth) in [("original", 42), ("objects", 64), ("arrays", 64), ("mixed", 64)] {
+            let mut v = CanonicalValue::Timestamp { ms: 1, ns: 7 };
+            for n in 0..depth {
+                v = if id == "arrays" || (id == "mixed" && n % 2 == 0) {
+                    CanonicalValue::Array(vec![v])
+                } else {
+                    CanonicalValue::Object(vec![("x\\\"[{".into(), v)])
+                };
+            }
+            fields.push((id.to_string(), v));
+        }
+        source
+            .execute_batch(&[WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some("doc".into()),
+                fields: fields.clone(),
+            }])
+            .unwrap();
+        let file = dir.path().join("dump.json");
+        let dest = dir.path().join("dest");
+        let report = dump(&source, &file).unwrap();
+        assert_eq!(load(&file, &dest).unwrap().entities, report.entities);
+        let db = Database::open_existing(&dest, OpenOptions::default()).unwrap();
+        let row = db.get_row("doc").unwrap().unwrap();
+        assert_eq!(row.fields, fields.into_iter().collect());
+        let mut data = fs::read(&file).unwrap();
+        assert!(fuzz_parse_dump_payload(&data));
+        data.push(b'0');
+        assert!(!fuzz_parse_dump_payload(&data));
+    }
+
+    #[test]
+    fn dump_container_budget_counts_json_structure_only() {
+        let limit = 198;
+        for open in ['[', '{'] {
+            check_dump_depth(open.to_string().repeat(limit).as_bytes()).unwrap();
+            assert!(check_dump_depth(open.to_string().repeat(limit + 1).as_bytes()).is_err());
+        }
+        for pair in ["[]", "{}"] {
+            check_dump_depth(pair.repeat(limit + 1).as_bytes()).unwrap();
+        }
+        // Ignore delimiters inside an escaped string, then resume counting
+        // at the next value in the same array.
+        let quoted = serde_json::to_string(&"a\\\"[{".repeat(limit)).unwrap();
+        let siblings = |n| format!("[{quoted},{}0{}]", "[".repeat(n), "]".repeat(n));
+        check_dump_depth(siblings(limit - 1).as_bytes()).unwrap();
+        assert!(check_dump_depth(siblings(limit).as_bytes()).is_err());
+    }
 
     #[test]
     fn dump_v3_roundtrips_caught_up_cursors_omits_stale_and_enforces_active_constraints() {

@@ -81,8 +81,24 @@ impl Database {
         Ok(())
     }
 
+    /// Check scope on the calling thread, before dispatching work to another thread.
+    /// A query on an unrelated database remains independent of this transaction.
+    #[doc(hidden)]
+    pub fn check_async_query(&self) -> Result<()> {
+        self.forbid_active_scope("queryAsync")?;
+        self.forbid_same_path_other_handle_read("queryAsync")
+    }
+
+    /// Maintenance jobs obey their synchronous admission rules on the originating thread.
+    #[doc(hidden)]
     #[inline]
-    pub(super) fn forbid_inside_txn(&self, op_name: &str) -> Result<()> {
+    pub fn forbid_inside_txn(&self, op_name: &str) -> Result<()> {
+        self.forbid_active_scope(op_name)?;
+        self.forbid_cross_db_write(op_name)
+    }
+
+    #[inline]
+    fn forbid_active_scope(&self, op_name: &str) -> Result<()> {
         self.forbid_inside_read_scope(op_name)?;
         if self.has_active_txn() {
             return Err(ElmdbError::new(
@@ -90,7 +106,7 @@ impl Database {
                 format!("'{op_name}' cannot be called inside an active transact() or beforeCommit hook"),
             ));
         }
-        self.forbid_cross_db_write(op_name)
+        Ok(())
     }
 
     pub(super) fn with_active_ctx<R>(
@@ -715,6 +731,26 @@ pub(super) struct RestoreCtxGuard {
     ctx: Option<TxnCtx<'static, HardwoodKvStore, SystemClock>>,
 }
 
+/// Resolve a sorted set of affected keys from row headers, without reading field blobs.
+pub(super) fn append_feed_rows(
+    txn: &impl KvRead,
+    dbs: &elmdb_engine::SystemDbs,
+    keys: &[EntityKey],
+    entries: &mut Vec<FeedDeltaEntry>,
+) -> Result<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let ne_keys: Vec<_> = keys.iter().map(|key| key.to_ne_bytes()).collect();
+    txn.get_many_with(dbs.entities, &ne_keys, |_, opt_raw| -> Result<()> {
+        if let Some(raw) = opt_raw {
+            let (hdr, _) = decode_row_header_ref(raw)?;
+            entries.push(FeedDeltaEntry { entity_id: hdr.ext_id.to_owned(), type_id: hdr.type_id.0, destroyed: false });
+        }
+        Ok(())
+    })
+}
+
 /// Writes same-commit `TREE_FEED` entries for all coalesced entity mutations and living relation
 /// endpoints, and prunes `TREE_FEED` below `min(active cursors)` once at unit commit finalization
 /// whenever any cursor was advanced or reset in this unit (`api-decisions.md` §14).
@@ -751,20 +787,7 @@ pub(super) fn finalize_hardwood_feed_and_cursors(
         .collect();
     edge_endpoints.sort_unstable();
     edge_endpoints.dedup();
-    if !edge_endpoints.is_empty() {
-        let ne_keys: Vec<[u8; 8]> = edge_endpoints.iter().map(|ek| ek.to_ne_bytes()).collect();
-        ctx.txn().get_many_with(ctx.dbs().entities, &ne_keys, |_, opt_raw| -> Result<()> {
-            if let Some(raw) = opt_raw {
-                let (hdr, _) = decode_row_header_ref(raw)?;
-                entries.push(FeedDeltaEntry {
-                    entity_id: hdr.ext_id.to_owned(),
-                    type_id: hdr.type_id.0,
-                    destroyed: false,
-                });
-            }
-            Ok(())
-        })?;
-    }
+    append_feed_rows(ctx.txn(), &ctx.dbs(), &edge_endpoints, &mut entries)?;
 
     let hw_tx = ctx.txn_mut();
     if !entries.is_empty() {

@@ -714,6 +714,9 @@ fn stage1c2b_list_cursors_for_dump_tracks_caught_up_behind_pass_reset_and_foreig
             },
         )
         .unwrap();
+        // A numeric continuation refers to published history, not a pending sequence.
+        hw.commit().unwrap();
+        let mut hw = store.begin_lazy_write().unwrap();
         hw.advance_cursor_in_tx(
             "mid_key",
             None,

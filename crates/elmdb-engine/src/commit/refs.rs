@@ -1,5 +1,30 @@
 use super::*;
 
+/// Visits the (row, field) pairs whose resolved value depends on this entity's external ID.
+/// Reuse the adjacency cursor across targets and both directions of incident relations.
+pub fn visit_referrers_with_cursor<'a>(
+    cur: &mut impl KvCursor<'a>,
+    target: EntityKey,
+    mut visit: impl FnMut(EntityKey, FieldId),
+) -> Result<()> {
+    let mut prefix = [0u8; 9];
+    prefix[0] = TAG_REF_IN;
+    prefix[1..].copy_from_slice(&target.to_be_bytes());
+    let mut entry = cur.seek_ge(&prefix)?;
+    while let Some((key, _)) = entry {
+        if !key.starts_with(&prefix) {
+            break;
+        }
+        if key.len() != 19 {
+            return Err(ElmdbError::new(ErrorCode::Corrupted, "invalid incoming reference key"));
+        }
+        let referrer = EntityKey::from_be_bytes(key[9..17].try_into().expect("8"));
+        visit(referrer, FieldId(u16::from_be_bytes([key[17], key[18]])));
+        entry = cur.next()?;
+    }
+    Ok(())
+}
+
 impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
     pub(super) fn update_ref_in_for_row(
         &mut self,
@@ -29,25 +54,11 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
     }
 
     pub(super) fn enforce_ref_in_on_destroy(&mut self, target: EntityKey, target_ext_id: &str) -> Result<()> {
-        let mut prefix = [0u8; 9];
-        prefix[0] = TAG_REF_IN;
-        prefix[1..9].copy_from_slice(&target.to_be_bytes());
-
-        // Collect referrers first before mutating LMDB.
-        let mut refs: Vec<(EntityKey, FieldId)> = Vec::new();
-        {
-            let mut cur = self.txn.cursor(self.engine.dbs.adj)?;
-            let mut entry = cur.seek_ge(&prefix)?;
-            while let Some((k, _)) = entry {
-                if k.len() != 19 || k[0..9] != prefix {
-                    break;
-                }
-                let referrer = EntityKey::from_be_bytes(k[9..17].try_into().expect("8"));
-                let fid = FieldId(u16::from_be_bytes([k[17], k[18]]));
-                refs.push((referrer, fid));
-                entry = cur.next()?;
-            }
-        }
+        // Release the cursor before rewriting any of the referrer rows.
+        let mut refs = Vec::new();
+        visit_referrers_with_cursor(&mut self.txn.cursor(self.engine.dbs.adj)?, target, |row, field| {
+            refs.push((row, field));
+        })?;
         if refs.is_empty() {
             return Ok(());
         }

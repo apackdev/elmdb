@@ -295,13 +295,21 @@ pub(crate) fn advance_cursor_in_unit(
     let reads_from = tx.reads_from()?;
     let this_commit = crate::store::tx_commit_seq(tx)?;
 
+    // Hardwood accepts the pending sequence for symbolic placement. A numeric
+    // target must already be in history, even if this very write would create it.
     let position = match &spec.position {
+        CursorPositionTarget::Concrete(p) if p.sequence == this_commit => {
+            return Err(HardwoodError::NotInHistory { seq: this_commit });
+        }
         CursorPositionTarget::Concrete(p) => p.clone(),
         CursorPositionTarget::ThisCommit => ChangedPosition::at(this_commit),
         CursorPositionTarget::ReadsFrom => ChangedPosition::at(reads_from),
     };
     let pass = match spec.pass {
         CursorPassTarget::None => None,
+        CursorPassTarget::Concrete(s) if s == this_commit => {
+            return Err(HardwoodError::NotInHistory { seq: this_commit });
+        }
         CursorPassTarget::Concrete(s) => Some(s),
         CursorPassTarget::ThisCommit => Some(this_commit),
         CursorPassTarget::ReadsFrom => Some(reads_from),
@@ -526,4 +534,52 @@ pub fn prune_feed_to_active_cursors_tx(tx: &mut Tx<'_>) -> Result<Option<Seq>, H
         return Ok(None);
     };
     prune_feed_below_tx(tx, floor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_symbolic_targets_can_name_the_pending_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::HardwoodStore::open(dir.path()).unwrap();
+        let (cursor, commit) = store
+            .write(|tx| {
+                let pending = crate::tx_commit_seq(tx)?;
+                let position = CursorPositionTarget::Concrete(ChangedPosition::at(pending));
+                let pass = CursorPassTarget::Concrete(pending);
+                for (pos, target) in [
+                    (position.clone(), CursorPassTarget::None),
+                    (position, CursorPassTarget::ReadsFrom),
+                    (CursorPositionTarget::ReadsFrom, pass),
+                ] {
+                    let spec = CursorAdvanceSpec { position: pos, pass: target, version: 1 };
+                    let result = advance_cursor_tx(tx, "test", None, &spec);
+                    assert!(matches!(result,Err(HardwoodError::NotInHistory{seq}) if seq == pending));
+                    assert!(read_cursor_tx(tx, "test")?.is_none());
+                }
+                let spec = CursorAdvanceSpec {
+                    position: CursorPositionTarget::ThisCommit,
+                    pass: CursorPassTarget::ThisCommit,
+                    version: 1,
+                };
+                advance_cursor_tx(tx, "test", None, &spec)
+            })
+            .unwrap();
+        assert_eq!(cursor.position.sequence, commit.seq);
+        assert_eq!(cursor.pass, Some(commit.seq));
+        let (next, _) = store
+            .write(|tx| {
+                let spec = CursorAdvanceSpec {
+                    position: CursorPositionTarget::Concrete(cursor.position.clone()),
+                    pass: CursorPassTarget::Concrete(commit.seq),
+                    version: 2,
+                };
+                advance_cursor_tx(tx, "test", Some(&cursor), &spec)
+            })
+            .unwrap();
+        assert_eq!(next.pass, Some(commit.seq));
+        assert_eq!(next.position, cursor.position);
+    }
 }

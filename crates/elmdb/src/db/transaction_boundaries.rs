@@ -407,3 +407,55 @@ fn cursor_reset_and_schema_opens_respect_the_transaction_owner() {
     assert_eq!(db.get_counter("writer").unwrap(), 0);
     Database::check_schema_open().unwrap();
 }
+
+#[test]
+fn rewrite_ids_reports_resolved_references_and_both_edge_directions_once() {
+    use crate::{CanonicalValue, EntityTarget};
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    let schema: Schema = serde_json::from_value(json!({
+        "types": {
+            "Author":{"fields":{}},
+            "Post":{"fields":{"writer":{"type":"ref","to":["Author"],"onDelete":"restrict","optional":true}}}
+        },
+        "relations":{"by":{"cardinality":"manyToMany","endpoints":[
+            {"source":"Post","target":"Author"},{"source":"Author","target":"Post"}
+        ]}}
+    }))
+    .unwrap();
+    db.set_schema(&schema).unwrap();
+    insert(&db, "Author", "Author-1");
+    insert(&db, "Author", "stable");
+    for id in ["ref", "both"] {
+        db.execute_batch(&[WireOp::Create {
+            type_name: "Post".into(),
+            external_id: Some(id.into()),
+            fields: vec![("writer".into(), CanonicalValue::String("Author-1".into()))],
+        }])
+        .unwrap();
+    }
+    for id in ["from", "to", "unaffected"] {
+        insert(&db, "Post", id);
+    }
+    for (src, dst) in [("both", "Author-1"), ("from", "Author-1"), ("Author-1", "to"), ("stable", "unaffected")] {
+        db.execute_batch(&[WireOp::Link {
+            source: EntityTarget::ExternalId(src.into()),
+            target: EntityTarget::ExternalId(dst.into()),
+            rel_kind: "by".into(),
+            weight: None,
+            info: None,
+        }])
+        .unwrap();
+    }
+    let start = ChangedPosition::at(u64_to_seq(db.last_commit().unwrap()));
+    db.rename_type("Author", "Person", true).unwrap();
+    let seq = u64_to_seq(db.last_commit().unwrap());
+    assert_eq!(db.get_field("ref", "writer").unwrap(), Some(CanonicalValue::String("Person-1".into())));
+    let delta = db.changed_since(&["Post"], &start, 8).unwrap();
+    assert!(delta.complete && delta.done);
+    assert_eq!(delta.ids, ["both", "from", "ref", "to"]);
+    assert_eq!(delta.sequences, [seq; 4]);
+    assert!(delta.destroyed.is_empty());
+    db.rename_type("Person", "Member", false).unwrap();
+    assert!(db.changed_since(&["Post"], &delta.next, 8).unwrap().ids.is_empty());
+}

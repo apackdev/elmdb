@@ -26,7 +26,7 @@ elmdb-query.workspace = true
 elmdb-invalidation.workspace = true
 rustc-hash.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["unbounded_depth"] }
 sha2.workspace = true
 schemars = { workspace = true, optional = true }
 ts-rs = { workspace = true, optional = true }

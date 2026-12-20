@@ -1849,7 +1849,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
           if (serialized === lastFilteredJson) return;
           lastFilteredJson = serialized;
         }
-        if (watch.active) deliver(filtered);
+        if (watch.active) return deliver(filtered);
       },
       opts,
       dedupPostFilter
@@ -1868,7 +1868,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
         if (answer.kind !== 'ids') {
           throw new EarsError('INTERNAL', `Expected 'ids' watch answer, got '${answer.kind}'`);
         }
-        callback(answer.ids);
+        return callback(answer.ids);
       },
       opts,
     );
@@ -1882,7 +1882,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
         if (answer.kind !== 'hits') {
           throw new EarsError('INTERNAL', `Expected 'hits' watch answer, got '${answer.kind}'`);
         }
-        callback(answer.hits);
+        return callback(answer.hits);
       },
       opts,
     );
@@ -1896,7 +1896,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
         if (answer.kind !== 'count') {
           throw new EarsError('INTERNAL', `Expected 'count' watch answer, got '${answer.kind}'`);
         }
-        callback(answer.count);
+        return callback(answer.count);
       },
       opts,
     );

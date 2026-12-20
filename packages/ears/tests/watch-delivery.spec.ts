@@ -545,3 +545,92 @@ test('a clock failure preserves an earlier wake and never strands a closure barr
   await watch.caughtUp({ get soon() { watch.stop(); return true; } });
   expect(owner.watches.activeCount).toBe(0);
 });
+
+test('barriers inside nested reads capture the published head after the snapshot closes', async t => {
+  const { a, b, clock, read, otherHandle } = fixture(t);
+  const writer = otherHandle();
+  const delivered: unknown[] = [];
+  const w = a.watch(read, n => delivered.push(n));
+  clock.advance(0);
+  expect(delivered).toEqual([0]);
+  let barrier: Promise<unknown> | undefined;
+  b.read(() => {
+    expect(read()).toBe(0);
+    writer.patch('d', { n: 1 });
+    a.transact(() => {
+      barrier = w.caughtUp({ soon: true }).then(() => delivered.at(-1));
+    }, { readOnly: true });
+    expect(read()).toBe(0);
+  });
+  // A barrier only needs one request. No cross-process wake is installed.
+  clock.advance(0);
+  await expect(barrier).resolves.toBe(1);
+  expect(delivered).toEqual([0, 1]);
+  w.stop();
+});
+
+test('raw and admin maintenance wake every owner after completion', async t => {
+  const { a, b, db } = fixture(t);
+  a.admin.declare({ types: { Doc: { fields: { n: { type: 'integer' } },
+    indexes: { sorted: { kind: 'value', fields: ['n'] } } } }, relations: {} });
+  const seen: number[][] = [[], []];
+  for (const [index, engine] of [a, b].entries()) {
+    engine.watch(() => engine.lastCommit(), seq => seen[index]!.push(seq));
+    engine.watches.flushSync();
+  }
+  for (const rebuild of [
+    () => db.rebuild('sorted'), () => db.rebuildAsync('sorted'),
+    () => a.admin.rebuild('sorted'), () => a.admin.rebuildAsync('sorted'),
+  ]) {
+    const before = a.lastCommit();
+    await rebuild();
+    expect(a.lastCommit()).toBeGreaterThan(before);
+    for (const engine of [a, b]) {
+      engine.watches.flushSync();
+      await engine.watches.settledAsync();
+    }
+    expect(seen[0]!.at(-1)).toBe(a.lastCommit());
+    expect(seen[1]).toEqual(seen[0]);
+  }
+  expect(seen[0]).toHaveLength(5);
+});
+
+test('synchronous scopes refuse declared async callbacks before the first edit', async t => {
+  const { a, errors, clock, read } = fixture(t);
+  let calls = 0;
+  const late = async () => {
+    calls++;
+    await Promise.resolve();
+    a.patch('d', { n: 2 });
+  };
+  const refused = expect.objectContaining({ code: 'ASYNC_CALLBACK_FORBIDDEN' });
+  // @ts-expect-error async transactions are invalid even when the result is ignored
+  expect(() => a.transact(late)).toThrowError(refused);
+  // @ts-expect-error read-only callbacks are synchronous too
+  expect(() => a.read(late)).toThrowError(refused);
+  // @ts-expect-error direct return of a rejected Promise
+  expect(() => a.transactWithReceipt(() => Promise.reject('aborted'))).toThrowError(refused);
+  expect(() => a.batch(late)).toThrowError(refused);
+  const off = a.beforeCommit(['Doc'], late as () => void);
+  expect(() => a.patch('d', { n: 1 })).toThrowError(refused);
+  off();
+  // @ts-expect-error watch dependencies must be read synchronously
+  const w = a.watch(late, () => {});
+  clock.advance(0);
+  w.stop();
+  expect(errors).toHaveLength(1);
+  await Promise.resolve();
+  expect(calls).toBe(0);
+  expect(read()).toBe(0);
+});
+
+test('promise rejections from listeners reach their watch error handler', async t => {
+  const { a, errors, clock, read } = fixture(t);
+  const w = a.watch(read, async () => { throw new Error('closure'); });
+  const q = a.query.of('Doc').watch(async () => { throw new Error('query'); });
+  clock.advance(0);
+  await Promise.resolve();
+  expect(errors.sort()).toEqual(['closure', 'query']);
+  w.stop();
+  q.stop();
+});

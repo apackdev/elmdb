@@ -382,6 +382,9 @@ fn cursor_reset_and_schema_opens_respect_the_transaction_owner() {
     db.transact_scoped(TransactOptions::default(), || db.advance_cursor("p", None, &spec)).unwrap();
     let check = || {
         assert_eq!(Database::check_schema_open().unwrap_err().code, ErrorCode::InvalidArgument);
+        assert_eq!(db.check_async_query().unwrap_err().code, ErrorCode::InvalidArgument);
+        assert_eq!(sibling.check_async_query().unwrap_err().code, ErrorCode::InvalidArgument);
+        different.check_async_query().unwrap();
         assert_eq!(sibling.read_cursor("p").unwrap_err().code, ErrorCode::InvalidArgument);
         assert!(different.read_cursor("p").unwrap().is_none());
         assert_eq!(sibling.close().unwrap_err().code, ErrorCode::InvalidArgument);

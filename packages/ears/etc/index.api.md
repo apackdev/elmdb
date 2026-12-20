@@ -500,14 +500,14 @@ export interface EarsEngine {
     patch(id: string, fields: Record<string, unknown>): BatchResult;
     // (undocumented)
     readonly query: QueryRoot;
-    read<T>(fn: () => T): T;
+    read<T>(fn: SyncCallback<T>): T;
     // (undocumented)
     restore(id: string): BatchResult;
     setCounter(name: string, value: number): void;
     // (undocumented)
     setEmbeddings(indexName: string, id: string, vectors: ReadonlyArray<ReadonlyArray<number>>): void;
-    transact<T>(fn: () => T, opts?: TransactOptions): T;
-    transactWithReceipt<T>(fn: () => T, opts?: TransactOptions): TransactReceipt<T>;
+    transact<T>(fn: SyncCallback<T>, opts?: TransactOptions): T;
+    transactWithReceipt<T>(fn: SyncCallback<T>, opts?: TransactOptions): TransactReceipt<T>;
     // (undocumented)
     trash(id: string): BatchResult;
     // (undocumented)
@@ -518,7 +518,7 @@ export interface EarsEngine {
     upsert(typeName: string, row: {
         readonly id: string;
     } & Record<string, unknown>): BatchResult;
-    watch<T>(read: () => T, heard: (value: T, commit: number) => void): ClosureWatchHandle;
+    watch<T>(read: SyncCallback<T>, heard: (value: T, commit: number) => void): ClosureWatchHandle;
     // (undocumented)
     readonly watches: WatchController;
 }
@@ -1078,6 +1078,9 @@ export interface SourceOptions {
 }
 
 // @public
+export type SyncCallback<T> = () => T & (T extends Promise<unknown> ? never : unknown);
+
+// @public
 export function toEarsError(error: unknown, fallbackCode?: EarsErrorCode): EarsError;
 
 export { TransactOptions }
@@ -1156,7 +1159,7 @@ export interface TypedEars<TSchema extends EarsSchemaShape> {
     // (undocumented)
     readonly query: TypedQueryRoot<TSchema>;
     // (undocumented)
-    read<T>(fn: () => T): T;
+    read<T>(fn: SyncCallback<T>): T;
     // (undocumented)
     restore(id: EARS.EntityId<EntityTypeName<TSchema>>): BatchResult;
     // (undocumented)
@@ -1164,9 +1167,9 @@ export interface TypedEars<TSchema extends EarsSchemaShape> {
     // (undocumented)
     setEmbeddings(indexName: string, id: EARS.EntityId<EntityTypeName<TSchema>>, vectors: ReadonlyArray<ReadonlyArray<number>>): void;
     // (undocumented)
-    transact<T>(fn: () => T, opts?: TransactOptions): T;
+    transact<T>(fn: SyncCallback<T>, opts?: TransactOptions): T;
     // (undocumented)
-    transactWithReceipt<T>(fn: () => T, opts?: TransactOptions): TransactReceipt<T>;
+    transactWithReceipt<T>(fn: SyncCallback<T>, opts?: TransactOptions): TransactReceipt<T>;
     // (undocumented)
     trash(id: EARS.EntityId<EntityTypeName<TSchema>>): BatchResult;
     // (undocumented)
@@ -1178,7 +1181,7 @@ export interface TypedEars<TSchema extends EarsSchemaShape> {
         readonly id: EARS.UpsertId<TName>;
     } & Omit<Partial<TSchema['entities'][TName]>, 'id'>): BatchResult;
     // (undocumented)
-    watch<T>(read: () => T, heard: (value: T, commit: number) => void): ClosureWatchHandle;
+    watch<T>(read: SyncCallback<T>, heard: (value: T, commit: number) => void): ClosureWatchHandle;
     // (undocumented)
     readonly watches: () => WatchController;
 }

@@ -1,7 +1,7 @@
 import type { BatchResult, QueryAnswer, QuerySpec, RelationRow, TransactOptions } from 'elmdb';
-import { isThenable, type BatchSlot, type BatchWriter, type LinkOptions } from './batch.ts';
+import { type SyncCallback, type BatchSlot, type BatchWriter, type LinkOptions } from './batch.ts';
 import type { CommitDelta, EdgeDirection, TransactReceipt } from './database.ts';
-import type { EarsAdmin, EarsEngine, ClosureWatchHandle } from './engine.ts';
+import type { BeforeCommitHook, EarsAdmin, EarsEngine, ClosureWatchHandle } from './engine.ts';
 import type { EntityRow, QueryBuilder, SourceOptions } from './query.ts';
 import type { WatchController } from './watch.ts';
 
@@ -212,9 +212,9 @@ export interface TypedEars<TSchema extends EarsSchemaShape> {
     vectors: ReadonlyArray<ReadonlyArray<number>>,
   ): void;
   batch(fn: (batch: TypedBatchWriter<TSchema>) => void): BatchResult;
-  read<T>(fn: () => T): T;
-  transact<T>(fn: () => T, opts?: TransactOptions): T;
-  transactWithReceipt<T>(fn: () => T, opts?: TransactOptions): TransactReceipt<T>;
+  read<T>(fn: SyncCallback<T>): T;
+  transact<T>(fn: SyncCallback<T>, opts?: TransactOptions): T;
+  transactWithReceipt<T>(fn: SyncCallback<T>, opts?: TransactOptions): TransactReceipt<T>;
   lastCommit(): number;
   nextCounter(name: string): number;
   getCounter(name: string): number;
@@ -223,7 +223,7 @@ export interface TypedEars<TSchema extends EarsSchemaShape> {
     typeNames: readonly EntityTypeName<TSchema>[] | null,
     callback: TypedBeforeCommitHook<TSchema>,
   ): () => void;
-  watch<T>(read: () => T, heard: (value: T, commit: number) => void): ClosureWatchHandle;
+  watch<T>(read: SyncCallback<T>, heard: (value: T, commit: number) => void): ClosureWatchHandle;
 }
 
 /**
@@ -310,7 +310,7 @@ export function defineEars<TSchema extends EarsSchemaShape>(
       getEngine().setEmbeddings(indexName, id, vectors);
     },
     batch(fn) {
-      return getEngine().batch((raw: BatchWriter) => fn(raw as unknown as TypedBatchWriter<TSchema>));
+      return getEngine().batch(fn as unknown as (writer: BatchWriter) => void);
     },
     read(fn) {
       return getEngine().read(fn);
@@ -334,14 +334,9 @@ export function defineEars<TSchema extends EarsSchemaShape>(
       getEngine().setCounter(name, value);
     },
     beforeCommit(typeNames, callback) {
-      return getEngine().beforeCommit(typeNames, (delta) => {
-        const ret = callback(delta);
-        if (typeof ret === 'function') {
-          if (isThenable(ret)) return ret as unknown as void;
-          return (raw: BatchWriter) => ret(raw as unknown as TypedBatchWriter<TSchema>);
-        }
-        return ret;
-      });
+      // The typed writer is a compile-time view of the same runtime writer.
+      // Preserve callback identity for the synchronous callback check.
+      return getEngine().beforeCommit(typeNames, callback as unknown as BeforeCommitHook);
     },
     watch(read, heard) {
       return getEngine().watch(read, heard);

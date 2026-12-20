@@ -46,6 +46,7 @@ export {
   createBatchWriter,
   encodeBatch,
   type BatchWriter,
+  type SyncCallback,
   type EntityTarget,
   type LinkOptions,
 } from './batch.ts';

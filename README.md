@@ -120,6 +120,10 @@ npm ci && npm run build
 
 ## Durability & Concurrency
 
+Keep read, transaction, batch, hook and watch-read callbacks synchronous. Start worker queries, maintenance and durability waits outside the unit. EARS rejects declared async callbacks before invocation and rejects a Promise returned by a synchronous callback. Returning a Promise rolls the unit back, but JavaScript can still run any work the callback already scheduled. In TypeScript, use `SyncCallback<T>` for generic wrappers around reads and transactions.
+
+A watch barrier requested inside a pinned read checks the published head once the outermost read returns. Direct and admin rebuilds notify every engine sharing the database handle when maintenance finishes.
+
 - **MVCC snapshots:** Readers never block writers; `read()` and `transact({ readOnly: true })` run zero-hop on the owner thread in one snapshot, while `queryAsync`, `checkAsync`, `rebuildAsync`, `backupAsync`, and `flushAsync` run on Node's worker pool without blocking the event loop.
 - **Decoupled crash-safe durability (`hardwood`):** Commits return deterministic receipts (`transactWithReceipt`), non-blocking durability queries (`admin.durable(seq)`), off-thread coalesced durability waits (`admin.waitDurable(seq)`), history-guarded transactions (`{ holds: seq }`), and automatic crash-tail reporting (`openReport.restored`).
 - **Deterministic Simulation Testing (DST):** The entire engine runs against `elmdb-sim`'s fault-injecting storage substrate and `hardwood` to prove linearizability, crash recovery, index equivalence, and zero-false-negative watch invalidation.

@@ -380,11 +380,12 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          issues_json=$(gh issue list --label mutants --state open --json number,title,body)
-          ISSUES_JSON="$issues_json" python3 - <<'PY'
-          import json, os, re
+          python3 - <<'PY'
+          import json, os, pathlib, re, subprocess
 
-          issues = json.loads(os.environ["ISSUES_JSON"])
+          issues = json.loads(subprocess.check_output(
+              ["gh", "issue", "list", "--label", "mutants", "--state", "open", "--json", "number,body"]
+          ))
           verifiable = []
           for it in issues:
               body = it.get("body") or ""
@@ -397,8 +398,9 @@ jobs:
                   if mutants:
                       verifiable.append({"number": it["number"], "mutants": mutants})
 
-          with open("verifiable.json", "w", encoding="utf-8") as f:
-              json.dump(verifiable, f)
+          # Checkout below can clear the workspace before the verifier reads this list.
+          manifest = pathlib.Path(os.environ["RUNNER_TEMP"]) / "verifiable.json"
+          manifest.write_text(json.dumps(verifiable), encoding="utf-8")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"count={len(verifiable)}\n")
           print(f"Found {len(verifiable)} open Linux-verifiable mutants issue(s).")
@@ -432,7 +434,8 @@ jobs:
           python3 - <<'PY'
           import json, os, pathlib, subprocess
 
-          verifiable = json.loads(pathlib.Path("verifiable.json").read_text(encoding="utf-8"))
+          manifest = pathlib.Path(os.environ["RUNNER_TEMP"]) / "verifiable.json"
+          verifiable = json.loads(manifest.read_text(encoding="utf-8"))
           commit = os.environ["COMMIT"]
           run_url = os.environ["RUN"]
 

@@ -165,6 +165,41 @@ pub(crate) fn call_js_hook_sync<'env>(
     unsafe { Unknown::from_napi_value(raw_env, ret) }.map_err(|e| extract_and_clear_hook_error(env, e))
 }
 
+/// Capture Node's function brand check once per handle. It works across realms and
+/// does not inspect user-defined properties of the callback. N-API itself only
+/// has a Promise brand check, which is too late to prevent an async continuation.
+pub(crate) struct AsyncChecker(Option<FunctionRef<Unknown<'static>, bool>>);
+
+impl AsyncChecker {
+    pub(crate) fn new(env: &Env) -> napi::Result<Self> {
+        let process: Object = env.get_global()?.get_named_property("process")?;
+        // Embedded runtimes can omit getBuiltinModule. The result check still applies.
+        let Some(get_builtin): Option<Function<&str, Object>> = process.get_named_property("getBuiltinModule")? else {
+            return Ok(Self(None));
+        };
+        let util = get_builtin.call("util")?;
+        let types: Object = util.get_named_property("types")?;
+        let check: Function<Unknown<'static>, bool> = types.get_named_property("isAsyncFunction")?;
+        Ok(Self(Some(check.create_ref()?)))
+    }
+
+    pub(crate) fn is_async(&self, env: &Env, callback: Unknown<'_>) -> napi::Result<bool> {
+        let Some(check) = &self.0 else { return Ok(false) };
+        check.borrow_back(env)?.call(callback)
+    }
+
+    pub(crate) fn check(&self, env: &Env, callback: Unknown<'_>) -> napi::Result<()> {
+        if self.is_async(env, callback)? {
+            return Err(to_js_error_raw(env, async_callback_error()));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn async_callback_error() -> ElmdbError {
+    ElmdbError::new(ErrorCode::AsyncCallbackForbidden, "a synchronous callback cannot be an async function")
+}
+
 pub(crate) enum ThenableCheck {
     Value(Unknown<'static>),
     AsyncForbidden,
@@ -187,6 +222,12 @@ pub(crate) fn check_not_thenable_raw(raw_env: napi::sys::napi_env, raw_val: napi
         return fail(st);
     }
     if is_promise {
+        // A synchronous function may still return a rejected Promise. Consume
+        // that rejection while preserving the synchronous contract error.
+        let promise = PromiseRaw::<Unknown<'_>>::new(raw_env, raw_val);
+        if promise.catch::<Unknown<'_>, (), _>(|_| Ok(())).is_err() {
+            clear_pending_exception(raw_env);
+        }
         return ThenableCheck::AsyncForbidden;
     }
 

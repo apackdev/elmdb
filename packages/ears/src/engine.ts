@@ -11,7 +11,7 @@ import type {
   SchemaChange,
   TransactOptions,
 } from 'elmdb';
-import { createBatchWriter, encodeBatch, isThenable, runSyncCallback, type BatchWriter, type LinkOptions } from './batch.ts';
+import { createBatchWriter, encodeBatch, observeRejection, runSyncCallback, type SyncCallback, type BatchWriter, type LinkOptions } from './batch.ts';
 import {
   CursorToken,
   CursorUnitTracker,
@@ -195,7 +195,7 @@ export interface EarsEngine {
    *
    * Works on both writable and `readOnly: true` databases without touching write-unit state.
    */
-  read<T>(fn: () => T): T;
+  read<T>(fn: SyncCallback<T>): T;
   /**
    * Executes a strictly-synchronous callback inside a write transaction (or native savepoint when nested).
    *
@@ -204,13 +204,13 @@ export interface EarsEngine {
    * - Returning a Promise or thenable aborts immediately with `EarsError('ASYNC_CALLBACK_FORBIDDEN')`.
    * - `beforeCommit` hooks run once on the outermost commit unless `{ runBeforeCommit: false }`.
    */
-  transact<T>(fn: () => T, opts?: TransactOptions): T;
+  transact<T>(fn: SyncCallback<T>, opts?: TransactOptions): T;
   /**
    * Executes `fn` inside a transaction (or nested savepoint) and returns `{ value, seq, readSeq, durable }`,
    * where `seq` is the exact committed sequence (`null` on zero-write units or nested savepoints) and
    * `readSeq` is the exact snapshot sequence read by the unit (durability barrier: `seq ?? readSeq`).
    */
-  transactWithReceipt<T>(fn: () => T, opts?: TransactOptions): TransactReceipt<T>;
+  transactWithReceipt<T>(fn: SyncCallback<T>, opts?: TransactOptions): TransactReceipt<T>;
   /** Returns the newest committed sequence number in O(1) without allocating full `DatabaseStats`. */
   lastCommit(): number;
   /** Atomically increments and returns the named persistent counter (`1, 2, 3, ...`), participating in `transact()`. */
@@ -230,7 +230,7 @@ export interface EarsEngine {
    * Subscribes a closure-based view watch delivering `(value, commit)` after each committing change
    * with a per-watch `caughtUp({ soon })` barrier (`api-decisions.md` §13).
    */
-  watch<T>(read: () => T, heard: (value: T, commit: number) => void): ClosureWatchHandle;
+  watch<T>(read: SyncCallback<T>, heard: (value: T, commit: number) => void): ClosureWatchHandle;
 }
 
 const TYPED_ARRAY_PROTO = Object.getPrototypeOf(Uint8Array.prototype) as object;
@@ -300,6 +300,8 @@ interface DatabaseState {
   tracksTransactions: boolean;
   owner?: WatchPump | undefined;
   readDepth: number;
+  afterRead?: Array<() => void> | undefined;
+  maintenanceOwner?: EarsDatabase;
 }
 
 function stateFor(database: object & { [databaseState]?: DatabaseState }): DatabaseState {
@@ -344,7 +346,13 @@ export function prepareNativeDatabase(db: EarsDatabase): EarsDatabase {
   const inReadScope = <T>(run: () => T): T => {
     state.readDepth++;
     try { return run(); }
-    finally { state.readDepth--; }
+    finally {
+      if (--state.readDepth === 0 && state.afterRead) {
+        const callbacks = state.afterRead;
+        state.afterRead = undefined;
+        for (const callback of callbacks) callback();
+      }
+    }
   };
   db.read = fn => inReadScope(() => read.call(db, fn));
   db.readTrackedWatch = (id, fn) => inReadScope(() => readTrackedWatch.call(db, id, fn));
@@ -405,6 +413,17 @@ export function prepareNativeDatabase(db: EarsDatabase): EarsDatabase {
       finally { if (standalone) state.watches.notifyMutation(); }
     };
   }
+  function asyncMaintenance<Args extends unknown[]>(
+    mutate: (...args: Args) => Promise<void>,
+  ): (...args: Args) => Promise<void> {
+    return (...args) => mutate.apply(db, args).finally(() => state.watches.notifyMutation());
+  }
+  db.driveBackgroundWork = maintenance(db.driveBackgroundWork);
+  db.flush = maintenance(db.flush);
+  db.flushAsync = asyncMaintenance(db.flushAsync);
+  db.rebuild = maintenance(db.rebuild);
+  db.rebuildAsync = asyncMaintenance(db.rebuildAsync);
+  state.maintenanceOwner = db;
   db.renameType = maintenance(db.renameType);
   db.renameField = maintenance(db.renameField);
   db.renameRelation = maintenance(db.renameRelation);
@@ -592,6 +611,12 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     if (!shared.tracksTransactions && !isInWriteTxn()) pump.notifyMutation();
   };
 
+  // An adapter can wrap the native handle and override maintenance methods.
+  // Such calls still need an owner notification, including on partial failures.
+  const notifyMaintenance = (): void => {
+    if (shared.maintenanceOwner !== db) pump.notifyMutation();
+  };
+
   const autoCfg = options.autoMaintain;
   const activeDelayMs =
     autoCfg?.activeDelayMs !== undefined && Number.isFinite(autoCfg.activeDelayMs)
@@ -689,7 +714,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       } finally {
         maintRunning = false;
         if (!maintClosed) {
-          pump.notifyMutation();
+          notifyMaintenance();
         }
       }
       if (maintClosed || shared.watches.closed || db.readOnly) {
@@ -874,7 +899,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       } catch (error) {
         throw toEarsError(error);
       } finally {
-        pump.notifyMutation();
+        notifyMaintenance();
       }
       return more;
     },
@@ -898,7 +923,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       } catch (error) {
         throw toEarsError(error);
       } finally {
-        pump.notifyMutation();
+        notifyMaintenance();
       }
     },
     async flushAsync(): Promise<void> {
@@ -907,7 +932,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       } catch (error) {
         throw toEarsError(error);
       } finally {
-        pump.notifyMutation();
+        notifyMaintenance();
       }
     },
     check(indexName?: string): CheckReport {
@@ -930,7 +955,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       } catch (error) {
         throw toEarsError(error);
       } finally {
-        pump.notifyMutation();
+        notifyMaintenance();
       }
     },
     async rebuildAsync(indexName?: string): Promise<void> {
@@ -939,7 +964,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       } catch (error) {
         throw toEarsError(error);
       } finally {
-        pump.notifyMutation();
+        notifyMaintenance();
       }
     },
     stats(): DatabaseStats {
@@ -1134,7 +1159,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     };
     try {
       return invoke(() => runSyncCallback(
-        call, undefined, `${label}() callbacks must be synchronous (Promises and async callbacks are forbidden)`,
+        call, undefined, `${label}() callbacks must be synchronous (Promises and async callbacks are forbidden)`, fn,
       ));
     } catch (error) {
       const failure = userThrew && Object.is(error, userError) ? error : toEarsError(error);
@@ -1383,13 +1408,9 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
           (delta: CommitDelta): unknown => runTransaction(() => {
             hookDepth++;
             try {
-              const ret: unknown = callback(delta);
-              if (isThenable(ret)) {
-                throw new EarsError(
-                  'ASYNC_CALLBACK_FORBIDDEN',
-                  'beforeCommit hooks must be synchronous (Promises and async callbacks are forbidden)',
-                );
-              }
+              const ret = runSyncCallback(
+                callback, delta, 'beforeCommit hooks must be synchronous (Promises and async callbacks are forbidden)',
+              );
               return typeof ret === 'function' ? encodeBatch(ret as (b: BatchWriter) => void) : ret;
             } finally {
               hookDepth--;
@@ -1479,16 +1500,9 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
             let receipt: { value: unknown; readSeq: number };
             for (let attempt = 0; ; attempt++) {
               try {
-                receipt = db.readTrackedWatch(entry.watchId, () => {
-                  const value = read();
-                  if (isThenable(value)) {
-                    throw new EarsError(
-                      'ASYNC_CALLBACK_FORBIDDEN',
-                      'watch(read, heard) read callback must be synchronous and must not return a Promise or thenable',
-                    );
-                  }
-                  return value;
-                });
+                receipt = db.readTrackedWatch(entry.watchId, () => runSyncCallback(
+                  read, undefined, 'watch(read, heard) read callback must be synchronous',
+                ));
                 break;
               } catch (error) {
                 const mapped = toEarsError(error);
@@ -1521,7 +1535,10 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
                 }
               }
             }
-            if (!entry.stopped && !closureWatchesClosed) heard(receipt.value as T, commit);
+            if (!entry.stopped && !closureWatchesClosed) {
+              const delivered: unknown = heard(receipt.value as T, commit);
+              if (delivered !== undefined) observeRejection(delivered, error => pump.reportWatchError(error));
+            }
           } catch (error) {
             const earsErr = toEarsError(error);
             if (!readCompleted) {
@@ -1567,41 +1584,53 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         settleBarriers(entry);
         pump.notifyClosureSettled();
       };
+      const caughtUp = (opts?: { readonly soon?: boolean }): Promise<void> => {
+        if (entry.stopped || closureWatchesClosed) {
+          return Promise.resolve();
+        }
+        // lastCommit() inside a read returns its pinned sequence. Capture
+        // the published head as soon as the outermost read has unwound.
+        if (shared.readDepth > 0) {
+          const soon = opts?.soon === true;
+          return new Promise<void>((resolve, reject) => {
+            (shared.afterRead ??= []).push(() => {
+              try { resolve(caughtUp({ soon })); }
+              catch (error) { reject(error); }
+            });
+          });
+        }
+        let head = entry.lastCommit;
+        try {
+          head = db.lastCommit();
+        } catch (error) {
+          const err = toEarsError(error);
+          return err.code === 'CLOSED' ? Promise.resolve() : Promise.reject(err);
+        }
+        if (!entry.dirty && !entry.running && entry.lastCommit === head) {
+          return Promise.resolve();
+        }
+        if (!entry.dirty && !entry.running && !isInWriteTxn()) {
+          const cleanHead = checkTrackedCleanHead(entry);
+          if (cleanHead !== null && cleanHead === head) {
+            entry.lastCommit = cleanHead;
+            return Promise.resolve();
+          }
+        }
+        const soon = opts?.soon === true;
+        // Reading an option may synchronously stop or close this watch.
+        if (entry.stopped || closureWatchesClosed) return Promise.resolve();
+        return new Promise<void>((resolve, reject) => {
+          entry.waiters.add({ target: head, soon, resolve, reject });
+          if (!entry.running) {
+            entry.dirty = true;
+            scheduleClosureWatch(entry, soon ? 0 : 1);
+          }
+        });
+      };
       return {
         stop: stopClosureWatch,
         [Symbol.dispose]: stopClosureWatch,
-        caughtUp(opts?: { readonly soon?: boolean }): Promise<void> {
-          if (entry.stopped || closureWatchesClosed) {
-            return Promise.resolve();
-          }
-          let head = entry.lastCommit;
-          try {
-            head = db.lastCommit();
-          } catch (error) {
-            const err = toEarsError(error);
-            return err.code === 'CLOSED' ? Promise.resolve() : Promise.reject(err);
-          }
-          if (!entry.dirty && !entry.running && entry.lastCommit === head) {
-            return Promise.resolve();
-          }
-          if (!entry.dirty && !entry.running && !isInWriteTxn()) {
-            const cleanHead = checkTrackedCleanHead(entry);
-            if (cleanHead !== null && cleanHead === head) {
-              entry.lastCommit = cleanHead;
-              return Promise.resolve();
-            }
-          }
-          const soon = opts?.soon === true;
-          // Reading an option may synchronously stop or close this watch.
-          if (entry.stopped || closureWatchesClosed) return Promise.resolve();
-          return new Promise<void>((resolve, reject) => {
-            entry.waiters.add({ target: head, soon, resolve, reject });
-            if (!entry.running) {
-              entry.dirty = true;
-              scheduleClosureWatch(entry, soon ? 0 : 1);
-            }
-          });
-        },
+        caughtUp,
       };
     },
   };

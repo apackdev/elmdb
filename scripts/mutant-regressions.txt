@@ -105,3 +105,42 @@ crates/elmdb-wire/src/wire.rs:224:17: replace > with >= in decode_batch_with_max
 crates/elmdb-query/src/optimizer.rs:560:21: delete match arm HirKind::Capture(cap) in collect_required_literals
 crates/elmdb-engine/src/row.rs:1764:33: replace < with > in compress_blob
 crates/elmdb-vec/src/quant.rs:1023:13: replace * with / in l2_norm
+# Run 47647839355 on #299
+crates/elmdb-invalidation/src/index.rs:1601:48: replace && with || in entry_matches_local_commit
+crates/elmdb-query/src/graph.rs:720:14: replace & with ^ in weak_components_cancellable
+crates/elmdb-engine/src/ids.rs:205:9: replace FieldMask::is_empty -> bool with false
+crates/elmdb-vec/src/quant.rs:1061:85: replace & with | in f32_to_f16
+crates/elmdb/src/protocol/coerce.rs:12:14: replace > with >= in json_to_canonical_depth
+crates/elmdb/src/protocol/coerce.rs:207:42: replace && with || in json_as_whole_i64
+# Run 47590375881 on #299
+crates/elmdb-invalidation/src/lib.rs:498:9: replace LiveQueryHub::caught_up -> bool with false
+# Runs 47590375881, 47415824613 on #299
+crates/elmdb-sim/src/kv.rs:1185:9: replace <impl KvMut for SimRwTxn>::put_no_overwrite -> Result<bool, StorageError> with Ok(true)
+# Run 47590375881 on #299
+crates/elmdb/src/fs_publish.rs:478:9: replace BackupRunLock::run_key -> &str with ""
+crates/elmdb-invalidation/src/index.rs:1698:9: replace && with || in entry_matches_cross_proc
+# Run 47470844412 on #299
+crates/elmdb-query/src/optimizer.rs:612:24: delete ! in expand_small_class
+crates/elmdb-vec/src/hnsw/codec.rs:328:31: replace + with - in deterministic_level
+crates/elmdb-vec/src/quant.rs:1093:36: replace | with & in f16_to_f32
+crates/elmdb-engine/src/commit/read.rs:578:5: replace decode_u64_be -> Result<u64> with Ok(1)
+crates/elmdb-query/src/optimizer.rs:690:25: replace % with / in leapfrog_intersect
+crates/elmdb-engine/src/catalog.rs:1425:35: replace && with || in CompiledSchema::rename_relation
+crates/elmdb-engine/src/commit/read.rs:473:31: replace > with >= in Engine<S, C>::begin_read_pinned
+crates/elmdb-engine/src/ids.rs:200:9: replace FieldMask::union_with with ()
+crates/elmdb-query/src/exec/terminal.rs:239:51: replace == with != in materialize_hits
+crates/elmdb-vec/src/hnsw/query.rs:169:18: replace < with == in search_layer_beam
+crates/elmdb-wire/src/value.rs:215:68: replace == with != in CanonicalValue::contains_proto_key
+crates/elmdb-wire/src/value.rs:167:13: delete match arm Self::Array(items) in CanonicalValue::validate_canonical_inner
+crates/elmdb-query/src/exec/order_slice.rs:1234:62: replace || with && in eval_order_slice
+crates/elmdb-wire/src/value.rs:261:31: replace && with || in <impl PartialEq for CanonicalValue>::eq
+# Run 47415824613 on #299
+crates/elmdb-wire/src/value.rs:130:9: replace CanonicalValue::as_i64 -> Option<i64> with Some(1)
+crates/elmdb-wire/src/value.rs:203:9: replace CanonicalValue::contains_internal_ref -> bool with false
+crates/elmdb-invalidation/src/index.rs:1628:51: delete ! in entry_matches_local_commit
+crates/elmdb-query/src/exec/terminal.rs:252:79: replace + with * in materialize_hits
+crates/elmdb-engine/src/commit/refs.rs:296:29: replace == with != in check_cardinality_in_txn
+crates/elmdb-invalidation/src/index.rs:1167:72: replace == with != in InvalidationIndex::notify_commit
+crates/elmdb-query/src/exec/values.rs:102:5: replace encode_canonical_value_key with ()
+crates/elmdb-invalidation/src/index.rs:1658:21: replace && with || in entry_matches_local_commit
+crates/elmdb/src/protocol/coerce.rs:207:73: replace < with <= in json_as_whole_i64

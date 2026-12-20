@@ -488,6 +488,16 @@ impl Database {
         Ok((ans.into_json(), changed))
     }
 
+    fn registered_spec(&self, watch_id: WatchId) -> Result<Arc<CanonicalQuerySpec>> {
+        self.watch_specs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&watch_id)
+            .map(|entry| Arc::clone(&entry.spec))
+            .ok_or_else(|| ElmdbError::new(ErrorCode::InvalidArgument, format!("unknown watch id {}", watch_id.0)))
+    }
+
+    /// An explicit rerun must use the registered query. Register a new watch to change the query.
     pub fn rerun_query_watch_canonical(
         &self,
         watch_id: WatchId,
@@ -495,6 +505,19 @@ impl Database {
         now_ms: u64,
         cost_ms: u64,
     ) -> Result<(CanonicalQueryAnswer, bool)> {
+        let registered = self.registered_spec(watch_id)?;
+        self.rerun_with_spec(watch_id, &registered, Some(spec), now_ms, cost_ms)
+    }
+
+    fn rerun_with_spec(
+        &self,
+        watch_id: WatchId,
+        registered: &CanonicalQuerySpec,
+        requested: Option<&CanonicalQuerySpec>,
+        now_ms: u64,
+        cost_ms: u64,
+    ) -> Result<(CanonicalQueryAnswer, bool)> {
+        let spec = requested.unwrap_or(registered);
         self.observe_watch_clock(now_ms);
         let eng = self.enter_op()?;
         self.forbid_inside_txn("rerunWatch")?;
@@ -527,6 +550,14 @@ impl Database {
                         }
                         Ok(found)
                     })?;
+                    // Compile first to retain precise schema errors. Reject changes inside
+                    // the hub's abort guard, before replacing the read set or result hash.
+                    if requested.is_some_and(|query| query != registered) {
+                        return Err(ElmdbError::new(
+                            ErrorCode::InvalidArgument,
+                            "rerunWatch requires the original query; register a new watch to change it",
+                        ));
+                    }
                     let out = exec(&plan)?;
                     let mut prefetched =
                         prefetch_unresolved_ext_ids_in_txn(ro, &dbs, &out.result, out.resolved_ext_ids, seed_ext_ids)?;
@@ -553,14 +584,8 @@ impl Database {
         now_ms: u64,
         cost_ms: u64,
     ) -> Result<(CanonicalQueryAnswer, bool)> {
-        let spec = self
-            .watch_specs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&watch_id)
-            .map(|entry| Arc::clone(&entry.spec))
-            .ok_or_else(|| ElmdbError::new(ErrorCode::InvalidArgument, format!("unknown watch id {}", watch_id.0)))?;
-        let res = self.rerun_query_watch_canonical(watch_id, &spec, now_ms, cost_ms)?;
+        let spec = self.registered_spec(watch_id)?;
+        let res = self.rerun_with_spec(watch_id, &spec, None, now_ms, cost_ms)?;
         if let Some(entry) =
             self.watch_specs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_mut(&watch_id)
         {
@@ -602,7 +627,7 @@ impl Database {
             return DrainDueWatch::NeedsOwnerFilter;
         };
         let started = std::time::Instant::now();
-        match self.rerun_query_watch_canonical(wid, &spec, now_ms, prev_cost_ms.max(1)) {
+        match self.rerun_with_spec(wid, &spec, None, now_ms, prev_cost_ms.max(1)) {
             Ok((answer, changed)) => {
                 let cost_ms = (started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64).max(1);
                 if let Some(entry) =

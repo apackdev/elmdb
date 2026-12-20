@@ -41,6 +41,27 @@ fn peek_node_entity_and_should_exact_scan_boundaries() {
 }
 
 #[test]
+fn short_vectors_round_trip_inside_a_packed_node() {
+    // The vector begins after the node header. A full decode must also
+    // leave the cursor at the neighbor list, even for an odd dimension.
+    let values = [0.5, -1.0, 2.0];
+    for mode in [Quantization::F16, Quantization::F32, Quantization::Sq4, Quantization::Sq8] {
+        let node = PackedHnswNode {
+            entity: EntityKey(42),
+            chunk: 3,
+            vec_gen: 7,
+            level: 0,
+            vec: QuantVec::from_f32(&values, mode),
+            neighbors: vec![vec![4, 9]],
+        };
+        let raw = node.encode();
+        assert_eq!(PackedHnswNode::decode(&raw, values.len()).unwrap(), node);
+        let vector = BorrowedHnswNode::decode_vec_ref(&raw, values.len()).unwrap();
+        assert_eq!(vector.to_owned_quant(), node.vec);
+    }
+}
+
+#[test]
 fn borrowed_node_layers_multi_chunk_ties_and_insert_degree_caps() {
     // 1. `BorrowedHnswNode::layer_bytes` across levels 0, 1, 2 (kills `==` -> `!=` at lines 260, 271)!
     let packed = PackedHnswNode {

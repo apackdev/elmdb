@@ -178,9 +178,11 @@ workspace target directory.
   For permanent coverage, copy the final cargo-mutants name and run reference into the regression list.
   The PR artifact lasts only as long as Actions retains it.
 - **Scope.** Replay matches only cases listed in this platform’s current diff after the normal filters.
-  Prefer the exact location. When lines move, match file, operation and function, preferring the same column
-  and keeping all ties. Review renamed files or functions when the plan reports an unmatched case. Exclusions
-  live in `.cargo/mutants.toml` or inline `// mutant-skip: PATTERN` comments checked by `cargo xtask check-mutant-exclusions`.
+  Match by file, operation and function. Keep every site at each recorded column, even if one site still
+  occupies the old line. A different operator can move onto that line. If a recorded column disappears,
+  keep all sites matching that file, operation and function. Review renamed files or functions when the plan
+  reports an unmatched case. Exclusions live in `.cargo/mutants.toml` or inline `// mutant-skip: PATTERN`
+  comments checked by `cargo xtask check-mutant-exclusions`.
 - **Scheduling.** The Linux estimates in `COSTS` come from [run 50501939013](https://github.com/spankyed/elmdb/actions/runs/50501939013)
   and [run 50593420349](https://github.com/spankyed/elmdb/actions/runs/50593420349). Charge the owning crate’s
   mean baseline once per shard. Divide the remaining time, including second stages, by the first-stage cases.

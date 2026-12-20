@@ -725,9 +725,26 @@ class TwoStageSamplingAndPlanTests(unittest.TestCase):
     def test_ambiguous_replay_keeps_every_matching_site(self):
         a, b, c = [f"x.rs:{pos}: + in f" for pos in ("10:3", "20:3", "30:8")]
         crates = {"a": [a, b, c]}
-        self.assertEqual(mid.resolve_regressions(crates, [a]), {a})
+        self.assertEqual(mid.resolve_regressions(crates, [a]), {a, b})
         self.assertEqual(mid.resolve_regressions(crates, ["x.rs:13:3: + in f"]), {a, b})
         self.assertEqual(mid.resolve_regressions(crates, ["x.rs:13:1: + in f"]), {a, b, c})
+        self.assertEqual(mid.resolve_regressions(crates, [a, "x.rs:13:1: + in f"]), {a, b, c})
+
+    def test_moved_replays_survive_other_operators_taking_their_old_lines(self):
+        def case(line):
+            return f"crates/elmdb-invalidation/src/index.rs:{line}:21: replace && with || in entry_matches_local_commit"
+
+        # Adding four lines puts two other operators exactly at the recorded locations.
+        pins = [case(1647), case(1658)]
+        shifted = [case(line + 4) for line in (1643, 1647, 1654, 1658)]
+        for source in ("regressions", "history"):
+            with self.subTest(source=source):
+                plan, shards, required = mid.plan_mutants(
+                    {"elmdb-invalidation": shifted}, max_mutants=1, **{source: pins},
+                )
+                self.assertEqual(required, set(shifted))
+                self.assertEqual(plan["effective"], len(shifted))
+                self.assertEqual([m for shard in shards for m in shard["elmdb-invalidation"]], shifted)
 
     def test_balancing_minimizes_the_largest_contiguous_cost(self):
         from itertools import combinations

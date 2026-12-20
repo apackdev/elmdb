@@ -989,22 +989,30 @@ def site_key(name):
 
 
 def resolve_regressions(per_crate, regressions):
-    """Use the current location if present. On a move, keep all equally good matches in scope."""
+    """Keep every in-scope match at each recorded column, even when the old line is occupied."""
     if not regressions:
         return set()
-    by_action = {}
+    requested = {}
+    for old in regressions:
+        requested.setdefault(identity(old), set()).add(site_key(old)[2])
+
+    # Repeated operators can move onto one another's old lines. Group by
+    # column once, independent of line numbers and duplicate history entries.
+    candidates = {key: {} for key in requested}
     for entries in per_crate.values():
         for m in entries:
-            by_action.setdefault(identity(m), []).append(m)
+            by_column = candidates.get(identity(m))
+            if by_column is not None:
+                by_column.setdefault(site_key(m)[2], []).append(m)
+
     matched = set()
-    for old in regressions:
-        candidates = by_action.get(identity(old), [])
-        if not candidates:
-            continue
-        site = site_key(old)
-        exact = [m for m in candidates if site_key(m) == site]
-        same_column = [m for m in candidates if site_key(m)[2] == site[2]]
-        matched.update(exact or same_column or candidates)
+    for key, by_column in candidates.items():
+        columns = requested[key]
+        # If any recorded column disappeared, every remaining site is plausible.
+        if not columns.issubset(by_column):
+            columns = by_column.keys()
+        for column in columns:
+            matched.update(by_column[column])
     return matched
 
 

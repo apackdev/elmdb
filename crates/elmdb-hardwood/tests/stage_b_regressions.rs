@@ -129,18 +129,35 @@ fn c3_bounded_close_with_timeout_does_not_hang_on_drop_or_panic_on_duration_max(
     //    unboundedly waiting for the actor thread (`H4`/`C3`).
     let dir = tempdir().expect("tempdir bounded");
     let kv = HardwoodKvStore::open(dir.path(), false).expect("open kv");
-    let seed = |value: &[u8]| {
+    let unsynced_seq = {
         let mut w = kv.begin_write().expect("seed unsynced");
         let db = w.open_subdb("entities", DbFlags::DEFAULT).expect("entities");
-        w.put(db, b"u", value).expect("put");
+        w.put(db, b"u", b"1").expect("put");
         elmdb_hardwood::u64_to_seq(w.commit().expect("commit").txnid)
     };
-    // Start the worker while its own database can still open freely.
-    let (warm_tx, warm_rx) = std::sync::mpsc::channel();
-    kv.wait_durable_async(seed(b"0"), Box::new(move |res| warm_tx.send(res).unwrap()));
-    warm_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
-    let warm_syncs = kv.durability_worker_sync_count();
-    let unsynced_seq = seed(b"1");
+
+    // A writer lock alone does not guarantee that a sync stays in flight.
+    // Park the worker in its first completion, outside its queue lock, until
+    // the second waiter has been rejected and the writer can finish.
+    let (parked, entered) = std::sync::mpsc::channel();
+    let (unpark, proceed) = std::sync::mpsc::channel();
+    let (w0_tx, w0_rx) = std::sync::mpsc::channel();
+    let waiter = kv.clone();
+    // Request from a foreign thread to bypass synchronous owner delivery.
+    std::thread::spawn(move || {
+        waiter.wait_durable_async(
+            unsynced_seq,
+            Box::new(move |result| {
+                parked.send(()).unwrap();
+                proceed.recv_timeout(Duration::from_secs(10)).expect("release worker");
+                w0_tx.send(result).unwrap();
+            }),
+        );
+    })
+    .join()
+    .unwrap();
+    entered.recv_timeout(Duration::from_secs(5)).expect("worker entered the first callback");
+
     let kv_for_writer = kv.clone();
     let (started, ready) = std::sync::mpsc::channel();
     let (release, resume) = std::sync::mpsc::channel();
@@ -160,22 +177,8 @@ fn c3_bounded_close_with_timeout_does_not_hang_on_drop_or_panic_on_duration_max(
     });
     ready.recv_timeout(Duration::from_secs(5)).expect("writer acquired the lock");
 
-    // Wait for the worker to take the first batch and start its sync.
-    // Otherwise it may coalesce both waits and leave nothing queued for close.
-    let (w0_tx, w0_rx) = std::sync::mpsc::channel();
-    kv.wait_durable_async(
-        unsynced_seq,
-        Box::new(move |res| {
-            let _ = w0_tx.send(res);
-        }),
-    );
-    let start = Instant::now();
-    while kv.durability_worker_sync_count() == warm_syncs {
-        assert!(start.elapsed() < Duration::from_secs(5), "worker did not start its first sync");
-        std::thread::yield_now();
-    }
-    assert!(matches!(w0_rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
-
+    // The actor and worker are now independently parked. The second
+    // request must still be queued when bounded shutdown takes the waiters.
     let (w1_tx, w1_rx) = std::sync::mpsc::channel();
     kv.wait_durable_async(
         Seq::new(unsynced_seq.epoch(), unsynced_seq.place() + 50),
@@ -206,8 +209,9 @@ fn c3_bounded_close_with_timeout_does_not_hang_on_drop_or_panic_on_duration_max(
     );
 
     release.send(()).expect("writer still holding the lock");
+    unpark.send(()).expect("worker still parked");
     writer_thread.join().expect("join writer thread");
-    assert!(w0_rx.recv_timeout(Duration::from_secs(2)).is_ok(), "in-flight sync waiter must settle once writer drops");
+    assert!(matches!(w0_rx.recv_timeout(Duration::from_secs(2)), Ok(Ok(WaitDurableOutcome::Durable { .. }))));
 
     assert!(
         elapsed < Duration::from_millis(500),

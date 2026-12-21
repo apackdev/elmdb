@@ -258,6 +258,10 @@ impl Database {
         Ok(compiled.epoch)
     }
 
+    /// Drains admitted work and waits for the database workers to finish.
+    /// Calling this synchronously from an external-change listener or queued
+    /// durability completion returns `InvalidArgument`. Request close on another
+    /// thread and return from the callback before waiting for completion.
     pub fn close(&self) -> Result<()> {
         self.close_inner(Some(Duration::from_secs(5)), true)
     }
@@ -278,20 +282,18 @@ impl Database {
     /// syncs if drained and writable, then releases the engine.
     /// Concurrent `close()` callers wait until closing finishes instead of returning prematurely.
     pub(super) fn close_inner(&self, timeout: Option<Duration>, propagate_sync_err: bool) -> Result<()> {
-        if propagate_sync_err && self.store.in_callback() {
-            return Err(ElmdbError::new(
-                ErrorCode::InvalidArgument,
-                "cannot synchronously close from a database notification callback",
-            ));
-        }
-        let in_self_read_scope = self.has_active_read_scope();
         if propagate_sync_err {
-            self.forbid_inside_read_scope("close")?;
-        }
-        let in_self_txn = self.has_active_txn();
-        if propagate_sync_err {
+            if self.store.in_callback() {
+                return Err(ElmdbError::new(
+                    ErrorCode::InvalidArgument,
+                    "cannot synchronously close from a database notification callback",
+                ));
+            }
+            // Includes the active read scope and cross-database writer checks.
             self.forbid_inside_txn("close")?;
         }
+        let in_self_read_scope = self.has_active_read_scope();
+        let in_self_txn = self.has_active_txn();
         if in_self_txn {
             // Process exit while a transact() is still on the calling thread's stack
             // (`propagate_sync_err == true` already returned an error above):

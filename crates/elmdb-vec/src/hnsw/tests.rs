@@ -3041,7 +3041,21 @@ fn improving_chunks_use_bounded_batches_and_honor_cancel_before_and_after_drain(
             let ann = drained && candidates.is_none();
             let mut spy = ScanSpy::new(&ro, db);
             let mut used = 7;
-            let max_heap = if ann { 160 * 1024 } else { 14 * 1024 };
+            // Exact scans retain one running best until all batches are
+            // released. Each batch holds 256 chunk records and primary keys.
+            let max_heap = if ann {
+                160 * 1024
+            } else {
+                let chunks = 256 * size_of::<(EntityKey, u32, u64)>();
+                let primary_keys = 256 * 16;
+                let lookup = if candidates.is_some() { size_of::<EntityKey>() } else { 256 * 13 };
+                let peak = used + size_of_val(&q) + chunks + primary_keys + lookup;
+                let mut short = ScanBudget::new(&mut used, peak - 1, None);
+                let err = search_near_budgeted(&spy, &dbs, &def, db, &q, opts, &mut short).unwrap_err();
+                assert_eq!(err.code, ErrorCode::ResourceLimit);
+                assert_eq!(short.used(), 7);
+                peak
+            };
             let mut budget = ScanBudget::new(&mut used, max_heap, None);
             let hits = search_near_budgeted(&spy, &dbs, &def, db, &q, opts, &mut budget).unwrap();
             assert_eq!(hits.len(), 1);
@@ -3050,7 +3064,10 @@ fn improving_chunks_use_bounded_batches_and_honor_cancel_before_and_after_drain(
                 assert_eq!(hits[0].chunk, 512);
                 assert_eq!(spy.max_batch.get(), 256);
             }
-            assert_eq!(budget.used(), 7 + hits.capacity() * size_of::<VectorHit>());
+            let retained = hits.capacity() * size_of::<VectorHit>();
+            assert_eq!(budget.used(), 7 + retained);
+            drop(hits);
+            budget.release(retained);
 
             let mut tiny = ScanBudget::new(&mut used, 1024, None);
             let before = tiny.used();
@@ -3066,4 +3083,91 @@ fn improving_chunks_use_bounded_batches_and_honor_cancel_before_and_after_drain(
             assert_eq!(budget.used(), before);
         }
     }
+}
+
+#[test]
+fn mixed_search_charges_beam_peak_then_only_the_combined_result_capacity() {
+    let store = SimKvStore::new(SimKvConfig::default());
+    let mut w = store.begin_write().unwrap();
+    let dbs = SystemDbs::open_or_create(&mut w).unwrap();
+    let def = search_test_def("f32");
+    let db = w.open_subdb(&def.tree_name(), DbFlags::DEFAULT).unwrap();
+    let q = [1.0, 0.0, 0.0, 0.0];
+    let mut meta = HnswMeta::new(4, Quantization::F32, 42);
+    meta.live_nodes = 3;
+    meta.next_node_id = 3;
+    meta.pending_count = 2;
+    meta.entry_point = Some(0);
+    meta.max_level = 1;
+    w.put(db, &[TAG_META], &meta.encode()).unwrap();
+
+    // One upper-layer descent, three distinct beam visits and two pending
+    // matches. A duplicate edge back to the entry must cost no extra visit.
+    for id in 0..5u32 {
+        let entity = EntityKey(u64::from(id) + 1);
+        let node_id = (id < 3).then_some(id);
+        if node_id.is_some() {
+            let node = PackedHnswNode {
+                entity,
+                chunk: 0,
+                vec_gen: 1,
+                level: u8::from(id == 0),
+                vec: QuantVec::from_f32(&q, Quantization::F32),
+                neighbors: if id == 0 { vec![vec![1, 2], vec![]] } else { vec![vec![0]] },
+            };
+            w.put(db, &node_key(id), &node.encode()).unwrap();
+        } else {
+            w.put(db, &pending_key(entity, 0), &PendingUpsert(1).encode()).unwrap();
+        }
+        w.put(db, &live_map_key(entity, 0), &LiveMapping { vec_gen: 1, node_id }.encode()).unwrap();
+        w.put(dbs.embeddings, &primary_emb_key(def.id, entity, 0), &encode_primary_emb(1, &q)).unwrap();
+    }
+    w.commit().unwrap();
+    let ro = store.begin_read().unwrap();
+
+    // Per neighbor, the upper layer reserves a 4-byte ID and a 5-byte key.
+    // Layer zero budgets 512 bytes per neighbor and 192 per distinct visit.
+    let initial = 37;
+    let beam_peak = HNSW_M0 * 9 + HNSW_M0 * 512 + 3 * 192;
+    for like in [false, true] {
+        let run = |budget: &mut ScanBudget<'_>| {
+            if like {
+                search_like_budgeted(&ro, &dbs, &def, db, EntityKey(1), 3, None, budget)
+            } else {
+                search_near_budgeted(&ro, &dbs, &def, db, &q, SearchNearOpts::new(3), budget)
+            }
+        };
+        let seed_bytes = if like { size_of_val(&q) } else { 0 };
+        let peak = initial + seed_bytes + size_of_val(&q) + beam_peak;
+        let mut used = initial;
+        let error = run(&mut ScanBudget::new(&mut used, peak - 1, None)).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ResourceLimit);
+        assert_eq!(used, initial);
+
+        let hits = run(&mut ScanBudget::new(&mut used, peak, None)).unwrap();
+        let first = if like { 2 } else { 1 };
+        assert_eq!(
+            hits.iter().map(|h| h.key).collect::<Vec<_>>(),
+            (first..first + 3).map(EntityKey).collect::<Vec<_>>()
+        );
+        // Truncating to three results leaves all five rerank slots allocated.
+        assert_eq!(hits.capacity(), 5);
+        assert_eq!(used, initial + 5 * size_of::<VectorHit>());
+    }
+}
+
+#[test]
+fn collector_growth_stops_at_a_non_power_of_two_limit() {
+    let mut used = 0;
+    let slot = size_of::<VectorHit>();
+    let mut budget = ScanBudget::new(&mut used, 3 * slot, None);
+    let mut collector = query::BoundedHitCollector::new(3, false);
+    for chunk in 0..10 {
+        let hit = VectorHit { key: EntityKey(1), chunk, score: chunk as f32 / 10.0 };
+        collector.push(hit, &mut budget).unwrap();
+        assert_eq!(budget.used(), (chunk as usize + 1).min(3) * slot);
+    }
+    // Materializing the sorted output requires a second three-slot allocation.
+    assert_eq!(collector.into_vec(&mut budget).unwrap_err().code, ErrorCode::ResourceLimit);
+    assert_eq!(budget.used(), 3 * slot);
 }

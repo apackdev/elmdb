@@ -2204,6 +2204,19 @@ fn pre_resolve_source_ids_batches_multi_id_sources_and_skips_singleton_or_type()
             let single = query(source, QueryTerminal::Ids);
             assert!(QueryIds::new(&single, ExecBudgets::default(), false)?.source.is_empty());
         }
+        // All four occurrences need a key slot while compiling, including
+        // the miss. Only a watch also retains point-dependency slots.
+        let keys = 4 * size_of::<EntityKey>();
+        for watch in [false, true] {
+            let peak = 4 * size_of::<SourceId>() + keys + if watch { keys } else { 0 };
+            let budgets = |max_heap_bytes| ExecBudgets { max_heap_bytes, ..Default::default() };
+            assert!(
+                matches!(QueryIds::new(&multi, budgets(peak - 1), watch), Err(e) if e.code == ErrorCode::ResourceLimit)
+            );
+            let lookup = QueryIds::new(&multi, budgets(peak), watch)?;
+            assert_eq!(lookup.compile_budget.max_heap_bytes, keys);
+            assert_eq!(lookup.execution_budget.max_heap_bytes, 0);
+        }
         let lookup = QueryIds::new(&multi, ExecBudgets::default(), false)?;
         assert_eq!(lookup.source.len(), 3);
         let (_, seed) = lookup.compile(ro, &dbs, schema, &[], None)?;
@@ -2291,27 +2304,32 @@ fn pre_resolve_source_ids_batches_multi_id_sources_and_skips_singleton_or_type()
         }
 
         let ids_res = elmdb_query::QueryResult::Ids(vec![k1, k2, k1, k2, EntityKey(999_999)]);
-        let seed_only = vec![SourceId { key: Some(k1), name: Some("seeded-d1") }];
-        let mut short = size_of::<EntityKey>();
-        let err = super::prefetch_unresolved_ext_ids_in_txn(
-            ro,
-            &dbs,
-            &ids_res,
-            FxHashMap::default(),
-            Vec::new(),
-            &mut short,
-            ExecBudgets::default(),
-        );
-        assert!(matches!(err, Err(e) if e.code == ErrorCode::ResourceLimit));
-        let mut pref_shared = super::prefetch_unresolved_ext_ids_in_txn(
-            ro,
-            &dbs,
-            &ids_res,
-            FxHashMap::default(),
-            seed_only,
-            &mut remaining,
-            ExecBudgets::default(),
-        )?;
+        // The seed covers both occurrences of k1. The three remaining
+        // occurrences occupy four scratch slots, then dedup to two result
+        // slots. Only k2 contributes an owned name. Scratch is refunded.
+        let scratch = 4 * size_of::<EntityKey>();
+        let retained = 2 * size_of::<(EntityKey, Option<String>)>() + "d2".len();
+        let peak = scratch + retained;
+        let prefetch = |remaining: &mut usize| {
+            let seed = vec![SourceId { key: Some(k1), name: Some("seeded-d1") }];
+            super::prefetch_unresolved_ext_ids_in_txn(
+                ro,
+                &dbs,
+                &ids_res,
+                FxHashMap::default(),
+                seed,
+                remaining,
+                ExecBudgets::default(),
+            )
+        };
+        for limit in [size_of::<EntityKey>(), peak - 1] {
+            let mut short = limit;
+            assert!(matches!(prefetch(&mut short), Err(e) if e.code == ErrorCode::ResourceLimit));
+            assert_eq!(short, limit);
+        }
+        let mut exact = peak;
+        let mut pref_shared = prefetch(&mut exact)?;
+        assert_eq!(exact, scratch);
         assert_eq!(pref_shared.resolve(k1).as_deref(), Some("seeded-d1"));
         assert_eq!(pref_shared.resolve(k1).as_deref(), Some("seeded-d1"), "shared Ids must clone repeatedly");
         assert_eq!(pref_shared.resolve(k2).as_deref(), Some("d2"));

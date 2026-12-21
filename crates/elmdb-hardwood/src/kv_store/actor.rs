@@ -662,17 +662,16 @@ pub(super) fn run_actor_thread(
             ActorCmd::FreePages { reply } => reply.send(store.free_pages()),
             ActorCmd::ReplacedElsewhere { reply } => {
                 let result = store.replaced_elsewhere();
-                if read_only && result.is_ok() {
+                // A read-only probe reopens the snapshot before sampling the epoch.
+                // Invalidate cached readers even if reading that metadata failed.
+                if read_only {
                     epoch_gen.fetch_add(1, Ordering::Release);
                 }
                 reply.send(result);
             }
             ActorCmd::AdoptReplacement { epoch, reply } => {
-                let result = store.adopt_replacement(epoch);
-                if read_only && result.is_ok() {
-                    epoch_gen.fetch_add(1, Ordering::Release);
-                }
-                reply.send(result);
+                // The caller already invalidates readers on both sides of adoption.
+                reply.send(store.adopt_replacement(epoch));
             }
             ActorCmd::ChangedSince { type_ids, position, limit, reply } => {
                 reply.send(store.changed_since(&type_ids, &position, limit));

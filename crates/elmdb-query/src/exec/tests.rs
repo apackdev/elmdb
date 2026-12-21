@@ -9,6 +9,40 @@ fn default_heap_budget_is_64_mib() {
 }
 
 #[test]
+fn plain_hit_budget_grows_only_when_the_next_batch_exceeds_capacity() {
+    use elmdb_engine::{RawSchema, RawType};
+    use elmdb_sim::{SimClock, SimKvStore};
+    use elmdb_wire::WireOp;
+
+    let engine = Engine::open(SimKvStore::default(), SimClock::new(1)).unwrap();
+    let types = [("Doc".into(), RawType::default())].into();
+    engine.set_schema(&RawSchema { types, relations: BTreeMap::new() }).unwrap();
+    engine
+        .execute_batch(&[WireOp::Create { type_name: "Doc".into(), external_id: Some("doc".into()), fields: vec![] }])
+        .unwrap();
+    let key = engine.get_row("doc").unwrap().unwrap().key;
+    let qe = QueryEngine::default();
+    // The third batch doubles the pair buffer to four batches. The fourth
+    // fills it exactly, and the first extra hit requires another doubling.
+    let full = 4 * BATCH_SIZE;
+    for (count, pair_slots) in [(full - 1, full), (full, full), (full + 1, 2 * full)] {
+        let plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Source(SourceSpec::LiteralKeys(vec![key; count]))),
+            terminal: TerminalSpec::Hits { fields: None, highlights: false },
+        });
+        let run = |max_heap_bytes| qe.execute(&engine, &plan, ExecBudgets { max_heap_bytes, ..Default::default() });
+        let source = count * (size_of::<EntityKey>() + size_of::<f64>());
+        let peak = source + pair_slots * size_of::<(EntityKey, f64)>() + count * size_of::<HitOutput>();
+        assert_eq!(run(peak - 1).unwrap_err().code, ErrorCode::ResourceLimit);
+        let output = run(peak).unwrap();
+        assert_eq!(output.remaining_heap_bytes, 0);
+        let QueryResult::Hits(hits) = output.result else { panic!("expected hits") };
+        assert_eq!(hits.len(), count);
+        assert!(hits.iter().all(|hit| hit.key == key && hit.row.is_none() && hit.highlights.is_none()));
+    }
+}
+
+#[test]
 fn external_id_scan_pages_visible_rows_and_transfers_heap_charges() {
     use elmdb_engine::{RawSchema, RawType};
     use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};

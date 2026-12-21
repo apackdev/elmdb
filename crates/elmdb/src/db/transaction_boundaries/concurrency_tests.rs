@@ -24,7 +24,10 @@ fn close_waiter_cannot_retire_an_admitted_writers_hooks() {
         });
         ready.recv_timeout(Duration::from_secs(10)).unwrap();
         let closer = scope.spawn(|| db.close_within(None));
+        let start = std::time::Instant::now();
         while !db.lifecycle.closed.load(Ordering::SeqCst) {
+            assert!(!closer.is_finished(), "close returned before taking ownership");
+            assert!(start.elapsed() < Duration::from_secs(5), "closer failed to start");
             std::thread::yield_now();
         }
         assert_eq!(db.close_within(Some(Duration::ZERO)).unwrap_err().code, ErrorCode::DurabilityFailed);
@@ -102,6 +105,18 @@ fn external_change_is_acknowledged_only_after_a_successful_refresh_of_that_head(
     assert_eq!(reader.store.acknowledge_external_change(|| Err(ErrorCode::Io)), Err(ErrorCode::Io));
     assert!(reader.changed_elsewhere().unwrap());
     assert!(!reader.changed_elsewhere().unwrap());
+
+    insert(&writer, "A", "overlap");
+    assert!(reader.store.poll_external_changes().unwrap().found_elsewhere);
+    assert!(
+        !reader
+            .store
+            .acknowledge_external_change(|| {
+                assert!(reader.changed_elsewhere()?);
+                Ok::<(), Error>(())
+            })
+            .unwrap()
+    );
 
     insert(&writer, "A", "two");
     assert!(reader.store.poll_external_changes().unwrap().found_elsewhere);

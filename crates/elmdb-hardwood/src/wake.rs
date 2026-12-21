@@ -190,7 +190,11 @@ impl WakeShared {
         let Some(observed) = observed else { return Ok(false) };
         refresh()?;
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.pending_changed_elsewhere == Some(observed) {
+        let Some(current) = state.pending_changed_elsewhere else {
+            // Another poll completed the refresh first.
+            return Ok(false);
+        };
+        if current == observed {
             state.pending_changed_elsewhere = None;
         }
         Ok(true)

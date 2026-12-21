@@ -164,7 +164,10 @@ workspace target directory.
 - **Per-PR diff gate** (`.github/workflows/mutants.yml`, `scripts/mutants-in-diff.py`). The planner lists the
   Linux and Windows-only mutations in the diff. A change without Rust spawns no mutation workers. Each worker
   checks its assignment digest before testing. It runs the owning crate’s unit tests first, then the full suite and
-  downstream packages on survivors. Linux uses up to eight concurrent shards with a 25-minute limit per job.
+  downstream packages on survivors. Linux runs up to eight workers concurrently with a 25-minute limit per job.
+  To reproduce another PR’s sample on a proposed ref, dispatch `mutants.yml` with `base` set to the base
+  commit and `sample_pr` set to the PR number. This runs both lanes with the PR seed and checked-in pins.
+  Only native pull request runs import previous worker results from that PR.
 - **Stable sample.** Each lane tests up to 150 sampled cases, divided proportionally among touched crates with
   one place per crate when possible. The seed is `pr-<number>`. Ranking uses file, operation, function and occurrence
   within identical names. Moving lines or changing discovery order leaves the sample unchanged. A production
@@ -173,21 +176,23 @@ workspace target directory.
   and the PR’s earlier final misses or damaged builds to the sample, counting overlaps once. A replay must be
   caught. A timeout, unviable build or missing outcome cannot clear it. Other timeouts are reported separately.
   Local and exhaustive runs also enforce the regression list when sampling is disabled.
-  Stage 1 misses that downstream suites catch stay out of history. Each worker uploads its final failures
-  under a distinct name per PR, attempt and shard. The planner and final check read the latest
-  `mutant-replay-<number>` artifacts by creation time, combine ties and recover worker uploads from attempts
-  missing from the combined report. An interrupted publisher cannot overwrite earlier worker results.
-  A stale retry preserves those results and requests **Re-run all jobs** to rebuild the plan.
+  Only final misses and damaged builds enter history. Workers record the active final test before starting it
+  so a recovery step can save completed misses even if diagnostics are incomplete. Each worker uploads a
+  separate result per attempt and shard. The planner and final check combine the newest
+  `mutant-replay-<number>` artifacts, including ties, and recover worker uploads absent from the checkpoint.
+  A checkpoint covers a run only when every planned shard has a valid result. Partial retries keep the latest
+  observation for each unchanged shard. A stale retry requests **Re-run all jobs** to rebuild the plan.
   Failed lookups and invalid archives fail the plan. Recovery depends on Actions retaining uploaded results.
-  Locally, `--resume` reuses confirmed catches for the same diff. Retesting a case invalidates its old catch
-  before running it again.
-- **Scope.** Replay matches only cases listed in this platform’s current diff after the normal filters.
-  Match by file, operation and function. History and issue lists replay all plausible matches. To pin a case,
-  add its final cargo-mutants name and run reference to the regression list. By default this also replays
-  every match. Some reviewed pins carry a `# context:` fingerprint of the ordered source lines and their
-  neighbors at that column. Only an unchanged group can limit replay to those columns. If the context changes,
-  replay expands automatically. Keep the broader selection until every candidate has been reviewed.
-  The unfiltered plan reports unmatched pins in touched files so renames and removals can be checked.
+  Locally, `--resume` reuses catches only for the same clean source tree, diff and test options.
+  Explicit lists use a separate output directory.
+- **Scope.** A replay covers the matching cases in this platform’s current diff after filtering. To pin a case,
+  add its final cargo-mutants name and run reference to the regression list. By default, all matches by file,
+  operation and function are required. A reviewed `# context:` fingerprint can narrow the match to an
+  unchanged group at the pinned column. The unfiltered plan checks that context against the complete file
+  and reports missing pins in touched files. If the context changed, review the site and update its pin.
+  Worker results record the operation and its surrounding source. If that site can no longer be identified
+  among its siblings, review the replacement and put `# replaces: <original full mutant name>` above
+  the new pin, before its optional context. The replacement must be a required case in the current diff.
   Exclusions live in `.cargo/mutants.toml` or inline `// mutant-skip: PATTERN`
   comments checked by `cargo xtask check-mutant-exclusions`.
 - **Scheduling.** The Linux estimates in `COSTS` come from [run 50501939013](https://github.com/spankyed/elmdb/actions/runs/50501939013)
@@ -197,15 +202,19 @@ workspace target directory.
   failure observed in the latest run, the mean of the two observed second-stage survivor costs. Older failures
   and other plausible matches still require proof but pay only the usual case cost. Estimates exclude runner startup.
   Sort by crate and location, then binary-search the smallest time budget that fits all contiguous groups.
-  Cutting a group can duplicate one crate setup. A manual exhaustive dispatch can use 40 shards with 12 at once.
+  Cutting a group can duplicate one crate setup. Sampled Linux plans add shards, up to 40, until the
+  slowest estimate fits 1,000 seconds, leaving 500 seconds for startup and variation. A manual exhaustive
+  dispatch can use 40 shards with 12 at once.
 - **Post-merge & weekly exhaustive sweep (`.github/workflows/mutants-main.yml`):** runs exhaustive (`--max-mutants 0`,
   up to 40 Linux shards with 20 at once, plus Windows-only) two-stage mutation testing on every push to `main` (per-commit concurrency
   group so back-to-back merges are never evicted) and on a weekly schedule. Failing sweeps open a commit-scoped GitHub
   issue labelled `mutants` with a machine-readable list of misses and unconfirmed replays by platform.
-  Only unfiltered main runs manage issues. A different base or different results get a separate report.
-  `verify-open-issues` checks every page of open issues. It uses `--mutants-file` for complete Linux-only
-  reports and requires a catch for every match. Before closing, it verifies the issue is unchanged and the
-  tested commit is still the tip of main. Removed, renamed or unresolved sites require manual review.
+  Only unfiltered main runs manage issues. Partial reports include known failures and missing shard IDs.
+  Oversized reports link to the complete artifact and include its digest. Both require manual review.
+  `verify-open-issues` reads every page, locates each reported Linux operation by its unchanged source,
+  and distributes the distinct cases across workers. An issue can close only if every case has a confirmed
+  catch, the issue is unchanged and the tested commit is still the tip of main. Reports without source
+  evidence, ambiguous matches, and Windows cases require manual review.
   `.github/workflows/release.yml` blocks `v*` release tags while any `mutants` or `mutants-model` issue is open.
 - **Concurrency-model mutants (`.github/workflows/model-mutants.yml`, `scripts/mutants-models.py`):** runs on a weekly
   cron schedule and on demand (`workflow_dispatch`); mutates the code covered by the four Shuttle models (`locks`,

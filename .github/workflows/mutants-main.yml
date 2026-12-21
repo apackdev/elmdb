@@ -7,8 +7,8 @@ name: main mutants
 #   - Every push to `main` runs in its own concurrency group (never evicting earlier pushes).
 #   - Failed main sweeps file separate issues for distinct scopes or findings. Custom bases,
 #     file filters and dispatches on other refs are diagnostic only.
-#   - `verify-open-issues` re-tests recorded Linux survivors against HEAD, following moved sites
-#     and closes an issue only after every recorded case has a confirmed catch.
+#   - `verify-open-issues` maps proven Linux survivors to current sites. Eight workers share the
+#     deduplicated cases. Only a complete set of confirmed catches can close an issue.
 #   - `.github/workflows/release.yml` fails closed on `v*` release tags while any `mutants` or `mutants-model`
 #     issue remains open.
 on:
@@ -153,7 +153,7 @@ jobs:
           tool: cargo-mutants@27.1.0,cargo-nextest@0.9.148
       - name: pre-warm mutants target directory with matching features for --copy-target
         run: |
-          rm -rf target/debug
+          rm -rf target/debug target/mutants-in-diff
           cargo nextest run --cargo-profile mutants --no-run --workspace --lib --features "$PREWARM_FEATURES"
       - env:
           MUTANT_FILES: ${{ inputs.files }}
@@ -172,11 +172,15 @@ jobs:
             done
           fi
           python3 scripts/mutants-in-diff.py "${args[@]}"
+      - if: always()
+        run: python3 scripts/mutants-in-diff.py --recover
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
-          name: mutants-main-linux-${{ matrix.shard }}
-          path: target/mutants-in-diff/summary.json
+          name: mutants-main-linux-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
+          path: |
+            target/mutants-in-diff/summary.json
+            target/mutants-in-diff/failures.json
           if-no-files-found: ignore
 
   sweep-windows:
@@ -201,7 +205,7 @@ jobs:
           tool: cargo-mutants@27.1.0,cargo-nextest@0.9.148
       - name: pre-warm mutants target directory with matching features for --copy-target
         run: |
-          rm -rf target/debug
+          rm -rf target/debug target/mutants-in-diff
           cargo nextest run --cargo-profile mutants --no-run --workspace --lib --features "$PREWARM_FEATURES"
       - env:
           MUTANT_FILES: ${{ inputs.files }}
@@ -214,11 +218,15 @@ jobs:
             done
           fi
           python scripts/mutants-in-diff.py "${args[@]}"
+      - if: always()
+        run: python scripts/mutants-in-diff.py --recover
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
-          name: mutants-main-windows
-          path: target/mutants-in-diff/summary.json
+          name: mutants-main-windows-attempt-${{ github.run_attempt }}
+          path: |
+            target/mutants-in-diff/summary.json
+            target/mutants-in-diff/failures.json
           if-no-files-found: ignore
 
   report:
@@ -239,7 +247,7 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         continue-on-error: true
         with:
-          pattern: mutants-main-*
+          pattern: mutants-main-*-attempt-${{ github.run_attempt }}
           path: reports
       - env:
           GH_TOKEN: ${{ github.token }}
@@ -250,19 +258,28 @@ jobs:
           PLAN_RESULT: ${{ needs.plan.result }}
           LINUX_RESULT: ${{ needs.sweep.result }}
           WIN_RESULT: ${{ needs.sweep-windows.result }}
-          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
         run: python3 scripts/mutant_issues.py report
+      - if: always() && hashFiles('mutant-report.md') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mutant-report-${{ github.run_attempt }}
+          path: mutant-report.md
+          if-no-files-found: error
 
   verify-open-issues:
-    name: verify open mutants issues against HEAD
+    name: plan open mutation issues against HEAD
     if: github.ref == 'refs/heads/main' && !inputs.base && !inputs.files
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 10
     permissions:
       contents: read
-      issues: write
-    env:
-      RUSTFLAGS: -C link-arg=-fuse-ld=mold
+      issues: read
+    outputs:
+      count: ${{ steps.find.outputs.count }}
+      shards: ${{ steps.find.outputs.shards }}
+      timeout: ${{ steps.find.outputs.timeout }}
+      plan: mutant-issue-plan-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -273,24 +290,81 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: python3 scripts/mutant_issues.py find
       - if: steps.find.outputs.count != '0'
-        name: install mold linker
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mutant-issue-plan-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/verifiable.json
+            ${{ runner.temp }}/cases-*.txt
+          if-no-files-found: error
+
+  replay-issues:
+    name: replay open mutation cases (shard ${{ matrix.shard }})
+    needs: verify-open-issues
+    if: needs.verify-open-issues.outputs.count != '0'
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        shard: ${{ fromJSON(needs.verify-open-issues.outputs.shards) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ fromJSON(needs.verify-open-issues.outputs.timeout) }}
+    env:
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ needs.verify-open-issues.outputs.plan }}
+          path: ${{ runner.temp }}
+      - name: install mold linker
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mold
-      - if: steps.find.outputs.count != '0'
-        run: rustup show active-toolchain
-      - if: steps.find.outputs.count != '0'
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - if: steps.find.outputs.count != '0'
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
         with:
           tool: cargo-mutants@27.1.0,cargo-nextest@0.9.148
-      - if: steps.find.outputs.count != '0'
-        name: pre-warm mutants target directory with matching features for --copy-target
+      - name: pre-warm mutants target directory with matching features for --copy-target
         run: |
-          rm -rf target/debug
+          rm -rf target/debug target/mutants-in-diff
           cargo nextest run --cargo-profile mutants --no-run --workspace --lib --features "$PREWARM_FEATURES"
-      - if: steps.find.outputs.count != '0'
-        env:
+      # An existing survivor keeps its own issue open. A worker failure without a summary fails this job.
+      - run: |
+          python3 scripts/mutants-in-diff.py HEAD 2 --copy-target --exact-sites \
+            --mutants-file "$RUNNER_TEMP/cases-${{ matrix.shard }}.txt" || test -s target/mutants-in-diff/explicit/summary.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mutant-proof-${{ github.run_attempt }}-${{ matrix.shard }}
+          path: target/mutants-in-diff/explicit/summary.json
+          if-no-files-found: error
+
+  close-issues:
+    name: close fully verified mutation issues
+    needs: [verify-open-issues, replay-issues]
+    if: >-
+      always() && !cancelled() && github.ref == 'refs/heads/main' && !inputs.base && !inputs.files &&
+      needs.verify-open-issues.result == 'success' && needs.verify-open-issues.outputs.count != '0'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ needs.verify-open-issues.outputs.plan }}
+          path: ${{ runner.temp }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: mutant-proof-${{ github.run_attempt }}-*
+          path: verified
+      - env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
         run: python3 scripts/mutant_issues.py verify

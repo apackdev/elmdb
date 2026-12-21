@@ -23,11 +23,11 @@ use crate::ir::EdgeDir;
 
 #[inline]
 fn check_cancel(cancel: Option<&AtomicBool>) -> Result<()> {
+    let Some(flag) = cancel else { return Ok(()) };
+    let cancelled = flag.load(AtomicOrd::Relaxed);
     #[cfg(test)]
-    phase2_graph_tests::CANCEL_POLLS.set(phase2_graph_tests::CANCEL_POLLS.get() + 1);
-    if let Some(flag) = cancel
-        && flag.load(AtomicOrd::Relaxed)
-    {
+    phase2_graph_tests::CANCEL_FLAG_READS.set(phase2_graph_tests::CANCEL_FLAG_READS.get() + 1);
+    if cancelled {
         return Err(ElmdbError::new(ErrorCode::Cancelled, "query cancelled"));
     }
     Ok(())
@@ -1920,7 +1920,7 @@ mod phase2_graph_tests {
     use super::*;
 
     std::thread_local! {
-        pub(super) static CANCEL_POLLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static CANCEL_FLAG_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     #[test]
@@ -1929,9 +1929,13 @@ mod phase2_graph_tests {
         for (nodes, expected) in [(1024, 3), (1025, 5)] {
             // One check on entry plus one per block of 1024 nodes in each pass.
             let graph = tiny_graph(nodes);
-            CANCEL_POLLS.set(0);
+            CANCEL_FLAG_READS.set(0);
             weak_components_cancellable(&graph, Some(&cancel)).unwrap();
-            assert_eq!(CANCEL_POLLS.get(), expected);
+            assert_eq!(CANCEL_FLAG_READS.get(), expected);
+
+            CANCEL_FLAG_READS.set(0);
+            weak_components_cancellable(&graph, None).unwrap();
+            assert_eq!(CANCEL_FLAG_READS.get(), 0);
         }
     }
 

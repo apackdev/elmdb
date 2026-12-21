@@ -356,6 +356,7 @@ pub fn encode_tree_manifest(trees: &[Vec<u8>]) -> Result<Vec<u8>, HardwoodError>
         out.extend_from_slice(&len.to_be_bytes());
         out.extend_from_slice(name);
     }
+    debug_assert_eq!(out.len(), total_bytes, "the manifest size estimate must be exact");
     Ok(out)
 }
 
@@ -393,6 +394,16 @@ pub fn decode_tree_manifest(bytes: &[u8]) -> Result<Vec<Vec<u8>>, HardwoodError>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tree_manifest_sizes_only_the_distinct_sorted_names() {
+        assert_eq!(encode_tree_manifest(&[]).unwrap(), 0u32.to_be_bytes());
+
+        let trees = [b"notes".to_vec(), b"ab".to_vec(), b"notes".to_vec()];
+        let manifest = encode_tree_manifest(&trees).unwrap();
+        assert_eq!(manifest, b"\0\0\0\x02\0\0\0\x02ab\0\0\0\x05notes");
+        assert_eq!(decode_tree_manifest(&manifest).unwrap(), [b"ab".to_vec(), b"notes".to_vec()]);
+    }
 
     #[test]
     fn preflight_matches_the_pinned_engines_data_and_journal_headers() {

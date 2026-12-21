@@ -4628,58 +4628,31 @@ fn phase2_round2_mutant_kill_coverage() {
     let fz_big_out = qe.execute(&engine, &fuzzy_big, ExecBudgets::default()).unwrap();
     assert_eq!(fz_big_out.result, QueryResult::Ids(vec![]), "TAG_LONG outside candidate set must be filtered out");
 
-    // 9. `eval_order_slice` `Cursor::Score` (lines 3953-3957 — kills all 15 mutants!):
-    // `k0, k1, k2` all have exact distance 0 (`score = 1.0`), `k3` has distance 1 (`score = 0.5`).
+    // 9. Both the bounded heap and full sort break score ties by ascending key.
+    // k0, k1, k2 tie at 1.0 and k3 scores 0.5.
     let k3 = engine.get_row("m-003").unwrap().unwrap().key;
-    let score_desc_after_k0 = LogicalPlan::new(LogicalNode::Terminal {
-        input: Box::new(LogicalNode::OrderSlice {
-            input: Box::new(LogicalNode::Score {
-                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
-                spec: ScoreSpec::FuzzyLabel { field: flbl, query: "fuzzytarget".into(), max_distance: 1 },
-            }),
-            order: OrderSpec::Score(OrderDir::Desc),
-            after: Some(Cursor::Score { score: 1.0, key: k0 }),
-            limit: Some(10),
-        }),
-        terminal: TerminalSpec::Ids,
-    });
-    assert_eq!(
-        qe.execute(&engine, &score_desc_after_k0, ExecBudgets::default()).unwrap().result,
-        QueryResult::Ids(vec![k1, k2, k3])
-    );
-
-    let score_asc_after_k3 = LogicalPlan::new(LogicalNode::Terminal {
-        input: Box::new(LogicalNode::OrderSlice {
-            input: Box::new(LogicalNode::Score {
-                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
-                spec: ScoreSpec::FuzzyLabel { field: flbl, query: "fuzzytarget".into(), max_distance: 1 },
-            }),
-            order: OrderSpec::Score(OrderDir::Asc),
-            after: Some(Cursor::Score { score: 0.5, key: k3 }),
-            limit: Some(10),
-        }),
-        terminal: TerminalSpec::Ids,
-    });
-    assert_eq!(
-        qe.execute(&engine, &score_asc_after_k3, ExecBudgets::default()).unwrap().result,
-        QueryResult::Ids(vec![k0, k1, k2])
-    );
-    let score_asc_after_k0 = LogicalPlan::new(LogicalNode::Terminal {
-        input: Box::new(LogicalNode::OrderSlice {
-            input: Box::new(LogicalNode::Score {
-                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
-                spec: ScoreSpec::FuzzyLabel { field: flbl, query: "fuzzytarget".into(), max_distance: 1 },
-            }),
-            order: OrderSpec::Score(OrderDir::Asc),
-            after: Some(Cursor::Score { score: 1.0, key: k0 }),
-            limit: Some(10),
-        }),
-        terminal: TerminalSpec::Ids,
-    });
-    assert_eq!(
-        qe.execute(&engine, &score_asc_after_k0, ExecBudgets::default()).unwrap().result,
-        QueryResult::Ids(vec![k1, k2])
-    );
+    for limit in [Some(10), None] {
+        for (dir, score, key, expected) in [
+            (OrderDir::Desc, 1.0, k0, vec![k1, k2, k3]),
+            (OrderDir::Asc, 0.5, k3, vec![k0, k1, k2]),
+            (OrderDir::Asc, 1.0, k0, vec![k1, k2]),
+        ] {
+            let page = LogicalPlan::new(LogicalNode::Terminal {
+                input: Box::new(LogicalNode::OrderSlice {
+                    input: Box::new(LogicalNode::Score {
+                        input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+                        spec: ScoreSpec::FuzzyLabel { field: flbl, query: "fuzzytarget".into(), max_distance: 1 },
+                    }),
+                    order: OrderSpec::Score(dir),
+                    after: Some(Cursor::Score { score, key }),
+                    limit,
+                }),
+                terminal: TerminalSpec::Ids,
+            });
+            let result = qe.execute(&engine, &page, ExecBudgets::default()).unwrap();
+            assert_eq!(result.result, QueryResult::Ids(expected), "{dir:?}, {key:?}, limit {limit:?}");
+        }
+    }
 
     // 10. `eval_shortest_path_bidir` line 3473 (`fwd_dist.contains_key(&s) || hidden.contains(&s)`):
     // Passing duplicate trashed seed `[k4_trashed, k4_trashed, k0]` with `max_traversal_visited = 4`

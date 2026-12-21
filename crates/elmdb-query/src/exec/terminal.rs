@@ -388,10 +388,9 @@ pub(super) fn eval_terminal<R: KvRead>(
                 return Ok(QueryResult::Rows(rows));
             }
             let cursor_order_field = match input {
-                LogicalNode::OrderSlice { order: OrderSpec::Field { field, .. }, limit: Some(l), .. }
-                    if *l > 0 && !ctx.schema.is_query_binding(*field) =>
-                {
-                    Some(*field)
+                // Only a nonempty page can need a cursor. Skip the schema lookup at limit zero.
+                LogicalNode::OrderSlice { order: OrderSpec::Field { field, .. }, limit: Some(1..), .. } => {
+                    (!ctx.schema.is_query_binding(*field)).then_some(*field)
                 }
                 LogicalNode::Source(_)
                 | LogicalNode::Filter { .. }

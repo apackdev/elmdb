@@ -828,17 +828,22 @@ fn stack3_cached_strategy_cursor_prefix_hits_and_bounds() {
         Some(Cursor::Field { .. })
     ));
 
-    let full_rows = LogicalPlan::new(LogicalNode::Terminal {
-        input: Box::new(LogicalNode::OrderSlice {
-            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
-            order: OrderSpec::Field { field: fk, dir: OrderDir::Asc, locale: None },
-            after: None,
-            limit: Some(2),
-        }),
-        terminal: TerminalSpec::Rows { fields: None, preview_fields: Default::default() },
-    });
+    let full_rows = |limit| {
+        LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+                order: OrderSpec::Field { field: fk, dir: OrderDir::Asc, locale: None },
+                after: None,
+                limit: Some(limit),
+            }),
+            terminal: TerminalSpec::Rows { fields: None, preview_fields: Default::default() },
+        })
+    };
+    let empty = qe.execute(&eng, &full_rows(0), ExecBudgets::default()).unwrap();
+    assert_eq!(empty.result, QueryResult::Rows(Vec::new()));
+    assert!(empty.next_cursor.is_none());
     assert!(matches!(
-        qe.execute(&eng, &full_rows, ExecBudgets::default()).unwrap().next_cursor,
+        qe.execute(&eng, &full_rows(2), ExecBudgets::default()).unwrap().next_cursor,
         Some(Cursor::Field { .. })
     ));
 
@@ -3226,7 +3231,7 @@ fn eval_terminal_batch_fetch_cursor_field_fuzzy_dfa_and_rank_not_ready() {
     title_only.insert(title_fid);
     let note_src = LogicalNode::Source(SourceSpec::Type { type_id: note_tid, include_trashed: false });
 
-    // 1. `eval_terminal` cursor_order_field (`*l > 0`) with unprojected order field `priority`.
+    // 1. `eval_terminal` cursor_order_field with unprojected order field `priority`.
     let order_node = LogicalNode::OrderSlice {
         input: Box::new(note_src.clone()),
         order: OrderSpec::Field { field: prio_fid, dir: OrderDir::Asc, locale: None },
@@ -3234,42 +3239,45 @@ fn eval_terminal_batch_fetch_cursor_field_fuzzy_dfa_and_rank_not_ready() {
         limit: Some(1),
     };
     let mut noop = NoopReadRecorder;
-    let mut ctx_cur = ExecCtx {
-        txn: &ro,
-        schema: &sc,
-        dbs: eng.dbs(),
-        scope: None,
-        collators: &collators,
-        csr_cache: None,
-        meta_cache: None,
-        cached_strategy: None,
-        order_plan_consumed: false,
-        budgets: ExecBudgets::default(),
-        recorder: &mut noop,
-        explain: ExplainPlan::default(),
-        heap_used: 0,
-        raw_row_cache: FxHashMap::default(),
-        visibility_cache: FxHashMap::default(),
-        cache_raw_rows: true,
-        regex_cache: FxHashMap::default(),
-        force_unoptimized: false,
-        last_page_ordinal: 0,
-        last_emitted_pair: None,
-        last_cursor_field_value: None,
-        collect_ext_ids: false,
-        resolved_ext_ids: FxHashMap::default(),
-    };
-    let _ = eval_terminal(
-        &mut ctx_cur,
-        &order_node,
-        &TerminalSpec::Rows { fields: Some(title_only.clone()), preview_fields: Default::default() },
-    )
-    .unwrap();
-    assert_eq!(
-        ctx_cur.last_cursor_field_value.map(|(_, _, v)| v),
-        Some(CanonicalValue::Int(10)),
-        "limit > 0 with unprojected order field must capture last_cursor_field_value"
-    );
+    // The heap retains its own boundary. Full sort relies on row materialization to do so.
+    for force_unoptimized in [false, true] {
+        let mut ctx_cur = ExecCtx {
+            txn: &ro,
+            schema: &sc,
+            dbs: eng.dbs(),
+            scope: None,
+            collators: &collators,
+            csr_cache: None,
+            meta_cache: None,
+            cached_strategy: None,
+            order_plan_consumed: false,
+            budgets: ExecBudgets::default(),
+            recorder: &mut noop,
+            explain: ExplainPlan::default(),
+            heap_used: 0,
+            raw_row_cache: FxHashMap::default(),
+            visibility_cache: FxHashMap::default(),
+            cache_raw_rows: true,
+            regex_cache: FxHashMap::default(),
+            force_unoptimized,
+            last_page_ordinal: 0,
+            last_emitted_pair: None,
+            last_cursor_field_value: None,
+            collect_ext_ids: false,
+            resolved_ext_ids: FxHashMap::default(),
+        };
+        let _ = eval_terminal(
+            &mut ctx_cur,
+            &order_node,
+            &TerminalSpec::Rows { fields: Some(title_only.clone()), preview_fields: Default::default() },
+        )
+        .unwrap();
+        assert_eq!(
+            ctx_cur.last_cursor_field_value,
+            Some((n1_key, prio_fid, CanonicalValue::Int(10))),
+            "missing boundary for an unprojected order field, force_unoptimized={force_unoptimized}"
+        );
+    }
 
     // 2. `eval_terminal` `batch_raw` sorted prefetch (`>= -> <`) and fallback `rows_scanned += 1` (`+= -> *=`).
     struct EntityGetSpy<'a, R: KvRead> {

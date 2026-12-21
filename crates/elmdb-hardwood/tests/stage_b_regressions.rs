@@ -129,17 +129,21 @@ fn c3_bounded_close_with_timeout_does_not_hang_on_drop_or_panic_on_duration_max(
     //    unboundedly waiting for the actor thread (`H4`/`C3`).
     let dir = tempdir().expect("tempdir bounded");
     let kv = HardwoodKvStore::open(dir.path(), false).expect("open kv");
-    let unsynced_seq = {
+    let seed = |value: &[u8]| {
         let mut w = kv.begin_write().expect("seed unsynced");
         let db = w.open_subdb("entities", DbFlags::DEFAULT).expect("entities");
-        w.put(db, b"u", b"1").expect("put");
+        w.put(db, b"u", value).expect("put");
         elmdb_hardwood::u64_to_seq(w.commit().expect("commit").txnid)
     };
+    // Start the worker while its own database can still open freely.
+    let (warm_tx, warm_rx) = std::sync::mpsc::channel();
+    kv.wait_durable_async(seed(b"0"), Box::new(move |res| warm_tx.send(res).unwrap()));
+    warm_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    let warm_syncs = kv.durability_worker_sync_count();
+    let unsynced_seq = seed(b"1");
     let kv_for_writer = kv.clone();
-    let started = Arc::new(AtomicBool::new(false));
-    let release = Arc::new(AtomicBool::new(false));
-    let started_w = Arc::clone(&started);
-    let release_w = Arc::clone(&release);
+    let (started, ready) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel();
 
     let writer_thread = std::thread::spawn(move || {
         // Begin and mutate an eager write on the foreign thread, holding `hardwood`'s writer lock
@@ -149,21 +153,15 @@ fn c3_bounded_close_with_timeout_does_not_hang_on_drop_or_panic_on_duration_max(
         let db = txn.open_subdb("entities", DbFlags::DEFAULT).expect("entities");
         txn.put(db, b"hold_lock", b"1").expect("put under writer lock");
         drop(kv_for_writer);
-        started_w.store(true, Ordering::Release);
-        let hold_until = Instant::now() + Duration::from_millis(800);
-        while !release_w.load(Ordering::Acquire) && Instant::now() < hold_until {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        started.send(()).unwrap();
+        // Disconnection also releases the writer if an assertion unwinds.
+        let _ = resume.recv_timeout(Duration::from_secs(10));
         drop(txn);
     });
+    ready.recv_timeout(Duration::from_secs(5)).expect("writer acquired the lock");
 
-    while !started.load(Ordering::Acquire) {
-        std::thread::yield_now();
-    }
-
-    // Park `elmdb-hw-durable` on `w0` (`unsynced_seq`, blocked behind `writer_thread`'s writer lock),
-    // then enqueue `w1` so `w1` is deterministically queued in `state.waiters` when `close_with_timeout`
-    // calls `take_aborted_waiters()` (`MEDIUM-R2-1`).
+    // Wait for the worker to take the first batch and start its sync.
+    // Otherwise it may coalesce both waits and leave nothing queued for close.
     let (w0_tx, w0_rx) = std::sync::mpsc::channel();
     kv.wait_durable_async(
         unsynced_seq,
@@ -171,7 +169,12 @@ fn c3_bounded_close_with_timeout_does_not_hang_on_drop_or_panic_on_duration_max(
             let _ = w0_tx.send(res);
         }),
     );
-    std::thread::sleep(Duration::from_millis(20));
+    let start = Instant::now();
+    while kv.durability_worker_sync_count() == warm_syncs {
+        assert!(start.elapsed() < Duration::from_secs(5), "worker did not start its first sync");
+        std::thread::yield_now();
+    }
+    assert!(matches!(w0_rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
 
     let (w1_tx, w1_rx) = std::sync::mpsc::channel();
     kv.wait_durable_async(
@@ -202,7 +205,7 @@ fn c3_bounded_close_with_timeout_does_not_hang_on_drop_or_panic_on_duration_max(
         "post-close wait_durable_async must reject immediately with Closed"
     );
 
-    release.store(true, Ordering::Release);
+    release.send(()).expect("writer still holding the lock");
     writer_thread.join().expect("join writer thread");
     assert!(w0_rx.recv_timeout(Duration::from_secs(2)).is_ok(), "in-flight sync waiter must settle once writer drops");
 

@@ -859,10 +859,12 @@ mod tests {
             register_dynamic_trees_tx(tx, &[LIVE, STAGED])
         })?;
         source.wait_durable_strict(commit.seq)?;
-        let backup_dir = tempdir()?;
-        let backup = source.backup_to(backup_dir.path(), &[STAGED])?;
+        let root = tempdir()?;
+        // The backup must create its missing parent as well as the database directory.
+        let backup_dir = root.path().join("backups").join("copy");
+        let backup = source.backup_to(&backup_dir, &[STAGED])?;
         assert_eq!((backup.tree_count, backup.row_count), (3, 4));
-        let target = HardwoodStore::open_existing(backup_dir.path())?;
+        let target = HardwoodStore::open_existing(&backup_dir)?;
         let verify = |snap: &mut Snap<'_>| {
             assert_eq!(read_manifest_snap(snap)?, [LIVE.to_vec()]);
             assert_eq!(snap.get(TREE_META, b"schema")?.as_deref(), Some(schema.as_slice()));
@@ -877,11 +879,14 @@ mod tests {
         };
         assert_eq!(target.read(verify)?.0, None);
         target.write(|tx| {
+            // The destination staging tree must be dropped without being replanted.
+            tx.put(STAGED, b"k", b"outgoing")?;
             tx.put(TREE_META, b"schema", br#"{"types":[{"id":3,"name":"Outgoing"}],"indexes":[]}"#)?;
             Ok::<_, HardwoodError>(())
         })?;
         drop(source);
         let receipt = target.replace_with_dir(source_dir.path(), &[STAGED])?;
+        assert_eq!((receipt.dropped_trees, receipt.planted_trees), (4, 3));
         let transition: HookCatalog = decode_meta(&target.read(verify)?.0.unwrap())?;
         assert_eq!(transition.epoch, receipt.replacement_epoch);
         assert_eq!(transition.previous_names, BTreeMap::from([(3, "Outgoing".into())]));

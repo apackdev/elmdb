@@ -85,6 +85,8 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         std::fs::write(path.join(BACKUP_MARKER), b"one").unwrap();
         let lease = BackupLease::open(&path).unwrap().unwrap();
+        // The open marker can also prevent a rename. Check the directory handle independently.
+        assert!(lease._directory.is_some());
         assert!(std::fs::rename(&path, &displaced).is_err());
         drop(lease);
         std::fs::rename(&path, &displaced).unwrap();

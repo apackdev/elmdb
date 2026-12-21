@@ -800,6 +800,12 @@ fn single_partition_total_order_isomorphism_and_cut_null_invariants() {
     assert!(!encode_compound_values(&[&CanonicalValue::Bytes(vec![7; MAX_VALUE_PART_BYTES])]).is_cut);
     assert!(encode_compound_values(&[&CanonicalValue::Bytes(vec![7; MAX_VALUE_PART_BYTES + 1])]).is_cut);
 
+    // A single null-valued entry costs five bytes beyond the key: the entry tag, two
+    // key terminators, the null tag and the final object terminator.
+    let object = |len| CanonicalValue::Object(vec![("k".repeat(len), CanonicalValue::Null)]);
+    assert!(!encode_compound_values(&[&object(MAX_VALUE_PART_BYTES - 5)]).is_cut);
+    assert!(encode_compound_values(&[&object(MAX_VALUE_PART_BYTES - 4)]).is_cut);
+
     // Pairwise total-order isomorphism: whenever `!ea.is_cut || !eb.is_cut`, byte order MUST match
     // `compare_values_total(a, b)` (and when both are `cut`, byte order is `<=` or `>=` consistently).
     for a in &samples {

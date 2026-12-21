@@ -209,6 +209,8 @@ fn canonical_group_key_and_hash_unify_nested_numeric_variants() {
     let arr_int = CanonicalValue::Array(vec![CanonicalValue::Int(5), CanonicalValue::Int(0)]);
     let arr_flt = CanonicalValue::Array(vec![CanonicalValue::Float(5.0), CanonicalValue::Float(-0.0)]);
     assert_eq!(canonical_group_key(&arr_int), canonical_group_key(&arr_flt));
+    let reversed = CanonicalValue::Array(vec![CanonicalValue::Int(0), CanonicalValue::Int(5)]);
+    assert_ne!(canonical_group_key(&arr_int), canonical_group_key(&reversed));
     assert_eq!(hash_canonical_value(&arr_int), hash_canonical_value(&arr_flt));
 
     let obj_int = CanonicalValue::object(vec![("n".into(), CanonicalValue::Int(42))]).unwrap();
@@ -826,17 +828,22 @@ fn stack3_cached_strategy_cursor_prefix_hits_and_bounds() {
         Some(Cursor::Field { .. })
     ));
 
-    let full_rows = LogicalPlan::new(LogicalNode::Terminal {
-        input: Box::new(LogicalNode::OrderSlice {
-            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
-            order: OrderSpec::Field { field: fk, dir: OrderDir::Asc, locale: None },
-            after: None,
-            limit: Some(2),
-        }),
-        terminal: TerminalSpec::Rows { fields: None, preview_fields: Default::default() },
-    });
+    let full_rows = |limit| {
+        LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+                order: OrderSpec::Field { field: fk, dir: OrderDir::Asc, locale: None },
+                after: None,
+                limit: Some(limit),
+            }),
+            terminal: TerminalSpec::Rows { fields: None, preview_fields: Default::default() },
+        })
+    };
+    let empty = qe.execute(&eng, &full_rows(0), ExecBudgets::default()).unwrap();
+    assert_eq!(empty.result, QueryResult::Rows(Vec::new()));
+    assert!(empty.next_cursor.is_none());
     assert!(matches!(
-        qe.execute(&eng, &full_rows, ExecBudgets::default()).unwrap().next_cursor,
+        qe.execute(&eng, &full_rows(2), ExecBudgets::default()).unwrap().next_cursor,
         Some(Cursor::Field { .. })
     ));
 
@@ -1099,7 +1106,8 @@ fn order_plan_aux_spillover_fallback_topk_cache_split_and_nested_order() {
     let fa = td.field_by_name("a").unwrap().id;
     let fb = td.field_by_name("b").unwrap().id;
     let fu = td.field_by_name("unindexed").unwrap().id;
-    let k1 = elmdb_engine::lookup_ext_id_in_txn(&ro, &eng.dbs(), "i1").unwrap().unwrap();
+    let [k1, k2, k3] =
+        ["i1", "i2", "i3"].map(|id| elmdb_engine::lookup_ext_id_in_txn(&ro, &eng.dbs(), id).unwrap().unwrap());
     drop(ro);
 
     let qe = QueryEngine::default();
@@ -1258,21 +1266,32 @@ fn order_plan_aux_spillover_fallback_topk_cache_split_and_nested_order() {
 
     // 5. `OrderSpec::Score(Asc)` over `LogicalNode::Score` must NOT select `OrderPlan::ScoreLimit`!
     let (ro2, sc2) = eng.begin_read_pinned().unwrap();
-    let score_asc_plan = LogicalPlan::new(LogicalNode::Terminal {
-        input: Box::new(LogicalNode::OrderSlice {
-            input: Box::new(LogicalNode::Score {
-                input: Box::new(src()),
-                spec: ScoreSpec::RecencyDecay { field: fu, half_life_ms: 1_000.0, now_ms: 100 },
+    let score_page = |after, limit| {
+        LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(LogicalNode::Score {
+                    input: Box::new(src()),
+                    spec: ScoreSpec::RecencyDecay { field: fu, half_life_ms: 1_000.0, now_ms: 100 },
+                }),
+                order: OrderSpec::Score(OrderDir::Asc),
+                after,
+                limit,
             }),
-            order: OrderSpec::Score(OrderDir::Asc),
-            after: None,
-            limit: Some(2),
-        }),
-        terminal: TerminalSpec::Ids,
-    });
+            terminal: TerminalSpec::Ids,
+        })
+    };
+    let score_asc_plan = score_page(None, Some(2));
     let (strat_asc, _) =
         optimize_plan(&ro2, &eng.dbs(), &sc2, &CollatorCache::default(), &score_asc_plan, None).unwrap();
     assert_eq!(strat_asc.order_plan, Some(OrderPlan::TopKHeap));
+
+    // Continue from a bounded heap page with an unbounded sort. The newest item scores highest.
+    let page = qe.execute(&eng, &score_asc_plan, ExecBudgets::default()).unwrap();
+    assert_eq!(page.result, QueryResult::Ids(vec![k2, k3]));
+    assert!(matches!(page.next_cursor, Some(Cursor::Score { key, .. }) if key == k3));
+    let tail = qe.execute(&eng, &score_page(page.next_cursor, None), ExecBudgets::default()).unwrap();
+    assert_eq!(tail.result, QueryResult::Ids(vec![k1]));
+    assert!(tail.next_cursor.is_none());
 }
 
 #[test]
@@ -1818,6 +1837,65 @@ fn plan_cache_range_and_compound_overflow_cursor_chosen_index_and_covering_reuse
     });
     let noncov_ans = qe.execute(&eng, &noncov_plan, ExecBudgets::default()).unwrap();
     assert!(!noncov_ans.explain.pushed_filters.iter().any(|s| s == "CoveringRows"));
+}
+
+#[test]
+fn link_pushdown_filters_trashed_peers_before_checking_range_bounds() {
+    use elmdb_engine::{RawField, RawFieldKind, RawRelation, RawSchema};
+    use elmdb_sim::{SimClock, SimKvStore};
+    use elmdb_wire::{EntityTarget, WireOp};
+
+    let eng = Engine::open(SimKvStore::default(), SimClock::new(1)).unwrap();
+    let mut raw = RawSchema::default();
+    raw.types
+        .entry("Node".into())
+        .or_default()
+        .fields
+        .insert("n".into(), RawField { kind: RawFieldKind::Integer, optional: false, nullable: false });
+    raw.relations.insert("LINK".into(), RawRelation::default());
+    let (schema, _) = eng.set_schema(&raw).unwrap();
+    let node = |id: &str| WireOp::Create {
+        type_name: "Node".into(),
+        external_id: Some(id.into()),
+        fields: vec![("n".into(), CanonicalValue::Int(7))],
+    };
+    let link = |id: &str| WireOp::Link {
+        source: EntityTarget::ExternalId(id.into()),
+        target: EntityTarget::ExternalId("target".into()),
+        rel_kind: "LINK".into(),
+        weight: None,
+        info: None,
+    };
+    eng.execute_batch(&[
+        node("target"),
+        node("live"),
+        node("trashed"),
+        link("live"),
+        link("trashed"),
+        WireOp::Trash { target: EntityTarget::ExternalId("trashed".into()) },
+    ])
+    .unwrap();
+
+    let ty = schema.type_by_name("Node").unwrap();
+    let field = ty.field_by_name("n").unwrap().id;
+    let target = eng.get_row("target").unwrap().unwrap().key;
+    let live = eng.get_row("live").unwrap().unwrap().key;
+    let qe = QueryEngine::default();
+    for (inclusive, expected) in [(true, vec![live]), (false, vec![])] {
+        let plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Filter {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: ty.id, include_trashed: false })),
+                expr: FilterExpr::And(vec![
+                    FilterExpr::HasLink { rel_kinds: vec![], dir: EdgeDir::Out, target: Some(target) },
+                    FilterExpr::Range { field, low: Some((CanonicalValue::Int(7), inclusive)), high: None },
+                ]),
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        let output = qe.execute(&eng, &plan, ExecBudgets::default()).unwrap();
+        assert!(output.explain.pushed_filters.iter().any(|name| name == "HasLinkDriveFromTarget"));
+        assert_eq!(output.result, QueryResult::Ids(expected));
+    }
 }
 
 #[test]
@@ -3212,7 +3290,7 @@ fn eval_terminal_batch_fetch_cursor_field_fuzzy_dfa_and_rank_not_ready() {
     title_only.insert(title_fid);
     let note_src = LogicalNode::Source(SourceSpec::Type { type_id: note_tid, include_trashed: false });
 
-    // 1. `eval_terminal` cursor_order_field (`*l > 0`) with unprojected order field `priority`.
+    // 1. `eval_terminal` cursor_order_field with unprojected order field `priority`.
     let order_node = LogicalNode::OrderSlice {
         input: Box::new(note_src.clone()),
         order: OrderSpec::Field { field: prio_fid, dir: OrderDir::Asc, locale: None },
@@ -3220,42 +3298,45 @@ fn eval_terminal_batch_fetch_cursor_field_fuzzy_dfa_and_rank_not_ready() {
         limit: Some(1),
     };
     let mut noop = NoopReadRecorder;
-    let mut ctx_cur = ExecCtx {
-        txn: &ro,
-        schema: &sc,
-        dbs: eng.dbs(),
-        scope: None,
-        collators: &collators,
-        csr_cache: None,
-        meta_cache: None,
-        cached_strategy: None,
-        order_plan_consumed: false,
-        budgets: ExecBudgets::default(),
-        recorder: &mut noop,
-        explain: ExplainPlan::default(),
-        heap_used: 0,
-        raw_row_cache: FxHashMap::default(),
-        visibility_cache: FxHashMap::default(),
-        cache_raw_rows: true,
-        regex_cache: FxHashMap::default(),
-        force_unoptimized: false,
-        last_page_ordinal: 0,
-        last_emitted_pair: None,
-        last_cursor_field_value: None,
-        collect_ext_ids: false,
-        resolved_ext_ids: FxHashMap::default(),
-    };
-    let _ = eval_terminal(
-        &mut ctx_cur,
-        &order_node,
-        &TerminalSpec::Rows { fields: Some(title_only.clone()), preview_fields: Default::default() },
-    )
-    .unwrap();
-    assert_eq!(
-        ctx_cur.last_cursor_field_value.map(|(_, _, v)| v),
-        Some(CanonicalValue::Int(10)),
-        "limit > 0 with unprojected order field must capture last_cursor_field_value"
-    );
+    // The heap retains its own boundary. Full sort relies on row materialization to do so.
+    for force_unoptimized in [false, true] {
+        let mut ctx_cur = ExecCtx {
+            txn: &ro,
+            schema: &sc,
+            dbs: eng.dbs(),
+            scope: None,
+            collators: &collators,
+            csr_cache: None,
+            meta_cache: None,
+            cached_strategy: None,
+            order_plan_consumed: false,
+            budgets: ExecBudgets::default(),
+            recorder: &mut noop,
+            explain: ExplainPlan::default(),
+            heap_used: 0,
+            raw_row_cache: FxHashMap::default(),
+            visibility_cache: FxHashMap::default(),
+            cache_raw_rows: true,
+            regex_cache: FxHashMap::default(),
+            force_unoptimized,
+            last_page_ordinal: 0,
+            last_emitted_pair: None,
+            last_cursor_field_value: None,
+            collect_ext_ids: false,
+            resolved_ext_ids: FxHashMap::default(),
+        };
+        let _ = eval_terminal(
+            &mut ctx_cur,
+            &order_node,
+            &TerminalSpec::Rows { fields: Some(title_only.clone()), preview_fields: Default::default() },
+        )
+        .unwrap();
+        assert_eq!(
+            ctx_cur.last_cursor_field_value,
+            Some((n1_key, prio_fid, CanonicalValue::Int(10))),
+            "missing boundary for an unprojected order field, force_unoptimized={force_unoptimized}"
+        );
+    }
 
     // 2. `eval_terminal` `batch_raw` sorted prefetch (`>= -> <`) and fallback `rows_scanned += 1` (`+= -> *=`).
     struct EntityGetSpy<'a, R: KvRead> {

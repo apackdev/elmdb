@@ -1,11 +1,10 @@
 """Mutate what a change touches, each crate against its own suite, and fail on a survivor.
 
-`python3 scripts/mutants-in-diff.py BASE [JOBS] [--shard K/N] [--windows-only] [--resume] [--file GLOB ...] [--re PATTERN ...] [--test-filter EXPR] [--plan] [--max-mutants N] [--seed STR] [--per-shard N] [--max-shards N] [--copy-target] [--single-stage] [--mutants-file PATH]`:
+`python3 scripts/mutants-in-diff.py BASE [JOBS] [--shard K/N] [--windows-only] [--resume] [--file GLOB ...] [--re PATTERN ...] [--test-filter EXPR] [--plan] [--max-mutants N] [--seed STR] [--history PATH] [--recent PATH] [--expect-plan DIGEST] [--per-shard N] [--max-shards N] [--copy-target] [--single-stage] [--mutants-file PATH]`:
 cargo-mutants over `git diff BASE...HEAD`, what HEAD changed since it left BASE, once per workspace crate, testing each
 crate against its own suite (plus downstream integration/DST test packages for internal v2 layered crates). Exits
 nonzero when a mutant is missed, or when cargo-mutants itself fails (a bad diff, a baseline that doesn't pass): a
-survivor is a test missing, or an equivalent mutant a `// mutant-skip:` names with why. A timeout is listed
-and doesn't fail the run, since load alone can cause one. In GitHub Actions each is annotated on its line and written
+survivor is a test missing, or an equivalent mutant a `// mutant-skip:` names with why. A timeout is reported separately. Required replays fail without a recorded catch. In GitHub Actions each is annotated on its line and written
 to the step summary.
 
 The configuration every run here reads is the one `cargo xtask mutant-exclusions` writes: `.cargo/mutants.toml` with an
@@ -41,7 +40,6 @@ import json
 import math
 import os
 from pathlib import Path, PurePosixPath
-import random
 import re
 import shutil
 import subprocess
@@ -900,45 +898,333 @@ def stratified_sample(per_crate, max_mutants, seed="default"):
         elif q >= len(items):
             sampled[c] = items
         else:
-            rng_seed = hashlib.sha256(f"{seed}:{c}".encode("utf-8")).digest()
-            rng = random.Random(rng_seed)
-            indices = sorted(rng.sample(range(len(items)), q))
+            indices = sorted(ranked_indices(items, f"{seed}:{c}")[:q])
             sampled[c] = [items[i] for i in indices]
     return sampled
 
 
-def assign_global_shard(per_crate, shard_spec):
-    """Distribute `(crate, mutant)` globally round-robin across `N` shards and return shard `K`'s map."""
-    if not shard_spec:
-        return {c: list(mutants) for c, mutants in per_crate.items()}
-    k, n = parse_shard_spec(shard_spec)
-    out = {c: [] for c in per_crate}
-    idx = 0
-    for c in sorted(per_crate):
-        for mutant in per_crate[c]:
-            if idx % n == k:
-                out[c].append(mutant)
-            idx += 1
-    return out
+# Per runner and crate, in seconds (baseline, marginal time including second stages).
+# Linux runs 50501939013 and 50593420349 on #299. See docs/architecture/testing.md.
+COSTS = {
+    "elmdb": (57, 40), "elmdb-cli": (27, 1), "elmdb-engine": (19, 21),
+    "elmdb-hardwood": (47, 69), "elmdb-invalidation": (31, 14), "elmdb-node": (28, 2),
+    "elmdb-os": (5, 1), "elmdb-projections": (26, 44), "elmdb-query": (37, 50),
+    "elmdb-sim": (9, 2), "elmdb-storage": (7, 1), "elmdb-vec": (23, 17), "elmdb-wire": (8, 26),
+}
 
 
-def compute_plan(per_crate, max_mutants=0, per_shard=20, max_shards=8, seed="default"):
-    """Compute a dynamic sharding and sampling plan for CI without running builds."""
-    total = sum(len(v) for v in per_crate.values())
-    selected = stratified_sample(per_crate, max_mutants, seed=seed)
-    effective = sum(len(v) for v in selected.values())
-    if effective == 0:
-        shard_count = 0
-    else:
-        shard_count = max(1, min(max_shards, math.ceil(effective / max(1, per_shard))))
-    return {
+def identity(mutant):
+    """Keep the path and mutation, independent of line movement and platform separators."""
+    match = re.fullmatch(r"([^:]+):\d+:\d+: (.+)", mutant)
+    if not match:
+        return mutant
+    return match[1].replace("\\", "/") + ": " + match[2]
+
+
+def ranked_indices(items, seed):
+    # Occurrence numbers distinguish identical operators within a function without hashing source positions.
+    occurrences = {}
+    ranks = []
+    for i, item in enumerate(items):
+        key = identity(item)
+        ordinal = occurrences.get(key, 0)
+        occurrences[key] = ordinal + 1
+        ranks.append((hashlib.sha256(f"{seed}\0{key}\0{ordinal}".encode()).digest(), i))
+    return [i for _, i in sorted(ranks)]
+
+
+def balance(selected, count, expensive=()):
+    """Minimize the slowest predicted shard among contiguous cuts of a crate-ordered list.
+
+    With a fixed time limit, taking the longest fitting prefix always leaves the cheapest suffix.
+    Each cut can duplicate just one crate's setup. Force a cut when each remaining shard needs one item.
+    """
+    if not count:
+        return [], []
+    work = []
+    for crate in sorted(selected):
+        setup, unit = COSTS.get(crate, (30, 30))
+        for name in selected[crate]:
+            # The two confirmed survivors spent 191s and 219s in Stage 2 alone.
+            work.append((crate, name, setup, max(unit, 205) if name in expensive else unit))
+    shards = [{c: [] for c in selected} for _ in range(count)]
+    loads = [0] * count
+    if not work:
+        return shards, loads
+
+    def split(limit, write=False):
+        shard = load = 0
+        previous = None
+        for i, (crate, name, setup, unit) in enumerate(work):
+            cost = unit + (setup if previous != crate else 0)
+            if load and (load + cost > limit or len(work) - i <= count - shard - 1):
+                shard += 1
+                if shard >= count:
+                    return False
+                load = 0
+                cost = setup + unit
+            load += cost
+            previous = crate
+            if write:
+                shards[shard][crate].append(name)
+                loads[shard] = load
+        return True
+
+    low = max(setup + unit for _, _, setup, unit in work)
+    high = sum(setup + unit for _, _, setup, unit in work)
+    while low < high:
+        mid = (low + high) // 2
+        if split(mid):
+            high = mid
+        else:
+            low = mid + 1
+    split(low, write=True)
+    return shards, loads
+
+
+def site_key(name):
+    """Sort sightings by file and numeric position, even if discovery order differs."""
+    path, line, column, action = name.split(":", 3) if name.count(":") >= 3 else (name, 0, 0, "")
+    return path.replace("\\", "/"), int(line), int(column), action
+
+
+def load_pins(replacements=None):
+    """An optional context directly above a pin describes all its same-column candidates."""
+    pins, contexts = [], {}
+    previous = ""
+    replaces = []
+    for line in Path(__file__).with_name("mutant-regressions.txt").read_text(encoding="utf-8").splitlines():
+        if line and not line.startswith("#"):
+            pins.append(line)
+            if replacements is not None:
+                for old in replaces:
+                    replacements[old] = line
+            replaces.clear()
+            if previous.startswith("# context: "):
+                contexts[line] = previous.removeprefix("# context: ")
+        if line.startswith("# replaces: "):
+            replaces.append(line.removeprefix("# replaces: "))
+        previous = line
+    if replaces:
+        sys.exit("A # replaces: record needs a replacement pin.")
+    return pins, contexts
+
+
+def column_context(names, sources):
+    """Fingerprint tied expressions and adjacent source lines without their line numbers."""
+    excerpts = []
+    for path, line, col, _ in sorted(map(site_key, names)):
+        if path not in sources:
+            sources[path] = Path(path).read_text(encoding="utf-8").splitlines()
+        excerpts.append((col, sources[path][max(0, line - 2):line + 1]))
+    return hashlib.sha256(json.dumps(excerpts).encode()).hexdigest()[:20]
+
+
+def _site_source(name):
+    path, line, col, action = site_key(name)
+    source = Path(path)
+    if (not action or line < 1 or col < 1 or source.suffix != ".rs"
+            or source.is_absolute() or ".." in source.parts or not source.is_file()
+            or not source.resolve().is_relative_to(Path.cwd())):
+        return None
+    return source.read_text(encoding="utf-8").splitlines()
+
+
+def _site_window(lines, index):
+    return lines[max(0, index - 1):index + 2]
+
+
+def _fingerprint(name, window):
+    path, _, column, action = site_key(name)
+    return hashlib.sha256(json.dumps([path, column, action, window]).encode()).hexdigest()[:20]
+
+
+def site_proof(name):
+    """Record the operation and its neighbors before line numbers can change."""
+    lines = _site_source(name)
+    index = site_key(name)[1] - 1
+    if lines is None or index >= len(lines):
+        return None
+    # A sibling may become unique later if the original site is removed.
+    window = _site_window(lines, index)
+    if any(i != index and _site_window(lines, i) == window for i in range(len(lines))):
+        return None
+    return _fingerprint(name, window)
+
+
+def map_proven_site(name, proof):
+    """Relocate a unique unchanged site. The worker must also find it in cargo-mutants' list."""
+    if not isinstance(proof, str) or not re.fullmatch(r"[0-9a-f]{20}", proof):
+        return None
+    if not isinstance(name, str) or not re.fullmatch(r"[^:]+:[1-9][0-9]{0,8}:[1-9][0-9]{0,8}: .+", name):
+        return None
+    lines = _site_source(name)
+    if not lines:
+        return None
+    path, _, column, action = site_key(name)
+    found = None
+    for index in range(len(lines)):
+        if _fingerprint(name, _site_window(lines, index)) == proof:
+            if found is not None:
+                return None
+            found = f"{path}:{index + 1}:{column}:{action}"
+    return found
+
+
+def resolve_regressions(per_crate, regressions, *, strict=False, contexts=None):
+    """A column alone cannot identify a moved expression. Broaden uncertain matches."""
+    requested = {}
+    for old in regressions:
+        requested.setdefault(identity(old), set()).add(old)
+    if not requested:
+        return set()
+
+    candidates = {key: {} for key in requested}
+    for entries in per_crate.values():
+        for name in entries:
+            by_column = candidates.get(identity(name))
+            if by_column is not None:
+                by_column.setdefault(site_key(name)[2], set()).add(name)
+
+    matched = set()
+    sources = {}
+    for key, by_column in candidates.items():
+        sites = requested[key]
+        if strict and not set(map(site_key, sites)).issubset(
+            site_key(case) for group in by_column.values() for case in group
+        ):
+            sys.exit(f"Cannot account for every recorded site of {key}. Review renamed or removed sites manually.")
+        # Only narrow the search if the complete group at each pinned column
+        # is unchanged. Legacy records and issue lists require every candidate.
+        columns = by_column.keys()
+        if contexts and len(by_column) > 1:
+            pinned = {old: site_key(old)[2] for old in sites}
+            if all(column in by_column and old in contexts
+                   and column_context(by_column[column], sources) == contexts[old]
+                   for old, column in pinned.items()):
+                columns = set(pinned.values())
+        for column in columns:
+            matched.update(by_column[column])
+    return matched
+
+
+def check_replay_sources(regressions, contexts, history, proofs, required, changed, list_full):
+    """Detect a missing operation even if the same function still contains a matching sibling."""
+    touched = set(changed)
+    resolved = {identity(m) for m in required}
+    pins = [p for p in regressions if site_key(p)[0] in touched]
+    # A diff may contain only one tied expression. Check the complete source file
+    # without adding any unchanged cases outside this lane's diff to the assignments.
+    work = [p for p in pins if identity(p) not in resolved or p in contexts]
+    relevant = [n for n in history if identity(n) in resolved]
+    files = sorted({site_key(n)[0] for n in work + relevant})
+    if not files:
+        return
+    full = list_full(files)
+    present = {identity(n) for n in full}
+    positions = {site_key(n) for n in full}
+    groups = {}
+    for n in full:
+        groups.setdefault((identity(n), site_key(n)[2]), []).append(n)
+    sources = {}
+    for pin in work:
+        key = identity(pin)
+        if key not in present:
+            print(f"Unmatched pin in a touched file (check for a rename or removal): {pin}", file=sys.stderr)
+        elif key in resolved and pin in contexts:
+            group = groups.get((key, site_key(pin)[2]), [])
+            if column_context(group, sources) != contexts[pin]:
+                sys.exit(f"Source changed for pinned case {pin}. Review the replacement and update its pin and context.")
+    for old in relevant:
+        # Legacy records still require all siblings. Newer cases carry a proof of the source.
+        current = map_proven_site(old, proofs[old]) if old in proofs else old
+        if current is None or site_key(current) not in positions:
+            sys.exit(f"Cannot identify prior failure {old}. Review its replacement and record a # replaces: pin.")
+
+
+def check_replacements(replacements, remapped, required, root, rust, windows_only):
+    """Both plans run on Linux. Require the new pin in the lane that owns its line."""
+    if not remapped:
+        return
+    positions = set(map(site_key, required))
+    for old in sorted(remapped):
+        replacement = replacements[old]
+        path, line, *_ = site_key(replacement)
+        if path in rust:
+            only_windows = line in compiled_out(root, path, "linux") and line not in compiled_out(root, path, "windows")
+            if only_windows != windows_only or site_key(replacement) in positions:
+                continue
+        sys.exit(f"Replacement must be a current required site: {replacement}")
+
+
+def recent_costs(required, recent):
+    """Allocate at most one second-stage allowance per distinct observed failure."""
+    observations = {}
+    for name in recent:
+        observations.setdefault(identity(name), set()).add(site_key(name))
+    if not observations:
+        return set()
+
+    groups = {}
+    for name in required:
+        key = identity(name)
+        if key in observations:
+            groups.setdefault(key, []).append(name)
+
+    expensive = set()
+    for key, names in groups.items():
+        sites = observations[key]
+        columns = {site[2] for site in sites}
+
+        # Prefer the actual site, then the same column. Break any remaining ties
+        # by source order so every runner prices the same work after a line move.
+        def priority(name):
+            site = site_key(name)
+            return site not in sites, site[2] not in columns, site
+
+        expensive.update(sorted(names, key=priority)[:len(sites)])
+    return expensive
+
+
+PR_WORK_SECONDS = 1000  # Reserve 500s of a 25-minute job for toolchain setup and pre-warming.
+
+
+def plan_mutants(per_crate, max_mutants=0, per_shard=20, max_shards=40, seed="default",
+                 regressions=(), history=(), shard_count=None, recent=None, contexts=None):
+    ordered = {c: sorted(items, key=site_key) for c, items in sorted(per_crate.items())}
+    total = sum(map(len, ordered.values()))
+    sampled = stratified_sample(ordered, max_mutants, seed)
+    required = resolve_regressions(ordered, regressions, contexts=contexts)
+    required.update(resolve_regressions(ordered, history))
+    expensive = recent_costs(required, history if recent is None else recent)
+    selected = {}
+    for crate, entries in ordered.items():
+        chosen = required.union(sampled[crate])
+        selected[crate] = [m for m in entries if m in chosen]
+    effective = sum(map(len, selected.values()))
+    size_by_time = shard_count is None and max_mutants > 0
+    if shard_count is None:
+        shard_count = min(max_shards, math.ceil(effective / per_shard))
+    # Include setup duplicated at the actual cuts. Workers reproduce the frozen count.
+    shards, loads = balance(selected, shard_count, expensive)
+    while size_by_time and shard_count < min(max_shards, effective) and max(loads) > PR_WORK_SECONDS:
+        shard_count += 1
+        shards, loads = balance(selected, shard_count, expensive)
+    # Workers independently enumerate the tree. Reject even a single shifted assignment.
+    manifest = [[site_key(m) for items in shard.values() for m in items] for shard in shards]
+    digest = hashlib.sha256(json.dumps([manifest, sorted(map(site_key, required))]).encode()).hexdigest()
+    plan = {
         "total": total,
         "effective": effective,
         "sampled": total > effective,
+        "required": len(required),
+        "digest": digest,
+        "seconds": loads,
         "shard_count": shard_count,
         "shards": list(range(shard_count)),
-        "crates": {c: len(v) for c, v in sorted(selected.items()) if v},
+        "crates": {c: len(v) for c, v in selected.items() if v},
     }
+    return plan, shards, required
 
 
 def supports_two_stage(crate_name, target_kinds):
@@ -1064,10 +1350,16 @@ def build_mutants_command(
         test_packages = ["--test-package", crate_name]
         for extra_pkg in LAYERED_TEST_PACKAGES.get(crate_name, ()):
             test_packages.extend(["--test-package", extra_pkg])
+    # cargo-mutants 27 times the baseline on the owner alone. An almost instant
+    # storage suite would give the downstream packages just 20 seconds combined.
+    # Keep automatic scaling for slower suites and respect an explicit local minimum.
+    timeout_args = []
+    if not lib_only and crate_name in LAYERED_TEST_PACKAGES and not os.environ.get("CARGO_MUTANTS_MINIMUM_TEST_TIMEOUT"):
+        timeout_args = ["--minimum-test-timeout", "180"]
     copy_args = ["--copy-target", "true"] if copy_target else []
     return [
         "cargo", "mutants", "-j", jobs, "-o", str(out_dir),
-        *copy_args,
+        *copy_args, *timeout_args,
         *selection, *chosen,
         *test_packages, *with_features, *suite_args,
     ]
@@ -1104,6 +1396,54 @@ def _collect_damaged(results_dir):
     return found
 
 
+def atomic_json(path, value):
+    pending = path.with_suffix(".tmp")
+    pending.write_text(json.dumps(value, sort_keys=True) + "\n", encoding="utf-8")
+    pending.replace(path)
+
+
+def save_failures(out, names):
+    # Keep names first, even if collecting the source proofs is interrupted.
+    cases = sorted(set(names))
+    atomic_json(out / "failures.json", cases)
+    atomic_json(out / "sites.json", {case: site_proof(case) for case in cases})
+
+
+def attempt_id():
+    return [os.environ.get(k) for k in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT")]
+
+
+def recover(out):
+    """Finish an interrupted final stage. Ignore provisional Stage 1 misses."""
+    marker = out / "pending.json"
+    if not marker.is_file():
+        return
+    pending = json.loads(marker.read_text(encoding="utf-8"))
+    if pending["attempt"] != attempt_id():
+        return
+    results = out / pending["crate"] / "mutants.out"
+    expected = set(pending["cases"])
+    cases = json.loads((out / "failures.json").read_text(encoding="utf-8"))
+    missed = filter_to_expected(lines_of(results / "missed.txt"), expected)
+    cases.extend(missed)
+    save_failures(out, cases)
+    # Persist complete text results before parsing possibly torn diagnostics.
+    damaged = filter_to_expected(_collect_damaged(results), expected)
+    if damaged:
+        save_failures(out, cases + damaged)
+    marker.unlink()
+    return missed, damaged, filter_to_expected(lines_of(results / "timeout.txt"), expected)
+
+
+def resume_key(args):
+    # Rebases can produce identical patches on different trees. Never import or
+    # export catches for dirty worktrees without a reliable tree identifier.
+    if subprocess.check_output(["git", "status", "--porcelain"]):
+        return None
+    tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
+    return [tree, sys.platform, args.single_stage, args.test_filter, args.windows_only]
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("base")
@@ -1119,17 +1459,30 @@ def parse_args(argv=None):
     parser.add_argument("--plan", action="store_true",
                         help="list in-scope mutants, print dynamic sharding/sampling JSON plan, and exit without building")
     parser.add_argument("--max-mutants", type=int, default=0,
-                        help="cap total mutants via deterministic stratified sampling across crates (0 = exhaustive)")
+                        help="sample size before mandatory replays (0 = exhaustive)")
+    parser.add_argument("--history", type=Path, default=os.environ.get("MUTANT_HISTORY_FILE") or None,
+                        help="prior PR failures to replay in addition to this sample")
+    parser.add_argument("--recent", type=Path, default=os.environ.get("MUTANT_RECENT_FILE") or None,
+                        help="latest worker failures for cost estimates only (default: history)")
+    parser.add_argument("--expect-plan", help="reject a worker selection that differs from the planner digest")
     parser.add_argument("--seed", default="default", help="deterministic seed for --max-mutants stratified sampling")
     parser.add_argument("--per-shard", type=int, default=20, help="target mutants per runner shard in --plan mode")
-    parser.add_argument("--max-shards", type=int, default=8, help="maximum runner shards in --plan mode")
+    parser.add_argument("--max-shards", type=int, default=40, help="maximum runner shards in --plan mode")
     parser.add_argument("--copy-target", action="store_true",
                         help="pass --copy-target true to cargo-mutants to reuse a pre-warmed target/ directory")
     parser.add_argument("--single-stage", action="store_true",
                         help="run full crate + layered suites on every mutant instead of two-stage (--lib then survivors)")
     parser.add_argument("--mutants-file",
-                        help="verify only the exact mutant names listed in PATH (one per line) against HEAD")
+                        help="require catches for the recorded cases listed in PATH (one per line) against HEAD")
+    parser.add_argument("--exact-sites", action="store_true",
+                        help="run only the exact current names in a verified issue manifest")
+    parser.add_argument("--sites", type=Path, default=os.environ.get("MUTANT_SITES_FILE") or None,
+                        help="source fingerprints for the prior PR failures")
     args = parser.parse_args(argv)
+    if args.exact_sites and not args.mutants_file:
+        parser.error("--exact-sites requires --mutants-file")
+    if args.mutants_file and args.resume:
+        parser.error("explicit verification always runs fresh, without --resume")
     if args.windows_only and args.patterns:
         parser.error("--re cannot be combined with --windows-only (cargo-mutants ORs multiple --re filters)")
     if args.mutants_file and (args.files or args.patterns or args.windows_only):
@@ -1195,10 +1548,14 @@ def _list_crate_mutants(
 
 
 def main(argv=None):
+    if (sys.argv[1:] if argv is None else argv) == ["--recover"]:
+        recover(Path("target/mutants-in-diff"))
+        return
     args = parse_args(argv)
-
     root = Path.cwd()
     out = root / "target/mutants-in-diff"
+    if args.mutants_file:
+        out = out / "explicit"
     out.mkdir(parents=True, exist_ok=True)
 
     metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"]))
@@ -1228,6 +1585,8 @@ def main(argv=None):
             if ln.strip() and not ln.strip().startswith("#")
         ]
         target_mutants_set = set(raw_lines)
+        if not target_mutants_set:
+            sys.exit("An empty mutant list cannot verify an issue.")
         rust = sorted({
             rel
             for m in raw_lines
@@ -1251,7 +1610,10 @@ def main(argv=None):
         else:
             diff = out / "branch.diff"
             # What an earlier run caught holds only for the diff it was caught in
-            same_change = diff.exists() and diff.read_bytes() == change
+            cache = out / "resume.json"
+            key = resume_key(args)
+            same_change = (key is not None and diff.exists() and diff.read_bytes() == change
+                           and cache.is_file() and json.loads(cache.read_text(encoding="utf-8")) == key)
             if not same_change:
                 # Forgotten before the diff is written: a run of the new diff that is stopped before it has kept anything would
                 # otherwise find the diff its own on a resume, and the last diff's catches beside it
@@ -1262,7 +1624,8 @@ def main(argv=None):
                 for stage1 in out.glob("*/stage1"):
                     shutil.rmtree(stage1, ignore_errors=True)
             diff.write_bytes(change)
-        changed = subprocess.check_output(["git", "diff", "--name-only", f"{args.base}...HEAD"], text=True).split()
+            atomic_json(cache, key)
+        changed = subprocess.check_output(["git", "diff", "--name-only", "--no-renames", f"{args.base}...HEAD"], text=True).split()
 
         rust = [path for path in changed if path.endswith(".rs") and (root / path).exists()]
         if args.windows_only:
@@ -1285,10 +1648,6 @@ def main(argv=None):
             sys.exit(str(error))
 
     has_work = any(crate_files.values())
-
-    if args.plan and not has_work:
-        print(json.dumps({"total": 0, "effective": 0, "sampled": False, "shard_count": 0, "shards": [], "crates": {}}))
-        return
 
     if has_work and not args.plan and not os.environ.get("CI"):
         tmp_dir = tempfile.gettempdir()
@@ -1329,7 +1688,7 @@ def main(argv=None):
         crate_features_args[name] = ["--features", ",".join(feat_args)] if feat_args else []
 
     # List exact in-scope mutants per touched crate (~0.2s/crate, zero compilation) so planning,
-    # stratified sampling, global round-robin sharding, and two-stage execution all operate over one exact list.
+    # stratified sampling, cost-balanced sharding, and two-stage execution all operate over one exact list.
     per_crate_all = {}
     if has_work:
         for name, _, _, _ in crates:
@@ -1349,30 +1708,55 @@ def main(argv=None):
                 include_patterns=args.patterns,
                 exclude_patterns=base_exclude_re,
             )
-            if target_mutants_set is not None:
-                listed = [m for m in listed if m in target_mutants_set]
             per_crate_all[name] = listed
 
-    if args.plan:
-        plan = compute_plan(
-            per_crate_all,
-            max_mutants=args.max_mutants,
-            per_shard=args.per_shard,
-            max_shards=args.max_shards,
-            seed=args.seed,
-        )
-        print(json.dumps(plan))
-        return
-
-    plan_info = compute_plan(
-        per_crate_all,
-        max_mutants=args.max_mutants,
-        per_shard=args.per_shard,
-        max_shards=args.max_shards,
-        seed=args.seed,
+    contexts = None
+    replacements = {}
+    unconfirmed = []
+    if target_mutants_set is not None:
+        if args.exact_sites:
+            # Keep a renamed or excluded case open without blocking unrelated issues on this shard.
+            targets = {site_key(n): n for n in target_mutants_set}
+            regressions = {n for rows in per_crate_all.values() for n in rows if site_key(n) in targets}
+            unconfirmed = sorted(targets[key] for key in targets.keys() - set(map(site_key, regressions)))
+            if args.plan and unconfirmed:
+                sys.exit(f"Cannot plan missing sites: {unconfirmed}")
+        else:
+            regressions = resolve_regressions(per_crate_all, target_mutants_set, strict=True)
+        per_crate_all = {c: [m for m in rows if m in regressions] for c, rows in per_crate_all.items()}
+    else:
+        regressions, contexts = load_pins(replacements)
+    history = json.loads(args.history.read_text(encoding="utf-8")) if args.history else []
+    remapped = set(history).intersection(replacements)
+    history = [case for case in history if case not in remapped]
+    recent = json.loads(args.recent.read_text(encoding="utf-8")) if args.recent else None
+    index, count = parse_shard_spec(args.shard) if args.shard else (0, 1)
+    plan_info, shards, required = plan_mutants(
+        per_crate_all, args.max_mutants, args.per_shard, args.max_shards, args.seed,
+        regressions, history, shard_count=None if args.plan else count, recent=recent, contexts=contexts,
     )
-    selected_by_crate = stratified_sample(per_crate_all, args.max_mutants, seed=args.seed)
-    assigned_by_crate = assign_global_shard(selected_by_crate, args.shard)
+    if args.plan:
+        resolved = {identity(m) for m in required}
+        if contexts is not None and not (args.patterns or args.files):
+            def list_full(paths):
+                files = sorted(set(paths).intersection(rust))
+                if not files or base_config_path is None:
+                    return []
+                return _list_crate_mutants(base_config_path, None, files, [], [], [], env,
+                                           exclude_patterns=base_exclude_re)
+
+            proofs = json.loads(args.sites.read_text(encoding="utf-8")) if args.sites else {}
+            # Check every replay in its own lane. Report missing pins just once.
+            pins = [p for p in regressions if identity(p) in resolved] if args.windows_only else regressions
+            check_replay_sources(pins, contexts, history, proofs, required, changed, list_full)
+            check_replacements(replacements, remapped, required, root, rust, args.windows_only)
+        for case in sorted({identity(m) for m in history} - resolved):
+            print(f"Prior failure outside this lane's current diff: {case}", file=sys.stderr)
+        print(json.dumps(plan_info))
+        return
+    if args.expect_plan and args.expect_plan != plan_info["digest"]:
+        sys.exit("The shard assignments changed since planning. Refusing to report incomplete coverage.")
+    assigned_by_crate = shards[index]
     if plan_info["sampled"]:
         print(
             f"Sampled {plan_info['effective']} of {plan_info['total']} mutants "
@@ -1381,6 +1765,23 @@ def main(argv=None):
         )
 
     missed, timeouts, damaged = [], [], []
+    verified = set()
+    pending = out / "pending.json"
+    pending.unlink(missing_ok=True)
+    (out / "summary.json").unlink(missing_ok=True)
+    save_failures(out, [])
+
+    def run_final(crate, cmd, expected):
+        atomic_json(pending, {"attempt": attempt_id(), "crate": crate, "cases": sorted(expected)})
+        try:
+            return subprocess.run(cmd, env=env)
+        finally:
+            # The workflow repeats this after a hard stop, before uploading the shard.
+            final_missed, final_damaged, final_timeouts = recover(out)
+            missed.extend(final_missed)
+            damaged.extend(final_damaged)
+            timeouts.extend(final_timeouts)
+
     for name, _, _, target_kinds in crates:
         files = crate_files[name]
         assigned = assigned_by_crate.get(name, [])
@@ -1390,23 +1791,22 @@ def main(argv=None):
         results = out / name / "mutants.out"
         stage1_dir = out / name / "stage1"
         kept = out / name / "caught.txt"
-        caught = (
-            set(
-                lines_of(kept)
-                + lines_of(results / "caught.txt")
-                + lines_of(stage1_dir / "mutants.out" / "caught.txt")
-            )
-            if same_change
-            else set()
-        )
+        # Raw cargo output can contain extra cases sharing the same source line.
+        caught = set(lines_of(kept)) if same_change else set()
         if args.resume and caught:
             assigned = [m for m in assigned if m not in caught]
             print(f"{name}: {len(assigned)} mutants left", flush=True)
             if not assigned:
                 continue
 
-        shutil.rmtree(results, ignore_errors=True)
-        shutil.rmtree(stage1_dir, ignore_errors=True)
+        for old in (results, stage1_dir):
+            if old.exists():
+                shutil.rmtree(old)
+        # A fresh attempt supersedes its old catches even if the process stops
+        # before it writes outcomes. Preserve catches belonging to other shards.
+        if not caught.isdisjoint(assigned):
+            caught.difference_update(assigned)
+            kept.write_text("".join(f"{mutant}\n" for mutant in sorted(caught)))
 
         use_two_stage = (
             not args.single_stage
@@ -1415,6 +1815,7 @@ def main(argv=None):
         )
         file_args = [arg for file in files for arg in ("--file", file)]
         assigned_set = set(assigned)
+        caught_now = set()
 
         if use_two_stage:
             # Stage 1: fast owning-crate `--lib` unit tests only (kills ~85-90% without compiling downstream suites).
@@ -1429,16 +1830,19 @@ def main(argv=None):
             run1 = subprocess.run(cmd1, env=env)
             s1_out = stage1_dir / "mutants.out"
             s1_caught = set(filter_to_expected(lines_of(s1_out / "caught.txt"), assigned_set))
+            caught_now.update(s1_caught)
             # Persist Stage-1 catches immediately so `--resume` never loses them if Stage 1/2 stops early.
             kept.parent.mkdir(parents=True, exist_ok=True)
             kept.write_text("".join(f"{mutant}\n" for mutant in sorted(caught | s1_caught)))
-            if run1.returncode not in TESTED:
-                sys.exit(f"cargo-mutants Stage 1 failed for {name} with exit code {run1.returncode}")
             s1_missed = filter_to_expected(lines_of(s1_out / "missed.txt"), assigned_set)
             s1_timeouts = filter_to_expected(lines_of(s1_out / "timeout.txt"), assigned_set)
             s1_damaged = filter_to_expected(_collect_damaged(s1_out), assigned_set)
             timeouts += s1_timeouts
             damaged += s1_damaged
+            if s1_damaged:
+                save_failures(out, missed + damaged)
+            if run1.returncode not in TESTED:
+                sys.exit(f"cargo-mutants Stage 1 failed for {name} with exit code {run1.returncode}")
 
             if s1_missed:
                 # Stage 2: run full crate + LAYERED_TEST_PACKAGES ONLY on Stage-1 survivors.
@@ -1455,15 +1859,13 @@ def main(argv=None):
                     f"(Stage 1 caught {len(s1_caught)})",
                     flush=True,
                 )
-                run2 = subprocess.run(cmd2, env=env)
+                run2 = run_final(name, cmd2, s1_missed_set)
                 s2_caught = set(filter_to_expected(lines_of(results / "caught.txt"), s1_missed_set))
+                caught_now.update(s2_caught)
                 all_caught = caught | s1_caught | s2_caught
                 kept.write_text("".join(f"{mutant}\n" for mutant in sorted(all_caught)))
                 if run2.returncode not in TESTED:
                     sys.exit(f"cargo-mutants Stage 2 failed for {name} with exit code {run2.returncode}")
-                missed += filter_to_expected(lines_of(results / "missed.txt"), s1_missed_set)
-                timeouts += filter_to_expected(lines_of(results / "timeout.txt"), s1_missed_set)
-                damaged += filter_to_expected(_collect_damaged(results), s1_missed_set)
             else:
                 print(
                     f"[{name}] Stage 1 finished ({len(s1_caught)} caught, {len(s1_timeouts)} timeout(s), "
@@ -1478,20 +1880,22 @@ def main(argv=None):
                 args.jobs, out / name, selection, [], name, with_features, args.test_filter,
                 lib_only=False, copy_target=args.copy_target,
             )
-            run = subprocess.run(cmd, env=env)
+            run = run_final(name, cmd, assigned_set)
             s_caught = set(filter_to_expected(lines_of(results / "caught.txt"), assigned_set))
+            caught_now.update(s_caught)
             kept.parent.mkdir(parents=True, exist_ok=True)
             kept.write_text("".join(f"{mutant}\n" for mutant in sorted(caught | s_caught)))
             if run.returncode not in TESTED:
                 sys.exit(f"cargo-mutants failed for {name} with exit code {run.returncode}")
-            missed += filter_to_expected(lines_of(results / "missed.txt"), assigned_set)
-            timeouts += filter_to_expected(lines_of(results / "timeout.txt"), assigned_set)
-            damaged += filter_to_expected(_collect_damaged(results), assigned_set)
 
-    (out / "summary.json").write_text(
-        json.dumps({"missed": missed, "timeouts": timeouts, "damaged": damaged}, indent=2) + "\n",
-        encoding="utf-8",
-    )
+        # Only final misses enter history. Stage 1 survivors may still be caught by a downstream test.
+        unconfirmed.extend(sorted((required & assigned_set) - caught_now))
+        verified.update(caught_now)
+
+    summary_data = {"missed": missed, "timeouts": timeouts, "damaged": damaged, "unconfirmed": unconfirmed}
+    if target_mutants_set is not None:
+        summary_data["verified"] = sorted(verified - set(missed + damaged + timeouts))
+    (out / "summary.json").write_text(json.dumps(summary_data, indent=2) + "\n", encoding="utf-8")
 
     what = format_scope_summary(args, sampled_info=plan_info)
     if not has_work and args.windows_only:
@@ -1504,6 +1908,8 @@ def main(argv=None):
         print(f"TIMEOUT {line}")
     for line in damaged:
         print(f"UNTESTED {line}")
+    for line in unconfirmed:
+        print(f"REPLAY NOT CAUGHT  {line}")
     if damaged:
         print(f"{len(damaged)} mutants were never tested: the tree they were built in lacked a file. Run again with --resume")
 
@@ -1523,12 +1929,12 @@ def main(argv=None):
                     f"> Deterministic stratified sample of **{plan_info['effective']} / {plan_info['total']}** mutants "
                     f"(seed `{args.seed}`). Exhaustive mutation sweep runs asynchronously on `main`.\n\n"
                 )
-            for heading, lines in (("Missed", missed), ("Untested", damaged), ("Timeouts", timeouts)):
+            for heading, lines in (("Missed", missed), ("Untested", damaged), ("Timeouts", timeouts), ("Replays without a catch", unconfirmed)):
                 if lines:
                     written.write(f"### {heading}\n\n" + "".join(f"- `{line}`\n" for line in lines) + "\n")
 
     # A survivor fails the run: kill it with a test, or name it in a `// mutant-skip:` with why it is equivalent
-    sys.exit(1 if missed or damaged else 0)
+    sys.exit(1 if missed or damaged or unconfirmed else 0)
 
 
 if __name__ == "__main__":

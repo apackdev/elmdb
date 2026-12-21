@@ -553,6 +553,7 @@ mod stage1c_hub_tests {
             },
         };
         let hub = LiveQueryHub::from_engine(&engine, 8).unwrap();
+        assert_eq!(hub.stats().latest_schema_epoch, engine.schema().epoch);
         let (wid, _) = hub
             .register_query_watch(
                 &engine,
@@ -575,6 +576,16 @@ mod stage1c_hub_tests {
         assert_eq!(stats.latest_seq, 0);
         assert_eq!(stats.latest_maint_seq, 0);
         assert_eq!(hub.tick(200).due_ids, vec![wid]);
+
+        // A cancelled run can settle, then a new schema change must wake the watch again.
+        assert!(hub.begin_run(wid));
+        assert!(hub.abort_run(wid, false, 201));
+        assert!(hub.caught_up(201, false));
+        assert_eq!(hub.notify_schema_change(1, 1, 202), vec![wid]);
+        assert!(!hub.caught_up(202, false));
+        assert!(hub.unregister_watch(wid));
+        assert!(!hub.abort_run(wid, true, 203));
+        assert!(hub.caught_up(203, false));
     }
 
     #[test]

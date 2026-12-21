@@ -23,9 +23,11 @@ use crate::ir::EdgeDir;
 
 #[inline]
 fn check_cancel(cancel: Option<&AtomicBool>) -> Result<()> {
-    if let Some(flag) = cancel
-        && flag.load(AtomicOrd::Relaxed)
-    {
+    let Some(flag) = cancel else { return Ok(()) };
+    let cancelled = flag.load(AtomicOrd::Relaxed);
+    #[cfg(test)]
+    phase2_graph_tests::CANCEL_FLAG_READS.set(phase2_graph_tests::CANCEL_FLAG_READS.get() + 1);
+    if cancelled {
         return Err(ElmdbError::new(ErrorCode::Cancelled, "query cancelled"));
     }
     Ok(())
@@ -744,10 +746,6 @@ pub fn weak_components_cancellable(graph: &CsrGraph, cancel: Option<&AtomicBool>
 
     let mut labels = vec![0u32; n];
     for (i, slot) in labels.iter_mut().enumerate() {
-        // mutant-skip: replace & with \^ in weak_components_cancellable
-        // mutant-skip: replace & with \| in weak_components_cancellable
-        // mutant-skip: replace == with != in weak_components_cancellable
-        // Periodic cancellation-poll cadence (`every 1024 nodes`); loop 1 already checks `cancel` at `u == 0`.
         if i & 0x3FF == 0 {
             check_cancel(cancel)?;
         }
@@ -1921,6 +1919,26 @@ pub(crate) fn adamic_adar_similar_with_sink<R: KvRead, S: GraphReadSink>(
 mod phase2_graph_tests {
     use super::*;
 
+    std::thread_local! {
+        pub(super) static CANCEL_FLAG_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn weak_components_polls_for_cancellation_in_both_passes() {
+        let cancel = AtomicBool::new(false);
+        for (nodes, expected) in [(1024, 3), (1025, 5)] {
+            // One check on entry plus one per block of 1024 nodes in each pass.
+            let graph = tiny_graph(nodes);
+            CANCEL_FLAG_READS.set(0);
+            weak_components_cancellable(&graph, Some(&cancel)).unwrap();
+            assert_eq!(CANCEL_FLAG_READS.get(), expected);
+
+            CANCEL_FLAG_READS.set(0);
+            weak_components_cancellable(&graph, None).unwrap();
+            assert_eq!(CANCEL_FLAG_READS.get(), 0);
+        }
+    }
+
     fn tiny_graph(n: usize) -> Arc<CsrGraph> {
         let keys: Vec<EntityKey> = (1..=n as u64).map(EntityKey).collect();
         let offsets: Vec<u32> = (0..=n as u32).collect();
@@ -1953,6 +1971,18 @@ mod phase2_graph_tests {
 
         let cancel = AtomicBool::new(true);
         assert_eq!(weak_components_cancellable(&g, Some(&cancel)).unwrap_err().code, ErrorCode::Cancelled);
+    }
+
+    #[test]
+    fn scc_separates_a_cycle_from_its_one_way_predecessor() {
+        // 1 → 2 ⇄ 3
+        let graph = CsrGraph {
+            keys: vec![EntityKey(1), EntityKey(2), EntityKey(3)],
+            offsets: vec![0, 1, 2, 3],
+            targets: vec![1, 2, 1],
+            weights: None,
+        };
+        assert_eq!(scc(&graph), vec![vec![EntityKey(2), EntityKey(3)], vec![EntityKey(1)]]);
     }
 
     #[test]
@@ -2161,6 +2191,20 @@ mod phase2_graph_tests {
             ShewchukParts::Inline { .. } => panic!("expected heap band"),
         };
         assert_eq!(ptr_before, ptr_after, "heap ShewchukBand must update in-place without reallocating");
+    }
+
+    #[test]
+    fn exact_sum_preserves_the_overflow_sign_and_recovers_after_cancellation() {
+        for edge in [f64::MAX, -f64::MAX] {
+            let mut sum = ExactSum::default();
+            assert!(sum.add_repeated(edge, 2));
+            assert!(sum.add(f64::MIN_POSITIVE));
+            assert_eq!(sum.try_total(), None);
+            assert_eq!(sum.total(), f64::INFINITY.copysign(edge));
+
+            assert!(sum.add_repeated(-edge, 2));
+            assert_eq!(sum.try_total(), Some(f64::MIN_POSITIVE));
+        }
     }
 
     #[test]

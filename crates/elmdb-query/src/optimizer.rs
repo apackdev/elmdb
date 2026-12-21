@@ -663,6 +663,9 @@ pub fn leapfrog_intersect(mut lists: Vec<Vec<EntityKey>>) -> Vec<EntityKey> {
                     if next_idx >= lists[i].len() {
                         return out;
                     }
+                    // A seek below its target can stall the intersection indefinitely.
+                    #[cfg(test)]
+                    assert!(lists[i][next_idx] >= target);
                     pos[i] = next_idx;
                     if lists[i][next_idx] > max_key {
                         max_key = lists[i][next_idx];
@@ -683,6 +686,8 @@ pub fn leapfrog_intersect(mut lists: Vec<Vec<EntityKey>>) -> Vec<EntityKey> {
             if next_idx >= lists[p].len() {
                 return out;
             }
+            #[cfg(test)]
+            assert!(lists[p][next_idx] >= max_key);
             pos[p] = next_idx;
             if lists[p][next_idx] > max_key {
                 max_key = lists[p][next_idx];
@@ -695,6 +700,8 @@ pub fn leapfrog_intersect(mut lists: Vec<Vec<EntityKey>>) -> Vec<EntityKey> {
 /// Exponential galloping search for the smallest index `>= start` with `slice[idx] >= target`.
 #[inline]
 fn gallop_ge(slice: &[EntityKey], start: usize, target: EntityKey) -> usize {
+    #[cfg(test)]
+    phase2_optimizer_tests::SEEK_COUNT.set(phase2_optimizer_tests::SEEK_COUNT.get() + 1);
     if start >= slice.len() || slice[start] >= target {
         return start;
     }
@@ -1072,6 +1079,34 @@ fn compute_strategy<R: KvRead>(
 #[cfg(test)]
 mod phase2_optimizer_tests {
     use super::*;
+
+    std::thread_local! {
+        pub(super) static SEEK_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn leapfrog_stops_at_the_first_exhausted_list() {
+        // After matching 1, the second list raises the target to 5. Rotating to the
+        // third list detects exhaustion before a redundant seek in the first list.
+        let lists = [[1, 3, 9], [1, 5, 7], [0, 1, 4]].map(|keys| keys.map(EntityKey).to_vec());
+        SEEK_COUNT.set(0);
+        assert_eq!(leapfrog_intersect(Vec::from(lists)), [EntityKey(1)]);
+        assert!(SEEK_COUNT.get() <= 3);
+    }
+
+    #[test]
+    fn regex_trigrams_keep_captures_and_case_folded_byte_classes() {
+        assert_eq!(extract_regex_trigrams("x(abc)y"), ["abc"]);
+        assert_eq!(extract_regex_trigrams("(?-u:[Aa]bc)"), ["abc"]);
+    }
+
+    #[test]
+    fn gallop_finds_the_lower_bound_across_multiple_steps() {
+        let keys = [1, 3, 5, 7, 9, 11].map(EntityKey);
+        assert_eq!(gallop_ge(&keys, 1, EntityKey(8)), 4);
+        assert_eq!(gallop_ge(&keys, 1, EntityKey(9)), 4);
+        assert_eq!(gallop_ge(&keys, 1, EntityKey(12)), keys.len());
+    }
 
     #[test]
     fn bounds_comparable_and_binds_all_columns() {

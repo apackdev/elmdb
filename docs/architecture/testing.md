@@ -161,22 +161,63 @@ workspace target directory.
 
 ## Mutation testing
 
-- **Per-PR diff gate (`.github/workflows/mutants.yml`, `scripts/mutants-in-diff.py`):** runs a fast `plan` job to
-  count exact in-scope mutants and dynamically size Linux shards (`0..8`, spawning 0 runners when no Rust changed),
-  plus a dedicated Windows job when `#[cfg(windows)]`-only code changed. Each runner uses `mold`, pre-warms
-  `target/mutants` for `--copy-target true`, and executes **two-stage mutation testing** (owning crate `--lib` unit
-  tests first, then integration + `LAYERED_TEST_PACKAGES` only for Stage-1 survivors) under a 25-minute PR SLA.
-  Normal PRs (`<= 150` mutants) run 100% exhaustively; oversized PRs (`> 150` mutants) run a deterministic
-  stratified sample of 150 mutants across every touched crate so PR CI never hangs. Exclusions live in
-  `.cargo/mutants.toml` (file-wide, never line-numbered) or inline `// mutant-skip: PATTERN` comments checked by
-  `cargo xtask check-mutant-exclusions`.
+- **Per-PR diff gate** (`.github/workflows/mutants.yml`, `scripts/mutants-in-diff.py`). The planner lists the
+  Linux and Windows-only mutations in the diff. A change without Rust spawns no mutation workers. Each worker
+  checks its assignment digest before testing. It runs the owning crate’s unit tests first, then the full suite and
+  downstream packages on survivors. The baseline times only the owning crate. When the test run adds
+  downstream packages, the automatic test timeout has a 180-second minimum to cover the larger suite.
+  Linux runs up to eight workers concurrently with a 25-minute limit per job.
+  To reproduce another PR’s sample on a proposed ref, dispatch `mutants.yml` with `base` set to the base
+  commit and `sample_pr` set to the PR number. This runs both lanes with the PR seed and checked-in pins.
+  Only native pull request runs import previous worker results from that PR.
+- **Stable sample.** Each lane tests up to 150 sampled cases, divided proportionally among touched crates with
+  one place per crate when possible. The seed is `pr-<number>`. Ranking uses file, operation, function and occurrence
+  within identical names. Moving lines or changing discovery order leaves the sample unchanged. A production
+  change can change the population or a crate’s quota.
+- **Required replays.** Add every matching case in [the regression list](../../scripts/mutant-regressions.txt)
+  and the PR’s earlier final misses or damaged builds to the sample, counting overlaps once. A replay must be
+  caught. A timeout, unviable build or missing outcome cannot clear it. Other timeouts are reported separately.
+  Local and exhaustive runs also enforce the regression list when sampling is disabled.
+  Only final misses and damaged builds enter history. Workers record the active final test before starting it
+  so a recovery step can save completed misses even if diagnostics are incomplete. Each worker uploads a
+  separate result per attempt and shard. The planner and final check combine the newest
+  `mutant-replay-<number>` artifacts, including ties, and recover worker uploads absent from the checkpoint.
+  A checkpoint covers a run only when every planned shard has a valid result. Partial retries keep the latest
+  observation for each unchanged shard. A stale retry requests **Re-run all jobs** to rebuild the plan.
+  Failed lookups and invalid archives fail the plan. Recovery depends on Actions retaining uploaded results.
+  Locally, `--resume` reuses catches only for the same clean source tree, diff and test options.
+  Explicit lists use a separate output directory.
+- **Scope.** A replay covers the matching cases in this platform’s current diff after filtering. To pin a case,
+  add its final cargo-mutants name and run reference to the regression list. By default, all matches by file,
+  operation and function are required. A reviewed `# context:` fingerprint can narrow the match to an
+  unchanged group at the pinned column. The unfiltered plan checks that context against the complete file
+  and reports missing pins in touched files. If the context changed, review the site and update its pin.
+  Worker results record the operation and its surrounding source. If that site can no longer be identified
+  among its siblings, review the replacement and put `# replaces: <original full mutant name>` above
+  the new pin, before its optional context. The replacement must be a required case in the current diff.
+  Exclusions live in `.cargo/mutants.toml` or inline `// mutant-skip: PATTERN`
+  comments checked by `cargo xtask check-mutant-exclusions`.
+- **Scheduling.** The Linux estimates in `COSTS` come from [run 50501939013](https://github.com/spankyed/elmdb/actions/runs/50501939013)
+  and [run 50593420349](https://github.com/spankyed/elmdb/actions/runs/50593420349). Charge the owning crate’s
+  mean baseline once per shard. Divide the remaining time, including second stages, by the first-stage cases.
+  The query estimate includes an allowance for an interrupted second stage. Budget 205 seconds per distinct
+  failure observed in the latest run, the mean of the two observed second-stage survivor costs. Older failures
+  and other plausible matches still require proof but pay only the usual case cost. Estimates exclude runner startup.
+  Sort by crate and location, then binary-search the smallest time budget that fits all contiguous groups.
+  Cutting a group can duplicate one crate setup. Sampled Linux plans add shards, up to 40, until the
+  slowest estimate fits 1,000 seconds, leaving 500 seconds for startup and variation. A manual exhaustive
+  dispatch can use 40 shards with 12 at once.
 - **Post-merge & weekly exhaustive sweep (`.github/workflows/mutants-main.yml`):** runs exhaustive (`--max-mutants 0`,
-  Linux up to 20 shards + Windows-only) two-stage mutation testing on every push to `main` (per-commit concurrency
+  up to 40 Linux shards with 20 at once, plus Windows-only) two-stage mutation testing on every push to `main` (per-commit concurrency
   group so back-to-back merges are never evicted) and on a weekly schedule. Failing sweeps open a commit-scoped GitHub
-  issue labelled `mutants` with a machine-readable survivor list; `verify-open-issues` re-tests open `mutants` issues'
-  exact recorded survivors against `HEAD` via `--mutants-file` and closes an issue only once every recorded survivor is
-  verified killed or removed. `.github/workflows/release.yml` fails closed on `v*` release tags while any `mutants` or
-  `mutants-model` issue remains open.
+  issue labelled `mutants` with a machine-readable list of misses and unconfirmed replays by platform.
+  Only unfiltered main runs manage issues. Partial reports include known failures and missing shard IDs.
+  Oversized reports link to the complete artifact and include its digest. Both require manual review.
+  `verify-open-issues` reads every page, locates each reported Linux operation by its unchanged source,
+  and distributes the distinct cases across workers. An issue can close only if every case has a confirmed
+  catch, the issue is unchanged and the tested commit is still the tip of main. Reports without source
+  evidence, ambiguous matches, and Windows cases require manual review.
+  `.github/workflows/release.yml` blocks `v*` release tags while any `mutants` or `mutants-model` issue is open.
 - **Concurrency-model mutants (`.github/workflows/model-mutants.yml`, `scripts/mutants-models.py`):** runs on a weekly
   cron schedule and on demand (`workflow_dispatch`); mutates the code covered by the four Shuttle models (`locks`,
   `durability`, `lifecycle`, `invalidation`) under `--cfg shuttle` and tests each mutant against its
@@ -192,7 +233,7 @@ models are `locks::model` for writer exclusion and `lifecycle::model` for the re
 python3 scripts/mutants-in-diff.py origin/main
 
 # Print dynamic sharding / sampling plan without building
-python3 scripts/mutants-in-diff.py origin/main --plan --max-mutants 150
+python3 scripts/mutants-in-diff.py origin/main --plan --max-mutants 150 --seed pr-299
 
 # Test Shuttle model mutants for one model
 python3 scripts/mutants-models.py durability

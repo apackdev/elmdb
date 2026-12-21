@@ -81,6 +81,8 @@ const FIRST: &[Step] = &[
             "warnings",
         ],
     ),
+    step("mutation history tests", &[PYTHON, "-B", "scripts/test-mutant-history.py"]),
+    step("mutation issue tests", &[PYTHON, "-B", "scripts/test-mutant-issues.py"]),
     step("mutants-in-diff's own tests", &[PYTHON, "-B", "scripts/test-mutants-in-diff.py"]),
     step("callgrind script tests", &[PYTHON, "-B", "scripts/test-callgrind.py"]),
     step("read-profile script tests", &[PYTHON, "-B", "scripts/test-read-profile.py"]),

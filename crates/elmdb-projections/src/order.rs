@@ -1325,6 +1325,31 @@ mod stage3b_chunk_cursor_tests {
                     );
                 }
 
+                // Each rank/select jump must match the resolved order, even inside a cut-key tie.
+                let (ordered, missing) = if reverse {
+                    all.split_at(all.len() - 2)
+                } else {
+                    (&all[2..], &all[..2])
+                };
+                for (offset, expected) in ordered.iter().enumerate() {
+                    let page = scan_ordered_with_ext_ids(
+                        &counted, &dbs, db, &coll, fid, reverse, offset as u64, Some(1), true,
+                    )?;
+                    assert_eq!(page.as_slice(), std::slice::from_ref(expected));
+                }
+                assert_eq!(scan_missing_keys_with_ext_ids(&counted, db, &coll, reverse, 1, None, true)?, &missing[1..]);
+
+                if reverse {
+                    // The page crosses into missing values with room for only one of the two.
+                    let mut cursor = OrderIndexChunkCursor::new(&counted, db, Arc::clone(&coll), fid, true, 0, true)?;
+                    let mut page = Vec::new();
+                    let want = ordered.len() + 1;
+                    assert_eq!(cursor.next_chunk(&counted, &dbs, want, &mut page)?, want);
+                    assert_eq!(page, &all[..want]);
+                    assert_eq!(cursor.next_chunk(&counted, &dbs, want, &mut page)?, 1);
+                    assert_eq!(page, all);
+                }
+
                 // Adjacent cut-key groups (`"m"*260` vs `"n"*260`) must stop at the group boundary on
                 // both rewind (`init_ordered_offset`) and forward scan (`next_chunk`), killing `|| -> &&`.
                 if !reverse {

@@ -776,14 +776,24 @@ mod tests {
             st.insert(e2_s3, Durability::NotYet);
         }
         *mock.committed.lock().unwrap() = e2_s3;
-        *mock.advance_unsynced_on_sync.lock().unwrap() = Some(Seq::new(2, 4));
+        let e2_s4 = Seq::new(2, 4);
+        *mock.advance_unsynced_on_sync.lock().unwrap() = Some(e2_s4);
         *mock.keep_head_not_yet_on_sync.lock().unwrap() = true;
         mock.synced_targets.lock().unwrap().clear();
 
+        // Queue both waits in one batch. The second sequence becomes the committed head
+        // during the first sync, so it needs a second sync instead of a future-sequence error.
         let (h_same, cb_same) = DurabilityWaitHandle::pair();
-        worker.try_enqueue(e2_s2, cb_same).map_err(|(_, e)| e).unwrap();
+        let (h_next, cb_next) = DurabilityWaitHandle::pair();
+        {
+            let mut state = worker.shared.state.lock().unwrap();
+            state.waiters.push(Waiter { seq: e2_s2, on_settled: cb_same });
+            state.waiters.push(Waiter { seq: e2_s4, on_settled: cb_next });
+            worker.shared.cv.notify_one();
+        }
         assert_eq!(h_same.wait().unwrap(), WaitDurableOutcome::Durable { durable_seq: e2_s2 });
-        assert_eq!(*mock.synced_targets.lock().unwrap(), vec![e2_s2]);
+        assert_eq!(h_next.wait().unwrap(), WaitDurableOutcome::Durable { durable_seq: e2_s4 });
+        assert_eq!(*mock.synced_targets.lock().unwrap(), vec![e2_s2, e2_s4]);
 
         worker.shutdown();
     }

@@ -2,14 +2,13 @@ name: main mutants
 
 # Asynchronous exhaustive mutation sweep on `main` (push + weekly schedule + manual dispatch).
 #
-# Oversized PRs (> 150 mutants) run a fast deterministic stratified sample on the PR gate so PR CI stays
-# under ~15 minutes; this workflow runs the full exhaustive diff sweep (Linux + Windows-only) off the critical
-# path:
+# The PR gate samples oversized changes and replays failures. This sweep covers every Linux and Windows-only
+# mutant in the diff. Limit the 40 possible Linux shards to the same 20 concurrent runners.
 #   - Every push to `main` runs in its own concurrency group (never evicting earlier pushes).
-#   - Any failing sweep opens a dedicated per-commit GitHub issue labelled `mutants` with a machine-readable
-#     survivor list (never overwriting or auto-closing earlier commits' open `mutants` issues).
-#   - `verify-open-issues` re-tests every open `mutants` issue's exact recorded surviving mutants against HEAD
-#     and closes an issue ONLY once 100% of its recorded survivors are verified killed or gone on HEAD.
+#   - Failed main sweeps file separate issues for distinct scopes or findings. Custom bases,
+#     file filters and dispatches on other refs are diagnostic only.
+#   - `verify-open-issues` maps proven Linux survivors to current sites. Eight workers share the
+#     deduplicated cases. Only a complete set of confirmed catches can close an issue.
 #   - `.github/workflows/release.yml` fails closed on `v*` release tags while any `mutants` or `mutants-model`
 #     issue remains open.
 on:
@@ -52,6 +51,8 @@ jobs:
       shard_count: ${{ steps.plan.outputs.shard_count }}
       total: ${{ steps.plan.outputs.total }}
       has_windows: ${{ steps.plan.outputs.has_windows }}
+      linux_digest: ${{ steps.plan.outputs.linux_digest }}
+      windows_digest: ${{ steps.plan.outputs.windows_digest }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -91,11 +92,13 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${{ steps.base.outputs.rust }}" != "true" ]; then
-            echo "base=$BASE" >> "$GITHUB_OUTPUT"
-            echo "shards=[0]" >> "$GITHUB_OUTPUT"
-            echo "shard_count=0" >> "$GITHUB_OUTPUT"
-            echo "total=0" >> "$GITHUB_OUTPUT"
-            echo "has_windows=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "base=$BASE"
+              echo "shards=[0]"
+              echo "shard_count=0"
+              echo "total=0"
+              echo "has_windows=false"
+            } >> "$GITHUB_OUTPUT"
             exit 0
           fi
           file_flags=()
@@ -105,8 +108,8 @@ jobs:
               file_flags+=(--file "$glob")
             done
           fi
-          plan_json=$(python3 scripts/mutants-in-diff.py "$BASE" --plan --max-mutants 0 --per-shard 30 --max-shards 20 "${file_flags[@]}")
-          win_plan_json=$(python3 scripts/mutants-in-diff.py "$BASE" --windows-only --plan --max-mutants 0 "${file_flags[@]}")
+          plan_json=$(python3 scripts/mutants-in-diff.py "$BASE" --plan --max-mutants 0 --per-shard 30 --max-shards 40 "${file_flags[@]}")
+          win_plan_json=$(python3 scripts/mutants-in-diff.py "$BASE" --windows-only --plan --max-shards 1 --max-mutants 0 "${file_flags[@]}")
           echo "Linux plan: $plan_json"
           echo "Windows plan: $win_plan_json"
           PLAN_JSON="$plan_json" WIN_PLAN_JSON="$win_plan_json" BASE="$BASE" python3 - <<'PY'
@@ -115,6 +118,7 @@ jobs:
           win_plan = json.loads(os.environ["WIN_PLAN_JSON"])
           matrix_shards = plan["shards"] if plan["shards"] else [0]
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"linux_digest={plan['digest']}\nwindows_digest={win_plan['digest']}\n")
               out.write(f"base={os.environ['BASE']}\n")
               out.write(f"shards={json.dumps(matrix_shards)}\n")
               out.write(f"shard_count={plan['shard_count']}\n")
@@ -128,6 +132,7 @@ jobs:
     if: needs.plan.outputs.shard_count != '0'
     strategy:
       fail-fast: false
+      max-parallel: 20
       matrix:
         shard: ${{ fromJson(needs.plan.outputs.shards) }}
     runs-on: ubuntu-24.04
@@ -148,7 +153,7 @@ jobs:
           tool: cargo-mutants@27.1.0,cargo-nextest@0.9.148
       - name: pre-warm mutants target directory with matching features for --copy-target
         run: |
-          rm -rf target/debug
+          rm -rf target/debug target/mutants-in-diff
           cargo nextest run --cargo-profile mutants --no-run --workspace --lib --features "$PREWARM_FEATURES"
       - env:
           MUTANT_FILES: ${{ inputs.files }}
@@ -156,6 +161,7 @@ jobs:
           args=(
             "$BASE" 2
             --copy-target
+            --expect-plan "${{ needs.plan.outputs.linux_digest }}"
             --shard "${{ matrix.shard }}/${{ needs.plan.outputs.shard_count }}"
             --max-mutants 0
           )
@@ -166,11 +172,15 @@ jobs:
             done
           fi
           python3 scripts/mutants-in-diff.py "${args[@]}"
+      - if: always()
+        run: python3 scripts/mutants-in-diff.py --recover
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
-          name: mutants-main-linux-${{ matrix.shard }}
-          path: target/mutants-in-diff/summary.json
+          name: mutants-main-linux-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
+          path: |
+            target/mutants-in-diff/summary.json
+            target/mutants-in-diff/failures.json
           if-no-files-found: ignore
 
   sweep-windows:
@@ -195,12 +205,12 @@ jobs:
           tool: cargo-mutants@27.1.0,cargo-nextest@0.9.148
       - name: pre-warm mutants target directory with matching features for --copy-target
         run: |
-          rm -rf target/debug
+          rm -rf target/debug target/mutants-in-diff
           cargo nextest run --cargo-profile mutants --no-run --workspace --lib --features "$PREWARM_FEATURES"
       - env:
           MUTANT_FILES: ${{ inputs.files }}
         run: |
-          args=("$BASE" 2 --windows-only --copy-target --max-mutants 0)
+          args=("$BASE" 2 --windows-only --copy-target --max-mutants 0 --expect-plan "${{ needs.plan.outputs.windows_digest }}")
           if [ -n "$MUTANT_FILES" ]; then
             read -ra file_globs <<< "$MUTANT_FILES"
             for glob in "${file_globs[@]}"; do
@@ -208,241 +218,154 @@ jobs:
             done
           fi
           python scripts/mutants-in-diff.py "${args[@]}"
+      - if: always()
+        run: python scripts/mutants-in-diff.py --recover
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
-          name: mutants-main-windows
-          path: target/mutants-in-diff/summary.json
+          name: mutants-main-windows-attempt-${{ github.run_attempt }}
+          path: |
+            target/mutants-in-diff/summary.json
+            target/mutants-in-diff/failures.json
           if-no-files-found: ignore
 
   report:
     name: file surviving main mutants issue
     needs: [plan, sweep, sweep-windows]
-    # Only file/update a commit-scoped issue when a sweep (or plan) actually failed.
-    # Never auto-close or overwrite unrelated commits' open `mutants` issues from a different diff.
-    if: always() && !cancelled() && (needs.plan.result == 'failure' || needs.sweep.result == 'failure' || needs.sweep-windows.result == 'failure')
+    if: >-
+      always() && !cancelled() && github.ref == 'refs/heads/main' && !inputs.base && !inputs.files &&
+      (needs.plan.result == 'failure' || needs.sweep.result == 'failure' || needs.sweep-windows.result == 'failure')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
+      contents: read
       issues: write
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         continue-on-error: true
         with:
-          pattern: mutants-main-*
+          # A report-only retry has no new worker uploads. The reporter keeps older evidence separate.
+          pattern: mutants-main-*-attempt-*
           path: reports
       - env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          COMMIT: ${{ github.sha }}
           BASE: ${{ needs.plan.outputs.base }}
           SHARD_COUNT: ${{ needs.plan.outputs.shard_count }}
           HAS_WINDOWS: ${{ needs.plan.outputs.has_windows }}
           PLAN_RESULT: ${{ needs.plan.result }}
           LINUX_RESULT: ${{ needs.sweep.result }}
           WIN_RESULT: ${{ needs.sweep-windows.result }}
-          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import json, os, pathlib, subprocess
-
-          commit = os.environ["COMMIT"]
-          short_sha = commit[:8]
-          base = os.environ.get("BASE", "").strip()
-          diff_label = f"`{base}...HEAD`" if base else "`HEAD`"
-          run_url = os.environ["RUN"]
-          expected_linux_shards = int(os.environ.get("SHARD_COUNT") or "0")
-          expect_windows = os.environ.get("HAS_WINDOWS") == "true"
-
-          linux_missed = set()
-          win_missed = set()
-          damaged = set()
-          linux_summaries = 0
-          win_summary_present = False
-
-          reports = pathlib.Path("reports")
-          if reports.is_dir():
-              for summary_path in sorted(reports.glob("mutants-main-*/summary.json")):
-                  data = json.loads(summary_path.read_text(encoding="utf-8"))
-                  if summary_path.parent.name == "mutants-main-windows":
-                      win_summary_present = True
-                      win_missed.update(data.get("missed", []))
-                  else:
-                      linux_summaries += 1
-                      linux_missed.update(data.get("missed", []))
-                  damaged.update(data.get("damaged", []))
-
-          all_shards_reported = (
-              os.environ["PLAN_RESULT"] == "success"
-              and linux_summaries == expected_linux_shards
-              and (not expect_windows or win_summary_present)
-          )
-
-          lines = [
-              f"Exhaustive main mutation sweep on `{commit}` ({diff_label}) failed: {run_url}",
-              "",
-              f"- `plan`: `{os.environ['PLAN_RESULT']}`",
-              f"- `sweep` (Linux): `{os.environ['LINUX_RESULT']}`",
-              f"- `sweep-windows`: `{os.environ['WIN_RESULT']}`",
-              "",
-          ]
-
-          def emit_grouped(title, items):
-              if not items:
-                  return
-              by_file = {}
-              for m in sorted(items):
-                  rel = m.split(":", 1)[0]
-                  by_file.setdefault(rel, []).append(m)
-              lines.append(f"### {title} ({len(items)})")
-              lines.append("")
-              for rel in sorted(by_file):
-                  lines.append(f"#### `{rel}`")
-                  for m in by_file[rel]:
-                      lines.append(f"- `{m}`")
-                  lines.append("")
-
-          emit_grouped("Surviving Linux mutants", linux_missed)
-          emit_grouped("Surviving Windows-only mutants", win_missed)
-          emit_grouped("Untested / damaged mutants", damaged)
-
-          if not all_shards_reported:
-              lines.append(
-                  f"Only {linux_summaries}/{expected_linux_shards} Linux shard summaries"
-                  f"{' (Windows summary missing)' if expect_windows and not win_summary_present else ''} "
-                  "were uploaded (likely timeout or infrastructure failure); auto-verification disabled until re-run."
-              )
-              lines.append("")
-          elif not linux_missed and not win_missed and not damaged:
-              lines.append("Sweep failed without reporting surviving mutants; inspect the run logs.")
-              lines.append("")
-          else:
-              # Machine-readable blocks used by `verify-open-issues` to close this issue only once every
-              # recorded survivor is verified killed on HEAD (only emitted when all shards reported cleanly).
-              if linux_missed and not damaged:
-                  lines.append("<!-- mutants-linux-list")
-                  lines.extend(sorted(linux_missed))
-                  lines.append("-->")
-              if win_missed and not damaged:
-                  lines.append("<!-- mutants-windows-list")
-                  lines.extend(sorted(win_missed))
-                  lines.append("-->")
-
-          body_path = pathlib.Path("body.md")
-          body_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-
-          subprocess.run(
-              ["gh", "label", "create", "mutants", "--color", "B60205",
-               "--description", "Surviving mutants detected by main mutation sweep"],
-              check=False,
-          )
-          title = f"Surviving mutants on main ({short_sha})"
-          existing = json.loads(
-              subprocess.check_output(
-                  ["gh", "issue", "list", "--label", "mutants", "--state", "open", "--json", "number,title"],
-                  text=True,
-              )
-          )
-          match = next((it["number"] for it in existing if it["title"] == title), None)
-          if match is not None:
-              subprocess.run(["gh", "issue", "edit", str(match), "--body-file", str(body_path)], check=True)
-              subprocess.run(["gh", "issue", "comment", str(match), "--body", f"Re-run on `{commit}`: {run_url}"], check=True)
-          else:
-              subprocess.run(
-                  ["gh", "issue", "create", "--label", "mutants", "--title", title, "--body-file", str(body_path)],
-                  check=True,
-              )
-          PY
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+        run: python3 scripts/mutant_issues.py report
+      - if: always() && hashFiles('mutant-report.md') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mutant-report-${{ github.run_attempt }}
+          path: mutant-report.md
+          if-no-files-found: error
 
   verify-open-issues:
-    name: verify open mutants issues against HEAD
+    name: plan open mutation issues against HEAD
+    if: github.ref == 'refs/heads/main' && !inputs.base && !inputs.files
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 10
     permissions:
       contents: read
-      issues: write
-    env:
-      RUSTFLAGS: -C link-arg=-fuse-ld=mold
+      issues: read
+    outputs:
+      count: ${{ steps.find.outputs.count }}
+      shards: ${{ steps.find.outputs.shards }}
+      timeout: ${{ steps.find.outputs.timeout }}
+      plan: mutant-issue-plan-${{ github.run_attempt }}
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - id: find
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          issues_json=$(gh issue list --label mutants --state open --json number,title,body)
-          ISSUES_JSON="$issues_json" python3 - <<'PY'
-          import json, os, re
-
-          issues = json.loads(os.environ["ISSUES_JSON"])
-          verifiable = []
-          for it in issues:
-              body = it.get("body") or ""
-              m_linux = re.search(r"<!-- mutants-linux-list\n(.*?)\n-->", body, re.S)
-              m_win = re.search(r"<!-- mutants-windows-list\n(.*?)\n-->", body, re.S)
-              # Only auto-verify issues whose complete survivor list is Linux-verifiable (never close an
-              # issue that still tracks Windows-only survivors or an infra/timeout failure with no list).
-              if m_linux and not m_win:
-                  mutants = [ln.strip() for ln in m_linux.group(1).splitlines() if ln.strip()]
-                  if mutants:
-                      verifiable.append({"number": it["number"], "mutants": mutants})
-
-          with open("verifiable.json", "w", encoding="utf-8") as f:
-              json.dump(verifiable, f)
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              out.write(f"count={len(verifiable)}\n")
-          print(f"Found {len(verifiable)} open Linux-verifiable mutants issue(s).")
-          PY
+        run: python3 scripts/mutant_issues.py find
       - if: steps.find.outputs.count != '0'
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - if: steps.find.outputs.count != '0'
-        name: install mold linker
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mutant-issue-plan-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/verifiable.json
+            ${{ runner.temp }}/cases-*.txt
+          if-no-files-found: error
+
+  replay-issues:
+    name: replay open mutation cases (shard ${{ matrix.shard }})
+    needs: verify-open-issues
+    if: needs.verify-open-issues.outputs.count != '0'
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        shard: ${{ fromJSON(needs.verify-open-issues.outputs.shards) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ fromJSON(needs.verify-open-issues.outputs.timeout) }}
+    env:
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ needs.verify-open-issues.outputs.plan }}
+          path: ${{ runner.temp }}
+      - name: install mold linker
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mold
-      - if: steps.find.outputs.count != '0'
-        run: rustup show active-toolchain
-      - if: steps.find.outputs.count != '0'
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - if: steps.find.outputs.count != '0'
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
         with:
           tool: cargo-mutants@27.1.0,cargo-nextest@0.9.148
-      - if: steps.find.outputs.count != '0'
-        name: pre-warm mutants target directory with matching features for --copy-target
+      - name: pre-warm mutants target directory with matching features for --copy-target
         run: |
-          rm -rf target/debug
+          rm -rf target/debug target/mutants-in-diff
           cargo nextest run --cargo-profile mutants --no-run --workspace --lib --features "$PREWARM_FEATURES"
-      - if: steps.find.outputs.count != '0'
-        env:
+      # An existing survivor keeps its own issue open. A worker failure without a summary fails this job.
+      - run: |
+          python3 scripts/mutants-in-diff.py HEAD 2 --copy-target --exact-sites \
+            --mutants-file "$RUNNER_TEMP/cases-${{ matrix.shard }}.txt" || test -s target/mutants-in-diff/explicit/summary.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mutant-proof-${{ github.run_attempt }}-${{ matrix.shard }}
+          path: target/mutants-in-diff/explicit/summary.json
+          if-no-files-found: error
+
+  close-issues:
+    name: close fully verified mutation issues
+    needs: [verify-open-issues, replay-issues]
+    if: >-
+      always() && !cancelled() && github.ref == 'refs/heads/main' && !inputs.base && !inputs.files &&
+      needs.verify-open-issues.result == 'success' && needs.verify-open-issues.outputs.count != '0'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ needs.verify-open-issues.outputs.plan }}
+          path: ${{ runner.temp }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: mutant-proof-${{ github.run_attempt }}-*
+          path: verified
+      - env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          COMMIT: ${{ github.sha }}
-          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import json, os, pathlib, subprocess
-
-          verifiable = json.loads(pathlib.Path("verifiable.json").read_text(encoding="utf-8"))
-          commit = os.environ["COMMIT"]
-          run_url = os.environ["RUN"]
-
-          for item in verifiable:
-              num = item["number"]
-              mfile = pathlib.Path(f"issue-{num}-mutants.txt")
-              mfile.write_text("\n".join(item["mutants"]) + "\n", encoding="utf-8")
-              print(f"Re-verifying issue #{num} ({len(item['mutants'])} mutant(s)) against HEAD {commit}...", flush=True)
-              res = subprocess.run(
-                  ["python3", "scripts/mutants-in-diff.py", "HEAD", "2", "--copy-target", "--mutants-file", str(mfile)]
-              )
-              if res.returncode == 0:
-                  subprocess.run(
-                      [
-                          "gh", "issue", "close", str(num), "--comment",
-                          f"Verified all {len(item['mutants'])} recorded mutant(s) are now killed or removed on `{commit}`: {run_url}",
-                      ],
-                      check=True,
-                  )
-              else:
-                  print(f"Issue #{num} still has surviving mutant(s) on {commit}; leaving open.", flush=True)
-          PY
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+        run: python3 scripts/mutant_issues.py verify

@@ -73,4 +73,6 @@ jobs:
           ELECTRON_RUN_AS_NODE: '1'
         run: |
           npm exec --yes --package=electron@37.2.4 -- electron scripts/runtime-binding.cjs verify electron
-          npm exec --yes --package=electron@37.2.4 -- electron --test "crates/elmdb-node/test/**/*.test.mjs"
+          # Keep the process-exit tests isolated from other files' worker pools. Bound each
+          # file through teardown so a stuck process reports its file before the job expires.
+          npm exec --yes --package=electron@37.2.4 -- electron --test --test-concurrency=1 --test-timeout=180000 "crates/elmdb-node/test/**/*.test.mjs"

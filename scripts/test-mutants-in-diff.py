@@ -2,6 +2,7 @@
 import contextlib
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -617,6 +618,20 @@ class TwoStageSamplingAndPlanTests(unittest.TestCase):
         self.assertIn("elmdb", cmd_s2)
         self.assertNotIn("--lib", cmd_s2)
 
+    def test_only_downstream_suites_need_a_longer_minimum(self):
+        def make_cmd(owner, **options):
+            return mid.build_mutants_command("1", Path("out"), [], [], owner, [], **options)
+
+        flag = "--minimum-test-timeout"
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertNotIn(flag, make_cmd("elmdb"))
+            self.assertNotIn(flag, make_cmd("elmdb-storage", lib_only=True))
+            for owner in ("elmdb-storage", "elmdb-engine", "elmdb-query"):
+                cmd = make_cmd(owner)
+                self.assertEqual(cmd[cmd.index(flag) + 1], "180")
+            os.environ["CARGO_MUTANTS_MINIMUM_TEST_TIMEOUT"] = "300"
+            self.assertNotIn(flag, make_cmd("elmdb-storage"))
+
     def test_supports_two_stage(self):
         self.assertTrue(mid.supports_two_stage("elmdb-storage", ["lib"]))
         self.assertTrue(mid.supports_two_stage("elmdb-vec", ["lib", "test"]))
@@ -652,7 +667,7 @@ class TwoStageSamplingAndPlanTests(unittest.TestCase):
 
     def test_assign_global_shard_balances_across_single_mutant_crates(self):
         per_crate = {"c0": ["m0"], "c1": ["m1"], "c2": ["m2"], "c3": ["m3"]}
-        shards = [mid.assign_global_shard(per_crate, f"{k}/4") for k in range(4)]
+        shards, _ = mid.balance(per_crate, 4)
         counts = [sum(len(v) for v in sh.values()) for sh in shards]
         self.assertEqual(counts, [1, 1, 1, 1])
         combined = sorted(m for sh in shards for v in sh.values() for m in v)
@@ -664,19 +679,19 @@ class TwoStageSamplingAndPlanTests(unittest.TestCase):
                     mid.parse_shard_spec(bad)
 
     def test_compute_plan_dynamic_sharding_and_sampling(self):
-        empty = mid.compute_plan({"a": []}, max_mutants=150, per_shard=20, max_shards=8)
+        empty, _, _ = mid.plan_mutants({"a": []}, max_mutants=150, per_shard=20, max_shards=8)
         self.assertEqual(empty["shard_count"], 0)
         self.assertEqual(empty["shards"], [])
         self.assertFalse(empty["sampled"])
 
-        small = mid.compute_plan({"a": [f"a:{i}" for i in range(35)]}, max_mutants=150, per_shard=20, max_shards=8)
+        small, _, _ = mid.plan_mutants({"a": [f"a:{i}" for i in range(35)]}, max_mutants=150, per_shard=20, max_shards=8)
         self.assertEqual(small["total"], 35)
         self.assertEqual(small["effective"], 35)
         self.assertFalse(small["sampled"])
         self.assertEqual(small["shard_count"], 2)
         self.assertEqual(small["shards"], [0, 1])
 
-        huge = mid.compute_plan(
+        huge, _, _ = mid.plan_mutants(
             {"a": [f"a:{i}" for i in range(600)], "b": [f"b:{i}" for i in range(400)]},
             max_mutants=150, per_shard=20, max_shards=8, seed="abc",
         )
@@ -686,6 +701,448 @@ class TwoStageSamplingAndPlanTests(unittest.TestCase):
         self.assertEqual(huge["shard_count"], 8)
         self.assertEqual(huge["shards"], list(range(8)))
         self.assertEqual(sum(huge["crates"].values()), 150)
+
+    def test_sample_ignores_test_line_movement_and_discovery_order(self):
+        def candidates(offset):
+            return [f"src/file.rs:{line + offset}:8: replace + with * in repeated" for line in range(1, 501)]
+
+        def plan(names, seed="pr-299"):
+            return mid.plan_mutants({"a": names}, 50, seed=seed)
+
+        def sites(shards, shift):
+            return [[mid.site_key(m)[1] - shift for m in sh["a"]] for sh in shards]
+
+        original, shards, _ = plan(candidates(0))
+        self.assertEqual(original, plan(list(reversed(candidates(0))))[0])
+        self.assertEqual(sites(shards, 0), sites(plan(candidates(90))[1], 90))
+        self.assertNotEqual(sites(shards, 0), sites(plan(candidates(0), "pr-300")[1], 0))
+        self.assertNotEqual(original["digest"], plan(candidates(90))[0]["digest"])
+        self.assertEqual(original, plan([m.replace("/", "\\") for m in candidates(0)])[0])
+
+    def test_replays_are_additive_in_scope_and_resolve_line_moves(self):
+        population = [f"src/a.rs:{i}:5: change in f{i}" for i in range(1, 301)]
+        crates = {"a": population}
+        sample = set(mid.stratified_sample(crates, 150)["a"])
+        overlap = next(iter(sample))
+        extra = next(m for m in population if m not in sample)
+        moved = extra.replace(".rs:", ".rs:9")
+        plan, shards, required = mid.plan_mutants(
+            crates, 150, regressions=[overlap, moved], history=[moved, "win.rs:1:1: other"],
+        )
+        self.assertEqual(required, {overlap, extra})
+        self.assertEqual(plan["effective"], 151)
+        self.assertEqual(plan["required"], 2)
+        self.assertEqual([m for shard in shards for m in shard["a"]], [m for m in population if m in sample | {extra}])
+        self.assertEqual(mid.plan_mutants(crates, 0, history=[extra])[0]["effective"], len(population))
+        self.assertEqual(mid.plan_mutants({}, history=[extra])[0]["shards"], [])
+
+    def test_ambiguous_replay_keeps_every_matching_site(self):
+        a, b, c = [f"x.rs:{pos}: + in f" for pos in ("10:3", "20:3", "30:8")]
+        crates = {"a": [a, b, c]}
+        self.assertEqual(mid.resolve_regressions(crates, [a]), {a, b, c})
+        self.assertEqual(mid.resolve_regressions(crates, ["x.rs:13:3: + in f"]), {a, b, c})
+        self.assertEqual(mid.resolve_regressions(crates, ["x.rs:13:1: + in f"]), {a, b, c})
+        self.assertEqual(mid.resolve_regressions(crates, [a, "x.rs:13:1: + in f"]), {a, b, c})
+
+    def test_context_tracks_the_whole_column_including_unpinned_operators(self):
+        def case(line, column=4):
+            return f"quant.rs:{line}:{column}: replace + with * in decode"
+
+        with tempfile.TemporaryDirectory() as temp, contextlib.chdir(temp):
+            source = Path("quant.rs")
+            body = "SQ8\nif + 12\nSQ4\nif + 12\nF16\nif + 4\nF32\nif + 4\nother\n  if + 4\n"
+            source.write_text(body)
+            pin = case(6)
+            tied = [case(i) for i in (2, 4, 6, 8)]
+            contexts = {pin: mid.column_context(tied, {})}
+            cases = [*tied, case(10, 6)]
+
+            def replay(items):
+                return mid.plan_mutants({"vec": items}, 1, regressions=[pin], contexts=contexts)[2]
+
+            self.assertEqual(replay(cases), set(tied))
+            source.write_text("\n" + body)
+            self.assertEqual(replay([case(11, 6), *[case(i) for i in (3, 5, 7, 9)]]),
+                             {case(i) for i in (3, 5, 7, 9)})
+
+            # The old column still has three matches, but none of them is F16.
+            source.write_text(body.replace("F16\nif + 4", "F16\nif (+ 4)"))
+            moved = case(6, 5)
+            changed = [moved if n == pin else n for n in cases]
+            self.assertEqual(replay(changed), set(changed))
+            # Even a replacement on the old line and column cannot hide the move.
+            self.assertEqual(replay([*changed, pin]), set(changed) | {pin})
+            crates = {"vec": changed}
+            with self.assertRaisesRegex(SystemExit, "Review"):
+                mid.resolve_regressions(crates, [pin], strict=True)
+            self.assertEqual(mid.plan_mutants(crates, 1, history=[pin])[2], set(changed))
+
+    def test_moved_replays_survive_other_operators_taking_their_old_lines(self):
+        def case(line):
+            return f"crates/elmdb-invalidation/src/index.rs:{line}:21: replace && with || in entry_matches_local_commit"
+
+        # Adding four lines puts two other operators exactly at the recorded locations.
+        pins = [case(1647), case(1658)]
+        shifted = [case(line + 4) for line in (1643, 1647, 1654, 1658)]
+        for source in ("regressions", "history"):
+            with self.subTest(source=source):
+                plan, shards, required = mid.plan_mutants(
+                    {"elmdb-invalidation": shifted}, max_mutants=1, **{source: pins},
+                )
+                self.assertEqual(required, set(shifted))
+                self.assertEqual(plan["effective"], len(shifted))
+                self.assertEqual([m for shard in shards for m in shard["elmdb-invalidation"]], shifted)
+
+    def test_same_column_replays_do_not_collapse_after_reindentation(self):
+        def case(line, column):
+            return f"src/index.rs:{line}:{column}: delete ! in notify"
+
+        first, second = case(1375, 12), case(1446, 12)
+        moved, other = case(1446, 16), case(1375, 44)
+        crates = {"a": [first, other, moved]}
+        for options in ({"regressions": [first, second]}, {"history": [first, second]},
+                        {"regressions": [first], "history": [second]}):
+            with self.subTest(options=options):
+                plan, _, required = mid.plan_mutants(crates, 1, **options)
+                self.assertEqual(required, {first, moved, other})
+                self.assertEqual(plan["effective"], 3)
+        self.assertEqual(mid.resolve_regressions(crates, [first, first]), {first, other, moved})
+
+    def test_only_actual_recent_misses_get_the_second_stage_allowance(self):
+        cases = [f"q.rs:{i}:17: replace + with - in dot" for i in range(1, 29)]
+        crates = {"elmdb-vec": cases}
+        setup, unit = mid.COSTS["elmdb-vec"]
+        for records in ([cases[7]], [cases[7], cases[7]], ["q.rs:88:17: replace + with - in dot"]):
+            with self.subTest(records=records):
+                plan, _, required = mid.plan_mutants(crates, 1, history=records, shard_count=1)
+                self.assertEqual(required, set(cases))
+                self.assertEqual(plan["seconds"], [setup + 27 * unit + 205])
+        for count in (0, 2):
+            plan, _, required = mid.plan_mutants(crates, 1, history=cases, recent=cases[:count], shard_count=1)
+            self.assertEqual(required, set(cases))
+            self.assertEqual(plan["seconds"], [setup + (28 - count) * unit + count * 205])
+
+    def test_balancing_minimizes_the_largest_contiguous_cost(self):
+        from itertools import combinations
+        crates = {"elmdb-hardwood": ["a", "b", "c"], "elmdb-wire": ["d", "e", "f", "g"], "other": ["h"]}
+        work = [(crate, m) for crate, mutants in crates.items() for m in mutants]
+
+        def seconds(rows):
+            setup = sum(mid.COSTS.get(crate, (30, 30))[0] for crate in {c for c, m in rows})
+            return setup + sum(205 if m == "b" else mid.COSTS.get(c, (30, 30))[1] for c, m in rows)
+
+        for count in range(1, len(work) + 1):
+            shards, loads = mid.balance(crates, count, {"b"})
+            actual = [[(c, m) for c, items in sh.items() for m in items] for sh in shards]
+            self.assertEqual([row for rows in actual for row in rows], work)
+            self.assertEqual([seconds(rows) for rows in actual], loads)
+            self.assertTrue(all(loads))
+            costs = []
+            for cuts in combinations(range(1, len(work)), count - 1):
+                costs.append(max(seconds(work[a:b]) for a, b in zip((0, *cuts), (*cuts, len(work)))))
+            self.assertEqual(max(loads), min(costs))
+
+    def test_live_regressions_size_shards_by_seconds_and_preserve_coverage(self):
+        names = [f"f.rs:{i}:3: change {i}" for i in range(1, 31)]
+        crates = {"elmdb-query": names}
+        plan, shards, _ = mid.plan_mutants(crates, 150, history=names)
+        self.assertGreater(plan["shard_count"], 2)
+        self.assertEqual(plan["digest"], mid.plan_mutants(crates, 150, history=names, shard_count=len(shards))[0]["digest"])
+        self.assertEqual([m for sh in shards for m in sh["elmdb-query"]], names)
+
+    def test_time_budget_is_independent_of_parallelism_and_includes_split_setup(self):
+        cases = [f"f.rs:{i}:3: op{i}" for i in range(1, 49)]
+        crates = {"elmdb-query": cases}
+        plan, shards, required = mid.plan_mutants(crates, 150, history=cases)
+        self.assertEqual(len(shards), 12)
+        self.assertEqual(required, set(cases))
+        self.assertLessEqual(max(plan["seconds"]), mid.PR_WORK_SECONDS)
+        self.assertEqual(plan, mid.plan_mutants(crates, 150, history=cases, shard_count=12)[0])
+        limited = mid.plan_mutants(crates, 150, history=cases, max_shards=8)[0]
+        self.assertGreater(max(limited["seconds"]), mid.PR_WORK_SECONDS)
+
+    def test_checked_in_regressions_are_unique_cargo_mutants_names(self):
+        cases = Path(__file__).with_name("mutant-regressions.txt").read_text(encoding="utf-8").splitlines()
+        cases = [line for line in cases if line and not line.startswith("#")]
+        self.assertGreater(len(cases), 0)
+        pins, contexts = mid.load_pins()
+        self.assertEqual(pins, cases)
+        self.assertTrue(contexts)
+        for tag in contexts.values():
+            self.assertRegex(tag, r"^[0-9a-f]{20}$")
+        self.assertEqual(len(set(cases)), len(cases))
+        for case in cases:
+            self.assertRegex(case, r"^crates/[^:]+\.rs:\d+:\d+: .+")
+
+    def worker_result(self, name, outcomes, *, prior=(), cap=None, explicit=None, workspace=None, extra=(), full=None, tree='tree1'):
+        directory = contextlib.nullcontext(workspace) if workspace else tempfile.TemporaryDirectory()
+        with directory as temp, contextlib.chdir(temp):
+            path, line, _, _ = mid.site_key(name)
+            src = Path(path)
+            src.parent.mkdir(parents=True, exist_ok=True)
+            src.write_text("\n" * (line - 1) + "fn f() -> bool { !false }\n")
+            owner = src.parts[1]
+            package = Path("crates", owner).resolve()
+            metadata = {"packages": [{
+                "name": owner, "manifest_path": str(package / "Cargo.toml"),
+                "features": {}, "targets": [{"kind": ["lib"]}, {"kind": ["test"]}]}]}
+            Path("prior.json").write_text(json.dumps(prior))
+            Path("base.toml").write_text("")
+            args = ["HEAD", *extra]
+            if cap is not None:
+                args += ["--max-mutants", str(cap)]
+            responses = [json.dumps(metadata)]
+            if explicit is not None:
+                Path("list.txt").write_text(explicit + "\n")
+                args += ["--mutants-file", "list.txt"]
+            else:
+                responses += [b"change"]
+                if "--plan" not in args:
+                    responses += [b"", tree]
+                responses += [path]
+            responses += ["base.toml"]
+            results = iter(outcomes)
+
+            def run(argv, **kwargs):
+                outcome = next(results)
+                folder = Path(argv[argv.index("-o") + 1]) / "mutants.out"
+                folder.mkdir(parents=True)
+                if outcome == "damaged_then_interrupted":
+                    (folder / "log.txt").write_text("No such file or directory")
+                    record = {"summary": "Unviable", "log_path": "log.txt",
+                              "scenario": {"Mutant": {"name": name}}}
+                    (folder / "outcomes.json").write_text(json.dumps({"outcomes": [record]}))
+                    return subprocess.CompletedProcess(argv, 1)
+                kind = "missed" if outcome == "interrupted" else outcome
+                (folder / (kind + ".txt")).write_text(name + "\n")
+                return subprocess.CompletedProcess(argv, {"missed": 2, "timeout": 3, "interrupted": 1}.get(outcome, 0))
+
+            with (
+                mock.patch.dict(os.environ, {"CI": "1", "MUTANT_HISTORY_FILE": "prior.json"}, clear=True),
+                mock.patch.object(mid, "_list_crate_mutants",
+                                  side_effect=lambda config, diff, *a, **kw: full if diff is None and full else [name]),
+                mock.patch.object(subprocess, "check_output", side_effect=responses),
+                mock.patch.object(subprocess, "run", side_effect=run),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                if "--plan" in args:
+                    return mid.main(args)
+                with self.assertRaises(SystemExit) as stopped:
+                    mid.main(args)
+            folder = Path("target/mutants-in-diff")
+            saved = (folder / "explicit" if explicit is not None else folder) / "failures.json"
+            return stopped.exception.code, json.loads(saved.read_text()) if saved.exists() else None
+
+    def test_new_attempt_invalidates_cached_catch_before_resume(self):
+        name = next(pin for pin in mid.load_pins()[0] if "BackupRunLock::run_key" in pin)
+        with tempfile.TemporaryDirectory() as workspace:
+            def run(outcomes, *args):
+                return self.worker_result(name, outcomes, workspace=workspace, extra=args)
+
+            self.assertEqual(run(["caught"]), (0, []))
+            self.assertEqual(run([], "--resume"), (0, []))
+            self.assertEqual(run(["missed", "missed"]), (1, [name]))
+            self.assertEqual(run(["timeout"], "--resume"), (1, []))
+            self.assertEqual(run(["caught"], "--resume"), (0, []))
+            self.assertEqual(run([], "--resume"), (0, []))
+
+    def test_source_proof_requires_a_unique_location_and_original_operation(self):
+        with tempfile.TemporaryDirectory() as temp, contextlib.chdir(temp):
+            source = Path("quant.rs")
+            body = "F16\nif pos + 4\ntruncated F16\n"
+            source.write_text(body)
+            pin = "quant.rs:2:8: replace + with * in decode"
+            proof = mid.site_proof(pin)
+            self.assertEqual(mid.map_proven_site(pin, proof), pin)
+            source.write_text("other\n" + body)
+            self.assertEqual(mid.map_proven_site(pin, proof), pin.replace(":2:", ":3:"))
+            self.assertIsNone(mid.map_proven_site(pin.replace("decode", "other"), proof))
+            source.write_text(body * 2)
+            self.assertIsNone(mid.map_proven_site(pin, proof))
+            source.write_text(body.replace("+ 4", "+ 8"))
+            self.assertIsNone(mid.map_proven_site(pin, proof))
+
+    def test_windows_plan_checks_site_evidence(self):
+        case = "crates/a/src/lib.rs:1:1: delete ! in f"
+        prior = case.replace(":1:1:", ":4:1:")
+        def windows_only(root, path, platform):
+            return {1, 4} if platform == "linux" else set()
+
+        with mock.patch.object(mid, "compiled_out", side_effect=windows_only):
+            with self.assertRaisesRegex(SystemExit, "Cannot identify prior failure"):
+                self.worker_result(case, [], prior=[prior], extra=["--plan", "--windows-only"])
+            self.worker_result(case, [], prior=[case], extra=["--plan", "--windows-only"])
+
+    def test_replacement_must_be_required_in_its_own_lane(self):
+        old = "old.rs:1:1: delete ! in f"
+        with tempfile.TemporaryDirectory() as temp, contextlib.chdir(temp):
+            source = Path("new.rs")
+            source.write_text("#[cfg(windows)]\nfn g() -> bool { !false }\nfn h() -> bool { !false }\n")
+            for line, function, windows in ((2, "g", True), (3, "h", False)):
+                new = f"new.rs:{line}:18: delete ! in {function}"
+                with mock.patch.object(Path, "read_text", return_value=f"# replaces: {old}\n{new}\n"):
+                    replacements = {}
+                    self.assertEqual(mid.load_pins(replacements)[0], [new])
+                self.assertEqual(replacements, {old: new})
+                def check(required, lane):
+                    mid.check_replacements(replacements, {old}, required, Path.cwd(), ["new.rs"], lane)
+                check([], not windows)
+                check([new], windows)
+                with self.assertRaisesRegex(SystemExit, "current required site"):
+                    check([], windows)
+
+    def test_extracted_site_cannot_be_verified_by_sibling_additions(self):
+        with tempfile.TemporaryDirectory() as temp, contextlib.chdir(temp):
+            source = Path("quant.rs")
+            source.write_text("F16\nif pos + 4\nshort f16\nF32\nif pos + 4\nshort f32\n")
+            pin = "quant.rs:2:8: replace + with * in decode"
+            sibling = pin.replace(":2:", ":5:")
+            sites = {pin: mid.site_proof(pin)}
+            context = {pin: mid.column_context([pin, sibling], {})}
+            full = [pin, sibling]
+            # The complete file still proves the pin outside the diff hunk.
+            mid.check_replay_sources([pin], context, [pin], sites, {sibling}, [str(source)], lambda _: full)
+            source.write_text("F16\nif end(pos)\nshort f16\nF32\nif pos + 4\nshort f32\nfn end(pos) { pos + 4 }\n")
+            current = [sibling, "quant.rs:7:19: replace + with * in end"]
+            with self.assertRaisesRegex(SystemExit, "Review"):
+                mid.resolve_regressions({"vec": current}, [pin], strict=True)
+            for pins, history in (([pin], []), ([], [pin])):
+                with self.assertRaisesRegex(SystemExit, "Review"):
+                    mid.check_replay_sources(pins, context, history, sites, {sibling}, [str(source)], lambda _: current)
+
+    def test_explicit_verification_is_fresh_exact_and_isolated_from_local_resume(self):
+        case = 'crates/a/src/lib.rs:1:1: delete ! in f'
+        with tempfile.TemporaryDirectory() as workspace:
+            def run(outcomes, **kw):
+                return self.worker_result(case, outcomes, workspace=workspace, prior=[case], **kw)
+
+            self.assertEqual(run(["missed", "missed"]), (1, [case]))
+            sibling = case.replace(":1:1:", ":3:1:")
+            self.assertEqual(run(["caught"], explicit=case, extra=["--exact-sites"], full=[case, sibling]), (0, []))
+            out = Path(workspace) / "target/mutants-in-diff"
+            self.assertEqual(json.loads((out / "explicit/summary.json").read_text())["verified"], [case])
+            self.assertEqual(json.loads((out / "failures.json").read_text()), [case])
+            self.assertEqual(run(["missed", "missed"], extra=["--resume"]), (1, [case]))
+            self.assertEqual(run(["caught"]), (0, []))
+            self.assertEqual(run(["timeout"], extra=["--resume"], tree="rebased"), (1, []))
+            self.assertEqual(run(["caught"]), (0, []))
+            self.assertEqual(run(["timeout"], extra=["--resume", "--single-stage"]), (1, []))
+
+    def test_interrupted_runner_saves_completed_misses_before_diagnostics(self):
+        case = "crates/a/src/lib.rs:1:1: delete ! in f"
+        original = Path.write_text
+        for mode in ("interrupt", "truncated"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as workspace:
+                def write(path, text, *args, **kwargs):
+                    result = original(path, text, *args, **kwargs)
+                    if path.parts[-3:] == ("a", "mutants.out", "missed.txt"):
+                        if mode == "interrupt":
+                            raise KeyboardInterrupt
+                        original(path.with_name("outcomes.json"), '{"outcomes":[')
+                    return result
+
+                with mock.patch.object(Path, "write_text", write):
+                    with self.assertRaises(KeyboardInterrupt if mode == "interrupt" else json.JSONDecodeError):
+                        self.worker_result(case, ["missed", "interrupted"], workspace=workspace)
+                out = Path(workspace) / "target/mutants-in-diff"
+                self.assertEqual(json.loads((out / "failures.json").read_text()), [case])
+                self.assertRegex(json.loads((out / "sites.json").read_text())[case], "^[0-9a-f]{20}$")
+
+    def test_recovery_uses_only_active_final_stage_and_assigned_names(self):
+        case = "crates/a/src/lib.rs:1:1: delete ! in f"
+        extra = case.replace("in f", "in g")
+        with tempfile.TemporaryDirectory() as workspace, contextlib.chdir(workspace):
+            out = Path("target/mutants-in-diff")
+            for rel in ["a/mutants.out", "a/stage1/mutants.out", "b/mutants.out"]:
+                path = out / rel
+                path.mkdir(parents=True)
+                (path / "missed.txt").write_text(case + "\n" + extra + "\n")
+            mid.save_failures(out, [])
+            pending = {"attempt": ["other", "99"], "crate": "a", "cases": [case]}
+            mid.atomic_json(out / "pending.json", pending)
+            mid.main(["--recover"])
+            self.assertEqual(json.loads((out / "failures.json").read_text()), [])
+            pending["attempt"] = mid.attempt_id()
+            mid.atomic_json(out / "pending.json", pending)
+            mid.main(["--recover"])
+            mid.main(["--recover"])
+            self.assertEqual(json.loads((out / "failures.json").read_text()), [case])
+            self.assertFalse((out / "pending.json").exists())
+
+    def test_planner_warns_about_unmatched_pins_only_in_touched_files(self):
+        name = next(pin for pin in mid.load_pins()[0] if "BackupRunLock::run_key" in pin)
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.worker_result(name.replace("::run_key", "::staging_key"), [], extra=["--plan"])
+        self.assertIn(name, errors.getvalue())
+        self.assertNotIn("quant.rs", errors.getvalue())
+
+    def test_unchanged_pin_outside_the_diff_hunk_is_not_a_rename(self):
+        file = "crates/elmdb/src/fs_publish.rs"
+        full = [pin for pin in mid.load_pins()[0] if pin.startswith(file + ":")]
+        self.assertTrue(full)
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.worker_result(f"{file}:1:1: delete ! in unrelated", [], extra=["--plan"], full=full)
+        self.assertEqual(errors.getvalue(), "")
+
+    def test_worker_replays_need_an_actual_catch_and_only_final_misses_persist(self):
+        name = "crates/a/src/lib.rs:1:1: delete ! in f"
+        cases = [
+            (["caught"], 0, []),
+            (["missed", "caught"], 0, []),
+            (["missed", "missed"], 1, [name]),
+            (["timeout"], 1, []),
+            (["missed", "timeout"], 1, []),
+            (["unviable"], 1, []),
+            (["absent"], 1, []),
+            (["missed", "interrupted"], "cargo-mutants Stage 2 failed", [name]),
+            (["damaged_then_interrupted"], "cargo-mutants Stage 1 failed", [name]),
+            (["interrupted"], "cargo-mutants Stage 1 failed", []),
+        ]
+        for outcomes, status, saved in cases:
+            with self.subTest(outcomes=outcomes):
+                code, actual = self.worker_result(name, outcomes, prior=[name], cap=150)
+                if isinstance(status, int):
+                    self.assertEqual(code, status)
+                else:
+                    self.assertIn(status, str(code))
+                self.assertEqual(actual, saved)
+
+    def test_uncapped_workers_also_require_pinned_catches(self):
+        pin = next(s for s in Path(__file__).with_name("mutant-regressions.txt").read_text().splitlines()
+                   if s and not s.startswith("#"))
+        for cap in (None, 0, 150):
+            with self.subTest(cap=cap):
+                self.assertEqual(self.worker_result(pin, ["timeout"], cap=cap), (1, []))
+                self.assertEqual(self.worker_result(pin, ["caught"], cap=cap), (0, []))
+        self.assertEqual(self.worker_result("crates/a/src/lib.rs:1:1: delete ! in f", ["timeout"]), (0, []))
+
+    def test_explicit_survivors_require_positive_identification_and_catches(self):
+        old = "crates/a/src/lib.rs:1:1: delete ! in f"
+        current = old.replace(":1:1:", ":2:4:")
+        # Callers map source proofs first. A stale location cannot silently select a sibling.
+        self.assertNotEqual(self.worker_result(current, [], explicit=old)[0], 0)
+        for outcome in ("timeout", "unviable", "absent"):
+            self.assertEqual(self.worker_result(current, [outcome], explicit=current), (1, []))
+        self.assertEqual(self.worker_result(current, ["missed", "missed"], explicit=current), (1, [current]))
+        self.assertEqual(self.worker_result(current, ["caught"], explicit=current), (0, []))
+        for targets in ("", old + "oo", old + "\n" + current):
+            with self.subTest(targets=targets):
+                code, _ = self.worker_result(current, ["caught"], explicit=targets)
+                self.assertNotEqual(code, 0)
+
+    def test_exact_shard_preserves_unrelated_catches_when_a_function_was_renamed(self):
+        current = "crates/a/src/lib.rs:1:1: delete ! in f"
+        stale = "crates/a/src/lib.rs:9:1: delete ! in g"
+        listing = [current, stale.replace("in g", "in renamed")]
+        with tempfile.TemporaryDirectory() as workspace:
+            for targets, outcomes, caught in [(stale, [], []), (stale + "\n" + current, ["caught"], [current])]:
+                with self.subTest(targets=targets):
+                    result = self.worker_result(current, outcomes, explicit=targets, full=listing,
+                                                workspace=workspace, extra=["--exact-sites"])
+                    self.assertEqual(result, (1, []))
+                    summary = json.loads((Path(workspace) / "target/mutants-in-diff/explicit/summary.json").read_text())
+                    self.assertEqual(summary["verified"], caught)
+                    self.assertEqual(summary["unconfirmed"], [stale])
 
     def test_write_examine_config_valid_toml(self):
         import tomllib

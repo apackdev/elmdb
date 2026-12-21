@@ -1520,10 +1520,12 @@ fn resolve_ext_id_returns_exact_id_and_none_when_missing() {
 fn with_read_pinned_caches_verified_seq_for_nonzero_txnid() {
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
+    type BeforeRead = Box<dyn FnOnce() + Send>;
+
     /// `KvStore` wrapper over `SimKvStore` counting `get()` calls on a watched `SubDbHandle` (`dbs.meta`).
-    #[derive(Clone)]
     struct MetaSpyStore {
         inner: SimKvStore,
+        before_read: elmdb_storage::locks::sync::Mutex<Option<BeforeRead>>,
         meta_gets: Arc<AtomicUsize>,
         watched_db: Arc<std::sync::Mutex<Option<SubDbHandle>>>,
     }
@@ -1582,6 +1584,10 @@ fn with_read_pinned_caches_verified_seq_for_nonzero_txnid() {
         type RwTxn = <SimKvStore as KvStore>::RwTxn;
 
         fn begin_read(&self) -> std::result::Result<Self::RoTxn<'_>, StorageError> {
+            let before_read = self.before_read.lock().unwrap().take();
+            if let Some(publish) = before_read {
+                publish();
+            }
             let watched_db = *self.watched_db.lock().unwrap();
             Ok(SpyRoTxn { inner: self.inner.begin_read()?, meta_gets: Arc::clone(&self.meta_gets), watched_db })
         }
@@ -1623,6 +1629,7 @@ fn with_read_pinned_caches_verified_seq_for_nonzero_txnid() {
     let watched_db = Arc::new(std::sync::Mutex::new(None));
     let store = MetaSpyStore {
         inner: SimKvStore::new(SimKvConfig::default()),
+        before_read: Default::default(),
         meta_gets: Arc::clone(&meta_gets),
         watched_db: Arc::clone(&watched_db),
     };
@@ -1647,6 +1654,26 @@ fn with_read_pinned_caches_verified_seq_for_nonzero_txnid() {
         2,
         "second read at same txnid must hit verified_seq cache with 0 additional meta gets"
     );
+
+    // Publish the newer catalog between reading the cached schema and opening the snapshot.
+    // An equal-epoch reload must preserve the winner's Arc and its verification cache.
+    let sibling = Engine::open(eng.store.inner.clone(), SimClock::new(1_001)).unwrap();
+    let newer = sibling.rename_type("Doc", "Note", false).unwrap();
+    let eng = Arc::new(eng);
+    let reader = Arc::downgrade(&eng);
+    let winner = Arc::clone(&newer);
+    *eng.store.before_read.lock().unwrap() = Some(Box::new(move || {
+        let reader = reader.upgrade().unwrap();
+        reader.publish_schema_monotonic(winner);
+        reader.with_read_pinned(|_, _| Ok(())).unwrap();
+
+        // Count only the retry, after the stale reader has finished reloading the catalog.
+        let gets = Arc::clone(&reader.store.meta_gets);
+        *reader.store.before_read.lock().unwrap() = Some(Box::new(move || gets.store(0, AtomicOrdering::Relaxed)));
+    }));
+    let (_ro, pinned) = eng.begin_read_pinned().unwrap();
+    assert!(Arc::ptr_eq(&pinned, &newer));
+    assert_eq!(meta_gets.load(AtomicOrdering::Relaxed), 0, "retry must reuse the winner's verified sequence");
 }
 
 #[test]
@@ -1682,6 +1709,7 @@ fn engine_counters_and_relation_readers() {
         },
     ])
     .unwrap();
+    assert_eq!(eng.rename_relation("MISSING", "NEW").unwrap_err().code, ErrorCode::UnknownRelation);
     let out = eng.relations_out("a", Some("LINKS")).unwrap();
     assert_eq!(out.len(), 1);
     let inc = eng.relations_in("b", Some("LINKS")).unwrap();
@@ -4382,6 +4410,92 @@ fn aborting_parent_restores_active_hook_round_and_queued_changes() {
 }
 
 #[test]
+fn relation_tightening_checks_the_edges_that_survive_a_destroy() {
+    let eng = Engine::open(SimKvStore::default(), SimClock::new(1)).unwrap();
+    let mut raw = RawSchema::default();
+    raw.types.insert("Node".into(), RawType::default());
+    raw.relations.insert("LINK".into(), crate::RawRelation { weighted: true, ..Default::default() });
+    eng.set_schema(&raw).unwrap();
+
+    let node = |id: &str| WireOp::Create { type_name: "Node".into(), external_id: Some(id.into()), fields: vec![] };
+    let link = |src: &str, dst: &str, weight: f64| WireOp::Link {
+        source: EntityTarget::ExternalId(src.into()),
+        rel_kind: "LINK".into(),
+        target: EntityTarget::ExternalId(dst.into()),
+        weight: Some(weight.to_bits()),
+        info: None,
+    };
+    eng.execute_batch(&[
+        node("a"),
+        node("b"),
+        node("c"),
+        link("a", "b", 2.0),
+        link("b", "c", 1.0),
+        link("c", "b", 1.0),
+    ])
+    .unwrap();
+
+    raw.relations.get_mut("LINK").unwrap().weighted = false;
+    assert_eq!(eng.set_schema(&raw).unwrap_err().code, ErrorCode::ValidationFailed);
+
+    // The adjacency scan for a must stop before b's outgoing edge, leaving the two-node cycle intact.
+    eng.execute_batch(&[WireOp::Destroy { target: EntityTarget::ExternalId("a".into()) }]).unwrap();
+    assert_eq!(eng.relations_out("b", Some("LINK")).unwrap().len(), 1);
+    eng.set_schema(&raw).unwrap();
+    raw.relations.get_mut("LINK").unwrap().acyclic = true;
+    assert_eq!(eng.set_schema(&raw).unwrap_err().code, ErrorCode::CycleDetected);
+    eng.execute_batch(&[WireOp::Unlink {
+        source: EntityTarget::ExternalId("c".into()),
+        rel_kind: Some("LINK".into()),
+        target: Some(EntityTarget::ExternalId("b".into())),
+    }])
+    .unwrap();
+    eng.set_schema(&raw).unwrap();
+}
+
+#[test]
+fn restored_list_refs_enforce_target_type_and_later_policy_changes() {
+    let eng = Engine::open(SimKvStore::default(), SimClock::new(1)).unwrap();
+    let schema = |on_delete| {
+        let mut raw = RawSchema::default();
+        raw.types.insert("Other".into(), RawType::default());
+        raw.types.entry("Node".into()).or_default().fields.insert(
+            "peers".into(),
+            RawField {
+                kind: RawFieldKind::List { of: Box::new(RawFieldKind::Ref { to: vec!["Node".into()], on_delete }) },
+                optional: true,
+                nullable: false,
+            },
+        );
+        raw
+    };
+    let (compiled, _) = eng.set_schema(&schema(OnDeletePolicy::AllowDangling)).unwrap();
+    let peers = compiled.type_by_name("Node").unwrap().field_by_name("peers").unwrap().id;
+    let entity = |key, id: &str, ty: &str| LoadedEntitySpec {
+        key: EntityKey(key),
+        id: id.into(),
+        type_name: ty.into(),
+        fields: vec![],
+        extra: BTreeMap::new(),
+        trashed: false,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+        trashed_at_ms: 0,
+    };
+    let mut entities = [entity(1, "source", "Node"), entity(2, "target", "Other")];
+    entities[0].fields.push(("peers".into(), CanonicalValue::Array(vec![CanonicalValue::String("target".into())])));
+    assert_eq!(eng.restore_loaded_entities(&entities, 2).unwrap_err().code, ErrorCode::ValidationFailed);
+    entities[1].type_name = "Node".into();
+    eng.restore_loaded_entities(&entities, 2).unwrap();
+
+    // Destroy uses the reverse reference index populated by restore to mark the list element dangling.
+    eng.execute_batch(&[WireOp::Destroy { target: EntityTarget::ExternalId("target".into()) }]).unwrap();
+    let row = eng.with_read_pinned(|txn, _| read_packed_row(txn, &eng.dbs(), EntityKey(1))).unwrap().unwrap();
+    assert_eq!(row.fields[&peers], CanonicalValue::Array(vec![CanonicalValue::DanglingRef("target".into())]));
+    assert_eq!(eng.set_schema(&schema(OnDeletePolicy::Restrict)).unwrap_err().code, ErrorCode::ValidationFailed);
+}
+
+#[test]
 fn incoming_references_stop_at_the_next_target_and_keep_each_field() {
     let store = SimKvStore::new(SimKvConfig::default());
     let mut txn = store.begin_write().unwrap();
@@ -4397,4 +4511,79 @@ fn incoming_references_stop_at_the_next_target_and_keep_each_field() {
     assert_eq!(refs, [(EntityKey(6), FieldId(1)), (EntityKey(6), FieldId(257))]);
     let err = visit_referrers_with_cursor(&mut cursor, EntityKey(8), |_, _| unreachable!()).unwrap_err();
     assert_eq!(err.code, ErrorCode::Corrupted);
+}
+
+#[test]
+fn detached_refs_reject_partially_resolved_targets() {
+    let types = BTreeMap::from([("Doc".into(), TypeId(1))]);
+    let kind = RawFieldKind::Ref { to: vec!["Doc".into(), "Missing".into()], on_delete: OnDeletePolicy::Restrict };
+    let err = crate::catalog::compile_detached_field_kind(&kind, &types, true, "Doc.peer").unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidSchema);
+}
+
+#[test]
+fn field_mask_union_crosses_the_inline_boundary() {
+    let mut fields = FieldMask::empty();
+    assert!(fields.is_empty());
+    fields.insert(FieldId(1));
+    let mut more = FieldMask::empty();
+    more.insert(FieldId(128));
+    assert!(!more.is_empty());
+    more.insert(FieldId(127));
+    fields.union_with(&more);
+    assert_eq!(fields.iter(), [FieldId(1), FieldId(127), FieldId(128)]);
+}
+
+#[test]
+fn dangling_rewrite_keeps_unrelated_refs_and_rewrites_every_occurrence() {
+    use CanonicalValue::{Array, DanglingRef, EntityRef};
+
+    let mut refs = Array(vec![EntityRef(7), EntityRef(8), Array(vec![EntityRef(7)])]);
+    assert!(rewrite_ref_to_dangling(&mut refs, 7, "gone"));
+    let dangling = DanglingRef("gone".into());
+    assert_eq!(refs, Array(vec![dangling.clone(), EntityRef(8), Array(vec![dangling])]));
+    assert!(!rewrite_ref_to_dangling(&mut refs, 7, "gone"));
+}
+
+#[test]
+fn retiring_one_vector_index_removes_only_its_embeddings() {
+    use crate::{RawIndex, RawIndexKind};
+
+    let eng = Engine::open(SimKvStore::default(), SimClock::new(1)).unwrap();
+    let mut raw = RawSchema::default();
+    let doc = raw.types.entry("Doc".into()).or_default();
+    doc.fields.insert("text".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
+    for name in ["first", "second"] {
+        let kind = RawIndexKind::Vector { fields: vec!["text".into()], dims: 1, quantization: "f32".into() };
+        doc.indexes.insert(name.into(), RawIndex { kind });
+    }
+    let (schema, _) = eng.set_schema(&raw).unwrap();
+    eng.execute_batch(&[WireOp::Create {
+        type_name: "Doc".into(),
+        external_id: Some("d".into()),
+        fields: vec![("text".into(), CanonicalValue::String("hello".into()))],
+    }])
+    .unwrap();
+    let entity = eng.get_row("d").unwrap().unwrap().key;
+    let key = |name: &str| {
+        let id = schema.indexes.iter().find(|idx| idx.name == name).unwrap().id;
+        let mut key = [0; 16];
+        key[..4].copy_from_slice(&id.0.to_be_bytes());
+        key[4..12].copy_from_slice(&entity.to_be_bytes());
+        key
+    };
+    let payload = [&1u64.to_le_bytes()[..], &1u32.to_le_bytes(), &1f32.to_le_bytes()].concat();
+    eng.run_maintenance_write(|txn, _, dbs| {
+        txn.put(dbs.embeddings, &key("first"), &payload)?;
+        txn.put(dbs.embeddings, &key("second"), &payload)?;
+        Ok(())
+    })
+    .unwrap();
+
+    raw.types.get_mut("Doc").unwrap().indexes.remove("first");
+    eng.set_schema(&raw).unwrap();
+    let (ro, _) = eng.begin_read_pinned().unwrap();
+    let db = eng.dbs().embeddings;
+    assert!(ro.get(db, &key("first")).unwrap().is_none());
+    assert_eq!(ro.get(db, &key("second")).unwrap().as_deref(), Some(payload.as_slice()));
 }

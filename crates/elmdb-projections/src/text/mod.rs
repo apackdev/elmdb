@@ -146,11 +146,8 @@ pub fn map_utf8_spans_to_utf16(text: &str, byte_spans: &[(usize, usize)]) -> Vec
         }
         cur_utf16 += ch.len_utf16();
     }
-    while off_idx < offsets.len() {
-        mapped.insert(offsets[off_idx], cur_utf16);
-        off_idx += 1;
-    }
 
+    // Offsets after the last character start use the final UTF-16 length, including clamped endpoints.
     byte_spans
         .iter()
         .map(|&(s, e)| {

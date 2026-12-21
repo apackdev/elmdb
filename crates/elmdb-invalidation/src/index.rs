@@ -1928,6 +1928,19 @@ mod ring_budget_tests {
     }
 
     #[test]
+    fn touched_owners_survive_growth_until_reset() {
+        let mut touched = BitSet::default();
+        assert!(touched.set(63));
+        assert!(!touched.get(64));
+        assert!(touched.set(64));
+        assert!(touched.get(63));
+        assert!(!touched.set(64));
+        touched.reset(65);
+        assert!(!touched.get(63));
+        assert!(!touched.get(64));
+    }
+
+    #[test]
     fn interval_tree_dedup_stab_key_stab_tag_and_compaction_match_brute_force() {
         let mut arena = SlotRangeArena::default();
         // Insert 40 identical spillover intervals `[0x04, 0x05)` + 80 distinct bounded & unbounded intervals.
@@ -3076,6 +3089,19 @@ mod ring_budget_tests {
                 }),
             }],
         };
+        let mut all = ReadSet::new();
+        all.record_all_entities();
+        let mut live = InvalidationIndex::new(1, schema.epoch);
+        assert!(!live.register_after_read(WatchId(1), 1, schema.epoch, &all, &schema).0);
+        assert_eq!(live.notify_commit(&schema, &rank_commit), [WatchId(1)]);
+        for (entity, expected) in [(EntityKey(1), true), (EntityKey(2), false)] {
+            let mut outgoing = ReadSet::new();
+            // Repeating a read must not broaden its direction to include incoming edges.
+            for _ in 0..2 {
+                outgoing.record_edge_adj(entity, &[link_rk], EdgeDir::Out);
+            }
+            assert_eq!(replay_matches(rank_commit.clone(), &outgoing), expected);
+        }
         assert!(replay_matches(rank_commit.clone(), &range_rs(id_rank, &[0x00], &[0xFF])));
         assert!(!replay_matches(rank_commit, &range_rs(id_other, &[0x00], &[0xFF])));
 
@@ -3099,6 +3125,14 @@ mod ring_budget_tests {
             }],
             edge_deltas: Vec::new(),
         };
+        // A new vertex changes rank even without an edge delta.
+        let mut ranks = InvalidationIndex::new(1, schema.epoch);
+        let rank_read = range_rs(id_rank, &[0x00], &[0xFF]);
+        assert!(!ranks.register_after_read(WatchId(1), 1, schema.epoch, &rank_read, &schema).0);
+        let mut created = val_commit.clone();
+        created.entity_deltas[0].liveness_changed = true;
+        assert_eq!(ranks.notify_commit(&schema, &created), [WatchId(1)]);
+
         let h_open = hash_canonical_value(&CanonicalValue::String("open".into()));
         let mut eq_rs = ReadSet::new();
         eq_rs.record_indexed_eq(id_val, h_open);
@@ -3116,7 +3150,8 @@ mod ring_budget_tests {
             touched_entities: None,
         };
         let mut idx_cp = InvalidationIndex::new(1, schema.epoch);
-        let _ = idx_cp.apply_cross_process_snapshot(&schema, 2, 0, Some(vec![cp]));
+        assert!(!idx_cp.register_after_read(WatchId(4), 1, schema.epoch, &all, &schema).0);
+        assert_eq!(idx_cp.apply_cross_process_snapshot(&schema, 2, 0, Some(vec![cp])), [WatchId(4)]);
         assert!(
             idx_cp.register_after_read(WatchId(1), 1, schema.epoch, &range_rs(id_val, &[0x00], &[0xFF]), &schema).0
         );
@@ -3255,5 +3290,11 @@ mod ring_budget_tests {
             vec![WatchId(1)],
             "LINK-specific rank index must be invalidated when LINK changes, and OTHER must not"
         );
+        let mut all = ReadSet::new();
+        all.record_all_entities();
+        assert!(idx.register_after_read(WatchId(3), 1, schema.epoch, &all, &schema).0);
+        let mut unrelated = ReadSet::new();
+        unrelated.record_edge_adj(EntityKey(1), &[schema.relation_by_name("OTHER").unwrap().id], EdgeDir::Out);
+        assert!(!idx.register_after_read(WatchId(4), 1, schema.epoch, &unrelated, &schema).0);
     }
 }

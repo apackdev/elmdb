@@ -746,10 +746,6 @@ pub fn weak_components_cancellable(graph: &CsrGraph, cancel: Option<&AtomicBool>
 
     let mut labels = vec![0u32; n];
     for (i, slot) in labels.iter_mut().enumerate() {
-        // mutant-skip: replace & with \^ in weak_components_cancellable
-        // mutant-skip: replace & with \| in weak_components_cancellable
-        // mutant-skip: replace == with != in weak_components_cancellable
-        // Periodic cancellation-poll cadence (`every 1024 nodes`); loop 1 already checks `cancel` at `u == 0`.
         if i & 0x3FF == 0 {
             check_cancel(cancel)?;
         }

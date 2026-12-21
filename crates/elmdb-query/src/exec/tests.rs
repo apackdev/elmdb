@@ -1101,7 +1101,8 @@ fn order_plan_aux_spillover_fallback_topk_cache_split_and_nested_order() {
     let fa = td.field_by_name("a").unwrap().id;
     let fb = td.field_by_name("b").unwrap().id;
     let fu = td.field_by_name("unindexed").unwrap().id;
-    let k1 = elmdb_engine::lookup_ext_id_in_txn(&ro, &eng.dbs(), "i1").unwrap().unwrap();
+    let [k1, k2, k3] =
+        ["i1", "i2", "i3"].map(|id| elmdb_engine::lookup_ext_id_in_txn(&ro, &eng.dbs(), id).unwrap().unwrap());
     drop(ro);
 
     let qe = QueryEngine::default();
@@ -1281,8 +1282,11 @@ fn order_plan_aux_spillover_fallback_topk_cache_split_and_nested_order() {
 
     // Continue from a bounded heap page with an unbounded sort. The newest item scores highest.
     let page = qe.execute(&eng, &score_asc_plan, ExecBudgets::default()).unwrap();
-    let tail = score_page(page.next_cursor, None);
-    assert_eq!(qe.execute(&eng, &tail, ExecBudgets::default()).unwrap().result, QueryResult::Ids(vec![k1]));
+    assert_eq!(page.result, QueryResult::Ids(vec![k2, k3]));
+    assert!(matches!(page.next_cursor, Some(Cursor::Score { key, .. }) if key == k3));
+    let tail = qe.execute(&eng, &score_page(page.next_cursor, None), ExecBudgets::default()).unwrap();
+    assert_eq!(tail.result, QueryResult::Ids(vec![k1]));
+    assert!(tail.next_cursor.is_none());
 }
 
 #[test]

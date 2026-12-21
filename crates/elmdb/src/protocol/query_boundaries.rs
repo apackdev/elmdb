@@ -310,15 +310,71 @@ fn ordered_literal_tokens_bind_missing_link_targets_across_snapshots() {
 }
 
 #[test]
-fn ordered_literal_tokens_bind_native_references_and_each_slice_prefix() {
+fn ordered_nonliteral_sources_bind_filter_names_across_snapshots() {
+    for source in [
+        json!({"kind":"type","typeName":"Doc"}),
+        json!({"kind":"types","typeNames":["Doc","Other"]}),
+        json!({"kind":"allEntities"}),
+    ] {
+        with_db(|db| {
+            let filter = |target: &str| {
+                json!({"kind":"filter","expr":{
+                    "op":"not","filter":{"op":"hasLink","dir":"out","targetId":target}
+                }})
+            };
+            let mut order = json!({"kind":"orderSlice","by":"externalId","dir":"asc","limit":1});
+            let (ids, token) = run_ids(db, source.clone(), json!([filter("future"), order])).unwrap();
+            assert_eq!(ids, ["a"]);
+            let token = token.unwrap();
+            assert!(token.starts_with("ec2:"));
+            order["afterCursor"] = json!(token);
+            assert_eq!(
+                run_ids(db, source.clone(), json!([filter("different"), order])).unwrap_err().code,
+                ErrorCode::InvalidArgument
+            );
+            let other_source = json!({"kind":"type","typeName":"Other"});
+            assert_eq!(
+                run_ids(db, other_source, json!([filter("future"), order])).unwrap_err().code,
+                ErrorCode::InvalidArgument
+            );
+
+            // Old typed cursors still resume against an unchanged physical input.
+            let schema = db.schema().unwrap();
+            let spec = serde_json::from_value(json!({"source":source, "steps":[filter("future")]})).unwrap();
+            let plan = super::compile_query_spec(&schema, &spec, |_| Ok(None)).unwrap();
+            let super::LogicalNode::Terminal { input, .. } = plan.root else { panic!() };
+            let hash =
+                super::plan_cursor_fingerprint(&schema, &input, &super::OrderSpec::ExternalId(super::OrderDir::Asc));
+            let boundary = super::Cursor::Field {
+                key: db.get_row("a").unwrap().unwrap().key,
+                value: CanonicalValue::String("a".into()),
+            };
+            order["afterCursor"] = json!(super::encode_opaque_cursor(&hash, &boundary));
+            assert_eq!(run_ids(db, source.clone(), json!([filter("future"), order])).unwrap().0, ["b"]);
+
+            db.execute_batch(&[WireOp::Create {
+                type_name: "Other".into(),
+                external_id: Some("future".into()),
+                fields: vec![("body".into(), CanonicalValue::String("later".into()))],
+            }])
+            .unwrap();
+            order["afterCursor"] = json!(token);
+            order["limit"] = json!(2);
+            assert_eq!(run_ids(db, source, json!([filter("future"), order])).unwrap().0, ["b", "c"]);
+        });
+    }
+}
+
+#[test]
+fn ordered_tokens_bind_native_references_and_each_slice_prefix() {
     let raw: Schema = serde_json::from_value(json!({"types":{
         "Doc":{"fields":{"link":{"type":"ref","to":["Doc"]}}}
     },"relations":{}}))
     .unwrap();
     let (schema, _) = super::CompiledSchema::compile(&super::RawSchema::from(&raw), None).unwrap();
-    let compile = |name: &str, key, inner_limit, after: Option<&str>| {
+    let compile = |source: &Value, name: &str, key, inner_limit, after: Option<&str>| {
         let spec = serde_json::from_value(json!({
-            "source":{"kind":"ids","ids":["a","b"]},
+            "source":source,
             "steps":[{"kind":"filter","expr":{"op":"ne","field":"link","value":null}},
                      {"kind":"orderSlice","by":"entityKey","dir":"asc","limit":inner_limit},
                      {"kind":"orderSlice","by":"entityKey","dir":"desc","afterCursor":after}]
@@ -333,12 +389,14 @@ fn ordered_literal_tokens_bind_native_references_and_each_slice_prefix() {
             })
         })
     };
-    let first = compile("future", None, 2, None).unwrap();
-    let boundary = super::Cursor::EntityKey(super::EntityKey(2));
-    let token = super::encode_plan_next_cursor(&schema, &first.root, Some(&boundary)).unwrap();
-    compile("future", Some(super::EntityKey(3)), 2, Some(&token)).unwrap();
-    for (name, limit) in [("different", 2), ("future", 1)] {
-        assert_eq!(compile(name, None, limit, Some(&token)).unwrap_err().code, ErrorCode::InvalidArgument);
+    for source in [json!({"kind":"ids","ids":["a","b"]}), json!({"kind":"type","typeName":"Doc"})] {
+        let first = compile(&source, "future", None, 2, None).unwrap();
+        let boundary = super::Cursor::EntityKey(super::EntityKey(2));
+        let token = super::encode_plan_next_cursor(&schema, &first, Some(&boundary)).unwrap();
+        compile(&source, "future", Some(super::EntityKey(3)), 2, Some(&token)).unwrap();
+        for (name, limit) in [("different", 2), ("future", 1)] {
+            assert_eq!(compile(&source, name, None, limit, Some(&token)).unwrap_err().code, ErrorCode::InvalidArgument);
+        }
     }
 }
 

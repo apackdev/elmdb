@@ -268,10 +268,9 @@ impl HardwoodKvStore {
     }
 
     fn ensure_not_in_actor_read(&self) -> Result<(), HardwoodError> {
-        if self.is_in_actor_read() {
+        if try_with_actor_reads(|map| map.try_borrow().map_or(true, |m| !m.is_empty())).unwrap_or(false) {
             return Err(HardwoodError::InvalidArgument(
-                "cannot issue actor command on a thread holding an active read snapshot on the same database"
-                    .to_owned(),
+                "cannot issue actor command on a thread holding an active actor read snapshot".to_owned(),
             ));
         }
         if self.is_in_actor_write() {
@@ -355,15 +354,20 @@ impl HardwoodKvStore {
 
     pub fn committed(&self) -> Result<Seq, HardwoodError> {
         self.ensure_not_in_actor_read()?;
-        self.ensure_not_in_actor_write()?;
+        if self.actor.read_only {
+            // A valid ReadOnly snapshot can lag indefinitely. Sample a fresh head
+            // at a delivery barrier and expire cached readers through epoch_gen.
+            return self
+                .actor
+                .cmd_queue
+                .call(|reply| ActorCmd::RefreshReadOnly { reply })
+                .map_err(|_| HardwoodError::Closed)?;
+        }
         if thread_reader::try_current_thread_id() == Some(self.actor.owner_thread)
-            && let Ok(mut guard) = self.acquire_owner_reader_hw()
+            && let Ok(guard) = self.acquire_owner_reader_hw()
+            && let ThreadReaderHandle::ReadWrite(db) = &guard.reader.as_ref().expect("reader present").handle
         {
-            self.refresh_owner_readonly_if_expired(&mut guard)?;
-            return match &guard.reader.as_ref().expect("reader present").handle {
-                ThreadReaderHandle::ReadWrite(db) => Ok(db.committed()),
-                ThreadReaderHandle::ReadOnly(ro) => Ok(ro.seq()),
-            };
+            return Ok(db.committed());
         }
         let (tx, rx) = oneshot();
         self.actor.cmd_queue.send(ActorCmd::Committed { reply: tx }).map_err(|_| HardwoodError::Closed)?;
@@ -697,6 +701,13 @@ impl HardwoodKvStore {
                 }
                 entry.depth += 1;
                 return Ok(Some((Arc::clone(&entry.ro_queue), entry.txnid)));
+            }
+            // Both actors could be inside run_ro_loop, waiting for these very
+            // callers to finish. Never synchronously acquire a second actor.
+            if !map.is_empty() {
+                return Err(StorageError::InvalidArgument(
+                    "cannot nest reads on different database actors on a worker thread".to_owned(),
+                ));
             }
             Ok(None)
         })

@@ -28,6 +28,7 @@ rustc-hash.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["unbounded_depth"] }
 sha2.workspace = true
+tempfile.workspace = true
 schemars = { workspace = true, optional = true }
 ts-rs = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
@@ -58,7 +59,6 @@ elmdb-sim.workspace = true
 proptest.workspace = true
 proptest-state-machine.workspace = true
 sha2.workspace = true
-tempfile.workspace = true
 tracing.workspace = true
 
 # Instruction counts run under Valgrind, which runs on Linux (`benches/instructions.rs`)

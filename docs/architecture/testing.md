@@ -1,82 +1,77 @@
 # Testing
 
-What proves elmdb v2 correct today, and where each proof lives.
+elmdb v3 runs on Hardwood. The suites below cover application behavior, storage integration,
+concurrent operations and recovery. See [filesystem support](filesystems.md) for the deployment
+assumptions behind these checks.
 
-`cargo nextest run --workspace` runs the Rust suites, each test in its own process (`cargo test --workspace --doc` runs
-doc tests); `npm test` runs the N-API binding's suite (`crates/elmdb-node/test/`), then `@elmdb/ears`'s vitest suites
-(`packages/ears/tests/`). A test that hangs is killed at its deadline in `.config/nextest.toml`.
+CI runs `cargo nextest run --workspace --profile ci` with process isolation and deadlines from
+`.config/nextest.toml`. It runs documentation tests with `cargo test --workspace --doc`. The root
+`npm test` script runs the N-API and Ears suites in order. CI builds the packages and runs those
+suites in separate jobs.
 
 ## Workspace architecture & static gates
 
-Every pure-Rust crate (`elmdb`, `elmdb-hardwood`, `elmdb-storage`, `elmdb-sim`, `elmdb-wire`, `elmdb-engine`, `elmdb-projections`,
-`elmdb-vec`, `elmdb-query`, `elmdb-invalidation`, `elmdb-cli`) enforces `#![forbid(unsafe_code)]`; OS-level platform FFI is
-isolated inside `crates/elmdb-os`, and N-API glue inside `crates/elmdb-node`.
+The Rust libraries from `elmdb-wire` through `elmdb`, including `elmdb-hardwood`, and the CLI forbid
+unsafe code. The workspace isolates platform FFI in `crates/elmdb-os` and N-API glue in
+`crates/elmdb-node`. The [CI workflow](../../.github/workflows/ci.yml) defines the following checks.
 
-Repository-wide static checks run in `ci.yml`'s `repo` job and `cargo xtask pre-push`:
-
-- **`cargo xtask check-sync`**: verifies every production lock, condition variable, atomic, and thread-local in the
-  engine crates goes through `elmdb-storage::locks` (except the explicit per-file primitive allowlist justified in
-  `xtask/src/sync.rs`'s `UNMODELLED`; adding any unlisted primitive or leaving a stale entry fails the gate).
-- **`cargo xtask check-commits`**: verifies non-test Rust code under `crates/` never reintroduces raw `commit_raw()` or
-  `mdb_txn_commit` paths (all v3 writes commit exclusively through `KvWrite::commit` backed by `elmdb-hardwood`),
-  stripping comments, strings, and individual `#[cfg(test)]` items rather than naively truncating files.
-- **`cargo xtask check-napi-vecs`**: verifies `#[napi]` functions in `crates/elmdb-node/src/` never accept bare
-  `Vec<T>` parameters (forcing bounded `Unknown<'_>` extraction via `extract_bounded_array`).
-- **`cargo xtask check-model-parity`**: verifies `.github/workflows/ci.yml`, `.github/workflows/models.yml`,
-  `.github/workflows/model-mutants.yml`, and `scripts/mutants-models.py` declare the exact same Shuttle concurrency
-  model set.
-- **`cargo xtask check-docs`**: verifies live v2 documentation files (`CLAUDE.md`, `docs/architecture/{v2-design,testing,filesystems,ears}.md`, `docs/evidence/scale-baseline-v2.md`) cite only existing repository paths and valid `cargo xtask` subcommands.
-- **`cargo xtask check-fuzz-compile`**: verifies every fuzz target under `fuzz/` compiles cleanly with `--locked`.
-- **`cargo xtask check-mutant-exclusions`**: verifies `.cargo/mutants.toml` and inline `// mutant-skip:` comments match live mutants cleanly with zero stale or overly broad patterns.
-- **`cargo xtask check-no-lmdb`**: verifies no LMDB crates appear anywhere in the workspace dependency tree.
-- **`cargo xtask check-exact`**: verifies exact-pinned tokenizer/collator/graph dependency versions match `Cargo.lock`.
-- **`cargo xtask check-diagnostics-off`**: verifies default workspace builds do not pull `tracing` into `elmdb`.
-- **`cargo xtask check-failpoints-off`**: verifies default workspace and `elmdb-node` builds never enable the opt-in
-  `failpoints` feature via Cargo feature unification.
-- **`cargo xtask check-leiden-serial`**: verifies `leiden-rs` stays single-threaded and deterministic.
-- **`cargo xtask check-workspace-deps`**: verifies every `[workspace.dependencies]` entry is referenced by at least one
-  workspace member.
-- **`cargo xtask check-generated`, `check-versions`, `check-notices`**: verify TypeScript/JSON-Schema generated protocol
-  artifacts, npm/Cargo version parity across `@elmdb/*` packages, and third-party license notices (`cargo-about`).
-- **`cargo deny check bans sources`** (and `advisories` when `Cargo.toml`/`Cargo.lock`/`deny.toml` changes): verifies
-  crates.io-only sources and RustSec advisories across all seven shipping targets (`deny.toml`).
+| Gate in the `repo` job | What it checks |
+|---|---|
+| `cargo xtask check-layers` and `check-workspace-deps` | Allowed dependency directions and use of workspace dependencies |
+| `cargo xtask check-sync` | Synchronization in modeled code goes through `elmdb-storage::locks`. Exceptions need a reason in `xtask/src/sync.rs`, and stale exceptions fail the check. |
+| `cargo xtask check-commits` | Production code under `crates/` cannot reintroduce the legacy raw commit entry points. |
+| `cargo xtask check-napi-vecs` | Binding functions use bounded array extraction in place of bare `Vec<T>` parameters. |
+| `cargo xtask check-model-parity` | CI, deep runs and mutation testing agree on the Shuttle model list. |
+| `cargo xtask check-docs` | Repository paths, relative links and xtask names in the documents selected by `xtask/src/docs.rs` resolve. |
+| `cargo xtask check-fuzz-compile` and `check-mutant-exclusions` | Fuzz targets compile with the lockfile, and mutation exclusions match the current source. |
+| `cargo xtask check-no-lmdb` | The workspace dependency tree stays free of LMDB. |
+| `cargo xtask check-exact` and `check-leiden-serial` | Index-sensitive dependencies are pinned and Leiden runs serially. |
+| `cargo xtask check-diagnostics-off`, `check-failpoints-off` and `check-op-counts-off` | Default builds keep optional diagnostics, fault injection and operation counting disabled. |
+| `cargo xtask check-generated`, `check-versions` and `check-notices` | Generated protocol artifacts, npm/Cargo versions and third-party notices agree with the source. |
+| `cargo deny check bans sources` | Sources follow `deny.toml`, which allows crates.io and the Hardwood repository pinned in `Cargo.toml`. Dependency changes also run the advisory check. |
 
 ## Deterministic simulation (DST) & end-to-end suites
 
-The core engine, storage durability, projections, vector/rank indexes, query planner, and live-query invalidation are
-generic over `KvStore`, `Vfs`, and `Clock` (`crates/elmdb-storage`), so the exact same production code runs against both
-real Hardwood (`crates/elmdb-hardwood`) and the deterministic pure-Rust simulator (`crates/elmdb-sim`):
+The production backend and `SimKvStore` implement the same transaction traits in `crates/elmdb-storage`.
+The simulator exercises engine logic against deterministic inputs and clocks. Real file operations,
+journal recovery and interactions among processes need separate tests against Hardwood.
 
-- `crates/elmdb-hardwood/tests/durability_worker.rs`: coalescing `DurabilityWorker` verification, epoch-scoped
-  watermarks, old-epoch `Lost` vs current-epoch `Durable` settlement, and lazy worker start/shutdown.
-- `crates/elmdb-hardwood/src/kv_store/tests.rs`: real `HardwoodStore` MVCC snapshot isolation, savepoints, integer keys,
-  durable wait/recovery invariants, and cross-thread concurrency.
-- `crates/elmdb-engine/tests/oracle_dst.rs`: randomized CRUD, links, nested savepoints, `beforeCommit` hooks, schema
-  evolution, O(1) renames, archive/purge, and `check()` against a reference oracle on `SimKvStore`.
-- `crates/elmdb/tests/oracle_state_machine.rs`: shrinking `proptest-state-machine` oracle running on real `Database`
-  (`LmdbStore` + `OsVfs`) verifying exact state, exact refusal `ErrorCode`s, nested savepoints, host `beforeCommit`
-  cascades, O(1) `rename_field`, archive + `purge_archived`, `dump`/`load` round-trips, `check(None)`, and all five
-  deterministic indexes (`Value`, `Unique`, `Order`, `Text`, `Trigram`) with a step-coverage guard; plus an
-  approximate-index oracle proving `Vector` (HNSW SQ8), `Rank` (PageRank), `GraphPpr`, and `GraphLeiden` satisfy
-  `derived == rebuild(primary)` within strict tolerances and HNSW recall@5 `>= 0.85`.
-- `crates/elmdb/tests/multiprocess_stress.rs`: real child-process stress tests exercising Grouped cross-process
-  pin-txnid races, concurrent `MAP_RESIZED` adoption across multiple reader and writer processes (`256 KiB -> 4+ MiB`),
-  same-process `DatabaseLocked` collision vs. cross-process isolation, hard-killed child lock/reader-slot recovery, and
-  cross-process `LiveQueryHub` watch catch-up across creates, patches, destroys, and schema bumps.
-- `crates/elmdb/tests/failpoints.rs` (`--features elmdb/failpoints`): zero-cost thread-scoped and path-scoped failpoint
-  hooks (`crates/elmdb-storage/src/failpoints.rs`, compiled out in default/release builds) testing real OS/LMDB/durability
-  seams (`mdb_txn_commit`, `mdb_env_sync`, `mdb_env_set_mapsize`, sidecar write/fsync/rename, `fs_publish`,
-  `close_inner`, and `SKIP_GROUPED_DURABLE_PIN`).
-- `crates/elmdb-projections/tests/projections_dst.rs`: Value, Unique, Order (ICU collator), Text (BM25F + highlights),
-  and Trigram projections, deferred watermarks, rebuilds, and corruption detection.
-- `crates/elmdb-vec/tests/vector_and_rank_dst.rs`: SQ8 HNSW vector index and incremental PageRank (`Rank`) rebuilds,
-  drains, and invariants.
-- `crates/elmdb-query/tests/query_dst.rs`: planner/executor equivalence across scans, filters, joins, sorting,
-  aggregations, graph traversals, Leiden communities, and `ExactSum` float summation.
-- `crates/elmdb-invalidation/tests/invalidation_dst.rs`: zero-false-negative differential invalidation across 10 watch
-  plan shapes, `CommitRing` catch-up, 3-clock fencing, and sans-I/O `WatchScheduler`.
-- `crates/elmdb/tests/v2_e2e.rs` & `crates/elmdb-cli/tests/cli.rs`: real-LMDB `Database` facade, streaming `dump`/`load`,
-  `backup_into`, hooks, watches, and CLI end-to-end suites.
+### Engine and simulator
+
+- [The engine oracle](../../crates/elmdb-engine/tests/oracle_dst.rs) compares CRUD, relations, nested
+  savepoints, hooks, schema changes and integrity checks with a reference model.
+- [Projection tests](../../crates/elmdb-projections/tests/projections_dst.rs) cover Value, Unique, Order,
+  Text and Trigram indexes, deferred builds and rebuilds. [Vector and rank tests](../../crates/elmdb-vec/tests/vector_and_rank_dst.rs)
+  cover HNSW and incremental PageRank.
+- [Query tests](../../crates/elmdb-query/tests/query_dst.rs) exercise planning and execution across filters,
+  ordering, aggregates and graph algorithms. [Invalidation tests](../../crates/elmdb-invalidation/tests/invalidation_dst.rs)
+  compare watch invalidation with recomputation. The full tier also runs deep
+  [optimizer equivalence](../../crates/elmdb-query/tests/optimizer_equivalence.rs) and
+  [watch soundness](../../crates/elmdb-invalidation/tests/watch_soundness_oracle.rs) suites.
+
+### Hardwood and the public database API
+
+- [Storage tests](../../crates/elmdb-hardwood/src/kv_store/tests.rs) exercise snapshot isolation, savepoints,
+  threaded reads and read-only refresh. [Feed and cursor tests](../../crates/elmdb-hardwood/tests/feed_cursors_wake.rs)
+  cover bounded scans, cursor advancement, pruning and cross-process notification.
+- [Durability worker tests](../../crates/elmdb-hardwood/tests/durability_worker.rs) exercise lazy startup,
+  waiter coalescing and shutdown. [Cross-process durability tests](../../crates/elmdb-hardwood/tests/cross_process_durability.rs)
+  distinguish durable and lost commits across recovery epochs.
+- [The database state machine](../../crates/elmdb/tests/oracle_state_machine.rs) compares rows, indexes,
+  refusal codes, savepoints, hooks, schema evolution and dump/load round trips with a shrinking reference
+  model. A separate oracle checks approximate indexes against rebuilds and measures vector recall.
+- [Multi-process stress tests](../../crates/elmdb/tests/multiprocess_stress.rs) run concurrent writes,
+  flushes and reads during file growth. They also cover same-path handle restrictions during a transaction,
+  recovery after terminating a child holding a read or write, and watch catch-up across schema changes.
+- [Publication and lifecycle failpoints](../../crates/elmdb/tests/failpoints.rs) exercise failure before
+  publishing a dump or backup and coordinate close with in-flight work. CI enables `elmdb/failpoints` for
+  these cases. [Publication tests](../../crates/elmdb/src/fs_publish.rs) cover interrupted backup replacement,
+  recovery of missing or empty targets, ambiguous ownership and complete-file dump publication.
+- [Backup fidelity](../../crates/elmdb/tests/backup_fidelity.rs) covers open readers and values hidden by
+  schema changes. [Replacement tests](../../crates/elmdb-hardwood/tests/replace_and_backup.rs) exercise
+  atomic tree replacement and write fencing. [The facade suite](../../crates/elmdb/tests/v2_e2e.rs)
+  retains its historical filename and runs on Hardwood. [CLI tests](../../crates/elmdb-cli/tests/cli.rs)
+  cover inspect, check, rebuild, backup, dump and load.
 
 ## Concurrency models (Loom & Shuttle)
 
@@ -131,25 +126,30 @@ RUSTFLAGS="--cfg shuttle" CARGO_TARGET_DIR=target/shuttle \
 Each uses its own `CARGO_TARGET_DIR` (`target/loom`, `target/shuttle`) so model builds never invalidate the default
 workspace target directory.
 
-## Power loss (LazyFS), read-only mounts & negative controls
+## Power loss, read-only mounts and negative controls
 
-- **`.github/workflows/lossy-filesystem.yml`** mounts LazyFS on Linux and runs `crates/elmdb/tests/power_loss.rs`
-  (compiled with `--features failpoints`), covering:
-  - **`clear-cache`** (`a_filesystem_that_drops_what_was_not_synced_...`): drops unsynced writes and proves recovery to
-    the last `synced.v2` checkpoint (plus an `ELMDB_LOSSY_UNSYNCED=1` negative control that must fail).
-  - **`torn-seq`** (`a_filesystem_that_persists_unsynced_data_without_meta_...`): persists ONLY unsynced `D+3`
-    data-page writes while crashing LazyFS before any unsynced meta-page write lands, proving the Grouped `MDB_RDONLY`
-    durable pin keeps snapshot `D` intact — paired with an `ELMDB_LOSSY_UNPINNED=1` negative control that stays in
-    `DurabilityMode::Grouped` with `db.flush()` and disables ONLY the durable pin via `SKIP_GROUPED_DURABLE_PIN` (must
-    fail at DB open/check/model verification).
-  - **`torn-op`** (`a_filesystem_that_tears_a_write_...`): splits a write to `data.mdb` into 3 parts (`persist=[1,3]`)
-    and crashes LazyFS mid-write.
-- **`scripts/check-read-only-mount.py`** (`crates/elmdb/tests/read_only_mount.rs`, run in `ci.yml`'s `repo` job) mounts
-  a real Linux read-only bind mount (`sudo -n unshare --mount --propagation private`) proving v2 `read_only: true` opens
-  succeed without creating `synced.v2.lock` or `lock.mdb`, block writes with `ErrorCode::ReadOnly`, and fail loudly on a
-  disposable-copy mutation that attempts writable sidecar locking.
-- **`scripts/check-negative-controls.py`** (run in `ci.yml`'s `repo` job) applies disposable-copy mutations (such as
-  skipping `wait_durable` in `crates/elmdb-hardwood/src/durability.rs`) and proves core durability assertions fail.
+[Crash images](../../crates/elmdb/tests/crash_images.rs) exercise reopening Hardwood files with a torn
+journal tail. The [power-loss suite](../../crates/elmdb/tests/power_loss.rs) also has a regular test for
+tail recovery and an unreadable data header. Its ignored filesystem tests run in the
+[Linux LazyFS job](../../.github/workflows/lossy-filesystem.yml), which mounts a pinned FUSE implementation.
+
+| Scenario | Required observation |
+|---|---|
+| Cache drop after `flush()` | The writer aborts with unsynced commits outstanding. After `clear-cache` and dropping kernel caches, the database reopens cleanly with the exact model at the last completed flush. |
+| Cache drop after `wait_durable_async` | The worker first confirms the requested commit is durable. The same recovery check must hold through that barrier. |
+| Negative control with `ELMDB_LOSSY_UNSYNCED=1` | Skipping the flush must cause the recovery assertion to fail. An unrelated build or mount failure cannot satisfy the control. |
+| Torn journal write | LazyFS splits a write to `journal-0000000000000000` into three parts, persists the first and last and crashes. After remount, the integrity check must pass and recovered data must match the last reported sync or the next complete commit. |
+
+The Linux `repo` job also runs two independent controls.
+
+- [Read-only mount verification](../../scripts/check-read-only-mount.py) runs
+  [the bind-mount test](../../crates/elmdb/tests/read_only_mount.rs) in a private mount namespace.
+  Opening with `read_only: true` must leave directory entries unchanged, including the absence of new
+  `own-*` session files. A point read and integrity check must pass, a write must return `READ_ONLY`,
+  and a writable open must fail. A disposable copy that selects a writable backend must fail the
+  read-only open assertion.
+- [Durability verification](../../scripts/check-negative-controls.py) confirms the worker test detects a
+  disposable change that skips the Hardwood durability wait in `crates/elmdb-hardwood/src/durability.rs`.
 
 ## Sanitizers (Miri, ASan, UBSan)
 
@@ -225,9 +225,8 @@ workspace target directory.
   Shuttle model alone (200,000 schedules, re-tested at 2,000,000 schedules if missed). `cargo xtask check-model-parity`
   enforces exact model-list parity across `ci.yml`, `models.yml`, `model-mutants.yml`, and `scripts/mutants-models.py`.
 
-The old LMDB `UnitSlot` and its `wait_while_open` method are gone in v3. Its test-only `is_being_claimed` probe was
-compiled out under both schedulers. For [#327](https://github.com/spankyed/elmdb/issues/327), the relevant v3
-models are `locks::model` for writer exclusion and `lifecycle::model` for the replacement claim and drain.
+For [#327](https://github.com/spankyed/elmdb/issues/327), the v3 models are `locks::model` for writer
+exclusion and `lifecycle::model` for the replacement claim and drain.
 
 ```sh
 # Test diff mutants against a base ref (two-stage by default)
@@ -253,8 +252,10 @@ python3 scripts/mutants-models.py durability
 
 ## Benchmarks, heap bounds & measurement fidelity
 
-Every benchmark verifies its answer against a deterministic oracle before measuring so a broken optimization never
-produces a fast wrong number:
+Use the answer checks alongside the measurements. Each heap threshold applies to the named operation and
+fixture. For example, the `visit_primary` export measurement covers primary iteration. A full portable
+round trip also serializes records, uses temporary files on load and rebuilds indexes.
+See [transfer resource requirements](filesystems.md#portable-dump-and-load).
 
 - **Shared Rust fixtures (`crates/elmdb/tests/support/{mod.rs,reads.rs}`) & refusal guard
   (`crates/elmdb/tests/read_measurements.rs`):** deterministic corpus generators (`ELMDB_BENCH_ROWS`, default `1000`,
@@ -266,26 +267,26 @@ produces a fast wrong number:
   `cargo xtask compare` pairs revisions automatically. Smoke-tested with `-- --test` in `ci.yml`'s `heap` job.
 - **Isolated `dhat` heap-growth gate (`crates/elmdb/tests/maintenance_heap.rs`, `ci.yml` `heap` job):** dedicated
   `--release` executable (`#[global_allocator] dhat::Alloc`) bounding peak heap for streaming `visit_primary` export,
-  selected Value/Text/Vector rebuilds, full rebuild/check (`6k -> 12k`), all graph algorithms (`5k -> 10k`), and
-  open-handle kept heap (`graphKept`, `rankIndexKept`, proving `CommitRing` stays O(1) at arbitrary corpus size).
+  selected Value/Text/Vector rebuilds, full rebuild/check (`6k -> 12k`), selected graph algorithms (`5k -> 10k`), and
+  open-handle kept heap (`graphKept`, `rankIndexKept` at 5,000 and 10,000 rows).
 - **Rust/Node cross-validated read profile (`crates/elmdb/examples/read-allocations.rs`,
   `crates/elmdb-node/bench/reads.mjs`, `scripts/{check-read-profile.py,test-read-profile.py}`):** runs in `ci.yml`'s
   `repo` job (`read-profile-smoke` artifact) and asserts byte-identical canonical answer SHA-256 digests between Rust
   `dhat` allocation counts and Node N-API timing runs. Each independently created store has a different dataset ID.
   The page workloads verify that their unmodified cursors return the next 50 IDs, then normalize only the 16-byte
   cursor fingerprint in the comparison. The cursor kind, key, and row payloads remain in the digest.
-- **Head-to-head SQLite & recovery benchmarks (`crates/elmdb-node/bench/against-sqlite.mjs`,
-  `scripts/measure-recovery.mjs`):** compares elmdb v2 against Node's built-in `node:sqlite` (WAL + FTS5) with exact
-  answer agreement (`--notes 2000` smoke-tested in `ci.yml`'s `repo` job), and profiles fresh-process recovery, rebuild,
-  backup, dump, and load latency/RSS/disk usage.
+- [The SQLite comparison](../../crates/elmdb-node/bench/against-sqlite.mjs) checks answer agreement with
+  Node's built-in SQLite using WAL and FTS5. The Linux smoke run uses `--notes 2000 --require-text`.
 - **`@elmdb/ears` benchmarks (`packages/ears/bench/{ears.bench.ts,text.bench.ts,heap.ts,watch-stress.ts}`):** run via
   `npm run bench -w @elmdb/ears`, `npm run bench:heap -w @elmdb/ears`, and `npm run bench:watch -w @elmdb/ears`.
-- **Real-scale & churn benchmark (`cargo xtask bench-scale`, `crates/elmdb/examples/bench_scale.rs`,
-  `docs/evidence/scale-baseline-v2.md`):** benchmarks relational selectivity + covering-index scans, 20k-vector SQ8/SQ4
-  filtered ANN across fresh, uncompacted 50%-tombstone ACORN, and post-`compact_now` states, BM25F/FuzzyLabel, graph
-  analytics, and concurrent Strict/Grouped writers + active/steady watch fanout.
-- **Head-to-head v1 vs. v2 evidence (`docs/evidence/v1-vs-v2-performance.md`):** reproducible Criterion `xtask compare`,
-  Valgrind Callgrind, `dhat` heap, SQLite, recovery, and `@elmdb/ears` measurements comparing `main` against v2.
+- [The scale benchmark](../../crates/elmdb/examples/bench_scale.rs) runs via `cargo xtask bench-scale`.
+  It measures relational queries, vector search under churn, text search, graph algorithms, concurrent
+  writers with and without an explicit sync after each batch, and watch fanout.
+
+The [v2 scale baseline](../evidence/scale-baseline-v2.md) and
+[v1 versus v2 measurements](../evidence/v1-vs-v2-performance.md) are historical. The older
+`scripts/measure-recovery.mjs` assumes the v2 data filename and open options. Use the Hardwood suites
+above for current recovery evidence.
 
 ## Instruction counts
 
@@ -304,10 +305,10 @@ produces a fast wrong number:
 
 ## Diagnostics
 
-- **Coarse opt-in spans (`crates/elmdb/src/diagnostics.rs`, `feature = "diagnostics"`, off by default):** reports one
-  `tracing` span per `write`, `transact`, or `rebuild` carrying only schema names, durability mode, map-growth count,
-  outcome (`durable`, `committed`, `failed`, `abandoned`), `error` code, and `elapsed_us` — never entity values, IDs,
-  query payloads, or paths.
+- [Opt-in diagnostics](../../crates/elmdb/src/diagnostics.rs) emit one span per write, transaction or
+  rebuild. Fields include outcome, elapsed time, error code and, where applicable, the durability flag
+  or index name. The legacy `growths` field is omitted at zero. Entity values, IDs, query payloads and
+  filesystem paths stay out of these spans.
 - **Zero-cost default builds:** `cargo xtask check-diagnostics-off` proves default workspace builds do not depend on
   `tracing` in `elmdb`.
 - **CI & Callgrind overhead gate:**
@@ -328,13 +329,14 @@ produces a fast wrong number:
 
 ## Platforms & releases
 
-- **`ci.yml`** runs Linux checks (`checks`, `heap`, `repo`, `loom`, `shuttle`), fast-tier platforms (`macos-15` arm64,
-  `windows-latest` x64 via `platforms.yml`), and `@elmdb/ears` across Linux/macOS/Windows; `ci-pass` gates merges.
+- On pull requests with code changes, `ci.yml` runs Linux checks (`checks`, `heap`, `repo`, `loom`,
+  `shuttle`), macOS arm64 and Windows x64 via `platforms.yml`, and `@elmdb/ears` on Linux x64,
+  macOS arm64 and Windows x64. The aggregate check is `ci-pass`.
 - **`full.yml`** runs the remaining five shipping targets beyond `ci.yml`'s fast tier (Linux glibc x64/arm64 and macOS
   x64 via `platforms.yml` across Node 22.17.0, Node 24, and Electron 37.2.4 via `scripts/runtime-binding.cjs`, plus
-  Linux musl x64/arm64 inside `node:24-alpine` — completing the 7-target matrix), alongside Linux Valgrind Callgrind
-  `instructions` (diff vs. `HEAD^1`) and `diagnostics` (uncollected overhead gate); `full-pass` gates ready-for-review
-  PRs.
+  Linux musl x64/arm64 inside `node:24-alpine`). The full tier also runs the deep oracles, Callgrind
+  instruction comparison and diagnostics overhead gate on code changes in ready-for-review PRs.
+  The aggregate check is `full-pass`.
 - **`release.yml`** builds manylinux_2_28 glibc, Alpine musl, macOS, and static-CRT Windows platform packages, generates
   CycloneDX SBOMs, and runs `scripts/release-smoke.mjs` on every target.
 - **`advisories.yml`** checks RustSec and npm advisories daily.

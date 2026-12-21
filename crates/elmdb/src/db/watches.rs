@@ -128,24 +128,9 @@ impl Database {
     /// Inside an active unit, strictly bounds the scan at `<= BE(read_seq)` and never calls
     /// `Db::changes()`.
     pub fn changed_since(&self, types: &[&str], position: &ChangedPosition, limit: usize) -> Result<ChangedEntities> {
-        let eng = self.enter_op()?;
-        if self.has_active_txn() {
-            return self.with_active_ctx(|ctx| {
-                let type_ids: Vec<u16> =
-                    types.iter().filter_map(|name| ctx.schema().type_by_name_any(name).map(|td| td.id.0)).collect();
-                let upper = u64_to_seq(ctx.phase().reads_from());
-                ctx.txn()
-                    .changed_since_in_tx(&type_ids, position, upper, limit)
-                    .map_err(|e| ElmdbError::from(StorageError::from(e)))
-            });
-        }
-        self.forbid_same_path_other_handle_read("changedSince")?;
-        let schema = retry_on_snapshot_expired(|| eng.with_read_pinned(|_ro, s| Ok(Arc::clone(s))))?;
-        let type_ids: Vec<u16> =
-            types.iter().filter_map(|name| schema.type_by_name_any(name).map(|td| td.id.0)).collect();
-        retry_on_snapshot_expired(|| {
-            self.store.changed_since(&type_ids, position, limit).map_err(|e| ElmdbError::from(StorageError::from(e)))
-        })
+        // Name resolution and the continuation watermark must refer to the
+        // same catalog, even if a sibling declares a type during this call.
+        retry_on_snapshot_expired(|| self.read_scoped(|view| view.changed_since(types, position, limit)))
     }
 
     /// Returns a binding-local receipt for a revision staged in this unit.
@@ -650,7 +635,13 @@ impl Database {
         self.observe_watch_clock(now_ms);
         let eng = self.enter_op()?;
         self.forbid_inside_txn("catchUpCrossProcess")?;
-        retry_on_snapshot_expired(|| self.hub.catch_up_cross_process(&eng, now_ms))
+        retry_on_snapshot_expired(|| {
+            if self.read_only {
+                // On read-only handles this also refreshes the next pinned read.
+                self.store.committed().map_err(StorageError::from)?;
+            }
+            self.hub.catch_up_cross_process(&eng, now_ms)
+        })
     }
 
     pub fn tick_watches(&self, now_ms: u64) -> TickResult {

@@ -132,6 +132,16 @@ fn maintenance_heap_bounds() {
                 .unwrap();
             assert_eq!((entities, relations), (fixture.rows, fixture.rows));
         });
+        let transfer = tempfile::tempdir().unwrap();
+        let file = transfer.path().join("records.json");
+        measure(&format!("dump/{rows}"), 8, || {
+            let report = elmdb::dump::dump(&fixture.db, &file).unwrap();
+            assert_eq!((report.entities, report.relations), (rows as u64, rows as u64));
+        });
+        measure(&format!("load/{rows}"), 32, || {
+            let report = elmdb::dump::load(&file, transfer.path().join("restored")).unwrap();
+            assert_eq!((report.entities, report.relations), (rows as u64, rows as u64));
+        });
         measure(&format!("value_rebuild/{rows}"), 4, || fixture.db.rebuild(Some("tags")).unwrap());
         fixture.assert_limited_query();
         assert!(fixture.db.check(None).unwrap().is_clean());

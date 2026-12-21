@@ -3643,15 +3643,13 @@ fn stage1c_shared_query_engine_isolates_caches_across_dbs_and_unscoped_bypass_an
     let f_b = eng_b.schema().type_by_name("Item").unwrap().field_by_name("b").unwrap().id;
     let other_tid = eng_a.schema().type_by_name("Other").unwrap().id;
 
-    let count_a_plan = LogicalPlan {
-        root: LogicalNode::Terminal {
-            input: Box::new(LogicalNode::Filter {
-                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: item_tid, include_trashed: false })),
-                expr: FilterExpr::Eq(f_a, CanonicalValue::String("hit".into())),
-            }),
-            terminal: TerminalSpec::Count,
-        },
-    };
+    let count_a_plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Filter {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: item_tid, include_trashed: false })),
+            expr: FilterExpr::Eq(f_a, CanonicalValue::String("hit".into())),
+        }),
+        terminal: TerminalSpec::Count,
+    });
 
     // Execute on Engine A (populates PlanCache with `chosen_index = Some(idx_primary)` + `use_count_pushdown = true`),
     // then execute IDENTICAL plan on Engine B (where `idx_primary` indexes `b`, NOT `a`!).
@@ -3705,15 +3703,13 @@ fn stage1c_shared_query_engine_isolates_caches_across_dbs_and_unscoped_bypass_an
     drop(ro_a);
 
     // 1. Mismatched field (`f_b` vs index on `f_a`): must NOT return 2 from index on `f_a`, must fall back and return 0!
-    let wrong_field_plan = LogicalPlan {
-        root: LogicalNode::Terminal {
-            input: Box::new(LogicalNode::Filter {
-                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: item_tid, include_trashed: false })),
-                expr: FilterExpr::Eq(f_b, CanonicalValue::String("hit".into())),
-            }),
-            terminal: TerminalSpec::Count,
-        },
-    };
+    let wrong_field_plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Filter {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: item_tid, include_trashed: false })),
+            expr: FilterExpr::Eq(f_b, CanonicalValue::String("hit".into())),
+        }),
+        terminal: TerminalSpec::Count,
+    });
     qe.plan_cache
         .put(crate::PlanShapeKey::from_plan(scope_a, sc_a.epoch, maint_a, &wrong_field_plan), poisoned_strat.clone());
     let wrong_field_out = qe.execute(&eng_a, &wrong_field_plan, ExecBudgets::default()).unwrap();
@@ -3721,30 +3717,26 @@ fn stage1c_shared_query_engine_isolates_caches_across_dbs_and_unscoped_bypass_an
     assert!(wrong_field_out.explain.rows_scanned > 0);
 
     // 2. Mismatched type (`Other` vs index on `Item`): must fall back and return 0!
-    let wrong_type_plan = LogicalPlan {
-        root: LogicalNode::Terminal {
-            input: Box::new(LogicalNode::Filter {
-                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: other_tid, include_trashed: false })),
-                expr: FilterExpr::Eq(f_a, CanonicalValue::String("hit".into())),
-            }),
-            terminal: TerminalSpec::Count,
-        },
-    };
+    let wrong_type_plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Filter {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: other_tid, include_trashed: false })),
+            expr: FilterExpr::Eq(f_a, CanonicalValue::String("hit".into())),
+        }),
+        terminal: TerminalSpec::Count,
+    });
     qe.plan_cache
         .put(crate::PlanShapeKey::from_plan(scope_a, sc_a.epoch, maint_a, &wrong_type_plan), poisoned_strat.clone());
     let wrong_type_out = qe.execute(&eng_a, &wrong_type_plan, ExecBudgets::default()).unwrap();
     assert!(matches!(wrong_type_out.result, QueryResult::Count(0)));
 
     // 3. `include_trashed: true` must bypass O1CountPushdown even when `chosen_index` matches `(type_id, [field])`!
-    let trashed_plan = LogicalPlan {
-        root: LogicalNode::Terminal {
-            input: Box::new(LogicalNode::Filter {
-                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: item_tid, include_trashed: true })),
-                expr: FilterExpr::Eq(f_a, CanonicalValue::String("hit".into())),
-            }),
-            terminal: TerminalSpec::Count,
-        },
-    };
+    let trashed_plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Filter {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: item_tid, include_trashed: true })),
+            expr: FilterExpr::Eq(f_a, CanonicalValue::String("hit".into())),
+        }),
+        terminal: TerminalSpec::Count,
+    });
     qe.plan_cache.put(crate::PlanShapeKey::from_plan(scope_a, sc_a.epoch, maint_a, &trashed_plan), poisoned_strat);
     let trashed_out = qe.execute(&eng_a, &trashed_plan, ExecBudgets::default()).unwrap();
     assert!(matches!(trashed_out.result, QueryResult::Count(2)));
@@ -5104,10 +5096,11 @@ fn stage_d2_scan_budgets_count_pushdown_and_rrf_ta_exactness() {
         }),
         terminal: TerminalSpec::Rows { fields: None, preview_fields: std::collections::BTreeMap::new() },
     });
-    let nested_budget = ExecBudgets { max_heap_bytes: 5_500, ..ExecBudgets::default() };
+    let nested_budget = ExecBudgets { max_heap_bytes: 12 * 1024, ..ExecBudgets::default() };
     let nested_opt = qe
         .execute_with_mode(&eng, &nested_fuse_plan, nested_budget, ExecMode::Optimized)
-        .expect("nested Fuse TA must refund dropped leg_hits and succeed within 5.5 KiB");
+        .expect("exhausted legs must merge directly into a bounded result heap");
+    assert!(nested_budget.max_heap_bytes - nested_opt.remaining_heap_bytes <= 5_500);
     let nested_unopt =
         qe.execute_with_mode(&eng, &nested_fuse_plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
     assert_eq!(nested_opt.result, nested_unopt.result);
@@ -5167,7 +5160,7 @@ fn stage_d2_scan_budgets_count_pushdown_and_rrf_ta_exactness() {
         }),
         terminal: TerminalSpec::Rows { fields: None, preview_fields: std::collections::BTreeMap::new() },
     });
-    let h1_budget = ExecBudgets { max_heap_bytes: 44_000, ..ExecBudgets::default() };
+    let h1_budget = ExecBudgets { max_heap_bytes: 72 * 1024, ..ExecBudgets::default() };
     let h1_unopt = qe
         .execute_with_mode(&eng, &filtered_fuse_plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan)
         .unwrap();
@@ -5175,6 +5168,7 @@ fn stage_d2_scan_budgets_count_pushdown_and_rrf_ta_exactness() {
         .execute_with_mode(&eng, &filtered_fuse_plan, h1_budget, ExecMode::Optimized)
         .expect("Optimized TA RRF with filtered RankIndex must not leak truncated charges across rounds");
     assert_eq!(h1_opt.result, h1_unopt.result);
+    assert!(h1_budget.max_heap_bytes - h1_opt.remaining_heap_bytes <= 44_000);
 
     // Direct filtered `RankIndex` with `limit: 15` also refunds truncated `(allowed.len() - 15) * 16` charges!
     let filtered_rank_rows = LogicalPlan::new(LogicalNode::Terminal {
@@ -5558,8 +5552,9 @@ fn stage_d2_scan_budgets_count_pushdown_and_rrf_ta_exactness() {
 
     // (b) 2-leg unfiltered `Fuse([Bm25f("latehit"), RankIndex])` with `limit: 2` on 600 rows:
     //     `"latehit"` matches only `n-0598` and `n-0599` (outside `RankIndex`'s first 256 entries),
-    //     so Round 1 MUST resolve their exact ranks via `ordinal_rank_of` and exit at line 854 within `6 KiB`
-    //     (whereas widening to Round 2 `window = 512` would require `> 8 KiB`)!
+    //     so the first window needs 258 candidate triples (6,192 bytes)
+    //     plus its windows, point lookups and the selected page. A second
+    //     window would need at least (512 + 2) * (16 + 24) bytes.
     let ta_thresh_plan = LogicalPlan::new(LogicalNode::Terminal {
         input: Box::new(LogicalNode::OrderSlice {
             input: Box::new(LogicalNode::Score {
@@ -5575,14 +5570,16 @@ fn stage_d2_scan_budgets_count_pushdown_and_rrf_ta_exactness() {
         }),
         terminal: TerminalSpec::Hits { fields: None, highlights: false },
     });
+    let first_window = ExecBudgets { max_heap_bytes: 16 * 1024, ..ExecBudgets::default() };
+    let short = ExecBudgets { max_heap_bytes: 6_000, ..ExecBudgets::default() };
+    assert_eq!(
+        qe.execute_with_mode(&eng, &ta_thresh_plan, short, ExecMode::Optimized).unwrap_err().code,
+        ErrorCode::ResourceLimit
+    );
     let ta_opt = qe
-        .execute_with_mode(
-            &eng,
-            &ta_thresh_plan,
-            ExecBudgets { max_heap_bytes: 6_000, ..ExecBudgets::default() },
-            ExecMode::Optimized,
-        )
-        .expect("ordinal_rank_of + Round-1 TA threshold stop must succeed within 6 KiB");
+        .execute_with_mode(&eng, &ta_thresh_plan, first_window, ExecMode::Optimized)
+        .expect("exact point ranks must stop the search in the first window");
+    assert!(first_window.max_heap_bytes - ta_opt.remaining_heap_bytes < 4_096);
     let ta_unopt =
         qe.execute_with_mode(&eng, &ta_thresh_plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
     assert_eq!(ta_opt.result, ta_unopt.result);
@@ -5592,6 +5589,10 @@ fn stage_d2_scan_budgets_count_pushdown_and_rrf_ta_exactness() {
     eng.with_read_pinned(|ro, sc_ro| {
         let unc = UncountedWrap(ro);
         let mut noop = NoopReadRecorder;
+        assert_eq!(
+            qe.execute_in_txn(&eng, &unc, sc_ro, &ta_thresh_plan, first_window, &mut noop).unwrap_err().code,
+            ErrorCode::ResourceLimit
+        );
         let unc_out = qe.execute_in_txn(&eng, &unc, sc_ro, &ta_thresh_plan, ExecBudgets::default(), &mut noop)?;
         assert_eq!(unc_out.result, ta_unopt.result);
         Ok(())
@@ -5609,14 +5610,7 @@ fn stage_d2_scan_budgets_count_pushdown_and_rrf_ta_exactness() {
         Ok(())
     })
     .unwrap();
-    let ta_missing_opt = qe
-        .execute_with_mode(
-            &eng,
-            &ta_thresh_plan,
-            ExecBudgets { max_heap_bytes: 6_000, ..ExecBudgets::default() },
-            ExecMode::Optimized,
-        )
-        .unwrap();
+    let ta_missing_opt = qe.execute_with_mode(&eng, &ta_thresh_plan, first_window, ExecMode::Optimized).unwrap();
     let ta_missing_unopt =
         qe.execute_with_mode(&eng, &ta_thresh_plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
     assert_eq!(ta_missing_opt.result, ta_missing_unopt.result);

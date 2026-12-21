@@ -33,7 +33,7 @@ use elmdb_storage::locks::sync::{AtomicU64, Mutex, Ordering};
 use elmdb_storage::{DbFlags, KvCursor, KvRead, KvStore, KvWrite, StorageError, SystemClock};
 use elmdb_vec::{
     DEFAULT_DRAIN_BATCH, PENDING_BACKPRESSURE_THRESHOLD, VectorProjection, drain_pending_batch_with_receipt,
-    read_entity_embeddings, vector_health_in_txn,
+    vector_health_in_txn,
 };
 use elmdb_wire::{CanonicalValue, ElmdbError, EntityTarget, ErrorCode, Result, WireOp, decode_batch};
 
@@ -69,7 +69,6 @@ type EngineHandle = Engine<HardwoodKvStore, SystemClock>;
 
 use elmdb_hardwood::backup::BACKUP_MARKER;
 
-static NEXT_STAGING_NONCE: StdAtomicU64 = StdAtomicU64::new(1);
 static NEXT_DB_ID: StdAtomicU64 = StdAtomicU64::new(1);
 /// High bit tag distinguishing host `beforeCommit` hook IDs from engine Rust hook IDs.
 /// Kept at bit 48 so every hook ID stays exact within IEEE-754 JS safe integers (`< 2^53`).
@@ -239,27 +238,13 @@ impl Drop for Database {
 
 type OpGuard<'a> = LifecycleGuard<'a, EngineHandle>;
 
-struct DirCleanupGuard(Option<PathBuf>);
-impl DirCleanupGuard {
-    fn disarm(&mut self) {
-        self.0 = None;
-    }
-}
-impl Drop for DirCleanupGuard {
-    fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            let _ = fs::remove_dir_all(path);
-        }
-    }
-}
-
 impl Database {
     /// Returns `true` if the current thread is inside an active `transact()` or `beforeCommit` unit on this handle.
     pub fn in_unit(&self) -> bool {
         self.has_active_txn()
     }
 
-    /// Returns the newest committed `hardwood::Seq` (JS-safe `u64`) in O(1).
+    /// Returns the newest committed `hardwood::Seq` (JS-safe `u64`). Read-only handles refresh their snapshot.
     pub fn last_commit(&self) -> Result<u64> {
         let _eng = self.enter_op()?;
         if self.has_active_txn() {
@@ -341,18 +326,6 @@ impl Database {
     fn fresh_schema(&self, eng: &EngineHandle) -> Result<Arc<CompiledSchema>> {
         retry_on_snapshot_expired(|| eng.with_read_pinned(|_ro, schema| Ok(Arc::clone(schema))))
     }
-}
-
-pub(crate) struct DumpSnapshot {
-    pub schema: Arc<CompiledSchema>,
-    pub rows: Vec<(StoredRow, BTreeMap<String, CanonicalValue>)>,
-    pub edges: Vec<StoredEdge>,
-    pub embeddings: Vec<(String, String, Vec<Vec<f32>>)>,
-    pub counters: BTreeMap<String, u64>,
-    pub cursors: Vec<(String, u32, bool)>,
-    pub next_entity_key: u64,
-    pub next_rel_key: u64,
-    pub auto_id_hwms: BTreeMap<String, u64>,
 }
 
 fn resolve_unique_index_id(schema: &CompiledSchema, name: &str) -> Result<IndexId> {

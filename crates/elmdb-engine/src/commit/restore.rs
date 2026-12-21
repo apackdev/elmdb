@@ -1,5 +1,12 @@
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntityPass {
+    Both,
+    Headers,
+    Fields,
+}
+
 /// Specification for one primary entity restored internally by `dump::load`.
 #[derive(Debug, Clone)]
 pub struct LoadedEntitySpec {
@@ -267,6 +274,31 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         next_entity_key_hwm: u64,
         enforce_required: bool,
     ) -> Result<()> {
+        self.restore_entity_batch(entities, next_entity_key_hwm, enforce_required, EntityPass::Both)
+    }
+
+    /// For unpublished load staging only. Replay the same private spool twice,
+    /// so all forward and cyclic targets exist before resolving any fields.
+    /// The caller must discard the entire staging database on any error.
+    #[doc(hidden)]
+    pub fn restore_staged_entity_batches(
+        &self,
+        next_key: u64,
+        mut replay: impl FnMut(&mut dyn FnMut(&[LoadedEntitySpec]) -> Result<()>) -> Result<()>,
+    ) -> Result<()> {
+        for pass in [EntityPass::Headers, EntityPass::Fields] {
+            replay(&mut |batch| self.restore_entity_batch(batch, next_key, true, pass))?;
+        }
+        Ok(())
+    }
+
+    fn restore_entity_batch(
+        &self,
+        entities: &[LoadedEntitySpec],
+        next_entity_key_hwm: u64,
+        enforce_required: bool,
+        pass: EntityPass,
+    ) -> Result<()> {
         for e in entities {
             validate_external_id(&e.id)?;
             if e.key.0 == 0 {
@@ -291,130 +323,146 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         let (_, _) = self.run_maintenance_write(|txn, schema, dbs| {
             let seq = read_commit_seq(txn, dbs)?;
             let mut max_key = next_entity_key_hwm;
-            // Pass 1: register `ext_id`, `type_list`, and stub entity headers so forward/cyclic refs
-            // resolve cleanly in Pass 2.
-            for e in entities {
-                let tdef = schema.type_by_name_any(&e.type_name).ok_or_else(|| {
-                    ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{}' in dump", e.type_name))
-                })?;
-                max_key = max_key.max(e.key.0);
-                if !txn.put_no_overwrite(dbs.ext_id, e.id.as_bytes(), &e.key.0.to_le_bytes())? {
-                    return Err(ElmdbError::new(
-                        ErrorCode::EntityAlreadyExists,
-                        format!("duplicate external ID '{}' in dump", e.id),
-                    ));
-                }
-                let mut stub = PackedRow {
-                    header: RowHeader::new(
-                        tdef.id,
-                        0,
-                        e.id.clone(),
-                        seq,
-                        e.created_at_ms,
-                        e.updated_at_ms,
-                        e.trashed_at_ms,
-                    ),
-                    fields: BTreeMap::new(),
-                    extra: BTreeMap::new(),
-                };
-                apply_entity_trash_state(
-                    txn,
-                    dbs,
-                    tdef.id,
-                    e.key,
-                    TrashTransition::Create { row: &mut stub, trashed: e.trashed },
-                )?;
-                let enc_stub = encode_row(&stub)?;
-                if !txn.put_no_overwrite(dbs.entities, &e.key.to_ne_bytes(), &enc_stub.row_bytes)? {
-                    return Err(ElmdbError::new(
-                        ErrorCode::EntityAlreadyExists,
-                        format!("duplicate EntityKey {} in dump", e.key.0),
-                    ));
-                }
-            }
-
-            // Pass 2: validate/resolve declared fields (including live EntityRef & preserved DanglingRef),
-            // write `ref_in`, blobs, and final packed rows.
-            for e in entities {
-                let tdef = schema.type_by_name_any(&e.type_name).expect("type validated in pass 1");
-                let mut declared = BTreeMap::new();
-                let mut seen_fields: FxHashSet<&str> = FxHashSet::default();
-                for (fname, raw_val) in &e.fields {
-                    if !seen_fields.insert(fname.as_str()) {
+            if pass != EntityPass::Fields {
+                // Pass 1: register `ext_id`, `type_list`, and stub entity headers so forward/cyclic refs
+                // resolve cleanly in Pass 2.
+                for e in entities {
+                    let tdef = schema.type_by_name_any(&e.type_name).ok_or_else(|| {
+                        ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{}' in dump", e.type_name))
+                    })?;
+                    max_key = max_key.max(e.key.0);
+                    if !txn.put_no_overwrite(dbs.ext_id, e.id.as_bytes(), &e.key.0.to_le_bytes())? {
                         return Err(ElmdbError::new(
-                            ErrorCode::ValidationFailed,
-                            format!("duplicate field '{fname}' on loaded entity '{}'", e.id),
+                            ErrorCode::EntityAlreadyExists,
+                            format!("duplicate external ID '{}' in dump", e.id),
                         ));
                     }
-                    raw_val.validate_canonical()?;
-                    let fdef = tdef
-                        .field_by_name(fname)
-                        .or_else(|| tdef.fields().iter().rev().find(|f| f.name == *fname))
-                        .ok_or_else(|| {
-                            ElmdbError::new(
-                                ErrorCode::UnknownField,
-                                format!("unknown field '{fname}' on type '{}'", e.type_name),
-                            )
-                        })?;
-                    let allow_dangling = tdef.archived || fdef.archived || !kind_forbids_dangling_ref(&fdef.kind);
-                    let resolved = if matches!(raw_val, CanonicalValue::Null) {
-                        if !fdef.nullable {
-                            return Err(ElmdbError::new(
-                                ErrorCode::ValidationFailed,
-                                format!("field '{}.{fname}' is not nullable", e.type_name),
-                            ));
-                        }
-                        CanonicalValue::Null
-                    } else {
-                        validate_and_resolve_loaded_field(txn, dbs, &fdef.kind, raw_val, fname, allow_dangling)?
+                    let mut stub = PackedRow {
+                        header: RowHeader::new(
+                            tdef.id,
+                            0,
+                            e.id.clone(),
+                            seq,
+                            e.created_at_ms,
+                            e.updated_at_ms,
+                            e.trashed_at_ms,
+                        ),
+                        fields: BTreeMap::new(),
+                        extra: BTreeMap::new(),
                     };
-                    let mut refs = FxHashSet::default();
-                    collect_entity_refs(&resolved, fdef.id, &mut refs);
-                    for (target_key, fid) in refs {
-                        txn.put(dbs.adj, &ref_in_key(target_key, e.key, fid), &[])?;
+                    apply_entity_trash_state(
+                        txn,
+                        dbs,
+                        tdef.id,
+                        e.key,
+                        TrashTransition::Create { row: &mut stub, trashed: e.trashed },
+                    )?;
+                    let enc_stub = encode_row(&stub)?;
+                    if !txn.put_no_overwrite(dbs.entities, &e.key.to_ne_bytes(), &enc_stub.row_bytes)? {
+                        return Err(ElmdbError::new(
+                            ErrorCode::EntityAlreadyExists,
+                            format!("duplicate EntityKey {} in dump", e.key.0),
+                        ));
                     }
-                    declared.insert(fdef.id, resolved);
                 }
-                if enforce_required {
-                    for fdef in tdef.fields() {
-                        if !fdef.archived && !fdef.optional && !declared.contains_key(&fdef.id) {
+            }
+            if pass != EntityPass::Headers {
+                // Pass 2: validate/resolve declared fields (including live EntityRef & preserved DanglingRef),
+                // write `ref_in`, blobs, and final packed rows.
+                for e in entities {
+                    let tdef = schema
+                        .type_by_name_any(&e.type_name)
+                        .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownType, "missing type during entity replay"))?;
+                    if pass == EntityPass::Fields {
+                        let raw = txn.get(dbs.entities, &e.key.to_ne_bytes())?.ok_or_else(|| {
+                            ElmdbError::new(ErrorCode::EntityNotFound, "missing entity header during replay")
+                        })?;
+                        let (header, _) = decode_row_header(&raw)?;
+                        if header.type_id != tdef.id || header.ext_id != e.id || header.is_trashed() != e.trashed {
                             return Err(ElmdbError::new(
                                 ErrorCode::ValidationFailed,
-                                format!(
-                                    "missing required field '{}.{}' on loaded entity '{}'",
-                                    e.type_name, fdef.name, e.id
-                                ),
+                                "entity header changed during replay",
                             ));
                         }
                     }
-                }
-                let mut row = PackedRow {
-                    header: RowHeader::new(
+                    let mut declared = BTreeMap::new();
+                    let mut seen_fields: FxHashSet<&str> = FxHashSet::default();
+                    for (fname, raw_val) in &e.fields {
+                        if !seen_fields.insert(fname.as_str()) {
+                            return Err(ElmdbError::new(
+                                ErrorCode::ValidationFailed,
+                                format!("duplicate field '{fname}' on loaded entity '{}'", e.id),
+                            ));
+                        }
+                        raw_val.validate_canonical()?;
+                        let fdef = tdef
+                            .field_by_name(fname)
+                            .or_else(|| tdef.fields().iter().rev().find(|f| f.name == *fname))
+                            .ok_or_else(|| {
+                                ElmdbError::new(
+                                    ErrorCode::UnknownField,
+                                    format!("unknown field '{fname}' on type '{}'", e.type_name),
+                                )
+                            })?;
+                        let allow_dangling = tdef.archived || fdef.archived || !kind_forbids_dangling_ref(&fdef.kind);
+                        let resolved = if matches!(raw_val, CanonicalValue::Null) {
+                            if !fdef.nullable {
+                                return Err(ElmdbError::new(
+                                    ErrorCode::ValidationFailed,
+                                    format!("field '{}.{fname}' is not nullable", e.type_name),
+                                ));
+                            }
+                            CanonicalValue::Null
+                        } else {
+                            validate_and_resolve_loaded_field(txn, dbs, &fdef.kind, raw_val, fname, allow_dangling)?
+                        };
+                        let mut refs = FxHashSet::default();
+                        collect_entity_refs(&resolved, fdef.id, &mut refs);
+                        for (target_key, fid) in refs {
+                            txn.put(dbs.adj, &ref_in_key(target_key, e.key, fid), &[])?;
+                        }
+                        declared.insert(fdef.id, resolved);
+                    }
+                    if enforce_required {
+                        for fdef in tdef.fields() {
+                            if !fdef.archived && !fdef.optional && !declared.contains_key(&fdef.id) {
+                                return Err(ElmdbError::new(
+                                    ErrorCode::ValidationFailed,
+                                    format!(
+                                        "missing required field '{}.{}' on loaded entity '{}'",
+                                        e.type_name, fdef.name, e.id
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    let mut row = PackedRow {
+                        header: RowHeader::new(
+                            tdef.id,
+                            declared.len() as u16,
+                            e.id.clone(),
+                            seq,
+                            e.created_at_ms,
+                            e.updated_at_ms,
+                            e.trashed_at_ms,
+                        ),
+                        fields: declared,
+                        extra: e.extra.clone(),
+                    };
+                    apply_entity_trash_state(
+                        txn,
+                        dbs,
                         tdef.id,
-                        declared.len() as u16,
-                        e.id.clone(),
-                        seq,
-                        e.created_at_ms,
-                        e.updated_at_ms,
-                        e.trashed_at_ms,
-                    ),
-                    fields: declared,
-                    extra: e.extra.clone(),
-                };
-                apply_entity_trash_state(
-                    txn,
-                    dbs,
-                    tdef.id,
-                    e.key,
-                    TrashTransition::StampUnchanged { row: &mut row, trashed: e.trashed },
-                )?;
-                let enc = encode_row(&row)?;
-                for (fid, blob_bytes) in enc.blobs {
-                    txn.put(dbs.blobs, &blob_key(e.key, fid), &blob_bytes)?;
+                        e.key,
+                        TrashTransition::StampUnchanged { row: &mut row, trashed: e.trashed },
+                    )?;
+                    let enc = encode_row(&row)?;
+                    for (fid, blob_bytes) in enc.blobs {
+                        txn.put(dbs.blobs, &blob_key(e.key, fid), &blob_bytes)?;
+                    }
+                    txn.put(dbs.entities, &e.key.to_ne_bytes(), &enc.row_bytes)?;
                 }
-                txn.put(dbs.entities, &e.key.to_ne_bytes(), &enc.row_bytes)?;
             }
-
             let cur_hwm = match txn.get(dbs.sequences, SEQ_ENTITY_KEY)? {
                 Some(bytes) => decode_u64_le(&bytes, "SEQ_ENTITY_KEY")?,
                 None => 0,

@@ -389,12 +389,26 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 }
 
 const MAX_QUERY_VALUE_DEPTH = 64;
+// A raw filter can wrap a literal in up to 128 filter nodes, each with
+// an intervening filters array. The native codec enforces each limit.
+const MAX_QUERY_TREE_DEPTH = 2 * 128 + MAX_QUERY_VALUE_DEPTH;
+
+function copyQueryInput<T extends QueryFilter | QueryScore>(value: T): T {
+  // Use the same literal copier for raw filters as for field predicates.
+  // In particular, copy only the visible bytes, including shared views.
+  return normalizeQueryValue(value, {
+    seen: new Set<object>(), maxDepth: MAX_QUERY_TREE_DEPTH, remaining: MAX_INPUT_ARRAY_LEN,
+  }) as T;
+}
 
 function normalizeQueryValue(
   value: unknown,
-  seen: Set<object> = new Set(),
+  state = { seen: new Set<object>(), maxDepth: MAX_QUERY_VALUE_DEPTH, remaining: MAX_INPUT_ARRAY_LEN },
   depth = 0,
 ): unknown {
+  if (state.remaining-- === 0) {
+    throw new EarsError('INVALID_ARGUMENT', 'Query input exceeds maximum node count');
+  }
   if (value === null || typeof value === 'boolean' || typeof value === 'string') {
     return value;
   }
@@ -429,45 +443,32 @@ function normalizeQueryValue(
     // Pass a genuine Date directly into the lossless canonical query codec.
     return new Date(Math.trunc(dateMs));
   }
-  if (Array.isArray(value)) {
-    if (value.length > MAX_INPUT_ARRAY_LEN) {
+  if (Array.isArray(value) || isPlainRecord(value)) {
+    if (depth >= state.maxDepth) {
       throw new EarsError(
         'INVALID_ARGUMENT',
-        `Query value array exceeds maximum length (${MAX_INPUT_ARRAY_LEN})`,
+        `Query value exceeds maximum nesting depth (${state.maxDepth})`,
       );
     }
-    if (depth >= MAX_QUERY_VALUE_DEPTH) {
-      throw new EarsError(
-        'INVALID_ARGUMENT',
-        `Query value exceeds maximum nesting depth (${MAX_QUERY_VALUE_DEPTH})`,
-      );
-    }
-    if (seen.has(value)) {
+    if (state.seen.has(value)) {
       throw new EarsError('INVALID_ARGUMENT', 'Cyclic reference in query value');
     }
-    seen.add(value);
+    state.seen.add(value);
     try {
-      const out: unknown[] = [];
-      for (let i = 0; i < value.length; i++) {
-        out.push(normalizeQueryValue(value[i], seen, depth + 1));
+      if (Array.isArray(value)) {
+        const length = value.length;
+        if (length > MAX_INPUT_ARRAY_LEN) {
+          throw new EarsError(
+            'INVALID_ARGUMENT',
+            `Query value array exceeds maximum length (${MAX_INPUT_ARRAY_LEN})`,
+          );
+        }
+        const out: unknown[] = [];
+        for (let i = 0; i < length; i++) {
+          out.push(normalizeQueryValue(value[i], state, depth + 1));
+        }
+        return out;
       }
-      return out;
-    } finally {
-      seen.delete(value);
-    }
-  }
-  if (isPlainRecord(value)) {
-    if (depth >= MAX_QUERY_VALUE_DEPTH) {
-      throw new EarsError(
-        'INVALID_ARGUMENT',
-        `Query value exceeds maximum nesting depth (${MAX_QUERY_VALUE_DEPTH})`,
-      );
-    }
-    if (seen.has(value)) {
-      throw new EarsError('INVALID_ARGUMENT', 'Cyclic reference in query value');
-    }
-    seen.add(value);
-    try {
       const out: Record<string, unknown> = {};
       for (const key of Object.keys(value)) {
         if (key === '__proto__') {
@@ -477,11 +478,11 @@ function normalizeQueryValue(
           throw new EarsError('INVALID_ARGUMENT', 'Query object key contains an unpaired UTF-16 surrogate');
         }
         const v = value[key];
-        if (v !== undefined) out[key] = normalizeQueryValue(v, seen, depth + 1);
+        if (v !== undefined) out[key] = normalizeQueryValue(v, state, depth + 1);
       }
       return out;
     } finally {
-      seen.delete(value);
+      state.seen.delete(value);
     }
   }
   let ctorName: string = typeof value;
@@ -1062,20 +1063,20 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     const expr =
       typeof filterOrField === 'string'
         ? compileFieldPredicate(filterOrField, valueOrPredicate as WhereInput)
-        : filterOrField;
+        : copyQueryInput(filterOrField);
     return this.#withStep({ kind: 'filter', expr });
   }
 
   whereNot(filter: QueryFilter): QueryBuilder<TResult> {
-    return this.#withStep({ kind: 'filter', expr: { op: 'not', filter } });
+    return this.where({ op: 'not', filter });
   }
 
   whereAny(filters: readonly QueryFilter[]): QueryBuilder<TResult> {
-    return this.#withStep({ kind: 'filter', expr: { op: 'or', filters: copyBoundedArray(filters, 'whereAny() filters') } });
+    return this.where({ op: 'or', filters: copyBoundedArray(filters, 'whereAny() filters') });
   }
 
   whereAll(filters: readonly QueryFilter[]): QueryBuilder<TResult> {
-    return this.#withStep({ kind: 'filter', expr: { op: 'and', filters: copyBoundedArray(filters, 'whereAll() filters') } });
+    return this.where({ op: 'and', filters: copyBoundedArray(filters, 'whereAll() filters') });
   }
 
   hasLink(opts?: HasLinkOptions): QueryBuilder<TResult> {
@@ -1091,7 +1092,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   search(index: string, query: string, opts?: SearchOptions): QueryBuilder<TResult> {
-    return this.score({
+    return this.#withScore({
       kind: 'bm25f',
       index,
       query,
@@ -1103,23 +1104,23 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   near(index: string, vector: readonly number[], topK: number): QueryBuilder<TResult> {
-    return this.score({ kind: 'vectorNear', index, vector: copyBoundedArray(vector, 'near() vector'), topK });
+    return this.#withScore({ kind: 'vectorNear', index, vector: copyBoundedArray(vector, 'near() vector'), topK });
   }
 
   like(index: string, seedId: string, topK: number): QueryBuilder<TResult> {
-    return this.score({ kind: 'vectorLike', index, seedId, topK });
+    return this.#withScore({ kind: 'vectorLike', index, seedId, topK });
   }
 
   ranked(index: string): QueryBuilder<TResult> {
-    return this.score({ kind: 'rankIndex', index });
+    return this.#withScore({ kind: 'rankIndex', index });
   }
 
   fuzzy(field: string, query: string, maxDistance: 0 | 1 | 2): QueryBuilder<TResult> {
-    return this.score({ kind: 'fuzzyLabel', field, query, maxDistance });
+    return this.#withScore({ kind: 'fuzzyLabel', field, query, maxDistance });
   }
 
   recency(field: string, opts: RecencyOptions): QueryBuilder<TResult> {
-    return this.score({
+    return this.#withScore({
       kind: 'recencyDecay',
       field,
       nowMs: opts.nowMs,
@@ -1138,6 +1139,10 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   score(spec: QueryScore): QueryBuilder<TResult> {
+    return this.#withScore(copyQueryInput(spec));
+  }
+
+  #withScore(spec: QueryScore): QueryBuilder<TResult> {
     return this.#withStep({ kind: 'score', spec });
   }
 
@@ -1380,13 +1385,19 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     const rowsScanned = typeof exp['rows_scanned'] === 'number' ? exp['rows_scanned'] : 0;
     const rowsReturned = typeof exp['rows_returned'] === 'number' ? exp['rows_returned'] : 0;
     try {
-      warnFn({ accessPath, rowsScanned, rowsReturned, spec });
+      warnFn({ accessPath, rowsScanned, rowsReturned, spec: structuredClone(spec) });
     } catch {
       // Isolate user warning callback.
     }
   }
 
   toSpec(terminal?: QueryTerminal, explain?: boolean): QuerySpec {
+    return structuredClone(this.#spec(terminal, explain));
+  }
+
+  // Keep owned steps shared across branches and normal executions. Exports,
+  // diagnostic callbacks and watch registrations receive their own copies.
+  #spec(terminal?: QueryTerminal, explain?: boolean): QuerySpec {
     return {
       source: this.#source,
       ...(this.#steps.length > 0 && { steps: [...this.#steps] }),
@@ -1398,7 +1409,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   #run(terminal?: QueryTerminal, explain?: boolean): QueryAnswer {
     const finish = this.#observer?.start({ kind: 'read', ops: 1, watch: false, inUnit: this.#inUnit() });
     const wantExplain = explain ?? (this.#canTriggerUnindexedWalk() ? true : undefined);
-    const spec = this.toSpec(terminal, wantExplain);
+    const spec = this.#spec(terminal, wantExplain);
     let answer: QueryAnswer;
     try {
       answer = this.#db.query(spec);
@@ -1415,7 +1426,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   async #runAsync(terminal?: QueryTerminal, explain?: boolean): Promise<QueryAnswer> {
     const finish = this.#observer?.start({ kind: 'read', ops: 1, watch: false, inUnit: false });
     const wantExplain = explain ?? (this.#canTriggerUnindexedWalk() ? true : undefined);
-    const spec = this.toSpec(terminal, wantExplain);
+    const spec = this.#spec(terminal, wantExplain);
     let answer: QueryAnswer;
     try {
       answer = await this.#db.queryAsync(spec);

@@ -546,12 +546,10 @@ mod stage1c_hub_tests {
         engine.set_schema(&RawSchema { types, relations: BTreeMap::new() }).unwrap();
         let note_tid = engine.schema().type_by_name("Note").unwrap().id;
         let qe = QueryEngine::new(64);
-        let plan = LogicalPlan {
-            root: LogicalNode::Terminal {
-                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: note_tid, include_trashed: false })),
-                terminal: TerminalSpec::Count,
-            },
-        };
+        let plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: note_tid, include_trashed: false })),
+            terminal: TerminalSpec::Count,
+        });
         let hub = LiveQueryHub::from_engine(&engine, 8).unwrap();
         assert_eq!(hub.stats().latest_schema_epoch, engine.schema().epoch);
         let (wid, _) = hub

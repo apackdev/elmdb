@@ -1,9 +1,12 @@
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
+use elmdb_hardwood::backup::BACKUP_MARKER;
 use elmdb_storage::sync_dir;
 use elmdb_wire::{ElmdbError, ErrorCode, Result};
+
+use crate::BackupInto;
 
 /// Returns the parent directory of `path`, defaulting to `.` when `path` is a bare filename.
 pub(crate) fn parent_dir(path: &Path) -> &Path {
@@ -117,60 +120,18 @@ pub(crate) fn ensure_paths_disjoint(path_a: &Path, path_b: &Path) -> Result<()> 
     Ok(())
 }
 
-/// Atomically publishes a pre-fsynced sibling temporary file `tmp_path` to `target` without
-/// overwriting an existing file, and fsyncs the parent directory.
-///
-/// Uses `hard_link` on supporting filesystems and falls back to atomic `create_new` copy + fsync
-/// when the filesystem rejects hard links (`Unsupported`, `CrossesDevices`, `PermissionDenied`).
-pub(crate) fn atomic_publish_file_no_overwrite(tmp_path: &Path, target: &Path) -> Result<()> {
-    atomic_publish_file_no_overwrite_with(tmp_path, target, |src, dst| fs::hard_link(src, dst))
-}
-
-pub(crate) fn atomic_publish_file_no_overwrite_with<F>(tmp_path: &Path, target: &Path, link_fn: F) -> Result<()>
-where
-    F: FnOnce(&Path, &Path) -> std::io::Result<()>,
-{
+/// Publish the fully synced sibling via an atomic no-replace move or hard link.
+/// Filesystems without either operation must refuse publication. A copy to the
+/// final name would expose a partial dump to readers or leave one after a crash.
+pub(crate) fn atomic_publish_file_no_overwrite(tmp: tempfile::TempPath, target: &Path) -> Result<()> {
     elmdb_storage::failure_point!(
         FS_PUBLISH_RENAME at parent_dir(target),
         ElmdbError::new(ErrorCode::Io, format!("injected fs_publish failure for '{}'", target.display()))
     );
-    match link_fn(tmp_path, target) {
-        Ok(()) => {
-            let _ = fs::remove_file(tmp_path);
-            sync_dir(parent_dir(target))?;
-            Ok(())
-        }
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-            Err(ElmdbError::new(ErrorCode::AlreadyExists, format!("target '{}' already exists", target.display())))
-        }
-        Err(e)
-            if matches!(e.kind(), ErrorKind::Unsupported | ErrorKind::CrossesDevices | ErrorKind::PermissionDenied) =>
-        {
-            publish_file_create_new_fallback(tmp_path, target)
-        }
-        Err(e) => Err(ElmdbError::new(ErrorCode::Io, format!("cannot publish file '{}': {e}", target.display()))),
-    }
-}
-
-pub(crate) fn publish_file_create_new_fallback(tmp_path: &Path, target: &Path) -> Result<()> {
-    let mut dst = fs::OpenOptions::new().write(true).create_new(true).open(target).map_err(|e| {
-        if e.kind() == ErrorKind::AlreadyExists {
-            ElmdbError::new(ErrorCode::AlreadyExists, format!("target '{}' already exists", target.display()))
-        } else {
-            ElmdbError::new(ErrorCode::Io, format!("cannot create target file '{}': {e}", target.display()))
-        }
+    tmp.persist_noclobber(target).map_err(|e| {
+        let code = if e.error.kind() == ErrorKind::AlreadyExists { ErrorCode::AlreadyExists } else { ErrorCode::Io };
+        ElmdbError::new(code, format!("cannot publish file '{}': {}", target.display(), e.error))
     })?;
-    let copy_res = (|| -> std::io::Result<()> {
-        let mut src = fs::File::open(tmp_path)?;
-        std::io::copy(&mut src, &mut dst)?;
-        dst.sync_all()
-    })();
-    drop(dst);
-    if let Err(e) = copy_res {
-        let _ = fs::remove_file(target);
-        return Err(ElmdbError::new(ErrorCode::Io, format!("cannot publish file '{}': {e}", target.display())));
-    }
-    let _ = fs::remove_file(tmp_path);
     sync_dir(parent_dir(target))?;
     Ok(())
 }
@@ -298,36 +259,12 @@ pub(crate) fn atomic_publish_dir_new(staging: &Path, target_dir: &Path) -> Resul
     Ok(())
 }
 
-fn rollback_displaced_backup(old_aside: &Path, target_dir: &Path) {
-    if fs::rename(old_aside, target_dir).is_err() && target_dir.exists() {
-        // A concurrent `BackupInto::Backups` published a fresh `target_dir` while we rolled back;
-        // clean up our displaced `old_aside` so it is not left stranded.
-        let _ = fs::remove_dir_all(old_aside);
-    }
-}
-
-/// Atomically publishes a pre-synced sibling staging directory `staging` onto `target_dir`,
-/// replacing an existing non-empty directory ONLY if it contains `backup_marker`.
-///
-/// Uses a single atomic directory-exchange syscall on macOS (`renamex_np(RENAME_SWAP)`) and
-/// Linux (`renameat2(RENAME_EXCHANGE)`), falling back on Windows and FUSE/LazyFS to a
-/// crash-recoverable two-rename swap that records the target name in a sibling `.target` file
-/// so `cleanup_stray_backup_dirs` promotes an orphaned `old_aside` back to `target_dir` if the
-/// process crashed between renames.
-pub(crate) fn atomic_publish_dir_replace(
+/// Use atomic directory exchange where available. Otherwise keep the displaced
+/// generation in the private run directory until the new target is durable.
+fn atomic_publish_dir_replace<F>(
+    run: &mut tempfile::TempDir,
     staging: &Path,
     target_dir: &Path,
-    backup_marker: &str,
-    nonce: u64,
-) -> Result<()> {
-    atomic_publish_dir_replace_with(staging, target_dir, backup_marker, nonce, elmdb_os::swap_dirs_atomic)
-}
-
-pub(crate) fn atomic_publish_dir_replace_with<F>(
-    staging: &Path,
-    target_dir: &Path,
-    backup_marker: &str,
-    nonce: u64,
     swap_fn: F,
 ) -> Result<()>
 where
@@ -349,12 +286,12 @@ where
         return atomic_publish_dir_new(staging, target_dir);
     }
 
-    let _lease = elmdb_hardwood::backup::BackupLease::for_publication(&target_dir.join(backup_marker)).map_err(
+    let _lease = elmdb_hardwood::backup::BackupLease::for_publication(&target_dir.join(BACKUP_MARKER)).map_err(
         |err| match err.kind() {
             ErrorKind::NotFound => ElmdbError::new(
                 ErrorCode::AlreadyExists,
                 format!(
-                    "refusing to overwrite non-backup directory '{}' (missing {backup_marker})",
+                    "refusing to overwrite non-backup directory '{}' (missing {BACKUP_MARKER})",
                     target_dir.display()
                 ),
             ),
@@ -369,11 +306,16 @@ where
     sync_dir(staging)?;
 
     let parent = parent_dir(target_dir);
+    let run_dir = parent_dir(staging);
+    sync_dir(run_dir)?;
     match swap_fn(staging, target_dir) {
         Ok(()) => {
-            // `staging` now holds the displaced previous backup; `target_dir` was never absent.
-            let _ = fs::remove_dir_all(staging);
+            // The run owns the displaced generation at `staging` until both
+            // directories have been synchronized.
+            run.disable_cleanup(true);
             sync_dir(parent)?;
+            sync_dir(run_dir)?;
+            run.disable_cleanup(false);
             return Ok(());
         }
         Err(e) if elmdb_os::is_swap_unsupported(&e) => {}
@@ -382,245 +324,152 @@ where
         }
     }
 
-    let run_key = format!("{}-{nonce}", std::process::id());
-    let old_aside = parent.join(format!("{BACKUP_OLD_PREFIX}{run_key}"));
-    let target_meta = parent.join(format!("{BACKUP_OLD_PREFIX}{run_key}{BACKUP_OLD_TARGET_SUFFIX}"));
-    if let Some(target_name) = target_dir.file_name().and_then(|n| n.to_str()) {
-        let mut f = fs::File::create(&target_meta)
-            .map_err(|e| ElmdbError::new(ErrorCode::Io, format!("cannot record backup swap target: {e}")))?;
-        use std::io::Write as _;
-        f.write_all(target_name.as_bytes())
-            .map_err(|e| ElmdbError::new(ErrorCode::Io, format!("cannot write backup swap target: {e}")))?;
-        f.sync_all().map_err(|e| ElmdbError::new(ErrorCode::Io, format!("cannot sync backup swap target: {e}")))?;
-        sync_dir(parent)?;
-    }
-
-    // Windows refuses to rename a directory containing an open file,
-    // including our own marker. Readers hold a separate deny-delete directory
-    // handle, so a concurrent open still prevents this rename at the OS level.
+    let displaced = run_dir.join("old");
+    // Windows requires closing our own marker before moving the directory.
+    // Open readers still deny deletion through their directory handles.
     #[cfg(windows)]
     drop(_lease);
-    if let Err(e) = fs::rename(target_dir, &old_aside) {
-        let _ = fs::remove_file(&target_meta);
-        return Err(ElmdbError::new(ErrorCode::Io, format!("cannot stage old backup for swap: {e}")));
-    }
+    fs::rename(target_dir, &displaced)
+        .map_err(|e| ElmdbError::new(ErrorCode::Io, format!("cannot stage old backup for swap: {e}")))?;
+    run.disable_cleanup(true);
+    // Make recovery possible before attempting the second rename.
+    sync_dir(run_dir)?;
+    sync_dir(parent)?;
     if let Err(e) = fs::rename(staging, target_dir) {
-        rollback_displaced_backup(&old_aside, target_dir);
-        let _ = fs::remove_file(&target_meta);
+        // A failed rollback must leave the old copy and its ownership record
+        // available to the next retry, even when a new target already exists.
+        if atomic_publish_dir_new(&displaced, target_dir).is_ok() {
+            run.disable_cleanup(false);
+        }
         return Err(ElmdbError::new(ErrorCode::Io, format!("cannot move backup into place: {e}")));
     }
-    struct OldAsideCleanup {
-        old_dir: PathBuf,
-        target_meta: PathBuf,
-    }
-    impl Drop for OldAsideCleanup {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.old_dir);
-            let _ = fs::remove_file(&self.target_meta);
-        }
-    }
-    let _old_cleanup = OldAsideCleanup { old_dir: old_aside, target_meta };
     sync_dir(parent)?;
+    sync_dir(run_dir)?;
+    run.disable_cleanup(false);
     Ok(())
 }
 
-const BACKUP_TMP_PREFIX: &str = ".elmdb-backup-tmp-";
-const BACKUP_OLD_PREFIX: &str = ".elmdb-backup-old-";
-const BACKUP_OLD_TARGET_SUFFIX: &str = ".target";
-const BACKUP_RUN_LOCK_PREFIX: &str = ".elmdb-backup-run-";
-const BACKUP_RUN_LOCK_SUFFIX: &str = ".lock";
+const RUN_PREFIX: &str = ".elmdb-backup-run-";
 
-/// Exclusive OS-level sibling lock guarding one in-flight backup's `-tmp-{key}` and `-old-{key}`
-/// directories without holding handles inside those directories (so Windows `fs::rename` never hits
-/// `ERROR_ACCESS_DENIED`). If a process crashes mid-backup, the OS releases this lock and a future
-/// `cleanup_stray_backup_dirs` sweep reclaims the orphaned staging/old directories safely.
-pub(crate) struct BackupRunLock {
-    file: Option<fs::File>,
-    path: PathBuf,
-    run_key: String,
+/// A directory prefix is never proof of ownership. The lock file binds an
+/// exclusively created run to its exact sibling destination. Compare native
+/// names as bytes so recovery never trims, decodes or guesses a pathname.
+fn owner_record(run_key: &str, target: &Path) -> Vec<u8> {
+    let name = target.file_name().expect("normalized backup target");
+    [b"elmdb-backup-run-v1\0".as_slice(), run_key.as_bytes(), b"\0", name.as_encoded_bytes(), b"\0"].concat()
 }
 
-#[cfg(unix)]
-fn same_file_inode(file: &fs::File, path: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    match (file.metadata(), fs::metadata(path)) {
-        (Ok(fm), Ok(pm)) => fm.dev() == pm.dev() && fm.ino() == pm.ino(),
-        _ => false,
-    }
+pub(crate) struct BackupRunLock {
+    // Drop the lock before TempDir cleanup, including on Windows.
+    owner: fs::File,
+    dir: tempfile::TempDir,
+    target: PathBuf,
+    abandoned: Vec<(fs::File, PathBuf)>,
 }
 
 impl BackupRunLock {
-    pub(crate) fn acquire(parent: &Path, pid: u32, nonce: u64) -> Result<Self> {
-        let run_key = format!("{pid}-{nonce}");
-        let path = parent.join(format!("{BACKUP_RUN_LOCK_PREFIX}{run_key}{BACKUP_RUN_LOCK_SUFFIX}"));
-        for _ in 0..16 {
-            let file = fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&path).map_err(
-                |e| ElmdbError::new(ErrorCode::Io, format!("cannot open backup run lock '{}': {e}", path.display())),
-            )?;
-            file.lock().map_err(|e| {
-                ElmdbError::new(ErrorCode::Io, format!("cannot lock backup run lock '{}': {e}", path.display()))
-            })?;
-            #[cfg(unix)]
-            if !same_file_inode(&file, &path) {
-                let _ = file.unlock();
-                drop(file);
+    pub(crate) fn acquire(target: &Path) -> Result<Self> {
+        let parent = parent_dir(target);
+        if target.file_name().is_some_and(|name| name.as_encoded_bytes().starts_with(RUN_PREFIX.as_bytes())) {
+            return Err(ElmdbError::new(ErrorCode::InvalidArgument, "reserved backup run directory name"));
+        }
+        let dir = tempfile::Builder::new()
+            .prefix(RUN_PREFIX)
+            .tempdir_in(parent)
+            .map_err(|e| ElmdbError::new(ErrorCode::Io, format!("cannot create backup run: {e}")))?;
+        let owner = fs::File::create_new(dir.path().join("owner"))
+            .map_err(|e| ElmdbError::new(ErrorCode::Io, format!("cannot create backup record: {e}")))?;
+        owner.lock().map_err(|e| ElmdbError::new(ErrorCode::Io, format!("cannot lock backup run: {e}")))?;
+        let mut run = Self { owner, dir, target: target.to_owned(), abandoned: Vec::new() };
+        let record = owner_record(run.run_key(), target);
+        run.owner
+            .write_all(&record)
+            .and_then(|()| run.owner.sync_all())
+            .map_err(|e| ElmdbError::new(ErrorCode::Io, format!("cannot record backup run: {e}")))?;
+        sync_dir(run.dir.path())?;
+        sync_dir(parent)?;
+        run.recover()?;
+        Ok(run)
+    }
+
+    fn run_key(&self) -> &str {
+        self.dir.path().file_name().and_then(|n| n.to_str()).expect("generated ASCII run name")
+    }
+
+    pub(crate) fn staging(&self) -> PathBuf {
+        self.dir.path().join("new")
+    }
+
+    fn recover(&mut self) -> Result<()> {
+        let target = self.target.as_path();
+        let entries = fs::read_dir(parent_dir(target))
+            .map_err(|e| ElmdbError::new(ErrorCode::Io, format!("cannot read backup parent: {e}")))?;
+        for entry in entries.flatten() {
+            let Ok(key) = entry.file_name().into_string() else { continue };
+            if !key.starts_with(RUN_PREFIX) || key == self.run_key() || !entry.file_type().is_ok_and(|t| t.is_dir()) {
                 continue;
             }
-            return Ok(Self { file: Some(file), path, run_key });
-        }
-        Err(ElmdbError::new(
-            ErrorCode::Io,
-            format!("cannot stabilize backup run lock '{}' after concurrent unlinks", path.display()),
-        ))
-    }
-
-    pub(crate) fn run_key(&self) -> &str {
-        &self.run_key
-    }
-}
-
-impl Drop for BackupRunLock {
-    fn drop(&mut self) {
-        if let Some(file) = self.file.take() {
-            #[cfg(unix)]
-            {
-                if same_file_inode(&file, &self.path) {
-                    let _ = fs::remove_file(&self.path);
-                }
-                let _ = file.unlock();
-                drop(file);
+            let path = entry.path();
+            let owner = path.join("owner");
+            if !fs::symlink_metadata(&owner).is_ok_and(|m| m.is_file()) {
+                continue;
             }
-            #[cfg(not(unix))]
-            {
-                let _ = file.unlock();
-                drop(file);
-                let _ = fs::remove_file(&self.path);
+            let Ok(mut file) = fs::File::options().read(true).write(true).open(&owner) else { continue };
+            if file.try_lock().is_err() {
+                continue;
             }
-        }
-    }
-}
+            let expected = owner_record(&key, target);
+            let mut actual = Vec::new();
+            if (&mut file).take(expected.len() as u64 + 1).read_to_end(&mut actual).is_err() || actual != expected {
+                continue;
+            }
 
-fn read_safe_single_component_name(meta_path: &Path) -> Option<String> {
-    let raw = fs::read_to_string(meta_path).ok()?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains(['/', '\\', '\0']) || trimmed == "." || trimmed == ".." {
-        return None;
-    }
-    Some(trimmed.to_owned())
-}
-
-/// Removes orphaned `.elmdb-backup-tmp-*`, `.elmdb-backup-old-*`, and stale `.elmdb-backup-run-*.lock`
-/// entries in `parent` left behind by a crashed backup, skipping any run whose OS lock is still held.
-///
-/// Crash-safety invariant: if an unlocked `.elmdb-backup-old-{run_key}` directory was displaced
-/// during a fallback two-rename swap and its target directory is currently missing, it is
-/// **promoted back** to `target_dir` instead of deleted so a crash between renames never destroys
-/// the sole surviving backup.
-pub(crate) fn cleanup_stray_backup_dirs(parent: &Path, target_hint: Option<&Path>, skip_run_key: Option<&str>) {
-    let Ok(entries) = fs::read_dir(parent) else {
-        return;
-    };
-    let names: Vec<String> = entries.flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
-    for name in names {
-        let (run_key, kind) = if let Some(k) = name.strip_prefix(BACKUP_TMP_PREFIX) {
-            (k, 0u8) // tmp dir
-        } else if let Some(k) =
-            name.strip_prefix(BACKUP_OLD_PREFIX).and_then(|s| s.strip_suffix(BACKUP_OLD_TARGET_SUFFIX))
-        {
-            (k, 3u8) // old target sidecar
-        } else if let Some(k) = name.strip_prefix(BACKUP_OLD_PREFIX) {
-            (k, 1u8) // old dir
-        } else if let Some(k) =
-            name.strip_prefix(BACKUP_RUN_LOCK_PREFIX).and_then(|s| s.strip_suffix(BACKUP_RUN_LOCK_SUFFIX))
-        {
-            (k, 2u8) // run lock
-        } else {
-            continue;
-        };
-        if run_key.is_empty() || skip_run_key == Some(run_key) {
-            continue;
-        }
-        let lock_path = parent.join(format!("{BACKUP_RUN_LOCK_PREFIX}{run_key}{BACKUP_RUN_LOCK_SUFFIX}"));
-        let held_lock = match fs::OpenOptions::new().read(true).write(true).open(&lock_path) {
-            Ok(f) => match f.try_lock() {
-                Ok(()) => {
-                    #[cfg(unix)]
-                    if !same_file_inode(&f, &lock_path) {
-                        let _ = f.unlock();
+            let old = path.join("old");
+            match fs::symlink_metadata(&old) {
+                Ok(m) if m.is_dir() => {
+                    if !fs::symlink_metadata(old.join(BACKUP_MARKER)).is_ok_and(|m| m.is_file()) {
                         continue;
                     }
-                    Some(f)
-                }
-                Err(_) => continue,
-            },
-            Err(e) if e.kind() == ErrorKind::NotFound => None,
-            Err(_) => continue,
-        };
-        let target_meta_path = parent.join(format!("{BACKUP_OLD_PREFIX}{run_key}{BACKUP_OLD_TARGET_SUFFIX}"));
-        match kind {
-            0 => {
-                let dir_path = parent.join(&name);
-                if fs::symlink_metadata(&dir_path).is_ok_and(|m| m.is_dir()) {
-                    let _ = fs::remove_dir_all(&dir_path);
-                }
-            }
-            1 => {
-                let dir_path = parent.join(&name);
-                if fs::symlink_metadata(&dir_path).is_ok_and(|m| m.is_dir()) {
-                    let restore_target = read_safe_single_component_name(&target_meta_path)
-                        .map(|n| parent.join(n))
-                        .or_else(|| target_hint.map(Path::to_path_buf));
-                    match restore_target {
-                        Some(ref dst) if !dst.exists() => {
-                            // Target disappeared because a fallback swap crashed between renames:
-                            // promote `old_aside` back to `dst` instead of deleting the only copy!
-                            if fs::rename(&dir_path, dst).is_ok() {
-                                let _ = fs::remove_file(&target_meta_path);
-                                let _ = sync_dir(parent);
-                            }
-                        }
-                        Some(_) => {
-                            let _ = fs::remove_dir_all(&dir_path);
-                            let _ = fs::remove_file(&target_meta_path);
-                        }
-                        None => {
-                            // No target hint and no `.target` file: only delete if it does not look like
-                            // a live backup directory (fail-safe against destroying an unlinked backup).
-                            if !dir_path.join(".elmdb-backup").exists() {
-                                let _ = fs::remove_dir_all(&dir_path);
-                            }
-                        }
+                    // Publication accepts a caller-recreated empty directory. Restore
+                    // before copying, so a failed retry still leaves the backup usable.
+                    let (_, existing) = normalize_non_symlink_target_dir(target)?;
+                    let empty = match existing {
+                        None => true,
+                        Some(m) if m.is_dir() => fs::read_dir(target).is_ok_and(|mut entries| entries.next().is_none()),
+                        Some(_) => false,
+                    };
+                    if empty {
+                        atomic_publish_dir_new(&old, target)?;
                     }
                 }
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                _ => continue,
             }
-            3 => {
-                let old_dir = parent.join(format!("{BACKUP_OLD_PREFIX}{run_key}"));
-                if !old_dir.exists() {
-                    let _ = fs::remove_file(&target_meta_path);
-                }
-            }
-            _ => {}
+            // A target already existing does not establish a successful swap.
+            // Hold the prior run until this operation publishes a complete copy.
+            self.abandoned.push((file, path));
         }
-        let tmp_still = parent.join(format!("{BACKUP_TMP_PREFIX}{run_key}")).exists();
-        let old_still = parent.join(format!("{BACKUP_OLD_PREFIX}{run_key}")).exists();
-        if let Some(f) = held_lock {
-            #[cfg(unix)]
-            {
-                if !tmp_still && !old_still && same_file_inode(&f, &lock_path) {
-                    let _ = fs::remove_file(&lock_path);
-                }
-                let _ = f.unlock();
-                drop(f);
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = f.unlock();
-                drop(f);
-                if !tmp_still && !old_still {
-                    let _ = fs::remove_file(&lock_path);
-                }
-            }
+        Ok(())
+    }
+
+    pub(crate) fn publish(self, into: BackupInto) -> Result<()> {
+        self.publish_with(into, elmdb_os::swap_dirs_atomic)
+    }
+
+    fn publish_with<F>(mut self, into: BackupInto, swap_fn: F) -> Result<()>
+    where
+        F: FnOnce(&Path, &Path) -> std::io::Result<()>,
+    {
+        let staging = self.staging();
+        match into {
+            BackupInto::New => atomic_publish_dir_new(&staging, &self.target)?,
+            BackupInto::Backups => atomic_publish_dir_replace(&mut self.dir, &staging, &self.target, swap_fn)?,
         }
+        for (owner, path) in self.abandoned.drain(..) {
+            drop(owner);
+            let _ = fs::remove_dir_all(path);
+        }
+        Ok(())
     }
 }
 
@@ -628,191 +477,158 @@ pub(crate) fn cleanup_stray_backup_dirs(parent: &Path, target_hint: Option<&Path
 mod tests {
     use super::*;
 
-    #[test]
-    fn cleanup_stray_backup_dirs_retains_lock_while_tmp_or_old_still_exists() {
-        let dir = tempfile::tempdir().unwrap();
-        let parent = dir.path();
+    fn generation(path: &Path, data: &[u8]) {
+        fs::create_dir(path).unwrap();
+        fs::write(path.join(BACKUP_MARKER), b"elmdb-v2-backup\n").unwrap();
+        fs::write(path.join("data"), data).unwrap();
+    }
 
-        // Regular files (not dirs) are left untouched by `remove_dir_all`, keeping `tmp_still` / `old_still` true.
-        let tmp_marker = parent.join(format!("{BACKUP_TMP_PREFIX}k1"));
-        let lock1 = parent.join(format!("{BACKUP_RUN_LOCK_PREFIX}k1{BACKUP_RUN_LOCK_SUFFIX}"));
-        fs::write(&tmp_marker, b"keep").unwrap();
-        fs::write(&lock1, b"").unwrap();
-
-        let old_marker = parent.join(format!("{BACKUP_OLD_PREFIX}k2"));
-        let lock2 = parent.join(format!("{BACKUP_RUN_LOCK_PREFIX}k2{BACKUP_RUN_LOCK_SUFFIX}"));
-        fs::write(&old_marker, b"keep").unwrap();
-        fs::write(&lock2, b"").unwrap();
-
-        let lock3 = parent.join(format!("{BACKUP_RUN_LOCK_PREFIX}k3{BACKUP_RUN_LOCK_SUFFIX}"));
-        fs::write(&lock3, b"").unwrap();
-
-        cleanup_stray_backup_dirs(parent, None, None);
-
-        assert!(lock1.exists(), "lock must remain while tmp entry still exists");
-        assert!(lock2.exists(), "lock must remain while old entry still exists");
-        assert!(!lock3.exists(), "orphan lock with neither tmp nor old must be removed");
+    // Preserve the exact disk state after the first fallback rename, including
+    // the ownership record, while releasing the OS lock as on process exit.
+    fn interrupt(target: &Path) -> PathBuf {
+        let mut run = BackupRunLock::acquire(target).unwrap();
+        assert_eq!(run.dir.path().file_name().unwrap(), run.run_key());
+        generation(&run.staging(), b"incoming");
+        let path = run.dir.path().to_owned();
+        fs::rename(target, path.join("old")).unwrap();
+        run.dir.disable_cleanup(true);
+        path
     }
 
     #[test]
-    fn cleanup_stray_backup_dirs_promotes_old_aside_when_target_is_missing_and_deletes_when_present() {
-        let dir = tempfile::tempdir().unwrap();
-        let parent = dir.path();
-        let target = parent.join("backup-latest");
-        let old_dir = parent.join(format!("{BACKUP_OLD_PREFIX}999-1"));
-        let target_meta = parent.join(format!("{BACKUP_OLD_PREFIX}999-1{BACKUP_OLD_TARGET_SUFFIX}"));
+    fn recover_missing_or_empty_target_before_copy_even_on_failed_retry() {
+        use crate::{Database, OpenOptions};
 
-        // Simulate crash between first rename (target -> old_aside) and second rename (staging -> target).
-        fs::create_dir(&old_dir).unwrap();
-        fs::write(old_dir.join(".elmdb-backup"), b"elmdb-v2-backup\n").unwrap();
-        fs::write(old_dir.join("data.mdb"), b"precious-backup").unwrap();
-        fs::write(&target_meta, b"backup-latest").unwrap();
-
-        cleanup_stray_backup_dirs(parent, Some(&target), None);
-
-        assert!(target.is_dir(), "unlocked old_aside must be promoted back to missing target_dir");
-        assert_eq!(fs::read(target.join("data.mdb")).unwrap(), b"precious-backup");
-        assert!(!old_dir.exists());
-        assert!(!target_meta.exists());
-
-        // When target_dir ALREADY exists, an unlocked old_aside is stale and removed cleanly.
-        let old_dir2 = parent.join(format!("{BACKUP_OLD_PREFIX}999-2"));
-        let target_meta2 = parent.join(format!("{BACKUP_OLD_PREFIX}999-2{BACKUP_OLD_TARGET_SUFFIX}"));
-        fs::create_dir(&old_dir2).unwrap();
-        fs::write(old_dir2.join(".elmdb-backup"), b"elmdb-v2-backup\n").unwrap();
-        fs::write(&target_meta2, b"backup-latest").unwrap();
-
-        cleanup_stray_backup_dirs(parent, Some(&target), None);
-
-        assert!(target.is_dir());
-        assert_eq!(fs::read(target.join("data.mdb")).unwrap(), b"precious-backup");
-        assert!(!old_dir2.exists());
-        assert!(!target_meta2.exists());
-    }
-
-    #[test]
-    fn atomic_publish_dir_replace_uses_swap_and_falls_back_cleanly_on_unsupported() {
-        let dir = tempfile::tempdir().unwrap();
-        let parent = dir.path();
-        let target = parent.join("bak");
-        fs::create_dir(&target).unwrap();
-        fs::write(target.join(".elmdb-backup"), b"elmdb-v2-backup\n").unwrap();
-        fs::write(target.join("gen.txt"), b"v1").unwrap();
-
-        // 1. Real atomic swap path (macOS/Linux; falls back on Windows).
-        let staging1 = parent.join(".elmdb-backup-tmp-test-1");
-        fs::create_dir(&staging1).unwrap();
-        fs::write(staging1.join(".elmdb-backup"), b"elmdb-v2-backup\n").unwrap();
-        fs::write(staging1.join("gen.txt"), b"v2").unwrap();
-        atomic_publish_dir_replace(&staging1, &target, ".elmdb-backup", 1).unwrap();
-        assert_eq!(fs::read(target.join("gen.txt")).unwrap(), b"v2");
-        assert!(!staging1.exists());
-
-        // 2. Forced Unsupported fallback path (Windows/FUSE simulation).
-        let staging2 = parent.join(".elmdb-backup-tmp-test-2");
-        fs::create_dir(&staging2).unwrap();
-        fs::write(staging2.join(".elmdb-backup"), b"elmdb-v2-backup\n").unwrap();
-        fs::write(staging2.join("gen.txt"), b"v3").unwrap();
-        atomic_publish_dir_replace_with(&staging2, &target, ".elmdb-backup", 2, |_, _| {
-            Err(std::io::Error::new(ErrorKind::Unsupported, "simulated FUSE"))
-        })
-        .unwrap();
-        assert_eq!(fs::read(target.join("gen.txt")).unwrap(), b"v3");
-        assert!(!staging2.exists());
-        assert!(!parent.join(format!("{BACKUP_OLD_PREFIX}{}-2", std::process::id())).exists());
-        assert!(
-            !parent.join(format!("{BACKUP_OLD_PREFIX}{}-2{BACKUP_OLD_TARGET_SUFFIX}", std::process::id())).exists()
-        );
-
-        // 3. Non-unsupported error from `swap_fn` MUST propagate as Io error without falling back!
-        let staging3 = parent.join(".elmdb-backup-tmp-test-3");
-        fs::create_dir(&staging3).unwrap();
-        fs::write(staging3.join(".elmdb-backup"), b"elmdb-v2-backup\n").unwrap();
-        fs::write(staging3.join("gen.txt"), b"v4").unwrap();
-        assert!(!elmdb_os::is_swap_unsupported(&std::io::Error::new(ErrorKind::PermissionDenied, "denied")));
-        let err = atomic_publish_dir_replace_with(&staging3, &target, ".elmdb-backup", 3, |_, _| {
-            Err(std::io::Error::new(ErrorKind::PermissionDenied, "denied"))
-        })
-        .unwrap_err();
-        assert_eq!(err.code, ErrorCode::Io);
-        assert_eq!(fs::read(target.join("gen.txt")).unwrap(), b"v3", "target untouched on swap error");
-        let _ = fs::remove_dir_all(&staging3);
-
-        // 4. Fallback rename failure when `target` is concurrently recreated cleans up `old_aside`!
-        let staging4 = parent.join(".elmdb-backup-tmp-test-4");
-        fs::create_dir(&staging4).unwrap();
-        fs::write(staging4.join(".elmdb-backup"), b"elmdb-v2-backup\n").unwrap();
-        let target_for_race = target.clone();
-        let staging_for_race = staging4.clone();
-        let err = atomic_publish_dir_replace_with(&staging4, &target, ".elmdb-backup", 4, |_, _| {
-            // Remove `staging4` so fallback `fs::rename(staging4, target)` fails, while recreating
-            // `target` won't happen until after `old_aside` move; test rollback-restore directly too:
-            let _ = fs::remove_dir_all(&staging_for_race);
-            Err(std::io::Error::new(ErrorKind::Unsupported, "simulated FUSE"))
-        })
-        .unwrap_err();
-        assert_eq!(err.code, ErrorCode::Io);
-        assert_eq!(fs::read(target_for_race.join("gen.txt")).unwrap(), b"v3", "rollback must restore target");
-
-        // 5. `read_safe_single_component_name` rejects empty, separators, NUL, `.`, `..` and accepts valid names.
-        let meta = parent.join("test-meta.target");
-        for bad in ["", "   ", ".", "..", "a/b", "a\\b", "a\0b"] {
-            fs::write(&meta, bad).unwrap();
-            assert_eq!(read_safe_single_component_name(&meta), None, "must reject {bad:?}");
+        for recreate in [false, true] {
+            let parent = tempfile::tempdir().unwrap();
+            let db = Database::open(parent.path().join("live"), OpenOptions::default()).unwrap();
+            let target = parent.path().join("latest");
+            db.set_counter("generation", 1).unwrap();
+            db.backup_into(&target, BackupInto::New).unwrap();
+            let abandoned = interrupt(&target);
+            if recreate {
+                fs::create_dir(&target).unwrap();
+            }
+            db.set_counter("generation", 2).unwrap();
+            let retry = BackupRunLock::acquire(&target).unwrap();
+            // No new copy was produced. Publication must fail without losing the old one.
+            assert_eq!(retry.publish(BackupInto::Backups).unwrap_err().code, ErrorCode::Io);
+            let read_generation = || {
+                let copy =
+                    Database::open_existing(&target, OpenOptions { read_only: true, ..Default::default() }).unwrap();
+                let value = copy.get_counter("generation").unwrap();
+                copy.close().unwrap();
+                value
+            };
+            assert_eq!(read_generation(), 1);
+            db.backup_into(&target, BackupInto::Backups).unwrap();
+            assert_eq!(read_generation(), 2);
+            assert!(!abandoned.exists());
         }
-        fs::write(&meta, "  good-backup \n").unwrap();
-        assert_eq!(read_safe_single_component_name(&meta).as_deref(), Some("good-backup"));
-        let _ = fs::remove_file(&meta);
+    }
 
-        // 6. `cleanup_stray_backup_dirs` with `target_hint = None` preserves `.elmdb-backup`-marked old dir,
-        //    deletes unmarked old dir, preserves `.target` when old dir exists, and deletes orphaned `.target`.
-        let cleanup_root = tempfile::tempdir().unwrap();
-        let old_marked = cleanup_root.path().join(format!("{BACKUP_OLD_PREFIX}marked"));
-        fs::create_dir(&old_marked).unwrap();
-        fs::write(old_marked.join(".elmdb-backup"), b"elmdb-v2-backup\n").unwrap();
-        let old_unmarked = cleanup_root.path().join(format!("{BACKUP_OLD_PREFIX}unmarked"));
-        fs::create_dir(&old_unmarked).unwrap();
-        let orphan_target = cleanup_root.path().join(format!("{BACKUP_OLD_PREFIX}orphan{BACKUP_OLD_TARGET_SUFFIX}"));
-        fs::write(&orphan_target, b"gone").unwrap();
-        let live_old = cleanup_root.path().join(format!("{BACKUP_OLD_PREFIX}live"));
-        fs::create_dir(&live_old).unwrap();
-        fs::write(live_old.join(".elmdb-backup"), b"elmdb-v2-backup\n").unwrap();
-        let live_target = cleanup_root.path().join(format!("{BACKUP_OLD_PREFIX}live{BACKUP_OLD_TARGET_SUFFIX}"));
-        fs::write(&live_target, b"..").unwrap(); // invalid component -> falls into `None` arm so `live_old` stays!
+    #[test]
+    fn preserve_displaced_copy_until_a_successful_publication() {
+        let parent = tempfile::tempdir().unwrap();
+        let target = parent.path().join("backup");
+        generation(&target, b"previous");
+        let abandoned = interrupt(&target);
+        generation(&target, b"concurrent");
+        let retry = BackupRunLock::acquire(&target).unwrap();
+        generation(&retry.staging(), b"incoming");
+        let err = retry.publish_with(BackupInto::Backups, |_, _| Err(ErrorKind::PermissionDenied.into())).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Io);
+        assert_eq!(fs::read(target.join("data")).unwrap(), b"concurrent");
+        assert_eq!(fs::read(abandoned.join("old/data")).unwrap(), b"previous");
 
-        cleanup_stray_backup_dirs(cleanup_root.path(), None, None);
-        assert!(old_marked.exists(), "marked backup dir with no target hint must be preserved");
-        assert!(!old_unmarked.exists(), "unmarked old dir with no target hint must be deleted");
-        assert!(!orphan_target.exists(), "orphaned .target sidecar must be deleted");
-        assert!(live_target.exists(), ".target sidecar for surviving old dir must be preserved");
+        let retry = BackupRunLock::acquire(&target).unwrap();
+        generation(&retry.staging(), b"final");
+        let run_path = retry.dir.path().to_owned();
+        retry.publish_with(BackupInto::Backups, |_, _| Err(ErrorKind::Unsupported.into())).unwrap();
+        assert_eq!(fs::read(target.join("data")).unwrap(), b"final");
+        assert!(!abandoned.exists());
+        assert!(!run_path.exists());
+    }
 
-        // 7. `rollback_displaced_backup`: when target already exists (non-empty), old_aside is deleted;
-        //    when target does not exist, old_aside is restored to target (NOT deleted!).
-        let rb_root = tempfile::tempdir().unwrap();
-        let rb_old = rb_root.path().join("old1");
-        let rb_dst = rb_root.path().join("dst1");
-        fs::create_dir(&rb_old).unwrap();
-        fs::write(rb_old.join("f.txt"), b"old").unwrap();
-        fs::create_dir(&rb_dst).unwrap();
-        fs::write(rb_dst.join("f.txt"), b"concurrent").unwrap();
-        rollback_displaced_backup(&rb_old, &rb_dst);
-        assert!(!rb_old.exists(), "displaced old_aside must be deleted when concurrent target exists");
-        assert_eq!(fs::read(rb_dst.join("f.txt")).unwrap(), b"concurrent");
+    #[test]
+    fn failed_second_rename_restores_the_previous_backup() {
+        let parent = tempfile::tempdir().unwrap();
+        let target = parent.path().join("backup");
+        generation(&target, b"previous");
+        let run = BackupRunLock::acquire(&target).unwrap();
+        generation(&run.staging(), b"incoming");
+        let err = run
+            .publish_with(BackupInto::Backups, |staging, _| {
+                fs::remove_dir_all(staging)?;
+                Err(ErrorKind::Unsupported.into())
+            })
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Io);
+        assert_eq!(fs::read(target.join("data")).unwrap(), b"previous");
+        assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 1);
+    }
 
-        let rb_old2 = rb_root.path().join("old2");
-        let rb_dst2 = rb_root.path().join("dst2");
-        fs::create_dir(&rb_old2).unwrap();
-        fs::write(rb_old2.join("f.txt"), b"restored").unwrap();
-        rollback_displaced_backup(&rb_old2, &rb_dst2);
-        assert!(!rb_old2.exists());
-        assert_eq!(fs::read(rb_dst2.join("f.txt")).unwrap(), b"restored");
+    #[test]
+    fn recovery_requires_exact_owner_and_released_lock() {
+        let parent = tempfile::tempdir().unwrap();
+        let target = parent.path().join(" backup");
+        generation(&target, b"previous");
+        let abandoned = interrupt(&target);
+        // The name is significant, including whitespace.
+        let sibling = parent.path().join("backup");
+        let run = BackupRunLock::acquire(&sibling).unwrap();
+        generation(&run.staging(), b"sibling");
+        run.publish(BackupInto::New).unwrap();
+        assert_eq!(fs::read(abandoned.join("old/data")).unwrap(), b"previous");
 
-        // When rename fails AND target_dir does NOT exist (missing parent), old_aside MUST be preserved!
-        let rb_old3 = rb_root.path().join("old3");
-        let rb_missing_parent_dst = rb_root.path().join("no-such-parent").join("dst3");
-        fs::create_dir(&rb_old3).unwrap();
-        fs::write(rb_old3.join("f.txt"), b"keep").unwrap();
-        rollback_displaced_backup(&rb_old3, &rb_missing_parent_dst);
-        assert!(rb_old3.exists(), "failed rename without an existing target_dir must NOT delete old_aside");
+        let owner = abandoned.join("owner");
+        let record = fs::read(&owner).unwrap();
+        fs::remove_file(&owner).unwrap();
+        let keep = BackupRunLock::acquire(&target).unwrap();
+        generation(&keep.staging(), b"active");
+        fs::write(&owner, &record[..record.len() - 1]).unwrap();
+        let run = BackupRunLock::acquire(&target).unwrap();
+        generation(&run.staging(), b"final");
+        run.publish(BackupInto::New).unwrap();
+        assert_eq!(fs::read(abandoned.join("old/data")).unwrap(), b"previous");
+        assert_eq!(fs::read(keep.staging().join("data")).unwrap(), b"active");
+        assert_eq!(fs::read(target.join("data")).unwrap(), b"final");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recovery_preserves_non_utf8_names() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let parent = tempfile::tempdir().unwrap();
+        let target = parent.path().join(OsStr::from_bytes(b"latest-\xff"));
+        generation(&target, b"previous");
+        interrupt(&target);
+        let _retry = BackupRunLock::acquire(&target).unwrap();
+        assert_eq!(fs::read(target.join("data")).unwrap(), b"previous");
+    }
+
+    #[test]
+    fn dump_publication_exposes_only_a_complete_file() {
+        let parent = tempfile::tempdir().unwrap();
+        let target = parent.path().join("export.json");
+        let mut tmp = tempfile::NamedTempFile::new_in(parent.path()).unwrap();
+        tmp.write_all(b"partial").unwrap();
+        drop(tmp);
+        assert!(!target.exists());
+        assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 0);
+
+        let mut tmp = tempfile::NamedTempFile::new_in(parent.path()).unwrap();
+        tmp.write_all(b"complete").unwrap();
+        tmp.as_file().sync_all().unwrap();
+        #[cfg(unix)]
+        let staged = tmp.as_file().metadata().unwrap();
+        atomic_publish_file_no_overwrite(tmp.into_temp_path(), &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"complete");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(staged.ino(), fs::metadata(&target).unwrap().ino());
+        }
     }
 }

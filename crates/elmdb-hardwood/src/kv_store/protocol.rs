@@ -450,7 +450,7 @@ pub(super) enum ActorCmd {
         reply: ReplyTx<ChangesResult>,
     },
     RefreshReadOnly {
-        reply: ReplyTx<Result<(), HardwoodError>>,
+        reply: ReplyTx<Result<Seq, HardwoodError>>,
     },
     Shutdown {
         reply: ReplyTx<()>,

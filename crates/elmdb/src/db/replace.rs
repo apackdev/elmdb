@@ -7,6 +7,7 @@ impl Database {
     pub(super) fn rebuild_engine_after_replacement(
         &self,
         old_engine: &Arc<EngineHandle>,
+        expected_epoch: u64,
     ) -> Result<(EngineHandle, u64, u64, u64)> {
         let new_engine = Engine::open_with_options(
             self.store.clone(),
@@ -14,11 +15,21 @@ impl Database {
             Arc::clone(&self.registry) as _,
             self.read_only,
         )?;
+        // Sibling handles have independent lifecycle gates. A later replacement
+        // must never consume hooks bound to the generation we just validated.
+        let verify = |schema: &CompiledSchema| {
+            if schema.replacement_epoch != expected_epoch {
+                return Err(ElmdbError::new(ErrorCode::DataReplaced, "database replaced again during reload"));
+            }
+            Ok(())
+        };
+        verify(&new_engine.schema())?;
         if !self.read_only {
             self.registry.mark_mismatched_order_indexes_rebuilding(&new_engine)?;
         }
         let (commit_seq, maint_seq, schema_epoch) = retry_on_snapshot_expired(|| {
             new_engine.with_read_pinned(|ro, ro_schema| {
+                verify(ro_schema)?;
                 let seq = read_commit_seq(ro, &new_engine.dbs())?;
                 let maint = read_maint_seq(ro, &new_engine.dbs())?;
                 Ok((seq, maint, ro_schema.epoch))
@@ -50,7 +61,7 @@ impl Database {
         self.forbid_inside_txn("replaceWith")?;
         let source = source_dir.as_ref();
         self.lifecycle.with_exclusive_replace(|old_eng| {
-            let _rc = self
+            let receipt = self
                 .store
                 .replace_with_dir_validated(source, |snap| {
                     let magic = snap.get(TREE_META, b"format_magic")?.ok_or_else(|| {
@@ -78,7 +89,8 @@ impl Database {
                 })
                 .map_err(|e| ElmdbError::from(StorageError::from(e)))?;
             self.query_engine.clear_cache();
-            let (new_eng, committed, maint_seq, schema_epoch) = self.rebuild_engine_after_replacement(old_eng)?;
+            let (new_eng, committed, maint_seq, schema_epoch) =
+                self.rebuild_engine_after_replacement(old_eng, receipt.replacement_epoch)?;
             self.hub.reset_clocks_for_replacement(committed, maint_seq, schema_epoch, self.watch_clock_ms());
             Ok((Some(new_eng), ()))
         })?;
@@ -101,12 +113,13 @@ impl Database {
             elmdb_storage::hook_catalog::META_HOOK_CATALOG,
         ];
         self.lifecycle.with_exclusive_replace(|old_eng| {
-            let _rc = self
+            let receipt = self
                 .store
                 .clear_with_meta(&[], PRESERVE_META_KEYS)
                 .map_err(|e| ElmdbError::from(StorageError::from(e)))?;
             self.query_engine.clear_cache();
-            let (new_eng, committed, maint_seq, schema_epoch) = self.rebuild_engine_after_replacement(old_eng)?;
+            let (new_eng, committed, maint_seq, schema_epoch) =
+                self.rebuild_engine_after_replacement(old_eng, receipt.replacement_epoch)?;
             self.hub.reset_clocks_for_replacement(committed, maint_seq, schema_epoch, self.watch_clock_ms());
             Ok((Some(new_eng), ()))
         })?;
@@ -146,7 +159,8 @@ impl Database {
             })?;
             if adopted {
                 self.query_engine.clear_cache();
-                let (new_eng, committed, maint_seq, schema_epoch) = self.rebuild_engine_after_replacement(old_eng)?;
+                let (new_eng, committed, maint_seq, schema_epoch) =
+                    self.rebuild_engine_after_replacement(old_eng, epoch)?;
                 self.hub.reset_clocks_for_replacement(committed, maint_seq, schema_epoch, self.watch_clock_ms());
                 Ok((Some(new_eng), true))
             } else {

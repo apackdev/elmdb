@@ -37,6 +37,64 @@ afterEach(() => {
 });
 
 describe('@elmdb/ears sans-I/O WatchPump', () => {
+  it('captures the published head after default transactions, raw receipts and aborts', async () => {
+    const handle = temps.open({ schema: watchSchema });
+    const clock = createFakeClock();
+    const engine = createEarsEngine({ database: handle.database, clock });
+    engine.create('Task', { title: 'initial', done: false }, 'd');
+    const values: unknown[] = [];
+    const read = () => engine.get('d')!.fields.title;
+    const watch = engine.watch(read, value => values.push(value));
+    clock.advance(0);
+    expect(values).toEqual(['initial']);
+
+    for (const mode of ['engine', 'raw', 'rollback']) {
+      let barrier: Promise<unknown> | undefined;
+      const unit = () => {
+        const before = read();
+        const script = `
+          const { Database } = require(${JSON.stringify(nativeElmdbPath)});
+          const { buildWireBatch } = require(${JSON.stringify(clientElmdbPath)});
+          const db = Database.open(${JSON.stringify(handle.path)});
+          db.executeWireBatch(buildWireBatch(b => b.patch('d', { title: ${JSON.stringify(mode)} })));
+          db.close();
+        `;
+        execFileSync(process.execPath, ['-e', script], { timeout: 10_000 });
+        expect(read()).toEqual(before);
+        barrier = watch.caughtUp({ soon: true }).then(() => values.at(-1));
+        if (mode === 'rollback') throw new Error('rollback');
+      };
+      if (mode === 'rollback') expect(() => engine.transact(unit)).toThrow('rollback');
+      else if (mode === 'raw') handle.database.transactWithReceipt(unit);
+      else engine.transact(unit);
+      clock.advance(0);
+      await expect(barrier).resolves.toBe(mode);
+    }
+    expect(values).toEqual(['initial', 'engine', 'raw', 'rollback']);
+    watch.stop();
+  });
+
+  it('read-only watches observe a peer commit while the writer stays open', async () => {
+    const handle = temps.open({ schema: watchSchema });
+    const writer = createEarsEngine({ database: handle.database });
+    writer.create('Task', { title: 'initial', done: false }, 'd');
+    const reader = openEngine({ path: handle.path, readOnly: true });
+    try {
+      const values: unknown[] = [];
+      const watch = reader.watch(() => reader.get('d')!.fields.title, title => values.push(title));
+      await watch.caughtUp({ soon: true });
+      expect(values.at(-1)).toBe('initial');
+      writer.patch('d', { title: 'barrier' });
+      await watch.caughtUp({ soon: true });
+      expect(values.at(-1)).toBe('barrier');
+      writer.patch('d', { title: 'automatic' });
+      await expect.poll(() => values.at(-1), { timeout: 5_000 }).toBe('automatic');
+      watch.stop();
+    } finally {
+      reader.admin.close();
+    }
+  });
+
   it('delivers initial state, selectively invalidates, deduplicates declarative results, and catches up cross-handle commits', () => {
     const handle = temps.open({ schema: watchSchema});
     const clock = createFakeClock(10_000);
@@ -1614,12 +1672,13 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
       const reader = openEngine({ path: dir, schema: watchSchema });
       try {
         const seen: number[] = [];
-        const w = reader.watch(
+        // The first wake subscription must attach after this read unwinds.
+        const w = reader.read(() => reader.watch(
           () => reader.query.of('Task').count(),
           (c) => {
             seen.push(c);
           },
-        );
+        ));
         await w.caughtUp({ soon: true });
         expect(seen).toEqual([0]);
 

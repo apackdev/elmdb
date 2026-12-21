@@ -70,6 +70,17 @@ afterEach(() => {
 });
 
 describe('@elmdb/ears engine, batches, hooks, schema evolution & durability', () => {
+  it.each(['dispose', 'disposeAll'])('retains live temporary databases when %s is refused', method => {
+    const handle = temps.open({ schema: baseSchema });
+    const dispose = method === 'dispose' ? handle.dispose : temps.disposeAll;
+    expect(() => handle.database.read(dispose)).toThrowError(expect.objectContaining({ code: 'READ_ONLY' }));
+    expect(fs.existsSync(handle.path)).toBe(true);
+    expect(handle.database.nextCounter('live')).toBe(1);
+    dispose();
+    expect(fs.existsSync(handle.path)).toBe(false);
+    handle.dispose();
+  });
+
   it('supports CRUD, intra-batch BatchSlot refs, edges, and rejects async batch callbacks', () => {
     expect(DATABASE_FORMAT).toBe('elmdb/3');
     const handle = temps.open({ schema: baseSchema });

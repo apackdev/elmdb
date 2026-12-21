@@ -155,6 +155,7 @@ jobs:
       - run: cargo xtask check-mutant-exclusions
       - run: python3 -B scripts/test-mutants-in-diff.py
       - run: python3 -B scripts/test-mutant-history.py
+      - run: python3 -B scripts/test-mutant-issues.py
       - run: python3 -B scripts/test-callgrind.py
       - name: binding
         run: |

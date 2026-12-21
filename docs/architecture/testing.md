@@ -173,18 +173,22 @@ workspace target directory.
   and the PR’s earlier final misses or damaged builds to the sample, counting overlaps once. A replay must be
   caught. A timeout, unviable build or missing outcome cannot clear it. Other timeouts are reported separately.
   Local and exhaustive runs also enforce the regression list when sampling is disabled.
-  Stage 1 misses that downstream suites catch stay out of history. The plan reads the latest `mutant-replay-<number>`
-  Actions artifact by creation time, combining ties. Each completed run carries the list forward, including
-  failures and cases since caught. If a retry uses a plan missing an earlier failure, the final check
-  preserves the evidence and requests **Re-run all jobs** to rebuild the plan.
-  Failed lookups and invalid archives fail the plan. A cancelled job can preserve only results already uploaded.
-  For permanent coverage, copy the final cargo-mutants name and run reference into the regression list.
-  The PR artifact lasts only as long as Actions retains it.
+  Stage 1 misses that downstream suites catch stay out of history. Each worker uploads its final failures
+  under a distinct name per PR, attempt and shard. The planner and final check read the latest
+  `mutant-replay-<number>` artifacts by creation time, combine ties and recover worker uploads from attempts
+  missing from the combined report. An interrupted publisher cannot overwrite earlier worker results.
+  A stale retry preserves those results and requests **Re-run all jobs** to rebuild the plan.
+  Failed lookups and invalid archives fail the plan. Recovery depends on Actions retaining uploaded results.
+  Locally, `--resume` reuses confirmed catches for the same diff. Retesting a case invalidates its old catch
+  before running it again.
 - **Scope.** Replay matches only cases listed in this platform’s current diff after the normal filters.
-  Match by file, operation and function. Keep every site at each recorded column, even if one site still
-  occupies the old line. A different operator can move onto that line. If a column has fewer sites than recorded,
-  keep all sites matching that file, operation and function. Review renamed files or functions when the plan
-  reports an unmatched case. Exclusions live in `.cargo/mutants.toml` or inline `// mutant-skip: PATTERN`
+  Match by file, operation and function. History and issue lists replay all plausible matches. To pin a case,
+  add its final cargo-mutants name and run reference to the regression list. By default this also replays
+  every match. Some reviewed pins carry a `# context:` fingerprint of the ordered source lines and their
+  neighbors at that column. Only an unchanged group can limit replay to those columns. If the context changes,
+  replay expands automatically. Keep the broader selection until every candidate has been reviewed.
+  The unfiltered plan reports unmatched pins in touched files so renames and removals can be checked.
+  Exclusions live in `.cargo/mutants.toml` or inline `// mutant-skip: PATTERN`
   comments checked by `cargo xtask check-mutant-exclusions`.
 - **Scheduling.** The Linux estimates in `COSTS` come from [run 50501939013](https://github.com/spankyed/elmdb/actions/runs/50501939013)
   and [run 50593420349](https://github.com/spankyed/elmdb/actions/runs/50593420349). Charge the owning crate’s
@@ -198,9 +202,11 @@ workspace target directory.
   up to 40 Linux shards with 20 at once, plus Windows-only) two-stage mutation testing on every push to `main` (per-commit concurrency
   group so back-to-back merges are never evicted) and on a weekly schedule. Failing sweeps open a commit-scoped GitHub
   issue labelled `mutants` with a machine-readable list of misses and unconfirmed replays by platform.
-  `verify-open-issues` uses `--mutants-file` to find moved sites on `HEAD` and requires a catch for every match
-  before closing an issue. Removed, renamed or unresolved sites require manual review. `.github/workflows/release.yml` fails closed on `v*` release tags while any `mutants` or
-  `mutants-model` issue remains open.
+  Only unfiltered main runs manage issues. A different base or different results get a separate report.
+  `verify-open-issues` checks every page of open issues. It uses `--mutants-file` for complete Linux-only
+  reports and requires a catch for every match. Before closing, it verifies the issue is unchanged and the
+  tested commit is still the tip of main. Removed, renamed or unresolved sites require manual review.
+  `.github/workflows/release.yml` blocks `v*` release tags while any `mutants` or `mutants-model` issue is open.
 - **Concurrency-model mutants (`.github/workflows/model-mutants.yml`, `scripts/mutants-models.py`):** runs on a weekly
   cron schedule and on demand (`workflow_dispatch`); mutates the code covered by the four Shuttle models (`locks`,
   `durability`, `lifecycle`, `invalidation`) under `--cfg shuttle` and tests each mutant against its

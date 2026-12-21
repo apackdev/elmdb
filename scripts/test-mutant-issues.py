@@ -59,7 +59,7 @@ class IssueTests(unittest.TestCase):
         (folder / "summary.json").write_text(json.dumps(dict(verified=caught, unconfirmed=pending)))
 
     def summary(self, shard="linux-0", *, missed=(), unconfirmed=(), damaged=()):
-        path = Path(f"reports/mutants-main-{shard}/summary.json")
+        path = Path(f"reports/mutants-main-{shard}-attempt-{os.environ['GITHUB_RUN_ATTEMPT']}/summary.json")
         path.parent.mkdir(exist_ok=True, parents=True)
         path.write_text(json.dumps(dict(missed=missed, unconfirmed=unconfirmed, damaged=damaged)))
 
@@ -75,6 +75,7 @@ class IssueTests(unittest.TestCase):
             self.assertIn("github.ref == 'refs/heads/main' && !inputs.base && !inputs.files", condition)
         self.assertEqual(workflow.count("mutants-in-diff.py --recover"), 2)
         self.assertEqual(workflow.count("target/mutants-in-diff/failures.json"), 2)
+        self.assertIn("pattern: mutants-main-*-attempt-*", workflow)
         self.assertIn("--exact-sites", workflow)
         self.assertIn("max-parallel: 8", workflow)
         self.assertIn("target/mutants-in-diff/explicit/summary.json", workflow)
@@ -140,10 +141,10 @@ class IssueTests(unittest.TestCase):
 
     def test_partial_reports_keep_recovered_failures_and_link_each_attempt(self):
         os.environ.update(SHARD_COUNT="2")
-        self.summary("linux-1")
         for attempt, case in [("1", FIRST), ("2", FIRST), ("3", SECOND)]:
             os.environ.update(RUN=f"run/attempts/{attempt}", GITHUB_RUN_ATTEMPT=attempt)
-            folder = Path("reports/mutants-main-linux-0")
+            self.summary("linux-1")
+            folder = Path(f"reports/mutants-main-linux-0-attempt-{attempt}")
             folder.mkdir(exist_ok=True)
             (folder / "failures.json").write_text(json.dumps([case]))
             if attempt == "3":
@@ -158,12 +159,38 @@ class IssueTests(unittest.TestCase):
             self.assertIn("Missing summaries for mutants-main-linux-0", body)
             self.assertNotIn("<!--", body)
 
+    def test_report_only_retry_links_previous_evidence_without_counting_it_as_current(self):
+        self.summary(missed=[FIRST])
+        folder = Path("reports/mutants-main-linux-0-attempt-2")
+        folder.mkdir()
+        (folder / "failures.json").write_text(json.dumps([SECOND]))
+        os.environ.update(RUN="run/attempts/3", GITHUB_RUN_ATTEMPT="3")
+        body = issues.report_body()
+        self.assertIn("Missing summaries for mutants-main-linux-0", body)
+        self.assertIn("run/attempts/3", body)
+        for attempt, case in [(1, FIRST), (2, SECOND)]:
+            self.assertIn(f"run/attempts/{attempt}", body)
+            self.assertIn(case, body)
+        self.assertNotIn("<!--", body)
+
+        # A complete newer summary supersedes both older results, including on a later report-only retry.
+        self.summary(unconfirmed=[FIRST])
+        full = issues.report_body()
+        self.assertIn(linux_report(FIRST), full)
+        self.assertNotIn(SECOND, full)
+        os.environ.update(RUN="run/attempts/4", GITHUB_RUN_ATTEMPT="4")
+        retry = issues.report_body()
+        self.assertIn("run/attempts/3", retry)
+        self.assertIn(FIRST, retry)
+        self.assertNotIn(SECOND, retry)
+        self.assertNotIn("<!--", retry)
+
     def test_oversized_reports_keep_manual_hold_and_full_artifact(self):
         cases = [f"crates/elmdb-query/src/exec/terminal.rs:{i}:42: replace && with || in eval_terminal"
                  for i in range(1, 350)]
         src = Path("crates/elmdb-query/src/exec/terminal.rs")
         src.parent.mkdir(parents=True)
-        src.write_text("a && b\n" * len(cases))
+        src.write_text("".join(f"a{i} && b\n" for i in range(len(cases))))
         self.summary(missed=cases)
         issues.main(["report"])
         report = self.created_issue(42)
@@ -192,6 +219,16 @@ class IssueTests(unittest.TestCase):
         self.assertEqual(issues.proven_cases(pair), [])
         self.summary(missed=[FIRST.replace(":2:1:", ":300:1:"), "file:bad:0: truncated"])
         self.assertNotIn("<!--", issues.report_body())
+
+    def test_report_stays_manual_if_only_a_sibling_survives_a_refactor(self):
+        src = Path("crates/a/src/lib.rs")
+        branch = "if cond {\n!x\n}\n"
+        src.write_text(branch * 2)
+        self.summary(missed=[FIRST])
+        report = issues.report_body()
+        src.write_text(branch.replace("!x", "negate(x)") + branch)
+        self.assertEqual(issues.proven_cases(report), [])
+        self.assertIn("manual verification", report)
 
     def test_large_issues_share_a_balanced_union_and_close_independently(self):
         cases = [f"crates/elmdb-query/src/lib.rs:{i}:1: delete ! in f" for i in range(1, 98)]

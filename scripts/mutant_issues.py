@@ -46,19 +46,43 @@ def read_cases(path, *keys):
     return None
 
 
+def worker_cases(folder):
+    summary = read_cases(folder / "summary.json", "missed", "unconfirmed", "damaged")
+    if summary is not None:
+        return True, summary
+    return False, read_cases(folder / "failures.json") or []
+
+
+def previous_failures(previous, received):
+    # Keep earlier evidence separate. A complete worker summary supersedes older attempts of that shard.
+    run = os.environ["RUN"].rsplit("/attempts/", 1)[0]
+    for name in sorted(previous.keys() - received):
+        for attempt, folder in sorted(previous[name], reverse=True):
+            complete, result = worker_cases(folder)
+            cases = set().union(*result)
+            if cases:
+                yield f"Earlier findings for {name} from [attempt {attempt}]({run}/attempts/{attempt})", cases
+            if complete:
+                break
+
+
 def report_body():
     linux, windows, damaged, partial = set(), set(), set(), set()
     expected = {f"mutants-main-linux-{n}" for n in range(int(os.environ.get("SHARD_COUNT") or "0"))}
     if os.environ.get("HAS_WINDOWS") == "true":
         expected.add("mutants-main-windows")
-    received = set()
+    attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
+    previous, received = {}, set()
     for folder in sorted(Path("reports").glob("mutants-main-*")):
-        name = folder.name.removesuffix(f"-attempt-{os.environ.get('GITHUB_RUN_ATTEMPT', '1')}")
-        result = read_cases(folder / "summary.json", "missed", "unconfirmed", "damaged")
-        if result is None:
-            failures = read_cases(folder / "failures.json")
-            if failures:
-                partial.update(failures[0])
+        name, _, number = folder.name.rpartition("-attempt-")
+        if not number.isdecimal() or int(number) > attempt:
+            continue
+        if int(number) < attempt:
+            previous.setdefault(name, []).append((int(number), folder))
+            continue
+        complete, result = worker_cases(folder)
+        if not complete:
+            partial.update(*result)
             continue
         received.add(name)
         missed, unconfirmed, untested = result
@@ -90,8 +114,9 @@ def report_body():
         ("Untested / damaged mutants", damaged),
         ("Known failures from incomplete shards", partial),
     ]
+    earlier = list(previous_failures(previous, received)) if incomplete else []
     lines = list(header)
-    for title, cases in groups:
+    for title, cases in groups + earlier:
         if cases:
             lines.append(f"### {title} ({len(cases)})")
             lines.extend(f"- `{case}`" for case in sorted(cases))
@@ -120,6 +145,8 @@ def report_body():
     content = body.encode("utf-8")
     Path("mutant-report.md").write_bytes(content)
     counts = [f"- {title} ({len(cases)})" for title, cases in groups if cases]
+    if earlier:
+        counts.append(f"- Findings from earlier attempts ({sum(len(cases) for _, cases in earlier)})")
     return "\n".join(header + counts + ["", "Oversized report. Manual verification required.",
                      "Download the full mutant-report artifact from the linked workflow attempt.",
                      f"SHA-256 `{hashlib.sha256(content).hexdigest()}`"])

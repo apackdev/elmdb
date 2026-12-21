@@ -1,6 +1,10 @@
 # Confirmed final misses with a matching mutation in elmdb v3. Kept in addition to the PR sample.
 # A context describes all tied expressions at this column (column_context in mutants-in-diff.py).
 # Add new cases without a context. Only narrow them after reviewing every match on the full diff.
+# Run 50914516599 on #394. Test strict admission directly, since replacing
+# the heap root with an identical hit produces the same output.
+# replaces: crates/elmdb-vec/src/hnsw/query.rs:693:20: replace < with <= in BoundedHitCollector::admit
+crates/elmdb-vec/src/hnsw/query.rs:666:14: replace < with <= in WorstFirstHit::outranks
 # Run 50882621347 on #393. Both window selections now share one pivot.
 # replaces: crates/elmdb-query/src/exec/score/rrf.rs:257:57: replace - with + in bounded
 crates/elmdb-query/src/exec/score/rrf.rs:115:67: replace - with + in RrfCandidate::select_floor

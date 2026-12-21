@@ -2881,6 +2881,9 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
     let h_c = query::WorstFirstHit(VectorHit { key: EntityKey(1), chunk: 1, score: 0.5 });
     assert_eq!(h_a, h_b);
     assert_ne!(h_a, h_c);
+    assert!(!h_a.outranks(h_b));
+    assert!(h_a.outranks(h_c));
+    assert!(!h_c.outranks(h_a));
 
     let mut col = query::BoundedHitCollector::new(2, true);
     // One entity may improve on ties or by score before the next key arrives.

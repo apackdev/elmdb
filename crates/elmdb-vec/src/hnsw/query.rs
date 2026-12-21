@@ -659,6 +659,14 @@ impl Ord for WorstFirstHit {
     }
 }
 
+impl WorstFirstHit {
+    /// Only a strict improvement should trigger reheapification. Equal hits
+    /// have the same score, entity and chunk.
+    pub(super) fn outranks(self, other: Self) -> bool {
+        self < other
+    }
+}
+
 const MAX_ANN_BEAM: usize = 512;
 const CHUNK_BATCH: usize = 256;
 type Chunk = (EntityKey, u32, u64);
@@ -690,10 +698,8 @@ impl BoundedHitCollector {
             }
             self.heap.push(hit);
         } else if let Some(mut worst) = self.heap.peek_mut()
-            && hit.cmp(&worst).is_lt()
+            && hit.outranks(*worst)
         {
-            // Equal means identical score, entity and chunk. Only take a
-            // mutable reference (and reheapify) for a strict improvement.
             *worst = hit;
         }
         Ok(())

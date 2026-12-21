@@ -1030,9 +1030,12 @@ def _site_source(name):
     return source.read_text(encoding="utf-8").splitlines()
 
 
-def _fingerprint(name, lines, index):
+def _site_window(lines, index):
+    return lines[max(0, index - 1):index + 2]
+
+
+def _fingerprint(name, window):
     path, _, column, action = site_key(name)
-    window = lines[max(0, index - 1):index + 2]
     return hashlib.sha256(json.dumps([path, column, action, window]).encode()).hexdigest()[:20]
 
 
@@ -1042,7 +1045,11 @@ def site_proof(name):
     index = site_key(name)[1] - 1
     if lines is None or index >= len(lines):
         return None
-    return _fingerprint(name, lines, index)
+    # A sibling may become unique later if the original site is removed.
+    window = _site_window(lines, index)
+    if any(i != index and _site_window(lines, i) == window for i in range(len(lines))):
+        return None
+    return _fingerprint(name, window)
 
 
 def map_proven_site(name, proof):
@@ -1057,7 +1064,7 @@ def map_proven_site(name, proof):
     path, _, column, action = site_key(name)
     found = None
     for index in range(len(lines)):
-        if _fingerprint(name, lines, index) == proof:
+        if _fingerprint(name, _site_window(lines, index)) == proof:
             if found is not None:
                 return None
             found = f"{path}:{index + 1}:{column}:{action}"
@@ -1133,6 +1140,21 @@ def check_replay_sources(regressions, contexts, history, proofs, required, chang
         current = map_proven_site(old, proofs[old]) if old in proofs else old
         if current is None or site_key(current) not in positions:
             sys.exit(f"Cannot identify prior failure {old}. Review its replacement and record a # replaces: pin.")
+
+
+def check_replacements(replacements, remapped, required, root, rust, windows_only):
+    """Both plans run on Linux. Require the new pin in the lane that owns its line."""
+    if not remapped:
+        return
+    positions = set(map(site_key, required))
+    for old in sorted(remapped):
+        replacement = replacements[old]
+        path, line, *_ = site_key(replacement)
+        if path in rust:
+            only_windows = line in compiled_out(root, path, "linux") and line not in compiled_out(root, path, "windows")
+            if only_windows != windows_only or site_key(replacement) in positions:
+                continue
+        sys.exit(f"Replacement must be a current required site: {replacement}")
 
 
 def recent_costs(required, recent):
@@ -1684,13 +1706,17 @@ def main(argv=None):
 
     contexts = None
     replacements = {}
+    unconfirmed = []
     if target_mutants_set is not None:
-        # Resolve before narrowing. A location change alone cannot prove that a
-        # survivor was removed, and every rediscovered site needs a recorded catch.
-        regressions = resolve_regressions(per_crate_all, target_mutants_set, strict=True)
         if args.exact_sites:
-            targets = set(map(site_key, target_mutants_set))
-            regressions = {n for n in regressions if site_key(n) in targets}
+            # Keep a renamed or excluded case open without blocking unrelated issues on this shard.
+            targets = {site_key(n): n for n in target_mutants_set}
+            regressions = {n for rows in per_crate_all.values() for n in rows if site_key(n) in targets}
+            unconfirmed = sorted(targets[key] for key in targets.keys() - set(map(site_key, regressions)))
+            if args.plan and unconfirmed:
+                sys.exit(f"Cannot plan missing sites: {unconfirmed}")
+        else:
+            regressions = resolve_regressions(per_crate_all, target_mutants_set, strict=True)
         per_crate_all = {c: [m for m in rows if m in regressions] for c, rows in per_crate_all.items()}
     else:
         regressions, contexts = load_pins(replacements)
@@ -1705,7 +1731,7 @@ def main(argv=None):
     )
     if args.plan:
         resolved = {identity(m) for m in required}
-        if contexts is not None and not (args.windows_only or args.patterns or args.files):
+        if contexts is not None and not (args.patterns or args.files):
             def list_full(paths):
                 files = sorted(set(paths).intersection(rust))
                 if not files or base_config_path is None:
@@ -1714,10 +1740,10 @@ def main(argv=None):
                                            exclude_patterns=base_exclude_re)
 
             proofs = json.loads(args.sites.read_text(encoding="utf-8")) if args.sites else {}
-            check_replay_sources(regressions, contexts, history, proofs, required, changed, list_full)
-            for old in remapped:
-                if site_key(replacements[old]) not in set(map(site_key, required)):
-                    sys.exit(f"Replacement must be a current required site: {replacements[old]}")
+            # Check every replay in its own lane. Report missing pins just once.
+            pins = [p for p in regressions if identity(p) in resolved] if args.windows_only else regressions
+            check_replay_sources(pins, contexts, history, proofs, required, changed, list_full)
+            check_replacements(replacements, remapped, required, root, rust, args.windows_only)
         for case in sorted({identity(m) for m in history} - resolved):
             print(f"Prior failure outside this lane's current diff: {case}", file=sys.stderr)
         print(json.dumps(plan_info))
@@ -1732,7 +1758,7 @@ def main(argv=None):
             flush=True,
         )
 
-    missed, timeouts, damaged, unconfirmed = [], [], [], []
+    missed, timeouts, damaged = [], [], []
     verified = set()
     pending = out / "pending.json"
     pending.unlink(missing_ok=True)

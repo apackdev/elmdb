@@ -948,6 +948,35 @@ class TwoStageSamplingAndPlanTests(unittest.TestCase):
             source.write_text(body.replace("+ 4", "+ 8"))
             self.assertIsNone(mid.map_proven_site(pin, proof))
 
+    def test_windows_plan_checks_site_evidence(self):
+        case = "crates/a/src/lib.rs:1:1: delete ! in f"
+        prior = case.replace(":1:1:", ":4:1:")
+        def windows_only(root, path, platform):
+            return {1, 4} if platform == "linux" else set()
+
+        with mock.patch.object(mid, "compiled_out", side_effect=windows_only):
+            with self.assertRaisesRegex(SystemExit, "Cannot identify prior failure"):
+                self.worker_result(case, [], prior=[prior], extra=["--plan", "--windows-only"])
+            self.worker_result(case, [], prior=[case], extra=["--plan", "--windows-only"])
+
+    def test_replacement_must_be_required_in_its_own_lane(self):
+        old = "old.rs:1:1: delete ! in f"
+        with tempfile.TemporaryDirectory() as temp, contextlib.chdir(temp):
+            source = Path("new.rs")
+            source.write_text("#[cfg(windows)]\nfn g() -> bool { !false }\nfn h() -> bool { !false }\n")
+            for line, function, windows in ((2, "g", True), (3, "h", False)):
+                new = f"new.rs:{line}:18: delete ! in {function}"
+                with mock.patch.object(Path, "read_text", return_value=f"# replaces: {old}\n{new}\n"):
+                    replacements = {}
+                    self.assertEqual(mid.load_pins(replacements)[0], [new])
+                self.assertEqual(replacements, {old: new})
+                def check(required, lane):
+                    mid.check_replacements(replacements, {old}, required, Path.cwd(), ["new.rs"], lane)
+                check([], not windows)
+                check([new], windows)
+                with self.assertRaisesRegex(SystemExit, "current required site"):
+                    check([], windows)
+
     def test_extracted_site_cannot_be_verified_by_sibling_additions(self):
         with tempfile.TemporaryDirectory() as temp, contextlib.chdir(temp):
             source = Path("quant.rs")
@@ -1086,6 +1115,20 @@ class TwoStageSamplingAndPlanTests(unittest.TestCase):
             with self.subTest(targets=targets):
                 code, _ = self.worker_result(current, ["caught"], explicit=targets)
                 self.assertNotEqual(code, 0)
+
+    def test_exact_shard_preserves_unrelated_catches_when_a_function_was_renamed(self):
+        current = "crates/a/src/lib.rs:1:1: delete ! in f"
+        stale = "crates/a/src/lib.rs:9:1: delete ! in g"
+        listing = [current, stale.replace("in g", "in renamed")]
+        with tempfile.TemporaryDirectory() as workspace:
+            for targets, outcomes, caught in [(stale, [], []), (stale + "\n" + current, ["caught"], [current])]:
+                with self.subTest(targets=targets):
+                    result = self.worker_result(current, outcomes, explicit=targets, full=listing,
+                                                workspace=workspace, extra=["--exact-sites"])
+                    self.assertEqual(result, (1, []))
+                    summary = json.loads((Path(workspace) / "target/mutants-in-diff/explicit/summary.json").read_text())
+                    self.assertEqual(summary["verified"], caught)
+                    self.assertEqual(summary["unconfirmed"], [stale])
 
     def test_write_examine_config_valid_toml(self):
         import tomllib

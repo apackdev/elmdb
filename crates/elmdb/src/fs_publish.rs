@@ -595,6 +595,43 @@ mod tests {
         assert_eq!(fs::read(target.join("data")).unwrap(), b"final");
     }
 
+    #[test]
+    fn recovery_requires_both_a_run_name_and_a_complete_record() {
+        let parent = tempfile::tempdir().unwrap();
+        let target = parent.path().join("latest");
+        // A private record alone does not permit reclaiming a directory
+        // renamed by the user. A longer record is not an exact match.
+        let unrelated = parent.path().join("saved");
+        fs::create_dir(&unrelated).unwrap();
+        fs::write(unrelated.join("owner"), owner_record("saved", &target)).unwrap();
+        let key = ".elmdb-backup-run-trailing";
+        let trailing = parent.path().join(key);
+        fs::create_dir(&trailing).unwrap();
+        let mut record = owner_record(key, &target);
+        record.push(1);
+        fs::write(trailing.join("owner"), record).unwrap();
+        let run = BackupRunLock::acquire(&target).unwrap();
+        generation(&run.staging(), b"new");
+        run.publish(BackupInto::New).unwrap();
+        assert!(unrelated.join("owner").is_file());
+        assert!(trailing.join("owner").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_skips_a_link_even_with_an_exact_record() {
+        let parent = tempfile::tempdir().unwrap();
+        let target = parent.path().join("latest");
+        let external = tempfile::tempdir().unwrap();
+        let key = ".elmdb-backup-run-linked";
+        fs::write(external.path().join("owner"), owner_record(key, &target)).unwrap();
+        generation(&external.path().join("old"), b"other");
+        std::os::unix::fs::symlink(external.path(), parent.path().join(key)).unwrap();
+        let _run = BackupRunLock::acquire(&target).unwrap();
+        assert!(!target.exists());
+        assert_eq!(fs::read(external.path().join("old/data")).unwrap(), b"other");
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn recovery_preserves_non_utf8_names() {

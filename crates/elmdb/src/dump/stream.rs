@@ -173,3 +173,33 @@ impl<T: DeserializeOwned> Spool<T> {
         Ok(())
     }
 }
+
+#[test]
+fn staging_distinguishes_input_errors_from_read_failures() {
+    for (kind, code) in
+        [(io::ErrorKind::InvalidData, ErrorCode::InvalidArgument), (io::ErrorKind::BrokenPipe, ErrorCode::Io)]
+    {
+        assert_eq!(stage_error(serde_json::Error::io(kind.into())).code, code);
+    }
+}
+
+#[test]
+fn batches_obey_both_limits_and_emit_one_empty_batch_only_for_empty_input() {
+    fn sizes(rows: Vec<String>) -> Vec<usize> {
+        let bytes = serde_json::to_vec(&rows).unwrap();
+        let mut spool: Spool<String> = serde_json::from_slice(&bytes).unwrap();
+        let mut lengths = Vec::new();
+        spool
+            .batches(Ok, |batch| {
+                lengths.push(batch.len());
+                Ok(())
+            })
+            .unwrap();
+        lengths
+    }
+    // An empty array still needs to restore its persisted high-water mark.
+    assert_eq!(sizes(Vec::new()), [0]);
+    assert_eq!(sizes(vec![String::new(); 256]), [256]);
+    assert_eq!(sizes(vec![String::new(); 257]), [256, 1]);
+    assert_eq!(sizes(vec!["x".repeat(512 * 1024); 5]), [2, 2, 1]);
+}

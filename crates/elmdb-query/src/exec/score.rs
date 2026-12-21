@@ -2,6 +2,8 @@ use super::*;
 use std::collections::hash_map::Entry;
 
 mod rrf;
+#[cfg(test)]
+pub(super) use rrf::assert_rank_windows;
 
 pub(super) fn score_index_id(spec: &ScoreSpec) -> Option<IndexId> {
     match spec {

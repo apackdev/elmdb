@@ -108,6 +108,13 @@ impl RrfCandidate {
     fn best_first(a: &Self, b: &Self) -> Ordering {
         b.known.total_cmp(&a.known).then_with(|| a.key.cmp(&b.key))
     }
+
+    // Keep the selected prefix and its threshold tied to the same pivot,
+    // both before and after point lookups change the winner set.
+    fn select_floor(candidates: &mut [Self], limit: usize) -> f64 {
+        let (_, kth, _) = candidates.select_nth_unstable_by(limit - 1, Self::best_first);
+        kth.known
+    }
 }
 
 // Add both bounds in input order. Summing unknown contributions separately
@@ -177,10 +184,12 @@ fn exhausted<R: KvRead>(ctx: &mut ExecCtx<'_, R>, legs: &[RrfLeg<'_>], cap: usiz
             }
         }
         let item = WorstFirstPair(key, score);
+        // The merge visits distinct keys in ascending order. On a score
+        // tie the existing winner always has the smaller key.
         if winners.len() < cap {
             winners.push(item);
         } else if let Some(mut worst) = winners.peek_mut()
-            && item < *worst
+            && score > worst.1
         {
             *worst = item;
         }
@@ -244,19 +253,19 @@ pub(super) fn bounded<R: KvRead>(
 
         let unseen = bounds(ctx, &legs, &mut candidates, k, window)?;
         // At least one leg filled a window of >= limit distinct hits.
-        candidates.select_nth_unstable_by(limit - 1, RrfCandidate::best_first);
-        let floor = candidates[limit - 1].known;
+        let floor = RrfCandidate::select_floor(&mut candidates, limit);
         if floor > unseen {
             let mut updated = false;
             for leg in &mut legs {
                 updated |= leg.resolve(ctx, &candidates, floor, k)?;
             }
-            if updated {
+            let kth = if updated {
                 candidates.sort_unstable_by_key(|c| c.key);
                 bounds(ctx, &legs, &mut candidates, k, window)?;
-                candidates.select_nth_unstable_by(limit - 1, RrfCandidate::best_first);
-            }
-            let kth = candidates[limit - 1].known;
+                RrfCandidate::select_floor(&mut candidates, limit)
+            } else {
+                floor
+            };
             // Nonnegative additions are monotone. Equal endpoints prove the
             // exact rounded result, even when an unseen term rounds away.
             if candidates[..limit].iter().all(|c| c.known == c.upper)
@@ -280,4 +289,51 @@ pub(super) fn bounded<R: KvRead>(
     }
     ctx.heap_used -= leg_bytes;
     Ok(page)
+}
+
+/// Check the progressive search against the rank index from the executor fixture.
+#[cfg(test)]
+pub(in crate::exec) fn assert_rank_windows<R: KvRead>(
+    ctx: &mut ExecCtx<'_, R>,
+    input: &LogicalNode,
+    index_id: IndexId,
+    outside: EntityKey,
+) -> Result<()> {
+    let start = ctx.heap_used;
+    let pair = size_of::<(EntityKey, f64)>();
+    let spec = ScoreSpec::RankIndex { index_id };
+    let mut leg = RrfLeg { spec: &spec, weight: 1.0, hits: vec![], points: vec![], exhausted: false };
+    leg.widen(ctx, input, None, 1, 60.0)?;
+    assert!(!leg.exhausted);
+    assert_eq!(leg.hits.len(), 1);
+    let first = leg.hits[0].0;
+    assert_ne!(first, outside);
+    let mut contenders = [first, outside].map(|key| RrfCandidate { key, known: 0.0, upper: 0.0 });
+    contenders.sort_unstable_by_key(|c| c.key);
+    let unseen = bounds(ctx, std::slice::from_ref(&leg), &mut contenders, 60.0, 1)?;
+    assert_eq!(unseen, 1.0 / 62.0);
+    for c in &contenders {
+        let expected = if c.key == first { (1.0 / 61.0, 1.0 / 61.0) } else { (0.0, unseen) };
+        assert_eq!((c.known, c.upper), expected);
+    }
+
+    // Never look up a key already present in the window or in the point cache.
+    let before_points = ctx.heap_used;
+    assert!(leg.resolve(ctx, &contenders, 0.0, 60.0)?);
+    assert_eq!(leg.points.len(), 1);
+    assert_eq!(leg.points[0].0, outside);
+    assert!(leg.points[0].1 > 0.0 && leg.points[0].1 <= unseen);
+    assert_eq!(ctx.heap_used - before_points, pair);
+    assert!(!leg.resolve(ctx, &contenders, 0.0, 60.0)?);
+
+    // Widening replaces the old window and retains just the one point.
+    leg.widen(ctx, input, None, 1_000, 60.0)?;
+    assert!(leg.exhausted);
+    assert_eq!(ctx.heap_used - start, (leg.hits.capacity() + 1) * pair);
+    let mut all: Vec<_> = leg.hits.iter().map(|&(key, _)| RrfCandidate { key, known: 0.0, upper: 0.0 }).collect();
+    assert_eq!(bounds(ctx, std::slice::from_ref(&leg), &mut all, 60.0, 1_000)?, 0.0);
+    let found = all.iter().find(|c| c.key == outside).unwrap();
+    assert_eq!((found.known, found.upper), (leg.points[0].1, leg.points[0].1));
+    ctx.heap_used = start;
+    Ok(())
 }

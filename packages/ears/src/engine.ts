@@ -211,7 +211,7 @@ export interface EarsEngine {
    * `readSeq` is the exact snapshot sequence read by the unit (durability barrier: `seq ?? readSeq`).
    */
   transactWithReceipt<T>(fn: SyncCallback<T>, opts?: TransactOptions): TransactReceipt<T>;
-  /** Returns the newest committed sequence number in O(1) without allocating full `DatabaseStats`. */
+  /** Returns the latest commit without allocating `DatabaseStats`. Read-only handles refresh their snapshot. */
   lastCommit(): number;
   /** Atomically increments and returns the named persistent counter (`1, 2, 3, ...`), participating in `transact()`. */
   nextCounter(name: string): number;

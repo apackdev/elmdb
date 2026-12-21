@@ -38,7 +38,7 @@ Hardwood reserves tree names beginning with `0x00`. Elmdb owns its [named tree l
 - **Closure watches.** [`engine.watch(read, heard)`](../../crates/elmdb/src/db/watches.rs) uses `Db::read_tracked` to capture keys and ranges from the whole synchronous read, including absent keys and gaps.
   - A closure watch uses `Db::changes(after)` to check every commit since its last snapshot. At the published head Hardwood validates the session and skips journal traversal. For a changed head the journal can require file reads. Any intersecting change, including maintenance, can invalidate the read.
   - When the journal no longer covers the interval, pass the captured ranges intact to `Snap::ranges_changed_since`. Hardwood checks native cursor pins and user ranges together. A clean check advances the watermark only through the snapshot that performed it.
-- **Cross-process wake:** `Db::committed() -> Seq` provides O(1) `engine.lastCommit()`, and `Db::wait_for_commit(after) -> Result<Seq, Error>` powers `admin.onFoundElsewhere` and cross-process watch wakeups ([api-decisions.md](api-decisions.md) §11, §15).
+- **Cross-process wake:** `Db::committed() -> Seq` provides O(1) `engine.lastCommit()` on writable handles. Read-only handles refresh their snapshot to see new commits. On writable handles, `Db::wait_for_commit(after) -> Result<Seq, Error>` powers `admin.onFoundElsewhere` and cross-process watch wakeups ([api-decisions.md](api-decisions.md) §11, §15).
 
 ### 2.4 Projection Cursors & Feed Catch-Up (§14)
 - Per [api-decisions.md](api-decisions.md) §14, `elmdb` implements **no cursor lease**.

@@ -4454,6 +4454,52 @@ fn relation_tightening_checks_the_edges_that_survive_a_destroy() {
 }
 
 #[test]
+fn staged_entity_replay_requires_matching_id_type_and_trash_state() {
+    // Either type can accept the same field, so only the header check can reject a type change.
+    let mut schema = RawSchema::default();
+    for name in ["Note", "Task"] {
+        schema
+            .types
+            .entry(name.into())
+            .or_default()
+            .fields
+            .insert("text".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
+    }
+    let header = LoadedEntitySpec {
+        key: EntityKey(1),
+        id: "first".into(),
+        type_name: "Note".into(),
+        trashed: false,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+        trashed_at_ms: 0,
+        fields: vec![("text".into(), CanonicalValue::String("restored".into()))],
+        extra: BTreeMap::new(),
+    };
+    let replay = |fields: &LoadedEntitySpec| {
+        let engine = Engine::open(SimKvStore::default(), SimClock::new(1)).unwrap();
+        engine.set_schema(&schema).unwrap();
+        let mut passes = [&header, fields].into_iter();
+        let result = engine.restore_staged_entity_batches(1, |emit| emit(std::slice::from_ref(passes.next().unwrap())));
+        assert!(passes.next().is_none());
+        result?;
+        engine.get_row("first")
+    };
+
+    let restored = replay(&header).unwrap().unwrap();
+    assert_eq!(restored.fields["text"], CanonicalValue::String("restored".into()));
+    for changed in [
+        LoadedEntitySpec { id: "second".into(), ..header.clone() },
+        LoadedEntitySpec { type_name: "Task".into(), ..header.clone() },
+        LoadedEntitySpec { trashed: true, ..header.clone() },
+    ] {
+        let err = replay(&changed).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ValidationFailed, "{changed:?}");
+        assert_eq!(err.message, "entity header changed during replay");
+    }
+}
+
+#[test]
 fn restored_list_refs_enforce_target_type_and_later_policy_changes() {
     let eng = Engine::open(SimKvStore::default(), SimClock::new(1)).unwrap();
     let schema = |on_delete| {

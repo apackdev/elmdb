@@ -15,8 +15,11 @@ fn utf16_highlight_mapper_handles_ascii_bmp_and_surrogate_pairs_in_one_pass() {
     let rocket_start = text.find("🚀").unwrap();
     let rocket_end = rocket_start + "🚀".len();
 
-    let spans = map_utf8_spans_to_utf16(text, &[(rocket_start, rocket_end), (cafe_start, cafe_end)]);
-    assert_eq!(spans, vec![(11, 13), (6, 10)]);
+    let spans = map_utf8_spans_to_utf16(
+        text,
+        &[(rocket_start, rocket_end), (cafe_start, cafe_end), (rocket_start, text.len()), (text.len(), usize::MAX)],
+    );
+    assert_eq!(spans, vec![(11, 13), (6, 10), (11, 14), (14, 14)]);
 }
 
 #[test]
@@ -165,6 +168,33 @@ fn analyze_phrase_preserves_words_longer_than_128_bytes() {
         analyze_phrase(&code_and_long),
         vec![("thr".to_owned(), 0), ("thr-12".to_owned(), 0), ("12".to_owned(), 1), (long_word, 2)]
     );
+}
+
+#[test]
+fn phrase_search_reloads_positions_at_the_last_bucket() {
+    use elmdb_engine::RowHeader;
+    use elmdb_sim::{SimKvConfig, SimKvStore};
+    use elmdb_storage::{DbFlags, KvStore};
+
+    let store = SimKvStore::new(SimKvConfig::default());
+    let mut rw = store.begin_write().unwrap();
+    let db = rw.open_subdb("txt", DbFlags::DEFAULT).unwrap();
+    // Both documents occupy offset 127, but only the last bucket has the requested word order.
+    for (key, text) in [(127, "beta alpha"), (u64::MAX, "alpha beta")] {
+        let row = PackedRow {
+            header: RowHeader::new(TypeId(1), 1, key.to_string(), 1, 0, 0, 0),
+            fields: BTreeMap::from([(FieldId(1), CanonicalValue::String(text.into()))]),
+            extra: BTreeMap::new(),
+        };
+        apply_delta(&mut rw, db, &[(FieldId(1), 1)], EntityKey(key), None, Some(&row)).unwrap();
+    }
+    rw.commit().unwrap();
+
+    let ro = store.begin_read().unwrap();
+    let phrase = [("alpha".into(), 0), ("beta".into(), 1)];
+    let (hits, _) = search_bmw_full(&ro, db, "alpha beta", 2, true, false, Some(&phrase), None).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].key, EntityKey(u64::MAX));
 }
 
 #[test]

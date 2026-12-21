@@ -2194,6 +2194,20 @@ mod phase2_graph_tests {
     }
 
     #[test]
+    fn exact_sum_preserves_the_overflow_sign_and_recovers_after_cancellation() {
+        for edge in [f64::MAX, -f64::MAX] {
+            let mut sum = ExactSum::default();
+            assert!(sum.add_repeated(edge, 2));
+            assert!(sum.add(f64::MIN_POSITIVE));
+            assert_eq!(sum.try_total(), None);
+            assert_eq!(sum.total(), f64::INFINITY.copysign(edge));
+
+            assert!(sum.add_repeated(-edge, 2));
+            assert_eq!(sum.try_total(), Some(f64::MIN_POSITIVE));
+        }
+    }
+
+    #[test]
     fn similarity_any_include_trashed_skips_missing_entity_and_enforces_meta_cache_budget() {
         use elmdb_engine::{PackedRow, RelKey, RowHeader};
         use elmdb_sim::{SimKvConfig, SimKvStore};

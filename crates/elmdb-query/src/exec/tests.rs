@@ -1840,6 +1840,65 @@ fn plan_cache_range_and_compound_overflow_cursor_chosen_index_and_covering_reuse
 }
 
 #[test]
+fn link_pushdown_filters_trashed_peers_before_checking_range_bounds() {
+    use elmdb_engine::{RawField, RawFieldKind, RawRelation, RawSchema};
+    use elmdb_sim::{SimClock, SimKvStore};
+    use elmdb_wire::{EntityTarget, WireOp};
+
+    let eng = Engine::open(SimKvStore::default(), SimClock::new(1)).unwrap();
+    let mut raw = RawSchema::default();
+    raw.types
+        .entry("Node".into())
+        .or_default()
+        .fields
+        .insert("n".into(), RawField { kind: RawFieldKind::Integer, optional: false, nullable: false });
+    raw.relations.insert("LINK".into(), RawRelation::default());
+    let (schema, _) = eng.set_schema(&raw).unwrap();
+    let node = |id: &str| WireOp::Create {
+        type_name: "Node".into(),
+        external_id: Some(id.into()),
+        fields: vec![("n".into(), CanonicalValue::Int(7))],
+    };
+    let link = |id: &str| WireOp::Link {
+        source: EntityTarget::ExternalId(id.into()),
+        target: EntityTarget::ExternalId("target".into()),
+        rel_kind: "LINK".into(),
+        weight: None,
+        info: None,
+    };
+    eng.execute_batch(&[
+        node("target"),
+        node("live"),
+        node("trashed"),
+        link("live"),
+        link("trashed"),
+        WireOp::Trash { target: EntityTarget::ExternalId("trashed".into()) },
+    ])
+    .unwrap();
+
+    let ty = schema.type_by_name("Node").unwrap();
+    let field = ty.field_by_name("n").unwrap().id;
+    let target = eng.get_row("target").unwrap().unwrap().key;
+    let live = eng.get_row("live").unwrap().unwrap().key;
+    let qe = QueryEngine::default();
+    for (inclusive, expected) in [(true, vec![live]), (false, vec![])] {
+        let plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Filter {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: ty.id, include_trashed: false })),
+                expr: FilterExpr::And(vec![
+                    FilterExpr::HasLink { rel_kinds: vec![], dir: EdgeDir::Out, target: Some(target) },
+                    FilterExpr::Range { field, low: Some((CanonicalValue::Int(7), inclusive)), high: None },
+                ]),
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        let output = qe.execute(&eng, &plan, ExecBudgets::default()).unwrap();
+        assert!(output.explain.pushed_filters.iter().any(|name| name == "HasLinkDriveFromTarget"));
+        assert_eq!(output.result, QueryResult::Ids(expected));
+    }
+}
+
+#[test]
 fn jaccard_cardinality_hint_and_exec_jaccard_and_csr_post_collect_budget() {
     use elmdb_engine::{RawEndpoint, RawField, RawFieldKind, RawRelation, RawSchema, RawType};
     use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};

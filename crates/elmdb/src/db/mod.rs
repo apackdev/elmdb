@@ -41,7 +41,7 @@ use crate::lifecycle::{DbLifecycle, LifecycleGuard};
 use crate::protocol::{
     BatchResult, CanonicalQueryAnswer, CanonicalQuerySpec, CanonicalRelationRow, CanonicalRow, CheckReport,
     DatabaseStats, IndexStatus, OpenReport, QueryAnswer, QuerySource, QuerySpec, RelationRow, RestoredReport, Row,
-    Schema, SchemaChange, compile_query_spec_canonical, materialize_query_answer, materialize_query_answer_canonical,
+    Schema, SchemaChange, materialize_query_answer, materialize_query_answer_canonical,
 };
 
 mod maintenance;
@@ -218,7 +218,9 @@ pub struct Database {
     query_engine: QueryEngine,
     hub: LiveQueryHub,
     last_watch_now_ms: AtomicU64,
-    host_hooks: Mutex<Vec<RegisteredHostHook>>,
+    // None once the elected closer has retired the registry. Admitted writers
+    // must abort if a timed-out shutdown took their hooks before finalization.
+    host_hooks: Mutex<Option<Vec<RegisteredHostHook>>>,
     next_host_hook_id: AtomicU64,
     tracked_watches: Mutex<FxHashMap<u64, TrackedWatchEntry>>,
     watch_specs: Mutex<FxHashMap<WatchId, StoredWatchSpec>>,
@@ -365,65 +367,134 @@ fn resolve_unique_index_id(schema: &CompiledSchema, name: &str) -> Result<IndexI
     Err(ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index '{name}'")))
 }
 
-type PreResolvedSourceIds<'s> = (FxHashMap<&'s str, Option<EntityKey>>, FxHashMap<EntityKey, String>);
+// The Hardwood adapter stages up to 32 lookup keys on the stack.
+const ID_LOOKUP_BATCH: usize = 32;
 
-/// Batch-resolves `QuerySource::Ids { ids }` (`ids.len() > 1`) in one sorted `get_many_with` pass
-/// over `dbs.ext_id`, returning `(id_to_key, key_to_ext_id)` so compilation does 1 sorted batch read
-/// and `Of.ids([...]).ids()` needs 0 primary-row header reads at materialization.
-fn pre_resolve_source_ids_in_txn<'s, R: KvRead>(
-    ro: &R,
-    dbs: &elmdb_engine::SystemDbs,
-    source: &'s QuerySource,
-) -> Result<Option<PreResolvedSourceIds<'s>>> {
-    let QuerySource::Ids { ids } = source else {
-        return Ok(None);
-    };
-    if ids.len() <= 1 {
-        return Ok(None);
-    }
-    let mut sorted_ids: Vec<&'s str> = ids.iter().map(String::as_str).collect();
-    sorted_ids.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-    sorted_ids.dedup();
-    let byte_keys: Vec<&[u8]> = sorted_ids.iter().map(|s| s.as_bytes()).collect();
-    let mut id_to_key: FxHashMap<&'s str, Option<EntityKey>> =
-        FxHashMap::with_capacity_and_hasher(sorted_ids.len(), Default::default());
-    let mut key_to_ext_id: FxHashMap<EntityKey, String> =
-        FxHashMap::with_capacity_and_hasher(sorted_ids.len(), Default::default());
-    ro.get_many_with(dbs.ext_id, &byte_keys, |idx, opt_raw| -> Result<()> {
-        let ext = sorted_ids[idx];
-        let found = match opt_raw {
-            Some(bytes) => {
-                let arr: [u8; 8] =
-                    bytes.try_into().map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "corrupt ext_id entry"))?;
-                let ek = EntityKey(u64::from_le_bytes(arr));
-                key_to_ext_id.insert(ek, ext.to_owned());
-                Some(ek)
-            }
-            None => None,
+// Sort borrowed names once for lookup, then reuse the same allocation in key
+// order for materialization. The two missing states are independent. A name
+// can miss in storage, or be moved out by a take-once graph result.
+struct SourceId<'s> {
+    name: Option<&'s str>,
+    key: Option<EntityKey>,
+}
+
+struct QueryIds<'s, 'a> {
+    spec: &'s QuerySpec,
+    source: Vec<SourceId<'s>>,
+    compile_budget: ExecBudgets<'a>,
+    execution_budget: ExecBudgets<'a>,
+    keep_reverse: bool,
+}
+
+impl<'s, 'a> QueryIds<'s, 'a> {
+    // The watch hub takes execution budgets before opening its snapshot.
+    // Reserve the allocations whose capacities are known from the input here.
+    fn new(spec: &'s QuerySpec, budgets: ExecBudgets<'a>, watch: bool) -> Result<Self> {
+        use crate::protocol::QueryTerminal;
+        let ids = match &spec.source {
+            QuerySource::Ids { ids } => ids.as_slice(),
+            _ => &[],
         };
-        id_to_key.insert(ext, found);
-        Ok(())
-    })?;
-    Ok(Some((id_to_key, key_to_ext_id)))
-}
+        let keep_reverse =
+            !matches!(spec.terminal, Some(QueryTerminal::Count | QueryTerminal::Exists | QueryTerminal::Sum { .. }));
+        let mut used = 0;
+        let mut budget = elmdb_wire::ScanBudget::new(&mut used, budgets.max_heap_bytes, budgets.cancel);
+        let index_len = if ids.len() > 1 { ids.len() } else { 0 };
+        let index_bytes = index_len.saturating_mul(size_of::<SourceId>());
+        let key_bytes = ids.len().saturating_mul(size_of::<EntityKey>());
+        budget.charge(index_bytes)?;
+        if watch {
+            budget.charge(key_bytes)?; // CompileReadNotes
+        }
+        let compile_budget = ExecBudgets { max_heap_bytes: budgets.max_heap_bytes - budget.used(), ..budgets };
+        // Compilation charges the literal plan vector itself. It stays live during execution.
+        budget.charge(key_bytes)?;
+        if !keep_reverse {
+            budget.release(index_bytes);
+        }
+        let execution_budget = ExecBudgets { max_heap_bytes: budgets.max_heap_bytes - budget.used(), ..budgets };
+        let mut source = Vec::with_capacity(index_len);
+        for batch in ids[..index_len].chunks(elmdb_query::BATCH_SIZE) {
+            budget.check_cancel()?;
+            source.extend(batch.iter().map(|id| SourceId { name: Some(id.as_str()), key: None }));
+        }
+        source.sort_unstable_by_key(|id| id.name);
+        source.dedup_by_key(|id| id.name);
+        Ok(Self { spec, source, compile_budget, execution_budget, keep_reverse })
+    }
 
-fn push_unresolved_key(ek: EntityKey, resolved: &FxHashMap<EntityKey, String>, out: &mut Vec<EntityKey>) {
-    if !resolved.contains_key(&ek) {
-        out.push(ek);
+    fn resolve<R: KvRead>(&mut self, ro: &R, dbs: &elmdb_engine::SystemDbs) -> Result<()> {
+        let mut used = 0;
+        let budget =
+            elmdb_wire::ScanBudget::new(&mut used, self.compile_budget.max_heap_bytes, self.compile_budget.cancel);
+        for batch in self.source.chunks_mut(ID_LOOKUP_BATCH) {
+            budget.check_cancel()?;
+            let mut keys = [&[][..]; ID_LOOKUP_BATCH];
+            for (key, id) in keys.iter_mut().zip(batch.iter()) {
+                *key = id.name.expect("unconsumed source").as_bytes();
+            }
+            ro.get_many_with(dbs.ext_id, &keys[..batch.len()], |i, raw| -> Result<()> {
+                budget.check_cancel()?;
+                if let Some(bytes) = raw {
+                    let arr =
+                        bytes.try_into().map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "corrupt ext_id entry"))?;
+                    batch[i].key = Some(EntityKey(u64::from_le_bytes(arr)));
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    fn compile<R: KvRead>(
+        mut self,
+        ro: &R,
+        dbs: &elmdb_engine::SystemDbs,
+        schema: &CompiledSchema,
+        literals: &[CanonicalValue],
+        mut notes: Option<&mut elmdb_invalidation::CompileReadNotes>,
+    ) -> Result<(LogicalPlan, Vec<SourceId<'s>>)> {
+        let spec = self.spec;
+        self.resolve(ro, dbs)?;
+        if let Some(notes) = &mut notes
+            && let QuerySource::Ids { ids } = &spec.source
+        {
+            notes.resolved_ext_ids.reserve_exact(ids.len());
+        }
+        let lookup = |name: &str| {
+            let found = match self.source.binary_search_by_key(&Some(name), |id| id.name) {
+                Ok(i) => self.source[i].key,
+                Err(_) => lookup_ext_id_in_txn(ro, dbs, name)?,
+            };
+            if let Some(notes) = &mut notes {
+                match found {
+                    Some(key) => notes.resolved_ext_ids.push(key),
+                    None => notes.unresolved_ext_id = true,
+                }
+            }
+            Ok(found)
+        };
+        let plan = crate::protocol::compile_budgeted(schema, spec, literals, lookup, self.compile_budget)?;
+        if !self.keep_reverse {
+            return Ok((plan, Vec::new()));
+        }
+        self.source.retain(|id| id.key.is_some());
+        self.source.sort_unstable_by_key(|id| id.key);
+        Ok((plan, self.source))
     }
 }
 
-fn collect_value_entity_refs(v: &CanonicalValue, resolved: &FxHashMap<EntityKey, String>, out: &mut Vec<EntityKey>) {
+fn collect_value_entity_refs(v: &CanonicalValue, push: &mut impl FnMut(EntityKey) -> Result<()>) -> Result<()> {
     match v {
-        CanonicalValue::EntityRef(k) => push_unresolved_key(EntityKey(*k), resolved, out),
+        CanonicalValue::EntityRef(k) => push(EntityKey(*k))?,
         CanonicalValue::Array(xs) => {
             for x in xs {
-                collect_value_entity_refs(x, resolved, out);
+                collect_value_entity_refs(x, push)?;
             }
         }
         CanonicalValue::Object(entries) => {
             for (_, val) in entries {
-                collect_value_entity_refs(val, resolved, out);
+                collect_value_entity_refs(val, push)?;
             }
         }
         CanonicalValue::Null
@@ -435,29 +506,32 @@ fn collect_value_entity_refs(v: &CanonicalValue, resolved: &FxHashMap<EntityKey,
         | CanonicalValue::DanglingRef(_)
         | CanonicalValue::Bytes(_) => {}
     }
+    Ok(())
 }
 
 fn collect_projected_row_refs(
     row: &elmdb_query::ProjectedRow,
-    resolved: &FxHashMap<EntityKey, String>,
-    out: &mut Vec<EntityKey>,
-) {
-    for v in row.fields.values() {
-        collect_value_entity_refs(v, resolved, out);
+    push: &mut impl FnMut(EntityKey) -> Result<()>,
+) -> Result<()> {
+    for v in row.fields.values().chain(row.extra.values()) {
+        collect_value_entity_refs(v, push)?;
     }
-    for v in row.extra.values() {
-        collect_value_entity_refs(v, resolved, out);
-    }
+    Ok(())
 }
 
-pub(super) struct PrefetchedExtIds {
+pub(super) struct PrefetchedExtIds<'s> {
     from_plan: FxHashMap<EntityKey, String>,
+    seed: Vec<SourceId<'s>>,
     sorted: Vec<(EntityKey, Option<String>)>,
     take_once: bool,
 }
 
-impl PrefetchedExtIds {
+impl PrefetchedExtIds<'_> {
     pub(super) fn resolve(&mut self, ek: EntityKey) -> Option<String> {
+        if let Ok(i) = self.seed.binary_search_by_key(&Some(ek), |id| id.key) {
+            let name = &mut self.seed[i].name;
+            return if self.take_once { name.take() } else { *name }.map(str::to_owned);
+        }
         if self.take_once {
             if let Some(s) = self.from_plan.remove(&ek) {
                 return Some(s);
@@ -478,21 +552,19 @@ impl PrefetchedExtIds {
     }
 }
 
-/// Batch-resolves every `EntityKey` referenced in `result` not yet in `from_plan` via a single
-/// sorted `get_many_with(dbs.entities, ...)` header read into a compact sorted `Vec` so
-/// materialization neither allocates a duplicate `FxHashMap` nor performs single-key storage calls.
-fn prefetch_unresolved_ext_ids_in_txn<R: KvRead>(
+fn prefetch_unresolved_ext_ids_in_txn<'s, R: KvRead>(
     ro: &R,
     dbs: &elmdb_engine::SystemDbs,
     result: &elmdb_query::QueryResult,
-    mut from_plan: FxHashMap<EntityKey, String>,
-    seed_ext_ids: Option<FxHashMap<EntityKey, String>>,
-) -> Result<PrefetchedExtIds> {
-    if let Some(seed_map) = seed_ext_ids {
-        for (k, v) in seed_map {
-            from_plan.entry(k).or_insert(v);
-        }
-    }
+    from_plan: FxHashMap<EntityKey, String>,
+    mut seed: Vec<SourceId<'s>>,
+    remaining: &mut usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<PrefetchedExtIds<'s>> {
+    let mut used = 0;
+    let mut budget = elmdb_wire::ScanBudget::new(&mut used, *remaining, cancel);
+    budget.check_cancel()?;
+    seed.retain(|id| id.key.is_some_and(|k| !from_plan.contains_key(&k)));
     let take_once = matches!(
         result,
         elmdb_query::QueryResult::GraphPpr(_)
@@ -500,22 +572,34 @@ fn prefetch_unresolved_ext_ids_in_txn<R: KvRead>(
             | elmdb_query::QueryResult::GraphGroups(_)
     );
     let mut missing: Vec<EntityKey> = Vec::new();
+    let mut push = |ek| -> Result<()> {
+        budget.check_cancel()?;
+        if !from_plan.contains_key(&ek) && seed.binary_search_by_key(&Some(ek), |id| id.key).is_err() {
+            if missing.len() == missing.capacity() {
+                let additional = missing.len().max(1);
+                budget.charge(additional.saturating_mul(size_of::<EntityKey>()))?;
+                missing.reserve_exact(additional);
+            }
+            missing.push(ek);
+        }
+        Ok(())
+    };
     match result {
         elmdb_query::QueryResult::Ids(keys) => {
             for &k in keys {
-                push_unresolved_key(k, &from_plan, &mut missing);
+                push(k)?;
             }
         }
         elmdb_query::QueryResult::Rows(rows) => {
             for r in rows {
-                collect_projected_row_refs(r, &from_plan, &mut missing);
+                collect_projected_row_refs(r, &mut push)?;
             }
         }
         elmdb_query::QueryResult::Hits(hits) => {
             for h in hits {
-                push_unresolved_key(h.key, &from_plan, &mut missing);
+                push(h.key)?;
                 if let Some(r) = &h.row {
-                    collect_projected_row_refs(r, &from_plan, &mut missing);
+                    collect_projected_row_refs(r, &mut push)?;
                 }
             }
         }
@@ -523,64 +607,73 @@ fn prefetch_unresolved_ext_ids_in_txn<R: KvRead>(
         }
         elmdb_query::QueryResult::MinMax { min, max } => {
             if let Some(v) = min {
-                collect_value_entity_refs(v, &from_plan, &mut missing);
+                collect_value_entity_refs(v, &mut push)?;
             }
             if let Some(v) = max {
-                collect_value_entity_refs(v, &from_plan, &mut missing);
+                collect_value_entity_refs(v, &mut push)?;
             }
         }
         elmdb_query::QueryResult::GroupCounts(gc) => {
             for (v, _) in gc {
-                collect_value_entity_refs(v, &from_plan, &mut missing);
+                collect_value_entity_refs(v, &mut push)?;
             }
         }
         elmdb_query::QueryResult::Groups(gs) => {
             for (v, ks) in gs {
-                collect_value_entity_refs(v, &from_plan, &mut missing);
+                collect_value_entity_refs(v, &mut push)?;
                 for &k in ks {
-                    push_unresolved_key(k, &from_plan, &mut missing);
+                    push(k)?;
                 }
             }
         }
         elmdb_query::QueryResult::Degrees(ds) => {
             for &(k, _) in ds {
-                push_unresolved_key(k, &from_plan, &mut missing);
+                push(k)?;
             }
         }
         elmdb_query::QueryResult::GraphGroups(gs) => {
             for g in gs {
                 for &k in g {
-                    push_unresolved_key(k, &from_plan, &mut missing);
+                    push(k)?;
                 }
             }
         }
         elmdb_query::QueryResult::GraphTopo(t) => {
             for &k in &t.order {
-                push_unresolved_key(k, &from_plan, &mut missing);
+                push(k)?;
             }
         }
         elmdb_query::QueryResult::GraphPpr(p) => {
             for &(k, _) in &p.scores {
-                push_unresolved_key(k, &from_plan, &mut missing);
+                push(k)?;
             }
         }
     }
-    let mut sorted: Vec<(EntityKey, Option<String>)> = Vec::new();
-    if !missing.is_empty() {
-        missing.sort_unstable();
-        missing.dedup();
-        sorted.reserve_exact(missing.len());
-        let ne_keys: Vec<[u8; 8]> = missing.iter().map(|ek| ek.to_ne_bytes()).collect();
-        ro.get_many_with(dbs.entities, &ne_keys, |idx, opt_raw| -> Result<()> {
+    let scratch = budget.used();
+    missing.sort_unstable();
+    missing.dedup();
+    budget.charge(missing.len().saturating_mul(size_of::<(EntityKey, Option<String>)>()))?;
+    let mut sorted = Vec::with_capacity(missing.len());
+    for batch in missing.chunks(ID_LOOKUP_BATCH) {
+        budget.check_cancel()?;
+        let mut keys = [[0; 8]; ID_LOOKUP_BATCH];
+        for (key, ek) in keys.iter_mut().zip(batch) {
+            *key = ek.to_ne_bytes();
+        }
+        ro.get_many_with(dbs.entities, &keys[..batch.len()], |idx, opt_raw| -> Result<()> {
+            budget.check_cancel()?;
             if let Some(raw) = opt_raw {
-                let ek = missing[idx];
                 let (hdr, _) = decode_row_header_ref(raw)?;
-                sorted.push((ek, Some(hdr.ext_id.to_owned())));
+                budget.charge(hdr.ext_id.len())?;
+                sorted.push((batch[idx], Some(hdr.ext_id.to_owned())));
             }
             Ok(())
         })?;
     }
-    Ok(PrefetchedExtIds { from_plan, sorted, take_once })
+    drop(missing);
+    budget.release(scratch);
+    *remaining -= budget.used();
+    Ok(PrefetchedExtIds { from_plan, seed, sorted, take_once })
 }
 
 fn is_stale_index_race(eng: &EngineHandle, snap_epoch: u64, err: &ElmdbError) -> bool {

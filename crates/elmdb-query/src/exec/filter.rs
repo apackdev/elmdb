@@ -1007,21 +1007,22 @@ pub(super) fn eval_predicate_with_row<'a, R: KvRead>(
                 return Ok(false);
             }
             ctx.recorder.record_edge_adj(key, rel_kinds, *dir);
-            if matches!(dir, EdgeDir::Out | EdgeDir::Both) {
-                let edges = scan_adj_out_raw(ctx.txn, &ctx.dbs, key, rel_kinds)?;
-                for (dst, _, _) in edges {
-                    if target.is_none_or(|t| t == dst) && is_entity_visible(ctx, dst, include_trashed)? {
-                        return Ok(true);
-                    }
+            let mut cur = ctx.txn.cursor(ctx.dbs.adj)?;
+            let mut matches_peer = |peer, _, _| {
+                ctx.check_cancel()?;
+                if let Some(target) = target {
+                    // Visibility and the point dependency were established above.
+                    return Ok(*target == peer);
                 }
+                is_entity_visible(ctx, peer, include_trashed)
+            };
+            if matches!(dir, EdgeDir::Out | EdgeDir::Both)
+                && any_adj_out_with_cursor(&mut cur, key, rel_kinds, &mut matches_peer)?
+            {
+                return Ok(true);
             }
             if matches!(dir, EdgeDir::In | EdgeDir::Both) {
-                let edges = scan_adj_in_raw(ctx.txn, &ctx.dbs, key, rel_kinds)?;
-                for (src, _, _) in edges {
-                    if target.is_none_or(|t| t == src) && is_entity_visible(ctx, src, include_trashed)? {
-                        return Ok(true);
-                    }
-                }
+                return any_adj_in_with_cursor(&mut cur, key, rel_kinds, matches_peer);
             }
             Ok(false)
         }

@@ -83,6 +83,25 @@ fn record_projection<R: KvRead>(ctx: &mut ExecCtx<'_, R>, key: EntityKey, fields
     }
 }
 
+// These pairs remain live while the result is allocated. Account for spare
+// capacity on every growth, including a partially filled final batch.
+fn collect_hit_pairs<R: KvRead>(ctx: &mut ExecCtx<'_, R>, mut stream: StreamOp) -> Result<Vec<(EntityKey, f64)>> {
+    let mut batch = KeyBatch::default();
+    let mut pairs = Vec::new();
+    while stream.next_batch(ctx, BATCH_SIZE as u16, &mut batch)? {
+        let needed = pairs.len() + usize::from(batch.len);
+        if needed > pairs.capacity() {
+            let capacity = needed.max(pairs.capacity().saturating_mul(2));
+            ctx.charge_heap((capacity - pairs.capacity()).saturating_mul(size_of::<(EntityKey, f64)>()))?;
+            pairs.reserve_exact(capacity - pairs.len());
+        }
+        for i in 0..usize::from(batch.len) {
+            pairs.push((batch.keys[i], batch.scores[i]));
+        }
+    }
+    Ok(pairs)
+}
+
 pub(super) fn materialize_hits<R: KvRead>(
     ctx: &mut ExecCtx<'_, R>,
     pairs: Vec<(EntityKey, f64)>,
@@ -90,12 +109,16 @@ pub(super) fn materialize_hits<R: KvRead>(
     highlights: bool,
     bm25_specs: &[Bm25fHighlightSpec<'_>],
 ) -> Result<Vec<HitOutput>> {
+    // Input pairs and the output allocation coexist, even for hits without rows.
+    ctx.charge_heap(pairs.len().saturating_mul(size_of::<HitOutput>()))?;
     ctx.last_emitted_pair = pairs.last().copied();
     if fields.is_none() && !highlights {
-        return Ok(pairs
-            .into_iter()
-            .map(|(key, score)| HitOutput { key, score, row: None, highlights: None })
-            .collect());
+        let mut hits = Vec::with_capacity(pairs.len());
+        for batch in pairs.chunks(BATCH_SIZE) {
+            ctx.check_cancel()?;
+            hits.extend(batch.iter().map(|&(key, score)| HitOutput { key, score, row: None, highlights: None }));
+        }
+        return Ok(hits);
     }
 
     // Precompute exact top-64 expanded prefix term sets once per prefix BM25F spec so highlights
@@ -372,7 +395,7 @@ pub(super) fn eval_terminal<R: KvRead>(
         }
         TerminalSpec::Hits { fields, highlights } => {
             let stream = eval_stream(ctx, input, None)?;
-            let pairs = collect_all_pairs(ctx, stream, BATCH_SIZE as u16)?;
+            let pairs = collect_hit_pairs(ctx, stream)?;
             let mut bm25_specs = Vec::new();
             if *highlights {
                 collect_bm25f_specs(input, &mut bm25_specs);
@@ -901,6 +924,7 @@ pub(super) fn eval_terminal<R: KvRead>(
                     let mut deg = 0u64;
                     if matches!(dir, EdgeDir::Out | EdgeDir::Both) {
                         elmdb_engine::visit_adj_out_with_cursor(&mut adj_cur, ek, rel_kinds, |dst, _, _| {
+                            ctx.check_cancel()?;
                             if is_entity_visible(ctx, dst, include_trashed)? {
                                 deg += 1;
                             }
@@ -909,6 +933,7 @@ pub(super) fn eval_terminal<R: KvRead>(
                     }
                     if matches!(dir, EdgeDir::In | EdgeDir::Both) {
                         elmdb_engine::visit_adj_in_with_cursor(&mut adj_cur, ek, rel_kinds, |src, _, _| {
+                            ctx.check_cancel()?;
                             if is_entity_visible(ctx, src, include_trashed)? {
                                 deg += 1;
                             }

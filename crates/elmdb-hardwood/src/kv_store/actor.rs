@@ -661,10 +661,18 @@ pub(super) fn run_actor_thread(
             }
             ActorCmd::FreePages { reply } => reply.send(store.free_pages()),
             ActorCmd::ReplacedElsewhere { reply } => {
-                reply.send(store.replaced_elsewhere());
+                let result = store.replaced_elsewhere();
+                if read_only && result.is_ok() {
+                    epoch_gen.fetch_add(1, Ordering::Release);
+                }
+                reply.send(result);
             }
             ActorCmd::AdoptReplacement { epoch, reply } => {
-                reply.send(store.adopt_replacement(epoch));
+                let result = store.adopt_replacement(epoch);
+                if read_only && result.is_ok() {
+                    epoch_gen.fetch_add(1, Ordering::Release);
+                }
+                reply.send(result);
             }
             ActorCmd::ChangedSince { type_ids, position, limit, reply } => {
                 reply.send(store.changed_since(&type_ids, &position, limit));
@@ -678,7 +686,16 @@ pub(super) fn run_actor_thread(
                     reply.send(Err(HardwoodError::ReadOnly));
                     continue;
                 }
-                let res = store.write(|tx| reset_cursor_tx(tx, &name)).map(|(val, _)| val);
+                let res = store
+                    .write(|tx| {
+                        let removed = reset_cursor_tx(tx, &name)?;
+                        if removed {
+                            prune_feed_to_active_cursors_tx(tx)?;
+                        }
+                        Ok::<_, HardwoodError>(removed)
+                    })
+                    .map(|(val, _)| val);
+                published = matches!(res, Ok(true));
                 reply.send(res);
             }
             ActorCmd::StartFeedMaintenance { defer, reply } => {
@@ -705,11 +722,8 @@ pub(super) fn run_actor_thread(
             ActorCmd::OnFoundElsewhere { listener, reply } => {
                 reply.send(store.on_found_elsewhere(listener));
             }
-            ActorCmd::ChangedElsewhere { reply } => {
-                reply.send(store.changed_elsewhere());
-            }
             ActorCmd::PollExternalChanges { reply } => {
-                reply.send(store.poll_external_changes());
+                reply.send(store.poll_pending());
             }
             ActorCmd::Changes { after, reply } => {
                 reply.send(store.changes(after));
@@ -780,6 +794,9 @@ impl HardwoodActorHandle {
     }
 
     pub(super) fn shutdown(&self, timeout: Option<Duration>) {
+        // The final handle may be dropped by a callback. Queue shutdown and let
+        // the actor join this worker after the callback has returned.
+        let timeout = if in_store_callback(self.lock_scope) { Some(Duration::ZERO) } else { timeout };
         if timeout.is_some() {
             self.bounded_shutdown_attempted.store(true, Ordering::Release);
         }

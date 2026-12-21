@@ -257,6 +257,11 @@ impl HardwoodKvStore {
         self.actor.shutdown(budget);
     }
 
+    /// True while this thread is delivering a callback that shutdown may need to join.
+    pub fn in_callback(&self) -> bool {
+        in_store_callback(self.actor.lock_scope)
+    }
+
     fn is_in_actor_read(&self) -> bool {
         try_with_actor_reads(|map| map.try_borrow().ok().is_some_and(|m| m.contains_key(&self.actor.lock_scope)))
             .unwrap_or(false)
@@ -477,7 +482,9 @@ impl HardwoodKvStore {
                     }
                 }
             }
-            slot.as_ref().expect("worker initialized").try_enqueue(seq, cb).err()
+            let scope = self.actor.lock_scope;
+            let guarded: DurabilityCallback = Box::new(move |result| run_store_callback(scope, || cb(result)));
+            slot.as_ref().expect("worker initialized").try_enqueue(seq, guarded).err()
         };
         if let Some((cb, err)) = rejected {
             cb(Err(err));
@@ -621,6 +628,11 @@ impl HardwoodKvStore {
 
     pub fn read_cursor(&self, name: &str) -> Result<Option<StoredCursorValue>, HardwoodError> {
         self.ensure_not_in_actor_read()?;
+        if Self::holds_actor_write() {
+            return Err(HardwoodError::InvalidArgument(
+                "cursor command cannot wait on another actor inside a write".into(),
+            ));
+        }
         let (tx, rx) = oneshot();
         self.actor
             .cmd_queue
@@ -659,6 +671,8 @@ impl HardwoodKvStore {
 
     pub fn on_found_elsewhere(&self, listener: ExternalChangeListener) -> Result<u64, HardwoodError> {
         self.ensure_not_in_actor_read()?;
+        let scope = self.actor.lock_scope;
+        let listener: ExternalChangeListener = Arc::new(move |seq| run_store_callback(scope, || listener(seq)));
         let (tx, rx) = oneshot();
         self.actor
             .cmd_queue
@@ -674,17 +688,20 @@ impl HardwoodKvStore {
     }
 
     pub fn changed_elsewhere(&self) -> Result<bool, HardwoodError> {
-        self.ensure_not_in_actor_read()?;
-        let (tx, rx) = oneshot();
-        self.actor.cmd_queue.send(ActorCmd::ChangedElsewhere { reply: tx }).map_err(|_| HardwoodError::Closed)?;
-        rx.recv().map_err(|_| HardwoodError::Closed)?
+        self.poll_external_changes()?;
+        self.acknowledge_external_change(|| Ok(()))
+    }
+
+    /// Acknowledge the observed external head only after watch catch-up succeeds.
+    pub fn acknowledge_external_change<E>(&self, refresh: impl FnOnce() -> Result<(), E>) -> Result<bool, E> {
+        self.actor.wake_shared.acknowledge_with(refresh)
     }
 
     pub fn poll_external_changes(&self) -> Result<ExternalPollOutcome, HardwoodError> {
         self.ensure_not_in_actor_read()?;
         let (tx, rx) = oneshot();
         self.actor.cmd_queue.send(ActorCmd::PollExternalChanges { reply: tx }).map_err(|_| HardwoodError::Closed)?;
-        rx.recv().map_err(|_| HardwoodError::Closed)?
+        rx.recv().map_err(|_| HardwoodError::Closed)?.map(crate::wake::PendingPoll::deliver)
     }
 
     pub fn changes(&self, after: Seq) -> Result<Option<Vec<(Seq, Ranges)>>, HardwoodError> {

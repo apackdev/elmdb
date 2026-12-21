@@ -439,11 +439,8 @@ pub(super) enum ActorCmd {
         listener: ExternalChangeListener,
         reply: ReplyTx<Result<u64, HardwoodError>>,
     },
-    ChangedElsewhere {
-        reply: ReplyTx<Result<bool, HardwoodError>>,
-    },
     PollExternalChanges {
-        reply: ReplyTx<Result<ExternalPollOutcome, HardwoodError>>,
+        reply: ReplyTx<Result<crate::wake::PendingPoll, HardwoodError>>,
     },
     Changes {
         after: Seq,

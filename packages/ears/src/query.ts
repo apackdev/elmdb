@@ -393,11 +393,11 @@ const MAX_QUERY_VALUE_DEPTH = 64;
 // an intervening filters array. The native codec enforces each limit.
 const MAX_QUERY_TREE_DEPTH = 2 * 128 + MAX_QUERY_VALUE_DEPTH;
 
-function copyQueryInput<T extends QueryFilter | QueryScore>(value: T): T {
+function copyQueryInput<T extends QueryFilter | QueryScore>(value: T, maxDepth = MAX_QUERY_TREE_DEPTH): T {
   // Use the same literal copier for raw filters as for field predicates.
   // In particular, copy only the visible bytes, including shared views.
   return normalizeQueryValue(value, {
-    seen: new Set<object>(), maxDepth: MAX_QUERY_TREE_DEPTH, remaining: MAX_INPUT_ARRAY_LEN,
+    seen: new Set<object>(), maxDepth, remaining: MAX_INPUT_ARRAY_LEN,
   }) as T;
 }
 
@@ -540,15 +540,14 @@ function compileFieldPredicate(field: string, valueOrPredicate: WhereInput): Que
   if (pred.ne !== undefined) {
     filters.push({ op: 'ne', field, value: normalizeQueryValue(pred.ne) });
   }
-  if (pred.in !== undefined) {
-    if (!Array.isArray(pred.in)) {
+  const values = pred.in;
+  if (values !== undefined) {
+    if (!Array.isArray(values)) {
       throw new EarsError('INVALID_ARGUMENT', `Filter 'in' predicate for field '${field}' must be an array`);
     }
-    const values: unknown[] = [];
-    for (let i = 0; i < pred.in.length; i++) {
-      values.push(normalizeQueryValue(pred.in[i]));
-    }
-    filters.push({ op: 'in', field, values });
+    // Budget the whole filter as in the raw spelling. The filter and its
+    // values array wrap each literal in two additional containers.
+    filters.push(copyQueryInput({ op: 'in', field, values }, MAX_QUERY_VALUE_DEPTH + 2));
   }
   if (pred.gt !== undefined || pred.gte !== undefined || pred.lt !== undefined || pred.lte !== undefined) {
     const low: [unknown, boolean] | undefined =

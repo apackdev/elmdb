@@ -185,10 +185,11 @@ impl Database {
         }
         self.forbid_same_path_other_handle_read("cursor")?;
         retry_on_snapshot_expired(|| {
-            self.store
-                .read_cursor(name)
-                .map(|c| c.map(|v| CursorReceipt::from_raw(v, None)))
-                .map_err(|e| ElmdbError::from(StorageError::from(e)))
+            self.store.with_read(|ro| {
+                ro.read_cursor(name)
+                    .map(|c| c.map(|v| CursorReceipt::from_raw(v, None)))
+                    .map_err(|e| ElmdbError::from(StorageError::from(e)))
+            })
         })
     }
 
@@ -279,15 +280,18 @@ impl Database {
     /// Polls for commits authored by other processes since the previous check, refreshing active
     /// watches when external changes are observed (`api-decisions.md` §15).
     pub fn changed_elsewhere(&self) -> Result<bool> {
-        let eng = self.enter_op()?;
         self.forbid_inside_txn("changedElsewhere")?;
-        let found = retry_on_snapshot_expired(|| {
-            self.store.changed_elsewhere().map_err(|e| ElmdbError::from(StorageError::from(e)))
+        // A synchronous listener may need another operation on this handle.
+        // Do not pin the lifecycle across listener delivery.
+        drop(self.enter_op()?);
+        retry_on_snapshot_expired(|| {
+            self.store.poll_external_changes().map_err(|e| ElmdbError::from(StorageError::from(e)))
         })?;
-        if found {
+        self.store.acknowledge_external_change(|| {
+            let eng = self.enter_op()?;
             retry_on_snapshot_expired(|| self.hub.catch_up_cross_process(&eng, self.watch_clock_ms()))?;
-        }
-        Ok(found)
+            Ok(())
+        })
     }
 
     /// Runs a strictly-synchronous read-only callback inside ONE zero-hop tracked snapshot
@@ -424,36 +428,26 @@ impl Database {
         self.forbid_inside_txn("registerWatch")?;
         let dbs = eng.dbs();
         let (wid, ans) = retry_on_snapshot_expired(|| {
+            let ids = QueryIds::new(&spec.spec, ExecBudgets::default(), true)?;
             self.hub.register_query_watch_in_snapshot(
                 &eng,
                 &self.query_engine,
-                ExecBudgets::default(),
+                ids.execution_budget,
                 policy,
                 now_ms,
                 1,
                 |ro, schema, exec, notes| {
-                    let pre = pre_resolve_source_ids_in_txn(ro, &dbs, &spec.spec.source)?;
-                    let (id_map_opt, seed_ext_ids) = match pre {
-                        Some((id_map, key_map)) => (Some(id_map), Some(key_map)),
-                        None => (None, None),
-                    };
-                    let plan = compile_query_spec_canonical(schema, spec, |ext_id| {
-                        let found = if let Some(ref id_map) = id_map_opt
-                            && let Some(&cached) = id_map.get(ext_id)
-                        {
-                            cached
-                        } else {
-                            lookup_ext_id_in_txn(ro, &dbs, ext_id)?
-                        };
-                        match found {
-                            Some(key) => notes.resolved_ext_ids.push(key),
-                            None => notes.unresolved_ext_id = true,
-                        }
-                        Ok(found)
-                    })?;
-                    let out = exec(&plan)?;
-                    let mut prefetched =
-                        prefetch_unresolved_ext_ids_in_txn(ro, &dbs, &out.result, out.resolved_ext_ids, seed_ext_ids)?;
+                    let (plan, seed) = ids.compile(ro, &dbs, schema, &spec.literals, Some(notes))?;
+                    let mut out = exec(&plan)?;
+                    let mut prefetched = prefetch_unresolved_ext_ids_in_txn(
+                        ro,
+                        &dbs,
+                        &out.result,
+                        out.resolved_ext_ids,
+                        seed,
+                        &mut out.remaining_heap_bytes,
+                        None,
+                    )?;
                     let explain = spec.spec.explain.then_some(&out.explain);
                     let ans = materialize_query_answer_canonical(
                         schema,
@@ -522,33 +516,16 @@ impl Database {
         self.forbid_inside_txn("rerunWatch")?;
         let dbs = eng.dbs();
         retry_on_snapshot_expired(|| {
+            let ids = QueryIds::new(&spec.spec, ExecBudgets::default(), true)?;
             self.hub.rerun_query_watch_in_snapshot(
                 watch_id,
                 &eng,
                 &self.query_engine,
-                ExecBudgets::default(),
+                ids.execution_budget,
                 now_ms,
                 cost_ms,
                 |ro, schema, exec, notes| {
-                    let pre = pre_resolve_source_ids_in_txn(ro, &dbs, &spec.spec.source)?;
-                    let (id_map_opt, seed_ext_ids) = match pre {
-                        Some((id_map, key_map)) => (Some(id_map), Some(key_map)),
-                        None => (None, None),
-                    };
-                    let plan = compile_query_spec_canonical(schema, spec, |ext_id| {
-                        let found = if let Some(ref id_map) = id_map_opt
-                            && let Some(&cached) = id_map.get(ext_id)
-                        {
-                            cached
-                        } else {
-                            lookup_ext_id_in_txn(ro, &dbs, ext_id)?
-                        };
-                        match found {
-                            Some(key) => notes.resolved_ext_ids.push(key),
-                            None => notes.unresolved_ext_id = true,
-                        }
-                        Ok(found)
-                    })?;
+                    let (plan, seed) = ids.compile(ro, &dbs, schema, &spec.literals, Some(notes))?;
                     // Compile first to retain precise schema errors. Reject changes inside
                     // the hub's abort guard, before replacing the read set or result hash.
                     if requested.is_some_and(|query| query != registered) {
@@ -557,9 +534,16 @@ impl Database {
                             "rerunWatch requires the original query; register a new watch to change it",
                         ));
                     }
-                    let out = exec(&plan)?;
-                    let mut prefetched =
-                        prefetch_unresolved_ext_ids_in_txn(ro, &dbs, &out.result, out.resolved_ext_ids, seed_ext_ids)?;
+                    let mut out = exec(&plan)?;
+                    let mut prefetched = prefetch_unresolved_ext_ids_in_txn(
+                        ro,
+                        &dbs,
+                        &out.result,
+                        out.resolved_ext_ids,
+                        seed,
+                        &mut out.remaining_heap_bytes,
+                        None,
+                    )?;
                     let explain = spec.spec.explain.then_some(&out.explain);
                     let ans = materialize_query_answer_canonical(
                         schema,

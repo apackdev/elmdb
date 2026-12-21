@@ -195,12 +195,12 @@ impl<'a, 's> ReadView<'a, 's> {
         }
     }
 
-    fn execute_spec(
+    fn execute_spec<'q>(
         &self,
-        spec: &QuerySpec,
+        spec: &'q QuerySpec,
         literals: &[CanonicalValue],
         budgets: ExecBudgets<'_>,
-    ) -> Result<(LogicalPlan, QueryOutput, PrefetchedExtIds)> {
+    ) -> Result<(LogicalPlan, QueryOutput, PrefetchedExtIds<'q>)> {
         match self.txn {
             ReadViewTxn::Direct(tx) => self.execute_spec_in(tx, spec, literals, budgets),
             ReadViewTxn::Active(tx) => self.execute_spec_in(tx, spec, literals, budgets),
@@ -209,32 +209,34 @@ impl<'a, 's> ReadView<'a, 's> {
 
     // Keep all four combinations of snapshot and input format on a single
     // compilation, allocation and external ID resolution path.
-    fn execute_spec_in<R: KvRead>(
+    fn execute_spec_in<'q, R: KvRead>(
         &self,
         tx: &R,
-        spec: &QuerySpec,
+        spec: &'q QuerySpec,
         literals: &[CanonicalValue],
         budgets: ExecBudgets<'_>,
-    ) -> Result<(LogicalPlan, QueryOutput, PrefetchedExtIds)> {
+    ) -> Result<(LogicalPlan, QueryOutput, PrefetchedExtIds<'q>)> {
         let dbs = self.eng.dbs();
-        let (ids, seed) = pre_resolve_source_ids_in_txn(tx, &dbs, &spec.source)?.unzip();
-        let lookup = |id: &str| {
-            if let Some(&key) = ids.as_ref().and_then(|index| index.get(id)) {
-                return Ok(key);
-            }
-            lookup_ext_id_in_txn(tx, &dbs, id)
-        };
-        let plan = crate::protocol::compile_budgeted(self.schema, spec, literals, lookup, budgets)?;
+        let ids = QueryIds::new(spec, budgets, false)?;
+        let execution_budget = ids.execution_budget;
+        let (plan, seed) = ids.compile(tx, &dbs, self.schema, literals, None)?;
         let mut out = self.db.query_engine.execute_in_txn(
             self.eng,
             tx,
             self.schema,
             &plan,
-            budgets,
+            execution_budget,
             &mut elmdb_query::NoopReadRecorder,
         )?;
-        let prefetched =
-            prefetch_unresolved_ext_ids_in_txn(tx, &dbs, &out.result, std::mem::take(&mut out.resolved_ext_ids), seed)?;
+        let prefetched = prefetch_unresolved_ext_ids_in_txn(
+            tx,
+            &dbs,
+            &out.result,
+            std::mem::take(&mut out.resolved_ext_ids),
+            seed,
+            &mut out.remaining_heap_bytes,
+            budgets.cancel,
+        )?;
         Ok((plan, out, prefetched))
     }
 
@@ -581,13 +583,15 @@ pub(super) fn read_canonical_edges_resolved_in_txn<R: KvRead>(
             raw.extend(in_edges);
         }
     }
-    let empty_resolved: FxHashMap<EntityKey, String> = FxHashMap::default();
     let mut needed: Vec<EntityKey> = Vec::with_capacity(raw.len().saturating_mul(2));
     for e in &raw {
         needed.push(e.src);
         needed.push(e.dst);
         if let Some(info) = &e.info {
-            collect_value_entity_refs(info, &empty_resolved, &mut needed);
+            collect_value_entity_refs(info, &mut |key| {
+                needed.push(key);
+                Ok(())
+            })?;
         }
     }
     needed.sort_unstable();

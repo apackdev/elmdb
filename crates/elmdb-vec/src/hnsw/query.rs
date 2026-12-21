@@ -1,4 +1,5 @@
 use super::*;
+use elmdb_wire::ScanBudget;
 
 // ---------------------------------------------------------------------------
 // HNSW Insertion & Search Algorithms
@@ -70,14 +71,27 @@ pub(super) fn greedy_search_layer<R: KvRead>(
     txn: &R,
     db: SubDbHandle,
     q: &PreparedQuery,
+    curr_id: u32,
+    curr_dist: f32,
+    layer: usize,
+) -> Result<(u32, f32)> {
+    greedy_search_layer_budgeted(txn, db, q, curr_id, curr_dist, layer, &ScanBudget::unbounded())
+}
+
+fn greedy_search_layer_budgeted<R: KvRead>(
+    txn: &R,
+    db: SubDbHandle,
+    q: &PreparedQuery,
     mut curr_id: u32,
     mut curr_dist: f32,
     layer: usize,
+    budget: &ScanBudget<'_>,
 ) -> Result<(u32, f32)> {
     let dims = q.dims();
     let mut nids: Vec<u32> = Vec::with_capacity(HNSW_M0);
     let mut nkeys: Vec<[u8; 5]> = Vec::with_capacity(HNSW_M0);
     loop {
+        budget.check_cancel()?;
         nids.clear();
         with_borrowed_node(txn, db, curr_id, dims, |node| {
             nids.extend(node.layer_neighbors(layer));
@@ -210,6 +224,7 @@ pub(super) fn search_layer_beam_filtered<R: KvRead>(
     allowed: Option<&FxHashSet<EntityKey>>,
     best_chunk_per_entity: bool,
     enable_two_hop: bool,
+    budget: &mut ScanBudget<'_>,
 ) -> Result<Vec<(EntityKey, u32, f32)>> {
     let ef = ef.max(1);
     let (max_visits, max_two_hop, max_two_hop_probes) = acorn_two_hop_caps(ef, max_visits);
@@ -225,6 +240,7 @@ pub(super) fn search_layer_beam_filtered<R: KvRead>(
         allowed,
         best_chunk_per_entity,
         enable_two_hop,
+        budget,
     )
 }
 
@@ -241,6 +257,7 @@ pub(super) fn search_layer_beam_filtered_with_caps<R: KvRead>(
     allowed: Option<&FxHashSet<EntityKey>>,
     best_chunk_per_entity: bool,
     enable_two_hop: bool,
+    budget: &mut ScanBudget<'_>,
 ) -> Result<Vec<(EntityKey, u32, f32)>> {
     let dims = q.dims();
     let ef = ef.max(1);
@@ -249,6 +266,11 @@ pub(super) fn search_layer_beam_filtered_with_caps<R: KvRead>(
         Ok((ep_node.entity, ep_node.chunk, ep_node.vec_gen, cosine_distance_prepared_vs_quant_ref(q, ep_node.vec)))
     })?;
 
+    // Amortize the two heaps, visited set and both acceptance maps
+    // (including hash table slack) over distinct visits. Also reserve
+    // one layer-zero expansion with its live checks and neighbor lists.
+    const VISIT_BYTES: usize = 192;
+    budget.charge(HNSW_M0 * (384 + HNSW_M0 * size_of::<u32>()) + VISIT_BYTES)?;
     let mut visited: FxHashSet<u32> = FxHashSet::default();
     visited.insert(entry_id);
     // Deduplicates rejected/unmatched 2-hop hub candidates across bridges without poisoning `visited`
@@ -354,6 +376,7 @@ pub(super) fn search_layer_beam_filtered_with_caps<R: KvRead>(
 
     let mut raw_nbrs: Vec<u32> = Vec::with_capacity(HNSW_M0);
     while let Some(MinDistNode(curr)) = candidates.pop() {
+        budget.check_cancel()?;
         prune_stale_top(&mut results, &accepted, &best_by_entity);
         let result_count = if best_chunk_per_entity { best_by_entity.len() } else { results.len() };
         let worst = results.peek().map_or(f32::INFINITY, |r| r.dist);
@@ -376,7 +399,9 @@ pub(super) fn search_layer_beam_filtered_with_caps<R: KvRead>(
             if visited.len() == effective_max_visits {
                 break;
             }
-            if visited.insert(nid) {
+            if !visited.contains(&nid) {
+                budget.charge(VISIT_BYTES)?;
+                visited.insert(nid);
                 hop1_order.push(nid);
             }
         }
@@ -551,6 +576,7 @@ pub(super) fn search_layer_beam_filtered_with_caps<R: KvRead>(
                         if visited.len() == effective_max_visits {
                             break;
                         }
+                        budget.charge(16)?; // Two-hop probe set, including rejected probes.
                         two_hop_seen.insert(cand_nid2);
                         two_hop_probes += 1;
                         let Some(Hop2Hit { nid2, entity: ek2, chunk: chunk2, dist: d2, is_live: live2, .. }) = opt_hit
@@ -560,6 +586,7 @@ pub(super) fn search_layer_beam_filtered_with_caps<R: KvRead>(
                         if !live2 {
                             continue;
                         }
+                        budget.charge(VISIT_BYTES)?;
                         visited.insert(nid2);
                         prune_stale_top(&mut results, &accepted, &best_by_entity);
                         let c2 = if best_chunk_per_entity { best_by_entity.len() } else { results.len() };
@@ -581,7 +608,7 @@ pub(super) fn search_layer_beam_filtered_with_caps<R: KvRead>(
     } else {
         results.into_vec().into_iter().filter_map(|dn| accepted.get(&dn.id).copied()).collect()
     };
-    out.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)).then_with(|| a.1.cmp(&b.1)));
+    out.sort_unstable_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)).then_with(|| a.1.cmp(&b.1)));
     Ok(out)
 }
 
@@ -632,77 +659,200 @@ impl Ord for WorstFirstHit {
     }
 }
 
-/// Strictly `O(top_k)` collector for exact F32 scans (`TAG_PENDING` and `exact_scan_allowed`).
+const MAX_ANN_BEAM: usize = 512;
+const CHUNK_BATCH: usize = 256;
+type Chunk = (EntityKey, u32, u64);
+
+/// Exact scans yield contiguous chunks of each entity, even across batch
+/// boundaries. Finish an entity before admitting it to the heap so improving
+/// chunks never leave stale entries behind.
 pub(super) struct BoundedHitCollector {
     top_k: usize,
     best_chunk_per_entity: bool,
     heap: BinaryHeap<WorstFirstHit>,
-    by_entity: FxHashMap<EntityKey, (u32, f32)>,
+    current: Option<WorstFirstHit>,
 }
 
 impl BoundedHitCollector {
     pub(super) fn new(top_k: usize, best_chunk_per_entity: bool) -> Self {
-        let cap = top_k.min(4096);
-        Self { top_k, best_chunk_per_entity, heap: BinaryHeap::with_capacity(cap), by_entity: FxHashMap::default() }
+        Self { top_k, best_chunk_per_entity, heap: BinaryHeap::new(), current: None }
     }
 
-    fn prune_stale_top(&mut self) {
-        while let Some(WorstFirstHit(top)) = self.heap.peek() {
-            let is_current = self
-                .by_entity
-                .get(&top.key)
-                .is_some_and(|&(bc, bs)| bc == top.chunk && bs.to_bits() == top.score.to_bits());
-            if is_current {
-                break;
+    fn admit(&mut self, hit: WorstFirstHit, budget: &mut ScanBudget<'_>) -> Result<()> {
+        if self.heap.len() < self.top_k {
+            if self.heap.len() == self.heap.capacity() {
+                // Grow with actual hits. A very large requested K on a small
+                // index must never force a reservation proportional to K.
+                let len = self.heap.len();
+                let extra = len.max(1).min(self.top_k - len);
+                budget.charge(extra.saturating_mul(size_of::<WorstFirstHit>()))?;
+                self.heap.reserve_exact(extra);
             }
-            self.heap.pop();
-        }
-    }
-
-    pub(super) fn push(&mut self, hit: VectorHit) {
-        let wrapped = WorstFirstHit(hit);
-        if self.best_chunk_per_entity {
-            if let Some(&(prev_chunk, prev_score)) = self.by_entity.get(&hit.key) {
-                let better = hit.score.total_cmp(&prev_score).then_with(|| prev_chunk.cmp(&hit.chunk)).is_gt();
-                if better {
-                    self.by_entity.insert(hit.key, (hit.chunk, hit.score));
-                    self.heap.push(wrapped);
-                }
-            } else if self.by_entity.len() < self.top_k {
-                self.by_entity.insert(hit.key, (hit.chunk, hit.score));
-                self.heap.push(wrapped);
-            } else {
-                self.prune_stale_top();
-                if let Some(worst) = self.heap.peek()
-                    && wrapped.cmp(worst).is_lt()
-                {
-                    let WorstFirstHit(ev) = self.heap.pop().expect("non-empty");
-                    self.by_entity.remove(&ev.key);
-                    self.by_entity.insert(hit.key, (hit.chunk, hit.score));
-                    self.heap.push(wrapped);
-                }
-            }
-        } else if self.heap.len() < self.top_k {
-            self.heap.push(wrapped);
-        } else if let Some(worst) = self.heap.peek()
-            && wrapped.cmp(worst).is_lt()
+            self.heap.push(hit);
+        } else if let Some(mut worst) = self.heap.peek_mut()
+            && hit < *worst
         {
-            self.heap.pop();
-            self.heap.push(wrapped);
+            *worst = hit;
         }
+        Ok(())
     }
 
-    pub(super) fn into_vec(self) -> Vec<VectorHit> {
-        if self.best_chunk_per_entity {
-            self.by_entity.into_iter().map(|(key, (chunk, score))| VectorHit { key, chunk, score }).collect()
-        } else {
-            self.heap.into_iter().map(|w| w.0).collect()
+    pub(super) fn push(&mut self, hit: VectorHit, budget: &mut ScanBudget<'_>) -> Result<()> {
+        let next = WorstFirstHit(hit);
+        if !self.best_chunk_per_entity {
+            return self.admit(next, budget);
         }
+        if let Some(current) = self.current {
+            if current.0.key == hit.key {
+                self.current = Some(current.min(next));
+                return Ok(());
+            }
+            self.admit(current, budget)?;
+        }
+        self.current = Some(next);
+        Ok(())
+    }
+
+    pub(super) fn into_vec(mut self, budget: &mut ScanBudget<'_>) -> Result<Vec<VectorHit>> {
+        if let Some(last) = self.current.take() {
+            self.admit(last, budget)?;
+        }
+        budget.charge(self.heap.len().saturating_mul(size_of::<VectorHit>()))?;
+        let mut hits = Vec::with_capacity(self.heap.len());
+        hits.extend(self.heap.into_sorted_vec().iter().map(|hit| hit.0));
+        Ok(hits)
     }
 }
 
+#[derive(Clone, Copy)]
+enum ExactScan {
+    Pending,
+    Live,
+    Allowed,
+}
+
+/// Read the live generation and primary embedding in key order. Every range,
+/// including a single entity, is resumable after CHUNK_BATCH matching chunks.
+#[allow(clippy::too_many_arguments)]
+fn scan_exact<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    db: SubDbHandle,
+    index_id: IndexId,
+    q: &PreparedQuery,
+    opts: SearchNearOpts<'_>,
+    source: ExactScan,
+    budget: &mut ScanBudget<'_>,
+    mut on_hit: impl FnMut(EntityKey, u32),
+) -> Result<Vec<VectorHit>> {
+    use std::ops::{Bound, ControlFlow};
+
+    let pending = matches!(source, ExactScan::Pending);
+    let tag = if pending { TAG_PENDING } else { TAG_LIVE_MAP };
+    let mut collector = BoundedHitCollector::new(opts.top_k, opts.best_chunk_per_entity);
+    let mut sorted = Vec::new();
+    if matches!(source, ExactScan::Allowed) {
+        let allowed = opts.candidates.expect("tight filter");
+        if allowed.is_empty() {
+            return Ok(Vec::new());
+        }
+        budget.charge(allowed.len().saturating_mul(size_of::<EntityKey>()))?;
+        sorted.reserve_exact(allowed.len());
+        sorted.extend(allowed.iter().copied());
+        sorted.sort_unstable();
+    }
+
+    let key_bytes = if pending { size_of::<[u8; 13]>() } else { 0 };
+    let scratch = CHUNK_BATCH * (size_of::<Chunk>() + key_bytes + size_of::<[u8; 16]>());
+    budget.with_scratch(scratch, |budget| {
+        let mut batch: Vec<Chunk> = Vec::with_capacity(CHUNK_BATCH);
+        let mut live_keys = Vec::with_capacity(if pending { CHUNK_BATCH } else { 0 });
+        let mut emb_keys = Vec::with_capacity(CHUNK_BATCH);
+
+        let mut flush_batch = |batch: &mut Vec<Chunk>, budget: &mut ScanBudget<'_>| -> Result<()> {
+            budget.check_cancel()?;
+            if pending {
+                live_keys.clear();
+                live_keys.extend(batch.iter().map(|&(ek, chunk, _)| live_map_key(ek, chunk)));
+                let mut live_count = 0;
+                // get_many_with invokes callbacks in order, so compacting in
+                // place preserves both the key order and all unread entries.
+                txn.get_many_with(db, &live_keys, |idx, raw| -> Result<()> {
+                    if let Some(raw) = raw
+                        && LiveMapping::decode(raw)?.vec_gen == batch[idx].2
+                    {
+                        batch[live_count] = batch[idx];
+                        live_count += 1;
+                    }
+                    Ok(())
+                })?;
+                batch.truncate(live_count);
+            }
+            if batch.is_empty() {
+                return Ok(());
+            }
+            emb_keys.clear();
+            emb_keys.extend(batch.iter().map(|&(ek, chunk, _)| primary_emb_key(index_id, ek, chunk)));
+            txn.get_many_with(dbs.embeddings, &emb_keys, |idx, raw| -> Result<()> {
+                budget.check_cancel()?;
+                if let Some(raw) = raw {
+                    let (ek, chunk, generation) = batch[idx];
+                    let (emb_gen, body) = decode_primary_emb_ref(raw, q.dims())?;
+                    if emb_gen == generation {
+                        let score = cosine_similarity_prepared_vs_f32_le(q, body);
+                        collector.push(VectorHit { key: ek, chunk, score }, budget)?;
+                        on_hit(ek, chunk);
+                    }
+                }
+                Ok(())
+            })?;
+            batch.clear();
+            Ok(())
+        };
+
+        let mut scan_range = |lo: &[u8], hi: Bound<&[u8]>| -> Result<()> {
+            let mut resume: Option<[u8; 13]> = None;
+            loop {
+                budget.check_cancel()?;
+                let start = resume.as_ref().map_or(Bound::Included(lo), |key| Bound::Excluded(key.as_slice()));
+                let next = txn.scan_with(db, start, hi, false, |key, value| -> Result<ControlFlow<[u8; 13]>> {
+                    budget.check_cancel()?;
+                    let key: &[u8; 13] = key
+                        .try_into()
+                        .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid vector chunk key"))?;
+                    let ek = EntityKey::from_be_bytes(key[1..9].try_into().expect("8"));
+                    if !matches!(source, ExactScan::Allowed) && opts.candidates.is_some_and(|set| !set.contains(&ek)) {
+                        return Ok(ControlFlow::Continue(()));
+                    }
+                    let chunk = u32::from_be_bytes(key[9..].try_into().expect("4"));
+                    let generation =
+                        if pending { PendingUpsert::decode(value)?.0 } else { LiveMapping::decode(value)?.vec_gen };
+                    batch.push((ek, chunk, generation));
+                    Ok(if batch.len() == CHUNK_BATCH { ControlFlow::Break(*key) } else { ControlFlow::Continue(()) })
+                })?;
+                let Some(key) = next else { return Ok(()) };
+                flush_batch(&mut batch, budget)?;
+                resume = Some(key);
+            }
+        };
+        if matches!(source, ExactScan::Allowed) {
+            for ek in sorted {
+                scan_range(&live_map_key(ek, 0), Bound::Included(&live_map_key(ek, u32::MAX)))?;
+            }
+        } else {
+            scan_range(&[tag], Bound::Excluded(&[tag + 1]))?;
+        }
+        if !batch.is_empty() {
+            flush_batch(&mut batch, budget)?;
+        }
+        Ok(())
+    })?;
+    collector.into_vec(budget)
+}
+
 /// Executes top-`k` cosine similarity search over a vector index with:
-/// 1. Exact zero-copy F32 scan fallback when `candidates` has `<= 2048` entities or low-selectivity crossover
+/// 1. Exact F32 fallback for tight filters or reranking windows larger than
+///    512 (K > 64 for SQ4 or K > 128 for SQ8/F16/F32).
 /// 2. Selectivity-adaptive ACORN-style HNSW beam search (with bounded 2-hop Layer-0 expansion through
 ///    predicate-unmatched / tombstoned nodes) + pre-rerank generation & tombstone filter via `TAG_LIVE_MAP`
 /// 3. Exact zero-copy F32 scan over `TAG_PENDING` for 100% read-your-writes freshness before drain
@@ -715,16 +865,49 @@ pub fn search_near<R: KvRead>(
     query: &[f32],
     opts: SearchNearOpts<'_>,
 ) -> Result<Vec<VectorHit>> {
+    search_near_budgeted(txn, dbs, def, db, query, opts, &mut ScanBudget::unbounded())
+}
+
+/// Like [`search_near`], charging temporary search state and retaining only
+/// the returned hit allocation on the caller's budget.
+pub fn search_near_budgeted<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    def: &IndexDef,
+    db: SubDbHandle,
+    query: &[f32],
+    opts: SearchNearOpts<'_>,
+    budget: &mut ScanBudget<'_>,
+) -> Result<Vec<VectorHit>> {
+    let initial = budget.used();
+    let result = search_near_inner(txn, dbs, def, db, query, opts, budget);
+    budget.release(budget.used() - initial);
+    let hits = result?;
+    budget.charge(hits.capacity().saturating_mul(size_of::<VectorHit>()))?;
+    Ok(hits)
+}
+
+fn search_near_inner<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    def: &IndexDef,
+    db: SubDbHandle,
+    query: &[f32],
+    opts: SearchNearOpts<'_>,
+    budget: &mut ScanBudget<'_>,
+) -> Result<Vec<VectorHit>> {
     let top_k = opts.top_k;
     let candidates = opts.candidates;
     let best_chunk_per_entity = opts.best_chunk_per_entity;
     if top_k == 0 {
         return Ok(Vec::new());
     }
+    budget.check_cancel()?;
     let meta = load_meta_or_init(txn, db, def)?;
     validate_vector(query, meta.dims)?;
     let dims = meta.dims as usize;
-    let q = PreparedQuery::new(query);
+    budget.charge(size_of_val(query))?;
+    let q = budget.with_scratch(dims.saturating_mul(size_of::<f64>()), |_| Ok(PreparedQuery::new(query)))?;
     if !q.valid {
         return Ok(Vec::new());
     }
@@ -736,25 +919,32 @@ pub fn search_near<R: KvRead>(
         && (should_exact_scan(allowed.len(), total_live_vectors)
             || (meta.entry_point.is_none() && (allowed.len() as u64) < meta.pending_count))
     {
-        return exact_scan_allowed(txn, dbs, db, def.id, &q, allowed, opts);
+        return scan_exact(txn, dbs, db, def.id, &q, opts, ExactScan::Allowed, budget, |_, _| {});
     }
 
     let rerank_k = match meta.quantization {
         Quantization::Sq4 => (top_k.saturating_mul(8)).max(96),
         Quantization::Sq8 | Quantization::F16 | Quantization::F32 => (top_k.saturating_mul(4)).max(64),
     };
+    // The live map includes both drained and pending chunks. Preserve K
+    // by scanning it exactly once when the requested window exceeds the beam.
+    if rerank_k > MAX_ANN_BEAM {
+        return scan_exact(txn, dbs, db, def.id, &q, opts, ExactScan::Live, budget, |_, _| {});
+    }
     let (ef_eff, max_visits, enable_two_hop) =
         compute_filtered_ann_params(meta.live_nodes, meta.dead_nodes, candidates.map(FxHashSet::len), rerank_k);
     let mut pool: FxHashMap<(EntityKey, u32), f32> = FxHashMap::default();
 
     // 1. HNSW search with zero-copy borrowed nodes + ACORN 2-hop predicate/tombstone bridging!
     if let Some(ep_id) = meta.entry_point {
+        let before_beam = budget.used();
+        budget.charge(HNSW_M0 * (size_of::<u32>() + size_of::<[u8; 5]>()))?;
         let mut curr_id = ep_id;
         let mut curr_dist = with_borrowed_node(txn, db, ep_id, dims, |ep_node| {
             Ok(cosine_distance_prepared_vs_quant_ref(&q, ep_node.vec))
         })?;
         for l in (1..=meta.max_level as usize).rev() {
-            let (nid, nd) = greedy_search_layer(txn, db, &q, curr_id, curr_dist, l)?;
+            let (nid, nd) = greedy_search_layer_budgeted(txn, db, &q, curr_id, curr_dist, l, budget)?;
             curr_id = nid;
             curr_dist = nd;
         }
@@ -768,116 +958,38 @@ pub fn search_near<R: KvRead>(
             candidates,
             best_chunk_per_entity,
             enable_two_hop,
+            budget,
         )?;
+        budget.release(budget.used() - before_beam);
+        // Account for the beam, its deduplication table and reranking keys.
+        budget.charge(beam.capacity().saturating_mul(128))?;
         for (entity, chunk, dist) in beam {
             pool.entry((entity, chunk)).and_modify(|d| *d = d.min(dist)).or_insert(dist);
         }
     }
 
-    // 2. Bounded `O(top_k)` zero-copy F32 scan of `TAG_PENDING` upserts in 256-entry sorted batches.
-    let mut pending_top = BoundedHitCollector::new(top_k, best_chunk_per_entity);
-    let mut resume_pending: Option<[u8; 13]> = None;
-    let mut pending_batch: Vec<(EntityKey, u32, u64)> = Vec::with_capacity(256);
-    loop {
-        pending_batch.clear();
-        let start_b = match &resume_pending {
-            Some(rk) => std::ops::Bound::Excluded(rk.as_slice()),
-            None => std::ops::Bound::Included(&[TAG_PENDING][..]),
-        };
-        let mut last_pk = [0u8; 13];
-        let broke = txn.scan_with(
-            db,
-            start_b,
-            std::ops::Bound::Excluded(&[TAG_PENDING + 1][..]),
-            false,
-            |k, v| -> Result<std::ops::ControlFlow<()>> {
-                if k.len() != 13 {
-                    return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt pending key"));
-                }
-                let PendingUpsert(gen_id) = PendingUpsert::decode(v)?;
-                let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
-                let chunk = u32::from_be_bytes(k[9..13].try_into().expect("4"));
-                last_pk.copy_from_slice(k);
-                if candidates.is_none_or(|set| set.contains(&ek)) {
-                    pending_batch.push((ek, chunk, gen_id));
-                    if pending_batch.len() == 256 {
-                        return Ok(std::ops::ControlFlow::Break(()));
-                    }
-                }
-                Ok(std::ops::ControlFlow::Continue(()))
-            },
-        )?;
-
-        if !pending_batch.is_empty() {
-            // `pending_batch` comes from `TAG_PENDING` in ascending `(ek, chunk)` order!
-            let lm_keys: Vec<[u8; 13]> = pending_batch.iter().map(|&(ek, c, _)| live_map_key(ek, c)).collect();
-            let mut live_pending: Vec<(EntityKey, u32, u64)> = Vec::with_capacity(pending_batch.len());
-            txn.get_many_with(db, &lm_keys, |idx, opt_raw| -> Result<()> {
-                if let Some(lm_raw) = opt_raw {
-                    let lm = LiveMapping::decode(lm_raw)?;
-                    let (ek, chunk, gen_id) = pending_batch[idx];
-                    if lm.vec_gen == gen_id {
-                        live_pending.push((ek, chunk, gen_id));
-                    }
-                }
-                Ok(())
-            })?;
-
-            if !live_pending.is_empty() {
-                let emb_keys: Vec<[u8; 16]> =
-                    live_pending.iter().map(|&(ek, c, _)| primary_emb_key(def.id, ek, c)).collect();
-                txn.get_many_with(dbs.embeddings, &emb_keys, |idx, opt_raw| -> Result<()> {
-                    if let Some(emb_raw) = opt_raw {
-                        let (ek, chunk, gen_id) = live_pending[idx];
-                        let (emb_gen, body) = decode_primary_emb_ref(emb_raw, dims)?;
-                        if emb_gen == gen_id {
-                            let sim = cosine_similarity_prepared_vs_f32_le(&q, body);
-                            pending_top.push(VectorHit { key: ek, chunk, score: sim });
-                            pool.remove(&(ek, chunk));
-                        }
-                    }
-                    Ok(())
-                })?;
-            }
-        }
-
-        if broke.is_none() {
-            break;
-        }
-        resume_pending = Some(last_pk);
+    let pending_exact = scan_exact(txn, dbs, db, def.id, &q, opts, ExactScan::Pending, budget, |key, chunk| {
+        pool.remove(&(key, chunk));
+    })?;
+    if pool.is_empty() {
+        return Ok(pending_exact);
     }
-    let pending_exact = pending_top.into_vec();
 
-    // 3. Exact zero-copy F32 rerank of top `rerank_k` HNSW candidates via ONE sorted `get_many_with`!
-    // When `best_chunk_per_entity == true`, collapse to best chunk per entity BEFORE truncating to `rerank_k`
-    // so a single multi-chunk document can never monopolize the rerank budget!
-    let mut hnsw_cands: Vec<((EntityKey, u32), f32)> = if best_chunk_per_entity {
-        let mut by_entity: FxHashMap<EntityKey, (u32, f32)> = FxHashMap::default();
-        for ((ek, chunk), dist) in pool {
-            by_entity
-                .entry(ek)
-                .and_modify(|(bc, bd)| {
-                    if dist.total_cmp(bd).then_with(|| chunk.cmp(bc)).is_lt() {
-                        *bc = chunk;
-                        *bd = dist;
-                    }
-                })
-                .or_insert((chunk, dist));
-        }
-        by_entity.into_iter().map(|(ek, (chunk, dist))| ((ek, chunk), dist)).collect()
-    } else {
-        pool.into_iter().collect()
-    };
-    hnsw_cands.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    // The beam already picked one chunk per entity when requested.
+    let mut hnsw_cands: Vec<_> = pool.into_iter().collect();
+    hnsw_cands.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
     hnsw_cands.truncate(rerank_k.max(ef_eff.min(128)));
     // Sort by `(EntityKey, chunk)` ascending (`== primary_emb_key` ascending byte order) for `get_many_with`.
     hnsw_cands.sort_unstable_by_key(|a| a.0);
 
-    let mut reranked: Vec<VectorHit> = Vec::with_capacity(hnsw_cands.len() + pending_exact.len());
+    let capacity = hnsw_cands.len() + pending_exact.len();
+    budget.charge(capacity.saturating_mul(size_of::<VectorHit>()))?;
+    let mut reranked: Vec<VectorHit> = Vec::with_capacity(capacity);
     if !hnsw_cands.is_empty() {
         let emb_keys: Vec<[u8; 16]> =
             hnsw_cands.iter().map(|&((ek, chunk), _)| primary_emb_key(def.id, ek, chunk)).collect();
         txn.get_many_with(dbs.embeddings, &emb_keys, |idx, opt_raw| -> Result<()> {
+            budget.check_cancel()?;
             if let Some(emb_raw) = opt_raw {
                 let (ek, chunk) = hnsw_cands[idx].0;
                 let (_, body) = decode_primary_emb_ref(emb_raw, dims)?;
@@ -902,94 +1014,53 @@ pub fn search_like<R: KvRead>(
     top_k: usize,
     candidates: Option<&FxHashSet<EntityKey>>,
 ) -> Result<Vec<VectorHit>> {
+    search_like_budgeted(txn, dbs, def, db, seed_entity, top_k, candidates, &mut ScanBudget::unbounded())
+}
+
+/// Like [`search_like`], with a shared budget for the seed and search.
+#[allow(clippy::too_many_arguments)]
+pub fn search_like_budgeted<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    def: &IndexDef,
+    db: SubDbHandle,
+    seed_entity: EntityKey,
+    top_k: usize,
+    candidates: Option<&FxHashSet<EntityKey>>,
+    budget: &mut ScanBudget<'_>,
+) -> Result<Vec<VectorHit>> {
     if top_k == 0 {
         return Ok(Vec::new());
     }
+    budget.check_cancel()?;
     let meta = load_meta_or_init(txn, db, def)?;
     let Some(lm) = txn.get_with(db, &live_map_key(seed_entity, 0), LiveMapping::decode)? else {
         return Ok(Vec::new());
     };
-    let Some((emb_gen, seed_vec)) = txn.get_with(dbs.embeddings, &primary_emb_key(def.id, seed_entity, 0), |raw| {
-        decode_primary_emb(raw, meta.dims as usize)
-    })?
-    else {
-        return Ok(Vec::new());
-    };
-    if emb_gen != lm.vec_gen {
-        return Ok(Vec::new());
-    }
-    let mut hits = search_near(
-        txn,
-        dbs,
-        def,
-        db,
-        &seed_vec,
-        SearchNearOpts { top_k: top_k.saturating_add(1), candidates, best_chunk_per_entity: true },
-    )?;
-    hits.retain(|h| h.key != seed_entity);
-    hits.truncate(top_k);
-    Ok(hits)
-}
-
-pub(super) fn exact_scan_allowed<R: KvRead>(
-    txn: &R,
-    dbs: &SystemDbs,
-    db: SubDbHandle,
-    index_id: IndexId,
-    q: &PreparedQuery,
-    allowed: &FxHashSet<EntityKey>,
-    opts: SearchNearOpts<'_>,
-) -> Result<Vec<VectorHit>> {
-    if allowed.is_empty() {
-        return Ok(Vec::new());
-    }
-    let dims = q.dims();
-    let mut sorted_eks: Vec<EntityKey> = allowed.iter().copied().collect();
-    sorted_eks.sort_unstable();
-
-    let mut collector = BoundedHitCollector::new(opts.top_k, opts.best_chunk_per_entity);
-    let mut live_chunks: Vec<(EntityKey, u32, u64)> = Vec::with_capacity(256);
-    for ek_batch in sorted_eks.chunks(256) {
-        live_chunks.clear();
-        for &ek in ek_batch {
-            let mut lo = [0u8; 13];
-            lo[0] = TAG_LIVE_MAP;
-            lo[1..9].copy_from_slice(&ek.to_be_bytes());
-            let mut hi = lo;
-            hi[9..13].copy_from_slice(&u32::MAX.to_be_bytes());
-            txn.scan_with(
-                db,
-                std::ops::Bound::Included(lo.as_slice()),
-                std::ops::Bound::Included(hi.as_slice()),
-                false,
-                |k, v| -> Result<std::ops::ControlFlow<()>> {
-                    if k.len() != 13 {
-                        return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt live_map key"));
-                    }
-                    let chunk = u32::from_be_bytes(k[9..13].try_into().expect("4"));
-                    let lm = LiveMapping::decode(v)?;
-                    live_chunks.push((ek, chunk, lm.vec_gen));
-                    Ok(std::ops::ControlFlow::Continue(()))
-                },
-            )?;
+    budget.with_scratch((meta.dims as usize).saturating_mul(size_of::<f32>()), |budget| {
+        let Some((emb_gen, seed_vec)) =
+            txn.get_with(dbs.embeddings, &primary_emb_key(def.id, seed_entity, 0), |raw| {
+                decode_primary_emb(raw, meta.dims as usize)
+            })?
+        else {
+            return Ok(Vec::new());
+        };
+        if emb_gen != lm.vec_gen {
+            return Ok(Vec::new());
         }
-        if !live_chunks.is_empty() {
-            let emb_keys: Vec<[u8; 16]> =
-                live_chunks.iter().map(|&(ek, chunk, _)| primary_emb_key(index_id, ek, chunk)).collect();
-            txn.get_many_with(dbs.embeddings, &emb_keys, |idx, opt_raw| -> Result<()> {
-                if let Some(emb_raw) = opt_raw {
-                    let (ek, chunk, vec_gen) = live_chunks[idx];
-                    let (emb_gen, body) = decode_primary_emb_ref(emb_raw, dims)?;
-                    if emb_gen == vec_gen {
-                        let sim = cosine_similarity_prepared_vs_f32_le(q, body);
-                        collector.push(VectorHit { key: ek, chunk, score: sim });
-                    }
-                }
-                Ok(())
-            })?;
-        }
-    }
-    finalize_hits(collector.into_vec(), opts.top_k, opts.best_chunk_per_entity)
+        let mut hits = search_near_budgeted(
+            txn,
+            dbs,
+            def,
+            db,
+            &seed_vec,
+            SearchNearOpts { top_k: top_k.saturating_add(1), candidates, best_chunk_per_entity: true },
+            budget,
+        )?;
+        hits.retain(|h| h.key != seed_entity);
+        hits.truncate(top_k);
+        Ok(hits)
+    })
 }
 
 pub(super) fn finalize_hits(
@@ -997,13 +1068,11 @@ pub(super) fn finalize_hits(
     top_k: usize,
     best_chunk_per_entity: bool,
 ) -> Result<Vec<VectorHit>> {
-    hits.sort_by(|a, b| {
-        b.score.total_cmp(&a.score).then_with(|| a.key.cmp(&b.key)).then_with(|| a.chunk.cmp(&b.chunk))
-    });
     if best_chunk_per_entity {
-        let mut seen: FxHashSet<EntityKey> = FxHashSet::default();
-        hits.retain(|h| seen.insert(h.key));
+        hits.sort_unstable_by(|a, b| a.key.cmp(&b.key).then_with(|| WorstFirstHit(*a).cmp(&WorstFirstHit(*b))));
+        hits.dedup_by_key(|h| h.key);
     }
+    hits.sort_unstable_by_key(|h| WorstFirstHit(*h));
     hits.truncate(top_k);
     Ok(hits)
 }
@@ -1029,14 +1098,14 @@ pub(super) fn compute_filtered_ann_params(
             let pred_s = ((allowed_len as f64) / (live_nodes.max(1) as f64)).clamp(0.001, 1.0);
             let s = (pred_s * live_ratio).clamp(0.001, 1.0);
             let ef_scaled = ((rerank_k as f64) / s.sqrt().max(0.25)).ceil() as usize;
-            let ef_clamped = ef_scaled.clamp(rerank_k, 512);
+            let ef_clamped = ef_scaled.min(MAX_ANN_BEAM);
             let visits_scaled = ((ef_clamped as f64) / s.max(0.02)).ceil() as usize;
             let visits_clamped = visits_scaled.clamp(ef_clamped.saturating_mul(32).max(4096), 32_768);
             (ef_clamped, visits_clamped, s < 0.35)
         }
         None => {
             let ef_scaled = ((rerank_k as f64) / live_ratio.sqrt().max(0.25)).ceil() as usize;
-            let ef_clamped = ef_scaled.clamp(rerank_k, 512);
+            let ef_clamped = ef_scaled.min(MAX_ANN_BEAM);
             let visits_scaled = ((ef_clamped as f64) / live_ratio.max(0.02)).ceil() as usize;
             let visits_clamped = visits_scaled.clamp(ef_clamped.saturating_mul(32).max(4096), 32_768);
             (ef_clamped, visits_clamped, live_ratio < 0.85)

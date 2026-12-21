@@ -27,8 +27,7 @@ use crate::layout::{
     validate_hardwood_data_header, validate_hardwood_journal_header,
 };
 use crate::wake::{
-    ExternalChangeListener, ExternalChangePump, ExternalPollOutcome, LocalCommitGuard, changed_elsewhere_shared,
-    poll_shared,
+    ExternalChangeListener, ExternalChangePump, ExternalPollOutcome, LocalCommitGuard, PendingPoll, poll_shared,
 };
 
 /// Intent-explicit database open mode (pit of success: read/restore paths cannot create a DB, and
@@ -697,6 +696,7 @@ impl HardwoodStore {
     /// Returns `Ok(Some(current_epoch))` if another handle/process replaced, cleared, or reset the
     /// database since this handle opened or last adopted; `Ok(None)` when current (`api-decisions.md` §16).
     pub fn replaced_elsewhere(&self) -> Result<Option<u64>, HardwoodError> {
+        self.refresh_read_only()?;
         let (current, _) = self.read(read_replacement_epoch_snap)?;
         let known = self.known_replacement_epoch.get();
         if current != known { Ok(Some(current)) } else { Ok(None) }
@@ -707,6 +707,7 @@ impl HardwoodStore {
     /// Returns `Ok(true)` if adopted (clearing this handle's `DATA_REPLACED` write fence) or
     /// `Ok(false)` if a newer replacement landed concurrently (`api-decisions.md` §16).
     pub fn adopt_replacement(&self, epoch: u64) -> Result<bool, HardwoodError> {
+        self.refresh_read_only()?;
         let (current, _) = self.read(read_replacement_epoch_snap)?;
         if current != epoch {
             return Ok(false);
@@ -1066,12 +1067,19 @@ impl HardwoodStore {
     /// Synchronously polls for external commits since the last observation, firing registered
     /// `on_found_elsewhere` listeners outside locks and without holding any `RefCell` borrow.
     pub fn poll_external_changes(&self) -> Result<ExternalPollOutcome, HardwoodError> {
+        self.poll_pending().map(PendingPoll::deliver)
+    }
+
+    pub(crate) fn poll_pending(&self) -> Result<PendingPoll, HardwoodError> {
         self.check_not_reentrant()?;
         if let HardwoodHandle::ReadOnly(cell) = &self.handle {
             let ro = cell.try_borrow().map_err(|_| {
                 HardwoodError::InvalidArgument("re-entrant poll_external_changes on ReadOnly HardwoodStore".to_owned())
             })?;
-            return Ok(ExternalPollOutcome { found_elsewhere: false, head_seq: ro.seq(), changes: None });
+            return Ok(PendingPoll(
+                ExternalPollOutcome { found_elsewhere: false, head_seq: ro.seq(), changes: None },
+                Vec::new(),
+            ));
         }
         let shared = self.wake_pump.borrow().shared_handle();
         poll_shared(&shared, self)
@@ -1085,7 +1093,8 @@ impl HardwoodStore {
             return Ok(false);
         }
         let shared = self.wake_pump.borrow().shared_handle();
-        changed_elsewhere_shared(&shared, self)
+        self.poll_external_changes()?;
+        shared.acknowledge_with(|| Ok(()))
     }
 
     pub(crate) fn wake_shared_handle(&self) -> elmdb_storage::locks::sync::Arc<crate::wake::WakeShared> {

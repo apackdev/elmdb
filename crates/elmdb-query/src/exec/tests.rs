@@ -1896,6 +1896,41 @@ fn link_pushdown_filters_trashed_peers_before_checking_range_bounds() {
         assert!(output.explain.pushed_filters.iter().any(|name| name == "HasLinkDriveFromTarget"));
         assert_eq!(output.result, QueryResult::Ids(expected));
     }
+
+    // Once both incoming peers are hidden, cancel from the first point read.
+    // The next adjacency entry must poll before reading the second peer.
+    eng.execute_batch(&[WireOp::Trash { target: EntityTarget::ExternalId("live".into()) }]).unwrap();
+    struct CancelOnPeer<'a> {
+        root: EntityKey,
+        cancel: &'a AtomicBool,
+        peer_reads: usize,
+        adjacency_reads: usize,
+    }
+    impl QueryReadRecorder for CancelOnPeer<'_> {
+        fn record_edge_adj(&mut self, key: EntityKey, _: &[RelKindId], dir: EdgeDir) {
+            assert_eq!((key, dir), (self.root, EdgeDir::In));
+            self.adjacency_reads += 1;
+        }
+        fn record_point_entity(&mut self, key: EntityKey, _: &FieldMask) {
+            if key != self.root {
+                self.peer_reads += 1;
+                self.cancel.store(true, AtomicOrd::Relaxed);
+            }
+        }
+    }
+    let plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Filter {
+            input: Box::new(LogicalNode::Source(SourceSpec::LiteralKeys(vec![target]))),
+            expr: FilterExpr::HasLink { rel_kinds: vec![], dir: EdgeDir::In, target: None },
+        }),
+        terminal: TerminalSpec::Exists,
+    });
+    assert_eq!(qe.execute(&eng, &plan, ExecBudgets::default()).unwrap().result, QueryResult::Exists(false));
+    let cancel = AtomicBool::new(false);
+    let mut rec = CancelOnPeer { root: target, cancel: &cancel, peer_reads: 0, adjacency_reads: 0 };
+    let budgets = ExecBudgets { cancel: Some(&cancel), ..Default::default() };
+    assert_eq!(qe.execute_tracked(&eng, &plan, budgets, &mut rec).unwrap_err().code, ErrorCode::Cancelled);
+    assert_eq!((rec.adjacency_reads, rec.peer_reads), (1, 1));
 }
 
 #[test]
@@ -4464,8 +4499,24 @@ fn stage3b_covering_minmax_types_merge_isnull_and_topk_refund() {
 
     // 8. `materialize_hits` enforces exact `max_heap_bytes` (kills `+ -> -` on `ext_id.len()` at
     //    both loaded_rows and proj_row charges, plus `+= -> *=` on `rows_scanned`).
-    //    Exact peak: 64 (`collect_all_pairs`, 4*16) + 896 (`loaded_rows`) + 896 (`proj_row`) = 1856 B.
-    //    Mutating `+ ext_id.len()` -> `- ext_id.len()` lowers peak by 30 B to 1826 B -> passes at 1852!
+    //    64 for pairs + 896 for each of loaded and projected rows + four output slots.
+    let slots = 4 * size_of::<HitOutput>();
+    let plain_hits = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td_m.id, include_trashed: false })),
+        terminal: TerminalSpec::Hits { fields: None, highlights: false },
+    });
+    let run_plain = |max_heap_bytes| {
+        qe.execute_in_txn(
+            &eng,
+            &ro,
+            &sc,
+            &plain_hits,
+            ExecBudgets { max_heap_bytes, ..ExecBudgets::default() },
+            &mut NoopReadRecorder,
+        )
+    };
+    assert_eq!(run_plain(64 + slots - 1).unwrap_err().code, ErrorCode::ResourceLimit);
+    assert!(matches!(run_plain(64 + slots).unwrap().result, QueryResult::Hits(hits) if hits.len() == 4));
     let mut fm_s = FieldMask::empty();
     fm_s.insert(f_s);
     let plan_hits = LogicalPlan::new(LogicalNode::Terminal {
@@ -4478,14 +4529,14 @@ fn stage3b_covering_minmax_types_merge_isnull_and_topk_refund() {
             &ro,
             &sc,
             &plan_hits,
-            ExecBudgets { max_heap_bytes: 1_856, ..ExecBudgets::default() },
+            ExecBudgets { max_heap_bytes: 1_856 + slots, ..ExecBudgets::default() },
             &mut NoopReadRecorder,
         )
         .unwrap();
     assert_eq!(ok_hits.explain.rows_scanned, 4);
     let QueryResult::Hits(hits) = ok_hits.result else { panic!("expected Hits") };
     assert_eq!(hits.len(), 4);
-    let too_tight = ExecBudgets { max_heap_bytes: 1_852, ..ExecBudgets::default() };
+    let too_tight = ExecBudgets { max_heap_bytes: 1_852 + slots, ..ExecBudgets::default() };
     let err_hits = qe.execute_in_txn(&eng, &ro, &sc, &plan_hits, too_tight, &mut NoopReadRecorder).unwrap_err();
     assert_eq!(err_hits.code, ErrorCode::ResourceLimit);
 
@@ -4722,9 +4773,13 @@ fn stage3b_covering_minmax_types_merge_isnull_and_topk_refund() {
         .is_err()
     {
         peak += 1;
-        assert!(peak < 600, "unexpectedly high highlight heap peak");
+        assert!(peak < 600 + size_of::<HitOutput>(), "unexpectedly high highlight heap peak");
     }
-    assert_eq!(peak, 322 + 2 * size_of::<CanonicalValue>() + size_of::<(EntityKey, f64)>(), "exact highlight peak");
+    assert_eq!(
+        peak,
+        322 + 2 * size_of::<CanonicalValue>() + size_of::<(EntityKey, f64)>() + size_of::<HitOutput>(),
+        "exact highlight peak"
+    );
     assert!(
         qe.execute_in_txn(
             &eng,

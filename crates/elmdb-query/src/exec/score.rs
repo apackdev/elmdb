@@ -473,16 +473,21 @@ pub(super) fn eval_score_signal<R: KvRead>(
             // Do NOT clamp `top_k` by `limit_hint`: `search_near`'s HNSW beam width (`ef_eff` / `rerank_k`)
             // scales with `top_k`, so clamping Page 1 (`limit_hint = Some(L)`) while Page 2 has `limit_hint = None`
             // would widen the approximate search on Page 2 and silently drop higher-scoring hits across pages.
-            let hits = search_near(
+            let mut used = 0;
+            let mut budget = ScanBudget::new(&mut used, ctx.remaining_heap(), ctx.budgets.cancel);
+            let hits = search_near_budgeted(
                 ctx.txn,
                 &ctx.dbs,
                 def,
                 db,
                 vector,
                 SearchNearOpts { top_k: *top_k, candidates, best_chunk_per_entity: true },
+                &mut budget,
             )?;
-            ctx.charge_heap(hits.len().saturating_mul(16))?;
-            Ok(hits.into_iter().map(|h| (h.key, h.score as f64)).collect())
+            // Keep the vector results charged while allocating the executor's score pairs.
+            budget.charge(hits.len().saturating_mul(size_of::<(EntityKey, f64)>()))?;
+            ctx.charge_heap(hits.len().saturating_mul(size_of::<(EntityKey, f64)>()))?;
+            Ok(hits.iter().map(|h| (h.key, h.score as f64)).collect())
         }
         ScoreSpec::VectorLike { index_id, seed, top_k } => {
             let def = ctx
@@ -502,9 +507,12 @@ pub(super) fn eval_score_signal<R: KvRead>(
             let Some(db) = ctx.open_index_ro(*index_id)? else {
                 return Ok(Vec::new());
             };
-            let hits = search_like(ctx.txn, &ctx.dbs, def, db, *seed, *top_k, candidates)?;
-            ctx.charge_heap(hits.len().saturating_mul(16))?;
-            Ok(hits.into_iter().map(|h| (h.key, h.score as f64)).collect())
+            let mut used = 0;
+            let mut budget = ScanBudget::new(&mut used, ctx.remaining_heap(), ctx.budgets.cancel);
+            let hits = search_like_budgeted(ctx.txn, &ctx.dbs, def, db, *seed, *top_k, candidates, &mut budget)?;
+            budget.charge(hits.len().saturating_mul(size_of::<(EntityKey, f64)>()))?;
+            ctx.charge_heap(hits.len().saturating_mul(size_of::<(EntityKey, f64)>()))?;
+            Ok(hits.iter().map(|h| (h.key, h.score as f64)).collect())
         }
         ScoreSpec::RankIndex { index_id } => {
             let def = ctx

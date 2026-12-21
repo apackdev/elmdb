@@ -242,6 +242,7 @@ export interface ClosureWatchBridge {
   readonly flushSync: () => number;
   readonly stopAll: (permanent?: boolean, failure?: EarsError) => void;
   readonly ownsOuterUnit?: () => boolean;
+  readonly deferUntilScopeExit?: (callback: () => void) => boolean;
 }
 
 type DrainDueWatchResult =
@@ -298,6 +299,14 @@ export class WatchGroup {
   readonly unscheduledQueries = new Set<WatchPump>();
   readonly maintenance = new Set<TimerSlot>();
   closed = false;
+  stopped = false;
+
+  scheduleQueryWatches(except?: WatchPump): void {
+    if (this.stopped || (this.owners.size === 1 && except && this.owners.has(except))) return;
+    for (const owner of [...this.owners]) {
+      if (owner !== except) owner.scheduleQueryWatches();
+    }
+  }
 
   notifyMutation(): void {
     if (this.owners.size === 0) return;
@@ -308,7 +317,7 @@ export class WatchGroup {
   notifySettlement(): void {
     // The native query scheduler is per database. A sibling's drain or unregister
     // can release waiters on any pump, even one with no local timer left to fire.
-    if (this.closed || this.waiting.size === 0) return;
+    if (this.stopped || this.waiting.size === 0) return;
     for (const owner of [...this.waiting]) owner.checkSettlement();
   }
 
@@ -317,8 +326,22 @@ export class WatchGroup {
     this.closed = true;
     for (const timer of this.maintenance) timer.dispose();
     this.maintenance.clear();
+    this.stopWatches();
+  }
+
+  // The raw scheduler stops permanently. Per-engine stopAll() stays reusable.
+  stopWatches(): void {
+    if (this.stopped) return;
+    this.stopped = true;
     for (const owner of new Set([...this.owners, ...this.waiting])) owner.markClosed();
   }
+}
+
+interface WakeSubscription {
+  unsubscribe?: () => void;
+  pending: boolean;
+  backoffMs: number;
+  retryFailed: boolean;
 }
 
 export class WatchPump implements WatchController {
@@ -336,7 +359,8 @@ export class WatchPump implements WatchController {
   readonly #entries = new Map<number, WatchEntry>();
   readonly #group: WatchGroup;
   readonly #settledListeners = new Set<{ readonly run: () => void; readonly fail?: (err: EarsError) => void }>();
-  #unsubscribeWake: (() => void) | undefined = undefined;
+  readonly #wakeRetry: TimerSlot;
+  #subscription: WakeSubscription | undefined;
   #pumping = false;
   #settlementQueued = false;
   #rescheduleAfterPump = false;
@@ -366,6 +390,13 @@ export class WatchPump implements WatchController {
     this.#group = group;
     this.#clock = clock;
     this.#timer = new TimerSlot(clock, error => this.#queryScheduleFailed(error));
+    this.#wakeRetry = new TimerSlot(clock, error => {
+      if (this.#subscription?.pending) {
+        this.#subscription.retryFailed = true;
+        this.rejectSettlement(toEarsError(error));
+      }
+      this.reportWatchError(error);
+    });
     this.#onWatchError = onWatchError;
     this.#observer = observer;
     this.#turnSliceMs = turnSliceMs;
@@ -396,47 +427,69 @@ export class WatchPump implements WatchController {
   }
 
   #ensureWakeSubscribed(): void {
-    if (this.#stopped || !this.#hasAnyWatches()) return;
+    if (this.#stopped || this.#group.stopped || !this.#hasAnyWatches()) return;
     this.#group.owners.add(this);
-    if (this.#crossProcessWake === undefined || this.#unsubscribeWake !== undefined) {
-      return;
-    }
+    if (this.#crossProcessWake === undefined || this.#subscription !== undefined) return;
+    // Native subscription is refused inside a read or transaction.
+    if (this.#closureBridge?.deferUntilScopeExit?.(() => this.#ensureWakeSubscribed())) return;
+    const source: WakeSubscription = { pending: false, backoffMs: 0, retryFailed: false };
+    this.#subscription = source;
     try {
-      const unsub = this.#crossProcessWake.subscribe(() => {
-        if (this.#stopped || !this.#hasAnyWatches()) return;
-        if (this.#isInWriteTxnNow()) return;
-        try {
-          this.catchUpCrossProcess();
-        } catch (err) {
-          this.#handlePumpReadError(err);
-        }
+      const unsubscribe = this.#crossProcessWake.subscribe(() => {
+        if (source !== this.#subscription || (source.pending && !source.retryFailed)) return;
+        source.pending = true;
+        this.#processWake(source);
       });
-      if (this.#stopped || !this.#hasAnyWatches()) {
-        try {
-          unsub();
-        } catch {
-          // Isolate throwing unsubscribe on synchronously stopped pump.
-        }
-      } else {
-        this.#unsubscribeWake = unsub;
-      }
+      if (source === this.#subscription) source.unsubscribe = unsubscribe;
+      else unsubscribe(); // The source may have fired and stopped the pump inline.
     } catch {
-      // Never fail watch registration if optional OS watcher cannot attach.
+      // Never fail watch registration if the optional OS watcher cannot attach.
+      if (source === this.#subscription) this.#cancelWakeSubscription();
+    }
+  }
+
+  #processWake(source: WakeSubscription): void {
+    if (source !== this.#subscription || !source.pending) return;
+    source.retryFailed = false;
+    if (this.#closureBridge?.deferUntilScopeExit?.(() => this.#processWake(source))) return;
+    if (!this.#isInWriteTxnNow()) {
+      try {
+        this.catchUpCrossProcess();
+        return;
+      } catch (error) {
+        const failure = toEarsError(error);
+        if (this.#handlePumpReadError(failure) || source !== this.#subscription || !source.pending) return;
+        if (WATCH_ERROR_POLICY[failure.code] !== 'transient') {
+          source.pending = false;
+          this.rejectSettlement(failure);
+          this.checkSettlement();
+          return;
+        }
+      }
+    }
+    // A native wake advances its cursor before notifying us. Keep this hint
+    // until catch-up succeeds, even if no further external writes arrive.
+    source.backoffMs = source.backoffMs === 0
+      ? INITIAL_TRANSIENT_BACKOFF_MS
+      : Math.min(MAX_TRANSIENT_BACKOFF_MS, source.backoffMs * 2);
+    this.#wakeRetry.arm(source.backoffMs, () => this.#processWake(source));
+  }
+
+  #cancelWakeSubscription(): void {
+    const source = this.#subscription;
+    this.#subscription = undefined;
+    this.#wakeRetry.cancel();
+    try {
+      source?.unsubscribe?.();
+    } catch {
+      // Isolate throwing wake unsubscribe.
     }
   }
 
   #teardownWakeSubscription(): void {
     this.#group.owners.delete(this);
     this.#group.unscheduledQueries.delete(this);
-    if (this.#unsubscribeWake !== undefined) {
-      const unsub = this.#unsubscribeWake;
-      this.#unsubscribeWake = undefined;
-      try {
-        unsub();
-      } catch {
-        // Isolate throwing wake unsubscribe.
-      }
-    }
+    this.#cancelWakeSubscription();
   }
 
   #nowMs(): number {
@@ -471,7 +524,7 @@ export class WatchPump implements WatchController {
     options?: WatchOptions,
     onSuppressImmediate?: DeliverAnswer,
   ): WatchHandle {
-    if (this.#stopped || this.#group.closed) {
+    if (this.#stopped || this.#group.stopped) {
       throw new EarsError('CLOSED', 'Cannot register a watch after the engine has stopped');
     }
     const generation = this.#stopGeneration;
@@ -525,7 +578,7 @@ export class WatchPump implements WatchController {
       // A clock, observer or wake subscription may stop the owner during
       // registration. Never publish or deliver an abandoned registration.
       this.#entries.set(reg.watchId, entry);
-      if (this.#stopped || this.#group.closed || generation !== this.#stopGeneration) {
+      if (this.#stopped || this.#group.stopped || generation !== this.#stopGeneration) {
         this.#unregister(entry.id);
       } else {
         this.#ensureWakeSubscribed();
@@ -563,11 +616,9 @@ export class WatchPump implements WatchController {
     } finally {
       // If a cross-process schema bump during registration or a concurrent write inside the
       // immediate callback dirtied this or any sibling watch, schedule a wake even on error cleanup.
-      if (!this.#stopped && this.#entries.size > 0) {
+      if (!this.#group.stopped && this.#group.owners.size > 0) {
         try {
-          if (!this.#db.watchesSettled()) {
-            this.scheduleQueryWatches();
-          }
+          if (!this.#db.watchesSettled()) this.#group.scheduleQueryWatches();
         } catch (err) {
           this.#handlePumpReadError(err);
         }
@@ -663,9 +714,16 @@ export class WatchPump implements WatchController {
     } catch (error) {
       throw toEarsError(error);
     }
+    if (this.#subscription?.pending) {
+      this.#subscription.pending = false;
+      this.#subscription.backoffMs = 0;
+      this.#subscription.retryFailed = false;
+      this.#wakeRetry.cancel();
+    }
     // The native return value contains query IDs only. Closure subscriptions
     // must check their tracked ranges even when there are zero query watches.
     this.notifyMutation();
+    this.checkSettlement();
     return dirtied;
   }
 
@@ -706,7 +764,8 @@ export class WatchPump implements WatchController {
   }
 
   settled(): boolean {
-    if (this.#stopped || this.#group.closed) return true;
+    if (this.#stopped || this.#group.stopped) return true;
+    if (this.#subscription?.pending) return false;
     if (!this.#hasAnyWatches()) return true;
     if (this.#pumping) return false;
     const closureSettled = this.#closureBridge?.isSettled() ?? true;
@@ -740,7 +799,8 @@ export class WatchPump implements WatchController {
   }
 
   caughtUp(soon?: boolean): boolean {
-    if (this.#stopped || this.#group.closed) return true;
+    if (this.#stopped || this.#group.stopped) return true;
+    if (this.#subscription?.pending) return false;
     const closureSettled = this.#closureBridge?.isSettled() ?? true;
     if (!closureSettled) return false;
     if (this.#entries.size === 0) return true;
@@ -784,6 +844,7 @@ export class WatchPump implements WatchController {
       this.#deferForeignSettlement();
       return;
     }
+    if (this.#subscription?.retryFailed) this.#processWake(this.#subscription);
     this.#closureBridge?.resumePending();
     this.#resumeQuerySettlement();
   }
@@ -1329,6 +1390,9 @@ export class WatchPump implements WatchController {
     } finally {
       this.#pumping = false;
     }
+    // A rerun can discover a schema bump, including on an error path.
+    // Peers must drain their own IDs using their own clocks.
+    if (ran > 0 || failedThisTurn.size > 0) this.#group.scheduleQueryWatches(this);
 
     if (this.#stopped || this.#entries.size === 0) {
       this.#timer.cancel();

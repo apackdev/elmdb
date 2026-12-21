@@ -657,41 +657,46 @@ impl Database {
         self.health.guarded("Database.registerBeforeCommit", || {
             self.forbid_inside_read_view("registerBeforeCommit")?;
             ensure_js_hook_env_cleanup(&env)?;
-            let schema = self.inner.schema().map_err(to_js)?;
-            let wants = match type_names {
-                None => TypeMask::all(),
+            let names = match type_names {
+                None => None,
                 Some(raw_names) => {
                     let vtype = raw_names.get_type().map_err(|_| {
                         clear_pending_exception(env.raw());
                         bad_arg("invalid typeNames argument")
                     })?;
                     if matches!(vtype, ValueType::Undefined | ValueType::Null) {
-                        TypeMask::all()
+                        None
                     } else {
-                        let names = extract_bounded_array(
+                        Some(extract_bounded_array(
                             env.raw(),
                             raw_names.raw(),
                             MAX_BEFORE_COMMIT_TYPE_NAMES,
                             "typeNames",
                             strict_raw_str,
-                        )?;
-                        let mut m = TypeMask::empty();
-                        for name in names {
-                            let td = schema.type_by_name(&name).ok_or_else(|| {
-                                to_js(ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{name}'")))
-                            })?;
-                            m.insert(td.id);
-                        }
-                        m
+                        )?)
                     }
                 }
             };
-
             let async_hook = self.async_checker.is_async(&env, callback.to_unknown())
                 .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason.clone()))?;
             let func_ref = callback
                 .create_ref()
                 .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason.clone()))?;
+            // JS getters can replace the catalog. Finish all JS conversion before
+            // resolving IDs, then install the mask without re-entering JS.
+            let wants = if let Some(names) = names {
+                let schema = self.inner.schema().map_err(to_js)?;
+                let mut mask = TypeMask::empty();
+                for name in names {
+                    let td = schema.type_by_name(&name).ok_or_else(|| {
+                        to_js(ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{name}'")))
+                    })?;
+                    mask.insert(td.id);
+                }
+                mask
+            } else {
+                TypeMask::all()
+            };
             let js_key = NEXT_JS_HOOK_KEY.fetch_add(1, Ordering::Relaxed);
             JS_HOOKS.with(|m| m.borrow_mut().insert(js_key, (env.raw(), func_ref)));
             let expected_thread: ThreadId = std::thread::current().id();
@@ -1650,7 +1655,7 @@ impl Database {
     }
 
     #[napi(
-        ts_return_type = "{ position: { sequence: number; key?: string }; pass?: number; version: number; nativePin: number; rev: number } | null"
+        ts_return_type = "{ position: { sequence: number; key?: string } | 'thisCommit'; pass?: number | 'thisCommit'; version: number; nativePin: number; rev: number } | null"
     )]
     pub fn read_cursor_raw(
         &self,
@@ -1669,7 +1674,7 @@ impl Database {
                 let n = raw_null(raw_env).map_err(map_e)?;
                 return unsafe { Unknown::from_napi_value(raw_env, n) }.map_err(map_e);
             };
-            let raw = stored_cursor_to_raw(raw_env, &cur, cur.pending_id())?;
+            let raw = stored_cursor_to_raw(raw_env, &cur, self.inner.pending_commit_seq())?;
             unsafe { Unknown::from_napi_value(raw_env, raw) }.map_err(map_e)
         })
     }
@@ -1687,7 +1692,7 @@ impl Database {
     }
 
     #[napi(
-        ts_return_type = "{ position: { sequence: number; key?: string }; pass?: number; version: number; nativePin: number; rev: number }"
+        ts_return_type = "{ position: { sequence: number; key?: string } | 'thisCommit'; pass?: number | 'thisCommit'; version: number; nativePin: number; rev: number }"
     )]
     pub fn advance_cursor_raw(
         &self,
@@ -1712,13 +1717,20 @@ impl Database {
             }
             let expected = match (expected_native_pin, expected_rev) {
                 (Some(pin_f), Some(rev_f)) => {
-                    let pin_u = whole("expectedNativePin", Some(pin_f), 0.0)?.expect("present");
+                    let pin = whole("expectedNativePin", Some(pin_f.abs()), 0.0)?.expect("present");
                     let id = whole("expectedRev", Some(rev_f.abs()), 0.0)?.expect("present");
                     let pending = (rev_f < 0.0).then_some(id);
                     let rev_u = if pending.is_some() {
                         self.inner.resolve_pending_cursor_receipt(id).map_err(to_js)?
                     } else {
                         id
+                    };
+                    // A pending pin uses the same opaque receipt as its revision.
+                    // Reject mismatched pairs and guessed numeric pending sequences.
+                    let pin_u = match (pin_f < 0.0, self.inner.pending_commit_seq()) {
+                        (true, Some(seq)) if pending == Some(pin) => seq,
+                        (false, seq) if seq != Some(pin) => pin,
+                        _ => return Err(to_js(ElmdbError::new(ErrorCode::CursorMoved, "invalid cursor pin receipt"))),
                     };
                     let pin_seq = js_safe_to_seq(pin_u).map_err(|e| to_js(elmdb::hardwood_error_to_elmdb(e)))?;
                     Some(elmdb::CursorReceipt::from_raw(
@@ -1744,7 +1756,7 @@ impl Database {
             }
             let stored = self.inner.advance_cursor(&name, expected.as_ref(), &parsed).map_err(to_js)?;
             let raw_env = env.raw();
-            let raw = stored_cursor_to_raw(raw_env, &stored, stored.pending_id())?;
+            let raw = stored_cursor_to_raw(raw_env, &stored, self.inner.pending_commit_seq())?;
             unsafe { Unknown::from_napi_value(raw_env, raw) }
                 .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))
         })

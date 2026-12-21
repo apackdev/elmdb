@@ -57,7 +57,7 @@ impl Database {
             query_engine: QueryEngine::new(elmdb_query::DEFAULT_PLAN_CACHE_CAP),
             hub,
             last_watch_now_ms: AtomicU64::new(0),
-            host_hooks: Mutex::new(Vec::new()),
+            host_hooks: Mutex::new(Some(Vec::new())),
             next_host_hook_id: AtomicU64::new(1),
             tracked_watches: Mutex::new(FxHashMap::default()),
             watch_specs: Mutex::new(FxHashMap::default()),
@@ -149,7 +149,7 @@ impl Database {
         self.forbid_inside_txn(op_name)?;
         let prev_epoch = eng.schema().epoch;
         let (compiled, diff) = f(&eng)?;
-        for hook in self.host_hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter_mut() {
+        for hook in self.host_hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter_mut().flatten() {
             hook.filter.resolve(&compiled);
         }
         if compiled.epoch != prev_epoch {
@@ -269,7 +269,8 @@ impl Database {
     pub fn close_at_exit(&self, timeout: Duration) -> Result<()> {
         // A sibling's writer cannot advance until this thread returns from Drop.
         // Enqueue shutdown, leaving the actor to finish after the writer releases.
-        let timeout = if self.sibling_transaction_on_path() { Duration::ZERO } else { timeout };
+        let timeout =
+            if self.sibling_transaction_on_path() || self.store.in_callback() { Duration::ZERO } else { timeout };
         self.close_inner(Some(timeout), false)
     }
 
@@ -277,6 +278,12 @@ impl Database {
     /// syncs if drained and writable, then releases the engine.
     /// Concurrent `close()` callers wait until closing finishes instead of returning prematurely.
     pub(super) fn close_inner(&self, timeout: Option<Duration>, propagate_sync_err: bool) -> Result<()> {
+        if propagate_sync_err && self.store.in_callback() {
+            return Err(ElmdbError::new(
+                ErrorCode::InvalidArgument,
+                "cannot synchronously close from a database notification callback",
+            ));
+        }
         let in_self_read_scope = self.has_active_read_scope();
         if propagate_sync_err {
             self.forbid_inside_read_scope("close")?;
@@ -296,23 +303,19 @@ impl Database {
             });
         }
         let in_self_op = in_self_txn || in_self_read_scope;
-        struct ClearHostHooksOnDrop<'a>(&'a Mutex<Vec<RegisteredHostHook>>);
+        struct ClearHostHooksOnDrop<'a>(&'a Mutex<Option<Vec<RegisteredHostHook>>>);
         impl Drop for ClearHostHooksOnDrop<'_> {
             fn drop(&mut self) {
                 let taken = {
                     let mut guard = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    std::mem::take(&mut *guard)
+                    guard.take()
                 };
                 drop(taken);
             }
         }
-        // Release host hook closures even on panic unwind to break any
-        // `Database -> host_hooks -> Arc<Database>` reference cycles on closed handles.
-        let _clear_hooks = ClearHostHooksOnDrop(&self.host_hooks);
-        {
-            let mut watches = self.tracked_watches.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            watches.clear();
-        }
+        // Only the elected closer owns teardown. Keep hooks live while admitted
+        // transactions drain and break reference cycles even on panic unwind.
+        let mut clear_hooks = None;
         let read_only = self.read_only;
         let deadline = timeout.and_then(|d| std::time::Instant::now().checked_add(d));
         let remaining_budget = || -> Option<Duration> {
@@ -326,7 +329,6 @@ impl Database {
                 timeout
             }
         };
-        let mut elected = false;
         let mut closed_store = false;
         let close_res = self.lifecycle.close(
             remaining_budget(),
@@ -334,7 +336,8 @@ impl Database {
             read_only,
             in_self_op,
             || {
-                elected = true;
+                clear_hooks = Some(ClearHostHooksOnDrop(&self.host_hooks));
+                self.tracked_watches.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
                 self.hub.stop_watches();
             },
             |eng| {
@@ -359,7 +362,7 @@ impl Database {
             },
         );
         // A concurrent waiter owns only its own deadline, never the store.
-        if elected && !closed_store {
+        if clear_hooks.is_some() && !closed_store {
             // Even when active-op drain timed out (including `close_at_exit` / `Drop`, where
             // `lifecycle.close` returns `Ok(())` without invoking `on_drained_close`), close the
             // underlying store within the remaining budget so pending `waitDurable` waiters

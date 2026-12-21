@@ -177,6 +177,20 @@ fn v3_read_and_watch_operation_counts_hold_invariants() {
     assert!(matches!(ans_exists.body, QueryAnswerBody::Exists { exists: true }));
     log_counts("index_exists(1000)", c_exists);
 
+    // The first of 100 outgoing peers is visible. Only the initial cursor
+    // prefetch is needed, with or without a relation-kind prefix.
+    for kinds in [vec![], vec!["CONTAINS"]] {
+        let linked = spec(json!({
+            "source": { "kind": "ids", "ids": ["thread-1"] },
+            "steps": [{ "kind": "filter", "expr": { "op": "hasLink", "dir": "out", "relKinds": kinds } }],
+            "terminal": { "kind": "exists" }
+        }));
+        let (ans, reads) = measure(|| db.execute_query_spec(&linked, ExecBudgets::default()).unwrap());
+        assert!(matches!(ans.body, QueryAnswerBody::Exists { exists: true }));
+        assert_eq!(reads.hw_scans, 1, "one adjacency seek: {reads:?}");
+        assert!(reads.hw_scan_rows <= 2, "unexpected adjacency scan: {reads:?}");
+    }
+
     // 3. Index `limit(5)` returning rows (non-covering: 1 entity_get per returned row).
     let q_limit_rows = spec(json!({
         "source": { "kind": "type", "typeName": "Item" },

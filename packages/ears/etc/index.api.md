@@ -980,12 +980,11 @@ export { QueryTerminal }
 
 // @public
 export interface RawStoredCursor {
-    // (undocumented)
     nativePin: number;
     // (undocumented)
-    pass?: number;
+    pass?: number | 'thisCommit';
     // (undocumented)
-    position: ChangedPosition;
+    position: ChangedPosition | 'thisCommit';
     rev: number;
     // (undocumented)
     version: number;

@@ -1,5 +1,7 @@
 use super::*;
 use elmdb_sim::{SimKvConfig, SimKvStore};
+use elmdb_wire::ScanBudget;
+use std::{cell::Cell, sync::atomic::AtomicBool};
 
 #[test]
 fn peek_node_entity_and_should_exact_scan_boundaries() {
@@ -63,6 +65,7 @@ fn short_vectors_round_trip_inside_a_packed_node() {
 
 #[test]
 fn borrowed_node_layers_multi_chunk_ties_and_insert_degree_caps() {
+    let budget = &mut ScanBudget::unbounded();
     // 1. `BorrowedHnswNode::layer_bytes` across levels 0, 1, 2 (kills `==` -> `!=` at lines 260, 271)!
     let packed = PackedHnswNode {
         entity: EntityKey(42),
@@ -111,19 +114,19 @@ fn borrowed_node_layers_multi_chunk_ties_and_insert_degree_caps() {
     let q = PreparedQuery::new(&[1.0, 0.0, 0.0, 0.0]);
     // `best_chunk_per_entity = true`:
     // - Starting from node 0 (chunk 2, dist 0.0) visits node 1 (chunk 1, dist 0.0) -> picks smaller chunk 1!
-    let res_best = search_layer_beam_filtered(&ro, db, &q, 0, 2, 4096, None, true, false).unwrap();
+    let res_best = search_layer_beam_filtered(&ro, db, &q, 0, 2, 4096, None, true, false, budget).unwrap();
     let e10 = res_best.iter().find(|(ek, _, _)| *ek == EntityKey(10)).unwrap();
     assert_eq!(e10.1, 1, "equal-distance multi-chunk tie must pick smaller chunk id (1 < 2)");
     // - Starting from node 1 (chunk 1, dist 0.0) visits node 0 (chunk 2, dist 0.0): MUST keep chunk 1 (kills `< -> <=` on `d < prev_dist`)!
-    let res_keep_smaller = search_layer_beam_filtered(&ro, db, &q, 1, 2, 4096, None, true, false).unwrap();
+    let res_keep_smaller = search_layer_beam_filtered(&ro, db, &q, 1, 2, 4096, None, true, false, budget).unwrap();
     let e10_k = res_keep_smaller.iter().find(|(ek, _, _)| *ek == EntityKey(10)).unwrap();
     assert_eq!(e10_k.1, 1, "higher equal-distance chunk must NOT replace smaller chunk");
     // - Starting from node 2 (chunk 0, dist 0.2) visits node 0 (chunk 2, dist 0.0 < 0.2): MUST replace worse chunk 0 (kills `< -> ==` on `d < prev_dist`)!
-    let res_upgrade = search_layer_beam_filtered(&ro, db, &q, 2, 2, 4096, None, true, false).unwrap();
+    let res_upgrade = search_layer_beam_filtered(&ro, db, &q, 2, 2, 4096, None, true, false, budget).unwrap();
     let e10_u = res_upgrade.iter().find(|(ek, _, _)| *ek == EntityKey(10)).unwrap();
     assert_eq!(e10_u.1, 1, "strictly closer chunk must replace worse chunk 0");
     // `best_chunk_per_entity = false`, `ef = 2`: MUST cap at exactly 2 chunks (evicting worse chunks when `results.len() > ef`)!
-    let res_all = search_layer_beam_filtered(&ro, db, &q, 0, 2, 4096, None, false, false).unwrap();
+    let res_all = search_layer_beam_filtered(&ro, db, &q, 0, 2, 4096, None, false, false, budget).unwrap();
     assert_eq!(res_all.len(), 2, "best_chunk_per_entity=false must enforce exact ef cap");
     drop(ro);
 
@@ -174,6 +177,7 @@ fn borrowed_node_layers_multi_chunk_ties_and_insert_degree_caps() {
 
 #[test]
 fn acorn_two_hop_bridges_through_filtered_neighbor_when_beam_is_full() {
+    let budget = &mut ScanBudget::unbounded();
     let store = SimKvStore::new(SimKvConfig::default());
     let mut rw = store.begin_write().unwrap();
     let db = rw.open_subdb("vec_acorn", DbFlags::DEFAULT).unwrap();
@@ -205,9 +209,9 @@ fn acorn_two_hop_bridges_through_filtered_neighbor_when_beam_is_full() {
     let ro = store.begin_read().unwrap();
     let q = PreparedQuery::new(&[1.0, 0.0, 0.0, 0.0]);
     let allowed: FxHashSet<EntityKey> = [EntityKey(10), EntityKey(30)].into_iter().collect();
-    let res_1hop = search_layer_beam_filtered(&ro, db, &q, 0, 1, 4096, Some(&allowed), true, false).unwrap();
+    let res_1hop = search_layer_beam_filtered(&ro, db, &q, 0, 1, 4096, Some(&allowed), true, false, budget).unwrap();
     assert_eq!(res_1hop[0].0, EntityKey(10), "1-hop alone must be trapped behind high-dist filtered bridge");
-    let res_2hop = search_layer_beam_filtered(&ro, db, &q, 0, 1, 4096, Some(&allowed), true, true).unwrap();
+    let res_2hop = search_layer_beam_filtered(&ro, db, &q, 0, 1, 4096, Some(&allowed), true, true, budget).unwrap();
     assert_eq!(res_2hop[0].0, EntityKey(30), "ACORN 2-hop must bridge past filtered node to exact target");
 }
 
@@ -880,6 +884,7 @@ fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
 
 #[test]
 fn stack5_acorn_two_hop_caps_enforce_expansion_probe_and_visit_bounds() {
+    let budget = &mut ScanBudget::unbounded();
     // 1. Verify default `acorn_two_hop_caps` arithmetic (kills `/ -> *` and `saturating_mul(2)`).
     assert_eq!(acorn_two_hop_caps(1, 0), (4096, 2048, 8192));
     assert_eq!(acorn_two_hop_caps(200, 100), (6400, 3200, 12800));
@@ -926,31 +931,35 @@ fn stack5_acorn_two_hop_caps_enforce_expansion_probe_and_visit_bounds() {
     allowed.insert(EntityKey(4));
 
     // Generous caps: both bridges expand and the strictly best 2-hop target `EntityKey(4)` wins.
-    let all =
-        search_layer_beam_filtered_with_caps(&ro, db, &q, 0, 1, 100, 10, 100, Some(&allowed), true, true).unwrap();
+    let all = search_layer_beam_filtered_with_caps(&ro, db, &q, 0, 1, 100, 10, 100, Some(&allowed), true, true, budget)
+        .unwrap();
     assert_eq!(all[0].0, EntityKey(4), "generous caps must find best 2-hop target EntityKey(4): {all:?}");
 
     // (a) `max_two_hop = 1`: ONLY bridge 1 expands (winner is EntityKey(2), NOT EntityKey(4)).
     //     Kills `two_hop_expansions < max_two_hop` (`< -> <=`) AND `two_hop_expansions += 1` (`+= -> *=`)!
     let cap_exp =
-        search_layer_beam_filtered_with_caps(&ro, db, &q, 0, 1, 100, 1, 100, Some(&allowed), true, true).unwrap();
+        search_layer_beam_filtered_with_caps(&ro, db, &q, 0, 1, 100, 1, 100, Some(&allowed), true, true, budget)
+            .unwrap();
     assert_eq!(cap_exp[0].0, EntityKey(2), "max_two_hop=1 must stop after bridge 1: {cap_exp:?}");
 
     // (b) `max_two_hop_probes = 2` (with generous `max_visits = 100`): bridge 1 probes 10 & 11 and stops
     //     BEFORE probing neighbor index 2 (EntityKey(2)), and bridge 3 cannot start either -> entry EntityKey(100) wins!
     //     Kills `two_hop_probes < max_two_hop_probes` (`< -> <=`), `|| -> &&` (probe side), and `two_hop_probes += 1` (`+= -> *=`)!
     let cap_probes =
-        search_layer_beam_filtered_with_caps(&ro, db, &q, 0, 1, 100, 10, 2, Some(&allowed), true, true).unwrap();
+        search_layer_beam_filtered_with_caps(&ro, db, &q, 0, 1, 100, 10, 2, Some(&allowed), true, true, budget)
+            .unwrap();
     assert_eq!(cap_probes[0].0, EntityKey(100), "max_two_hop_probes=2 must stop before 3rd neighbor: {cap_probes:?}");
     // At `max_two_hop_probes = 3`, bridge 1 reaches EntityKey(2) on probe #3, then bridge 3 cannot expand (`3 < 3` false)!
     let cap_probes3 =
-        search_layer_beam_filtered_with_caps(&ro, db, &q, 0, 1, 100, 10, 3, Some(&allowed), true, true).unwrap();
+        search_layer_beam_filtered_with_caps(&ro, db, &q, 0, 1, 100, 10, 3, Some(&allowed), true, true, budget)
+            .unwrap();
     assert_eq!(cap_probes3[0].0, EntityKey(2), "max_two_hop_probes=3 must stop after EntityKey(2): {cap_probes3:?}");
 
     // (c) `max_visits = 2`: visited = {0, 1} (len 2 == max_visits) -> bridge 1 cannot start 2-hop!
     //     Kills `visited.len() < max_visits` (`< -> <=`)!
     let cap_vis2 =
-        search_layer_beam_filtered_with_caps(&ro, db, &q, 0, 1, 2, 10, 100, Some(&allowed), true, true).unwrap();
+        search_layer_beam_filtered_with_caps(&ro, db, &q, 0, 1, 2, 10, 100, Some(&allowed), true, true, budget)
+            .unwrap();
     assert_eq!(cap_vis2[0].0, EntityKey(100), "max_visits=2 must stop 2-hop when visited.len()==2: {cap_vis2:?}");
     drop(ro);
 
@@ -965,7 +974,8 @@ fn stack5_acorn_two_hop_caps_enforce_expansion_probe_and_visit_bounds() {
     let ro2 = store.begin_read().unwrap();
     // visited = {0} -> 1-hop adds 1 (len=2 < 3) -> inner 2-hop adds 2 (len=3 >= 3) -> inner break stops before 4!
     let cap_vis3 =
-        search_layer_beam_filtered_with_caps(&ro2, db2, &q, 0, 1, 3, 10, 100, Some(&allowed), true, true).unwrap();
+        search_layer_beam_filtered_with_caps(&ro2, db2, &q, 0, 1, 3, 10, 100, Some(&allowed), true, true, budget)
+            .unwrap();
     assert_eq!(cap_vis3[0].0, EntityKey(2), "inner visited.len() >= max_visits must break before 4: {cap_vis3:?}");
 }
 
@@ -1462,6 +1472,7 @@ fn hnsw_boundary_mutants_killed() {
 
 #[test]
 fn hnsw_comprehensive_mutant_killers() {
+    let budget = &mut ScanBudget::unbounded();
     use elmdb_engine::{RawField, RawFieldKind, RawIndex, RawIndexKind, RawSchema, RawType};
     use elmdb_wire::{CanonicalValue, WireOp};
     use std::collections::BTreeMap;
@@ -1564,7 +1575,7 @@ fn hnsw_comprehensive_mutant_killers() {
     assert_eq!(b2.iter().map(|r| r.id).collect::<Vec<_>>(), vec![13, 12], "ef=2 must keep exact 2 closest");
 
     // Filtered beam: entry 10 is tombstoned (kills query.rs:289 `&& -> ||`), ef=1 early-stops before 11 (kills 308)!
-    let fb1 = search_layer_beam_filtered_with_caps(&ro, db, &q, 10, 1, 64, 0, 0, None, false, false).unwrap();
+    let fb1 = search_layer_beam_filtered_with_caps(&ro, db, &q, 10, 1, 64, 0, 0, None, false, false, budget).unwrap();
     assert_eq!(fb1.len(), 1);
     assert_eq!(fb1[0].0, EntityKey(22), "tombstoned entry 10 excluded and ef=1 early-stops at 12");
 
@@ -1747,7 +1758,7 @@ fn hnsw_comprehensive_mutant_killers() {
     assert_eq!(stats.live_nodes, 2);
     assert_eq!(stats.dead_nodes, 0);
 
-    // `search_like` (577, 589, 600) & `exact_scan_allowed` (614, 623, 630):
+    // `search_like` and the tight-filter exact scan:
     let like_hits = eng
         .with_read_pinned(|ro, sc| {
             let d = sc.index_by_id(doc_idx.id).unwrap();
@@ -1764,15 +1775,13 @@ fn hnsw_comprehensive_mutant_killers() {
             let mut allow = FxHashSet::default();
             allow.insert(ek1);
             allow.insert(ek2);
-            let q = PreparedQuery::new(&[1.0, 0.0, 0.0, 0.0]);
-            exact_scan_allowed(
+            search_near(
                 ro,
                 &eng.dbs(),
+                d,
                 db,
-                d.id,
-                &q,
-                &allow,
-                SearchNearOpts { top_k: 2, candidates: None, best_chunk_per_entity: true },
+                &[1.0, 0.0, 0.0, 0.0],
+                SearchNearOpts { top_k: 2, candidates: Some(&allow), best_chunk_per_entity: true },
             )
         })
         .unwrap();
@@ -2230,74 +2239,96 @@ fn m1_vector_check_index_reports_corrupt_key_len_without_early_break_and_flags_o
     assert_eq!(capped_none.len(), 16);
 }
 
+struct ScanSpy<'a, R: KvRead> {
+    inner: &'a R,
+    pending_scans: Cell<usize>,
+    vec_db: SubDbHandle,
+    max_batch: Cell<usize>,
+    cancel_after_batch: Option<&'a AtomicBool>,
+}
+
+impl<'a, R: KvRead> ScanSpy<'a, R> {
+    fn new(inner: &'a R, vec_db: SubDbHandle) -> Self {
+        Self { inner, vec_db, pending_scans: Cell::new(0), max_batch: Cell::new(0), cancel_after_batch: None }
+    }
+}
+impl<R: KvRead> KvRead for ScanSpy<'_, R> {
+    type Cursor<'c>
+        = R::Cursor<'c>
+    where
+        Self: 'c;
+    fn txnid(&self) -> u64 {
+        self.inner.txnid()
+    }
+    fn open_subdb_existing(
+        &self,
+        name: &str,
+        flags: DbFlags,
+    ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
+        self.inner.open_subdb_existing(name, flags)
+    }
+    fn is_integer_key(&self, db: SubDbHandle) -> std::result::Result<bool, StorageError> {
+        self.inner.is_integer_key(db)
+    }
+    fn get(
+        &self,
+        db: SubDbHandle,
+        key: &[u8],
+    ) -> std::result::Result<Option<elmdb_storage::KvBytes<'_>>, StorageError> {
+        self.inner.get(db, key)
+    }
+    fn cursor(&self, db: SubDbHandle) -> std::result::Result<Self::Cursor<'_>, StorageError> {
+        self.inner.cursor(db)
+    }
+    fn entries(&self, db: SubDbHandle) -> std::result::Result<u64, StorageError> {
+        self.inner.entries(db)
+    }
+    fn get_many_with<K, E>(
+        &self,
+        db: SubDbHandle,
+        keys: &[K],
+        each: impl FnMut(usize, Option<&[u8]>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E>
+    where
+        K: AsRef<[u8]>,
+        E: From<StorageError>,
+    {
+        self.max_batch.set(self.max_batch.get().max(keys.len()));
+        self.inner.get_many_with(db, keys, each)?;
+        if let Some(cancel) = self.cancel_after_batch {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(())
+    }
+    fn scan_with<B, E>(
+        &self,
+        db: SubDbHandle,
+        start: std::ops::Bound<&[u8]>,
+        end: std::ops::Bound<&[u8]>,
+        reverse: bool,
+        f: impl FnMut(&[u8], &[u8]) -> std::result::Result<std::ops::ControlFlow<B>, E>,
+    ) -> std::result::Result<Option<B>, E>
+    where
+        E: From<StorageError>,
+    {
+        if db == self.vec_db
+            && match start {
+                std::ops::Bound::Included(s) | std::ops::Bound::Excluded(s) => s.first() == Some(&TAG_PENDING),
+                std::ops::Bound::Unbounded => false,
+            }
+        {
+            self.pending_scans.set(self.pending_scans.get() + 1);
+        }
+        self.inner.scan_with(db, start, end, reverse, f)
+    }
+}
+
 #[test]
 fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
-    use elmdb_engine::SystemDbs;
-    use elmdb_storage::StorageError;
-    use std::cell::Cell;
-
-    struct ScanSpy<'a, R: KvRead> {
-        inner: &'a R,
-        pending_scans: Cell<usize>,
-        vec_db: SubDbHandle,
-    }
-    impl<R: KvRead> KvRead for ScanSpy<'_, R> {
-        type Cursor<'c>
-            = R::Cursor<'c>
-        where
-            Self: 'c;
-        fn txnid(&self) -> u64 {
-            self.inner.txnid()
-        }
-        fn open_subdb_existing(
-            &self,
-            name: &str,
-            flags: DbFlags,
-        ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
-            self.inner.open_subdb_existing(name, flags)
-        }
-        fn is_integer_key(&self, db: SubDbHandle) -> std::result::Result<bool, StorageError> {
-            self.inner.is_integer_key(db)
-        }
-        fn get(
-            &self,
-            db: SubDbHandle,
-            key: &[u8],
-        ) -> std::result::Result<Option<elmdb_storage::KvBytes<'_>>, StorageError> {
-            self.inner.get(db, key)
-        }
-        fn cursor(&self, db: SubDbHandle) -> std::result::Result<Self::Cursor<'_>, StorageError> {
-            self.inner.cursor(db)
-        }
-        fn entries(&self, db: SubDbHandle) -> std::result::Result<u64, StorageError> {
-            self.inner.entries(db)
-        }
-        fn scan_with<B, E>(
-            &self,
-            db: SubDbHandle,
-            start: std::ops::Bound<&[u8]>,
-            end: std::ops::Bound<&[u8]>,
-            reverse: bool,
-            f: impl FnMut(&[u8], &[u8]) -> std::result::Result<std::ops::ControlFlow<B>, E>,
-        ) -> std::result::Result<Option<B>, E>
-        where
-            E: From<StorageError>,
-        {
-            if db == self.vec_db
-                && match start {
-                    std::ops::Bound::Included(s) | std::ops::Bound::Excluded(s) => s.first() == Some(&TAG_PENDING),
-                    std::ops::Bound::Unbounded => false,
-                }
-            {
-                self.pending_scans.set(self.pending_scans.get() + 1);
-            }
-            self.inner.scan_with(db, start, end, reverse, f)
-        }
-    }
-
+    let budget = &mut ScanBudget::unbounded();
     // 1. `H11.5`: `live_nodes = 0, pending_count = 100_000` with `allowed.len() = 3_000` (`3% < 5%`
     //    of `live_nodes + pending_count`, > `EXACT_SCAN_THRESHOLD = 2048`): `search_near` MUST
-    //    route through `exact_scan_allowed` (0 `TAG_PENDING` scans) instead of scanning all pending entries!
+    //    route through the tight-filter exact scan (0 `TAG_PENDING` scans) instead of scanning all pending entries!
     let store = SimKvStore::new(SimKvConfig::default());
     let mut w = store.begin_write().unwrap();
     let dbs = SystemDbs::open_or_create(&mut w).unwrap();
@@ -2329,7 +2360,7 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
     allowed_3k.insert(EntityKey(77));
 
     let ro = store.begin_read().unwrap();
-    let spy = ScanSpy { inner: &ro, pending_scans: Cell::new(0), vec_db };
+    let spy = ScanSpy::new(&ro, vec_db);
     let hits = search_near(
         &spy,
         &dbs,
@@ -2339,7 +2370,7 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
         SearchNearOpts { top_k: 5, candidates: Some(&allowed_3k), best_chunk_per_entity: true },
     )
     .unwrap();
-    assert_eq!(spy.pending_scans.get(), 0, "search_near must use exact_scan_allowed and skip TAG_PENDING scan");
+    assert_eq!(spy.pending_scans.get(), 0, "search_near must skip TAG_PENDING scan");
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].key, EntityKey(77));
     drop(ro);
@@ -2381,7 +2412,7 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
         wm.put(vec_db, &[TAG_META], &m.encode()).unwrap();
         wm.commit().unwrap();
         let r = store.begin_read().unwrap();
-        let s = ScanSpy { inner: &r, pending_scans: Cell::new(0), vec_db };
+        let s = ScanSpy::new(&r, vec_db);
         let _ = search_near(
             &s,
             &dbs,
@@ -2451,7 +2482,8 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
     let ro2 = store.begin_read().unwrap();
     let q = PreparedQuery::new(&[1.0, 0.0, 0.0, 0.0]);
     let allowed_dyn: FxHashSet<EntityKey> = [EntityKey(1000), EntityKey(99)].into_iter().collect();
-    let dyn_res = search_layer_beam_filtered(&ro2, db2, &q, 0, 1, 4096, Some(&allowed_dyn), true, false).unwrap();
+    let dyn_res =
+        search_layer_beam_filtered(&ro2, db2, &q, 0, 1, 4096, Some(&allowed_dyn), true, false, budget).unwrap();
     assert_eq!(
         dyn_res[0].0,
         EntityKey(99),
@@ -2489,7 +2521,7 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
     let ro3 = store.begin_read().unwrap();
     let allowed_dedup: FxHashSet<EntityKey> = [EntityKey(100), EntityKey(4)].into_iter().collect();
     let dedup_res =
-        search_layer_beam_filtered_with_caps(&ro3, db3, &q, 0, 1, 100, 10, 3, Some(&allowed_dedup), true, true)
+        search_layer_beam_filtered_with_caps(&ro3, db3, &q, 0, 1, 100, 10, 3, Some(&allowed_dedup), true, true, budget)
             .unwrap();
     assert_eq!(
         dedup_res[0].0,
@@ -2588,6 +2620,7 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
         Some(&allowed_m1),
         true,
         false,
+        budget,
     )
     .unwrap();
     assert_eq!(
@@ -2596,9 +2629,21 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
         "unprobed 2-hop node 9999 after max_visits break must not be poisoned in two_hop_seen"
     );
     // `max_visits = 0`: breaks immediately before expanding entry point (`visited.len() = 1 >= 0`).
-    let zero_vis =
-        query::search_layer_beam_filtered_with_caps(&ro4, db4, &q, 0, 1, 0, 0, 0, Some(&allowed_m1), true, false)
-            .unwrap();
+    let zero_vis = query::search_layer_beam_filtered_with_caps(
+        &ro4,
+        db4,
+        &q,
+        0,
+        1,
+        0,
+        0,
+        0,
+        Some(&allowed_m1),
+        true,
+        false,
+        budget,
+    )
+    .unwrap();
     assert_eq!(zero_vis.len(), 1);
     assert_eq!(zero_vis[0].0, EntityKey(1_000_000));
 
@@ -2609,21 +2654,69 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
     //     - `max_visits = 4095, enable_two_hop = false` -> disabled (`< 4096`), does NOT find `EntityKey(99)`
     //     - `max_visits = 4096, enable_two_hop = true`  -> static caps respected (`!enable_two_hop` false), does NOT find `EntityKey(99)`!
     let ro2_b = store.begin_read().unwrap();
-    let cap_scaled =
-        query::search_layer_beam_filtered_with_caps(&ro2_b, db2, &q, 0, 1, 4096, 0, 0, Some(&allowed_dyn), true, false)
-            .unwrap();
+    let cap_scaled = query::search_layer_beam_filtered_with_caps(
+        &ro2_b,
+        db2,
+        &q,
+        0,
+        1,
+        4096,
+        0,
+        0,
+        Some(&allowed_dyn),
+        true,
+        false,
+        budget,
+    )
+    .unwrap();
     assert!(cap_scaled.iter().any(|&(ek, _, _)| ek == EntityKey(99)));
-    let cap_4097 =
-        query::search_layer_beam_filtered_with_caps(&ro2_b, db2, &q, 0, 1, 4097, 0, 0, Some(&allowed_dyn), true, false)
-            .unwrap();
+    let cap_4097 = query::search_layer_beam_filtered_with_caps(
+        &ro2_b,
+        db2,
+        &q,
+        0,
+        1,
+        4097,
+        0,
+        0,
+        Some(&allowed_dyn),
+        true,
+        false,
+        budget,
+    )
+    .unwrap();
     assert!(cap_4097.iter().any(|&(ek, _, _)| ek == EntityKey(99)));
-    let cap_unscaled =
-        query::search_layer_beam_filtered_with_caps(&ro2_b, db2, &q, 0, 1, 4095, 0, 0, Some(&allowed_dyn), true, false)
-            .unwrap();
+    let cap_unscaled = query::search_layer_beam_filtered_with_caps(
+        &ro2_b,
+        db2,
+        &q,
+        0,
+        1,
+        4095,
+        0,
+        0,
+        Some(&allowed_dyn),
+        true,
+        false,
+        budget,
+    )
+    .unwrap();
     assert!(!cap_unscaled.iter().any(|&(ek, _, _)| ek == EntityKey(99)));
-    let cap_static_zero =
-        query::search_layer_beam_filtered_with_caps(&ro2_b, db2, &q, 0, 1, 4096, 0, 0, Some(&allowed_dyn), true, true)
-            .unwrap();
+    let cap_static_zero = query::search_layer_beam_filtered_with_caps(
+        &ro2_b,
+        db2,
+        &q,
+        0,
+        1,
+        4096,
+        0,
+        0,
+        Some(&allowed_dyn),
+        true,
+        true,
+        budget,
+    )
+    .unwrap();
     assert!(!cap_static_zero.iter().any(|&(ek, _, _)| ek == EntityKey(99)));
 
     // Exact `effective_max_visits / 2 = 2048` dynamic `effective_max_two_hop` cap:
@@ -2711,6 +2804,7 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
             Some(&allowed_half),
             true,
             false,
+            budget,
         )
         .unwrap();
         assert!(res_half.iter().any(|&(ek, _, _)| ek == EntityKey(8888)), "2048th 2-hop expansion must succeed");
@@ -2778,10 +2872,10 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
         .unwrap();
     w35.commit().unwrap();
     let ro35 = store.begin_read().unwrap();
-    let res35 = search_layer_beam_filtered(&ro35, db35, &q, 0, 1, 4096, Some(&allowed35), true, false).unwrap();
+    let res35 = search_layer_beam_filtered(&ro35, db35, &q, 0, 1, 4096, Some(&allowed35), true, false, budget).unwrap();
     assert!(!res35.iter().any(|&(ek, _, _)| ek == EntityKey(7777)), "exact 7/20 (35%) must NOT trigger < 35% 2-hop");
 
-    // (b) `WorstFirstHit::eq` and `BoundedHitCollector` stale-chunk pruning (`prune_stale_top`).
+    // (b) `WorstFirstHit::eq` and best-chunk selection across consecutive hits.
     let h_a = query::WorstFirstHit(VectorHit { key: EntityKey(1), chunk: 0, score: 0.5 });
     let h_b = query::WorstFirstHit(VectorHit { key: EntityKey(1), chunk: 0, score: 0.5 });
     let h_c = query::WorstFirstHit(VectorHit { key: EntityKey(1), chunk: 1, score: 0.5 });
@@ -2789,15 +2883,13 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
     assert_ne!(h_a, h_c);
 
     let mut col = query::BoundedHitCollector::new(2, true);
-    // Push `(1, chunk 2, 0.1)` then tie-break upgrade `(1, chunk 1, 0.1)` (same score bits, different chunk!)
-    // then score upgrade `(1, chunk 1, 0.9)` (same chunk, different score bits!) so both halves of
-    // `bc == top.chunk && bs.to_bits() == top.score.to_bits()` are exercised in `prune_stale_top`!
-    col.push(VectorHit { key: EntityKey(1), chunk: 2, score: 0.1 });
-    col.push(VectorHit { key: EntityKey(2), chunk: 0, score: 0.3 });
-    col.push(VectorHit { key: EntityKey(1), chunk: 1, score: 0.1 });
-    col.push(VectorHit { key: EntityKey(1), chunk: 1, score: 0.9 });
-    col.push(VectorHit { key: EntityKey(3), chunk: 0, score: 0.5 });
-    let mut kept = col.into_vec();
+    // One entity may improve on ties or by score before the next key arrives.
+    col.push(VectorHit { key: EntityKey(1), chunk: 2, score: 0.1 }, budget).unwrap();
+    col.push(VectorHit { key: EntityKey(1), chunk: 1, score: 0.1 }, budget).unwrap();
+    col.push(VectorHit { key: EntityKey(1), chunk: 1, score: 0.9 }, budget).unwrap();
+    col.push(VectorHit { key: EntityKey(2), chunk: 0, score: 0.3 }, budget).unwrap();
+    col.push(VectorHit { key: EntityKey(3), chunk: 0, score: 0.5 }, budget).unwrap();
+    let mut kept = col.into_vec(budget).unwrap();
     kept.sort_by_key(|h| h.key);
     assert_eq!(
         kept,
@@ -2809,11 +2901,11 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
 
     // `BoundedHitCollector` with `best_chunk_per_entity = false` keeps top-K individual chunks across entities!
     let mut col_multi = query::BoundedHitCollector::new(2, false);
-    col_multi.push(VectorHit { key: EntityKey(1), chunk: 0, score: 0.2 });
-    col_multi.push(VectorHit { key: EntityKey(2), chunk: 0, score: 0.5 });
-    col_multi.push(VectorHit { key: EntityKey(3), chunk: 0, score: 0.1 });
-    col_multi.push(VectorHit { key: EntityKey(1), chunk: 1, score: 0.8 });
-    let mut kept_multi = col_multi.into_vec();
+    col_multi.push(VectorHit { key: EntityKey(1), chunk: 0, score: 0.2 }, budget).unwrap();
+    col_multi.push(VectorHit { key: EntityKey(2), chunk: 0, score: 0.5 }, budget).unwrap();
+    col_multi.push(VectorHit { key: EntityKey(3), chunk: 0, score: 0.1 }, budget).unwrap();
+    col_multi.push(VectorHit { key: EntityKey(1), chunk: 1, score: 0.8 }, budget).unwrap();
+    let mut kept_multi = col_multi.into_vec(budget).unwrap();
     kept_multi.sort_by(|a, b| b.score.total_cmp(&a.score));
     assert_eq!(
         kept_multi,
@@ -2840,4 +2932,138 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
     )
     .unwrap();
     assert_eq!(mem_got, vec![(0, Some(b"va".to_vec())), (1, None), (2, Some(b"vc".to_vec()))]);
+}
+
+fn search_test_def(quantization: &str) -> IndexDef {
+    IndexDef {
+        id: IndexId(7),
+        name: "emb".into(),
+        type_id: elmdb_engine::TypeId(1),
+        tree_gen: 0,
+        kind: IndexKind::Vector { fields: Vec::new(), dims: 4, quantization: quantization.into() },
+    }
+}
+
+#[test]
+fn near_and_like_keep_requested_k_across_the_beam_limit() {
+    let q = [1.0, 0.0, 0.0, 0.0];
+    for (mode, limit) in [("sq4", 64), ("sq8", 128), ("f16", 128), ("f32", 128)] {
+        let store = SimKvStore::new(SimKvConfig::default());
+        let mut w = store.begin_write().unwrap();
+        let dbs = SystemDbs::open_or_create(&mut w).unwrap();
+        let def = search_test_def(mode);
+        let db = w.open_subdb(&def.tree_name(), DbFlags::DEFAULT).unwrap();
+        let quant = Quantization::parse(mode).unwrap();
+        let mut meta = HnswMeta::new(4, quant, 42);
+        meta.live_nodes = 540;
+        meta.next_node_id = 540;
+        meta.pending_count = 1;
+        meta.entry_point = Some(0);
+        w.put(db, &[TAG_META], &meta.encode()).unwrap();
+
+        // A connected chain, one pending entity and one stale primary. All
+        // vectors tie so the expected order is exactly the entity order.
+        for id in 0..542u32 {
+            let entity = EntityKey(u64::from(id) + 1);
+            let node_id = (id < 540).then_some(id);
+            if node_id.is_some() {
+                let node = PackedHnswNode {
+                    entity,
+                    chunk: 0,
+                    vec_gen: 1,
+                    level: 0,
+                    vec: QuantVec::from_f32(&q, quant),
+                    neighbors: vec![if id < 539 { vec![id + 1] } else { vec![] }],
+                };
+                w.put(db, &node_key(id), &node.encode()).unwrap();
+            } else if id == 540 {
+                w.put(db, &pending_key(entity, 0), &PendingUpsert(1).encode()).unwrap();
+            }
+            w.put(db, &live_map_key(entity, 0), &LiveMapping { vec_gen: 1, node_id }.encode()).unwrap();
+            let generation = if id == 541 { 2 } else { 1 };
+            w.put(dbs.embeddings, &primary_emb_key(def.id, entity, 0), &encode_primary_emb(generation, &q)).unwrap();
+        }
+        w.commit().unwrap();
+        let ro = store.begin_read().unwrap();
+        let mut allowed: FxHashSet<_> = (1..=3000).map(EntityKey).collect();
+        allowed.remove(&EntityKey(2));
+        for candidates in [None, Some(&allowed)] {
+            let expected: Vec<_> =
+                (1..=541).map(EntityKey).filter(|k| candidates.is_none_or(|set| set.contains(k))).collect();
+            for k in [limit, limit + 1, 514, usize::MAX] {
+                let spy = ScanSpy::new(&ro, db);
+                let opts = SearchNearOpts { top_k: k, candidates, best_chunk_per_entity: true };
+                let near = search_near(&spy, &dbs, &def, db, &q, opts).unwrap();
+                assert_eq!(near.iter().map(|h| h.key).collect::<Vec<_>>(), expected[..k.min(expected.len())]);
+                assert_eq!(spy.pending_scans.get(), usize::from(k == limit));
+                let like_k = k - 1;
+                let like = search_like(&spy, &dbs, &def, db, EntityKey(1), like_k, candidates).unwrap();
+                assert_eq!(like.iter().map(|h| h.key).collect::<Vec<_>>(), expected[1..k.min(expected.len())]);
+                assert_eq!(spy.pending_scans.get(), 2 * usize::from(k == limit));
+            }
+        }
+        let again = search_near(&ro, &dbs, &def, db, &q, SearchNearOpts::new(1)).unwrap();
+        assert_eq!(again[0].key, EntityKey(1));
+    }
+}
+
+#[test]
+fn improving_chunks_use_bounded_batches_and_honor_cancel_before_and_after_drain() {
+    let store = SimKvStore::new(SimKvConfig::default());
+    let mut w = store.begin_write().unwrap();
+    let dbs = SystemDbs::open_or_create(&mut w).unwrap();
+    let def = search_test_def("f32");
+    let db = w.open_subdb(&def.tree_name(), DbFlags::DEFAULT).unwrap();
+    let mut meta = HnswMeta::new(4, Quantization::F32, 42);
+    meta.pending_count = 513;
+    w.put(db, &[TAG_META], &meta.encode()).unwrap();
+    let entity = EntityKey(77);
+    for chunk in 0..=512u32 {
+        w.put(db, &live_map_key(entity, chunk), &LiveMapping { vec_gen: 1, node_id: None }.encode()).unwrap();
+        w.put(db, &pending_key(entity, chunk), &PendingUpsert(1).encode()).unwrap();
+        let v = [1.0, (512 - chunk) as f32 / 512.0, 0.0, 0.0];
+        w.put(dbs.embeddings, &primary_emb_key(def.id, entity, chunk), &encode_primary_emb(1, &v)).unwrap();
+    }
+    w.commit().unwrap();
+
+    let filter = [entity].into_iter().collect::<FxHashSet<_>>();
+    let q = [1.0, 0.0, 0.0, 0.0];
+    for drained in [false, true] {
+        if drained {
+            let mut w = store.begin_write().unwrap();
+            let (result, _) = drain_pending_in_txn(&mut w, &dbs, &def, db, 513).unwrap();
+            assert_eq!(result.processed, 513);
+            w.commit().unwrap();
+        }
+        let ro = store.begin_read().unwrap();
+        for candidates in [None, Some(&filter)] {
+            let opts = SearchNearOpts { top_k: 1, candidates, best_chunk_per_entity: true };
+            let ann = drained && candidates.is_none();
+            let mut spy = ScanSpy::new(&ro, db);
+            let mut used = 7;
+            let max_heap = if ann { 160 * 1024 } else { 14 * 1024 };
+            let mut budget = ScanBudget::new(&mut used, max_heap, None);
+            let hits = search_near_budgeted(&spy, &dbs, &def, db, &q, opts, &mut budget).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].key, entity);
+            if !ann {
+                assert_eq!(hits[0].chunk, 512);
+                assert_eq!(spy.max_batch.get(), 256);
+            }
+            assert_eq!(budget.used(), 7 + hits.capacity() * size_of::<VectorHit>());
+
+            let mut tiny = ScanBudget::new(&mut used, 1024, None);
+            let before = tiny.used();
+            let err = search_near_budgeted(&spy, &dbs, &def, db, &q, opts, &mut tiny).unwrap_err();
+            assert_eq!(err.code, ErrorCode::ResourceLimit);
+            assert_eq!(tiny.used(), before);
+
+            let cancel = AtomicBool::new(false);
+            spy.cancel_after_batch = Some(&cancel);
+            let mut budget = ScanBudget::new(&mut used, max_heap, Some(&cancel));
+            let err = search_near_budgeted(&spy, &dbs, &def, db, &q, opts, &mut budget).unwrap_err();
+            assert_eq!(err.code, ErrorCode::Cancelled);
+            assert_eq!(budget.used(), before);
+        }
+    }
 }

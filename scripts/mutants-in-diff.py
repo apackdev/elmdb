@@ -1543,9 +1543,18 @@ def main(argv=None):
     if args.plan:
         resolved = {identity(m) for m in required}
         if contexts is not None and not (args.windows_only or args.patterns or args.files):
+            # An unchanged pin may live outside the diff hunk. Check all such
+            # files in one listing without altering the worker assignments.
             touched = set(changed)
-            for pin in regressions:
-                if site_key(pin)[0] in touched and identity(pin) not in resolved:
+            pending = [p for p in regressions if site_key(p)[0] in touched and identity(p) not in resolved]
+            files = sorted({site_key(p)[0] for p in pending}.intersection(rust))
+            present = set()
+            if files and base_config_path is not None:
+                full = _list_crate_mutants(base_config_path, None, files, [], [], [], env,
+                                           exclude_patterns=base_exclude_re)
+                present = {identity(m) for m in full}
+            for pin in pending:
+                if identity(pin) not in present:
                     print(f"Unmatched pin in a touched file (check for a rename or removal): {pin}", file=sys.stderr)
         for case in sorted({identity(m) for m in history} - resolved):
             print(f"Prior failure outside this lane's current diff: {case}", file=sys.stderr)

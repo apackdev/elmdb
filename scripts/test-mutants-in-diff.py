@@ -848,7 +848,7 @@ class TwoStageSamplingAndPlanTests(unittest.TestCase):
         for case in cases:
             self.assertRegex(case, r"^crates/[^:]+\.rs:\d+:\d+: .+")
 
-    def worker_result(self, name, outcomes, *, prior=(), cap=None, explicit=None, workspace=None, extra=()):
+    def worker_result(self, name, outcomes, *, prior=(), cap=None, explicit=None, workspace=None, extra=(), full=None):
         directory = contextlib.nullcontext(workspace) if workspace else tempfile.TemporaryDirectory()
         with directory as temp, contextlib.chdir(temp):
             path, line, _, _ = mid.site_key(name)
@@ -890,7 +890,8 @@ class TwoStageSamplingAndPlanTests(unittest.TestCase):
 
             with (
                 mock.patch.dict(os.environ, {"CI": "1", "MUTANT_HISTORY_FILE": "prior.json"}, clear=True),
-                mock.patch.object(mid, "_list_crate_mutants", return_value=[name]),
+                mock.patch.object(mid, "_list_crate_mutants",
+                                  side_effect=lambda config, diff, *a, **kw: full if diff is None and full else [name]),
                 mock.patch.object(subprocess, "check_output", side_effect=responses),
                 mock.patch.object(subprocess, "run", side_effect=run),
                 contextlib.redirect_stdout(io.StringIO()),
@@ -921,6 +922,14 @@ class TwoStageSamplingAndPlanTests(unittest.TestCase):
             self.worker_result(name.replace("::run_key", "::staging_key"), [], extra=["--plan"])
         self.assertIn(name, errors.getvalue())
         self.assertNotIn("quant.rs", errors.getvalue())
+
+    def test_unchanged_pin_outside_the_diff_hunk_is_not_a_rename(self):
+        file = "crates/elmdb/src/fs_publish.rs"
+        full = [pin for pin in mid.load_pins()[0] if pin.startswith(file + ":")]
+        self.assertTrue(full)
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.worker_result(f"{file}:1:1: delete ! in unrelated", [], extra=["--plan"], full=full)
+        self.assertEqual(errors.getvalue(), "")
 
     def test_worker_replays_need_an_actual_catch_and_only_final_misses_persist(self):
         name = "crates/a/src/lib.rs:1:1: delete ! in f"

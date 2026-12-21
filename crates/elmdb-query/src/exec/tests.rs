@@ -5386,7 +5386,9 @@ fn stage_d2_scan_budgets_count_pushdown_and_rrf_ta_exactness() {
         let before = ctx_ret.heap_used;
         let hits = eval_score_signal(&mut ctx_ret, &literal, &recency, None, None)?;
         assert_eq!(hits, [(k0, 1.0)]);
-        assert_eq!(ctx_ret.heap_used - before, hits.capacity() * pair);
+        // LiteralKeys charges 16 bytes per visible input independently
+        // of the retained result allocation (stream.rs).
+        assert_eq!(ctx_ret.heap_used - before, 16 + hits.capacity() * pair);
 
         // An exact-size limit must not try to partition past the end.
         let rank = ScoreSpec::RankIndex { index_id: idx_rk };

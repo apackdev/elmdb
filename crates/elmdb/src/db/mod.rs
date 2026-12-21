@@ -519,10 +519,32 @@ fn collect_projected_row_refs(
     Ok(())
 }
 
+// Whole-graph results often cover one contiguous key interval. In that case
+// the offset is the index and a single bounded scan replaces repeated seeks.
+enum PrefetchedRows {
+    Dense { first: EntityKey, names: Vec<Option<String>> },
+    Sparse(Vec<(EntityKey, Option<String>)>),
+}
+
+impl PrefetchedRows {
+    fn slot(&mut self, key: EntityKey) -> Option<&mut Option<String>> {
+        match self {
+            Self::Dense { first, names } => {
+                let offset = usize::try_from(key.0.checked_sub(first.0)?).ok()?;
+                names.get_mut(offset)
+            }
+            Self::Sparse(rows) => {
+                let idx = rows.binary_search_by_key(&key, |&(k, _)| k).ok()?;
+                Some(&mut rows[idx].1)
+            }
+        }
+    }
+}
+
 pub(super) struct PrefetchedExtIds<'s> {
     from_plan: FxHashMap<EntityKey, String>,
     seed: Vec<SourceId<'s>>,
-    sorted: Vec<(EntityKey, Option<String>)>,
+    sorted: PrefetchedRows,
     take_once: bool,
 }
 
@@ -533,21 +555,9 @@ impl PrefetchedExtIds<'_> {
             return if self.take_once { name.take() } else { *name }.map(str::to_owned);
         }
         if self.take_once {
-            if let Some(s) = self.from_plan.remove(&ek) {
-                return Some(s);
-            }
-            if let Ok(idx) = self.sorted.binary_search_by_key(&ek, |&(k, _)| k) {
-                return self.sorted[idx].1.take();
-            }
-            None
+            self.from_plan.remove(&ek).or_else(|| self.sorted.slot(ek)?.take())
         } else {
-            if let Some(s) = self.from_plan.get(&ek) {
-                return Some(s.clone());
-            }
-            if let Ok(idx) = self.sorted.binary_search_by_key(&ek, |&(k, _)| k) {
-                return self.sorted[idx].1.clone();
-            }
-            None
+            self.from_plan.get(&ek).cloned().or_else(|| self.sorted.slot(ek)?.clone())
         }
     }
 }
@@ -652,24 +662,54 @@ fn prefetch_unresolved_ext_ids_in_txn<'s, R: KvRead>(
     let scratch = budget.used();
     missing.sort_unstable();
     missing.dedup();
-    budget.charge(missing.len().saturating_mul(size_of::<(EntityKey, Option<String>)>()))?;
-    let mut sorted = Vec::with_capacity(missing.len());
-    for batch in missing.chunks(ID_LOOKUP_BATCH) {
-        budget.check_cancel()?;
-        let mut keys = [[0; 8]; ID_LOOKUP_BATCH];
-        for (key, ek) in keys.iter_mut().zip(batch) {
-            *key = ek.to_ne_bytes();
-        }
-        ro.get_many_with(dbs.entities, &keys[..batch.len()], |idx, opt_raw| -> Result<()> {
-            budget.check_cancel()?;
-            if let Some(raw) = opt_raw {
+    // Sorted unique integer keys cover this whole interval iff the endpoint
+    // distance matches the number of steps. Never scan across unrelated rows.
+    let sorted = if let (true, [first, .., last]) = (take_once, missing.as_slice())
+        && last.0.abs_diff(first.0) == (missing.len() - 1) as u64
+    {
+        use std::ops::{Bound::Included, ControlFlow};
+        budget.charge(missing.len().saturating_mul(size_of::<Option<String>>()))?;
+        let mut rows = PrefetchedRows::Dense { first: *first, names: vec![None; missing.len()] };
+        ro.scan_with(
+            dbs.entities,
+            Included(&first.to_ne_bytes()),
+            Included(&last.to_ne_bytes()),
+            false,
+            |key, raw| -> Result<ControlFlow<()>> {
+                let key = EntityKey::from_ne_bytes(
+                    key.try_into().map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid entity key"))?,
+                );
                 let (hdr, _) = decode_row_header_ref(raw)?;
                 budget.charge(hdr.ext_id.len())?;
-                sorted.push((batch[idx], Some(hdr.ext_id.to_owned())));
+                let slot = rows
+                    .slot(key)
+                    .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "entity key outside requested range"))?;
+                *slot = Some(hdr.ext_id.to_owned());
+                Ok(ControlFlow::Continue(()))
+            },
+        )?;
+        rows
+    } else {
+        budget.charge(missing.len().saturating_mul(size_of::<(EntityKey, Option<String>)>()))?;
+        let mut rows = Vec::with_capacity(missing.len());
+        for batch in missing.chunks(ID_LOOKUP_BATCH) {
+            budget.check_cancel()?;
+            let mut keys = [[0; 8]; ID_LOOKUP_BATCH];
+            for (key, ek) in keys.iter_mut().zip(batch) {
+                *key = ek.to_ne_bytes();
             }
-            Ok(())
-        })?;
-    }
+            ro.get_many_with(dbs.entities, &keys[..batch.len()], |idx, opt_raw| -> Result<()> {
+                budget.check_cancel()?;
+                if let Some(raw) = opt_raw {
+                    let (hdr, _) = decode_row_header_ref(raw)?;
+                    budget.charge(hdr.ext_id.len())?;
+                    rows.push((batch[idx], Some(hdr.ext_id.to_owned())));
+                }
+                Ok(())
+            })?;
+        }
+        PrefetchedRows::Sparse(rows)
+    };
     drop(missing);
     budget.release(scratch);
     *remaining -= budget.used();

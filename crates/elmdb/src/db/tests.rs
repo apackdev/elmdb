@@ -2268,6 +2268,35 @@ fn pre_resolve_source_ids_batches_multi_id_sources_and_skips_singleton_or_type()
         let mut lookup = QueryIds::new(&missing, budgets, false)?;
         assert_eq!(lookup.resolve(&cancelled, &dbs).unwrap_err().code, ErrorCode::Cancelled);
 
+        // A dense graph needs only an optional name per key. The final
+        // key is missing, so its slot must stay empty.
+        let after = EntityKey(k1.0 + 1);
+        let dense = elmdb_query::QueryResult::GraphGroups(vec![vec![k1, after, k2]]);
+        let peak = 4 * size_of::<EntityKey>() + 3 * size_of::<Option<String>>() + "d1d2".len();
+        let prefetch_dense = |remaining: &mut usize| {
+            super::prefetch_unresolved_ext_ids_in_txn(
+                ro,
+                &dbs,
+                &dense,
+                FxHashMap::default(),
+                Vec::new(),
+                remaining,
+                ExecBudgets::default(),
+            )
+        };
+        let mut short = peak - 1;
+        assert!(matches!(prefetch_dense(&mut short), Err(e) if e.code == ErrorCode::ResourceLimit));
+        let mut exact = peak;
+        let mut pref = prefetch_dense(&mut exact)?;
+        assert!(matches!(&pref.sorted, PrefetchedRows::Dense { .. }));
+        assert_eq!(exact, 4 * size_of::<EntityKey>());
+        assert_eq!(pref.resolve(EntityKey(0)), None);
+        assert_eq!(pref.resolve(EntityKey(u64::MAX)), None);
+        assert_eq!(pref.resolve(after), None);
+        assert_eq!(pref.resolve(k1).as_deref(), Some("d1"));
+        assert_eq!(pref.resolve(k1), None);
+        assert_eq!(pref.resolve(k2).as_deref(), Some("d2"));
+
         let mut remaining = ExecBudgets::default().max_heap_bytes;
         // Direct unit coverage for `prefetch_unresolved_ext_ids_in_txn` & `PrefetchedExtIds::resolve`
         // across `take_once` (`GraphPpr`, `GraphTopo`, `GraphGroups`) vs shared (`Ids`), `from_plan`,
@@ -2296,6 +2325,7 @@ fn pre_resolve_source_ids_batches_multi_id_sources_and_skips_singleton_or_type()
                 &mut remaining,
                 ExecBudgets::default(),
             )?;
+            assert!(matches!(&pref.sorted, PrefetchedRows::Sparse(_)));
             assert_eq!(pref.resolve(k1).as_deref(), Some("from-plan-d1"));
             assert_eq!(pref.resolve(k1), None, "take_once must move from_plan entry on first resolve");
             assert_eq!(pref.resolve(k2).as_deref(), Some("d2"));

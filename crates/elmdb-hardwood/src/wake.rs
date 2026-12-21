@@ -38,13 +38,13 @@ const HARDWOOD_EPOCHS_TREE: &[u8] = b"\0epochs";
 
 type StartupSignal = Arc<(Mutex<Option<Result<(), HardwoodError>>>, Condvar)>;
 
-/// Listener invoked when an external (non-local, non-maintenance) commit is discovered.
+/// Listener invoked on an external data change or a gap in retained history.
 pub type ExternalChangeListener = Arc<dyn Fn(Seq) + Send + Sync + 'static>;
 
 /// Result of polling for external commits since the handle's last observed sequence.
 #[derive(Debug)]
 pub struct ExternalPollOutcome {
-    /// `true` iff at least one non-local, non-maintenance commit was observed.
+    /// True for a non-local data commit or when lost history leaves that possibility open.
     pub found_elsewhere: bool,
     /// Newest committed sequence observed across the database.
     pub head_seq: Seq,
@@ -161,9 +161,9 @@ impl WakeState {
             Some(list) if head_seq > self.last_observed => list.iter().any(|(seq, ranges)| {
                 *seq > self.last_observed && !is_ignored_commit_ranges(ranges) && !self.local_set.contains(seq)
             }),
-            // Fell behind journal or recovery moved head backwards: conservatively report external
-            // change unless `head_seq` itself is a known local commit.
-            _ => !self.local_set.contains(&head_seq),
+            // A known local tip says nothing about the gap before it. Uncontested
+            // local commits already advanced last_observed in LocalCommitGuard.
+            _ => true,
         };
         self.last_observed = head_seq;
         self.prune_local_through(head_seq);
@@ -399,7 +399,7 @@ pub(crate) fn poll_shared(
     Ok(ExternalPollOutcome { found_elsewhere: false, head_seq, changes: None })
 }
 
-/// Polls `store` via `poll_shared` and returns `true` iff any external commit has landed since the
+/// Polls `store` via `poll_shared` and reports any possible external change since the
 /// previous `changed_elsewhere` call, clearing the latched flag without holding `RefCell` borrows.
 pub(crate) fn changed_elsewhere_shared(shared: &Arc<WakeShared>, store: &HardwoodStore) -> Result<bool, HardwoodError> {
     let _ = poll_shared(shared, store)?;
@@ -552,6 +552,25 @@ fn run_wake_loop(
 #[cfg(all(test, not(loom)))]
 mod local_commit_guard_tests {
     use super::*;
+
+    #[test]
+    fn trimmed_interval_ending_in_local_commit_is_reported_once() {
+        let start = Seq::new(1, 1);
+        let local = Seq::new(1, 3);
+        let pump = ExternalChangePump::new(start);
+        let shared = pump.shared_handle();
+        LocalCommitGuard::new(Arc::clone(&shared)).commit(Seq::new(1, 2), local);
+        let mut state = shared.state.lock().unwrap();
+        assert!(state.local_set.contains(&local));
+        assert!(matches!(
+            state.classify_and_advance(start, local, None),
+            AdvanceOutcome::Advanced { found_elsewhere: true, .. }
+        ));
+        assert!(matches!(
+            state.classify_and_advance(local, local, None),
+            AdvanceOutcome::Advanced { found_elsewhere: false, .. }
+        ));
+    }
 
     #[test]
     fn local_commit_guard_clears_in_flight_on_clear_drop_and_commit() {

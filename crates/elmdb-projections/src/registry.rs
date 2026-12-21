@@ -168,27 +168,28 @@ impl<S: KvStore> ProjectionRegistry<S> {
     /// On writable open, initialize empty order indexes and schedule mismatched
     /// nonempty ones for rebuild. A matching catalog needs no write transaction.
     pub fn mark_mismatched_order_indexes_rebuilding<C: Clock>(&self, engine: &Engine<S, C>) -> Result<()> {
-        let mut any_mismatched = false;
-        {
-            let (ro, schema) = engine.begin_read_pinned()?;
+        // A handle can be opened while this thread owns another writer.
+        // Inspect the catalog on the opening thread without acquiring a
+        // second actor, and finish the read before any maintenance write.
+        let any_mismatched = engine.with_read_pinned(|ro, schema| {
             let dbs = engine.dbs();
             for def in &schema.indexes {
                 if let IndexKind::Order { locale, .. } = &def.kind {
-                    let state = read_build_state(&ro, &dbs, def.id)?.unwrap_or(BuildState::Ready);
+                    let state = read_build_state(ro, &dbs, def.id)?.unwrap_or(BuildState::Ready);
                     if matches!(state, BuildState::Ready | BuildState::Building { .. }) {
                         let cached = self.collators.get_or_build(locale)?;
                         let matched = match ro.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT)? {
-                            Some(db) => order::stamp_matches(&ro, db, &cached)?,
+                            Some(db) => order::stamp_matches(ro, db, &cached)?,
                             None => false,
                         };
                         if !matched {
-                            any_mismatched = true;
-                            break;
+                            return Ok(true);
                         }
                     }
                 }
             }
-        }
+            Ok(false)
+        })?;
         if !any_mismatched {
             return Ok(());
         }

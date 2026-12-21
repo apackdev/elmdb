@@ -602,7 +602,7 @@ pub(super) fn source_includes_trashed(node: &LogicalNode) -> bool {
         LogicalNode::Source(SourceSpec::Type { include_trashed, .. })
         | LogicalNode::Source(SourceSpec::Types { include_trashed, .. })
         | LogicalNode::Source(SourceSpec::AllEntities { include_trashed }) => *include_trashed,
-        LogicalNode::Source(SourceSpec::LiteralKeys(_) | SourceSpec::ResolvedIds { .. }) => false,
+        LogicalNode::Source(SourceSpec::LiteralKeys(_)) => false,
         LogicalNode::Filter { input, .. }
         | LogicalNode::Score { input, .. }
         | LogicalNode::Traverse { input, .. }
@@ -723,7 +723,7 @@ pub(super) fn eval_source<R: KvRead>(
             let op = StreamOp::AllEntities { include_trashed: *include_trashed, after_key: None, done: false };
             Ok(op.with_limit(limit_hint))
         }
-        SourceSpec::LiteralKeys(keys) | SourceSpec::ResolvedIds { keys, .. } => {
+        SourceSpec::LiteralKeys(keys) => {
             let op = StreamOp::LiteralKeys { keys: keys.clone(), pos: 0 };
             Ok(op.with_limit(limit_hint))
         }

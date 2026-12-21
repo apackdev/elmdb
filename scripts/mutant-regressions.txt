@@ -1,12 +1,45 @@
 # Confirmed final misses with a matching mutation in elmdb v3. Kept in addition to the PR sample.
 # A context describes all tied expressions at this column (column_context in mutants-in-diff.py).
 # Add new cases without a context. Only narrow them after reviewing every match on the full diff.
+# Run 50882621347 on #393. Both window selections now share one pivot.
+# replaces: crates/elmdb-query/src/exec/score/rrf.rs:257:57: replace - with + in bounded
+crates/elmdb-query/src/exec/score/rrf.rs:115:67: replace - with + in RrfCandidate::select_floor
+# The merged stream visits each key once. Compare scores so a tie must retain the earlier key.
+# replaces: crates/elmdb-query/src/exec/score/rrf.rs:183:21: replace < with <= in exhausted
+crates/elmdb-query/src/exec/score/rrf.rs:192:22: replace > with >= in exhausted
+crates/elmdb-query/src/exec/score/rrf.rs:198:19: replace -= with += in exhausted
+crates/elmdb-query/src/exec/score/rrf.rs:202:19: replace -= with += in exhausted
+crates/elmdb-engine/src/commit/restore.rs:381:54: replace || with && in Engine<S, C>::restore_entity_batch
+crates/elmdb-query/src/exec/score.rs:329:41: replace - with + in score_candidates
+crates/elmdb-query/src/exec/score.rs:344:18: replace < with == in score_candidates
+crates/elmdb-query/src/exec/score.rs:344:18: replace < with <= in score_candidates
+crates/elmdb-query/src/exec/score.rs:824:31: replace -= with /= in eval_score_signal
+crates/elmdb-query/src/exec/score/rrf.rs:29:47: replace * with / in RrfLeg<'_>::widen
+crates/elmdb-query/src/exec/score/rrf.rs:71:17: replace || with && in RrfLeg<'_>::resolve
+crates/elmdb-query/src/exec/score/rrf.rs:93:31: replace * with / in RrfLeg<'_>::resolve
+crates/elmdb-query/src/exec/score/rrf.rs:135:69: replace + with * in bounds
+crates/elmdb-query/src/exec/score/rrf.rs:136:16: replace += with -= in bounds
+crates/elmdb-query/src/exec/score/rrf.rs:136:16: replace += with *= in bounds
+# A short final window must terminate. Replay the timeout as a required catch.
+crates/elmdb-query/src/exec/score/rrf.rs:38:55: replace < with > in RrfLeg<'_>::widen
+crates/elmdb/src/fs_publish.rs:409:45: replace || with && in BackupRunLock::recover
+crates/elmdb/src/fs_publish.rs:409:70: replace || with && in BackupRunLock::recover
+crates/elmdb/src/fs_publish.rs:423:55: replace + with * in BackupRunLock::recover
+crates/elmdb/src/dump/stream.rs:100:46: replace != with == in stage_error
+crates/elmdb/src/dump/stream.rs:164:35: replace || with && in Spool<T>::batches
+crates/elmdb/src/dump/stream.rs:170:44: replace == with != in Spool<T>::batches
+# Require both batch boundary timeouts to be caught as well.
+crates/elmdb/src/dump/stream.rs:164:28: replace >= with < in Spool<T>::batches
+crates/elmdb/src/dump/stream.rs:164:76: replace * with + in Spool<T>::batches
+# Run 50889042714 on #393. Require the other two timeout cases too.
+crates/elmdb-query/src/exec/score/rrf.rs:38:41: replace || with && in RrfLeg<'_>::widen
+crates/elmdb/src/dump/stream.rs:164:68: replace >= with < in Spool<T>::batches
 # Local two-stage replay on #391 at 1f246533
 # context: 59e3dd89a8a311157f31
 crates/elmdb-vec/src/quant.rs:353:29: replace > with == in QuantVecRef<'a>::decode
 # Run 50620755865 on #387
-# context: b22258728ba4bcc4477c
-crates/elmdb/src/dump.rs:347:25: delete match arm b'"' in check_dump_depth
+# The streaming decoder now carries quote state across input buffers.
+crates/elmdb/src/dump/stream.rs:61:31: delete ! in Depth::check
 # Run 50501939013 on #299
 # context: 89c299cc83b4c16aa580
 crates/elmdb-vec/src/quant.rs:353:25: replace + with * in QuantVecRef<'a>::decode
@@ -56,7 +89,8 @@ crates/elmdb-sim/src/kv.rs:1222:83: replace + with * in <impl KvMut for SimRwTxn
 # Run 48655586198 on #299
 # context: e2b5fb452ac406c21132
 crates/elmdb-invalidation/src/index.rs:1666:28: replace && with || in entry_matches_local_commit
-crates/elmdb/src/dump.rs:206:9: replace DirCleanupGuard::disarm with ()
+# TempDir owns cleanup now. Exercise publication through its observable result.
+crates/elmdb/src/fs_publish.rs:185:5: replace atomic_publish_dir_new -> Result<()> with Ok(())
 crates/elmdb/src/protocol/coerce.rs:101:5: replace resolve_rel_kinds -> Result<Vec<RelKindId>> with Ok(vec![])
 # context: 1fd58f9b59b35e525d15
 crates/elmdb-invalidation/src/index.rs:1446:12: delete ! in InvalidationIndex::apply_cross_proc_summary_at_maint

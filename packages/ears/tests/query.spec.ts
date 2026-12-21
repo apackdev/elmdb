@@ -40,6 +40,38 @@ afterEach(() => {
 });
 
 describe('@elmdb/ears algebraic QueryBuilder', () => {
+  it('owns filter and score inputs and isolates exported specifications across branches', () => {
+    const { database } = temps.open({ schema: querySchema });
+    const engine = createEarsEngine({ database });
+    engine.create('Doc', { title: 'a', body: 'first', category: 'eng', score: 1 }, 'a');
+    engine.create('Doc', { title: 'b', body: 'next', category: 'ops', score: 2 }, 'b');
+    const filter = { op: 'eq' as const, field: 'category', value: 'eng' };
+    const base = engine.query.ids(['a', 'b']).where(filter);
+    const branch = base.limit(1);
+    filter.value = 'ops';
+    expect(base.ids()).toEqual(['a']);
+    const exported = base.toSpec();
+    const step = exported.steps![0]!;
+    if (exported.source.kind !== 'ids' || step.kind !== 'filter' || step.expr.op !== 'eq') {
+      throw new Error('expected a literal source and equality filter');
+    }
+    exported.source.ids[0] = 'b';
+    step.expr.value = 'ops';
+    expect(base.ids()).toEqual(['a']);
+    expect(branch.ids()).toEqual(['a']);
+    expect(branch.toSpec().source).toEqual({ kind: 'ids', ids: ['a', 'b'] });
+
+    const vector = [1, 0, 0];
+    const score = { kind: 'vectorNear' as const, index: 'vecIdx', vector, topK: 1 };
+    const fused = branch.fuse([[score, 1]]);
+    const scored = branch.score(score);
+    vector[0] = 0;
+    score.topK = 2;
+    const expected = { ...score, vector: [1, 0, 0], topK: 1 };
+    expect(scored.toSpec().steps!.at(-1)).toEqual({ kind: 'score', spec: expected });
+    expect(fused.toSpec().steps!.at(-1)).toMatchObject({ spec: { inputs: [[expected, 1]] } });
+  });
+
   it('supports filters, ICU ordering, keyset pagination, aggregates, async terminals, and immutable branching', async () => {
     const { database } = temps.open({ schema: querySchema });
     const engine = createEarsEngine({ database });
@@ -275,6 +307,21 @@ describe('@elmdb/ears algebraic QueryBuilder', () => {
 
     expect(engine.query.of('BlobItem').where('raw', bytesA).ids()).toEqual(['b-a']);
     expect(engine.query.of('BlobItem').where('createdAt', { gte: new Date(1_700_000_250_000) }).ids()).toEqual(['b-b']);
+    const bytes = new Uint8Array(new SharedArrayBuffer(bytesA.length));
+    bytes.set(bytesA);
+    const base = engine.query.of('BlobItem').whereAll([
+      { op: 'eq', field: 'raw', value: bytes },
+      { op: 'eq', field: 'createdAt', value: tsA },
+    ]);
+    bytes.fill(0);
+    tsA.setTime(0);
+    const exported = base.toSpec().steps![0]!;
+    if (exported.kind !== 'filter' || exported.expr.op !== 'and') throw new Error('expected compound filter');
+    const [binary, date] = exported.expr.filters;
+    if (binary?.op !== 'eq' || date?.op !== 'eq') throw new Error('expected equality filters');
+    (binary.value as Uint8Array).fill(0);
+    (date.value as Date).setTime(0);
+    expect(base.ids()).toEqual(['b-a']);
     expect(() => engine.query.of('BlobItem').where('createdAt', new Date('invalid'))).toThrow(/Invalid Date/);
   });
 

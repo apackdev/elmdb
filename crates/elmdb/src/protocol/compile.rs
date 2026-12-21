@@ -100,26 +100,28 @@ where
                     keys.push(k);
                 }
             }
-            let source = match digest {
-                Some(hasher) => {
-                    let identity = hasher.finalize().into();
-                    id_source = Some(identity);
-                    SourceSpec::ResolvedIds { keys, identity }
-                }
-                None => SourceSpec::LiteralKeys(keys),
-            };
-            (TypeScope::All, LogicalNode::Source(source))
+            id_source = digest.map(|hasher| hasher.finalize().into());
+            (TypeScope::All, LogicalNode::Source(SourceSpec::LiteralKeys(keys)))
         }
     };
 
+    let mut cursor_identity = None;
+    let mut resolved_name = false;
     for (position, step) in spec.steps.iter().enumerate() {
+        // Only prior steps contribute to a slice. Its own afterId or
+        // afterValue may introduce a lookup for the *next* slice.
+        let needs_identity = id_source.is_some() || resolved_name;
+        let mut resolve = |id: &str| {
+            resolved_name = true;
+            resolve_ext_id(id)
+        };
         match step {
             QueryStep::Filter { expr } => {
-                let compiled = compile_filter(schema, scope, expr, &mut lit, resolve_ext_id)?;
+                let compiled = compile_filter(schema, scope, expr, &mut lit, &mut resolve)?;
                 node = LogicalNode::Filter { input: Box::new(node), expr: compiled };
             }
             QueryStep::Score { spec: score_spec } => {
-                let compiled = compile_score(schema, scope, score_spec, resolve_ext_id)?;
+                let compiled = compile_score(schema, scope, score_spec, &mut resolve)?;
                 node = LogicalNode::Score { input: Box::new(node), spec: compiled };
             }
             QueryStep::Hops { rel_kinds, dir, min_hops, max_hops } => {
@@ -134,7 +136,7 @@ where
             QueryStep::ShortestPath { rel_kinds, dir, target_id, max_hops } => {
                 let rks = resolve_rel_kinds(schema, rel_kinds)?;
                 let d = parse_edge_dir(dir)?;
-                let target = resolve_ext_id(target_id)?.unwrap_or(EntityKey(0));
+                let target = resolve(target_id)?.unwrap_or(EntityKey(0));
                 scope = TypeScope::All;
                 node = LogicalNode::Traverse {
                     input: Box::new(node),
@@ -156,12 +158,10 @@ where
                 offset,
                 limit,
             } => {
-                // A leading order already has the source-only ec2 identity.
-                if let Some(ids) = id_source
-                    && position != 0
-                    && (after_cursor.is_some() || position + 1 == spec.steps.len())
-                {
-                    bind_logical_input(&mut node, ids, &spec.steps[..position], lit.consumed());
+                let identity = (needs_identity && (after_cursor.is_some() || position + 1 == spec.steps.len()))
+                    .then(|| logical_identity(&spec.source, id_source, &spec.steps[..position], lit.consumed()));
+                if position + 1 == spec.steps.len() {
+                    cursor_identity = identity;
                 }
                 let odir = parse_order_dir(dir)?;
                 let mut order_field_kind: Option<&FieldKind> = None;
@@ -208,11 +208,11 @@ where
                             limit: *limit,
                         }));
                     }
-                    Some(decode_plan_cursor(schema, &node, &order, token, budget, |budget| {
+                    Some(decode_plan_cursor(schema, &node, &order, token, identity.as_ref(), budget, |budget| {
                         let (None, QuerySource::Types { type_names, .. }) = (legacy_order, &spec.source) else {
                             return Ok(None);
                         };
-                        if type_names.len() < 2 {
+                        if type_names.len() < 2 || !token.starts_with(OPAQUE_CURSOR_PREFIX) {
                             return Ok(None);
                         }
                         // Formerly valid multi-type queries could bind a local slot
@@ -220,7 +220,7 @@ where
                         let retained = budget.used();
                         let old = compile_plan(schema, spec, literals, resolve_ext_id, budget, Some(position));
                         let hash = match old {
-                            Ok(LogicalPlan { root: LogicalNode::OrderSlice { input, order, .. } }) => {
+                            Ok(LogicalPlan { root: LogicalNode::OrderSlice { input, order, .. }, .. }) => {
                                 Some(plan_cursor_fingerprint(schema, &input, &order))
                             }
                             Err(e) if matches!(e.code, ErrorCode::Cancelled | ErrorCode::ResourceLimit) => {
@@ -232,7 +232,7 @@ where
                         Ok(hash)
                     })?)
                 } else if let Some(aid) = after_id {
-                    let key = resolve_ext_id(aid)?.ok_or_else(|| {
+                    let key = resolve(aid)?.ok_or_else(|| {
                         ElmdbError::new(ErrorCode::EntityNotFound, format!("cursor entity '{aid}' not found"))
                     })?;
                     match &order {
@@ -262,7 +262,7 @@ where
                             let val = match after_value.as_ref() {
                                 Some(v) => {
                                     consumed_after_value = true;
-                                    lit.coerce(v, order_field_kind, resolve_ext_id)?
+                                    lit.coerce(v, order_field_kind, &mut resolve)?
                                 }
                                 None => CanonicalValue::Null,
                             };
@@ -298,7 +298,7 @@ where
                     }
                     // Zero is never allocated. Preserve the distinction between a global
                     // walk and a personalized walk with no support inside this graph.
-                    resolved_seeds.push((resolve_ext_id(id)?.unwrap_or(EntityKey(0)), *w));
+                    resolved_seeds.push((resolve(id)?.unwrap_or(EntityKey(0)), *w));
                 }
                 node = LogicalNode::GraphAnalyze {
                     input: Box::new(node),
@@ -356,7 +356,7 @@ where
             QueryStep::GraphJaccard { rel_kinds, dir, seed_id, top_k } => {
                 let rks = resolve_rel_kinds(schema, rel_kinds)?;
                 let d = parse_edge_dir(dir)?;
-                let seed = resolve_ext_id(seed_id)?.unwrap_or(EntityKey(0));
+                let seed = resolve(seed_id)?.unwrap_or(EntityKey(0));
                 node = LogicalNode::GraphAnalyze {
                     input: Box::new(node),
                     spec: GraphAnalyzeSpec::Jaccard { rel_kinds: rks, dir: d, seed, top_k: *top_k },
@@ -365,7 +365,7 @@ where
             QueryStep::GraphAdamicAdar { rel_kinds, dir, seed_id, top_k } => {
                 let rks = resolve_rel_kinds(schema, rel_kinds)?;
                 let d = parse_edge_dir(dir)?;
-                let seed = resolve_ext_id(seed_id)?.unwrap_or(EntityKey(0));
+                let seed = resolve(seed_id)?.unwrap_or(EntityKey(0));
                 node = LogicalNode::GraphAnalyze {
                     input: Box::new(node),
                     spec: GraphAnalyzeSpec::AdamicAdar { rel_kinds: rks, dir: d, seed, top_k: *top_k },
@@ -448,7 +448,7 @@ where
     }
 
     lit.finish()?;
-    Ok(LogicalPlan::new(node))
+    Ok(LogicalPlan { root: node, cursor_identity })
 }
 
 pub(super) fn compile_filter<F>(

@@ -217,7 +217,7 @@ fn external_id_scan_types<R: KvRead>(
         SourceSpec::Type { type_id, include_trashed } => (std::slice::from_ref(type_id), *include_trashed),
         SourceSpec::Types { type_ids, include_trashed } => (type_ids.as_slice(), *include_trashed),
         SourceSpec::AllEntities { include_trashed } => return Ok(Some((TypeMask::all(), *include_trashed))),
-        SourceSpec::LiteralKeys(_) | SourceSpec::ResolvedIds { .. } => return Ok(None),
+        SourceSpec::LiteralKeys(_) => return Ok(None),
     };
 
     // Cardinalities are estimates only. Reading them on a tracked watch or
@@ -639,7 +639,7 @@ pub(super) fn literal_input(mut input: &LogicalNode) -> Option<&[EntityKey]> {
         input = inner;
     }
     match input {
-        LogicalNode::Source(SourceSpec::LiteralKeys(keys) | SourceSpec::ResolvedIds { keys, .. }) => Some(keys),
+        LogicalNode::Source(SourceSpec::LiteralKeys(keys)) => Some(keys),
         _ => None,
     }
 }

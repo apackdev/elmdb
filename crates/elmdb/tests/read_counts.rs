@@ -3499,3 +3499,25 @@ fn stage_d2_zerocopy_counts_bmw_and_budgets() {
     assert!(report.clean, "db.check(None) report must be clean: {report:?}");
     db.close().expect("close");
 }
+
+#[test]
+fn feed_names_and_continuation_share_one_snapshot() {
+    use elmdb_hardwood::{ChangedPosition, Seq};
+    let _guard = COUNT_TEST_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), Default::default()).unwrap();
+    let (page, counts) = measure(|| db.changed_since(&["Note"], &ChangedPosition::at(Seq::NONE), 10).unwrap());
+    assert!(page.ids.is_empty());
+    assert_eq!(counts.snapshots, 1);
+    assert!(counts.actor_hops > 0, "standalone reads must follow queued feed maintenance");
+    let sibling = Database::open(dir.path(), Default::default()).unwrap();
+    sibling.set_schema(&serde_json::from_value(json!({"types":{"Note":{"fields":{}}}})).unwrap()).unwrap();
+    sibling
+        .execute_batch(&[WireOp::Create {
+            type_name: "Note".into(),
+            external_id: Some("first".into()),
+            fields: vec![],
+        }])
+        .unwrap();
+    assert_eq!(db.changed_since(&["Note"], &page.next, 10).unwrap().ids, ["first"]);
+}

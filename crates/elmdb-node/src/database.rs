@@ -551,7 +551,7 @@ impl Database {
         self.health.guarded("Database.inUnit", || Ok(self.inner.in_unit()))
     }
 
-    /// Returns the newest committed sequence number in O(1) without computing full `DatabaseStats`.
+    /// Returns the newest committed sequence number without computing full `DatabaseStats`.
     #[napi]
     pub fn last_commit(&self) -> Result<f64, Code> {
         self.health.guarded("Database.lastCommit", || {

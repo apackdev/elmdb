@@ -172,10 +172,10 @@ fn stack3_protocol_cursor_codec_index_status_and_bounds() {
         LogicalNode::OrderSlice { input: Box::new(src.clone()), order: ord_ek.clone(), after: None, limit: Some(5) };
     let term_os = LogicalNode::Terminal { input: Box::new(bare_os.clone()), terminal: TerminalSpec::Ids };
     let c = Cursor::EntityKey(EntityKey(5));
-    assert!(encode_plan_next_cursor(&schema, &term_os, Some(&c)).is_some());
-    assert!(encode_plan_next_cursor(&schema, &bare_os, Some(&c)).is_some());
-    assert!(encode_plan_next_cursor(&schema, &src, Some(&c)).is_none());
-    assert!(encode_plan_next_cursor(&schema, &term_os, None).is_none());
+    assert!(encode_plan_next_cursor(&schema, &LogicalPlan::new(term_os.clone()), Some(&c)).is_some());
+    assert!(encode_plan_next_cursor(&schema, &LogicalPlan::new(bare_os), Some(&c)).is_some());
+    assert!(encode_plan_next_cursor(&schema, &LogicalPlan::new(src), Some(&c)).is_none());
+    assert!(encode_plan_next_cursor(&schema, &LogicalPlan::new(term_os), None).is_none());
 
     // 3. `compile_query_spec`: afterCursor combined with afterId / afterScore / afterValue rejected,
     //    and exact boundary `iterations == 10_000` accepted!

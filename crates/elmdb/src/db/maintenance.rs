@@ -438,8 +438,8 @@ impl Database {
         })
     }
 
-    /// Creates a consistent live compacted backup into `target` with a verified `synced.v2` durability sidecar,
-    /// swapping atomically when replacing an existing backup so crashes never destroy the previous backup.
+    /// Creates a consistent, durable Hardwood backup. Replacing an existing
+    /// backup uses directory exchange or a recoverable two-rename swap.
     pub fn backup_into(&self, target: impl AsRef<Path>, into: BackupInto) -> Result<()> {
         let eng = self.enter_op()?;
         self.forbid_inside_txn("backup")?;
@@ -485,16 +485,8 @@ impl Database {
         fs::create_dir_all(parent)
             .map_err(|e| ElmdbError::new(ErrorCode::Io, format!("cannot create backup parent: {e}")))?;
 
-        let pid = std::process::id();
-        let nonce = NEXT_STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
-        // Acquire sibling run-lock FIRST so `cleanup` drops BEFORE `_run_lock` (reverse drop order)
-        // and no concurrent backup's stray sweep can ever touch our in-flight `-tmp`/`-old` dirs.
-        let run_lock = crate::fs_publish::BackupRunLock::acquire(parent, pid, nonce)?;
-        crate::fs_publish::cleanup_stray_backup_dirs(parent, Some(target), Some(run_lock.run_key()));
-
-        let staging = parent.join(format!(".elmdb-backup-tmp-{pid}-{nonce}"));
-        let mut cleanup = DirCleanupGuard(Some(staging.clone()));
-
+        let run = crate::fs_publish::BackupRunLock::acquire(target)?;
+        let staging = run.staging();
         eng.store().copy_compacted(&staging)?;
         {
             use std::io::Write;
@@ -508,15 +500,7 @@ impl Database {
 
         // Re-validate self-overwrite right before publishing so a concurrent symlink/mount race cannot bypass it.
         crate::fs_publish::ensure_not_self_or_descendant(&self.dir, target)?;
-        match into {
-            BackupInto::New => crate::fs_publish::atomic_publish_dir_new(&staging, target)?,
-            BackupInto::Backups => {
-                crate::fs_publish::atomic_publish_dir_replace(&staging, target, BACKUP_MARKER, nonce)?;
-            }
-        }
-        cleanup.disarm();
-        drop(run_lock);
-        Ok(())
+        run.publish(into)
     }
 
     /// Installs an already-compiled `CompiledSchema` on a fresh staging database during `dump::load`.
@@ -545,13 +529,13 @@ impl Database {
     /// required-field enforcement during `dump::load`.
     pub(crate) fn restore_loaded_entities_strict(
         &self,
-        entities: &[elmdb_engine::LoadedEntitySpec],
         next_entity_key_hwm: u64,
+        replay: impl FnMut(&mut dyn FnMut(&[elmdb_engine::LoadedEntitySpec]) -> Result<()>) -> Result<()>,
     ) -> Result<()> {
         let eng = self.enter_op()?;
         self.require_writable()?;
         self.forbid_inside_txn("restore_loaded_entities")?;
-        eng.restore_loaded_entities_with_options(entities, next_entity_key_hwm, true)
+        eng.restore_staged_entity_batches(next_entity_key_hwm, replay)
     }
 
     /// Restores persisted per-type `SEQ_AUTO_ID_PREFIX` high-water marks during `dump::load`.
@@ -614,68 +598,14 @@ impl Database {
         })
     }
 
-    pub(crate) fn snapshot_for_dump(&self) -> Result<DumpSnapshot> {
+    /// Each retry must produce its own unpublished output. In particular, a
+    /// read-only snapshot can expire during the final post-callback check.
+    pub(crate) fn with_dump_snapshot<T>(
+        &self,
+        mut write: impl FnMut(&HardwoodDirectReadTxn<'_>, &CompiledSchema, &elmdb_engine::SystemDbs) -> Result<T>,
+    ) -> Result<T> {
         let eng = self.enter_op()?;
         self.forbid_inside_txn("dump")?;
-        retry_on_snapshot_expired(|| {
-            eng.with_read_pinned_kept(|ro, schema| {
-                let dbs = eng.dbs();
-
-                let mut rows = Vec::new();
-                {
-                    let mut cur = ro.cursor(dbs.entities)?;
-                    let mut item = cur.first()?;
-                    while let Some((k, _)) = item {
-                        if k.len() == 8 {
-                            let ek = EntityKey::from_ne_bytes(k.as_ref().try_into().expect("8"));
-                            if let Some(row_and_extra) = elmdb_engine::read_raw_dump_row(ro, schema, &dbs, ek)? {
-                                rows.push(row_and_extra);
-                            }
-                        }
-                        item = cur.next()?;
-                    }
-                }
-
-                let mut edges = Vec::new();
-                for (r, _) in &rows {
-                    edges.extend(read_relations_out_in_txn(ro, schema, &dbs, &r.id, None)?);
-                }
-
-                let mut embeddings = Vec::new();
-                for def in &schema.indexes {
-                    if let IndexKind::Vector { dims, .. } = &def.kind {
-                        for (r, _) in &rows {
-                            if r.type_id != def.type_id {
-                                continue;
-                            }
-                            let vecs = read_entity_embeddings(ro, &dbs, def.id, r.key, *dims as usize)?;
-                            if !vecs.is_empty() {
-                                embeddings.push((def.name.clone(), r.id.clone(), vecs));
-                            }
-                        }
-                    }
-                }
-                let counters = list_counters_in_txn(ro, &dbs)?;
-                let cursors = ro
-                    .list_cursors_for_dump()
-                    .map_err(|e| ElmdbError::from(StorageError::from(e)))?
-                    .into_iter()
-                    .map(|c| (c.name, c.value.version, c.caught_up))
-                    .collect();
-                let (next_entity_key, next_rel_key) = elmdb_engine::read_sequence_hwms_in_txn(ro, &dbs)?;
-                let auto_id_hwms = elmdb_engine::read_auto_id_hwms_in_txn(ro, schema, &dbs)?;
-                Ok(DumpSnapshot {
-                    schema: Arc::clone(schema),
-                    rows,
-                    edges,
-                    embeddings,
-                    counters,
-                    cursors,
-                    next_entity_key,
-                    next_rel_key,
-                    auto_id_hwms,
-                })
-            })
-        })
+        retry_on_snapshot_expired(|| eng.with_read_pinned_kept(|ro, schema| write(ro, schema, &eng.dbs())))
     }
 }

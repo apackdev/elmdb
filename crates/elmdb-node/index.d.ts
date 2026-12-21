@@ -65,7 +65,7 @@ export declare class Database {
   transactWithReceipt(callback: () => unknown, options?: TransactOptions | undefined | null): { readonly value: unknown; readonly seq: number | null; readonly readSeq: number; readonly durable: boolean }
   /** Returns `true` when currently inside an active `transact()` or `beforeCommit` write unit on this handle. */
   inUnit(): boolean
-  /** Returns the newest committed sequence number in O(1) without computing full `DatabaseStats`. */
+  /** Returns the newest committed sequence number without computing full `DatabaseStats`. */
   lastCommit(): number
   /**
    * Atomically increments and returns the named persistent counter (`1, 2, 3, ...`).

@@ -5,8 +5,8 @@
 //! `apack` restores complete atomically in one commit while advancing `meta["replacement_epoch"]`
 //! and `meta["feed_deleted_through"]`.
 //!
-//! Both `replace_with_dir` and `backup_to` stream chunk-by-chunk directly from a non-expiring
-//! `Db::read_kept` snapshot into the destination's `Tx::load()` — O(chunk) peak RAM regardless of
+//! Both `replace_with_dir` and `backup_to` stream chunk-by-chunk directly from a validated
+//! snapshot into the destination's `Tx::load()` — O(chunk) peak RAM regardless of
 //! database size. Pre-replacement native `\0cursors` entries are physically ended via
 //! `Tx::end_cursor` inside the replacement commit (`end_all_cursors_for_replacement_tx`).
 
@@ -117,9 +117,8 @@ impl HardwoodStore {
     }
 
     /// Like [`HardwoodStore::replace_with_dir`], but invokes `validate_source` against the exact
-    /// non-expiring source snapshot (`Snap`) **before** touching or overwriting the destination
-    /// database. Any error returned by `validate_source` aborts the replacement with zero writes
-    /// to the destination.
+    /// source snapshot (`Snap`) before copying. Both application validation and Hardwood's
+    /// final read check must succeed before the destination transaction can commit.
     pub fn replace_with_dir_validated<F>(
         &self,
         source_dir: impl AsRef<Path>,
@@ -142,15 +141,13 @@ impl HardwoodStore {
         let source = HardwoodStore::open_read_only_with_no_sync(source_path, self.is_test_no_sync())?;
         ensure_distinct_canonical(self.dir(), source.dir(), "replace_with_dir")?;
 
-        let mut committed_receipt: Option<ReplaceReceipt> = None;
-        let mut validator = Some(validate_source);
-        let result = source.read_kept(|snap| {
-            if let Some(validate) = validator.take() {
-                validate(snap)?;
-            }
-            let selection = CopySelection::read(|key| Ok(snap.get(TREE_META, key)?))?;
-            let source_trees = collect_live_source_trees(snap, extra_trees, &selection)?;
-            let ((planted_trees, dropped_trees), commit, next_epoch) = self.write_replacement(|tx, next_epoch| {
+        // ReadOnly can expire even after its last successful page read.
+        // Keep the transaction abortable until the source read returns.
+        let ((planted_trees, dropped_trees), commit, next_epoch) = self.write_replacement(|tx, next_epoch| {
+            let (counts, _) = source.read(|snap| {
+                validate_source(snap)?;
+                let selection = CopySelection::read(|key| Ok(snap.get(TREE_META, key)?))?;
+                let source_trees = collect_live_source_trees(snap, extra_trees, &selection)?;
                 let deleted_through = next_commit_seq(tx)?;
 
                 let mut drop_set: BTreeSet<Vec<u8>> = BTreeSet::new();
@@ -213,22 +210,9 @@ impl HardwoodStore {
                 }
                 Ok::<_, HardwoodError>((planted_trees, dropped_trees))
             })?;
-            let receipt =
-                ReplaceReceipt { seq: commit.seq, replacement_epoch: next_epoch, planted_trees, dropped_trees };
-            committed_receipt = Some(receipt);
-            Ok::<_, HardwoodError>(receipt)
-        });
-
-        match result {
-            Ok((receipt, _source_seq)) => Ok(receipt),
-            // If `source`'s post-closure `Reader::check()` noticed a concurrent recovery AFTER our
-            // replacement commit already succeeded (all pages read were checksum-verified), return
-            // the committed receipt instead of falsely claiming the replacement failed.
-            Err(HardwoodError::SnapshotExpired(_)) if committed_receipt.is_some() => {
-                Ok(committed_receipt.expect("checked Some"))
-            }
-            Err(err) => Err(err),
-        }
+            Ok::<_, HardwoodError>(counts)
+        })?;
+        Ok(ReplaceReceipt { seq: commit.seq, replacement_epoch: next_epoch, planted_trees, dropped_trees })
     }
 
     /// Replaces this open database atomically with caller-supplied `(tree_name, sorted_rows)` pairs
@@ -836,6 +820,39 @@ mod tests {
     use super::*;
     use crate::layout::TREE_ENTITIES;
     use tempfile::tempdir;
+
+    #[test]
+    fn expired_source_aborts_before_publishing_replacement() -> Result<(), HardwoodError> {
+        let src = tempdir()?;
+        let dst = tempdir()?;
+        HardwoodStore::open(src.path())?.close();
+        let target = HardwoodStore::open(dst.path())?;
+        target.write(|tx| {
+            tx.put(TREE_ENTITIES, b"old", b"row")?;
+            Ok::<_, HardwoodError>(())
+        })?;
+        let before = target.committed()?;
+        let result = target.replace_with_dir_validated(src.path(), &[], |_| {
+            // Rotate both source checkpoints after acquiring the snapshot.
+            for step in 0..2u8 {
+                let writer = HardwoodStore::open(src.path())?;
+                writer.write(|tx| {
+                    tx.put(TREE_ENTITIES, &[step], b"new")?;
+                    Ok::<_, HardwoodError>(())
+                })?;
+                writer.close();
+            }
+            Ok(())
+        });
+        assert!(matches!(result, Err(HardwoodError::SnapshotExpired(_))), "{result:?}");
+        assert_eq!(target.committed()?, before);
+        target.read(|snap| {
+            assert_eq!(snap.get(TREE_ENTITIES, b"old")?.as_deref(), Some(b"row".as_slice()));
+            assert!(snap.get(TREE_META, META_REPLACEMENT_EPOCH)?.is_none());
+            Ok::<_, HardwoodError>(())
+        })?;
+        Ok(())
+    }
 
     #[test]
     fn copies_keep_live_indexes_and_leave_rebuild_and_hook_state_local() -> Result<(), HardwoodError> {

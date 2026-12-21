@@ -3,7 +3,7 @@ use sha2::{Digest, Sha256};
 use std::fmt::Write;
 
 pub(super) const OPAQUE_CURSOR_PREFIX: &str = "ec1:";
-const LOGICAL_IDS_PREFIX: &str = "ec2:";
+const LOGICAL_INPUT_PREFIX: &str = "ec2:";
 pub(super) const CURSOR_KIND_ENTITY_KEY: u8 = 1;
 pub(super) const CURSOR_KIND_SCORE: u8 = 2;
 pub(super) const CURSOR_KIND_FIELD: u8 = 3;
@@ -28,10 +28,6 @@ fn write_v1_order(out: &mut impl std::fmt::Write, order: &OrderSpec) -> std::fmt
 fn write_v1_input(out: &mut impl std::fmt::Write, node: &LogicalNode) -> std::fmt::Result {
     use LogicalNode::*;
     let (tag, input) = match node {
-        Source(SourceSpec::ResolvedIds { keys, .. }) => {
-            // Existing ec1 tokens bind to the original resolved keys.
-            return write!(out, "Source(LiteralKeys({keys:?}))");
-        }
         Source(source) => return write!(out, "Source({source:?})"),
         Filter { input, .. } => ("Filter", input),
         Score { input, .. } => ("Score", input),
@@ -59,22 +55,6 @@ fn write_v1_input(out: &mut impl std::fmt::Write, node: &LogicalNode) -> std::fm
     out.write_str(" }")
 }
 
-fn logical_identity(mut input: &LogicalNode) -> Option<&[u8; 32]> {
-    loop {
-        input = match input {
-            LogicalNode::Source(SourceSpec::ResolvedIds { identity, .. }) => return Some(identity),
-            LogicalNode::Source(_) => return None,
-            LogicalNode::Filter { input, .. }
-            | LogicalNode::Score { input, .. }
-            | LogicalNode::Traverse { input, .. }
-            | LogicalNode::GraphAnalyze { input, .. }
-            | LogicalNode::OrderSlice { input, .. }
-            | LogicalNode::Terminal { input, .. }
-            | LogicalNode::Distinct { input } => input,
-        };
-    }
-}
-
 struct Sha256FmtWriter(Sha256);
 impl Write for Sha256FmtWriter {
     fn write_str(&mut self, s: &str) -> std::fmt::Result {
@@ -86,31 +66,24 @@ impl Write for Sha256FmtWriter {
 // The compiled plan loses external names (including missing targets, all
 // mapped to key zero). Bind the original steps and native literal sidecar
 // up to this order boundary, never the current limit or continuation.
-pub(super) fn bind_logical_input(
-    mut input: &mut LogicalNode,
-    ids: [u8; 32],
+pub(super) fn logical_identity(
+    source: &QuerySource,
+    id_digest: Option<[u8; 32]>,
     steps: &[QueryStep],
     literals: &[CanonicalValue],
-) {
+) -> [u8; 32] {
     let mut w = Sha256FmtWriter(Sha256::new());
-    w.0.update(ids);
-    let _ = write!(w, "{steps:?}\0{literals:?}");
-    loop {
-        input = match input {
-            LogicalNode::Source(SourceSpec::ResolvedIds { identity, .. }) => {
-                *identity = w.0.finalize().into();
-                return;
-            }
-            LogicalNode::Source(_) => unreachable!("ordered literal IDs"),
-            LogicalNode::Filter { input, .. }
-            | LogicalNode::Score { input, .. }
-            | LogicalNode::Traverse { input, .. }
-            | LogicalNode::GraphAnalyze { input, .. }
-            | LogicalNode::OrderSlice { input, .. }
-            | LogicalNode::Terminal { input, .. }
-            | LogicalNode::Distinct { input } => input,
-        };
+    if let Some(ids) = id_digest {
+        // Keep the ec2 byte stream of ordered literal sources.
+        if steps.is_empty() {
+            return ids;
+        }
+        w.0.update(ids);
+    } else {
+        let _ = write!(w, "query-source\0{source:?}\0");
     }
+    let _ = write!(w, "{steps:?}\0{literals:?}");
+    w.0.finalize().into()
 }
 
 pub(super) fn plan_cursor_fingerprint(schema: &CompiledSchema, input: &LogicalNode, order: &OrderSpec) -> [u8; 16] {
@@ -256,14 +229,14 @@ pub(super) fn decode_plan_cursor(
     input: &LogicalNode,
     order: &OrderSpec,
     token: &str,
+    logical_input: Option<&[u8; 32]>,
     budget: &mut elmdb_wire::ScanBudget<'_>,
     legacy: impl FnOnce(&mut elmdb_wire::ScanBudget<'_>) -> Result<Option<[u8; 16]>>,
 ) -> Result<Cursor> {
-    // Legacy tokens can still resume at unchanged physical keys. Newly
-    // emitted literal cursors use the external ID list across snapshots.
-    let identity = logical_identity(input).filter(|_| token.starts_with(LOGICAL_IDS_PREFIX));
+    // Legacy ec1 tokens can still resume at unchanged physical keys.
+    let identity = logical_input.filter(|_| token.starts_with(LOGICAL_INPUT_PREFIX));
     let hash = fingerprint(schema, input, order, identity);
-    let prefix = if identity.is_some() { LOGICAL_IDS_PREFIX } else { OPAQUE_CURSOR_PREFIX };
+    let prefix = if identity.is_some() { LOGICAL_INPUT_PREFIX } else { OPAQUE_CURSOR_PREFIX };
     decode_cursor_budgeted(token, prefix, &hash, order, budget, legacy)
 }
 
@@ -377,19 +350,19 @@ fn decode_cursor_bytes(
 
 pub(super) fn encode_plan_next_cursor(
     schema: &CompiledSchema,
-    root: &LogicalNode,
+    plan: &LogicalPlan,
     cursor: Option<&Cursor>,
 ) -> Option<String> {
     let cursor = cursor?;
-    let order_node = match root {
+    let order_node = match &plan.root {
         LogicalNode::Terminal { input, .. } => input.as_ref(),
         other => other,
     };
     let LogicalNode::OrderSlice { input, order, .. } = order_node else {
         return None;
     };
-    let identity = logical_identity(input);
+    let identity = plan.cursor_identity.as_ref();
     let hash = fingerprint(schema, input, order, identity);
-    let prefix = if identity.is_some() { LOGICAL_IDS_PREFIX } else { OPAQUE_CURSOR_PREFIX };
+    let prefix = if identity.is_some() { LOGICAL_INPUT_PREFIX } else { OPAQUE_CURSOR_PREFIX };
     Some(encode_cursor(prefix, &hash, cursor))
 }

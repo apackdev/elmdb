@@ -240,7 +240,7 @@ export interface ClosureWatchBridge {
   readonly onMutation: () => void;
   readonly resumePending: () => void;
   readonly flushSync: () => number;
-  readonly stopAll: (permanent?: boolean) => void;
+  readonly stopAll: (permanent?: boolean, failure?: EarsError) => void;
   readonly ownsOuterUnit?: () => boolean;
 }
 
@@ -947,7 +947,7 @@ export class WatchPump implements WatchController {
     this.#stopped = true;
     this.#timer.dispose();
     this.#teardownWakeSubscription();
-    this.#closureBridge?.stopAll(true);
+    this.#closureBridge?.stopAll(true, error);
     const remaining = [...this.#entries.values()];
     this.#entries.clear();
     if (firstEntry !== undefined) {

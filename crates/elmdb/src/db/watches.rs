@@ -126,25 +126,24 @@ impl Database {
     /// Reads bounded entity deltas from `TREE_FEED` (`api-decisions.md` §14).
     ///
     /// Inside an active unit, strictly bounds the scan at `<= BE(read_seq)` and never calls
-    /// `Db::changes()`.
+    /// `Db::changes()`. Outside a unit this queues behind feed pruning.
+    /// If another database's transaction owns the thread, the actor read
+    /// returns `InvalidArgument` to avoid a circular wait.
     pub fn changed_since(&self, types: &[&str], position: &ChangedPosition, limit: usize) -> Result<ChangedEntities> {
-        let eng = self.enter_op()?;
         if self.has_active_txn() {
-            return self.with_active_ctx(|ctx| {
-                let type_ids: Vec<u16> =
-                    types.iter().filter_map(|name| ctx.schema().type_by_name_any(name).map(|td| td.id.0)).collect();
-                let upper = u64_to_seq(ctx.phase().reads_from());
-                ctx.txn()
-                    .changed_since_in_tx(&type_ids, position, upper, limit)
-                    .map_err(|e| ElmdbError::from(StorageError::from(e)))
-            });
+            return self.read_scoped(|view| view.changed_since(types, position, limit));
         }
+        let eng = self.enter_op()?;
         self.forbid_same_path_other_handle_read("changedSince")?;
-        let schema = retry_on_snapshot_expired(|| eng.with_read_pinned(|_ro, s| Ok(Arc::clone(s))))?;
-        let type_ids: Vec<u16> =
-            types.iter().filter_map(|name| schema.type_by_name_any(name).map(|td| td.id.0)).collect();
+        // Queue behind post-commit pruning on the actor. Resolve names and
+        // scan through the watermark on the very same snapshot.
         retry_on_snapshot_expired(|| {
-            self.store.changed_since(&type_ids, position, limit).map_err(|e| ElmdbError::from(StorageError::from(e)))
+            let (ro, schema) = eng.begin_read_pinned()?;
+            let type_ids: Vec<u16> =
+                types.iter().filter_map(|name| schema.type_by_name_any(name).map(|td| td.id.0)).collect();
+            let result = ro.changed_since(&type_ids, position, u64_to_seq(ro.txnid()), limit);
+            ro.finish()?;
+            result.map_err(|e| ElmdbError::from(StorageError::from(e)))
         })
     }
 
@@ -650,7 +649,13 @@ impl Database {
         self.observe_watch_clock(now_ms);
         let eng = self.enter_op()?;
         self.forbid_inside_txn("catchUpCrossProcess")?;
-        retry_on_snapshot_expired(|| self.hub.catch_up_cross_process(&eng, now_ms))
+        retry_on_snapshot_expired(|| {
+            if self.read_only {
+                // On read-only handles this also refreshes the next pinned read.
+                self.store.committed().map_err(StorageError::from)?;
+            }
+            self.hub.catch_up_cross_process(&eng, now_ms)
+        })
     }
 
     pub fn tick_watches(&self, now_ms: u64) -> TickResult {

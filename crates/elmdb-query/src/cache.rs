@@ -296,9 +296,7 @@ fn shape_node(node: &LogicalNode) -> NodeShape {
             SourceSpec::AllEntities { include_trashed } => {
                 SourceShape::AllEntities { include_trashed: *include_trashed }
             }
-            SourceSpec::LiteralKeys(ks) | SourceSpec::ResolvedIds { keys: ks, .. } => {
-                SourceShape::LiteralKeys(bucket_len(ks.len()))
-            }
+            SourceSpec::LiteralKeys(ks) => SourceShape::LiteralKeys(bucket_len(ks.len())),
         }),
         LogicalNode::Filter { input, expr } => {
             NodeShape::Filter { input: Box::new(shape_node(input)), expr: shape_filter(expr) }
@@ -640,12 +638,10 @@ mod stage1c_plan_cache_tests {
         let cache = PlanCache::new(32);
         let scope_a = LockScopeId::fresh();
         let scope_b = LockScopeId::fresh();
-        let plan = LogicalPlan {
-            root: LogicalNode::Terminal {
-                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: TypeId(1), include_trashed: false })),
-                terminal: TerminalSpec::Count,
-            },
-        };
+        let plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: TypeId(1), include_trashed: false })),
+            terminal: TerminalSpec::Count,
+        });
 
         let ka_v5 = PlanShapeKey::from_plan(scope_a, 5, 2, &plan);
         let kb_v1 = PlanShapeKey::from_plan(scope_b, 1, 0, &plan);
@@ -701,15 +697,10 @@ mod stage1c_plan_cache_tests {
         let cache = PlanCache::new(2);
         let scope = LockScopeId::fresh();
         let make_key = |tid: u16| {
-            let plan = LogicalPlan {
-                root: LogicalNode::Terminal {
-                    input: Box::new(LogicalNode::Source(SourceSpec::Type {
-                        type_id: TypeId(tid),
-                        include_trashed: false,
-                    })),
-                    terminal: TerminalSpec::Count,
-                },
-            };
+            let plan = LogicalPlan::new(LogicalNode::Terminal {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: TypeId(tid), include_trashed: false })),
+                terminal: TerminalSpec::Count,
+            });
             PlanShapeKey::from_plan(scope, 1, 0, &plan)
         };
         let keys: Vec<_> = (0u16..20).map(make_key).collect();

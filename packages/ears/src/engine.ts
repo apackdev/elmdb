@@ -142,7 +142,7 @@ export interface EarsAdmin {
   clear(): void;
   /** Subscribes a listener invoked when another process commits (even with zero live watches). */
   onFoundElsewhere(listener: () => void): () => void;
-  /** Returns `true` once when another process committed since the previous call, refreshing active watches. */
+  /** Refreshes watches and reports external changes or a gap in retained history once. */
   changedElsewhere(): boolean;
   /** Returns the replacement epoch if another process replaced/cleared/reset the database, else `undefined`. */
   replacedElsewhere(): number | undefined;
@@ -211,7 +211,7 @@ export interface EarsEngine {
    * `readSeq` is the exact snapshot sequence read by the unit (durability barrier: `seq ?? readSeq`).
    */
   transactWithReceipt<T>(fn: SyncCallback<T>, opts?: TransactOptions): TransactReceipt<T>;
-  /** Returns the newest committed sequence number in O(1) without allocating full `DatabaseStats`. */
+  /** Returns the latest commit without allocating `DatabaseStats`. Read-only handles refresh their snapshot. */
   lastCommit(): number;
   /** Atomically increments and returns the named persistent counter (`1, 2, 3, ...`), participating in `transact()`. */
   nextCounter(name: string): number;
@@ -299,8 +299,8 @@ interface DatabaseState {
   readonly watches: WatchGroup;
   tracksTransactions: boolean;
   owner?: WatchPump | undefined;
-  readDepth: number;
-  afterRead?: Array<() => void> | undefined;
+  scopeDepth: number;
+  afterScope?: Array<() => void> | undefined;
   maintenanceOwner?: EarsDatabase;
 }
 
@@ -312,7 +312,7 @@ function stateFor(database: object & { [databaseState]?: DatabaseState }): Datab
     cursors: new CursorUnitTracker(),
     watches: new WatchGroup(),
     tracksTransactions: false,
-    readDepth: 0,
+    scopeDepth: 0,
   };
   if (!Object.isExtensible(database)) {
     throw new EarsError('INVALID_ARGUMENT', 'attach an engine before sealing the database handle');
@@ -333,6 +333,21 @@ function normalizeTransactOptions(opts?: TransactOptions | null): TransactOption
   return normalized;
 }
 
+// Reads and lazy transactions can both pin the head. Share the outer
+// boundary across engines and raw calls, even when a callback aborts.
+function inScope<T>(state: DatabaseState, run: () => T): T {
+  state.scopeDepth++;
+  try {
+    return run();
+  } finally {
+    if (--state.scopeDepth === 0 && state.afterScope) {
+      const callbacks = state.afterScope;
+      state.afterScope = undefined;
+      for (const callback of callbacks) callback();
+    }
+  }
+}
+
 /**
  * Observe committed native writes once per handle. A nested savepoint has
  * no commit sequence and must leave notification to the enclosing unit.
@@ -341,27 +356,11 @@ export function prepareNativeDatabase(db: EarsDatabase): EarsDatabase {
   const state = stateFor(db);
   if (state.tracksTransactions) return db;
   const { read, readTrackedWatch, transact, transactWithReceipt, executeWireBatch, close } = db;
-  // A closure watch cannot acquire a new tracked read inside a pinned scope.
-  // Count read scopes on the handle so all engines defer the same work.
-  const inReadScope = <T>(run: () => T): T => {
-    state.readDepth++;
-    try { return run(); }
-    finally {
-      if (--state.readDepth === 0 && state.afterRead) {
-        const callbacks = state.afterRead;
-        state.afterRead = undefined;
-        for (const callback of callbacks) callback();
-      }
-    }
-  };
-  db.read = fn => inReadScope(() => read.call(db, fn));
-  db.readTrackedWatch = (id, fn) => inReadScope(() => readTrackedWatch.call(db, id, fn));
+  db.read = fn => inScope(state, () => read.call(db, fn));
+  db.readTrackedWatch = (id, fn) => inScope(state, () => readTrackedWatch.call(db, id, fn));
   db.transactWithReceipt = (fn, opts) => {
     const normalized = normalizeTransactOptions(opts);
-    if (normalized?.readOnly === true) {
-      return inReadScope(() => transactWithReceipt.call(db, fn, normalized));
-    }
-    const receipt = transactWithReceipt.call(db, fn, normalized);
+    const receipt = inScope(state, () => transactWithReceipt.call(db, fn, normalized));
     // A wrapper-owned outer unit notifies after unwinding its local txnDepth.
     if (!state.owner && receipt.seq !== null) state.watches.notifyMutation();
     return receipt;
@@ -370,11 +369,11 @@ export function prepareNativeDatabase(db: EarsDatabase): EarsDatabase {
     const normalized = normalizeTransactOptions(opts);
     // A read receipt would subscribe an enclosing tracked read to the global head.
     return normalized?.readOnly === true
-      ? inReadScope(() => transact.call(db, fn, normalized))
+      ? inScope(state, () => transact.call(db, fn, normalized))
       : db.transactWithReceipt(fn, normalized).value;
   };
   db.executeWireBatch = payload => {
-    const result = executeWireBatch.call(db, payload);
+    const result = inScope(state, () => executeWireBatch.call(db, payload));
     if (result.commitSeq !== null) state.watches.notifyMutation();
     return result;
   };
@@ -495,8 +494,9 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
   const settleBarriers = (entry: ClosureWatchEntry, readError?: EarsError): 0 | 1 => {
     let delay: 0 | 1 = 1;
     for (const waiter of entry.waiters) {
-      if (entry.stopped || entry.lastCommit >= waiter.target) waiter.resolve();
+      if (entry.lastCommit >= waiter.target) waiter.resolve();
       else if (readError !== undefined) waiter.reject(readError);
+      else if (entry.stopped) waiter.resolve();
       else {
         if (waiter.soon) delay = 0;
         continue;
@@ -512,7 +512,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
    * safely, e.g. while inside a write transaction).
    */
   const checkTrackedCleanHead = (entry: ClosureWatchEntry): number | null => {
-    if (!entry.hasTracked || isInWriteTxn()) return null;
+    if (!entry.hasTracked || db.readOnly || isInWriteTxn()) return null;
     try {
       // Capture `headBefore` BEFORE checking ranges so a concurrent cross-process commit landing
       // after `trackedWatchChanged` can never be marked as already observed.
@@ -525,10 +525,18 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
 
   const notifyClosureWatches = (): void => {
     if (closureWatchesClosed || closureWatches.size === 0) return;
+    // A read-only refresh can replay the journal. Sample once per wake,
+    // regardless of subscriber count, and skip unchanged snapshots.
+    let readOnlyHead: number | undefined;
+    if (db.readOnly) {
+      try { readOnlyHead = db.lastCommit(); } catch { /* Retry through the watch read. */ }
+    }
     for (const entry of closureWatches) {
       if (entry.stopped) continue;
       if (entry.hasTracked && !entry.dirty && !entry.running) {
-        const cleanHead = checkTrackedCleanHead(entry);
+        const cleanHead = db.readOnly
+          ? (readOnlyHead === entry.lastCommit ? entry.lastCommit : null)
+          : checkTrackedCleanHead(entry);
         if (cleanHead !== null) {
           entry.lastCommit = cleanHead;
           settleBarriers(entry);
@@ -542,7 +550,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     }
   };
 
-  const stopAllClosureWatches = (permanent: boolean): void => {
+  const stopAllClosureWatches = (permanent = false, failure?: EarsError): void => {
     if (permanent) {
       closureWatchesClosed = true;
     }
@@ -555,7 +563,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       } catch {
         // Best-effort if database was already closed.
       }
-      settleBarriers(entry);
+      settleBarriers(entry, failure);
     }
     closureWatches.clear();
   };
@@ -586,7 +594,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         }
       },
       flushSync: () => {
-        if (shared.readDepth > 0) return 0;
+        if (shared.scopeDepth > 0) return 0;
         let ran = 0;
         for (const entry of [...closureWatches]) {
           if (!entry.stopped && entry.dirty && !entry.running) {
@@ -597,7 +605,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         }
         return ran;
       },
-      stopAll: (permanent = false) => stopAllClosureWatches(permanent),
+      stopAll: stopAllClosureWatches,
       ownsOuterUnit: () => shared.owner === pump,
     },
     options.warn,
@@ -1175,9 +1183,9 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
 
   const runReadScope = <T, R>(fn: () => T, invoke: (callback: () => T) => R, label: 'read' | 'transact'): R => {
     const finish = observer?.start({ kind: 'read', ops: 1, watch: false, inUnit: isInWriteTxn() });
-    const result = invokeScope(fn, callback => cursors.hasActiveUnit
+    const result = invokeScope(fn, callback => inScope(shared, () => cursors.hasActiveUnit
       ? runTransaction(() => invoke(callback))
-      : invoke(callback), label, finish);
+      : invoke(callback)), label, finish);
     finish?.({ outcome: 'ok', requestBytes: 0, responseBytes: 0 });
     return result;
   };
@@ -1198,7 +1206,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       : undefined;
     let receipt: TransactReceipt<T> | undefined;
     try {
-      receipt = invokeScope(fn, callback => {
+      receipt = invokeScope(fn, callback => inScope(shared, () => {
         if (isOuter) shared.owner = pump;
         txnDepth++;
         try {
@@ -1209,7 +1217,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
           // this one unwinds. Its receipt belongs to that independent unit.
           if (isOuter) shared.owner = undefined;
         }
-      }, 'transact', finish);
+      }), 'transact', finish);
     } finally {
       if (isOuter) {
         const didWrite = receipt?.seq != null;
@@ -1460,7 +1468,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         waiters: new Set(),
         run(): void {
           if (entry.stopped || closureWatchesClosed || entry.running) return;
-          if (shared.readDepth > 0 || isInWriteTxn()) {
+          if (shared.scopeDepth > 0 || isInWriteTxn()) {
             // A synchronous clock may fire while the caller still owns the
             // scope. Retry after unwind without recursively entering the clock.
             queueMicrotask(() => {
@@ -1500,9 +1508,9 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
             let receipt: { value: unknown; readSeq: number };
             for (let attempt = 0; ; attempt++) {
               try {
-                receipt = db.readTrackedWatch(entry.watchId, () => runSyncCallback(
+                receipt = inScope(shared, () => db.readTrackedWatch(entry.watchId, () => runSyncCallback(
                   read, undefined, 'watch(read, heard) read callback must be synchronous',
-                ));
+                )));
                 break;
               } catch (error) {
                 const mapped = toEarsError(error);
@@ -1568,7 +1576,10 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         },
       };
       closureWatches.add(entry);
-      pump.ensureWakeSubscribed();
+      // Native subscription is refused inside a read or transaction. Check
+      // for remaining watches after unwind, before the initial timed delivery.
+      if (shared.scopeDepth > 0) (shared.afterScope ??= []).push(() => pump.ensureWakeSubscribed());
+      else pump.ensureWakeSubscribed();
       scheduleClosureWatch(entry, 0);
       const stopClosureWatch = (): void => {
         if (entry.stopped) return;
@@ -1588,12 +1599,11 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         if (entry.stopped || closureWatchesClosed) {
           return Promise.resolve();
         }
-        // lastCommit() inside a read returns its pinned sequence. Capture
-        // the published head as soon as the outermost read has unwound.
-        if (shared.readDepth > 0) {
+        // Capture the published head after the outermost snapshot closes.
+        if (shared.scopeDepth > 0) {
           const soon = opts?.soon === true;
           return new Promise<void>((resolve, reject) => {
-            (shared.afterRead ??= []).push(() => {
+            (shared.afterScope ??= []).push(() => {
               try { resolve(caughtUp({ soon })); }
               catch (error) { reject(error); }
             });

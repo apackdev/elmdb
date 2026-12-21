@@ -354,6 +354,8 @@ impl Database {
     /// supplied [`ReadView`] shares the same snapshot without re-opening `hardwood::Snap`.
     /// Mutating, maintenance, and `close()` operations invoked while a `read_scoped` is active on
     /// this handle fail immediately with `ErrorCode::ReadOnly`.
+    /// Worker threads can reuse an active actor snapshot. Nesting reads that
+    /// require a second actor fails with `InvalidArgument` to avoid circular waits.
     pub fn read_scoped<R>(&self, f: impl FnOnce(&ReadView<'_, '_>) -> Result<R>) -> Result<R> {
         let eng = self.enter_op()?;
         let _read_scope = ReadScopeGuard::enter(self.id);

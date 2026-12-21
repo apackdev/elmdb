@@ -26,24 +26,10 @@ pub enum OrderDir {
 /// Source set feeding a query plan (Operator #1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceSpec {
-    Type {
-        type_id: TypeId,
-        include_trashed: bool,
-    },
-    Types {
-        type_ids: Vec<TypeId>,
-        include_trashed: bool,
-    },
-    AllEntities {
-        include_trashed: bool,
-    },
+    Type { type_id: TypeId, include_trashed: bool },
+    Types { type_ids: Vec<TypeId>, include_trashed: bool },
+    AllEntities { include_trashed: bool },
     LiteralKeys(Vec<EntityKey>),
-    /// An ordered external ID source. Keep the logical identity distinct
-    /// from the physical keys visible in this snapshot.
-    ResolvedIds {
-        keys: Vec<EntityKey>,
-        identity: [u8; 32],
-    },
 }
 
 /// Unified boolean predicate tree (Operator #2).
@@ -259,10 +245,13 @@ pub enum LogicalNode {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LogicalPlan {
     pub root: LogicalNode,
+    /// Identity of the logical input to the final slice, before external
+    /// names are resolved against a snapshot. Ignored during execution.
+    pub cursor_identity: Option<[u8; 32]>,
 }
 
 impl LogicalPlan {
     pub fn new(root: LogicalNode) -> Self {
-        Self { root }
+        Self { root, cursor_identity: None }
     }
 }

@@ -559,9 +559,7 @@ impl QueryEngine {
                         }
                     }
                 }
-                LogicalNode::Source(
-                    SourceSpec::AllEntities { .. } | SourceSpec::LiteralKeys(_) | SourceSpec::ResolvedIds { .. },
-                )
+                LogicalNode::Source(SourceSpec::AllEntities { .. } | SourceSpec::LiteralKeys(_))
                 | LogicalNode::Filter { .. }
                 | LogicalNode::Score { .. }
                 | LogicalNode::Traverse { .. }

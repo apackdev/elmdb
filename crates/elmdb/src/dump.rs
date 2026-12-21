@@ -7,10 +7,13 @@
 //! - Both `dump()` and `load()` write to a staging path beside target and atomically rename into place,
 //!   leaving zero partial files or half-loaded DB directories on error.
 
-use std::collections::{BTreeMap, HashMap};
+use elmdb_storage::{KvCursor, KvRead, StorageError};
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::io::{BufWriter, Write};
+use std::path::Path;
+mod stream;
+use stream::{Spool, dump_io};
 
 use elmdb_engine::{CompiledSchema, EntityKey, RawSchema};
 use elmdb_hardwood::{CursorAdvanceSpec, CursorPassTarget, CursorPositionTarget};
@@ -25,8 +28,6 @@ use crate::protocol::{DumpReport, FieldDefinition, Schema, compiled_to_protocol_
 use crate::protocol::{FieldSpec, ProtocolCardinality};
 
 const DUMP_FORMAT_VERSION: u32 = 3;
-
-static NEXT_DUMP_NONCE: AtomicU64 = AtomicU64::new(1);
 
 /// Lossless tagged JSON representation of every `CanonicalValue` variant.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,27 +54,30 @@ enum DumpValue {
 }
 
 impl DumpValue {
-    fn from_canonical(v: &CanonicalValue, key_to_ext: &HashMap<EntityKey, String>) -> Self {
-        match v {
+    fn from_canonical(v: &CanonicalValue, resolve: &impl Fn(EntityKey) -> Result<Option<String>>) -> Result<Self> {
+        Ok(match v {
             CanonicalValue::Null => Self::Null,
             CanonicalValue::Bool(b) => Self::Bool(*b),
             CanonicalValue::Int(i) => Self::Int(i.to_string()),
             CanonicalValue::Float(f) => Self::Float(*f),
             CanonicalValue::Timestamp { ms, ns } => Self::Timestamp { ms: *ms, ns: *ns },
-            CanonicalValue::EntityRef(raw) => match key_to_ext.get(&EntityKey(*raw)) {
-                Some(ext) => Self::EntityRef(ext.clone()),
+            CanonicalValue::EntityRef(raw) => match resolve(EntityKey(*raw))? {
+                Some(ext) => Self::EntityRef(ext),
                 None => Self::DanglingRef(format!("__deleted:{raw}")),
             },
             CanonicalValue::DanglingRef(s) => Self::DanglingRef(s.clone()),
             CanonicalValue::String(s) => Self::String(s.clone()),
             CanonicalValue::Bytes(b) => Self::Bytes(encode_hex(b)),
             CanonicalValue::Array(items) => {
-                Self::Array(items.iter().map(|i| Self::from_canonical(i, key_to_ext)).collect())
+                Self::Array(items.iter().map(|i| Self::from_canonical(i, resolve)).collect::<Result<_>>()?)
             }
             CanonicalValue::Object(entries) => Self::Object(
-                entries.iter().map(|(k, val)| (k.clone(), Self::from_canonical(val, key_to_ext))).collect(),
+                entries
+                    .iter()
+                    .map(|(k, val)| Ok((k.clone(), Self::from_canonical(val, resolve)?)))
+                    .collect::<Result<_>>()?,
             ),
-        }
+        })
     }
 
     fn to_canonical(&self) -> Result<CanonicalValue> {
@@ -161,7 +165,7 @@ struct DumpCursor {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct DumpPayload {
+struct DumpPayload<E = Vec<DumpEntity>, R = Vec<DumpRelation>, V = Vec<DumpEmbedding>> {
     format_version: u32,
     schema: Schema,
     /// Full schema including archived types (used during load before re-archiving them).
@@ -177,41 +181,13 @@ struct DumpPayload {
     next_rel_key: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     auto_id_hwms: BTreeMap<String, u64>,
-    entities: Vec<DumpEntity>,
-    relations: Vec<DumpRelation>,
-    embeddings: Vec<DumpEmbedding>,
+    entities: E,
+    relations: R,
+    embeddings: V,
     #[serde(default)]
     counters: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     cursors: Vec<DumpCursor>,
-}
-
-struct FileCleanupGuard(Option<PathBuf>);
-impl FileCleanupGuard {
-    fn disarm(&mut self) {
-        self.0 = None;
-    }
-}
-impl Drop for FileCleanupGuard {
-    fn drop(&mut self) {
-        if let Some(p) = self.0.take() {
-            let _ = fs::remove_file(p);
-        }
-    }
-}
-
-struct DirCleanupGuard(Option<PathBuf>);
-impl DirCleanupGuard {
-    fn disarm(&mut self) {
-        self.0 = None;
-    }
-}
-impl Drop for DirCleanupGuard {
-    fn drop(&mut self) {
-        if let Some(p) = self.0.take() {
-            let _ = fs::remove_dir_all(p);
-        }
-    }
 }
 
 /// Atomically dumps `db`'s schema and primary state (entities, relations, embeddings) to a new file `target`.
@@ -224,18 +200,41 @@ pub fn dump(db: &Database, target: impl AsRef<Path>) -> Result<DumpReport> {
             format!("dump target '{}' already exists", target.display()),
         ));
     }
-    let snap = db.snapshot_for_dump()?;
-    let active_schema = compiled_to_protocol_schema(&snap.schema, false);
-    let full_schema = compiled_to_protocol_schema(&snap.schema, true);
+    let parent = crate::fs_publish::parent_dir(target);
+    let (file, report) = db.with_dump_snapshot(|ro, schema, dbs| {
+        fs::create_dir_all(parent).map_err(dump_io)?;
+        let mut file = tempfile::Builder::new().prefix(".elmdb-dump-tmp-").tempfile_in(parent).map_err(dump_io)?;
+        let mut writer = BufWriter::new(file.as_file_mut());
+        let report = write_snapshot(ro, schema, dbs, &mut writer)?;
+        writer.flush().map_err(dump_io)?;
+        drop(writer);
+        Ok((file, report))
+    })?;
+    file.as_file().sync_all().map_err(dump_io)?;
+    crate::fs_publish::atomic_publish_file_no_overwrite(file.into_temp_path(), target)?;
+    Ok(report)
+}
+
+fn write_snapshot(
+    ro: &elmdb_hardwood::HardwoodDirectReadTxn<'_>,
+    schema: &CompiledSchema,
+    dbs: &elmdb_engine::SystemDbs,
+    writer: impl Write,
+) -> Result<DumpReport> {
+    use elmdb_engine::row::{PackedEdge, decode_row_header_ref};
+    use elmdb_engine::{IndexKind, RelKey};
+    use stream::Records;
+    let active_schema = compiled_to_protocol_schema(schema, false);
+    let full_schema = compiled_to_protocol_schema(schema, true);
     let mut retired_archived_fields: BTreeMap<String, BTreeMap<String, FieldDefinition>> = BTreeMap::new();
     let mut archived_type_fields: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for td in &snap.schema.types {
+    for td in &schema.types {
         for fd in td.fields() {
             if fd.archived && fd.name.starts_with("__archived_") {
                 retired_archived_fields.entry(td.name.clone()).or_default().insert(
                     fd.name.clone(),
                     FieldDefinition {
-                        kind: field_kind_to_spec(&snap.schema, &fd.kind, true),
+                        kind: field_kind_to_spec(schema, &fd.kind, true),
                         optional: fd.optional,
                         nullable: fd.nullable,
                     },
@@ -245,52 +244,94 @@ pub fn dump(db: &Database, target: impl AsRef<Path>) -> Result<DumpReport> {
             }
         }
     }
-    let archived_types: Vec<String> = snap.schema.types.iter().filter(|t| t.archived).map(|t| t.name.clone()).collect();
+    let archived_types: Vec<String> = schema.types.iter().filter(|t| t.archived).map(|t| t.name.clone()).collect();
 
-    let key_to_ext: HashMap<EntityKey, String> = snap.rows.iter().map(|(r, _)| (r.key, r.id.clone())).collect();
-
-    let entities: Vec<DumpEntity> = snap
-        .rows
-        .iter()
-        .map(|(r, extra)| DumpEntity {
-            key: r.key.0,
-            id: r.id.clone(),
-            type_name: r.type_name.clone(),
-            trashed: r.trashed,
-            created_at_ms: Some(r.created_at_ms),
-            updated_at_ms: Some(r.updated_at_ms),
-            trashed_at_ms: Some(r.trashed_at_ms),
-            fields: r.fields.iter().map(|(k, v)| (k.clone(), DumpValue::from_canonical(v, &key_to_ext))).collect(),
-            extra: extra.iter().map(|(k, v)| (k.clone(), DumpValue::from_canonical(v, &key_to_ext))).collect(),
-        })
-        .collect();
-
-    let relations: Vec<DumpRelation> = snap
-        .edges
-        .iter()
-        .map(|e| DumpRelation {
-            key: e.key.0,
-            rel_kind: e.kind_name.clone(),
-            source_id: key_to_ext.get(&e.src).cloned().unwrap_or_default(),
-            target_id: key_to_ext.get(&e.dst).cloned().unwrap_or_default(),
-            weight: e.weight,
-            created_at_ms: Some(e.created_at_ms),
-            info: e.info.as_ref().map(|v| DumpValue::from_canonical(v, &key_to_ext)),
-        })
-        .collect();
-
-    let embeddings: Vec<DumpEmbedding> =
-        snap.embeddings.into_iter().map(|(index, id, vectors)| DumpEmbedding { index, id, vectors }).collect();
-
-    let report = DumpReport {
-        entities: entities.len() as u64,
-        relations: relations.len() as u64,
-        embeddings: embeddings.len() as u64,
+    let resolve = |key: EntityKey| -> Result<Option<String>> {
+        ro.get_with(dbs.entities, &key.to_ne_bytes(), |raw| Ok(decode_row_header_ref(raw)?.0.ext_id.to_owned()))
     };
-
-    let cursors: Vec<DumpCursor> =
-        snap.cursors.into_iter().map(|(name, version, caught_up)| DumpCursor { name, version, caught_up }).collect();
-
+    let convert = |fields: BTreeMap<String, CanonicalValue>| -> Result<BTreeMap<String, DumpValue>> {
+        fields.into_iter().map(|(name, v)| Ok((name, DumpValue::from_canonical(&v, &resolve)?))).collect()
+    };
+    let entities = Records::new(|emit: &mut dyn FnMut(DumpEntity) -> Result<()>| {
+        let mut cur = ro.cursor(dbs.entities)?;
+        let mut item = cur.first()?;
+        while let Some((key, _)) = item {
+            let key = EntityKey(u64::from_ne_bytes(
+                key.as_ref().try_into().map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid entity key"))?,
+            ));
+            let (r, extra) = elmdb_engine::read_raw_dump_row(ro, schema, dbs, key)?
+                .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "missing dump row"))?;
+            emit(DumpEntity {
+                key: key.0,
+                id: r.id,
+                type_name: r.type_name,
+                trashed: r.trashed,
+                created_at_ms: Some(r.created_at_ms),
+                updated_at_ms: Some(r.updated_at_ms),
+                trashed_at_ms: Some(r.trashed_at_ms),
+                fields: convert(r.fields)?,
+                extra: convert(extra)?,
+            })?;
+            item = cur.next()?;
+        }
+        Ok(())
+    });
+    let relations = Records::new(|emit: &mut dyn FnMut(DumpRelation) -> Result<()>| {
+        let mut cur = ro.cursor(dbs.relations)?;
+        let mut item = cur.first()?;
+        while let Some((key, raw)) = item {
+            let key = RelKey(u64::from_ne_bytes(
+                key.as_ref().try_into().map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid relation key"))?,
+            ));
+            let e = PackedEdge::decode(key, &raw)?;
+            let def = schema
+                .relation_by_id(e.kind)
+                .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "missing relation kind"))?;
+            let endpoint =
+                |k| resolve(k)?.ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "missing relation endpoint"));
+            emit(DumpRelation {
+                key: key.0,
+                rel_kind: def.name.clone(),
+                source_id: endpoint(e.src)?,
+                target_id: endpoint(e.dst)?,
+                weight: e.weight,
+                created_at_ms: Some(e.created_at_ms),
+                info: e.info.as_ref().map(|v| DumpValue::from_canonical(v, &resolve)).transpose()?,
+            })?;
+            item = cur.next()?;
+        }
+        Ok(())
+    });
+    let embeddings = Records::new(|emit: &mut dyn FnMut(DumpEmbedding) -> Result<()>| {
+        for def in &schema.indexes {
+            let IndexKind::Vector { dims, .. } = &def.kind else { continue };
+            let mut cur = ro.cursor(dbs.entities)?;
+            let mut item = cur.first()?;
+            while let Some((key, raw)) = item {
+                let (hdr, _) = decode_row_header_ref(&raw)?;
+                if hdr.type_id == def.type_id {
+                    let key = EntityKey(u64::from_ne_bytes(
+                        key.as_ref()
+                            .try_into()
+                            .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid entity key"))?,
+                    ));
+                    let vectors = elmdb_vec::read_entity_embeddings(ro, dbs, def.id, key, *dims as usize)?;
+                    if !vectors.is_empty() {
+                        emit(DumpEmbedding { index: def.name.clone(), id: hdr.ext_id.to_owned(), vectors })?;
+                    }
+                }
+                item = cur.next()?;
+            }
+        }
+        Ok(())
+    });
+    let (next_entity_key, next_rel_key) = elmdb_engine::read_sequence_hwms_in_txn(ro, dbs)?;
+    let cursors = ro
+        .list_cursors_for_dump()
+        .map_err(StorageError::from)?
+        .into_iter()
+        .map(|c| DumpCursor { name: c.name, version: c.value.version, caught_up: c.caught_up })
+        .collect();
     let payload = DumpPayload {
         format_version: DUMP_FORMAT_VERSION,
         schema: active_schema,
@@ -298,33 +339,29 @@ pub fn dump(db: &Database, target: impl AsRef<Path>) -> Result<DumpReport> {
         retired_archived_fields,
         archived_type_fields,
         archived_types,
-        next_entity_key: snap.next_entity_key,
-        next_rel_key: snap.next_rel_key,
-        auto_id_hwms: snap.auto_id_hwms,
+        next_entity_key,
+        next_rel_key,
+        auto_id_hwms: elmdb_engine::read_auto_id_hwms_in_txn(ro, schema, dbs)?,
         entities,
         relations,
         embeddings,
-        counters: snap.counters,
+        counters: elmdb_engine::list_counters_in_txn(ro, dbs)?,
         cursors,
     };
-    let bytes = serde_json::to_vec_pretty(&payload)
-        .map_err(|e| ElmdbError::new(ErrorCode::Internal, format!("serialize dump: {e}")))?;
-
-    let parent = crate::fs_publish::parent_dir(target);
-    fs::create_dir_all(parent).map_err(|e| ElmdbError::new(ErrorCode::Io, e.to_string()))?;
-
-    let nonce = NEXT_DUMP_NONCE.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".elmdb-dump-tmp-{}-{nonce}.json", std::process::id()));
-    let mut cleanup = FileCleanupGuard(Some(tmp_path.clone()));
-    {
-        use std::io::Write;
-        let mut f = fs::File::create(&tmp_path).map_err(|e| ElmdbError::new(ErrorCode::Io, e.to_string()))?;
-        f.write_all(&bytes).map_err(|e| ElmdbError::new(ErrorCode::Io, e.to_string()))?;
-        f.sync_all().map_err(|e| ElmdbError::new(ErrorCode::Io, e.to_string()))?;
+    if let Err(err) = serde_json::to_writer(writer, &payload) {
+        return Err(payload
+            .entities
+            .error
+            .take()
+            .or_else(|| payload.relations.error.take())
+            .or_else(|| payload.embeddings.error.take())
+            .unwrap_or_else(|| dump_io(err)));
     }
-    crate::fs_publish::atomic_publish_file_no_overwrite(&tmp_path, target)?;
-    cleanup.disarm();
-    Ok(report)
+    Ok(DumpReport {
+        entities: payload.entities.count.get(),
+        relations: payload.relations.count.get(),
+        embeddings: payload.embeddings.count.get(),
+    })
 }
 
 // An entity field starts under four containers (payload, entities, entity,
@@ -334,33 +371,18 @@ pub fn dump(db: &Database, target: impl AsRef<Path>) -> Result<DumpReport> {
 const MAX_DUMP_DEPTH: usize = 4 + 3 * elmdb_wire::MAX_VALUE_DEPTH + 2;
 
 fn check_dump_depth(raw: &[u8]) -> Result<()> {
-    let mut depth = 0;
-    let mut bytes = raw.iter();
-    while let Some(byte) = bytes.next() {
-        match byte {
-            b'"' => {
-                while let Some(c) = bytes.next() {
-                    match c {
-                        b'\\' => {
-                            bytes.next();
-                        }
-                        b'"' => break,
-                        _ => {}
-                    }
-                }
-            }
-            b'{' | b'[' => {
-                depth += 1;
-                if depth > MAX_DUMP_DEPTH {
-                    return Err(ElmdbError::new(ErrorCode::InvalidArgument, "dump nesting exceeds the format limit"));
-                }
-            }
-            // Leave syntax errors to the JSON decoder.
-            b'}' | b']' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-    }
-    Ok(())
+    stream::Depth::default().check(raw).map_err(|e| ElmdbError::new(ErrorCode::InvalidArgument, e.to_string()))
+}
+
+type StagedDump = DumpPayload<Spool<DumpEntity>, Spool<DumpRelation>, Spool<DumpEmbedding>>;
+
+fn stage_dump(file: fs::File) -> Result<StagedDump> {
+    let checked = stream::CheckedReader(file, stream::Depth::default());
+    let mut decoder = serde_json::Deserializer::from_reader(std::io::BufReader::new(checked));
+    decoder.disable_recursion_limit();
+    StagedDump::deserialize(&mut decoder)
+        .and_then(|payload| decoder.end().map(|()| payload))
+        .map_err(stream::stage_error)
 }
 
 fn parse_dump(raw: &[u8]) -> Result<DumpPayload> {
@@ -396,8 +418,7 @@ pub fn load(dump_file: impl AsRef<Path>, target_dir: impl AsRef<Path>) -> Result
         }
     }
 
-    let raw = fs::read(dump_file).map_err(|e| ElmdbError::new(ErrorCode::Io, e.to_string()))?;
-    let payload = parse_dump(&raw)?;
+    let mut payload = stage_dump(fs::File::open(dump_file).map_err(dump_io)?)?;
     if payload.format_version != DUMP_FORMAT_VERSION {
         return Err(ElmdbError::new(
             ErrorCode::InvalidArgument,
@@ -424,9 +445,7 @@ pub fn load(dump_file: impl AsRef<Path>, target_dir: impl AsRef<Path>) -> Result
 
     let parent = crate::fs_publish::parent_dir(target_dir);
     fs::create_dir_all(parent).map_err(|e| ElmdbError::new(ErrorCode::Io, e.to_string()))?;
-    let nonce = NEXT_DUMP_NONCE.fetch_add(1, Ordering::Relaxed);
-    let staging = parent.join(format!(".elmdb-load-tmp-{}-{nonce}", std::process::id()));
-    let mut cleanup = DirCleanupGuard(Some(staging.clone()));
+    let staging = tempfile::Builder::new().prefix(".elmdb-load-tmp-").tempdir_in(parent).map_err(dump_io)?;
 
     // Assemble and compile the exact target `CompiledSchema` once up front — preserving both
     // active constraints from `payload.schema` and exact archived type/field/relation constraints
@@ -456,14 +475,13 @@ pub fn load(dump_file: impl AsRef<Path>, target_dir: impl AsRef<Path>) -> Result
         &retired_defs,
     )?;
 
-    let db = Database::open(&staging, OpenOptions::default())?;
+    let db = Database::open(staging.path(), OpenOptions::default())?;
     db.install_loaded_schema(compiled_schema, &schema_diff)?;
 
     // Pass 1: Restore all primary entities (including archived, trashed, and `__archived_*` fields)
     // with exact `EntityKey`s, `SEQ_ENTITY_KEY` HWM, live `EntityRef`s vs preserved `DanglingRef`s,
     // `extra`, timestamps, and strict required/non-null/onDelete validation!
-    let mut loaded_entities = Vec::with_capacity(payload.entities.len());
-    for e in &payload.entities {
+    let entity = |e: DumpEntity| -> Result<elmdb_engine::LoadedEntitySpec> {
         let mut fields = Vec::with_capacity(e.fields.len());
         for (k, v) in &e.fields {
             fields.push((k.clone(), v.to_canonical()?));
@@ -475,47 +493,46 @@ pub fn load(dump_file: impl AsRef<Path>, target_dir: impl AsRef<Path>) -> Result
         let created_at_ms = e.created_at_ms.unwrap_or(0);
         let updated_at_ms = e.updated_at_ms.unwrap_or(created_at_ms);
         let trashed_at_ms = e.trashed_at_ms.unwrap_or(0);
-        loaded_entities.push(elmdb_engine::LoadedEntitySpec {
+        Ok(elmdb_engine::LoadedEntitySpec {
             key: EntityKey(e.key),
-            id: e.id.clone(),
-            type_name: e.type_name.clone(),
+            id: e.id,
+            type_name: e.type_name,
             trashed: e.trashed,
             created_at_ms,
             updated_at_ms,
             trashed_at_ms,
             fields,
             extra,
-        });
-    }
-    db.restore_loaded_entities_strict(&loaded_entities, payload.next_entity_key)?;
+        })
+    };
+    db.restore_loaded_entities_strict(payload.next_entity_key, |apply| payload.entities.batches(entity, apply))?;
 
     // Pass 2: Restore all primary relations with exact `RelKey`s, `SEQ_REL_KEY` HWM, timestamps,
     // and full active + archived cardinality / acyclicity / weighted / endpoint validation.
-    let mut loaded_relations = Vec::with_capacity(payload.relations.len());
-    for rel in &payload.relations {
+    let relation = |rel: DumpRelation| -> Result<elmdb_engine::LoadedRelationSpec> {
         let info = match &rel.info {
             Some(v) => Some(v.to_canonical()?),
             None => None,
         };
-        loaded_relations.push(elmdb_engine::LoadedRelationSpec {
+        Ok(elmdb_engine::LoadedRelationSpec {
             key: elmdb_engine::RelKey(rel.key),
-            rel_kind: rel.rel_kind.clone(),
-            source_id: rel.source_id.clone(),
-            target_id: rel.target_id.clone(),
+            rel_kind: rel.rel_kind,
+            source_id: rel.source_id,
+            target_id: rel.target_id,
             weight: rel.weight,
             created_at_ms: rel.created_at_ms.unwrap_or(0),
             info,
-        });
-    }
-    db.restore_loaded_relations(&loaded_relations, payload.next_rel_key)?;
+        })
+    };
+    payload.relations.batches(relation, |rows| db.restore_loaded_relations(rows, payload.next_rel_key))?;
 
     // Pass 3: Restore primary embeddings (live entities enqueue `TAG_PENDING`; trashed entities
     // write `dbs.embeddings` directly), per-type `SEQ_AUTO_ID_PREFIX` HWMs, and named counters.
-    for chunk in payload.embeddings.chunks(500) {
+    payload.embeddings.batches(Ok, |chunk| {
         let batch: Vec<(&str, &str, &[Vec<f32>])> =
             chunk.iter().map(|emb| (emb.index.as_str(), emb.id.as_str(), emb.vectors.as_slice())).collect();
-        db.restore_loaded_embeddings_batch(&batch)?;
-    }
+        db.restore_loaded_embeddings_batch(&batch)
+    })?;
     db.restore_loaded_auto_id_hwms(&payload.auto_id_hwms)?;
     if !payload.counters.is_empty() {
         db.transact_scoped(TransactOptions::default(), || {
@@ -546,13 +563,13 @@ pub fn load(dump_file: impl AsRef<Path>, target_dir: impl AsRef<Path>) -> Result
     db.flush()?;
     db.close()?;
 
-    crate::fs_publish::atomic_publish_dir_new(&staging, target_dir)?;
-    cleanup.disarm();
+    crate::fs_publish::atomic_publish_dir_new(staging.path(), target_dir)?;
+    let _ = staging.keep();
 
     Ok(DumpReport {
-        entities: payload.entities.len() as u64,
-        relations: payload.relations.len() as u64,
-        embeddings: payload.embeddings.len() as u64,
+        entities: payload.entities.count,
+        relations: payload.relations.count,
+        embeddings: payload.embeddings.count,
     })
 }
 
@@ -661,6 +678,68 @@ mod stage1c2b_dump_tests {
         assert!(fuzz_parse_dump_payload(&data));
         data.push(b'0');
         assert!(!fuzz_parse_dump_payload(&data));
+    }
+
+    #[test]
+    fn staged_batches_resolve_cycles_and_never_publish_an_invalid_tail() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path().join("src"), Default::default()).unwrap();
+        db.set_schema(
+            &serde_json::from_value(json!({"types":{"Note":{"fields":{
+            "text":{"type":"string"}, "peer":{"type":"ref","to":["Note"],"optional":true}
+        }}}, "relations":{}}))
+            .unwrap(),
+        )
+        .unwrap();
+        let file = dir.path().join("dump.json");
+        dump(&db, &file).unwrap();
+        let mut payload: serde_json::Value = serde_json::from_reader(fs::File::open(&file).unwrap()).unwrap();
+        let mut rows = Vec::new();
+        for key in 1..=257 {
+            let mut row = json!({"key":key, "id":format!("n{key}"), "typeName":"Note", "trashed":false,
+                "fields":{"text":{"t":"string","v":"x".repeat(1024)}}});
+            if key == 1 || key == 257 {
+                row["fields"]["peer"] = json!({"t":"entityRef","v":format!("n{}",258-key)});
+            }
+            rows.push(row);
+        }
+        payload["nextEntityKey"] = json!(257);
+        payload["entities"] = json!(rows);
+        let dest = dir.path().join("dest");
+        fs::write(&file, serde_json::to_vec(&payload).unwrap()).unwrap();
+        // Prove these references really cross the boundary before doing
+        // any database work. A per-row restore would also round-trip.
+        let mut windows = Vec::new();
+        stage_dump(fs::File::open(&file).unwrap())
+            .unwrap()
+            .entities
+            .batches(
+                |row| Ok(row.key),
+                |keys| {
+                    windows.push((keys[0], keys.len()));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(windows, [(1, 256), (257, 1)]);
+        assert_eq!(load(&file, &dest).unwrap().entities, 257);
+        let restored = Database::open_existing(&dest, Default::default()).unwrap();
+        let second = dir.path().join("again.json");
+        dump(&restored, &second).unwrap();
+        let round_trip = parse_dump(&fs::read(second).unwrap()).unwrap();
+        for key in [1u64, 257] {
+            let peer = format!("n{}", 258 - key);
+            let row = restored.get_row(&format!("n{key}")).unwrap().unwrap();
+            assert_eq!(row.fields["peer"], CanonicalValue::String(peer.clone()));
+            let raw = round_trip.entities.iter().find(|r| r.key == key).unwrap();
+            assert!(matches!(&raw.fields["peer"], DumpValue::EntityRef(id) if id == &peer));
+        }
+        let broken = dir.path().join("broken");
+        payload["entities"][256]["fields"].as_object_mut().unwrap().remove("text");
+        fs::write(&file, serde_json::to_vec(&payload).unwrap()).unwrap();
+        assert_eq!(load(&file, &broken).unwrap_err().code, ErrorCode::ValidationFailed);
+        assert!(!broken.exists());
     }
 
     #[test]
@@ -912,7 +991,7 @@ mod stage1c2b_dump_tests {
     }
 
     #[test]
-    fn hex_cleanup_guards_and_archived_field_partitions() {
+    fn hex_and_archived_field_partitions() {
         // 1. `encode_hex`, `decode_hex`, and `hex_nibble` across 0..=9, a..=f, A..=F, and invalid boundaries:
         let sample = [0x00, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xa0, 0x5f, 0xff];
         let hex_lower = encode_hex(&sample);
@@ -933,34 +1012,7 @@ mod stage1c2b_dump_tests {
             );
         }
 
-        // 2. `FileCleanupGuard` & `DirCleanupGuard` armed drop vs `disarm()`:
         let dir = tempfile::tempdir().unwrap();
-        let f_armed = dir.path().join("armed.tmp");
-        fs::write(&f_armed, b"x").unwrap();
-        drop(FileCleanupGuard(Some(f_armed.clone())));
-        assert!(!f_armed.exists(), "armed FileCleanupGuard must unlink file on drop");
-
-        let f_disarmed = dir.path().join("disarmed.tmp");
-        fs::write(&f_disarmed, b"x").unwrap();
-        {
-            let mut g = FileCleanupGuard(Some(f_disarmed.clone()));
-            g.disarm();
-        }
-        assert!(f_disarmed.exists(), "disarmed FileCleanupGuard must preserve file");
-
-        let d_armed = dir.path().join("dir_armed");
-        fs::create_dir_all(d_armed.join("sub")).unwrap();
-        drop(DirCleanupGuard(Some(d_armed.clone())));
-        assert!(!d_armed.exists(), "armed DirCleanupGuard must remove directory on drop");
-
-        let d_disarmed = dir.path().join("dir_disarmed");
-        fs::create_dir_all(d_disarmed.join("sub")).unwrap();
-        {
-            let mut g = DirCleanupGuard(Some(d_disarmed.clone()));
-            g.disarm();
-        }
-        assert!(d_disarmed.exists(), "disarmed DirCleanupGuard must preserve directory");
-
         // 3. `retiredArchivedFields` (`fd.archived && fd.name.starts_with("__archived_")`) vs
         //    `archivedTypeFields` (`td.archived && fd.archived`):
         let db_dir = dir.path().join("db");

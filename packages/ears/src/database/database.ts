@@ -64,8 +64,6 @@ function createNativeCrossProcessWake(database: EarsDatabase): CrossProcessWakeS
   return {
     subscribe(onWake: () => void): () => void {
       let active = true;
-      // Let transient registration errors (e.g. inside `engine.read()`) propagate to
-      // `WatchPump.#ensureWakeSubscribed` so subscription retries once outside the read scope.
       const subId = database.registerFoundElsewhere(() => {
         if (active) onWake();
       });
@@ -248,20 +246,16 @@ export function createTemporaryDatabases(): TemporaryDatabases {
   const remove = (dir: string): void => {
     const database = open.get(dir);
     if (!database) return;
-    open.delete(dir);
-    if (open.size === 0) detach();
-    let failure: unknown;
+    // A scope can refuse close while the database is still usable. Retain
+    // both the entry and exit cleanup until close and removal have succeeded.
     try {
       database.close();
-    } catch (error) {
-      failure = error;
-    }
-    try {
       fs.rmSync(dir, { recursive: true, force: true });
     } catch (error) {
-      if (failure === undefined) failure = error;
+      throw toEarsError(error);
     }
-    if (failure !== undefined) throw toEarsError(failure);
+    open.delete(dir);
+    if (open.size === 0) detach();
   };
 
   const atExit = (): void => {
@@ -284,7 +278,6 @@ export function createTemporaryDatabases(): TemporaryDatabases {
         errors.push(error);
       }
     }
-    detach();
     if (errors.length === 1) throw errors[0];
     if (errors.length > 1) throw new AggregateError(errors, 'Failed to dispose multiple temporary databases');
   };

@@ -44,6 +44,9 @@ fn batch_b_close_within_timeout_reports_error_for_writable_readonly_and_concurre
         while !db.lifecycle.closed.load(Ordering::SeqCst) {
             std::thread::yield_now();
         }
+        // A timed-out waiter must leave the elected closer's sync queue alive.
+        assert_eq!(db.close_within(Some(Duration::ZERO)).unwrap_err().code, ErrorCode::DurabilityFailed);
+        db.close_at_exit(Duration::ZERO).unwrap();
         let db_waiter = Arc::clone(&db);
         let waiter = std::thread::spawn(move || db_waiter.close_within(Some(Duration::from_secs(5))));
         std::thread::sleep(Duration::from_millis(25));
@@ -134,25 +137,29 @@ fn batch_b_fs_publish_guards_self_descendant_and_atomic_file_no_overwrite() {
     crate::fs_publish::ensure_not_self_or_descendant(&src, &dir.path().join("nonexistent_sibling")).unwrap();
 
     // `atomic_publish_file_no_overwrite` publishes into new path and refuses to overwrite existing file.
+    let staged = |path: &Path| tempfile::TempPath::try_from_path(path).unwrap();
     let tmp1 = dir.path().join(".tmp1");
     let target = dir.path().join("out.json");
     fs::write(&tmp1, b"first").unwrap();
-    crate::fs_publish::atomic_publish_file_no_overwrite(&tmp1, &target).unwrap();
+    crate::fs_publish::atomic_publish_file_no_overwrite(staged(&tmp1), &target).unwrap();
     assert!(!tmp1.exists());
     assert_eq!(fs::read(&target).unwrap(), b"first");
 
     let tmp2 = dir.path().join(".tmp2");
     fs::write(&tmp2, b"second").unwrap();
-    let err = crate::fs_publish::atomic_publish_file_no_overwrite(&tmp2, &target).unwrap_err();
+    let err = crate::fs_publish::atomic_publish_file_no_overwrite(staged(&tmp2), &target).unwrap_err();
     assert_eq!(err.code, ErrorCode::AlreadyExists);
     assert_eq!(fs::read(&target).unwrap(), b"first", "existing target file must remain intact");
-    let _ = fs::remove_file(&tmp2);
+    assert!(!tmp2.exists(), "publication failure must release staging");
 
     // Non-AlreadyExists errors map to Io (missing source file / missing target parent / regular file on Windows).
     assert_eq!(
-        crate::fs_publish::atomic_publish_file_no_overwrite(&dir.path().join("no_such_tmp"), &dir.path().join("x"))
-            .unwrap_err()
-            .code,
+        crate::fs_publish::atomic_publish_file_no_overwrite(
+            staged(&dir.path().join("no_such_tmp")),
+            &dir.path().join("x")
+        )
+        .unwrap_err()
+        .code,
         ErrorCode::Io
     );
     let stage_io = dir.path().join("stage_io");
@@ -182,33 +189,29 @@ fn batch_b_fs_publish_guards_self_descendant_and_atomic_file_no_overwrite() {
         ErrorCode::AlreadyExists
     );
 
-    // `atomic_publish_dir_replace` publishes into non-existent target, existing empty target,
-    // rejects non-backup non-empty target, and rejects symlink target.
+    // A replacement accepts new or empty targets, and rejects unrelated data.
+    let replace = |target: &Path| -> Result<()> {
+        let run = crate::fs_publish::BackupRunLock::acquire(target)?;
+        fs::create_dir(run.staging()).unwrap();
+        fs::write(run.staging().join("ok.txt"), b"ok").unwrap();
+        run.publish(BackupInto::Backups)
+    };
     let fresh_target = dir.path().join("fresh_replace_target");
-    crate::fs_publish::atomic_publish_dir_replace(&stage_ne, &fresh_target, BACKUP_MARKER, 1).unwrap();
+    replace(&fresh_target).unwrap();
     assert!(fresh_target.exists());
 
     let empty_replace_target = dir.path().join("empty_replace_target");
     fs::create_dir_all(&empty_replace_target).unwrap();
-    let stage_empty = dir.path().join("stage_empty");
-    fs::create_dir_all(&stage_empty).unwrap();
-    fs::write(stage_empty.join("ok.txt"), b"ok").unwrap();
-    crate::fs_publish::atomic_publish_dir_replace(&stage_empty, &empty_replace_target, BACKUP_MARKER, 2).unwrap();
+    replace(&empty_replace_target).unwrap();
     assert_eq!(fs::read(empty_replace_target.join("ok.txt")).unwrap(), b"ok");
 
-    assert_eq!(
-        crate::fs_publish::atomic_publish_dir_replace(&stage_io, &non_empty, BACKUP_MARKER, 3).unwrap_err().code,
-        ErrorCode::AlreadyExists
-    );
+    assert_eq!(replace(&non_empty).unwrap_err().code, ErrorCode::AlreadyExists);
 
     #[cfg(unix)]
     {
         let link_target = dir.path().join("symlink_backup");
         std::os::unix::fs::symlink(&fresh_target, &link_target).unwrap();
-        assert_eq!(
-            crate::fs_publish::atomic_publish_dir_replace(&stage_io, &link_target, BACKUP_MARKER, 4).unwrap_err().code,
-            ErrorCode::InvalidArgument
-        );
+        assert_eq!(replace(&link_target).unwrap_err().code, ErrorCode::InvalidArgument);
         // Item 1.6 + P2-1: `atomic_publish_dir_new` & `atomic_publish_dir_replace` ALSO reject symlink
         // targets WITH OR WITHOUT trailing path separators without removing or following the symlink!
         let link_with_slash = PathBuf::from(format!("{}/", link_target.display()));
@@ -220,12 +223,7 @@ fn batch_b_fs_publish_guards_self_descendant_and_atomic_file_no_overwrite() {
             crate::fs_publish::atomic_publish_dir_new(&stage_io, &link_with_slash).unwrap_err().code,
             ErrorCode::InvalidArgument
         );
-        assert_eq!(
-            crate::fs_publish::atomic_publish_dir_replace(&stage_io, &link_with_slash, BACKUP_MARKER, 5)
-                .unwrap_err()
-                .code,
-            ErrorCode::InvalidArgument
-        );
+        assert_eq!(replace(&link_with_slash).unwrap_err().code, ErrorCode::InvalidArgument);
         assert_eq!(
             crate::fs_publish::atomic_publish_dir_new(&stage_io, &dir.path().join(".")).unwrap_err().code,
             ErrorCode::InvalidArgument
@@ -284,7 +282,7 @@ fn batch_b_fs_publish_guards_self_descendant_and_atomic_file_no_overwrite() {
     assert_eq!(crate::fs_publish::parent_dir(Path::new("dump.json")), Path::new("."));
     assert_eq!(crate::fs_publish::parent_dir(&target), dir.path());
 
-    // Phase 0B: `ensure_paths_disjoint` & `publish_file_create_new_fallback` + `dump`/`load`/`backup` guards.
+    // Phase 0B: `ensure_paths_disjoint` + `dump`/`load`/`backup` guards.
     let dump_file = dir.path().join("export.json");
     fs::write(&dump_file, b"{}").unwrap();
     assert_eq!(
@@ -297,54 +295,18 @@ fn batch_b_fs_publish_guards_self_descendant_and_atomic_file_no_overwrite() {
     );
     crate::fs_publish::ensure_paths_disjoint(&dump_file, &dir.path().join("other_dir")).unwrap();
 
-    let fb_tmp = dir.path().join("fb.tmp");
-    let fb_dst = dir.path().join("fb.dst");
-    fs::write(&fb_tmp, b"fallback-payload").unwrap();
-    crate::fs_publish::publish_file_create_new_fallback(&fb_tmp, &fb_dst).unwrap();
-    assert_eq!(fs::read(&fb_dst).unwrap(), b"fallback-payload");
-    assert!(!fb_tmp.exists());
-    let fb_tmp2 = dir.path().join("fb2.tmp");
-    fs::write(&fb_tmp2, b"second").unwrap();
+    // Publication failure before the move must leave no partially copied file.
+    let staged_file = dir.path().join("staged.tmp");
+    fs::write(&staged_file, b"payload").unwrap();
+    let absent = dir.path().join("absent/out.json");
     assert_eq!(
-        crate::fs_publish::publish_file_create_new_fallback(&fb_tmp2, &fb_dst).unwrap_err().code,
-        ErrorCode::AlreadyExists
-    );
-    assert_eq!(fs::read(&fb_dst).unwrap(), b"fallback-payload");
-    // Missing source cleans up the newly created empty `target`!
-    let fb_clean = dir.path().join("fb_clean.dst");
-    assert_eq!(
-        crate::fs_publish::publish_file_create_new_fallback(&dir.path().join("missing.tmp"), &fb_clean)
-            .unwrap_err()
-            .code,
+        crate::fs_publish::atomic_publish_file_no_overwrite(staged(&staged_file), &absent).unwrap_err().code,
         ErrorCode::Io
     );
-    assert!(!fb_clean.exists(), "fallback must remove partial destination on copy failure");
+    assert!(!absent.exists());
+    assert!(!staged_file.exists());
 
-    // `atomic_publish_file_no_overwrite_with`: CrossesDevices falls back & succeeds (kills `false`),
-    // while non-fallback I/O errors fail without falling back (kills `true`).
-    let exdev_tmp = dir.path().join("exdev.tmp");
-    let exdev_dst = dir.path().join("exdev.dst");
-    fs::write(&exdev_tmp, b"exdev-ok").unwrap();
-    crate::fs_publish::atomic_publish_file_no_overwrite_with(&exdev_tmp, &exdev_dst, |_, _| {
-        Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices))
-    })
-    .unwrap();
-    assert_eq!(fs::read(&exdev_dst).unwrap(), b"exdev-ok");
-
-    let no_fb_tmp = dir.path().join("nofb.tmp");
-    let no_fb_dst = dir.path().join("nofb.dst");
-    fs::write(&no_fb_tmp, b"must-not-publish").unwrap();
-    assert_eq!(
-        crate::fs_publish::atomic_publish_file_no_overwrite_with(&no_fb_tmp, &no_fb_dst, |_, _| {
-            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
-        })
-        .unwrap_err()
-        .code,
-        ErrorCode::Io
-    );
-    assert!(!no_fb_dst.exists(), "non-EXDEV hard_link error must not silently fall back");
-
-    // Replacing an existing backup MUST clean up `.elmdb-backup-old-*` (kills `OldAsideCleanup::drop -> ()`).
+    // Successful replacement retires the previous generation and its private run directory.
     let live_dir = dir.path().join("live_db_0b");
     let live_db = Database::open(&live_dir, OpenOptions::default()).unwrap();
     let bak_dir = dir.path().join("bak_replace_0b");
@@ -353,8 +315,8 @@ fn batch_b_fs_publish_guards_self_descendant_and_atomic_file_no_overwrite() {
     let stray_old = fs::read_dir(dir.path())
         .unwrap()
         .filter_map(|e| e.ok())
-        .any(|e| e.file_name().to_string_lossy().starts_with(".elmdb-backup-old-"));
-    assert!(!stray_old, "atomic_publish_dir_replace must clean up .elmdb-backup-old-*");
+        .any(|e| e.file_name().to_string_lossy().starts_with(".elmdb-backup-run-"));
+    assert!(!stray_old, "replacement must remove its run directory");
 
     // `dump` refuses self/descendant target; `load` refuses overlapping or non-dir target; `backup_into` refuses regular file without leaking staging dir.
     assert_eq!(crate::dump::dump(&live_db, live_dir.join("inside.json")).unwrap_err().code, ErrorCode::InvalidArgument);
@@ -368,8 +330,8 @@ fn batch_b_fs_publish_guards_self_descendant_and_atomic_file_no_overwrite() {
     let stray_tmp = fs::read_dir(dir.path())
         .unwrap()
         .filter_map(|e| e.ok())
-        .any(|e| e.file_name().to_string_lossy().starts_with(".elmdb-backup-tmp-"));
-    assert!(!stray_tmp, "backup_into must validate target before creating .elmdb-backup-tmp-*");
+        .any(|e| e.file_name().to_string_lossy().starts_with(".elmdb-backup-run-"));
+    assert!(!stray_tmp, "backup must validate the target before creating a run");
     live_db.close().unwrap();
 }
 
@@ -447,6 +409,10 @@ fn pr268_batch1_transact_map_full_grows_for_retry_and_cross_db_nested_locks_and_
 
     let read_body = db1
         .transact_scoped(TransactOptions::default(), || {
+            // Standalone feed reads have to wait on the actor even for its
+            // owner. Direct row reads can safely use the owner reader.
+            let err = db2.changed_since(&["doc"], &ChangedPosition::at(Seq::NONE), 1).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidArgument);
             let fetched = db2.get_row("other")?.expect("db2 row visible inside db1.transact_scoped()");
             let text = match fetched.fields.get("body") {
                 Some(CanonicalValue::String(s)) => s.clone(),
@@ -651,7 +617,7 @@ fn open_read_only_propagates_flag_to_lmdb_store_and_get_field_works_in_and_out_o
 }
 
 #[test]
-fn read_only_open_propagates_to_lmdb_store_and_backup_cleans_stray_dirs() {
+fn read_only_open_propagates_and_backup_preserves_sibling_directories() {
     use elmdb_storage::KvStore;
     let dir = tempfile::tempdir().unwrap();
     let schema: Schema = serde_json::from_value(serde_json::json!({
@@ -677,8 +643,7 @@ fn read_only_open_propagates_to_lmdb_store_and_backup_cleans_stray_dirs() {
         db.close().unwrap();
     }
 
-    // 1. `read_only: true` MUST propagate into `LmdbConfig` so the underlying `LmdbStore`
-    //    itself is opened `MDB_RDONLY` and rejects direct `begin_write` calls.
+    // The underlying read-only handle must refuse writes.
     let ro_db = Database::open(dir.path(), OpenOptions { read_only: true, ..OpenOptions::default() }).unwrap();
     assert!(ro_db.get_row("n1").unwrap().is_some());
     {
@@ -691,37 +656,33 @@ fn read_only_open_propagates_to_lmdb_store_and_backup_cleans_stray_dirs() {
     }
     ro_db.close().unwrap();
 
-    // 2. Stray `.elmdb-backup-{tmp,old}-*` directories (both unlocked and lockless) are reclaimed
-    //    on the next `backup_into`, while a locked in-flight run and unrelated directories survive.
     let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
-    let bak_parent = tempfile::tempdir().unwrap();
-    let stray_tmp = bak_parent.path().join(".elmdb-backup-tmp-999999-1");
-    let stray_old = bak_parent.path().join(".elmdb-backup-old-999999-2");
-    let stray_lock = bak_parent.path().join(".elmdb-backup-run-999999-1.lock");
-    let keep_other = bak_parent.path().join("unrelated-dir");
-    fs::create_dir(&stray_tmp).unwrap();
-    fs::create_dir(&stray_old).unwrap();
-    fs::write(&stray_lock, b"").unwrap();
-    fs::create_dir(&keep_other).unwrap();
-
-    let active_lock = crate::fs_publish::BackupRunLock::acquire(bak_parent.path(), 888_888, 7).unwrap();
-    assert_eq!(active_lock.run_key(), "888888-7");
-    let active_tmp = bak_parent.path().join(".elmdb-backup-tmp-888888-7");
-    fs::create_dir(&active_tmp).unwrap();
-
-    let bak_target = bak_parent.path().join("live-bak");
-    db.backup_into(&bak_target, BackupInto::New).unwrap();
-    assert!(bak_target.join("data").exists());
-    assert!(!stray_tmp.exists(), "stray -tmp- dir with unlocked lockfile must be cleaned up");
-    assert!(!stray_old.exists(), "lockless stray -old- dir must be cleaned up");
-    assert!(!stray_lock.exists(), "stale unlocked backup run lockfile must be cleaned up");
-    assert!(active_tmp.exists(), "in-flight backup protected by held BackupRunLock must NOT be deleted");
-    assert!(keep_other.exists(), "unrelated sibling directory must NOT be deleted");
-
-    drop(active_lock);
-    // Once the active run's lock is dropped (simulating a crash), the next replace cleans it up!
-    db.backup_into(&bak_target, BackupInto::Backups).unwrap();
-    assert!(!active_tmp.exists(), "previously active -tmp- dir must be cleaned up after lock release");
+    let parent = tempfile::tempdir().unwrap();
+    let weekly = parent.path().join(".elmdb-backup-tmp-weekly");
+    db.backup_into(&weekly, BackupInto::New).unwrap();
+    let latest = parent.path().join("latest");
+    let unrelated = [".elmdb-backup-tmp-999-1", ".elmdb-backup-old-999-1", ".elmdb-backup-run-999-1", "other"];
+    for name in unrelated {
+        let path = parent.path().join(name);
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("keep"), b"unrelated").unwrap();
+    }
+    fs::write(parent.path().join(".elmdb-backup-run-999-1.lock"), b"").unwrap();
+    fs::write(parent.path().join(".elmdb-backup-old-999-1.target"), b"latest").unwrap();
+    db.backup_into(&latest, BackupInto::New).unwrap();
+    db.backup_into(&latest, BackupInto::Backups).unwrap();
+    for backup in [weekly, latest] {
+        let copy = Database::open(&backup, OpenOptions { read_only: true, ..Default::default() }).unwrap();
+        assert!(copy.get_row("n1").unwrap().is_some());
+        copy.close().unwrap();
+    }
+    for name in unrelated {
+        assert_eq!(fs::read(parent.path().join(name).join("keep")).unwrap(), b"unrelated");
+    }
+    assert_eq!(
+        db.backup_into(parent.path().join(".elmdb-backup-run-reserved"), BackupInto::New).unwrap_err().code,
+        ErrorCode::InvalidArgument
+    );
     db.close().unwrap();
 }
 
@@ -1915,19 +1876,6 @@ fn db_split_accessors_watch_lifecycle_close_at_exit_and_host_hook_ops() {
     .unwrap();
     db.set_schema(&schema).unwrap();
 
-    // `DirCleanupGuard`: `disarm()` keeps directory on drop; armed guard removes it.
-    let guard_dir = dir.path().join("cleanup_guard_test");
-    std::fs::create_dir(&guard_dir).unwrap();
-    {
-        let mut g = DirCleanupGuard(Some(guard_dir.clone()));
-        g.disarm();
-    }
-    assert!(guard_dir.exists(), "disarmed DirCleanupGuard must not remove directory");
-    {
-        let _g = DirCleanupGuard(Some(guard_dir.clone()));
-    }
-    assert!(!guard_dir.exists(), "armed DirCleanupGuard must remove directory on drop");
-
     // `registry()` returns the live ProjectionRegistry wired to this DB's schema indexes.
     {
         let eng = db.enter_op().unwrap();
@@ -2429,4 +2377,85 @@ fn explicit_rerun_cannot_retarget_a_stored_watch() {
     assert!(changed);
     assert_eq!(ans.body, crate::QueryAnswerBody::Ids { ids: vec!["d".into(), "e".into()] });
     assert!(db.watches_settled());
+}
+
+#[test]
+fn replacement_between_adoption_and_reload_preserves_typed_hook_bindings() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("live");
+    let src = dir.path().join("src");
+    let db = Database::open(&live, Default::default()).unwrap();
+    let sibling = Database::open(&live, Default::default()).unwrap();
+    let other = Database::open(&src, Default::default()).unwrap();
+    let schema: Schema = serde_json::from_value(serde_json::json!({"types":{"Note":{"fields":{}}}})).unwrap();
+    db.set_schema(&schema).unwrap();
+    other.set_schema(&schema).unwrap();
+    other.sync().unwrap();
+    let mut wants = TypeMask::empty();
+    wants.insert(db.schema().unwrap().type_by_name("Note").unwrap().id);
+    let hook = db.register_host_before_commit(wants, Arc::new(|_| Ok(None))).unwrap();
+    sibling.replace_with(&src).unwrap();
+    let first = db.replaced_elsewhere().unwrap().unwrap();
+    db.lifecycle
+        .with_exclusive_replace(|old| {
+            old.validate_hook_adoption(first, true)?;
+            assert!(db.store.adopt_replacement(first).unwrap());
+            sibling.replace_with(&src)?;
+            let Err(error) = db.rebuild_engine_after_replacement(old, first) else {
+                panic!("adopted a different epoch")
+            };
+            assert_eq!(error.code, ErrorCode::DataReplaced);
+            Ok((None, ()))
+        })
+        .unwrap();
+    let second = db.replaced_elsewhere().unwrap().unwrap();
+    assert_eq!(db.adopt_replacement(second).unwrap_err().code, ErrorCode::DataReplaced);
+    assert!(db.unregister_before_commit(hook));
+    assert!(db.adopt_replacement(second).unwrap());
+}
+
+#[test]
+fn read_only_barriers_advance_before_the_old_snapshot_expires() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = Database::open(dir.path(), Default::default()).unwrap();
+    writer.set_counter("value", 1).unwrap();
+    let db = Database::open(dir.path(), OpenOptions { read_only: true, ..Default::default() }).unwrap();
+    assert_eq!(db.get_counter("value").unwrap(), 1);
+    writer.set_counter("value", 2).unwrap();
+    assert_eq!(db.last_commit().unwrap(), writer.last_commit().unwrap());
+    assert_eq!(db.get_counter("value").unwrap(), 2);
+    writer.set_counter("value", 3).unwrap();
+    db.catch_up_cross_process(1).unwrap();
+    assert_eq!(db.get_counter("value").unwrap(), 3);
+}
+
+#[test]
+fn opposite_worker_reads_do_not_wait_on_each_others_actors() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = Arc::new(Database::open(dir.path().join("a"), Default::default()).unwrap());
+    let b = Arc::new(Database::open(dir.path().join("b"), Default::default()).unwrap());
+    let gate = Arc::new(std::sync::Barrier::new(2));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut workers = Vec::new();
+    for (outer, inner) in [(&a, &b), (&b, &a)] {
+        let (outer, inner, gate, tx) = (Arc::clone(outer), Arc::clone(inner), Arc::clone(&gate), tx.clone());
+        workers.push(std::thread::spawn(move || {
+            let check = || {
+                gate.wait();
+                assert_eq!(inner.get_row("key").unwrap_err().code, ErrorCode::InvalidArgument);
+                assert_eq!(inner.last_commit().unwrap_err().code, ErrorCode::InvalidArgument);
+                Ok(())
+            };
+            outer.read_scoped(|_| check()).unwrap();
+            outer.transact_scoped(Default::default(), check).unwrap();
+            tx.send(()).unwrap();
+        }));
+    }
+    drop(tx);
+    for _ in 0..2 {
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+    for worker in workers {
+        worker.join().unwrap();
+    }
 }

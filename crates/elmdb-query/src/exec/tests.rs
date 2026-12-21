@@ -3643,15 +3643,13 @@ fn stage1c_shared_query_engine_isolates_caches_across_dbs_and_unscoped_bypass_an
     let f_b = eng_b.schema().type_by_name("Item").unwrap().field_by_name("b").unwrap().id;
     let other_tid = eng_a.schema().type_by_name("Other").unwrap().id;
 
-    let count_a_plan = LogicalPlan {
-        root: LogicalNode::Terminal {
-            input: Box::new(LogicalNode::Filter {
-                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: item_tid, include_trashed: false })),
-                expr: FilterExpr::Eq(f_a, CanonicalValue::String("hit".into())),
-            }),
-            terminal: TerminalSpec::Count,
-        },
-    };
+    let count_a_plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Filter {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: item_tid, include_trashed: false })),
+            expr: FilterExpr::Eq(f_a, CanonicalValue::String("hit".into())),
+        }),
+        terminal: TerminalSpec::Count,
+    });
 
     // Execute on Engine A (populates PlanCache with `chosen_index = Some(idx_primary)` + `use_count_pushdown = true`),
     // then execute IDENTICAL plan on Engine B (where `idx_primary` indexes `b`, NOT `a`!).
@@ -3705,15 +3703,13 @@ fn stage1c_shared_query_engine_isolates_caches_across_dbs_and_unscoped_bypass_an
     drop(ro_a);
 
     // 1. Mismatched field (`f_b` vs index on `f_a`): must NOT return 2 from index on `f_a`, must fall back and return 0!
-    let wrong_field_plan = LogicalPlan {
-        root: LogicalNode::Terminal {
-            input: Box::new(LogicalNode::Filter {
-                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: item_tid, include_trashed: false })),
-                expr: FilterExpr::Eq(f_b, CanonicalValue::String("hit".into())),
-            }),
-            terminal: TerminalSpec::Count,
-        },
-    };
+    let wrong_field_plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Filter {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: item_tid, include_trashed: false })),
+            expr: FilterExpr::Eq(f_b, CanonicalValue::String("hit".into())),
+        }),
+        terminal: TerminalSpec::Count,
+    });
     qe.plan_cache
         .put(crate::PlanShapeKey::from_plan(scope_a, sc_a.epoch, maint_a, &wrong_field_plan), poisoned_strat.clone());
     let wrong_field_out = qe.execute(&eng_a, &wrong_field_plan, ExecBudgets::default()).unwrap();
@@ -3721,30 +3717,26 @@ fn stage1c_shared_query_engine_isolates_caches_across_dbs_and_unscoped_bypass_an
     assert!(wrong_field_out.explain.rows_scanned > 0);
 
     // 2. Mismatched type (`Other` vs index on `Item`): must fall back and return 0!
-    let wrong_type_plan = LogicalPlan {
-        root: LogicalNode::Terminal {
-            input: Box::new(LogicalNode::Filter {
-                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: other_tid, include_trashed: false })),
-                expr: FilterExpr::Eq(f_a, CanonicalValue::String("hit".into())),
-            }),
-            terminal: TerminalSpec::Count,
-        },
-    };
+    let wrong_type_plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Filter {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: other_tid, include_trashed: false })),
+            expr: FilterExpr::Eq(f_a, CanonicalValue::String("hit".into())),
+        }),
+        terminal: TerminalSpec::Count,
+    });
     qe.plan_cache
         .put(crate::PlanShapeKey::from_plan(scope_a, sc_a.epoch, maint_a, &wrong_type_plan), poisoned_strat.clone());
     let wrong_type_out = qe.execute(&eng_a, &wrong_type_plan, ExecBudgets::default()).unwrap();
     assert!(matches!(wrong_type_out.result, QueryResult::Count(0)));
 
     // 3. `include_trashed: true` must bypass O1CountPushdown even when `chosen_index` matches `(type_id, [field])`!
-    let trashed_plan = LogicalPlan {
-        root: LogicalNode::Terminal {
-            input: Box::new(LogicalNode::Filter {
-                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: item_tid, include_trashed: true })),
-                expr: FilterExpr::Eq(f_a, CanonicalValue::String("hit".into())),
-            }),
-            terminal: TerminalSpec::Count,
-        },
-    };
+    let trashed_plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Filter {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: item_tid, include_trashed: true })),
+            expr: FilterExpr::Eq(f_a, CanonicalValue::String("hit".into())),
+        }),
+        terminal: TerminalSpec::Count,
+    });
     qe.plan_cache.put(crate::PlanShapeKey::from_plan(scope_a, sc_a.epoch, maint_a, &trashed_plan), poisoned_strat);
     let trashed_out = qe.execute(&eng_a, &trashed_plan, ExecBudgets::default()).unwrap();
     assert!(matches!(trashed_out.result, QueryResult::Count(2)));
@@ -4716,7 +4708,7 @@ fn stage3b_covering_minmax_types_merge_isnull_and_topk_refund() {
     assert_eq!(spans, &vec![(0, 0, 16), (0, 17, 21), (1, 0, 10)]);
     // Find exact heap peak by verifying tight pass/fail bounds around `hl_bytes = 109 B`
     // The two strings in the list each occupy a full CanonicalValue slot,
-    // in addition to the 322 bytes of payloads, row, scores and highlights.
+    // alongside the fused output pair and 322 bytes for the remaining payloads, row, scores and highlights.
     let mut peak = 300usize;
     while qe
         .execute_in_txn(
@@ -4732,7 +4724,7 @@ fn stage3b_covering_minmax_types_merge_isnull_and_topk_refund() {
         peak += 1;
         assert!(peak < 600, "unexpectedly high highlight heap peak");
     }
-    assert_eq!(peak, 322 + 2 * size_of::<CanonicalValue>(), "exact highlight peak");
+    assert_eq!(peak, 322 + 2 * size_of::<CanonicalValue>() + size_of::<(EntityKey, f64)>(), "exact highlight peak");
     assert!(
         qe.execute_in_txn(
             &eng,
@@ -5104,10 +5096,11 @@ fn stage_d2_scan_budgets_count_pushdown_and_rrf_ta_exactness() {
         }),
         terminal: TerminalSpec::Rows { fields: None, preview_fields: std::collections::BTreeMap::new() },
     });
-    let nested_budget = ExecBudgets { max_heap_bytes: 5_500, ..ExecBudgets::default() };
+    let nested_budget = ExecBudgets { max_heap_bytes: 12 * 1024, ..ExecBudgets::default() };
     let nested_opt = qe
         .execute_with_mode(&eng, &nested_fuse_plan, nested_budget, ExecMode::Optimized)
-        .expect("nested Fuse TA must refund dropped leg_hits and succeed within 5.5 KiB");
+        .expect("exhausted legs must merge directly into a bounded result heap");
+    assert!(nested_budget.max_heap_bytes - nested_opt.remaining_heap_bytes <= 5_500);
     let nested_unopt =
         qe.execute_with_mode(&eng, &nested_fuse_plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
     assert_eq!(nested_opt.result, nested_unopt.result);
@@ -5167,7 +5160,7 @@ fn stage_d2_scan_budgets_count_pushdown_and_rrf_ta_exactness() {
         }),
         terminal: TerminalSpec::Rows { fields: None, preview_fields: std::collections::BTreeMap::new() },
     });
-    let h1_budget = ExecBudgets { max_heap_bytes: 44_000, ..ExecBudgets::default() };
+    let h1_budget = ExecBudgets { max_heap_bytes: 72 * 1024, ..ExecBudgets::default() };
     let h1_unopt = qe
         .execute_with_mode(&eng, &filtered_fuse_plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan)
         .unwrap();
@@ -5175,6 +5168,7 @@ fn stage_d2_scan_budgets_count_pushdown_and_rrf_ta_exactness() {
         .execute_with_mode(&eng, &filtered_fuse_plan, h1_budget, ExecMode::Optimized)
         .expect("Optimized TA RRF with filtered RankIndex must not leak truncated charges across rounds");
     assert_eq!(h1_opt.result, h1_unopt.result);
+    assert!(h1_budget.max_heap_bytes - h1_opt.remaining_heap_bytes <= 44_000);
 
     // Direct filtered `RankIndex` with `limit: 15` also refunds truncated `(allowed.len() - 15) * 16` charges!
     let filtered_rank_rows = LogicalPlan::new(LogicalNode::Terminal {
@@ -5281,6 +5275,15 @@ fn stage_d2_scan_budgets_count_pushdown_and_rrf_ta_exactness() {
         }
     }
 
+    let k598 = eng.get_row("n-0598").unwrap().unwrap().key;
+    let text_leg = |term: &str, top_k| ScoreSpec::Bm25f {
+        index_id: idx_txt,
+        query: term.into(),
+        require_all: true,
+        prefix: false,
+        phrase: None,
+        top_k,
+    };
     let dbs = eng.dbs();
     let collators = CollatorCache::default();
     eng.with_read_pinned(|ro, sc_ro| {
@@ -5344,6 +5347,62 @@ fn stage_d2_scan_budgets_count_pushdown_and_rrf_ta_exactness() {
         );
 
         let mut ctx_ret = ctx_c;
+        // A filtered leg reserves space before it can discover that none
+        // of its candidates score. Returning an empty leg frees that space.
+        let absent: FxHashSet<_> = (1_000..1_004).map(EntityKey).collect();
+        let reserved = absent.len() * size_of::<(EntityKey, f64)>();
+        for spec in [
+            ScoreSpec::RankIndex { index_id: idx_rk },
+            ScoreSpec::RecencyDecay { field: f_num, half_life_ms: 1.0, now_ms: 100 },
+        ] {
+            ctx_ret.budgets.max_heap_bytes = reserved - 1;
+            let err = eval_score_signal(&mut ctx_ret, &src(), &spec, Some(&absent), None).unwrap_err();
+            assert_eq!(err.code, ErrorCode::ResourceLimit);
+            ctx_ret.heap_used = 0;
+            ctx_ret.budgets.max_heap_bytes = reserved;
+            let hits = eval_score_signal(&mut ctx_ret, &src(), &spec, Some(&absent), None)?;
+            assert_eq!(hits.capacity(), 0);
+            assert_eq!(ctx_ret.heap_used, 0);
+        }
+        ctx_ret.budgets = ExecBudgets::default();
+        // Both legs exhaust with one distinct key. The earlier key wins a
+        // tie, but a stronger later key must replace it in the winner heap.
+        // With caching off only the page survives each merge.
+        let allowed: FxHashSet<_> = [k0, k598].into_iter().collect();
+        for (weight, winner) in [(1.0, k0), (2.0, k598)] {
+            let fused = ScoreSpec::Fuse {
+                inputs: vec![(text_leg("rareneedle", None), 1.0), (text_leg("latehit", None), weight)],
+                method: FuseMethod::Rrf { k: 60.0 },
+            };
+            let before = ctx_ret.heap_used;
+            let page = eval_score_signal(&mut ctx_ret, &src(), &fused, Some(&allowed), Some(1))?;
+            assert_eq!(page, [(winner, weight / 61.0)]);
+            assert_eq!(ctx_ret.heap_used - before, size_of::<(EntityKey, f64)>());
+        }
+        score::assert_rank_windows(&mut ctx_ret, &src(), idx_rk, k598)?;
+        let pair = size_of::<(EntityKey, f64)>();
+        let literal = LogicalNode::Source(SourceSpec::LiteralKeys(vec![k0]));
+        let recency = ScoreSpec::RecencyDecay { field: f_num, half_life_ms: 1.0, now_ms: 0 };
+        let before = ctx_ret.heap_used;
+        let hits = eval_score_signal(&mut ctx_ret, &literal, &recency, None, None)?;
+        assert_eq!(hits, [(k0, 1.0)]);
+        // LiteralKeys charges 16 bytes per visible input independently
+        // of the retained result allocation (stream.rs).
+        assert_eq!(ctx_ret.heap_used - before, 16 + hits.capacity() * pair);
+
+        // An exact-size limit must not try to partition past the end.
+        let rank = ScoreSpec::RankIndex { index_id: idx_rk };
+        let both = eval_score_signal(&mut ctx_ret, &src(), &rank, Some(&allowed), Some(2))?;
+        assert_eq!(both.len(), 2);
+        let one = eval_score_signal(&mut ctx_ret, &src(), &rank, Some(&allowed), Some(1))?;
+        assert_eq!(one, both[..1]);
+        let linear = ScoreSpec::Fuse { inputs: vec![(rank, 1.0)], method: FuseMethod::LinearNormalized };
+        let before = ctx_ret.heap_used;
+        let page = eval_score_signal(&mut ctx_ret, &src(), &linear, Some(&allowed), Some(1))?;
+        assert_eq!(page.len(), 1);
+        // The rank pairs and fusion entries remain charged. Only the
+        // returned page survives selection, with no extra top-K heap.
+        assert_eq!(ctx_ret.heap_used - before, 2 * (pair + 24) + pair);
         ctx_ret.raw_row_cache.insert(EntityKey(1), vec![0u8; 10]);
         ctx_ret.resolved_ext_ids.insert(EntityKey(2), "abc".into());
         assert_eq!(score::ctx_retained_cache_bytes(&ctx_ret), (10 + 48) + (3 + 48));
@@ -5423,22 +5482,8 @@ fn stage_d2_scan_budgets_count_pushdown_and_rrf_ta_exactness() {
     //    600-row (> 256) Fagin TA RRF threshold stop (`ordinal_rank_of`), 1-leg windowing, `0.0` weight skip,
     //    and `!uses_hint` single-pass filtered `RankIndex` exhaustion!
     let sc_now = eng.schema();
-    let bm25_spec = ScoreSpec::Bm25f {
-        index_id: idx_txt,
-        query: "latehit".into(),
-        require_all: true,
-        prefix: false,
-        phrase: None,
-        top_k: None,
-    };
-    let bm25_topk_spec = ScoreSpec::Bm25f {
-        index_id: idx_txt,
-        query: "latehit".into(),
-        require_all: true,
-        prefix: false,
-        phrase: None,
-        top_k: Some(10),
-    };
+    let bm25_spec = text_leg("latehit", None);
+    let bm25_topk_spec = text_leg("latehit", Some(10));
     let rk_spec = ScoreSpec::RankIndex { index_id: idx_rk };
     let fuzzy_spec = ScoreSpec::FuzzyLabel { field: f_tag, query: "alpha".into(), max_distance: 1 };
     assert!(!score::fuse_all_index_id_for_type(&sc_now, tid, &rk_spec).unwrap());
@@ -5558,40 +5603,59 @@ fn stage_d2_scan_budgets_count_pushdown_and_rrf_ta_exactness() {
 
     // (b) 2-leg unfiltered `Fuse([Bm25f("latehit"), RankIndex])` with `limit: 2` on 600 rows:
     //     `"latehit"` matches only `n-0598` and `n-0599` (outside `RankIndex`'s first 256 entries),
-    //     so Round 1 MUST resolve their exact ranks via `ordinal_rank_of` and exit at line 854 within `6 KiB`
-    //     (whereas widening to Round 2 `window = 512` would require `> 8 KiB`)!
-    let ta_thresh_plan = LogicalPlan::new(LogicalNode::Terminal {
-        input: Box::new(LogicalNode::OrderSlice {
-            input: Box::new(LogicalNode::Score {
-                input: Box::new(src()),
-                spec: ScoreSpec::Fuse {
-                    inputs: vec![(bm25_spec.clone(), 10.0), (rk_spec.clone(), 0.01)],
-                    method: FuseMethod::Rrf { k: 60.0 },
-                },
+    //     so the first window needs 258 candidate triples (6,192 bytes)
+    //     plus its windows, point lookups and the selected page. A second
+    //     window would need at least (512 + 2) * (16 + 24) bytes.
+    let threshold_plan = |inputs| {
+        LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(LogicalNode::Score {
+                    input: Box::new(src()),
+                    spec: ScoreSpec::Fuse { inputs, method: FuseMethod::Rrf { k: 60.0 } },
+                }),
+                order: OrderSpec::Score(OrderDir::Desc),
+                after: None,
+                limit: Some(2),
             }),
-            order: OrderSpec::Score(OrderDir::Desc),
-            after: None,
-            limit: Some(2),
-        }),
-        terminal: TerminalSpec::Hits { fields: None, highlights: false },
-    });
+            terminal: TerminalSpec::Hits { fields: None, highlights: false },
+        })
+    };
+    let ta_thresh_plan = threshold_plan(vec![(bm25_spec.clone(), 10.0), (rk_spec.clone(), 0.01)]);
+    let first_window = ExecBudgets { max_heap_bytes: 16 * 1024, ..ExecBudgets::default() };
+    let short = ExecBudgets { max_heap_bytes: 6_000, ..ExecBudgets::default() };
+    assert_eq!(
+        qe.execute_with_mode(&eng, &ta_thresh_plan, short, ExecMode::Optimized).unwrap_err().code,
+        ErrorCode::ResourceLimit
+    );
     let ta_opt = qe
-        .execute_with_mode(
-            &eng,
-            &ta_thresh_plan,
-            ExecBudgets { max_heap_bytes: 6_000, ..ExecBudgets::default() },
-            ExecMode::Optimized,
-        )
-        .expect("ordinal_rank_of + Round-1 TA threshold stop must succeed within 6 KiB");
+        .execute_with_mode(&eng, &ta_thresh_plan, first_window, ExecMode::Optimized)
+        .expect("exact point ranks must stop the search in the first window");
+    assert!(first_window.max_heap_bytes - ta_opt.remaining_heap_bytes < 4_096);
     let ta_unopt =
         qe.execute_with_mode(&eng, &ta_thresh_plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
     assert_eq!(ta_opt.result, ta_unopt.result);
+
+    // The one text hit starts below rank #2 (0.95/61 < 1/62). Even
+    // rank #600 contributes enough to move it past #1 after the lookup.
+    // Reselect both winners without opening a second window.
+    let promoted = threshold_plan(vec![(text_leg("latehit", Some(1)), 0.95), (rk_spec.clone(), 1.0)]);
+    let exact = qe.execute_with_mode(&eng, &promoted, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+    let bounded = qe.execute_with_mode(&eng, &promoted, first_window, ExecMode::Optimized).unwrap();
+    assert_eq!(bounded.result, exact.result);
+    let QueryResult::Hits(hits) = bounded.result else { panic!("expected hits") };
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].key, k598);
+    assert_eq!(hits[1].score, 1.0 / 61.0);
 
     // Also exercise `ordinal_rank_of -> Some(None)` inside TA (`UncountedWrap` falls back to Round 2 -> Round 3 cleanly)
     // and `ordinal_rank_of -> None` (missing `RankNode` on `n-0599`) + filtered `!uses_hint` single-pass check!
     eng.with_read_pinned(|ro, sc_ro| {
         let unc = UncountedWrap(ro);
         let mut noop = NoopReadRecorder;
+        assert_eq!(
+            qe.execute_in_txn(&eng, &unc, sc_ro, &ta_thresh_plan, first_window, &mut noop).unwrap_err().code,
+            ErrorCode::ResourceLimit
+        );
         let unc_out = qe.execute_in_txn(&eng, &unc, sc_ro, &ta_thresh_plan, ExecBudgets::default(), &mut noop)?;
         assert_eq!(unc_out.result, ta_unopt.result);
         Ok(())
@@ -5609,14 +5673,7 @@ fn stage_d2_scan_budgets_count_pushdown_and_rrf_ta_exactness() {
         Ok(())
     })
     .unwrap();
-    let ta_missing_opt = qe
-        .execute_with_mode(
-            &eng,
-            &ta_thresh_plan,
-            ExecBudgets { max_heap_bytes: 6_000, ..ExecBudgets::default() },
-            ExecMode::Optimized,
-        )
-        .unwrap();
+    let ta_missing_opt = qe.execute_with_mode(&eng, &ta_thresh_plan, first_window, ExecMode::Optimized).unwrap();
     let ta_missing_unopt =
         qe.execute_with_mode(&eng, &ta_thresh_plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
     assert_eq!(ta_missing_opt.result, ta_missing_unopt.result);
@@ -6234,6 +6291,81 @@ fn covering_aggregates_release_duplicate_postings_and_charge_both_extrema() {
         assert_eq!(result.result, QueryResult::MinMax { min: Some(lo), max: Some(hi) });
         assert_eq!(budget - result.remaining_heap_bytes, 2 * 256);
         assert_eq!(run(TerminalSpec::MinMax(field), 3 * 256 - 1).unwrap_err().code, ErrorCode::ResourceLimit);
+    }
+}
+
+#[test]
+fn rrf_rounds_unresolved_contributions_in_leg_order_before_pruning_ties() {
+    use elmdb_engine::{RawField, RawFieldKind, RawIndex, RawIndexKind, RawSchema, RawType};
+    use elmdb_projections::{BuildPolicy, ProjectionRegistry};
+    use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
+    use elmdb_wire::WireOp;
+
+    let fields = [("body".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false })].into();
+    let indexes = [("fts".into(), RawIndex { kind: RawIndexKind::Text { fields: vec![("body".into(), 1)] } })].into();
+    let types = [("Doc".into(), RawType { fields, indexes, ..Default::default() })].into();
+    let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+    let engine =
+        Engine::open_with_options(SimKvStore::new(SimKvConfig::default()), SimClock::default(), reg, false).unwrap();
+    engine.set_schema(&RawSchema { types, relations: BTreeMap::new() }).unwrap();
+    // Equal lengths put the first key at rank 257 for "common", just
+    // outside the initial window, and the second key at rank 1.
+    let docs: Vec<_> = (0..257)
+        .map(|i| {
+            let body = match i {
+                0 => "alpha common filler filler",
+                1 => "bravo common common common",
+                _ => "filler filler common common",
+            };
+            WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some(format!("doc-{i}")),
+                fields: vec![("body".into(), CanonicalValue::String(body.into()))],
+            }
+        })
+        .collect();
+    engine.execute_batch(&docs).unwrap();
+    let schema = engine.schema();
+    let type_id = schema.type_by_name("Doc").unwrap().id;
+    let leg = |term: &str| ScoreSpec::Bm25f {
+        index_id: schema.indexes[0].id,
+        query: term.into(),
+        require_all: false,
+        prefix: false,
+        phrase: None,
+        top_k: None,
+    };
+    // Alpha scores (1 + 192ε/258) + ε/2 = 1 + 2ε, tying Bravo.
+    // Reordering to (1 + ε/2) + 192ε/258 rounds down to 1 + ε.
+    let eps = f64::EPSILON;
+    let inputs =
+        vec![(leg("alpha"), 2.0), (leg("common"), 192.0 * eps), (leg("alpha"), eps), (leg("bravo"), 2.0 - 188.0 * eps)];
+    let plan = |limit| {
+        LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(LogicalNode::Score {
+                    input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false })),
+                    spec: ScoreSpec::Fuse { inputs: inputs.clone(), method: FuseMethod::Rrf { k: 1.0 } },
+                }),
+                order: OrderSpec::Score(OrderDir::Desc),
+                after: None,
+                limit: Some(limit),
+            }),
+            terminal: TerminalSpec::Hits { fields: None, highlights: false },
+        })
+    };
+    let qe = QueryEngine::default();
+    // A request larger than the union must return the short page even
+    // though every leg supports a limit hint.
+    let full = qe.execute_with_mode(&engine, &plan(258), ExecBudgets::default(), ExecMode::Optimized).unwrap();
+    let QueryResult::Hits(all) = full.result else { panic!("expected hits") };
+    assert_eq!(all.len(), 257);
+    let winner = engine.get_row("doc-0").unwrap().unwrap().key;
+    for mode in [ExecMode::ForceUnoptimizedScan, ExecMode::Optimized] {
+        let out = qe.execute_with_mode(&engine, &plan(1), ExecBudgets::default(), mode).unwrap();
+        let QueryResult::Hits(hits) = out.result else { panic!("expected hits") };
+        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0].key, hits[0].score), (winner, 1.0 + 2.0 * eps));
     }
 }
 

@@ -105,7 +105,7 @@ where
         .transpose()
         .map_err(|e| ElmdbError::new(ErrorCode::Internal, e.to_string()))?;
 
-    let next_cursor = encode_plan_next_cursor(schema, &plan.root, next_cursor);
+    let next_cursor = encode_plan_next_cursor(schema, plan, next_cursor);
     Ok(QueryAnswer { body, explain: explain_json, next_cursor })
 }
 
@@ -227,7 +227,7 @@ where
         .transpose()
         .map_err(|e| ElmdbError::new(ErrorCode::Internal, e.to_string()))?;
 
-    let next_cursor = encode_plan_next_cursor(schema, &plan.root, next_cursor);
+    let next_cursor = encode_plan_next_cursor(schema, plan, next_cursor);
     Ok(CanonicalQueryAnswer { body, explain: explain_json, next_cursor })
 }
 

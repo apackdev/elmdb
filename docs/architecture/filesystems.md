@@ -1,55 +1,102 @@
 # Filesystem support and coverage
 
-Status: as-built policy and evidence boundary for **elmdb v2**. This is a support policy and an evidence boundary, not a universal filesystem certification.
+Use a local filesystem for a live **elmdb v3** database. Hardwood needs coherent shared mappings,
+interprocess locks and reliable synchronization of file writes. Publication also needs same-filesystem
+renames and directory synchronization. See the [storage contract](../v3/seam.md) and
+[migration guide](../v3/api-decisions.md#moving-data-to-v3) for on-disk compatibility.
 
 ## Supported operating envelope
 
-Keep a writable open database on a local filesystem that provides coherent shared memory mappings, working interprocess locks, atomic same-filesystem publication, and the synchronization operations requested by elmdb (`fsync`/`fdatasync` + parent directory sync).
+Network shares (including NFS and SMB), cloud-synchronized directories and removable media are outside the
+tested envelope for a live database. To store a backup elsewhere, publish and verify it on local storage,
+transfer the closed artifact, then restore and check it locally before switching the application.
 
-### Read-only mounts (`EROFS` / immutable volumes)
+### Read-only mounts
 
-Unlike v1, **elmdb v2 supports opening databases on genuinely read-only filesystems (`EROFS`) without writing any lock or sidecar file**:
+Open an existing database with `read_only: true` in Rust or `readOnly: true` in JavaScript. Hardwood opens the
+data and journal without creating writable session files. This permits point reads, queries, statistics and
+integrity checks on a read-only mount. A backup or dump still needs a separate writable destination.
+Mutations on the handle fail with `READ_ONLY`.
 
-- Opening with `read_only: true` opens `hardwood` in read-only mode without creating any lock or sidecar files (`crates/elmdb-hardwood/src/kv_store/mod.rs`, `crates/elmdb-hardwood/src/store.rs`).
-- All read queries, point lookups, `stats()`, `check()`, `backup_into()`, and `dump()` work on read-only mounts; any write attempt is refused immediately with `ErrorCode::ReadOnly`.
-- Real Linux read-only bind-mount verification runs in CI via `scripts/check-read-only-mount.py` and `crates/elmdb/tests/read_only_mount.rs`.
+On a live database, a read scope pins one snapshot. Ears uses native cross-process notifications for
+writable handles. For read-only handles, `openEngine` uses directory notifications plus a periodic poll.
+Catch-up refreshes the snapshot for subsequent reads and leaves active scopes pinned.
 
 ### Crash durability and automatic recovery
 
-- elmdb v3 delegates crash durability and epoch recovery to `hardwood` (`crates/elmdb-hardwood/src/store.rs`, `crates/elmdb-hardwood/src/durability.rs`), exposing explicit asynchronous durability confirmation via `wait_durable_async` / `admin.waitDurable(seq)`.
-- On recovery after an unclean shutdown, `hardwood` automatically replays the durable journal prefix and reports any cut-short tail via `OpenReport.restored` (`Db::restored()`).
-- Cross-process watch wakeups in `@elmdb/ears` use hardwood's native `on_found_elsewhere` / `wait_for_commit` wake channel (`Database.registerFoundElsewhere` in `packages/ears/src/database/database.ts`), falling back to a non-writing directory watch only on `readOnly` handles so readers require zero write permissions in the database directory.
+A successful commit makes changes visible. To wait for durability in JavaScript, pass the transaction's
+`receipt.seq ?? receipt.readSeq` to `engine.admin.waitDurable` and check for the `durable` outcome.
+Treat `lost` as a recovery event. Ask about the specific sequence because sequence numbers can span
+recovery epochs. See [the receipt and durability contract](../v3/api-decisions.md).
 
-### Unsupported live-database filesystems
+On reopen, Hardwood recovers the valid journal prefix. Check `engine.admin.openReport.restored` for a
+reported recovery. An unreadable header or a journal from a different database can prevent opening.
+See [recovery coverage](testing.md#power-loss-read-only-mounts-and-negative-controls).
 
-An OS appearing in the CI matrix does not establish support for every filesystem available on that OS. Network-mounted live databases (including NFS/SMB), cloud-synchronized live database directories, and removable-media configurations are outside the validated operating envelope. A filesystem that accepts a syscall has not thereby demonstrated crash durability, correct remote locking, or coherent shared mappings.
+## Publishing and verifying a copy
 
-### Atomic publication for backups, dumps, and loads
+Keep the source, staging space and final destination distinct. Give one publisher exclusive use of each
+destination. The [publication code](../../crates/elmdb/src/fs_publish.rs) stages output on the destination
+filesystem. After a publication error, check the final path before retrying. A directory sync can fail
+after a successful rename. On Windows, [directory sync](../../crates/elmdb-storage/src/vfs.rs) tolerates
+specific access and unsupported-operation errors, which limits the durability guarantee for directory entries.
 
-Backup, dump, and load destinations must support the operation's write and synchronization contract (`crates/elmdb/src/fs_publish.rs`, `crates/elmdb/src/dump.rs`):
+### Hardwood backup
 
-- **Loads (`dump::load`)** build the new database in a sibling staging directory, fsync files and directories, and publish it via `atomic_publish_dir_new` (atomic `rename(2)` on Unix, native move on Windows, refusing pre-existing targets). Existing targets are never overwritten and partial directories are never exposed at the final path.
-- **Dumps (`dump::dump`)** stream into a sibling temporary staging file, flush and `sync_all()` the file, publish it via `atomic_publish_file_no_overwrite` (`fs::hard_link` with `OpenOptions::create_new` copy + `sync_all` fallback when hard links are unsupported), and sync the parent directory (`crates/elmdb/src/dump.rs`, `crates/elmdb/src/fs_publish.rs`). On failure, the staging file is cleaned up automatically.
-- **Backups (`backup_into`)** write a live compacted LMDB copy (`mdb_env_copyfd2` / `MDB_CP_COMPACT`) into a staging directory alongside a verified `synced.v2`, then atomically replace or publish the backup directory (`atomic_publish_dir_replace` using `swap_dirs_atomic` with a staged-rename fallback, `crates/elmdb/src/fs_publish.rs`). Callers must exclusively own the backup destination against other processes.
+`elmdb backup SOURCE TARGET` copies live trees from one snapshot into a new Hardwood database, waits for the
+backup commit to become durable and writes the `.elmdb-backup` marker. It starts a fresh change-feed history.
+Copy the whole resulting directory when transferring it. The [backup implementation](../../crates/elmdb-hardwood/src/replace.rs)
+and [marker lease](../../crates/elmdb-hardwood/src/backup.rs) govern this operation.
 
-For an untested storage destination, create and verify a complete backup or dump on validated local storage, then transfer the closed artifact. Restore onto local storage and verify with `elmdb check` before switching the application.
+- Use an absent or empty target for a new backup. The CLI also permits replacement of a marked backup.
+  The Rust API distinguishes `BackupInto::New` and `BackupInto::Backups`. Close readers of the old backup
+  before replacement. Avoid the reserved `.elmdb-backup-run-` prefix for target names.
+- Each run creates a private sibling directory named `.elmdb-backup-run-<random>`. Its locked ownership
+  record identifies the run and the exact destination name. The copy is staged inside this directory.
+- When replacing a backup, elmdb exchanges directories atomically where supported. The fallback moves
+  the prior copy aside, then moves the new copy into place. The target can briefly be absent.
+- If interrupted, preserve the run directory. A retry for the same destination can recover a displaced,
+  marked backup into a missing or empty target before copying again. A populated target alone does not
+  prove publication succeeded. Cleanup waits for successful publication and skips runs with active locks
+  or ambiguous ownership. Avoid deleting leftover directories based on a name prefix.
+
+### Portable dump and load
+
+`elmdb dump SOURCE FILE` writes version 3 JSON from a pinned snapshot to a temporary sibling file and
+syncs it before publication. Choose a new filename. `persist_noclobber` uses a no-overwrite move or a hard
+link. If the filesystem supports neither operation, publication fails without copying into the final name.
+
+`elmdb load FILE TARGET` accepts a version 3 dump and an absent or empty target directory. The
+[loader](../../crates/elmdb/src/dump.rs) builds a sibling database, restores primary data and rebuilds
+derived indexes before moving the finished directory into place. On Windows, preparation can briefly
+remove an existing empty target. A nonempty target is refused.
+
+Allow space on the destination volume for the staged database and its indexes. The loader also needs
+writable space in the system temporary directory for entities, relations and embeddings used in multiple
+passes. These temporary files can grow with the input. Streaming and batched restoration still require
+memory for the largest records, batches, schema, counters, cursor metadata and index rebuilds.
+
+Run `elmdb check TARGET` on the backup or loaded database. Compare expected counts and representative
+application reads with the source snapshot. An index check alone cannot tell whether a transfer included
+every intended record.
 
 ## What the tests establish
 
 | Configuration | Evidence | Limit |
 |---|---|---|
-| Linux glibc/musl, x64/arm64, CI runner/container local storage | Rust, Node, and `@elmdb/ears` suites, DST/model/crash suites, publication checks | Exact mount types/options are not recorded as a certified filesystem matrix |
-| macOS arm64/x64, CI runner local storage | Functional suites, POSIX-semaphore dead-writer recovery (`crates/elmdb/tests/multiprocess_stress.rs`), native publication, process/worker teardown | No general APFS-volume, external-disk, or hardware power-loss guarantee |
-| Windows x64, CI runner local storage | Functional suites, `MDB_RDONLY` + `copy_compacted` + backup-attribute publication checks | No general NTFS/exFAT/SMB or hardware power-loss guarantee |
-| Linux real read-only bind mount (`scripts/check-read-only-mount.py`) | `read_only: true` open succeeds on `EROFS` without creating `lock.mdb` or `synced.v2.lock`; writes return `READ_ONLY`; negative-control mutation fails | Tests read-only mount safety, not network-storage compatibility |
-| Injected publication fallback paths (`crates/elmdb/src/fs_publish.rs`, `crates/elmdb/src/db/tests.rs`) | `swap_dirs_atomic` staged-rename fallback and `hard_link` → `create_new` copy fallback work and refuse collisions | No actual NFS/SMB server exercised |
-| Linux, LazyFS at a pinned commit (`.github/workflows/lossy-filesystem.yml`, `crates/elmdb/tests/power_loss.rs`) | Drops unsynced writes (`clear-cache`), persists unsynced data without meta (`torn-seq` proving Grouped durable pin + automatic reboot rollback), and tears data-file writes (`torn-op`), paired with negative controls that must fail | Single Linux FUSE fault-injection model; no physical disk-controller cache or macOS/Windows power cut |
-| NFS, SMB, exFAT, and cloud-synchronized directories | No dedicated deployment test record | Unvalidated; not advertised as supported live-database storage |
+| Linux glibc and musl, x64 and arm64 | Rust and Node suites on runner or container storage. Linux x64 also runs Ears, concurrency models and heap checks. | Exact filesystem and mount options vary by runner. |
+| macOS arm64 and x64 | Rust and Node suites include child-process termination, reopen and publication. Ears runs on arm64. | No general guarantee for every APFS volume or external disk. |
+| Windows x64 | Rust, Node and Ears suites include open-backup protection, publication and process cleanup. | Directory flush support varies by filesystem. |
+| Linux read-only bind mount | [Mount test](../../crates/elmdb/tests/read_only_mount.rs) verifies unchanged entries, successful read and check, refused mutation and refused writable open. | One Linux mount configuration. |
+| Publication and retry | [Publication tests](../../crates/elmdb/src/fs_publish.rs) exercise fallback renames, interrupted runs and complete-file publication. [Backup tests](../../crates/elmdb/tests/backup_fidelity.rs) cover readers in another process. | Injected failures and reconstructed directory states. |
+| Linux LazyFS | [Power-loss tests](../../crates/elmdb/tests/power_loss.rs) drop unsynced writes after flush and durability barriers and tear writes to a Hardwood journal segment. | One FUSE fault model. Physical device caches and macOS or Windows power cuts remain untested. |
 
-`SIGKILL` tests establish process-crash behavior under the tested host (including macOS dead-writer semaphore recovery). They do not emulate disk-controller caches, server failover, or a disconnected network mount. Power loss is modelled in `crates/elmdb-sim` DST and replayed via LazyFS in `crates/elmdb/tests/power_loss.rs`.
+Process termination tests cover cleanup and recovery under a running OS. They leave kernel caches intact.
+See [testing](testing.md) for CI jobs, negative controls and the distinction between simulated and real storage.
 
 ## Adding a supported configuration
 
-Record OS/kernel, filesystem/server/protocol versions, mount options, architecture, storage/cache assumptions, and elmdb revision. Run interprocess reader/writer and lock-registration tests, publication/collision tests, sync-failure handling, dump/load and backup/replacement verification, and bounded crash/reopen tests. Include disconnect/reconnect or failover behavior where relevant. Demonstrate negative assertions on disposable mutations or controlled failures.
-
-Keep distinct evidence for an open database, backup publication, dump publication, and restoration; passing one does not establish the others. Record what was actually tested and any unavailable failure modes before broadening support.
+Record the OS, kernel, filesystem, mount options, architecture, storage and cache assumptions, and elmdb
+revision. Exercise concurrent readers and writers, interprocess locking, sync failures, publication
+collisions, backup replacement, dump/load round trips and bounded crash/reopen tests. Include disconnect
+and failover scenarios where relevant. Record live-database, publication and restore evidence separately.

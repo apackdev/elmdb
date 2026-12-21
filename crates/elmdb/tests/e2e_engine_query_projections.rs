@@ -623,23 +623,21 @@ fn hardwood_runs_engine_all_five_projections_vec_and_query_e2e() {
     store
         .read_kv(|ro| {
             // A. Value filter + Order + Optimized vs ForceUnoptimizedScan parity.
-            let open_by_prio = LogicalPlan {
-                root: LogicalNode::Terminal {
-                    input: Box::new(LogicalNode::OrderSlice {
-                        input: Box::new(LogicalNode::Filter {
-                            input: Box::new(LogicalNode::Source(SourceSpec::Type {
-                                type_id: TYPE_TASK,
-                                include_trashed: false,
-                            })),
-                            expr: FilterExpr::Eq(F_STATUS, CanonicalValue::String("open".into())),
-                        }),
-                        order: OrderSpec::Field { field: F_PRIORITY, dir: OrderDir::Asc, locale: None },
-                        after: None,
-                        limit: Some(10),
+            let open_by_prio = LogicalPlan::new(LogicalNode::Terminal {
+                input: Box::new(LogicalNode::OrderSlice {
+                    input: Box::new(LogicalNode::Filter {
+                        input: Box::new(LogicalNode::Source(SourceSpec::Type {
+                            type_id: TYPE_TASK,
+                            include_trashed: false,
+                        })),
+                        expr: FilterExpr::Eq(F_STATUS, CanonicalValue::String("open".into())),
                     }),
-                    terminal: TerminalSpec::Ids,
-                },
-            };
+                    order: OrderSpec::Field { field: F_PRIORITY, dir: OrderDir::Asc, locale: None },
+                    after: None,
+                    limit: Some(10),
+                }),
+                terminal: TerminalSpec::Ids,
+            });
             let opt = qe
                 .execute_with_dbs(ro, dbs, &schema, &open_by_prio, budgets, &mut NoopReadRecorder, ExecMode::Optimized)
                 .unwrap();
@@ -659,20 +657,18 @@ fn hardwood_runs_engine_all_five_projections_vec_and_query_e2e() {
             assert_eq!(extract_ids(&raw), expected_open);
 
             // B. ICU `Order` index (`en-US`): "Alpha", "Bravo", "Charlie", "Delta", "école" (accent sorts near 'e').
-            let icu_plan = LogicalPlan {
-                root: LogicalNode::Terminal {
-                    input: Box::new(LogicalNode::OrderSlice {
-                        input: Box::new(LogicalNode::Source(SourceSpec::Type {
-                            type_id: TYPE_TASK,
-                            include_trashed: false,
-                        })),
-                        order: OrderSpec::Field { field: F_TITLE, dir: OrderDir::Asc, locale: Some("en-US".into()) },
-                        after: None,
-                        limit: Some(10),
-                    }),
-                    terminal: TerminalSpec::Ids,
-                },
-            };
+            let icu_plan = LogicalPlan::new(LogicalNode::Terminal {
+                input: Box::new(LogicalNode::OrderSlice {
+                    input: Box::new(LogicalNode::Source(SourceSpec::Type {
+                        type_id: TYPE_TASK,
+                        include_trashed: false,
+                    })),
+                    order: OrderSpec::Field { field: F_TITLE, dir: OrderDir::Asc, locale: Some("en-US".into()) },
+                    after: None,
+                    limit: Some(10),
+                }),
+                terminal: TerminalSpec::Ids,
+            });
             let icu_out = qe
                 .execute_with_dbs(ro, dbs, &schema, &icu_plan, budgets, &mut NoopReadRecorder, ExecMode::Optimized)
                 .unwrap();
@@ -683,30 +679,28 @@ fn hardwood_runs_engine_all_five_projections_vec_and_query_e2e() {
             );
 
             // C. BM25 Full-Text Search ("rust").
-            let fts_plan = LogicalPlan {
-                root: LogicalNode::Terminal {
-                    input: Box::new(LogicalNode::OrderSlice {
-                        input: Box::new(LogicalNode::Score {
-                            input: Box::new(LogicalNode::Source(SourceSpec::Type {
-                                type_id: TYPE_TASK,
-                                include_trashed: false,
-                            })),
-                            spec: ScoreSpec::Bm25f {
-                                index_id: IDX_FTS,
-                                query: "rust".into(),
-                                require_all: true,
-                                prefix: false,
-                                phrase: None,
-                                top_k: None,
-                            },
-                        }),
-                        order: OrderSpec::Score(OrderDir::Desc),
-                        after: None,
-                        limit: Some(10),
+            let fts_plan = LogicalPlan::new(LogicalNode::Terminal {
+                input: Box::new(LogicalNode::OrderSlice {
+                    input: Box::new(LogicalNode::Score {
+                        input: Box::new(LogicalNode::Source(SourceSpec::Type {
+                            type_id: TYPE_TASK,
+                            include_trashed: false,
+                        })),
+                        spec: ScoreSpec::Bm25f {
+                            index_id: IDX_FTS,
+                            query: "rust".into(),
+                            require_all: true,
+                            prefix: false,
+                            phrase: None,
+                            top_k: None,
+                        },
                     }),
-                    terminal: TerminalSpec::Ids,
-                },
-            };
+                    order: OrderSpec::Score(OrderDir::Desc),
+                    after: None,
+                    limit: Some(10),
+                }),
+                terminal: TerminalSpec::Ids,
+            });
             let mut fts_keys = extract_ids(
                 &qe.execute_with_dbs(ro, dbs, &schema, &fts_plan, budgets, &mut NoopReadRecorder, ExecMode::Optimized)
                     .unwrap(),
@@ -715,57 +709,51 @@ fn hardwood_runs_engine_all_five_projections_vec_and_query_e2e() {
             assert_eq!(fts_keys, vec![EntityKey(1), EntityKey(4)]);
 
             // D. Trigram Regex (`"vacuum"` -> t3).
-            let tri_plan = LogicalPlan {
-                root: LogicalNode::Terminal {
-                    input: Box::new(LogicalNode::Filter {
-                        input: Box::new(LogicalNode::Source(SourceSpec::Type {
-                            type_id: TYPE_TASK,
-                            include_trashed: false,
-                        })),
-                        expr: FilterExpr::Regex(F_TITLE, "vacu[a-z]+".into()),
-                    }),
-                    terminal: TerminalSpec::Ids,
-                },
-            };
+            let tri_plan = LogicalPlan::new(LogicalNode::Terminal {
+                input: Box::new(LogicalNode::Filter {
+                    input: Box::new(LogicalNode::Source(SourceSpec::Type {
+                        type_id: TYPE_TASK,
+                        include_trashed: false,
+                    })),
+                    expr: FilterExpr::Regex(F_TITLE, "vacu[a-z]+".into()),
+                }),
+                terminal: TerminalSpec::Ids,
+            });
             let tri_out = qe
                 .execute_with_dbs(ro, dbs, &schema, &tri_plan, budgets, &mut NoopReadRecorder, ExecMode::Optimized)
                 .unwrap();
             assert_eq!(extract_ids(&tri_out), vec![EntityKey(3)]);
 
             // E. Graph shortest path (t1 -> t2 -> t4) + 2-hop Traverse + Rank score ordering (t4 highest).
-            let sp_plan = LogicalPlan {
-                root: LogicalNode::Terminal {
-                    input: Box::new(LogicalNode::Traverse {
-                        input: Box::new(LogicalNode::Source(SourceSpec::LiteralKeys(vec![EntityKey(1)]))),
-                        spec: TraverseSpec::ShortestPath {
-                            rel_kinds: vec![REL_BLOCKS],
-                            dir: EdgeDir::Out,
-                            target: EntityKey(4),
-                            max_hops: 5,
-                        },
-                    }),
-                    terminal: TerminalSpec::Ids,
-                },
-            };
+            let sp_plan = LogicalPlan::new(LogicalNode::Terminal {
+                input: Box::new(LogicalNode::Traverse {
+                    input: Box::new(LogicalNode::Source(SourceSpec::LiteralKeys(vec![EntityKey(1)]))),
+                    spec: TraverseSpec::ShortestPath {
+                        rel_kinds: vec![REL_BLOCKS],
+                        dir: EdgeDir::Out,
+                        target: EntityKey(4),
+                        max_hops: 5,
+                    },
+                }),
+                terminal: TerminalSpec::Ids,
+            });
             let sp_out = qe
                 .execute_with_dbs(ro, dbs, &schema, &sp_plan, budgets, &mut NoopReadRecorder, ExecMode::Optimized)
                 .unwrap();
             assert_eq!(extract_ids(&sp_out), vec![EntityKey(1), EntityKey(2), EntityKey(4)]);
 
-            let trav_plan = LogicalPlan {
-                root: LogicalNode::Terminal {
-                    input: Box::new(LogicalNode::Traverse {
-                        input: Box::new(LogicalNode::Source(SourceSpec::LiteralKeys(vec![EntityKey(1)]))),
-                        spec: TraverseSpec::Hops {
-                            rel_kinds: vec![REL_BLOCKS],
-                            dir: EdgeDir::Out,
-                            min_hops: 1,
-                            max_hops: 2,
-                        },
-                    }),
-                    terminal: TerminalSpec::Ids,
-                },
-            };
+            let trav_plan = LogicalPlan::new(LogicalNode::Terminal {
+                input: Box::new(LogicalNode::Traverse {
+                    input: Box::new(LogicalNode::Source(SourceSpec::LiteralKeys(vec![EntityKey(1)]))),
+                    spec: TraverseSpec::Hops {
+                        rel_kinds: vec![REL_BLOCKS],
+                        dir: EdgeDir::Out,
+                        min_hops: 1,
+                        max_hops: 2,
+                    },
+                }),
+                terminal: TerminalSpec::Ids,
+            });
             let mut trav_keys = extract_ids(
                 &qe.execute_with_dbs(ro, dbs, &schema, &trav_plan, budgets, &mut NoopReadRecorder, ExecMode::Optimized)
                     .unwrap(),
@@ -773,23 +761,21 @@ fn hardwood_runs_engine_all_five_projections_vec_and_query_e2e() {
             trav_keys.sort();
             assert_eq!(trav_keys, vec![EntityKey(2), EntityKey(4)]);
 
-            let rank_plan = LogicalPlan {
-                root: LogicalNode::Terminal {
-                    input: Box::new(LogicalNode::OrderSlice {
-                        input: Box::new(LogicalNode::Score {
-                            input: Box::new(LogicalNode::Source(SourceSpec::Type {
-                                type_id: TYPE_TASK,
-                                include_trashed: false,
-                            })),
-                            spec: ScoreSpec::RankIndex { index_id: IDX_RANK },
-                        }),
-                        order: OrderSpec::Score(OrderDir::Desc),
-                        after: None,
-                        limit: Some(5),
+            let rank_plan = LogicalPlan::new(LogicalNode::Terminal {
+                input: Box::new(LogicalNode::OrderSlice {
+                    input: Box::new(LogicalNode::Score {
+                        input: Box::new(LogicalNode::Source(SourceSpec::Type {
+                            type_id: TYPE_TASK,
+                            include_trashed: false,
+                        })),
+                        spec: ScoreSpec::RankIndex { index_id: IDX_RANK },
                     }),
-                    terminal: TerminalSpec::Ids,
-                },
-            };
+                    order: OrderSpec::Score(OrderDir::Desc),
+                    after: None,
+                    limit: Some(5),
+                }),
+                terminal: TerminalSpec::Ids,
+            });
             let rank_keys = extract_ids(
                 &qe.execute_with_dbs(ro, dbs, &schema, &rank_plan, budgets, &mut NoopReadRecorder, ExecMode::Optimized)
                     .unwrap(),
@@ -803,27 +789,21 @@ fn hardwood_runs_engine_all_five_projections_vec_and_query_e2e() {
             assert_eq!(hits[0].key, EntityKey(1));
             assert_eq!(hits[1].key, EntityKey(2));
 
-            let vec_plan = LogicalPlan {
-                root: LogicalNode::Terminal {
-                    input: Box::new(LogicalNode::OrderSlice {
-                        input: Box::new(LogicalNode::Score {
-                            input: Box::new(LogicalNode::Source(SourceSpec::Type {
-                                type_id: TYPE_TASK,
-                                include_trashed: false,
-                            })),
-                            spec: ScoreSpec::VectorNear {
-                                index_id: IDX_VEC,
-                                vector: vec![0.98, 0.05, 0.0, 0.0],
-                                top_k: 2,
-                            },
-                        }),
-                        order: OrderSpec::Score(OrderDir::Desc),
-                        after: None,
-                        limit: Some(2),
+            let vec_plan = LogicalPlan::new(LogicalNode::Terminal {
+                input: Box::new(LogicalNode::OrderSlice {
+                    input: Box::new(LogicalNode::Score {
+                        input: Box::new(LogicalNode::Source(SourceSpec::Type {
+                            type_id: TYPE_TASK,
+                            include_trashed: false,
+                        })),
+                        spec: ScoreSpec::VectorNear { index_id: IDX_VEC, vector: vec![0.98, 0.05, 0.0, 0.0], top_k: 2 },
                     }),
-                    terminal: TerminalSpec::Ids,
-                },
-            };
+                    order: OrderSpec::Score(OrderDir::Desc),
+                    after: None,
+                    limit: Some(2),
+                }),
+                terminal: TerminalSpec::Ids,
+            });
             let vec_out = qe
                 .execute_with_dbs(ro, dbs, &schema, &vec_plan, budgets, &mut NoopReadRecorder, ExecMode::Optimized)
                 .unwrap();
@@ -906,8 +886,8 @@ fn open_lowest_ten_count_in_selectivity_switches_between_order_and_filter_on_war
     let qe = QueryEngine::new(64);
     let budgets = ExecBudgets::default();
 
-    let make_plan = |status: &str, dir: OrderDir, limit: u64| LogicalPlan {
-        root: LogicalNode::Terminal {
+    let make_plan = |status: &str, dir: OrderDir, limit: u64| {
+        LogicalPlan::new(LogicalNode::Terminal {
             input: Box::new(LogicalNode::OrderSlice {
                 input: Box::new(LogicalNode::Filter {
                     input: Box::new(LogicalNode::Source(SourceSpec::Type {
@@ -921,7 +901,7 @@ fn open_lowest_ten_count_in_selectivity_switches_between_order_and_filter_on_war
                 limit: Some(limit),
             }),
             terminal: TerminalSpec::Ids,
-        },
+        })
     };
 
     let scope = Some(elmdb_storage::LockScopeId::fresh());

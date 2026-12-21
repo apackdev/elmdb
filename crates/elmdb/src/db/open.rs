@@ -274,7 +274,7 @@ impl Database {
     }
 
     /// Marks the database closed, waits for active operations to drain (using `Condvar` + `SeqCst` handshake),
-    /// syncs if drained & writable, and immediately drops the underlying `Engine<LmdbStore>` (`mdb_env_close`).
+    /// syncs if drained and writable, then releases the engine.
     /// Concurrent `close()` callers wait until closing finishes instead of returning prematurely.
     pub(super) fn close_inner(&self, timeout: Option<Duration>, propagate_sync_err: bool) -> Result<()> {
         let in_self_read_scope = self.has_active_read_scope();
@@ -326,13 +326,17 @@ impl Database {
                 timeout
             }
         };
+        let mut elected = false;
         let mut closed_store = false;
         let close_res = self.lifecycle.close(
             remaining_budget(),
             propagate_sync_err,
             read_only,
             in_self_op,
-            || self.hub.stop_watches(),
+            || {
+                elected = true;
+                self.hub.stop_watches();
+            },
             |eng| {
                 // Skip unbounded `eng.sync()` when `close_at_exit` skipped draining active ops so
                 // `close_at_exit` remains strictly bounded by `timeout` across all close phases.
@@ -354,7 +358,8 @@ impl Database {
                 sync_res
             },
         );
-        if !closed_store {
+        // A concurrent waiter owns only its own deadline, never the store.
+        if elected && !closed_store {
             // Even when active-op drain timed out (including `close_at_exit` / `Drop`, where
             // `lifecycle.close` returns `Ok(())` without invoking `on_drained_close`), close the
             // underlying store within the remaining budget so pending `waitDurable` waiters

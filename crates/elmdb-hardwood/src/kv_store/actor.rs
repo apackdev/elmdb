@@ -715,7 +715,7 @@ pub(super) fn run_actor_thread(
                 reply.send(store.changes(after));
             }
             ActorCmd::RefreshReadOnly { reply } => {
-                let res = store.refresh_read_only();
+                let res = store.refresh_read_only().and_then(|()| store.committed());
                 if res.is_ok() {
                     epoch_gen.fetch_add(1, Ordering::Release);
                 }

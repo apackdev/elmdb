@@ -109,8 +109,8 @@ def report_body():
         header.extend([f"Plan failed or incomplete sweep. Missing summaries for {missing}.",
                        f"Manual verification required for [this attempt]({os.environ['RUN']}).", ""])
     groups = [
-        ("Linux survivors and unconfirmed replays", linux),
-        ("Windows-only survivors and unconfirmed replays", windows),
+        ("Linux survivors and unconfirmed assignments", linux),
+        ("Windows-only survivors and unconfirmed assignments", windows),
         ("Untested / damaged mutants", damaged),
         ("Known failures from incomplete shards", partial),
     ]

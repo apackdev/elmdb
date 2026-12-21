@@ -874,7 +874,8 @@ class TwoStageSamplingAndPlanTests(unittest.TestCase):
         for case in cases:
             self.assertRegex(case, r"^crates/[^:]+\.rs:\d+:\d+: .+")
 
-    def worker_result(self, name, outcomes, *, prior=(), cap=None, explicit=None, workspace=None, extra=(), full=None, tree='tree1'):
+    def worker_result(self, name, outcomes, *, prior=(), cap=None, explicit=None, workspace=None, extra=(), full=None, tree='tree1',
+                      siblings=()):
         directory = contextlib.nullcontext(workspace) if workspace else tempfile.TemporaryDirectory()
         with directory as temp, contextlib.chdir(temp):
             path, line, _, _ = mid.site_key(name)
@@ -907,6 +908,10 @@ class TwoStageSamplingAndPlanTests(unittest.TestCase):
                 outcome = next(results)
                 folder = Path(argv[argv.index("-o") + 1]) / "mutants.out"
                 folder.mkdir(parents=True)
+                if isinstance(outcome, dict):
+                    for kind, cases in outcome.items():
+                        (folder / (kind + ".txt")).write_text("\n".join(cases) + "\n")
+                    return subprocess.CompletedProcess(argv, 2 if "missed" in outcome else 0)
                 if outcome == "damaged_then_interrupted":
                     (folder / "log.txt").write_text("No such file or directory")
                     record = {"summary": "Unviable", "log_path": "log.txt",
@@ -920,7 +925,7 @@ class TwoStageSamplingAndPlanTests(unittest.TestCase):
             with (
                 mock.patch.dict(os.environ, {"CI": "1", "MUTANT_HISTORY_FILE": "prior.json"}, clear=True),
                 mock.patch.object(mid, "_list_crate_mutants",
-                                  side_effect=lambda config, diff, *a, **kw: full if diff is None and full else [name]),
+                                  side_effect=lambda config, diff, *a, **kw: full if diff is None and full else [name, *siblings]),
                 mock.patch.object(subprocess, "check_output", side_effect=responses),
                 mock.patch.object(subprocess, "run", side_effect=run),
                 contextlib.redirect_stdout(io.StringIO()),
@@ -1128,6 +1133,17 @@ class TwoStageSamplingAndPlanTests(unittest.TestCase):
                         self.assertEqual(result, (1, []))
                         summary = Path(workspace) / "target/mutants-in-diff/summary.json"
                         self.assertEqual(json.loads(summary.read_text())["unconfirmed"], [case])
+
+    def test_downstream_unviable_on_a_shared_line_cannot_cover_a_missing_first_stage_result(self):
+        survivor = "crates/a/src/lib.rs:1:1: delete ! in f"
+        sibling = "crates/a/src/lib.rs:1:9: delete field value from Row"
+        for first, status in [({"missed": [survivor]}, 1), ({"missed": [survivor, sibling]}, 0)]:
+            with self.subTest(first=first), tempfile.TemporaryDirectory() as workspace:
+                second = {"caught": [survivor], "unviable": [sibling]}
+                result = self.worker_result(survivor, [first, second], siblings=[sibling], workspace=workspace)
+                self.assertEqual(result, (status, []))
+                summary = Path(workspace) / "target/mutants-in-diff/summary.json"
+                self.assertEqual(json.loads(summary.read_text())["unconfirmed"], [sibling] if status else [])
 
     def test_explicit_survivors_require_positive_identification_and_catches(self):
         old = "crates/a/src/lib.rs:1:1: delete ! in f"

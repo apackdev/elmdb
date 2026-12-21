@@ -1837,6 +1837,7 @@ def main(argv=None):
             s1_missed = filter_to_expected(lines_of(s1_out / "missed.txt"), assigned_set)
             s1_timeouts = filter_to_expected(lines_of(s1_out / "timeout.txt"), assigned_set)
             s1_damaged = filter_to_expected(_collect_damaged(s1_out), assigned_set)
+            unviable = set(filter_to_expected(lines_of(s1_out / "unviable.txt"), assigned_set))
             timeouts += s1_timeouts
             damaged += s1_damaged
             if s1_damaged:
@@ -1861,6 +1862,8 @@ def main(argv=None):
                 )
                 run2 = run_final(name, cmd2, s1_missed_set)
                 s2_caught = set(filter_to_expected(lines_of(results / "caught.txt"), s1_missed_set))
+                # A shared-line field mutation outside this stage cannot fill a gap in Stage 1.
+                unviable.update(filter_to_expected(lines_of(results / "unviable.txt"), s1_missed_set))
                 caught_now.update(s2_caught)
                 all_caught = caught | s1_caught | s2_caught
                 kept.write_text("".join(f"{mutant}\n" for mutant in sorted(all_caught)))
@@ -1882,6 +1885,7 @@ def main(argv=None):
             )
             run = run_final(name, cmd, assigned_set)
             s_caught = set(filter_to_expected(lines_of(results / "caught.txt"), assigned_set))
+            unviable = set(filter_to_expected(lines_of(results / "unviable.txt"), assigned_set))
             caught_now.update(s_caught)
             kept.parent.mkdir(parents=True, exist_ok=True)
             kept.write_text("".join(f"{mutant}\n" for mutant in sorted(caught | s_caught)))
@@ -1890,9 +1894,7 @@ def main(argv=None):
 
         # A successful invocation can select fewer cases than the planner listed. Every assignment
         # needs a terminal outcome. A Stage 1 miss alone leaves Stage 2 unaccounted for.
-        unreported = assigned_set.difference(caught_now, missed, timeouts, damaged, lines_of(results / "unviable.txt"))
-        if use_two_stage:
-            unreported.difference_update(lines_of(s1_out / "unviable.txt"))
+        unreported = assigned_set.difference(caught_now, missed, timeouts, damaged, unviable)
         # Replays require a catch even where an ordinary assignment permits a timeout or unviable build.
         unconfirmed.extend(sorted(unreported | ((required & assigned_set) - caught_now)))
         verified.update(caught_now)

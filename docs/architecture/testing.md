@@ -211,7 +211,7 @@ workspace target directory.
 - **Post-merge & weekly exhaustive sweep (`.github/workflows/mutants-main.yml`):** runs exhaustive (`--max-mutants 0`,
   up to 40 Linux shards with 20 at once, plus Windows-only) two-stage mutation testing on every push to `main` (per-commit concurrency
   group so back-to-back merges are never evicted) and on a weekly schedule. Failing sweeps open a commit-scoped GitHub
-  issue labelled `mutants` with a machine-readable list of misses and unconfirmed replays by platform.
+  issue labelled `mutants` with a machine-readable list of misses and unconfirmed assignments by platform.
   Only unfiltered main runs manage issues. Partial reports include known failures and missing shard IDs.
   Oversized reports link to the complete artifact and include its digest. Both require manual review.
   `verify-open-issues` reads every page, locates each reported Linux operation by its unchanged source,

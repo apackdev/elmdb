@@ -142,6 +142,41 @@ test('a terminal watch read rejects unmet barriers before retiring the watch', a
   expect(clock.pendingTimers).toBe(0);
 });
 
+test('an adapter defers its first wake and rejects pending delivery on fatal catch-up', async t => {
+  const { db, clock, read } = fixture(t);
+  // Keep adapter state separate from the wrapped native handle.
+  const adapter = new Proxy({} as typeof db, {
+    get(target, prop) {
+      if (typeof prop === 'symbol') return Reflect.get(target, prop);
+      if (prop === 'cursorReadReceipt') return undefined;
+      if (prop === 'catchUpCrossProcess') return () => { throw new EarsError('POISONED', 'failed wake'); };
+      const value = Reflect.get(db, prop, db);
+      return typeof value === 'function' ? value.bind(db) : value;
+    },
+  });
+  let wake: (() => void) | undefined;
+  const owner = createEarsEngine({
+    database: adapter, clock,
+    crossProcessWake: { subscribe(callback) { wake = callback; return () => { wake = undefined; }; } },
+  });
+  const delivered: unknown[] = [];
+  const watch = owner.read(() => {
+    const handle = owner.watch(read, n => delivered.push(n));
+    expect(wake).toBeUndefined();
+    return handle;
+  });
+  expect(wake).toBeDefined();
+  clock.advance(0);
+  owner.patch('d', { n: 1 });
+  const barrier = watch.caughtUp();
+  wake!();
+  await expect(barrier).rejects.toMatchObject({ code: 'POISONED' });
+  expect(wake).toBeUndefined();
+  clock.advance(1);
+  expect(delivered).toEqual([0]);
+  expect(owner.watches.activeCount).toBe(0);
+});
+
 test('a barrier requested by a standalone commit hook waits for the published batch', async t => {
   const { a, b, read, clock } = fixture(t);
   const delivered: unknown[] = [];

@@ -267,14 +267,11 @@ impl HardwoodKvStore {
             .unwrap_or(false)
     }
 
-    // A worker with an open lazy or eager unit already owns a private
-    // command queue. Waiting for a second actor could create a cycle.
-    fn worker_holds_actor_write(&self) -> bool {
-        try_with_actor_writes(|map| {
-            map.try_borrow().is_ok_and(|m| !m.is_empty())
-                && thread_reader::try_current_thread_id() != Some(self.actor.owner_thread)
-        })
-        .unwrap_or(false)
+    // An open lazy or eager unit already owns a private command queue.
+    // A read that needs another actor can form a cycle even on the target
+    // owner's thread. Direct owner reads do not wait on that actor.
+    fn holds_actor_write() -> bool {
+        try_with_actor_writes(|map| map.try_borrow().map_or(true, |m| !m.is_empty())).unwrap_or(false)
     }
 
     fn ensure_not_in_actor_read(&self) -> Result<(), HardwoodError> {
@@ -283,7 +280,9 @@ impl HardwoodKvStore {
                 "cannot issue actor command on a thread holding an active actor read snapshot".to_owned(),
             ));
         }
-        if self.is_in_actor_write() || self.worker_holds_actor_write() {
+        if self.is_in_actor_write()
+            || (thread_reader::try_current_thread_id() != Some(self.actor.owner_thread) && Self::holds_actor_write())
+        {
             return Err(HardwoodError::InvalidArgument(
                 "cannot issue actor command while holding a write transaction on this actor or another worker actor"
                     .to_owned(),
@@ -364,6 +363,18 @@ impl HardwoodKvStore {
 
     pub fn committed(&self) -> Result<Seq, HardwoodError> {
         self.ensure_not_in_actor_read()?;
+        if !self.actor.read_only
+            && thread_reader::try_current_thread_id() == Some(self.actor.owner_thread)
+            && let Ok(guard) = self.acquire_owner_reader_hw()
+            && let ThreadReaderHandle::ReadWrite(db) = &guard.reader.as_ref().expect("reader present").handle
+        {
+            return Ok(db.committed());
+        }
+        if Self::holds_actor_write() {
+            return Err(HardwoodError::InvalidArgument(
+                "cannot queue a head read inside a write transaction".to_owned(),
+            ));
+        }
         if self.actor.read_only {
             // A valid ReadOnly snapshot can lag indefinitely. Sample a fresh head
             // at a delivery barrier and expire cached readers through epoch_gen.
@@ -372,12 +383,6 @@ impl HardwoodKvStore {
                 .cmd_queue
                 .call(|reply| ActorCmd::RefreshReadOnly { reply })
                 .map_err(|_| HardwoodError::Closed)?;
-        }
-        if thread_reader::try_current_thread_id() == Some(self.actor.owner_thread)
-            && let Ok(guard) = self.acquire_owner_reader_hw()
-            && let ThreadReaderHandle::ReadWrite(db) = &guard.reader.as_ref().expect("reader present").handle
-        {
-            return Ok(db.committed());
         }
         let (tx, rx) = oneshot();
         self.actor.cmd_queue.send(ActorCmd::Committed { reply: tx }).map_err(|_| HardwoodError::Closed)?;
@@ -691,10 +696,9 @@ impl HardwoodKvStore {
     }
 
     fn begin_read_with_kept(&self, kept: bool) -> Result<HardwoodActorReadTxn, StorageError> {
-        if self.is_in_actor_write() || self.worker_holds_actor_write() {
+        if Self::holds_actor_write() {
             return Err(StorageError::InvalidArgument(
-                "cannot begin an actor read while holding a write transaction on this actor or another worker actor"
-                    .to_owned(),
+                "cannot begin an actor read while holding a write transaction".to_owned(),
             ));
         }
         type ReusedActorRead = Option<(Arc<Queue<RoCmd>>, u64)>;

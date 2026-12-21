@@ -710,9 +710,15 @@ mod stage1c2b_dump_tests {
         fs::write(&file, serde_json::to_vec(&payload).unwrap()).unwrap();
         assert_eq!(load(&file, &dest).unwrap().entities, 257);
         let restored = Database::open_existing(&dest, Default::default()).unwrap();
+        let second = dir.path().join("again.json");
+        dump(&restored, &second).unwrap();
+        let round_trip = parse_dump(&fs::read(second).unwrap()).unwrap();
         for key in [1u64, 257] {
+            let peer = format!("n{}", 258 - key);
             let row = restored.get_row(&format!("n{key}")).unwrap().unwrap();
-            assert_eq!(row.fields["peer"], CanonicalValue::EntityRef(258 - key));
+            assert_eq!(row.fields["peer"], CanonicalValue::String(peer.clone()));
+            let raw = round_trip.entities.iter().find(|r| r.key == key).unwrap();
+            assert!(matches!(&raw.fields["peer"], DumpValue::EntityRef(id) if id == &peer));
         }
         let broken = dir.path().join("broken");
         payload["entities"][256]["fields"].as_object_mut().unwrap().remove("text");

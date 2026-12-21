@@ -142,7 +142,7 @@ export interface EarsAdmin {
   clear(): void;
   /** Subscribes a listener invoked when another process commits (even with zero live watches). */
   onFoundElsewhere(listener: () => void): () => void;
-  /** Returns `true` once when another process committed since the previous call, refreshing active watches. */
+  /** Refreshes watches and reports external changes or a gap in retained history once. */
   changedElsewhere(): boolean;
   /** Returns the replacement epoch if another process replaced/cleared/reset the database, else `undefined`. */
   replacedElsewhere(): number | undefined;
@@ -512,7 +512,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
    * safely, e.g. while inside a write transaction).
    */
   const checkTrackedCleanHead = (entry: ClosureWatchEntry): number | null => {
-    if (!entry.hasTracked || isInWriteTxn()) return null;
+    if (!entry.hasTracked || db.readOnly || isInWriteTxn()) return null;
     try {
       // Capture `headBefore` BEFORE checking ranges so a concurrent cross-process commit landing
       // after `trackedWatchChanged` can never be marked as already observed.
@@ -550,7 +550,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     }
   };
 
-  const stopAllClosureWatches = (permanent: boolean): void => {
+  const stopAllClosureWatches = (permanent = false, failure?: EarsError): void => {
     if (permanent) {
       closureWatchesClosed = true;
     }
@@ -563,7 +563,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       } catch {
         // Best-effort if database was already closed.
       }
-      settleBarriers(entry);
+      settleBarriers(entry, failure);
     }
     closureWatches.clear();
   };
@@ -605,7 +605,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         }
         return ran;
       },
-      stopAll: (permanent = false) => stopAllClosureWatches(permanent),
+      stopAll: stopAllClosureWatches,
       ownsOuterUnit: () => shared.owner === pump,
     },
     options.warn,
@@ -1183,9 +1183,9 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
 
   const runReadScope = <T, R>(fn: () => T, invoke: (callback: () => T) => R, label: 'read' | 'transact'): R => {
     const finish = observer?.start({ kind: 'read', ops: 1, watch: false, inUnit: isInWriteTxn() });
-    const result = invokeScope(fn, callback => cursors.hasActiveUnit
+    const result = invokeScope(fn, callback => inScope(shared, () => cursors.hasActiveUnit
       ? runTransaction(() => invoke(callback))
-      : invoke(callback), label, finish);
+      : invoke(callback)), label, finish);
     finish?.({ outcome: 'ok', requestBytes: 0, responseBytes: 0 });
     return result;
   };
@@ -1508,9 +1508,9 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
             let receipt: { value: unknown; readSeq: number };
             for (let attempt = 0; ; attempt++) {
               try {
-                receipt = db.readTrackedWatch(entry.watchId, () => runSyncCallback(
+                receipt = inScope(shared, () => db.readTrackedWatch(entry.watchId, () => runSyncCallback(
                   read, undefined, 'watch(read, heard) read callback must be synchronous',
-                ));
+                )));
                 break;
               } catch (error) {
                 const mapped = toEarsError(error);

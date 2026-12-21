@@ -126,7 +126,9 @@ impl Database {
     /// Reads bounded entity deltas from `TREE_FEED` (`api-decisions.md` §14).
     ///
     /// Inside an active unit, strictly bounds the scan at `<= BE(read_seq)` and never calls
-    /// `Db::changes()`.
+    /// `Db::changes()`. Outside a unit this queues behind feed pruning.
+    /// If another database's transaction owns the thread, the actor read
+    /// returns `InvalidArgument` to avoid a circular wait.
     pub fn changed_since(&self, types: &[&str], position: &ChangedPosition, limit: usize) -> Result<ChangedEntities> {
         if self.has_active_txn() {
             return self.read_scoped(|view| view.changed_since(types, position, limit));

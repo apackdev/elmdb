@@ -409,6 +409,10 @@ fn pr268_batch1_transact_map_full_grows_for_retry_and_cross_db_nested_locks_and_
 
     let read_body = db1
         .transact_scoped(TransactOptions::default(), || {
+            // Standalone feed reads have to wait on the actor even for its
+            // owner. Direct row reads can safely use the owner reader.
+            let err = db2.changed_since(&["doc"], &ChangedPosition::at(Seq::NONE), 1).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidArgument);
             let fetched = db2.get_row("other")?.expect("db2 row visible inside db1.transact_scoped()");
             let text = match fetched.fields.get("body") {
                 Some(CanonicalValue::String(s)) => s.clone(),

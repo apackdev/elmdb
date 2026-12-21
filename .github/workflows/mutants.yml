@@ -223,10 +223,9 @@ jobs:
       - if: always() && github.event_name == 'pull_request'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: mutant-cases-linux-${{ matrix.shard }}
+          name: mutant-cases-${{ github.event.number }}-${{ github.run_attempt }}-linux-${{ matrix.shard }}
           path: target/mutants-in-diff/failures.json
           if-no-files-found: error
-          overwrite: true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
@@ -293,10 +292,9 @@ jobs:
       - if: always() && github.event_name == 'pull_request'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: mutant-cases-windows
+          name: mutant-cases-${{ github.event.number }}-${{ github.run_attempt }}-windows
           path: target/mutants-in-diff/failures.json
           if-no-files-found: error
-          overwrite: true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
@@ -326,16 +324,16 @@ jobs:
           path: history
       - if: env.ARCHIVE == 'true'
         run: test -f history/mutant-cases-base/prior.json
-      # Retrying an old shard can reuse its original plan. Preserve newer misses before publishing again.
-      - if: env.ARCHIVE == 'true' && github.run_attempt > 1
+      # Also fold in workers whose publisher never completed, including an overlapping cancelled run.
+      - if: env.ARCHIVE == 'true'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: source
           persist-credentials: false
-      - if: env.ARCHIVE == 'true' && github.run_attempt > 1
+      - if: env.ARCHIVE == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 source/scripts/mutant_history.py > history/latest.json
+        run: python3 source/scripts/mutant_history.py --publish history
       - if: env.ARCHIVE == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -344,7 +342,7 @@ jobs:
           if-no-files-found: error
           overwrite: true
       # Publish first so even a stale retry carries every failure into the next plan.
-      - if: env.ARCHIVE == 'true' && github.run_attempt > 1
+      - if: env.ARCHIVE == 'true'
         run: python3 source/scripts/mutant_history.py --check-retry history
       - env:
           RESULTS: ${{ join(needs.*.result, ' ') }}

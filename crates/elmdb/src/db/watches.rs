@@ -446,7 +446,7 @@ impl Database {
                         out.resolved_ext_ids,
                         seed,
                         &mut out.remaining_heap_bytes,
-                        None,
+                        ExecBudgets::default(),
                     )?;
                     let explain = spec.spec.explain.then_some(&out.explain);
                     let ans = materialize_query_answer_canonical(
@@ -542,7 +542,7 @@ impl Database {
                         out.resolved_ext_ids,
                         seed,
                         &mut out.remaining_heap_bytes,
-                        None,
+                        ExecBudgets::default(),
                     )?;
                     let explain = spec.spec.explain.then_some(&out.explain);
                     let ans = materialize_query_answer_canonical(

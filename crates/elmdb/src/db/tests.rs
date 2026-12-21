@@ -2274,8 +2274,15 @@ fn pre_resolve_source_ids_batches_multi_id_sources_and_skips_singleton_or_type()
             let mut from_plan = FxHashMap::default();
             from_plan.insert(k1, "from-plan-d1".into());
             let seed = vec![SourceId { key: Some(k1), name: Some("from-seed-ignored") }];
-            let mut pref =
-                super::prefetch_unresolved_ext_ids_in_txn(ro, &dbs, &graph_res, from_plan, seed, &mut remaining, None)?;
+            let mut pref = super::prefetch_unresolved_ext_ids_in_txn(
+                ro,
+                &dbs,
+                &graph_res,
+                from_plan,
+                seed,
+                &mut remaining,
+                ExecBudgets::default(),
+            )?;
             assert_eq!(pref.resolve(k1).as_deref(), Some("from-plan-d1"));
             assert_eq!(pref.resolve(k1), None, "take_once must move from_plan entry on first resolve");
             assert_eq!(pref.resolve(k2).as_deref(), Some("d2"));
@@ -2293,7 +2300,7 @@ fn pre_resolve_source_ids_batches_multi_id_sources_and_skips_singleton_or_type()
             FxHashMap::default(),
             Vec::new(),
             &mut short,
-            None,
+            ExecBudgets::default(),
         );
         assert!(matches!(err, Err(e) if e.code == ErrorCode::ResourceLimit));
         let mut pref_shared = super::prefetch_unresolved_ext_ids_in_txn(
@@ -2303,7 +2310,7 @@ fn pre_resolve_source_ids_batches_multi_id_sources_and_skips_singleton_or_type()
             FxHashMap::default(),
             seed_only,
             &mut remaining,
-            None,
+            ExecBudgets::default(),
         )?;
         assert_eq!(pref_shared.resolve(k1).as_deref(), Some("seeded-d1"));
         assert_eq!(pref_shared.resolve(k1).as_deref(), Some("seeded-d1"), "shared Ids must clone repeatedly");
@@ -2362,7 +2369,7 @@ fn pre_resolve_source_ids_batches_multi_id_sources_and_skips_singleton_or_type()
                 FxHashMap::default(),
                 Vec::new(),
                 &mut remaining,
-                None,
+                ExecBudgets::default(),
             )?;
             assert_eq!(pref_arm.resolve(k1).as_deref(), expected_k1);
             assert_eq!(pref_arm.resolve(k2).as_deref(), expected_k2);

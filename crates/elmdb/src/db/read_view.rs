@@ -235,7 +235,7 @@ impl<'a, 's> ReadView<'a, 's> {
             std::mem::take(&mut out.resolved_ext_ids),
             seed,
             &mut out.remaining_heap_bytes,
-            budgets.cancel,
+            budgets,
         )?;
         Ok((plan, out, prefetched))
     }

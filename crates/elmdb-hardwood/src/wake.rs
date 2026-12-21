@@ -39,7 +39,7 @@ const HARDWOOD_EPOCHS_TREE: &[u8] = b"\0epochs";
 type StartupSignal = Arc<(Mutex<Option<Result<(), HardwoodError>>>, Condvar)>;
 
 /// Listener invoked on an external data change or a gap in retained history.
-pub type ExternalChangeListener = Arc<dyn Fn(Seq) + Send + Sync + 'static>;
+pub type ExternalChangeListener = std::sync::Arc<dyn Fn(Seq) + Send + Sync + 'static>;
 
 /// Result of polling for external commits since the handle's last observed sequence.
 #[derive(Debug)]
@@ -169,7 +169,7 @@ impl WakeState {
         self.prune_local_through(head_seq);
         if external {
             self.pending_changed_elsewhere = Some(head_seq);
-            let cbs = self.listeners.iter().map(|(_, cb)| Arc::clone(cb)).collect();
+            let cbs = self.listeners.iter().map(|(_, cb)| std::sync::Arc::clone(cb)).collect();
             AdvanceOutcome::Advanced { found_elsewhere: true, listeners: cbs }
         } else {
             AdvanceOutcome::Advanced { found_elsewhere: false, listeners: Vec::new() }

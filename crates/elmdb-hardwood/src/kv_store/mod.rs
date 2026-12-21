@@ -672,7 +672,8 @@ impl HardwoodKvStore {
     pub fn on_found_elsewhere(&self, listener: ExternalChangeListener) -> Result<u64, HardwoodError> {
         self.ensure_not_in_actor_read()?;
         let scope = self.actor.lock_scope;
-        let listener: ExternalChangeListener = Arc::new(move |seq| run_store_callback(scope, || listener(seq)));
+        let listener: ExternalChangeListener =
+            std::sync::Arc::new(move |seq| run_store_callback(scope, || listener(seq)));
         let (tx, rx) = oneshot();
         self.actor
             .cmd_queue

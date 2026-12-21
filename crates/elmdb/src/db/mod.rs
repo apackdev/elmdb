@@ -559,10 +559,10 @@ fn prefetch_unresolved_ext_ids_in_txn<'s, R: KvRead>(
     from_plan: FxHashMap<EntityKey, String>,
     mut seed: Vec<SourceId<'s>>,
     remaining: &mut usize,
-    cancel: Option<&std::sync::atomic::AtomicBool>,
+    budgets: ExecBudgets<'_>,
 ) -> Result<PrefetchedExtIds<'s>> {
     let mut used = 0;
-    let mut budget = elmdb_wire::ScanBudget::new(&mut used, *remaining, cancel);
+    let mut budget = elmdb_wire::ScanBudget::new(&mut used, *remaining, budgets.cancel);
     budget.check_cancel()?;
     seed.retain(|id| id.key.is_some_and(|k| !from_plan.contains_key(&k)));
     let take_once = matches!(

@@ -3171,3 +3171,17 @@ fn collector_growth_stops_at_a_non_power_of_two_limit() {
     assert_eq!(collector.into_vec(&mut budget).unwrap_err().code, ErrorCode::ResourceLimit);
     assert_eq!(budget.used(), 3 * slot);
 }
+
+#[test]
+fn a_full_heap_breaks_score_ties_by_entity_then_chunk() {
+    let mut used = 0;
+    let slot = size_of::<VectorHit>();
+    let mut budget = ScanBudget::new(&mut used, 4 * slot, None);
+    let hit = |key, chunk| VectorHit { key: EntityKey(key), chunk, score: 0.5 };
+    let mut collector = query::BoundedHitCollector::new(2, false);
+    for candidate in [hit(3, 0), hit(2, 7), hit(3, 0), hit(4, 0), hit(1, 1), hit(2, 6), hit(2, 6)] {
+        collector.push(candidate, &mut budget).unwrap();
+    }
+    assert_eq!(budget.used(), 2 * slot);
+    assert_eq!(collector.into_vec(&mut budget).unwrap(), [hit(1, 1), hit(2, 6)]);
+}

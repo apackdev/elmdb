@@ -690,8 +690,10 @@ impl BoundedHitCollector {
             }
             self.heap.push(hit);
         } else if let Some(mut worst) = self.heap.peek_mut()
-            && hit < *worst
+            && hit.cmp(&worst).is_lt()
         {
+            // Equal means identical score, entity and chunk. Only take a
+            // mutable reference (and reheapify) for a strict improvement.
             *worst = hit;
         }
         Ok(())

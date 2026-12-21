@@ -835,6 +835,17 @@ class TwoStageSamplingAndPlanTests(unittest.TestCase):
         self.assertEqual(plan["digest"], mid.plan_mutants(crates, 150, history=names, shard_count=len(shards))[0]["digest"])
         self.assertEqual([m for sh in shards for m in sh["elmdb-query"]], names)
 
+    def test_time_budget_is_independent_of_parallelism_and_includes_split_setup(self):
+        cases = [f"f.rs:{i}:3: op{i}" for i in range(1, 49)]
+        crates = {"elmdb-query": cases}
+        plan, shards, required = mid.plan_mutants(crates, 150, history=cases)
+        self.assertEqual(len(shards), 12)
+        self.assertEqual(required, set(cases))
+        self.assertLessEqual(max(plan["seconds"]), mid.PR_WORK_SECONDS)
+        self.assertEqual(plan, mid.plan_mutants(crates, 150, history=cases, shard_count=12)[0])
+        limited = mid.plan_mutants(crates, 150, history=cases, max_shards=8)[0]
+        self.assertGreater(max(limited["seconds"]), mid.PR_WORK_SECONDS)
+
     def test_checked_in_regressions_are_unique_cargo_mutants_names(self):
         cases = Path(__file__).with_name("mutant-regressions.txt").read_text(encoding="utf-8").splitlines()
         cases = [line for line in cases if line and not line.startswith("#")]

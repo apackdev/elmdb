@@ -20,6 +20,10 @@ on:
       files:
         description: Optional space-separated Rust file paths or globs forwarded as --file filters
         required: false
+      sample_pr:
+        description: Optional PR number whose deterministic sample to reproduce on this ref
+        required: false
+        type: string
       exhaustive:
         description: Run every mutant without the 150-mutant PR cap (slower on large diffs)
         type: boolean
@@ -50,10 +54,10 @@ jobs:
     env:
       BASE: ${{ inputs.base || 'HEAD^1' }}
       MAX_MUTANTS: ${{ (github.event_name == 'workflow_dispatch' && inputs.exhaustive == true) && '0' || '150' }}
-      MAX_SHARDS: ${{ (github.event_name == 'workflow_dispatch' && inputs.exhaustive == true) && '40' || '8' }}
+      MAX_SHARDS: 40
       MUTANT_FILES: ${{ inputs.files }}
       ONLY_SHARD: ${{ inputs.shard }}
-      SEED: ${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.number) || github.sha }}
+      SEED: ${{ (github.event_name == 'pull_request' || inputs.sample_pr) && format('pr-{0}', github.event.number || inputs.sample_pr) || github.sha }}
     outputs:
       shards: ${{ steps.plan.outputs.shards }}
       shard_count: ${{ steps.plan.outputs.shard_count }}
@@ -98,6 +102,10 @@ jobs:
       - id: plan
         run: |
           set -euo pipefail
+          if [[ "$SEED" != "$GITHUB_SHA" && ! "$SEED" =~ ^pr-[1-9][0-9]*$ ]]; then
+            echo "::error::sample_pr must be a positive PR number"
+            exit 1
+          fi
           if [ "${{ steps.scope.outputs.rust }}" != "true" ]; then
             {
               echo "shards=[0]"
@@ -204,6 +212,7 @@ jobs:
           name: mutant-cases-base
       - env:
           MUTANT_FILES: ${{ inputs.files }}
+          SAMPLE_SEED: ${{ needs.plan.outputs.seed }}
         run: |
           args=(
             "$BASE" 2
@@ -211,7 +220,7 @@ jobs:
             --shard "${{ matrix.shard }}/${{ needs.plan.outputs.shard_count }}"
             --expect-plan "${{ needs.plan.outputs.linux_digest }}"
             --max-mutants "${{ needs.plan.outputs.max_mutants }}"
-            --seed "${{ needs.plan.outputs.seed }}"
+            --seed "$SAMPLE_SEED"
           )
           if [ -n "$MUTANT_FILES" ]; then
             read -ra file_globs <<< "$MUTANT_FILES"
@@ -237,7 +246,7 @@ jobs:
   windows:
     name: mutants in the change (Windows-only code)
     needs: [plan]
-    if: (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.exhaustive == true)) && needs.plan.outputs.has_windows == 'true'
+    if: (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && (inputs.exhaustive == true || inputs.sample_pr))) && needs.plan.outputs.has_windows == 'true'
     runs-on: windows-latest
     timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' && inputs.exhaustive == true) && 350 || 30 }}
     env:
@@ -273,6 +282,7 @@ jobs:
           name: mutant-cases-base
       - env:
           MUTANT_FILES: ${{ inputs.files }}
+          SAMPLE_SEED: ${{ needs.plan.outputs.seed }}
         run: |
           args=(
             "$BASE" 2
@@ -280,7 +290,7 @@ jobs:
             --copy-target
             --expect-plan "${{ needs.plan.outputs.windows_digest }}"
             --max-mutants "${{ needs.plan.outputs.max_mutants }}"
-            --seed "${{ needs.plan.outputs.seed }}"
+            --seed "$SAMPLE_SEED"
           )
           if [ -n "$MUTANT_FILES" ]; then
             read -ra file_globs <<< "$MUTANT_FILES"

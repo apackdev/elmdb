@@ -1075,7 +1075,10 @@ def recent_costs(required, recent):
     return expensive
 
 
-def plan_mutants(per_crate, max_mutants=0, per_shard=20, max_shards=8, seed="default",
+PR_WORK_SECONDS = 1000  # Reserve 500s of a 25-minute job for toolchain setup and pre-warming.
+
+
+def plan_mutants(per_crate, max_mutants=0, per_shard=20, max_shards=40, seed="default",
                  regressions=(), history=(), shard_count=None, recent=None, contexts=None):
     ordered = {c: sorted(items, key=site_key) for c, items in sorted(per_crate.items())}
     total = sum(map(len, ordered.values()))
@@ -1088,13 +1091,14 @@ def plan_mutants(per_crate, max_mutants=0, per_shard=20, max_shards=8, seed="def
         chosen = required.union(sampled[crate])
         selected[crate] = [m for m in entries if m in chosen]
     effective = sum(map(len, selected.values()))
+    size_by_time = shard_count is None and max_mutants > 0
     if shard_count is None:
         shard_count = min(max_shards, math.ceil(effective / per_shard))
-        # A live PR miss previously needed a second stage. Historical, fixed cases use the crate average.
-        if max_mutants and effective:
-            _, single = balance(selected, 1, expensive)
-            shard_count = min(max_shards, effective, max(shard_count, math.ceil(single[0] / 1100)))
+    # Include setup duplicated at the actual cuts. Workers reproduce the frozen count.
     shards, loads = balance(selected, shard_count, expensive)
+    while size_by_time and shard_count < min(max_shards, effective) and max(loads) > PR_WORK_SECONDS:
+        shard_count += 1
+        shards, loads = balance(selected, shard_count, expensive)
     # Workers independently enumerate the tree. Reject even a single shifted assignment.
     manifest = [[site_key(m) for items in shard.values() for m in items] for shard in shards]
     digest = hashlib.sha256(json.dumps([manifest, sorted(map(site_key, required))]).encode()).hexdigest()
@@ -1298,7 +1302,7 @@ def parse_args(argv=None):
     parser.add_argument("--expect-plan", help="reject a worker selection that differs from the planner digest")
     parser.add_argument("--seed", default="default", help="deterministic seed for --max-mutants stratified sampling")
     parser.add_argument("--per-shard", type=int, default=20, help="target mutants per runner shard in --plan mode")
-    parser.add_argument("--max-shards", type=int, default=8, help="maximum runner shards in --plan mode")
+    parser.add_argument("--max-shards", type=int, default=40, help="maximum runner shards in --plan mode")
     parser.add_argument("--copy-target", action="store_true",
                         help="pass --copy-target true to cargo-mutants to reuse a pre-warmed target/ directory")
     parser.add_argument("--single-stage", action="store_true",

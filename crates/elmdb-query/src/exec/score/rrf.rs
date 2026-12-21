@@ -66,7 +66,7 @@ impl RrfLeg<'_> {
             if i.is_multiple_of(BATCH_SIZE) {
                 ctx.check_cancel()?;
             }
-            if candidate.known + candidate.missing < floor
+            if candidate.upper < floor
                 || self.hits.binary_search_by_key(&candidate.key, |p| p.0).is_ok()
                 || self.points.binary_search_by_key(&candidate.key, |p| p.0).is_ok()
             {
@@ -101,7 +101,7 @@ impl RrfLeg<'_> {
 struct RrfCandidate {
     key: EntityKey,
     known: f64,
-    missing: f64,
+    upper: f64,
 }
 
 impl RrfCandidate {
@@ -110,8 +110,8 @@ impl RrfCandidate {
     }
 }
 
-// Merge contributions in input order to match exhaustive floating-point
-// addition exactly. Reuse the same buffer after resolving point ranks.
+// Add both bounds in input order. Summing unknown contributions separately
+// can round the upper bound below the exhaustive score and prune a winner.
 fn bounds<R: KvRead>(
     ctx: &ExecCtx<'_, R>,
     legs: &[RrfLeg<'_>],
@@ -121,7 +121,7 @@ fn bounds<R: KvRead>(
 ) -> Result<f64> {
     for candidate in candidates.iter_mut() {
         candidate.known = 0.0;
-        candidate.missing = 0.0;
+        candidate.upper = 0.0;
     }
     let mut unseen = 0.0;
     for leg in legs {
@@ -140,8 +140,9 @@ fn bounds<R: KvRead>(
             let hit = hits.next_if(|p| p.0 == candidate.key);
             if let Some((_, score)) = hit.or(point) {
                 candidate.known += score;
+                candidate.upper += score;
             } else {
-                candidate.missing += upper;
+                candidate.upper += upper;
             }
         }
     }
@@ -236,7 +237,7 @@ pub(super) fn bounded<R: KvRead>(
         ctx.charge_heap(scratch)?;
         let mut candidates = Vec::with_capacity(total);
         for leg in &legs {
-            candidates.extend(leg.hits.iter().map(|&(key, _)| RrfCandidate { key, known: 0.0, missing: 0.0 }));
+            candidates.extend(leg.hits.iter().map(|&(key, _)| RrfCandidate { key, known: 0.0, upper: 0.0 }));
         }
         candidates.sort_unstable_by_key(|c| c.key);
         candidates.dedup_by_key(|c| c.key);
@@ -256,8 +257,10 @@ pub(super) fn bounded<R: KvRead>(
                 candidates.select_nth_unstable_by(limit - 1, RrfCandidate::best_first);
             }
             let kth = candidates[limit - 1].known;
-            if candidates[..limit].iter().all(|c| c.missing == 0.0)
-                && candidates[limit..].iter().all(|c| kth > c.known + c.missing)
+            // Nonnegative additions are monotone. Equal endpoints prove the
+            // exact rounded result, even when an unseen term rounds away.
+            if candidates[..limit].iter().all(|c| c.known == c.upper)
+                && candidates[limit..].iter().all(|c| kth > c.upper)
             {
                 // Allocate just the page. Moving the entire candidate vector
                 // into collect() can retain its large allocation.

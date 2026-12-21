@@ -5338,6 +5338,28 @@ fn stage_d2_scan_budgets_count_pushdown_and_rrf_ta_exactness() {
         );
 
         let mut ctx_ret = ctx_c;
+        // A filtered leg reserves space before it can discover that none
+        // of its candidates score. Returning an empty leg frees that space.
+        let absent: FxHashSet<_> = (1_000..1_004).map(EntityKey).collect();
+        let reserved = absent.len() * size_of::<(EntityKey, f64)>();
+        for spec in [
+            ScoreSpec::RankIndex { index_id: idx_rk },
+            ScoreSpec::RecencyDecay { field: f_num, half_life_ms: 1.0, now_ms: 100 },
+        ] {
+            ctx_ret.budgets.max_heap_bytes = reserved - 1;
+            let err = eval_score_signal(&mut ctx_ret, &src(), &spec, Some(&absent), None).unwrap_err();
+            assert_eq!(err.code, ErrorCode::ResourceLimit);
+            ctx_ret.heap_used = 0;
+            ctx_ret.budgets.max_heap_bytes = reserved;
+            let hits = eval_score_signal(&mut ctx_ret, &src(), &spec, Some(&absent), None)?;
+            assert_eq!(hits.capacity(), 0);
+            assert_eq!(ctx_ret.heap_used, 0);
+        }
+        ctx_ret.budgets = ExecBudgets::default();
+        let literal = LogicalNode::Source(SourceSpec::LiteralKeys(vec![k0]));
+        let recency = ScoreSpec::RecencyDecay { field: f_num, half_life_ms: 1.0, now_ms: 0 };
+        let hits = eval_score_signal(&mut ctx_ret, &literal, &recency, None, None)?;
+        assert_eq!(hits, [(k0, 1.0)]);
         ctx_ret.raw_row_cache.insert(EntityKey(1), vec![0u8; 10]);
         ctx_ret.resolved_ext_ids.insert(EntityKey(2), "abc".into());
         assert_eq!(score::ctx_retained_cache_bytes(&ctx_ret), (10 + 48) + (3 + 48));
@@ -6228,6 +6250,74 @@ fn covering_aggregates_release_duplicate_postings_and_charge_both_extrema() {
         assert_eq!(result.result, QueryResult::MinMax { min: Some(lo), max: Some(hi) });
         assert_eq!(budget - result.remaining_heap_bytes, 2 * 256);
         assert_eq!(run(TerminalSpec::MinMax(field), 3 * 256 - 1).unwrap_err().code, ErrorCode::ResourceLimit);
+    }
+}
+
+#[test]
+fn rrf_rounds_unresolved_contributions_in_leg_order_before_pruning_ties() {
+    use elmdb_engine::{RawField, RawFieldKind, RawIndex, RawIndexKind, RawSchema, RawType};
+    use elmdb_projections::{BuildPolicy, ProjectionRegistry};
+    use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
+    use elmdb_wire::WireOp;
+
+    let fields = [("body".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false })].into();
+    let indexes = [("fts".into(), RawIndex { kind: RawIndexKind::Text { fields: vec![("body".into(), 1)] } })].into();
+    let types = [("Doc".into(), RawType { fields, indexes, ..Default::default() })].into();
+    let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+    let engine =
+        Engine::open_with_options(SimKvStore::new(SimKvConfig::default()), SimClock::default(), reg, false).unwrap();
+    engine.set_schema(&RawSchema { types, relations: BTreeMap::new() }).unwrap();
+    // Equal lengths put the first key at rank 257 for "common", just
+    // outside the initial window, and the second key at rank 1.
+    let docs: Vec<_> = (0..257)
+        .map(|i| {
+            let body = match i {
+                0 => "alpha common filler filler",
+                1 => "bravo common common common",
+                _ => "filler filler common common",
+            };
+            WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some(format!("doc-{i}")),
+                fields: vec![("body".into(), CanonicalValue::String(body.into()))],
+            }
+        })
+        .collect();
+    engine.execute_batch(&docs).unwrap();
+    let schema = engine.schema();
+    let type_id = schema.type_by_name("Doc").unwrap().id;
+    let leg = |term: &str| ScoreSpec::Bm25f {
+        index_id: schema.indexes[0].id,
+        query: term.into(),
+        require_all: false,
+        prefix: false,
+        phrase: None,
+        top_k: None,
+    };
+    // Alpha scores (1 + 192ε/258) + ε/2 = 1 + 2ε, tying Bravo.
+    // Reordering to (1 + ε/2) + 192ε/258 rounds down to 1 + ε.
+    let eps = f64::EPSILON;
+    let inputs =
+        vec![(leg("alpha"), 2.0), (leg("common"), 192.0 * eps), (leg("alpha"), eps), (leg("bravo"), 2.0 - 188.0 * eps)];
+    let plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Score {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false })),
+                spec: ScoreSpec::Fuse { inputs, method: FuseMethod::Rrf { k: 1.0 } },
+            }),
+            order: OrderSpec::Score(OrderDir::Desc),
+            after: None,
+            limit: Some(1),
+        }),
+        terminal: TerminalSpec::Hits { fields: None, highlights: false },
+    });
+    let qe = QueryEngine::default();
+    let winner = engine.get_row("doc-0").unwrap().unwrap().key;
+    for mode in [ExecMode::ForceUnoptimizedScan, ExecMode::Optimized] {
+        let out = qe.execute_with_mode(&engine, &plan, ExecBudgets::default(), mode).unwrap();
+        let QueryResult::Hits(hits) = out.result else { panic!("expected hits") };
+        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0].key, hits[0].score), (winner, 1.0 + 2.0 * eps));
     }
 }
 

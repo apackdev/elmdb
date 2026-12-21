@@ -300,6 +300,57 @@ pub(super) fn guide_fuzzy_dfa_key(dfa: &DFA, max_ext_len: usize, cur: &str) -> G
     GuidedAction::Stop
 }
 
+/// Charge the entire result buffer before allocation, including when many
+/// candidates have no score. A borrowed candidate set needs no key copy.
+fn score_candidates<R: KvRead>(
+    ctx: &mut ExecCtx<'_, R>,
+    input: &LogicalNode,
+    candidates: Option<&FxHashSet<EntityKey>>,
+    limit: Option<u64>,
+    mut score: impl FnMut(&mut ExecCtx<'_, R>, EntityKey) -> Result<Option<f64>>,
+) -> Result<Vec<(EntityKey, f64)>> {
+    let pair_bytes = size_of::<(EntityKey, f64)>();
+    let mut out = if let Some(keys) = candidates {
+        ctx.charge_heap(keys.len().saturating_mul(pair_bytes))?;
+        let mut out = Vec::with_capacity(keys.len());
+        for &key in keys {
+            ctx.check_cancel()?;
+            if let Some(value) = score(ctx, key)? {
+                out.push((key, value));
+            }
+        }
+        out
+    } else {
+        // A scan already charged the collected pairs. Rescore in place.
+        let stream = eval_stream(ctx, input, None)?;
+        let mut out = collect_all_pairs(ctx, stream, BATCH_SIZE as u16)?;
+        ctx.charge_heap((out.capacity() - out.len()).saturating_mul(pair_bytes))?;
+        let mut retained = 0;
+        for i in 0..out.len() {
+            ctx.check_cancel()?;
+            let key = out[i].0;
+            if let Some(value) = score(ctx, key)? {
+                out[retained] = (key, value);
+                retained += 1;
+            }
+        }
+        out.truncate(retained);
+        out
+    };
+    let best_first = |a: &(EntityKey, f64), b: &(EntityKey, f64)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+    if let Some(limit) = limit
+        && limit < out.len() as u64
+    {
+        out.select_nth_unstable_by(limit as usize, best_first);
+        out.truncate(limit as usize);
+    }
+    let capacity = out.capacity();
+    out.shrink_to_fit();
+    ctx.heap_used -= (capacity - out.capacity()) * pair_bytes;
+    out.sort_unstable_by(best_first);
+    Ok(out)
+}
+
 pub(super) fn eval_score_signal<R: KvRead>(
     ctx: &mut ExecCtx<'_, R>,
     input: &LogicalNode,
@@ -482,24 +533,8 @@ pub(super) fn eval_score_signal<R: KvRead>(
                     ctx.charge_heap(out.len().saturating_mul(16))?;
                     Ok(out)
                 }
-                Some(allowed) => {
-                    let mut out = Vec::with_capacity(allowed.len());
-                    for &ek in allowed {
-                        ctx.check_cancel()?;
-                        if let Some(score) = rank::rank_of(ctx.txn, db, ek)? {
-                            ctx.charge_heap(16)?;
-                            out.push((ek, score));
-                        }
-                    }
-                    out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                    if let Some(l) = limit_hint {
-                        let cap = l.min(usize::MAX as u64) as usize;
-                        if out.len() > cap {
-                            ctx.heap_used = ctx.heap_used.saturating_sub((out.len() - cap).saturating_mul(16));
-                            out.truncate(cap);
-                        }
-                    }
-                    Ok(out)
+                Some(_) => {
+                    score_candidates(ctx, input, candidates, limit_hint, |ctx, key| rank::rank_of(ctx.txn, db, key))
                 }
             }
         }
@@ -651,20 +686,11 @@ pub(super) fn eval_score_signal<R: KvRead>(
             if !half_life_ms.is_finite() || *half_life_ms <= 0.0 {
                 return Err(ElmdbError::new(ErrorCode::InvalidArgument, "half_life_ms must be > 0"));
             }
-            let keys: Vec<EntityKey> = match candidates {
-                Some(set) => set.iter().copied().collect(),
-                None => {
-                    let s = eval_stream(ctx, input, None)?;
-                    collect_all_pairs(ctx, s, BATCH_SIZE as u16)?.into_iter().map(|(k, _)| k).collect()
-                }
-            };
             let mut fmask = FieldMask::empty();
             fmask.insert(*field);
-            let mut out = Vec::with_capacity(keys.len());
-            for ek in keys {
-                ctx.check_cancel()?;
+            score_candidates(ctx, input, candidates, None, |ctx, ek| {
                 ctx.recorder.record_point_entity(ek, &fmask);
-                if let Some(Some(ms)) = ctx.with_field_view(ek, *field, |val_opt| {
+                let ms = ctx.with_field_view(ek, *field, |val_opt| {
                     Ok(match val_opt {
                         Some(
                             ValueView::Ref(ScalarRef::Timestamp { ms, .. })
@@ -674,15 +700,12 @@ pub(super) fn eval_score_signal<R: KvRead>(
                         ) => Some(ms),
                         _ => None,
                     })
-                })? {
-                    ctx.charge_heap(16)?;
+                })?;
+                Ok(ms.flatten().map(|ms| {
                     let age = now_ms.saturating_sub(ms).max(0) as f64;
-                    let score = libm::pow(0.5, age / *half_life_ms);
-                    out.push((ek, score));
-                }
-            }
-            out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            Ok(out)
+                    libm::pow(0.5, age / *half_life_ms)
+                }))
+            })
         }
         ScoreSpec::Fuse { inputs, method } => {
             if inputs.is_empty() {

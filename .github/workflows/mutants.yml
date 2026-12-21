@@ -40,6 +40,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   MUTANT_HISTORY_FILE: ${{ github.event_name == 'pull_request' && 'prior.json' || '' }}
+  MUTANT_SITES_FILE: ${{ github.event_name == 'pull_request' && 'prior-sites.json' || '' }}
   MUTANT_RECENT_FILE: ${{ github.event_name == 'pull_request' && 'recent.json' || '' }}
   PREWARM_FEATURES: elmdb/diagnostics,elmdb/failpoints,elmdb-storage/failpoints,elmdb-sim/failpoints,elmdb-node/diagnostics
 
@@ -89,16 +90,7 @@ jobs:
       - if: steps.scope.outputs.rust == 'true' && github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/mutant_history.py --recent recent.json > prior.json
-      - if: steps.scope.outputs.rust == 'true' && github.event_name == 'pull_request'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: mutant-cases-base
-          path: |
-            prior.json
-            recent.json
-          if-no-files-found: error
-          overwrite: true
+        run: python3 scripts/mutant_history.py --recent recent.json --sites prior-sites.json > prior.json
       - id: plan
         run: |
           set -euo pipefail
@@ -150,6 +142,9 @@ jobs:
               matrix_shards = shards if shards else [0]
 
           has_win = win_plan["total"] > 0
+          with open("plan.json", "w", encoding="utf-8") as f:
+              json.dump({"attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+                         "linux": plan["shard_count"], "windows": has_win}, f)
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"linux_digest={plan['digest']}\nwindows_digest={win_plan['digest']}\n")
@@ -176,6 +171,17 @@ jobs:
                       "for this change. The full sweep runs after merge on `main` and gates `v*` releases.\n"
                   )
           PY
+      - if: steps.scope.outputs.rust == 'true' && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mutant-cases-base
+          path: |
+            prior.json
+            recent.json
+            prior-sites.json
+            plan.json
+          if-no-files-found: error
+          overwrite: true
 
   linux:
     name: mutants in the change (Linux, shard ${{ matrix.shard }} of ${{ needs.plan.outputs.shard_count }})
@@ -229,11 +235,15 @@ jobs:
             done
           fi
           python3 scripts/mutants-in-diff.py "${args[@]}"
+      - if: always()
+        run: python3 scripts/mutants-in-diff.py --recover
       - if: always() && github.event_name == 'pull_request'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: mutant-cases-${{ github.event.number }}-${{ github.run_attempt }}-linux-${{ matrix.shard }}
-          path: target/mutants-in-diff/failures.json
+          path: |
+            target/mutants-in-diff/failures.json
+            target/mutants-in-diff/sites.json
           if-no-files-found: error
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
@@ -299,11 +309,15 @@ jobs:
             done
           fi
           python scripts/mutants-in-diff.py "${args[@]}"
+      - if: always()
+        run: python scripts/mutants-in-diff.py --recover
       - if: always() && github.event_name == 'pull_request'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: mutant-cases-${{ github.event.number }}-${{ github.run_attempt }}-windows
-          path: target/mutants-in-diff/failures.json
+          path: |
+            target/mutants-in-diff/failures.json
+            target/mutants-in-diff/sites.json
           if-no-files-found: error
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
@@ -333,7 +347,7 @@ jobs:
           pattern: mutant-cases-*
           path: history
       - if: env.ARCHIVE == 'true'
-        run: test -f history/mutant-cases-base/prior.json
+        run: test -f history/mutant-cases-base/prior.json && test -f history/mutant-cases-base/plan.json
       # Also fold in workers whose publisher never completed, including an overlapping cancelled run.
       - if: env.ARCHIVE == 'true'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

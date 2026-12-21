@@ -13,6 +13,7 @@ crates/elmdb-vec/src/quant.rs:353:25: replace + with * in QuantVecRef<'a>::decod
 # Run 50593420349 on #299
 crates/elmdb-hardwood/src/store.rs:895:9: replace HardwoodStore::check_replacement_fence_tx -> Result<(), HardwoodError> with Ok(())
 # Run 49264755888 on #299
+# context: 3fdfda17905553ef9519
 crates/elmdb/src/dump.rs:545:29: replace - with / in hex_nibble
 # Run 49242778332 on #299
 crates/elmdb-sim/src/rng.rs:40:27: replace % with / in SimRng::gen_bool
@@ -88,6 +89,7 @@ crates/elmdb-invalidation/src/index.rs:49:9: replace BitSet::get -> bool with fa
 # context: 99de86a634973bc2d67d
 crates/elmdb-vec/src/quant.rs:1060:53: replace - with / in f32_to_f16
 crates/elmdb/src/db/replace.rs:17:12: delete ! in Database::rebuild_engine_after_replacement
+# context: 84ce9ec019318fd963d9
 crates/elmdb-sim/src/rng.rs:24:23: replace ^= with &= in SimRng::next_u64
 # Run 48563495594 on #299
 crates/elmdb-sim/src/kv.rs:790:5: replace read_entries -> Result<u64, StorageError> with Ok(1)
@@ -153,6 +155,7 @@ crates/elmdb-vec/src/quant.rs:1023:13: replace * with / in l2_norm
 # Run 47647839355 on #299
 # context: 1d0f355f61604565b77e
 crates/elmdb-invalidation/src/index.rs:1601:48: replace && with || in entry_matches_local_commit
+# context: 3548f5e6f434de22a607
 crates/elmdb-query/src/graph.rs:720:14: replace & with ^ in weak_components_cancellable
 crates/elmdb-engine/src/ids.rs:205:9: replace FieldMask::is_empty -> bool with false
 # context: 328051900abc6cf1a916
@@ -197,6 +200,7 @@ crates/elmdb-wire/src/value.rs:203:9: replace CanonicalValue::contains_internal_
 crates/elmdb-invalidation/src/index.rs:1628:51: delete ! in entry_matches_local_commit
 # context: b8cb067ac639c05f4ab3
 crates/elmdb-query/src/exec/terminal.rs:252:79: replace + with * in materialize_hits
+# context: 4798de5534f575ab436d
 crates/elmdb-engine/src/commit/refs.rs:296:29: replace == with != in check_cardinality_in_txn
 # context: 2e36b08c935abe6f7b74
 crates/elmdb-invalidation/src/index.rs:1167:72: replace == with != in InvalidationIndex::notify_commit

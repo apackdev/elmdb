@@ -759,7 +759,8 @@ class TwoStageSamplingAndPlanTests(unittest.TestCase):
             # Even a replacement on the old line and column cannot hide the move.
             self.assertEqual(replay([*changed, pin]), set(changed) | {pin})
             crates = {"vec": changed}
-            self.assertEqual(mid.resolve_regressions(crates, [pin], strict=True), set(changed))
+            with self.assertRaisesRegex(SystemExit, "Review"):
+                mid.resolve_regressions(crates, [pin], strict=True)
             self.assertEqual(mid.plan_mutants(crates, 1, history=[pin])[2], set(changed))
 
     def test_moved_replays_survive_other_operators_taking_their_old_lines(self):
@@ -859,7 +860,7 @@ class TwoStageSamplingAndPlanTests(unittest.TestCase):
         for case in cases:
             self.assertRegex(case, r"^crates/[^:]+\.rs:\d+:\d+: .+")
 
-    def worker_result(self, name, outcomes, *, prior=(), cap=None, explicit=None, workspace=None, extra=(), full=None):
+    def worker_result(self, name, outcomes, *, prior=(), cap=None, explicit=None, workspace=None, extra=(), full=None, tree='tree1'):
         directory = contextlib.nullcontext(workspace) if workspace else tempfile.TemporaryDirectory()
         with directory as temp, contextlib.chdir(temp):
             path, line, _, _ = mid.site_key(name)
@@ -881,7 +882,10 @@ class TwoStageSamplingAndPlanTests(unittest.TestCase):
                 Path("list.txt").write_text(explicit + "\n")
                 args += ["--mutants-file", "list.txt"]
             else:
-                responses += [b"change", path]
+                responses += [b"change"]
+                if "--plan" not in args:
+                    responses += [b"", tree]
+                responses += [path]
             responses += ["base.toml"]
             results = iter(outcomes)
 
@@ -911,7 +915,8 @@ class TwoStageSamplingAndPlanTests(unittest.TestCase):
                     return mid.main(args)
                 with self.assertRaises(SystemExit) as stopped:
                     mid.main(args)
-            saved = Path("target/mutants-in-diff/failures.json")
+            folder = Path("target/mutants-in-diff")
+            saved = (folder / "explicit" if explicit is not None else folder) / "failures.json"
             return stopped.exception.code, json.loads(saved.read_text()) if saved.exists() else None
 
     def test_new_attempt_invalidates_cached_catch_before_resume(self):
@@ -926,6 +931,100 @@ class TwoStageSamplingAndPlanTests(unittest.TestCase):
             self.assertEqual(run(["timeout"], "--resume"), (1, []))
             self.assertEqual(run(["caught"], "--resume"), (0, []))
             self.assertEqual(run([], "--resume"), (0, []))
+
+    def test_source_proof_requires_a_unique_location_and_original_operation(self):
+        with tempfile.TemporaryDirectory() as temp, contextlib.chdir(temp):
+            source = Path("quant.rs")
+            body = "F16\nif pos + 4\ntruncated F16\n"
+            source.write_text(body)
+            pin = "quant.rs:2:8: replace + with * in decode"
+            proof = mid.site_proof(pin)
+            self.assertEqual(mid.map_proven_site(pin, proof), pin)
+            source.write_text("other\n" + body)
+            self.assertEqual(mid.map_proven_site(pin, proof), pin.replace(":2:", ":3:"))
+            self.assertIsNone(mid.map_proven_site(pin.replace("decode", "other"), proof))
+            source.write_text(body * 2)
+            self.assertIsNone(mid.map_proven_site(pin, proof))
+            source.write_text(body.replace("+ 4", "+ 8"))
+            self.assertIsNone(mid.map_proven_site(pin, proof))
+
+    def test_extracted_site_cannot_be_verified_by_sibling_additions(self):
+        with tempfile.TemporaryDirectory() as temp, contextlib.chdir(temp):
+            source = Path("quant.rs")
+            source.write_text("F16\nif pos + 4\nshort f16\nF32\nif pos + 4\nshort f32\n")
+            pin = "quant.rs:2:8: replace + with * in decode"
+            sibling = pin.replace(":2:", ":5:")
+            sites = {pin: mid.site_proof(pin)}
+            context = {pin: mid.column_context([pin, sibling], {})}
+            full = [pin, sibling]
+            # The complete file still proves the pin outside the diff hunk.
+            mid.check_replay_sources([pin], context, [pin], sites, {sibling}, [str(source)], lambda _: full)
+            source.write_text("F16\nif end(pos)\nshort f16\nF32\nif pos + 4\nshort f32\nfn end(pos) { pos + 4 }\n")
+            current = [sibling, "quant.rs:7:19: replace + with * in end"]
+            with self.assertRaisesRegex(SystemExit, "Review"):
+                mid.resolve_regressions({"vec": current}, [pin], strict=True)
+            for pins, history in (([pin], []), ([], [pin])):
+                with self.assertRaisesRegex(SystemExit, "Review"):
+                    mid.check_replay_sources(pins, context, history, sites, {sibling}, [str(source)], lambda _: current)
+
+    def test_explicit_verification_is_fresh_exact_and_isolated_from_local_resume(self):
+        case = 'crates/a/src/lib.rs:1:1: delete ! in f'
+        with tempfile.TemporaryDirectory() as workspace:
+            def run(outcomes, **kw):
+                return self.worker_result(case, outcomes, workspace=workspace, prior=[case], **kw)
+
+            self.assertEqual(run(["missed", "missed"]), (1, [case]))
+            sibling = case.replace(":1:1:", ":3:1:")
+            self.assertEqual(run(["caught"], explicit=case, extra=["--exact-sites"], full=[case, sibling]), (0, []))
+            out = Path(workspace) / "target/mutants-in-diff"
+            self.assertEqual(json.loads((out / "explicit/summary.json").read_text())["verified"], [case])
+            self.assertEqual(json.loads((out / "failures.json").read_text()), [case])
+            self.assertEqual(run(["missed", "missed"], extra=["--resume"]), (1, [case]))
+            self.assertEqual(run(["caught"]), (0, []))
+            self.assertEqual(run(["timeout"], extra=["--resume"], tree="rebased"), (1, []))
+            self.assertEqual(run(["caught"]), (0, []))
+            self.assertEqual(run(["timeout"], extra=["--resume", "--single-stage"]), (1, []))
+
+    def test_interrupted_runner_saves_completed_misses_before_diagnostics(self):
+        case = "crates/a/src/lib.rs:1:1: delete ! in f"
+        original = Path.write_text
+        for mode in ("interrupt", "truncated"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as workspace:
+                def write(path, text, *args, **kwargs):
+                    result = original(path, text, *args, **kwargs)
+                    if path.parts[-3:] == ("a", "mutants.out", "missed.txt"):
+                        if mode == "interrupt":
+                            raise KeyboardInterrupt
+                        original(path.with_name("outcomes.json"), '{"outcomes":[')
+                    return result
+
+                with mock.patch.object(Path, "write_text", write):
+                    with self.assertRaises(KeyboardInterrupt if mode == "interrupt" else json.JSONDecodeError):
+                        self.worker_result(case, ["missed", "interrupted"], workspace=workspace)
+                out = Path(workspace) / "target/mutants-in-diff"
+                self.assertEqual(json.loads((out / "failures.json").read_text()), [case])
+                self.assertRegex(json.loads((out / "sites.json").read_text())[case], "^[0-9a-f]{20}$")
+
+    def test_recovery_uses_only_active_final_stage_and_assigned_names(self):
+        case = "crates/a/src/lib.rs:1:1: delete ! in f"
+        extra = case.replace("in f", "in g")
+        with tempfile.TemporaryDirectory() as workspace, contextlib.chdir(workspace):
+            out = Path("target/mutants-in-diff")
+            for rel in ["a/mutants.out", "a/stage1/mutants.out", "b/mutants.out"]:
+                path = out / rel
+                path.mkdir(parents=True)
+                (path / "missed.txt").write_text(case + "\n" + extra + "\n")
+            mid.save_failures(out, [])
+            pending = {"attempt": ["other", "99"], "crate": "a", "cases": [case]}
+            mid.atomic_json(out / "pending.json", pending)
+            mid.main(["--recover"])
+            self.assertEqual(json.loads((out / "failures.json").read_text()), [])
+            pending["attempt"] = mid.attempt_id()
+            mid.atomic_json(out / "pending.json", pending)
+            mid.main(["--recover"])
+            mid.main(["--recover"])
+            self.assertEqual(json.loads((out / "failures.json").read_text()), [case])
+            self.assertFalse((out / "pending.json").exists())
 
     def test_planner_warns_about_unmatched_pins_only_in_touched_files(self):
         name = next(pin for pin in mid.load_pins()[0] if "BackupRunLock::run_key" in pin)
@@ -974,13 +1073,15 @@ class TwoStageSamplingAndPlanTests(unittest.TestCase):
                 self.assertEqual(self.worker_result(pin, ["caught"], cap=cap), (0, []))
         self.assertEqual(self.worker_result("crates/a/src/lib.rs:1:1: delete ! in f", ["timeout"]), (0, []))
 
-    def test_explicit_survivors_follow_moves_and_require_proof(self):
+    def test_explicit_survivors_require_positive_identification_and_catches(self):
         old = "crates/a/src/lib.rs:1:1: delete ! in f"
         current = old.replace(":1:1:", ":2:4:")
+        # Callers map source proofs first. A stale location cannot silently select a sibling.
+        self.assertNotEqual(self.worker_result(current, [], explicit=old)[0], 0)
         for outcome in ("timeout", "unviable", "absent"):
-            self.assertEqual(self.worker_result(current, [outcome], explicit=old), (1, []))
-        self.assertEqual(self.worker_result(current, ["missed", "missed"], explicit=old), (1, [current]))
-        self.assertEqual(self.worker_result(current, ["caught"], explicit=old), (0, []))
+            self.assertEqual(self.worker_result(current, [outcome], explicit=current), (1, []))
+        self.assertEqual(self.worker_result(current, ["missed", "missed"], explicit=current), (1, [current]))
+        self.assertEqual(self.worker_result(current, ["caught"], explicit=current), (0, []))
         for targets in ("", old + "oo", old + "\n" + current):
             with self.subTest(targets=targets):
                 code, _ = self.worker_result(current, ["caught"], explicit=targets)

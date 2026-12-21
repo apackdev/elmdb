@@ -988,16 +988,25 @@ def site_key(name):
     return path.replace("\\", "/"), int(line), int(column), action
 
 
-def load_pins():
+def load_pins(replacements=None):
     """An optional context directly above a pin describes all its same-column candidates."""
     pins, contexts = [], {}
     previous = ""
+    replaces = []
     for line in Path(__file__).with_name("mutant-regressions.txt").read_text(encoding="utf-8").splitlines():
         if line and not line.startswith("#"):
             pins.append(line)
+            if replacements is not None:
+                for old in replaces:
+                    replacements[old] = line
+            replaces.clear()
             if previous.startswith("# context: "):
                 contexts[line] = previous.removeprefix("# context: ")
+        if line.startswith("# replaces: "):
+            replaces.append(line.removeprefix("# replaces: "))
         previous = line
+    if replaces:
+        sys.exit("A # replaces: record needs a replacement pin.")
     return pins, contexts
 
 
@@ -1009,6 +1018,50 @@ def column_context(names, sources):
             sources[path] = Path(path).read_text(encoding="utf-8").splitlines()
         excerpts.append((col, sources[path][max(0, line - 2):line + 1]))
     return hashlib.sha256(json.dumps(excerpts).encode()).hexdigest()[:20]
+
+
+def _site_source(name):
+    path, line, col, action = site_key(name)
+    source = Path(path)
+    if (not action or line < 1 or col < 1 or source.suffix != ".rs"
+            or source.is_absolute() or ".." in source.parts or not source.is_file()
+            or not source.resolve().is_relative_to(Path.cwd())):
+        return None
+    return source.read_text(encoding="utf-8").splitlines()
+
+
+def _fingerprint(name, lines, index):
+    path, _, column, action = site_key(name)
+    window = lines[max(0, index - 1):index + 2]
+    return hashlib.sha256(json.dumps([path, column, action, window]).encode()).hexdigest()[:20]
+
+
+def site_proof(name):
+    """Record the operation and its neighbors before line numbers can change."""
+    lines = _site_source(name)
+    index = site_key(name)[1] - 1
+    if lines is None or index >= len(lines):
+        return None
+    return _fingerprint(name, lines, index)
+
+
+def map_proven_site(name, proof):
+    """Relocate a unique unchanged site. The worker must also find it in cargo-mutants' list."""
+    if not isinstance(proof, str) or not re.fullmatch(r"[0-9a-f]{20}", proof):
+        return None
+    if not isinstance(name, str) or not re.fullmatch(r"[^:]+:[1-9][0-9]{0,8}:[1-9][0-9]{0,8}: .+", name):
+        return None
+    lines = _site_source(name)
+    if not lines:
+        return None
+    path, _, column, action = site_key(name)
+    found = None
+    for index in range(len(lines)):
+        if _fingerprint(name, lines, index) == proof:
+            if found is not None:
+                return None
+            found = f"{path}:{index + 1}:{column}:{action}"
+    return found
 
 
 def resolve_regressions(per_crate, regressions, *, strict=False, contexts=None):
@@ -1030,7 +1083,9 @@ def resolve_regressions(per_crate, regressions, *, strict=False, contexts=None):
     sources = {}
     for key, by_column in candidates.items():
         sites = requested[key]
-        if strict and sum(map(len, by_column.values())) < len(set(map(site_key, sites))):
+        if strict and not set(map(site_key, sites)).issubset(
+            site_key(case) for group in by_column.values() for case in group
+        ):
             sys.exit(f"Cannot account for every recorded site of {key}. Review renamed or removed sites manually.")
         # Only narrow the search if the complete group at each pinned column
         # is unchanged. Legacy records and issue lists require every candidate.
@@ -1044,6 +1099,40 @@ def resolve_regressions(per_crate, regressions, *, strict=False, contexts=None):
         for column in columns:
             matched.update(by_column[column])
     return matched
+
+
+def check_replay_sources(regressions, contexts, history, proofs, required, changed, list_full):
+    """Detect a missing operation even if the same function still contains a matching sibling."""
+    touched = set(changed)
+    resolved = {identity(m) for m in required}
+    pins = [p for p in regressions if site_key(p)[0] in touched]
+    # A diff may contain only one tied expression. Check the complete source file
+    # without adding any unchanged cases outside this lane's diff to the assignments.
+    work = [p for p in pins if identity(p) not in resolved or p in contexts]
+    relevant = [n for n in history if identity(n) in resolved]
+    files = sorted({site_key(n)[0] for n in work + relevant})
+    if not files:
+        return
+    full = list_full(files)
+    present = {identity(n) for n in full}
+    positions = {site_key(n) for n in full}
+    groups = {}
+    for n in full:
+        groups.setdefault((identity(n), site_key(n)[2]), []).append(n)
+    sources = {}
+    for pin in work:
+        key = identity(pin)
+        if key not in present:
+            print(f"Unmatched pin in a touched file (check for a rename or removal): {pin}", file=sys.stderr)
+        elif key in resolved and pin in contexts:
+            group = groups.get((key, site_key(pin)[2]), [])
+            if column_context(group, sources) != contexts[pin]:
+                sys.exit(f"Source changed for pinned case {pin}. Review the replacement and update its pin and context.")
+    for old in relevant:
+        # Legacy records still require all siblings. Newer cases carry a proof of the source.
+        current = map_proven_site(old, proofs[old]) if old in proofs else old
+        if current is None or site_key(current) not in positions:
+            sys.exit(f"Cannot identify prior failure {old}. Review its replacement and record a # replaces: pin.")
 
 
 def recent_costs(required, recent):
@@ -1279,6 +1368,54 @@ def _collect_damaged(results_dir):
     return found
 
 
+def atomic_json(path, value):
+    pending = path.with_suffix(".tmp")
+    pending.write_text(json.dumps(value, sort_keys=True) + "\n", encoding="utf-8")
+    pending.replace(path)
+
+
+def save_failures(out, names):
+    # Keep names first, even if collecting the source proofs is interrupted.
+    cases = sorted(set(names))
+    atomic_json(out / "failures.json", cases)
+    atomic_json(out / "sites.json", {case: site_proof(case) for case in cases})
+
+
+def attempt_id():
+    return [os.environ.get(k) for k in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT")]
+
+
+def recover(out):
+    """Finish an interrupted final stage. Ignore provisional Stage 1 misses."""
+    marker = out / "pending.json"
+    if not marker.is_file():
+        return
+    pending = json.loads(marker.read_text(encoding="utf-8"))
+    if pending["attempt"] != attempt_id():
+        return
+    results = out / pending["crate"] / "mutants.out"
+    expected = set(pending["cases"])
+    cases = json.loads((out / "failures.json").read_text(encoding="utf-8"))
+    missed = filter_to_expected(lines_of(results / "missed.txt"), expected)
+    cases.extend(missed)
+    save_failures(out, cases)
+    # Persist complete text results before parsing possibly torn diagnostics.
+    damaged = filter_to_expected(_collect_damaged(results), expected)
+    if damaged:
+        save_failures(out, cases + damaged)
+    marker.unlink()
+    return missed, damaged, filter_to_expected(lines_of(results / "timeout.txt"), expected)
+
+
+def resume_key(args):
+    # Rebases can produce identical patches on different trees. Never import or
+    # export catches for dirty worktrees without a reliable tree identifier.
+    if subprocess.check_output(["git", "status", "--porcelain"]):
+        return None
+    tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
+    return [tree, sys.platform, args.single_stage, args.test_filter, args.windows_only]
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("base")
@@ -1309,7 +1446,15 @@ def parse_args(argv=None):
                         help="run full crate + layered suites on every mutant instead of two-stage (--lib then survivors)")
     parser.add_argument("--mutants-file",
                         help="require catches for the recorded cases listed in PATH (one per line) against HEAD")
+    parser.add_argument("--exact-sites", action="store_true",
+                        help="run only the exact current names in a verified issue manifest")
+    parser.add_argument("--sites", type=Path, default=os.environ.get("MUTANT_SITES_FILE") or None,
+                        help="source fingerprints for the prior PR failures")
     args = parser.parse_args(argv)
+    if args.exact_sites and not args.mutants_file:
+        parser.error("--exact-sites requires --mutants-file")
+    if args.mutants_file and args.resume:
+        parser.error("explicit verification always runs fresh, without --resume")
     if args.windows_only and args.patterns:
         parser.error("--re cannot be combined with --windows-only (cargo-mutants ORs multiple --re filters)")
     if args.mutants_file and (args.files or args.patterns or args.windows_only):
@@ -1375,10 +1520,14 @@ def _list_crate_mutants(
 
 
 def main(argv=None):
+    if (sys.argv[1:] if argv is None else argv) == ["--recover"]:
+        recover(Path("target/mutants-in-diff"))
+        return
     args = parse_args(argv)
-
     root = Path.cwd()
     out = root / "target/mutants-in-diff"
+    if args.mutants_file:
+        out = out / "explicit"
     out.mkdir(parents=True, exist_ok=True)
 
     metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"]))
@@ -1433,7 +1582,10 @@ def main(argv=None):
         else:
             diff = out / "branch.diff"
             # What an earlier run caught holds only for the diff it was caught in
-            same_change = diff.exists() and diff.read_bytes() == change
+            cache = out / "resume.json"
+            key = resume_key(args)
+            same_change = (key is not None and diff.exists() and diff.read_bytes() == change
+                           and cache.is_file() and json.loads(cache.read_text(encoding="utf-8")) == key)
             if not same_change:
                 # Forgotten before the diff is written: a run of the new diff that is stopped before it has kept anything would
                 # otherwise find the diff its own on a resume, and the last diff's catches beside it
@@ -1444,6 +1596,7 @@ def main(argv=None):
                 for stage1 in out.glob("*/stage1"):
                     shutil.rmtree(stage1, ignore_errors=True)
             diff.write_bytes(change)
+            atomic_json(cache, key)
         changed = subprocess.check_output(["git", "diff", "--name-only", "--no-renames", f"{args.base}...HEAD"], text=True).split()
 
         rust = [path for path in changed if path.endswith(".rs") and (root / path).exists()]
@@ -1530,14 +1683,20 @@ def main(argv=None):
             per_crate_all[name] = listed
 
     contexts = None
+    replacements = {}
     if target_mutants_set is not None:
         # Resolve before narrowing. A location change alone cannot prove that a
         # survivor was removed, and every rediscovered site needs a recorded catch.
         regressions = resolve_regressions(per_crate_all, target_mutants_set, strict=True)
+        if args.exact_sites:
+            targets = set(map(site_key, target_mutants_set))
+            regressions = {n for n in regressions if site_key(n) in targets}
         per_crate_all = {c: [m for m in rows if m in regressions] for c, rows in per_crate_all.items()}
     else:
-        regressions, contexts = load_pins()
+        regressions, contexts = load_pins(replacements)
     history = json.loads(args.history.read_text(encoding="utf-8")) if args.history else []
+    remapped = set(history).intersection(replacements)
+    history = [case for case in history if case not in remapped]
     recent = json.loads(args.recent.read_text(encoding="utf-8")) if args.recent else None
     index, count = parse_shard_spec(args.shard) if args.shard else (0, 1)
     plan_info, shards, required = plan_mutants(
@@ -1547,19 +1706,18 @@ def main(argv=None):
     if args.plan:
         resolved = {identity(m) for m in required}
         if contexts is not None and not (args.windows_only or args.patterns or args.files):
-            # An unchanged pin may live outside the diff hunk. Check all such
-            # files in one listing without altering the worker assignments.
-            touched = set(changed)
-            pending = [p for p in regressions if site_key(p)[0] in touched and identity(p) not in resolved]
-            files = sorted({site_key(p)[0] for p in pending}.intersection(rust))
-            present = set()
-            if files and base_config_path is not None:
-                full = _list_crate_mutants(base_config_path, None, files, [], [], [], env,
+            def list_full(paths):
+                files = sorted(set(paths).intersection(rust))
+                if not files or base_config_path is None:
+                    return []
+                return _list_crate_mutants(base_config_path, None, files, [], [], [], env,
                                            exclude_patterns=base_exclude_re)
-                present = {identity(m) for m in full}
-            for pin in pending:
-                if identity(pin) not in present:
-                    print(f"Unmatched pin in a touched file (check for a rename or removal): {pin}", file=sys.stderr)
+
+            proofs = json.loads(args.sites.read_text(encoding="utf-8")) if args.sites else {}
+            check_replay_sources(regressions, contexts, history, proofs, required, changed, list_full)
+            for old in remapped:
+                if site_key(replacements[old]) not in set(map(site_key, required)):
+                    sys.exit(f"Replacement must be a current required site: {replacements[old]}")
         for case in sorted({identity(m) for m in history} - resolved):
             print(f"Prior failure outside this lane's current diff: {case}", file=sys.stderr)
         print(json.dumps(plan_info))
@@ -1575,15 +1733,22 @@ def main(argv=None):
         )
 
     missed, timeouts, damaged, unconfirmed = [], [], [], []
-    replay = out / "failures.json"
-    replay.write_text("[]", encoding="utf-8")
+    verified = set()
+    pending = out / "pending.json"
+    pending.unlink(missing_ok=True)
+    (out / "summary.json").unlink(missing_ok=True)
+    save_failures(out, [])
 
-    def final_results(results, expected):
-        # Save completed work before checking the process status. A later build failure must not erase a miss.
-        missed.extend(filter_to_expected(lines_of(results / "missed.txt"), expected))
-        timeouts.extend(filter_to_expected(lines_of(results / "timeout.txt"), expected))
-        damaged.extend(filter_to_expected(_collect_damaged(results), expected))
-        replay.write_text(json.dumps(sorted(set(missed + damaged))), encoding="utf-8")
+    def run_final(crate, cmd, expected):
+        atomic_json(pending, {"attempt": attempt_id(), "crate": crate, "cases": sorted(expected)})
+        try:
+            return subprocess.run(cmd, env=env)
+        finally:
+            # The workflow repeats this after a hard stop, before uploading the shard.
+            final_missed, final_damaged, final_timeouts = recover(out)
+            missed.extend(final_missed)
+            damaged.extend(final_damaged)
+            timeouts.extend(final_timeouts)
 
     for name, _, _, target_kinds in crates:
         files = crate_files[name]
@@ -1594,23 +1759,17 @@ def main(argv=None):
         results = out / name / "mutants.out"
         stage1_dir = out / name / "stage1"
         kept = out / name / "caught.txt"
-        caught = (
-            set(
-                lines_of(kept)
-                + lines_of(results / "caught.txt")
-                + lines_of(stage1_dir / "mutants.out" / "caught.txt")
-            )
-            if same_change
-            else set()
-        )
+        # Raw cargo output can contain extra cases sharing the same source line.
+        caught = set(lines_of(kept)) if same_change else set()
         if args.resume and caught:
             assigned = [m for m in assigned if m not in caught]
             print(f"{name}: {len(assigned)} mutants left", flush=True)
             if not assigned:
                 continue
 
-        shutil.rmtree(results, ignore_errors=True)
-        shutil.rmtree(stage1_dir, ignore_errors=True)
+        for old in (results, stage1_dir):
+            if old.exists():
+                shutil.rmtree(old)
         # A fresh attempt supersedes its old catches even if the process stops
         # before it writes outcomes. Preserve catches belonging to other shards.
         if not caught.isdisjoint(assigned):
@@ -1649,7 +1808,7 @@ def main(argv=None):
             timeouts += s1_timeouts
             damaged += s1_damaged
             if s1_damaged:
-                replay.write_text(json.dumps(sorted(set(missed + damaged))), encoding="utf-8")
+                save_failures(out, missed + damaged)
             if run1.returncode not in TESTED:
                 sys.exit(f"cargo-mutants Stage 1 failed for {name} with exit code {run1.returncode}")
 
@@ -1668,12 +1827,11 @@ def main(argv=None):
                     f"(Stage 1 caught {len(s1_caught)})",
                     flush=True,
                 )
-                run2 = subprocess.run(cmd2, env=env)
+                run2 = run_final(name, cmd2, s1_missed_set)
                 s2_caught = set(filter_to_expected(lines_of(results / "caught.txt"), s1_missed_set))
                 caught_now.update(s2_caught)
                 all_caught = caught | s1_caught | s2_caught
                 kept.write_text("".join(f"{mutant}\n" for mutant in sorted(all_caught)))
-                final_results(results, s1_missed_set)
                 if run2.returncode not in TESTED:
                     sys.exit(f"cargo-mutants Stage 2 failed for {name} with exit code {run2.returncode}")
             else:
@@ -1690,22 +1848,22 @@ def main(argv=None):
                 args.jobs, out / name, selection, [], name, with_features, args.test_filter,
                 lib_only=False, copy_target=args.copy_target,
             )
-            run = subprocess.run(cmd, env=env)
+            run = run_final(name, cmd, assigned_set)
             s_caught = set(filter_to_expected(lines_of(results / "caught.txt"), assigned_set))
             caught_now.update(s_caught)
             kept.parent.mkdir(parents=True, exist_ok=True)
             kept.write_text("".join(f"{mutant}\n" for mutant in sorted(caught | s_caught)))
-            final_results(results, assigned_set)
             if run.returncode not in TESTED:
                 sys.exit(f"cargo-mutants failed for {name} with exit code {run.returncode}")
 
         # Only final misses enter history. Stage 1 survivors may still be caught by a downstream test.
         unconfirmed.extend(sorted((required & assigned_set) - caught_now))
+        verified.update(caught_now)
 
-    (out / "summary.json").write_text(
-        json.dumps({"missed": missed, "timeouts": timeouts, "damaged": damaged, "unconfirmed": unconfirmed}, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    summary_data = {"missed": missed, "timeouts": timeouts, "damaged": damaged, "unconfirmed": unconfirmed}
+    if target_mutants_set is not None:
+        summary_data["verified"] = sorted(verified - set(missed + damaged + timeouts))
+    (out / "summary.json").write_text(json.dumps(summary_data, indent=2) + "\n", encoding="utf-8")
 
     what = format_scope_summary(args, sampled_info=plan_info)
     if not has_work and args.windows_only:

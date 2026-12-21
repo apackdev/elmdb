@@ -76,15 +76,14 @@ function packageDirOf(name: string): string {
 }
 
 /**
- * Runs a command to its exit, answering its exit code and output. No clock bounds it: the program running the suite
- * bounds a test by its progress.
+ * Keep stdout separate from diagnostics so npm notices cannot corrupt a successful JSON result.
  */
-export function run(command: string, args: readonly string[], cwd: string): Promise<{ code: number; output: string }> {
+export function run(command: string, args: readonly string[], cwd: string): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
     execFile(command, args, { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, shell: process.platform === 'win32' && command === 'npm' },
       (error, stdout, stderr) => {
         const code = error === null ? 0 : typeof error.code === 'number' ? error.code : -1;
-        resolve({ code, output: `${stdout}${stderr}${code === -1 ? String(error) : ''}` });
+        resolve({ code, stdout, stderr: code === -1 ? stderr + String(error) : stderr });
       });
   });
 }
@@ -111,12 +110,12 @@ export function packedConsumer(): () => Consumer {
     }
     const dir = tempDir('ears-consumer-');
     const packed = await run('npm', ['pack', PACKAGE_DIR, '--pack-destination', dir, '--json', '--ignore-scripts'], dir);
-    if (packed.code !== 0) throw new Error(`npm pack failed:\n${packed.output}`);
-    const [{ filename }] = JSON.parse(packed.output.slice(packed.output.indexOf('['))) as Array<{ filename: string }>;
+    if (packed.code !== 0) throw new Error(`npm pack failed:\n${packed.stdout}${packed.stderr}`);
+    const [{ filename }] = JSON.parse(packed.stdout.slice(packed.stdout.indexOf('['))) as Array<{ filename: string }>;
     const installed = path.join(dir, 'node_modules', MANIFEST.name);
     fs.mkdirSync(installed, { recursive: true });
     const unpacked = await run('tar', ['-xzf', path.join(dir, path.basename(filename)), '-C', installed, '--strip-components', '1'], dir);
-    if (unpacked.code !== 0) throw new Error(`tar failed:\n${unpacked.output}`);
+    if (unpacked.code !== 0) throw new Error(`tar failed:\n${unpacked.stdout}${unpacked.stderr}`);
     // A peer is installed beside its dependent, as npm installs one the consumer doesn't already hold
     for (const dependency of Object.keys({ ...MANIFEST.dependencies, ...MANIFEST.peerDependencies })) {
       const target = path.join(dir, 'node_modules', dependency);

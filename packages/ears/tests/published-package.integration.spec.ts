@@ -38,6 +38,17 @@ engine.admin.flush();
 `;
 
 describe('the packed package', () => {
+  it('parses a successful pack result even when npm prints a notice to stderr', async () => {
+    const files = [{ filename: 'ears.tgz' }];
+    const packed = await run(process.execPath, ['-e', `
+      console.log(JSON.stringify(${JSON.stringify(files)}));
+      console.error('npm notice New major version available');
+    `], consumer().dir);
+    expect(packed.code, packed.stderr).toBe(0);
+    expect(packed.stderr).toContain('npm notice');
+    expect(JSON.parse(packed.stdout)).toEqual(files);
+  });
+
   it('ships its build, its manifest and its licenses, and no source maps', () => {
     expect(fs.readdirSync(consumer().installed).sort()).toEqual(['LICENSE-APACHE', 'LICENSE-MIT', 'dist', 'package.json']);
     const shipped = fs.readdirSync(path.join(consumer().installed, 'dist'), { recursive: true }).map(String);
@@ -65,19 +76,19 @@ describe('the packed package', () => {
       'exports.ts': codeExports(consumer()).map((specifier, i) => `export * as m${i} from '${specifier}';`).join('\n'),
       'typed.ts': TYPED,
     });
-    expect(await run(process.execPath, [compilers()[tsc], '-p', dir], dir)).toEqual({ code: 0, output: '' });
+    expect(await run(process.execPath, [compilers()[tsc], '-p', dir], dir)).toEqual({ code: 0, stdout: '', stderr: '' });
   });
 
   it('loads each export in a plain Node process, from its dist, with elmdb beside it', async () => {
     // A plain Node process resolves as a consumer's runtime does: no condition but Node's own
     const specifiers = codeExports(consumer());
-    const { code, output } = await run(process.execPath, ['--input-type=module', '-e', `
+    const { code, stdout, stderr } = await run(process.execPath, ['--input-type=module', '-e', `
       const loaded = [];
       for (const specifier of ${JSON.stringify(specifiers)}) loaded.push([import.meta.resolve(specifier), Object.keys(await import(specifier)).length]);
       process.stdout.write(JSON.stringify(loaded));
     `], consumer().dir);
-    expect(code, output).toBe(0);
-    const loaded = JSON.parse(output) as Array<[string, number]>;
+    expect(code, stderr).toBe(0);
+    const loaded = JSON.parse(stdout) as Array<[string, number]>;
     const dist = pathToFileURL(path.join(consumer().installed, 'dist')).href;
     expect(loaded).toHaveLength(specifiers.length);
     expect(loaded.filter(([url, exported]) => !url.startsWith(`${dist}/`) || exported === 0)).toEqual([]);
@@ -85,7 +96,7 @@ describe('the packed package', () => {
 
   it('loads each export via CommonJS require() in Node, with elmdb beside it', async () => {
     const specifiers = codeExports(consumer());
-    const { code, output } = await run(process.execPath, ['-e', `
+    const { code, stdout, stderr } = await run(process.execPath, ['-e', `
       const loaded = [];
       for (const specifier of ${JSON.stringify(specifiers)}) {
         const mod = require(specifier);
@@ -93,8 +104,8 @@ describe('the packed package', () => {
       }
       process.stdout.write(JSON.stringify(loaded));
     `], consumer().dir);
-    expect(code, output).toBe(0);
-    const loaded = JSON.parse(output) as Array<[string, number]>;
+    expect(code, stderr).toBe(0);
+    const loaded = JSON.parse(stdout) as Array<[string, number]>;
     expect(loaded).toHaveLength(specifiers.length);
     expect(loaded.filter(([, exported]) => exported === 0)).toEqual([]);
   });

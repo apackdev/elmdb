@@ -1350,10 +1350,16 @@ def build_mutants_command(
         test_packages = ["--test-package", crate_name]
         for extra_pkg in LAYERED_TEST_PACKAGES.get(crate_name, ()):
             test_packages.extend(["--test-package", extra_pkg])
+    # cargo-mutants 27 times the baseline on the owner alone. An almost instant
+    # storage suite would give the downstream packages just 20 seconds combined.
+    # Keep automatic scaling for slower suites and respect an explicit local minimum.
+    timeout_args = []
+    if not lib_only and crate_name in LAYERED_TEST_PACKAGES and not os.environ.get("CARGO_MUTANTS_MINIMUM_TEST_TIMEOUT"):
+        timeout_args = ["--minimum-test-timeout", "180"]
     copy_args = ["--copy-target", "true"] if copy_target else []
     return [
         "cargo", "mutants", "-j", jobs, "-o", str(out_dir),
-        *copy_args,
+        *copy_args, *timeout_args,
         *selection, *chosen,
         *test_packages, *with_features, *suite_args,
     ]

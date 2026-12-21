@@ -618,6 +618,20 @@ class TwoStageSamplingAndPlanTests(unittest.TestCase):
         self.assertIn("elmdb", cmd_s2)
         self.assertNotIn("--lib", cmd_s2)
 
+    def test_only_downstream_suites_need_a_longer_minimum(self):
+        def make_cmd(owner, **options):
+            return mid.build_mutants_command("1", Path("out"), [], [], owner, [], **options)
+
+        flag = "--minimum-test-timeout"
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertNotIn(flag, make_cmd("elmdb"))
+            self.assertNotIn(flag, make_cmd("elmdb-storage", lib_only=True))
+            for owner in ("elmdb-storage", "elmdb-engine", "elmdb-query"):
+                cmd = make_cmd(owner)
+                self.assertEqual(cmd[cmd.index(flag) + 1], "180")
+            os.environ["CARGO_MUTANTS_MINIMUM_TEST_TIMEOUT"] = "300"
+            self.assertNotIn(flag, make_cmd("elmdb-storage"))
+
     def test_supports_two_stage(self):
         self.assertTrue(mid.supports_two_stage("elmdb-storage", ["lib"]))
         self.assertTrue(mid.supports_two_stage("elmdb-vec", ["lib", "test"]))

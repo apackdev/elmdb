@@ -3423,6 +3423,16 @@ mod capability_tests {
     }
 
     #[test]
+    fn declared_names_obey_the_utf8_byte_limit_and_reserved_forms() {
+        let at_limit = "é".repeat(MAX_DECLARED_NAME_LEN / 2);
+        assert!(is_valid_declared_name(&at_limit));
+        assert!(!is_valid_declared_name(&(at_limit + "x")));
+        for invalid in ["", "a\0b", "__proto__"] {
+            assert!(!is_valid_declared_name(invalid), "{invalid:?}");
+        }
+    }
+
+    #[test]
     fn stage_c_compile_loaded_dump_archived_targets_short_codes_and_tamper_guards() {
         // 1. `is_valid_short_code` exact 64 vs 65 boundary + invalid patterns.
         assert!(is_valid_short_code(&"X".repeat(MAX_TYPE_NAME_LEN)));

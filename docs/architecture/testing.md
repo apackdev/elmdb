@@ -164,7 +164,9 @@ workspace target directory.
 - **Per-PR diff gate** (`.github/workflows/mutants.yml`, `scripts/mutants-in-diff.py`). The planner lists the
   Linux and Windows-only mutations in the diff. A change without Rust spawns no mutation workers. Each worker
   checks its assignment digest before testing. It runs the owning crate’s unit tests first, then the full suite and
-  downstream packages on survivors. Linux runs up to eight workers concurrently with a 25-minute limit per job.
+  downstream packages on survivors. The baseline times only the owning crate. When the test run adds
+  downstream packages, the automatic test timeout has a 180-second minimum to cover the larger suite.
+  Linux runs up to eight workers concurrently with a 25-minute limit per job.
   To reproduce another PR’s sample on a proposed ref, dispatch `mutants.yml` with `base` set to the base
   commit and `sample_pr` set to the PR number. This runs both lanes with the PR seed and checked-in pins.
   Only native pull request runs import previous worker results from that PR.

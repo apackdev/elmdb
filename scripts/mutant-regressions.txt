@@ -5,8 +5,8 @@
 # context: 59e3dd89a8a311157f31
 crates/elmdb-vec/src/quant.rs:353:29: replace > with == in QuantVecRef<'a>::decode
 # Run 50620755865 on #387
-# context: b22258728ba4bcc4477c
-crates/elmdb/src/dump.rs:347:25: delete match arm b'"' in check_dump_depth
+# The streaming decoder now carries quote state across input buffers.
+crates/elmdb/src/dump/stream.rs:61:31: delete ! in Depth::check
 # Run 50501939013 on #299
 # context: 89c299cc83b4c16aa580
 crates/elmdb-vec/src/quant.rs:353:25: replace + with * in QuantVecRef<'a>::decode
@@ -56,7 +56,8 @@ crates/elmdb-sim/src/kv.rs:1222:83: replace + with * in <impl KvMut for SimRwTxn
 # Run 48655586198 on #299
 # context: e2b5fb452ac406c21132
 crates/elmdb-invalidation/src/index.rs:1666:28: replace && with || in entry_matches_local_commit
-crates/elmdb/src/dump.rs:206:9: replace DirCleanupGuard::disarm with ()
+# TempDir owns cleanup now. Exercise publication through its observable result.
+crates/elmdb/src/fs_publish.rs:185:5: replace atomic_publish_dir_new -> Result<()> with Ok(())
 crates/elmdb/src/protocol/coerce.rs:101:5: replace resolve_rel_kinds -> Result<Vec<RelKindId>> with Ok(vec![])
 # context: 1fd58f9b59b35e525d15
 crates/elmdb-invalidation/src/index.rs:1446:12: delete ! in InvalidationIndex::apply_cross_proc_summary_at_maint

@@ -380,13 +380,9 @@ fn stage_dump(file: fs::File) -> Result<StagedDump> {
     let checked = stream::CheckedReader(file, stream::Depth::default());
     let mut decoder = serde_json::Deserializer::from_reader(std::io::BufReader::new(checked));
     decoder.disable_recursion_limit();
-    StagedDump::deserialize(&mut decoder).and_then(|payload| decoder.end().map(|()| payload)).map_err(|err| {
-        let code = match err.io_error_kind() {
-            Some(kind) if kind != std::io::ErrorKind::InvalidData => ErrorCode::Io,
-            _ => ErrorCode::InvalidArgument,
-        };
-        ElmdbError::new(code, format!("invalid dump file: {err}"))
-    })
+    StagedDump::deserialize(&mut decoder)
+        .and_then(|payload| decoder.end().map(|()| payload))
+        .map_err(stream::stage_error)
 }
 
 fn parse_dump(raw: &[u8]) -> Result<DumpPayload> {
@@ -685,6 +681,47 @@ mod stage1c2b_dump_tests {
     }
 
     #[test]
+    fn staged_batches_resolve_cycles_and_never_publish_an_invalid_tail() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path().join("src"), Default::default()).unwrap();
+        db.set_schema(
+            &serde_json::from_value(json!({"types":{"Note":{"fields":{
+            "text":{"type":"string"}, "peer":{"type":"ref","to":["Note"],"optional":true}
+        }}}, "relations":{}}))
+            .unwrap(),
+        )
+        .unwrap();
+        let file = dir.path().join("dump.json");
+        dump(&db, &file).unwrap();
+        let mut payload: serde_json::Value = serde_json::from_reader(fs::File::open(&file).unwrap()).unwrap();
+        let mut rows = Vec::new();
+        for key in 1..=257 {
+            let mut row = json!({"key":key, "id":format!("n{key}"), "typeName":"Note", "trashed":false,
+                "fields":{"text":{"t":"string","v":"x".repeat(1024)}}});
+            if key == 1 || key == 257 {
+                row["fields"]["peer"] = json!({"t":"entityRef","v":format!("n{}",258-key)});
+            }
+            rows.push(row);
+        }
+        payload["nextEntityKey"] = json!(257);
+        payload["entities"] = json!(rows);
+        let dest = dir.path().join("dest");
+        fs::write(&file, serde_json::to_vec(&payload).unwrap()).unwrap();
+        assert_eq!(load(&file, &dest).unwrap().entities, 257);
+        let restored = Database::open_existing(&dest, Default::default()).unwrap();
+        for key in [1u64, 257] {
+            let row = restored.get_row(&format!("n{key}")).unwrap().unwrap();
+            assert_eq!(row.fields["peer"], CanonicalValue::EntityRef(258 - key));
+        }
+        let broken = dir.path().join("broken");
+        payload["entities"][256]["fields"].as_object_mut().unwrap().remove("text");
+        fs::write(&file, serde_json::to_vec(&payload).unwrap()).unwrap();
+        assert_eq!(load(&file, &broken).unwrap_err().code, ErrorCode::ValidationFailed);
+        assert!(!broken.exists());
+    }
+
+    #[test]
     fn dump_container_budget_counts_json_structure_only() {
         let limit = 198;
         for open in ['[', '{'] {
@@ -933,7 +970,7 @@ mod stage1c2b_dump_tests {
     }
 
     #[test]
-    fn hex_cleanup_guards_and_archived_field_partitions() {
+    fn hex_and_archived_field_partitions() {
         // 1. `encode_hex`, `decode_hex`, and `hex_nibble` across 0..=9, a..=f, A..=F, and invalid boundaries:
         let sample = [0x00, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xa0, 0x5f, 0xff];
         let hex_lower = encode_hex(&sample);

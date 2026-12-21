@@ -38,13 +38,13 @@ const HARDWOOD_EPOCHS_TREE: &[u8] = b"\0epochs";
 
 type StartupSignal = Arc<(Mutex<Option<Result<(), HardwoodError>>>, Condvar)>;
 
-/// Listener invoked when an external (non-local, non-maintenance) commit is discovered.
+/// Listener invoked on an external data change or a gap in retained history.
 pub type ExternalChangeListener = Arc<dyn Fn(Seq) + Send + Sync + 'static>;
 
 /// Result of polling for external commits since the handle's last observed sequence.
 #[derive(Debug)]
 pub struct ExternalPollOutcome {
-    /// `true` iff at least one non-local, non-maintenance commit was observed.
+    /// True for a non-local data commit or when lost history leaves that possibility open.
     pub found_elsewhere: bool,
     /// Newest committed sequence observed across the database.
     pub head_seq: Seq,
@@ -399,7 +399,7 @@ pub(crate) fn poll_shared(
     Ok(ExternalPollOutcome { found_elsewhere: false, head_seq, changes: None })
 }
 
-/// Polls `store` via `poll_shared` and returns `true` iff any external commit has landed since the
+/// Polls `store` via `poll_shared` and reports any possible external change since the
 /// previous `changed_elsewhere` call, clearing the latched flag without holding `RefCell` borrows.
 pub(crate) fn changed_elsewhere_shared(shared: &Arc<WakeShared>, store: &HardwoodStore) -> Result<bool, HardwoodError> {
     let _ = poll_shared(shared, store)?;

@@ -95,11 +95,17 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
             return Ok(());
         }
         self.store.with_read(|ro| {
+            // A previous adoption can invalidate the old engine's handles
+            // before another replacement interrupts its reload. Resolve the
+            // tables from this snapshot even when retrying on that engine.
+            let dbs = try_open_system_dbs_ro(ro)?.ok_or_else(|| {
+                ElmdbError::new(ErrorCode::Corrupted, "database is missing required elmdb system tables")
+            })?;
             // A stale target is a no-op for the adoption caller.
-            if read_generation(ro, &self.dbs, b"replacement_epoch")? != epoch {
+            if read_generation(ro, &dbs, b"replacement_epoch")? != epoch {
                 return Ok(());
             }
-            let next = load_schema(ro, &self.dbs)?;
+            let next = load_schema(ro, &dbs)?;
             let old = prior.hook_catalog.as_ref().map_or(0, |c| c.epoch);
             let known = match &next.hook_catalog {
                 Some(c) => c.epoch == old || c.previous_epoch == old,

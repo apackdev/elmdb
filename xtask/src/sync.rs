@@ -27,17 +27,12 @@ pub(crate) const UNMODELLED: &[(&str, &[&str], &str)] = &[
     (
         "elmdb/src/db/mod.rs",
         &["std::sync::atomic::AtomicU64"],
-        "process-global monotonic NEXT_DB_ID / NEXT_STAGING_NONCE StdAtomicU64 counters (outside concurrency models)",
+        "process-global monotonic NEXT_DB_ID StdAtomicU64 counter (outside concurrency models)",
     ),
     (
         "elmdb/src/diagnostics.rs",
         &["std::sync::Mutex", "std::sync::atomic::AtomicU64", "std::sync::atomic::Ordering", "thread_local!"],
         "optional tracing span collector installed by host program, outside engine concurrency",
-    ),
-    (
-        "elmdb/src/dump.rs",
-        &["std::sync::atomic::AtomicU64", "std::sync::atomic::Ordering"],
-        "process-global monotonic NEXT_DUMP_NONCE AtomicU64 counter for unique staging filenames",
     ),
     (
         "elmdb-engine/src/catalog.rs",

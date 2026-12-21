@@ -3508,7 +3508,8 @@ fn feed_names_and_continuation_share_one_snapshot() {
     let db = Database::open(dir.path(), Default::default()).unwrap();
     let (page, counts) = measure(|| db.changed_since(&["Note"], &ChangedPosition::at(Seq::NONE), 10).unwrap());
     assert!(page.ids.is_empty());
-    assert_eq!((counts.snapshots, counts.actor_hops), (1, 0));
+    assert_eq!(counts.snapshots, 1);
+    assert!(counts.actor_hops > 0, "standalone reads must follow queued feed maintenance");
     let sibling = Database::open(dir.path(), Default::default()).unwrap();
     sibling.set_schema(&serde_json::from_value(json!({"types":{"Note":{"fields":{}}}})).unwrap()).unwrap();
     sibling

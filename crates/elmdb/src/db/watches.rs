@@ -128,9 +128,21 @@ impl Database {
     /// Inside an active unit, strictly bounds the scan at `<= BE(read_seq)` and never calls
     /// `Db::changes()`.
     pub fn changed_since(&self, types: &[&str], position: &ChangedPosition, limit: usize) -> Result<ChangedEntities> {
-        // Name resolution and the continuation watermark must refer to the
-        // same catalog, even if a sibling declares a type during this call.
-        retry_on_snapshot_expired(|| self.read_scoped(|view| view.changed_since(types, position, limit)))
+        if self.has_active_txn() {
+            return self.read_scoped(|view| view.changed_since(types, position, limit));
+        }
+        let eng = self.enter_op()?;
+        self.forbid_same_path_other_handle_read("changedSince")?;
+        // Queue behind post-commit pruning on the actor. Resolve names and
+        // scan through the watermark on the very same snapshot.
+        retry_on_snapshot_expired(|| {
+            let (ro, schema) = eng.begin_read_pinned()?;
+            let type_ids: Vec<u16> =
+                types.iter().filter_map(|name| schema.type_by_name_any(name).map(|td| td.id.0)).collect();
+            let result = ro.changed_since(&type_ids, position, u64_to_seq(ro.txnid()), limit);
+            ro.finish()?;
+            result.map_err(|e| ElmdbError::from(StorageError::from(e)))
+        })
     }
 
     /// Returns a binding-local receipt for a revision staged in this unit.

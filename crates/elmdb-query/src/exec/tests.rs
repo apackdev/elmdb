@@ -4708,7 +4708,7 @@ fn stage3b_covering_minmax_types_merge_isnull_and_topk_refund() {
     assert_eq!(spans, &vec![(0, 0, 16), (0, 17, 21), (1, 0, 10)]);
     // Find exact heap peak by verifying tight pass/fail bounds around `hl_bytes = 109 B`
     // The two strings in the list each occupy a full CanonicalValue slot,
-    // in addition to the 322 bytes of payloads, row, scores and highlights.
+    // alongside the fused output pair and 322 bytes for the remaining payloads, row, scores and highlights.
     let mut peak = 300usize;
     while qe
         .execute_in_txn(
@@ -4724,7 +4724,7 @@ fn stage3b_covering_minmax_types_merge_isnull_and_topk_refund() {
         peak += 1;
         assert!(peak < 600, "unexpectedly high highlight heap peak");
     }
-    assert_eq!(peak, 322 + 2 * size_of::<CanonicalValue>(), "exact highlight peak");
+    assert_eq!(peak, 322 + 2 * size_of::<CanonicalValue>() + size_of::<(EntityKey, f64)>(), "exact highlight peak");
     assert!(
         qe.execute_in_txn(
             &eng,

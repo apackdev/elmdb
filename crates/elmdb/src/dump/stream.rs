@@ -88,6 +88,28 @@ impl<R: Read> Read for CheckedReader<R> {
     }
 }
 
+// Serde visitors can only return a deserializer error. Tag temporary
+// storage failures separately from malformed input at that boundary.
+const SPOOL_IO: &str = "dump spool I/O: ";
+
+fn spool_error<E: serde::de::Error>(err: impl fmt::Display) -> E {
+    E::custom(format_args!("{SPOOL_IO}{err}"))
+}
+
+pub(super) fn stage_error(err: serde_json::Error) -> ElmdbError {
+    if err.io_error_kind().is_some_and(|k| k != io::ErrorKind::InvalidData) || err.to_string().starts_with(SPOOL_IO) {
+        dump_io(err)
+    } else {
+        ElmdbError::new(ErrorCode::InvalidArgument, format!("invalid dump file: {err}"))
+    }
+}
+
+#[test]
+fn temporary_write_failure_is_io() {
+    let err = spool_error(io::Error::from(io::ErrorKind::StorageFull));
+    assert_eq!(stage_error(err).code, ErrorCode::Io);
+}
+
 /// Spool arrays independently because the schema may follow the data and
 /// all entity IDs must exist before resolving the first forward reference.
 pub(super) struct Spool<T> {
@@ -105,16 +127,15 @@ impl<'de, T: Deserialize<'de> + Serialize> Deserialize<'de> for Spool<T> {
                 f.write_str("an array of dump records")
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error> {
-                use serde::de::Error;
                 let mut file = tempfile::spooled_tempfile(128 * 1024);
                 let mut writer = BufWriter::new(&mut file);
                 let mut count = 0;
                 while let Some(row) = seq.next_element::<T>()? {
-                    serde_json::to_writer(&mut writer, &row).map_err(A::Error::custom)?;
-                    writer.write_all(b"\n").map_err(A::Error::custom)?;
+                    serde_json::to_writer(&mut writer, &row).map_err(spool_error)?;
+                    writer.write_all(b"\n").map_err(spool_error)?;
                     count += 1;
                 }
-                writer.flush().map_err(A::Error::custom)?;
+                writer.flush().map_err(spool_error)?;
                 drop(writer);
                 Ok(Spool { file, count, marker: PhantomData })
             }

@@ -2436,15 +2436,20 @@ fn opposite_worker_reads_do_not_wait_on_each_others_actors() {
     for (outer, inner) in [(&a, &b), (&b, &a)] {
         let (outer, inner, gate, tx) = (Arc::clone(outer), Arc::clone(inner), Arc::clone(&gate), tx.clone());
         workers.push(std::thread::spawn(move || {
-            let result = outer.read_scoped(|_| {
+            let check = || {
                 gate.wait();
-                inner.get_row("key")
-            });
-            tx.send(result.unwrap_err().code).unwrap();
+                assert_eq!(inner.get_row("key").unwrap_err().code, ErrorCode::InvalidArgument);
+                assert_eq!(inner.last_commit().unwrap_err().code, ErrorCode::InvalidArgument);
+                Ok(())
+            };
+            outer.read_scoped(|_| check()).unwrap();
+            outer.transact_scoped(Default::default(), check).unwrap();
+            tx.send(()).unwrap();
         }));
     }
+    drop(tx);
     for _ in 0..2 {
-        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), ErrorCode::InvalidArgument);
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
     }
     for worker in workers {
         worker.join().unwrap();

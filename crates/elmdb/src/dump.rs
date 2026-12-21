@@ -708,6 +708,21 @@ mod stage1c2b_dump_tests {
         payload["entities"] = json!(rows);
         let dest = dir.path().join("dest");
         fs::write(&file, serde_json::to_vec(&payload).unwrap()).unwrap();
+        // Prove these references really cross the boundary before doing
+        // any database work. A per-row restore would also round-trip.
+        let mut windows = Vec::new();
+        stage_dump(fs::File::open(&file).unwrap())
+            .unwrap()
+            .entities
+            .batches(
+                |row| Ok(row.key),
+                |keys| {
+                    windows.push((keys[0], keys.len()));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(windows, [(1, 256), (257, 1)]);
         assert_eq!(load(&file, &dest).unwrap().entities, 257);
         let restored = Database::open_existing(&dest, Default::default()).unwrap();
         let second = dir.path().join("again.json");

@@ -31,6 +31,9 @@ crates/elmdb/src/dump/stream.rs:170:44: replace == with != in Spool<T>::batches
 # Require both batch boundary timeouts to be caught as well.
 crates/elmdb/src/dump/stream.rs:164:28: replace >= with < in Spool<T>::batches
 crates/elmdb/src/dump/stream.rs:164:76: replace * with + in Spool<T>::batches
+# Run 50889042714 on #393. Require the other two timeout cases too.
+crates/elmdb-query/src/exec/score/rrf.rs:38:41: replace || with && in RrfLeg<'_>::widen
+crates/elmdb/src/dump/stream.rs:164:68: replace >= with < in Spool<T>::batches
 # Local two-stage replay on #391 at 1f246533
 # context: 59e3dd89a8a311157f31
 crates/elmdb-vec/src/quant.rs:353:29: replace > with == in QuantVecRef<'a>::decode

@@ -237,6 +237,9 @@ pub(super) fn bounded<R: KvRead>(
         ctx.check_cancel()?;
         for leg in &mut legs {
             leg.widen(ctx, input, allowed, window, k)?;
+            // The unseen-score bound uses the requested rank. A short
+            // window must be final or that bound cannot be used.
+            debug_assert!(leg.exhausted || leg.hits.len() == window, "incomplete rank window");
         }
         let total: usize = legs.iter().map(|leg| leg.hits.len()).sum();
         if legs.iter().all(|leg| leg.exhausted) {

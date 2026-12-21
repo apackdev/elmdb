@@ -7,11 +7,7 @@
   - Keep every covering entry strictly under `hardwood`'s inline leaf-cell limit (`page_size / 4 = 1,024 B` at 4 KiB pages; cap = **`900 B`**), so covering scans never spill into overflow pages.
   - Put `ext_id` in postings **per index** (`Value`/`Order` default `true` with per-index opt-out; always `false` for `Text`, `Trigram`, `Vector`, `Rank`), acknowledging the ~2× posting-size / half-entries-per-leaf tradeoff on short-key `Value` indexes.
   - Keep `InvalidationIndex` for structured watches, use `hardwood::Db::{read_tracked, changes}` for closure watches, and defer incremental Top-K until after re-measuring (Section 3 approved).
-- **Related Upstream Asks:**
-  - `spankyed/hardwood#273` — Batched / resumed sorted descent (`k` sorted keys in one pass): built, wired as `KvRead::get_many_with`
-  - `spankyed/hardwood#274` — Zero-copy closure-based point reads and scans: built, wired as `KvRead::{get_with, scan_with}`
-  - `spankyed/hardwood#275` — Larger branch page fanout: decided 2026-12-17, the page stays 4 KiB (**not** assumed in any figure below)
-  - `spankyed/hardwood#263` — Read-only open with in-memory journal replay (crash/SIGKILL durability requirement posted)
+- See [Hardwood integration](#4-hardwood-integration) for the current read paths and page size.
 
 ---
 
@@ -152,19 +148,16 @@ Because a covering entry stores a second copy of selected primary fields:
 1. **Single authoritative writer:** One projection update path (`elmdb-projections::value::apply_entity_delta`) writes or updates the covering entry atomically inside the **same** write transaction as `dbs.entities`, directly from the committed `EntityDelta` (`before`/`after` `PackedRow`). No other code path writes to `TAG_MAIN` covering entries.
 2. **Full parity verification in `Database::check`:** `elmdb-projections::value::check` is extended to decode every `TAG_MAIN` covering entry and compare its `ext_id`, `has_deferred_fields` bit, and every included/preview field value **byte-for-byte** against the live primary row in `dbs.entities` (flagging missing, orphan, or drifted covering values).
 
-### 1.6 Required Whole-Open Count Assertions (`crates/elmdb/tests/read_counts.rs`)
+### 1.6 Whole-thread read counts
 
-- **Baseline (added now in `read_counts.rs`):** 100 median 2 KiB messages + 100 `Block`s + `MessageText` check across interleaved threads in ONE `db.read_scoped(...)` asserts `snapshots == 1`, `actor_hops == 0`, and records baseline `pages_read`, `hw_scans`, `ext_id_gets`, and `entity_gets`.
-- **Target (enforced once covering indexes land):**
-  - Whole thread open (preview/viewport mode, 100 median 2 KiB msgs + 100 blocks + 3 child probes):
-    - `snapshots == 1`, `actor_hops == 0`
-    - `hw_scans == 10` (5 single-probe aux spillover checks + 5 bounded range scans: `Message`, `Block`, and 3 empty child probes), `hw_scan_rows == 200` (exact, 0 overshoot)
-    - `ext_id_gets == 0`, `entity_gets == 0`
-    - `pages_read <= 40` (measured `36` tree pages, `0` spill pages)
-  - Whole thread open (eager full text, 50 short 400 B + 50 median 2 KiB msgs + 100 blocks + 3 child probes):
-    - `snapshots == 1`, `actor_hops == 0`
-    - `hw_scans == 10`, `hw_scan_rows == 200`, `ext_id_gets == 0`, `entity_gets == 50` (0 for short msgs, 0 for blocks, 1 per >900 B msg)
-    - `pages_read <= 115` (measured `91`; `Snap::pages_read()` counts tree pages alone, so the `50` pages the long messages' text lies in are not among them)
+The [read-count regression](../../crates/elmdb/tests/read_counts.rs) opens a thread of 100 messages and 100 blocks with three empty child probes. It runs with both repeated and varied message bodies. Each mode uses one snapshot, zero actor hops and zero external ID lookups. Five bounded scans visit exactly 200 rows.
+
+| Mode | Primary entity reads | Whole-page copies | Overflow reads |
+| --- | ---: | ---: | ---: |
+| Preview | 0 | ≤ 40 | 0 |
+| Eager full text | 50 | ≤ 115 | 0 for repeated text, 50 for varied text |
+
+Both eager fixtures fetch the 50 deferred messages. Only the varied bodies remain large enough after encoding to require overflow reads. The whole-page limit excludes partial and overflow copies.
 
 ---
 
@@ -213,7 +206,7 @@ Extracted from `apack` `default-setup`'s `apack.json`, `@apackdev/sdk`'s `sdk-en
 ### 2.3 Summary Rule & Impact on `read_counts.rs`
 - **Default `store_ext_id = true`** for `IndexKind::Value` and `IndexKind::Order`, with explicit **per-index opt-out** (`store_ext_id: false`) for high-fanout multi-value fields.
 - **Always `store_ext_id = false`** for `IndexKind::Text`, `IndexKind::Trigram`, `IndexKind::Vector`, and `IndexKind::Rank`.
-- Once implemented: `index_query_ids(hot=50)` drops from `entity_gets = 50` -> **`0`**, and `page_near_end(980..990/1000)` drops from `entity_gets = 10` -> **`0`**.
+- With stored external IDs, [the read-count tests](../../crates/elmdb/tests/read_counts.rs) require zero primary entity reads for both the 50-result ID query and the ten-row covering page near the end of the index.
 
 ---
 
@@ -226,10 +219,10 @@ Extracted from `apack` `default-setup`'s `apack.json`, `@apackdev/sdk`'s `sdk-en
 
 ---
 
-## 4. Integration with Upstream `hardwood` Asks
+## 4. Hardwood integration
 
-1. **Batched / resumed sorted descent (`spankyed/hardwood#273`):** `TerminalSpec::Rows` (`crates/elmdb-query/src/exec/terminal.rs`) already sorts and deduplicates uncached `EntityKey`s per 256-key batch in ascending order. Built: `TerminalSpec::Rows` reads each batch with one `KvRead::get_many_with` call.
-2. **Closure reads and scans (#274).** `KvRead::{get_with, scan_with}` can borrow inline bytes on the direct path. Assembling overflow values and transferring rows through the actor may require allocations.
-3. **Larger branch pages (`spankyed/hardwood#275`):** Decided 2026-12-17: the default page stays 4 KiB and the format does not change ([seam.md](seam.md) §4.2). No measurement above assumed otherwise.
-4. **Read-only open with in-memory journal replay (`spankyed/hardwood#263`):** Unblocks read-only mounts (`EROFS`) without losing durable commits after a crash/SIGKILL prior to `close()`.
-5. **Read accounting.** `Snap::pages_read()` counts whole-page copies. Use `Snap::read_counts()` to distinguish those bytes from partial and overflow copies. Elmdb's `op-counts` feature reports all three in `read_counts.rs`.
+1. **Sorted batches** ([Hardwood #273](https://github.com/spankyed/hardwood/issues/273)). [Row materialization](../../crates/elmdb-query/src/exec/terminal.rs) sorts and deduplicates uncached entity keys before calling `KvRead::get_many_with` for each batch.
+2. **Borrowed reads** ([Hardwood #274](https://github.com/spankyed/hardwood/issues/274)). `KvRead::{get_with, scan_with}` can borrow inline bytes on the direct path. Assembling overflow values and transferring rows through the actor can require allocations.
+3. **Page size** ([Hardwood #275](https://github.com/spankyed/hardwood/issues/275)). The [accepted storage contract](seam.md#42-accepted-contract-for-v3) keeps 4 KiB as the creation default. Existing databases keep the page size recorded in the header.
+4. **Read-only open** ([Hardwood #263](https://github.com/spankyed/hardwood/issues/263)). Elmdb uses `ReadOnly::open` with in-memory journal replay. The [read-only mount fixture](../../crates/elmdb/tests/read_only_mount.rs) checks that reads succeed without creating lock files and writes are refused.
+5. **Read accounting.** `Snap::pages_read()` counts whole-page copies. `Snap::read_counts()` also reports partial and overflow copies. Elmdb exposes all three through the `op-counts` feature.

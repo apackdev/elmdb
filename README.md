@@ -14,7 +14,9 @@ An embedded database for Node.js and Electron, with search, vectors, graphs and 
 - **Graphs:** Multi-hop BFS, shortest paths, Personalized PageRank, Leiden communities, SCC, topological sort, Jaccard & Adamic-Adar similarity.
 - **Sans-I/O live queries & closure watches:** Coarse-to-fine read-dependency tracking (`query.watch*`) plus `hardwood` tracked-read closure watches (`engine.watch(read, heard)`), 128-bit declarative deduplication, adaptive throttling, and native cross-process wakeups — with zero hidden background timer threads.
 - **Enforced schemas & O(1) evolution:** Typed entities, relations with referential integrity (`restrict`, `setNull`, `allowDangling`), O(1) type/field/relation renames, and archived type lifecycle.
-- **Repairable derived state:** Every index is a deterministic projection of primary state; `check()` proves equivalence and `rebuild()` swaps cleanly via atomic named `hardwood` trees (`plant` + `drop_tree`).
+- **Repairable derived state.** `check()` compares indexes with primary data. `rebuild()` builds a fresh index tree and atomically switches the catalog to the new generation.
+
+> **Upgrading from v1 or v2?** V3 uses a new storage format. Keep the LMDB directory intact and [migrate into a separate directory](docs/v3/api-decisions.md#moving-data-to-v3). V3 cannot open an LMDB database or load an older dump directly.
 
 ## Example (`elmdb`)
 

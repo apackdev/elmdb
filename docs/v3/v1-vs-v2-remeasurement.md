@@ -1,4 +1,6 @@
-# elmdb v1 vs. v2/v3 Re-measurement & Regression Classification
+# elmdb v1 vs. v2 performance before the Hardwood cutover
+
+> **Historical baseline.** Both versions measured here used LMDB, including the early commits on `feat/elmdb-v3`. Section 7 links to later fixes. For current v3 behavior see the [storage contract](seam.md#42-accepted-contract-for-v3), [PageRank compatibility](seam.md#51-pagerank-convergence-and-compatibility) and [covering index measurements](clustering-and-covering.md).
 
 Post-Stack-1–5 re-measurement of `elmdb` v1 (`main` at `9aafb09b`) against `feat/elmdb-v3` (branched from post-Stack-5 `feat/elmdb-v2` at `99996373`, measured at `b53f99bb` / `e1378ed8` / `f21b337d` — identical Rust and N-API code across those commits; only `packages/ears/tests/apack-contract.spec.ts` and `docs/v3/api-decisions.md` changed between them).
 
@@ -226,13 +228,13 @@ Notice how the `min` column for every read/search workload (`3.8 µs`, `26.2 µs
 
 ## 7. Step 5 Action List & Pre-Cutover Resolution Status
 
-Every storage-bound item (#8–#11 and the storage half of #7) is left alone because `hardwood` replaces LMDB in v3. Every above-storage regression (#1–#6 and the above-storage halves of #5 and #7) is now **landed and re-measured** on `feat/elmdb-v3` (`0702b65f`):
+The `0702b65f` remeasurement covered fixes above the storage layer. The team deferred storage costs (#8–#11 and the storage half of #7) to the Hardwood cutover. The later Top-K and PageRank changes below are outside that baseline.
 
 1. **Field-addressable row layout & zero-copy packed reads (`crates/elmdb-engine/src/row.rs`, `catalog.rs`) — Regression #1 (and above-storage half of #7):** **Landed in PR `#301` + PR `#314`** (`DB_FORMAT_VERSION = 3`, uncompressed `FieldDir`, per-field zstd `FIELD_FLAG_ZSTD` >= 256 B, `OnceLock<TypeFieldLookup>` O(1) field lookup, `encode_row_with_reuse` skipping sibling zstd recompression on patch, `PackedRowRef` zero-copy scalar borrows).
 2. **Single-pass query materialization (`crates/elmdb/src/db/queries.rs`) — Regression #2:** **Landed in PR `#302` + PR `#314`** (single-pass `execute_query_spec_with` + unified 3-tier field resolution in `row.rs` + zero-copy scalar projection).
-3. **Keyset `Cursor` index seeks & cost-based filtered Top-K planner (`crates/elmdb-query/src/exec/order_slice.rs`, `planner.rs`) — Regression #3:** **Landed in PR `#304` + PR `#316`** (`ValueIndexChunkCursor::new_after_value`, `TypeScan` seek, cost-based `Filter` vs `Order` streaming Top-K selection with `PlanCache` epoch invalidation).
+3. **Keyset seeks and filtered Top-K (regression #3).** #304 and #316 added cursor seeks and filter-versus-order planning. [#378](https://github.com/spankyed/elmdb/pull/378) addressed [#303](https://github.com/spankyed/elmdb/issues/303) using same-snapshot counts, a bounded ordered probe and an exact fallback for skew. The [query regression](../../crates/elmdb-query/tests/query_dst.rs) compares results and cursors against a full scan in both directions.
 4. **Graph similarity fast paths & budgeted zero-alloc similarity (`crates/elmdb-query/src/graph.rs`) — Regression #4:** **Landed in PR `#305` + PR `#315`** (2-slot inline `ShewchukBand`, budgeted `meta_cache`, inline `dbs.adj` scans, `Type`/`AllEntities` fast paths, bounded streaming candidate degree counting).
-5. **Push PageRank drain (`crates/elmdb-projections/src/rank/maintain.rs`) — Regression #5.** PRs `#307` and `#312` added bounded drains, a Gauss-Southwell heap, larger flush batches and writeback improvements. The subsequent [global L1 budget](seam.md#51-pagerank-convergence-and-compatibility) addresses the early-stop portion of `#306`. On the 500-node spread fixture, adding one edge took 777 pushes, down from 4,858. The normalized L1 error bound was below `1e-5`. The separate quantized storage proposal remains in `#313`.
+5. **Push PageRank drain (regression #5).** #307 and #312 bounded drains and improved the heap and writeback. [#306](https://github.com/spankyed/elmdb/issues/306) had two parts. [#375](https://github.com/spankyed/elmdb/pull/375) added the global L1 budget. In the 500-node spread measurement, adding one edge took 777 pushes, down from 4,858, with a normalized L1 error bound below `1e-5`. [#380](https://github.com/spankyed/elmdb/pull/380) added score cells to reduce `TAG_ORDER` writes. The [5,000-node regression](../../crates/elmdb-projections/src/rank/tests.rs) requires fewer than half of changed scores to get new order keys. Separately, [#379](https://github.com/spankyed/elmdb/pull/379) addressed [#313](https://github.com/spankyed/elmdb/issues/313) by prioritizing large residuals in `TAG_DIRTY`. See [rank formats and rollback](seam.md#51-pagerank-convergence-and-compatibility).
 6. **Watch convergence failure in `bench:watch` — Regression #6:** **Resolved in PR `#300`** (`watch-stress.ts` switched from `flushSync()` to bounded `onSettled()`, with filtered+ordered watch regression tests in `packages/ears/tests/engine.spec.ts`).
 7. **Hardwood-independent v3 API contracts — Option A (`0702b65f`):** Landed `getField(id, field)`, `getEdges(id, { relKind, targetId })`, merging `upsert` + `TYPE_MISMATCH`, additive `admin.declare(partial)`, O(1) `engine.lastCommit()`, `engine.watches.settledAsync()`, `transactWithReceipt` (removing provisional `pendingCommitSeq()` & `CommitDelta.commitSeq`), and readable property `openReport`, promoting 11 `owed(...)` contract specs in `apack-contract.spec.ts` to active `it(...)`.
 
@@ -240,9 +242,9 @@ Every storage-bound item (#8–#11 and the storage half of #7) is left alone bec
 
 ## 8. Pre-Cutover Baseline Re-measurement (`feat/elmdb-v3` @ `0702b65f`)
 
-Measured on `feat/elmdb-v3` at `0702b65f` (post-`#300`, `#301`, `#302`, `#304`, `#305`, `#307`, `#312`, `#314`, `#315`, `#316`, and Option A) using the identical Apple M1 Pro host (`macOS 26.3.1`, `rustc 1.99.1`, Node `v24.16.0`, SQLite `3.53.0`) and release N-API binding (`elmdb.darwin-arm64.node`, SHA-256 `5bd6a336...`). This is the pre-cutover baseline against which the `hardwood` cutover will be compared.
+Measured on `feat/elmdb-v3` at `0702b65f` (post-`#300`, `#301`, `#302`, `#304`, `#305`, `#307`, `#312`, `#314`, `#315`, `#316`, and Option A) using the identical Apple M1 Pro host (`macOS 26.3.1`, `rustc 1.99.1`, Node `v24.16.0`, SQLite `3.53.0`) and release N-API binding (`elmdb.darwin-arm64.node`, SHA-256 `5bd6a336...`). These figures describe the pre-cutover baseline.
 
-> **Linux Valgrind Callgrind note:** `full tier` CI run `47643628997` on `0702b65f` is queued for deterministic x86_64 Callgrind counts; locally, `dhat` allocations (`read-allocations` and `maintenance_heap_bounds`) are 100% load-invariant and reported verbatim alongside wall-clock suites and their exact `vm.loadavg`.
+> Linux Callgrind run [47643628997](https://github.com/spankyed/elmdb/actions/runs/47643628997) was still queued when these results were recorded. The tables below report local measurements.
 
 ### 8.1 Cross-Validated Rust `dhat` Allocations vs. Node N-API (`0702b65f`, 100% Load-Invariant Allocations)
 
@@ -339,10 +341,11 @@ Command: `cargo bench -p elmdb --bench reads --bench maintenance` (`loadavg` bef
   - Strict message write, text / no-text (1k / 10k / 50k): `9.20 / 12.24 / 13.13 ms` and `9.89 / 9.79 / 10.68 ms` mean (storage-bound, #8)
 - **`npm run bench:watch -w @elmdb/ears` (post-adversarial `WatchPump` fix, `loadavg 33.9`):** **PASS** — `converged: true`, `settledMs: 2.3`, `commitsPerSecond: 121`, `coreShare: 0.1`, `eventLoopDelayMs` p50 `5.8 ms` / p99 `39.91 ms`, live write-window deliveries: **`row: 15 (5/s)`, `page: 78 (26/s)`, `ordered: 78 (26/s)`**. *(Note: an earlier run at `0702b65f` had `converged: true` with `deliveries: 0` across all views due to a `WatchPump.#armTimer` starvation bug where every `setImmediate` commit cancelled and reset Node's clamped 1ms `setTimeout(0)`; fixed via a monotonic `#armedDeadlineMs` guard plus a non-zero delivery assertion in `watch-stress.ts` and a real-clock regression test in `watch.spec.ts`.)*
 
-### 8.6 Remaining Pre-Cutover Gaps (All Storage-Bound — Owned by `hardwood` Cutover)
+### 8.6 Storage costs deferred at the time
 
-All locally measured above-storage regressions (#1–#6) are resolved (with deterministic Linux Valgrind Callgrind confirmation queued in CI). Every remaining gap vs. SQLite or v1 is strictly storage-bound and intentionally deferred to `hardwood`:
-- **#7 (storage half) & #8:** Strict `fdatasync(data.mdb)` + `synced.v2` seal + `commit_log` JSON serialization -> replaced by `hardwood` group-commit journal outside the writer lock (`durable(seq)`).
-- **#9:** On-disk footprint (`1,042 / 863 B/note`) -> replaced by `hardwood` prefix-compressed sorted pages, bulk load, hole punching & vacuum.
-- **#10:** `check` / `rebuild` multi-subDB LMDB page-tree write cost -> replaced by `hardwood` scratch trees & `Db::load()` + `Tx::plant()`.
-- **#11:** `bench:heap` `synced.v2` sidecar reopen failure -> `synced.v2` is deleted on `hardwood`.
+The baseline identified four areas to remeasure after the switch. These results cannot establish how much of each gap remains on Hardwood.
+
+- **#7 (storage half) and #8.** LMDB synchronized `data.mdb`, sealed `synced.v2` and serialized a JSON `commit_log`. V3 uses the Hardwood journal and sequence-based durability.
+- **#9.** The recorded footprint was 1,042 / 863 bytes per note. Page layout, compression and reclamation differ on Hardwood.
+- **#10.** Rebuilding multiple LMDB sub-databases incurred tree writes. V3 can build replacement trees and publish them atomically.
+- **#11.** The `bench:heap` reopen failure involved the `synced.v2` sidecar removed in v3.

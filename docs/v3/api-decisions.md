@@ -111,12 +111,8 @@ Decisions for every consumer-facing API where `elmdb` v2 (`feat/elmdb-v2` @ `999
   2. **Drop `notBorneOut` and `acknowledgeRestore()`.**
   3. **Restore distinct `NOT_A_DATABASE` and `WRONG_FORMAT` alongside `CORRUPTED` (`UNREADABLE_CODES`), with an explicit pre-open v2 directory guard in `elmdb`.**
 - **How each unreadable/incompatible case is detected on hardwood:**
-  - **v1/v2 LMDB directory opened by v3 (`WRONG_FORMAT`):** Hardwood's data file is named `data` (`hardwood/crates/hardwood/src/lib.rs`, `attach`), so calling `hardwood::Db::open` directly on a v1/v2 directory (which has `data.mdb` and no `data`) would silently initialize a brand-new empty hardwood database beside `data.mdb`, making the user's data appear lost! Therefore **`elmdb` itself must inspect the directory before calling hardwood**: if `data.mdb` exists and no hardwood `data` file exists, immediately refuse with `EarsError('WRONG_FORMAT')` without creating or mutating any file.
-  - **Hardwood data-file header errors:** `hardwood/crates/format/src/file.rs` (`Header::from_bytes`) already distinguishes:
-    - `Malformed::NotADataFile` → `EarsError('NOT_A_DATABASE')`
-    - `Malformed::UnknownVersion(_)` → `EarsError('WRONG_FORMAT')`
-    - `Malformed::Checksum` / `TooShort` / `PageSize` → `EarsError('CORRUPTED')`
-    (Requires hardwood's door to propagate these distinct header errors; see *What v3 Asks of Hardwood's Door* below.)
+  - **Legacy LMDB directory.** If `data.mdb` exists and Hardwood’s `data` file is absent, the [open guard](../../crates/elmdb-hardwood/src/store.rs) returns `WRONG_FORMAT` before initializing a new database. See [Moving data to v3](#moving-data-to-v3).
+  - **Hardwood header.** The adapter distinguishes an unrelated file (`NOT_A_DATABASE`), an unsupported version (`WRONG_FORMAT`) and a damaged header (`CORRUPTED`).
   - **Mismatched data-file vs. journal database identity:** Hardwood refuses a data file whose 16-byte database ID disagrees with its journal (`hardwood/docs/design.md`, *"The kernel: file, pages and trees — Files"*). `elmdb` maps this unambiguously to **`EarsError('CORRUPTED')`** (one single code, already in `apack-host`'s `UNREADABLE_CODES`), rather than opening with a `notBorneOut` warning.
   - **Hardwood torn-tail recovery vs. `CORRUPTED` boundary:** Hardwood names journal segments `journal-{number:016x}` (`hardwood/crates/sys/src/lib.rs`) with a 44-byte CRC32C-checked `Segment` header (`bytes[40..44]`) and pre-allocates each segment to `size` bytes (chained records beginning at byte `44`). Observable contract on open (respecting hardwood's `open.syncs-nothing` invariant):
     - A clean close followed by reopen omits `openReport.restored` (`undefined`/`null`), including after a prior recovery followed by any subsequent write (even one shorter than the previously torn record) and clean close.
@@ -225,7 +221,7 @@ The database keeps the most recent catalog transition and at most 65,535 eligibl
   - `read()` runs **synchronously inside a single tracked hardwood snapshot** (so all reads inside `read()` observe one consistent commit sequence `commit` and record their exact touched key ranges in the kernel).
   - A `read()` closure that returns a Promise / thenable is **refused synchronously** with `EarsError('ASYNC_CALLBACK_FORBIDDEN')`, matching `transact()` and `beforeCommit()`.
   - `heard(value, commit)` is delivered asynchronously after commit with the snapshot's `commit` sequence.
-- **Hardwood backing:** Backed directly by hardwood's Stage 3 tracked reads (`db.read_tracked`, `db.changes`, `changed_since`), already exposed on hardwood's door (`hardwood/crates/hardwood/src/lib.rs`).
+- **Dependency tracking.** Structured queries retain operator-level read sets and Top-K watermarks. Closure watches use Hardwood tracked reads, journal changes and snapshot range checks. See [watch invalidation](seam.md#23-tracked-reads-live-watches-and-cross-process-wake).
 - **Reason:** `apack-host/src/views/index.ts` and `20` files (`34` call sites) subscribe to multi-query JS view closures, and `apack-state` + `apack-host` (`18` call sites) depend on per-watch `caughtUp({ soon: true })` to hold step outputs until subscribed views show the commit. Tracked reads eliminate the per-operator `ReadSet` proof burden that prevented closure watches on LMDB.
 
 ### 14. Change Feed (`changedSince`), Projection Cursors, and History Retention
@@ -292,9 +288,27 @@ The database keeps the most recent catalog transition and at most 65,535 eligibl
 
 ---
 
-## What v3 Asks of Hardwood's Door
+## Moving data to v3
 
-The complete, authoritative inventory of `elmdb`'s storage seam and of what it asks of `hardwood` is maintained in **[seam.md](seam.md) §4** so both documents never drift. Nothing in `hardwood` is edited from the `elmdb` side.
+V3 has no in-place upgrade from LMDB. Keep the original directory, a backup and the old reader until you have verified the new database.
+
+1. **Export with the old version.** Stop writes for the final export. Use the reader that created the database to export the schema and primary data, including relations and embeddings. Record counts and representative query results for comparison.
+2. **Import into a separate directory.** Recreate the schema and import through the v3 APIs, or convert the export separately to the [v3 dump format](../../crates/elmdb/src/dump.rs). The v3 CLI has no legacy converter. Changing a version field alone cannot convert the data.
+3. **Verify before switching.** Run `elmdb inspect NEW_DIR` and `elmdb check NEW_DIR`. The latter compares derived indexes with primary state. Compare the schema, per-type counts and application queries against the source as well. A consistent index cannot tell you that an export omitted rows.
+4. **Switch writers together.** Point all readers and writers at the new directory. Keep the old copy for rollback. Once writes resume, account for any new changes before going back. For existing Hardwood databases, also review [rank index compatibility](seam.md#51-pagerank-convergence-and-compatibility) before rebuilding.
+
+For a **v3-to-v3** transfer, `elmdb dump SOURCE_DIR DUMP_FILE` creates a new JSON file outside the database. `elmdb load DUMP_FILE NEW_DIR` accepts only dump version 3. Use a new or empty directory separate from the source and dump file. The destination cannot be a symlink.
+
+The loader rebuilds derived indexes, flushes the staged database and publishes it atomically. It restores only projection cursors that had caught up at export. Consumers with a lagging cursor or an unfinished pass must start a fresh pass. Run the same verification steps after loading.
+
+| Identifier | V3 value | What it identifies |
+| --- | --- | --- |
+| Hardwood file format | `8` | Storage pages and journal |
+| `DB_FORMAT_VERSION` | `9` | elmdb's internal database layout |
+| `DATABASE_FORMAT` | `elmdb/3` | Database identifier exposed by `@elmdb/ears` |
+| `DUMP_FORMAT_VERSION` | `3` | Logical JSON export accepted by `load` |
+
+The [accepted Hardwood contract](seam.md#42-accepted-contract-for-v3) covers new and existing databases, page size, read-only opens and backup behavior.
 
 ---
 

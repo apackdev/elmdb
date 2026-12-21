@@ -988,12 +988,34 @@ def site_key(name):
     return path.replace("\\", "/"), int(line), int(column), action
 
 
-def resolve_regressions(per_crate, regressions, *, strict=False):
-    """Keep same-column ties. If a column loses a recorded site, keep all plausible sites."""
+def load_pins():
+    """An optional context directly above a pin describes all its same-column candidates."""
+    pins, contexts = [], {}
+    previous = ""
+    for line in Path(__file__).with_name("mutant-regressions.txt").read_text(encoding="utf-8").splitlines():
+        if line and not line.startswith("#"):
+            pins.append(line)
+            if previous.startswith("# context: "):
+                contexts[line] = previous.removeprefix("# context: ")
+        previous = line
+    return pins, contexts
+
+
+def column_context(names, sources):
+    """Fingerprint tied expressions and adjacent source lines without their line numbers."""
+    excerpts = []
+    for path, line, col, _ in sorted(map(site_key, names)):
+        if path not in sources:
+            sources[path] = Path(path).read_text(encoding="utf-8").splitlines()
+        excerpts.append((col, sources[path][max(0, line - 2):line + 1]))
+    return hashlib.sha256(json.dumps(excerpts).encode()).hexdigest()[:20]
+
+
+def resolve_regressions(per_crate, regressions, *, strict=False, contexts=None):
+    """A column alone cannot identify a moved expression. Broaden uncertain matches."""
     requested = {}
     for old in regressions:
-        _, line, column, _ = site_key(old)
-        requested.setdefault(identity(old), {}).setdefault(column, set()).add(line)
+        requested.setdefault(identity(old), set()).add(old)
     if not requested:
         return set()
 
@@ -1005,13 +1027,21 @@ def resolve_regressions(per_crate, regressions, *, strict=False):
                 by_column.setdefault(site_key(name)[2], set()).add(name)
 
     matched = set()
+    sources = {}
     for key, by_column in candidates.items():
         sites = requested[key]
-        # Another operator can still occupy a column after one of its sites moved.
-        short = any(len(by_column.get(col, ())) < len(lines) for col, lines in sites.items())
-        if strict and short and sum(map(len, by_column.values())) < sum(map(len, sites.values())):
+        if strict and sum(map(len, by_column.values())) < len(set(map(site_key, sites))):
             sys.exit(f"Cannot account for every recorded site of {key}. Review renamed or removed sites manually.")
-        for column in by_column if short else sites:
+        # Only narrow the search if the complete group at each pinned column
+        # is unchanged. Legacy records and issue lists require every candidate.
+        columns = by_column.keys()
+        if contexts and len(by_column) > 1:
+            pinned = {old: site_key(old)[2] for old in sites}
+            if all(column in by_column and old in contexts
+                   and column_context(by_column[column], sources) == contexts[old]
+                   for old, column in pinned.items()):
+                columns = set(pinned.values())
+        for column in columns:
             matched.update(by_column[column])
     return matched
 
@@ -1046,11 +1076,12 @@ def recent_costs(required, recent):
 
 
 def plan_mutants(per_crate, max_mutants=0, per_shard=20, max_shards=8, seed="default",
-                 regressions=(), history=(), shard_count=None, recent=None):
+                 regressions=(), history=(), shard_count=None, recent=None, contexts=None):
     ordered = {c: sorted(items, key=site_key) for c, items in sorted(per_crate.items())}
     total = sum(map(len, ordered.values()))
     sampled = stratified_sample(ordered, max_mutants, seed)
-    required = resolve_regressions(ordered, set(regressions).union(history))
+    required = resolve_regressions(ordered, regressions, contexts=contexts)
+    required.update(resolve_regressions(ordered, history))
     expensive = recent_costs(required, history if recent is None else recent)
     selected = {}
     for crate, entries in ordered.items():
@@ -1409,7 +1440,7 @@ def main(argv=None):
                 for stage1 in out.glob("*/stage1"):
                     shutil.rmtree(stage1, ignore_errors=True)
             diff.write_bytes(change)
-        changed = subprocess.check_output(["git", "diff", "--name-only", f"{args.base}...HEAD"], text=True).split()
+        changed = subprocess.check_output(["git", "diff", "--name-only", "--no-renames", f"{args.base}...HEAD"], text=True).split()
 
         rust = [path for path in changed if path.endswith(".rs") and (root / path).exists()]
         if args.windows_only:
@@ -1494,24 +1525,29 @@ def main(argv=None):
             )
             per_crate_all[name] = listed
 
+    contexts = None
     if target_mutants_set is not None:
         # Resolve before narrowing. A location change alone cannot prove that a
         # survivor was removed, and every rediscovered site needs a recorded catch.
         regressions = resolve_regressions(per_crate_all, target_mutants_set, strict=True)
         per_crate_all = {c: [m for m in rows if m in regressions] for c, rows in per_crate_all.items()}
     else:
-        pinned = Path(__file__).with_name("mutant-regressions.txt")
-        regressions = [m for m in pinned.read_text(encoding="utf-8").splitlines() if m and not m.startswith("#")]
+        regressions, contexts = load_pins()
     history = json.loads(args.history.read_text(encoding="utf-8")) if args.history else []
     recent = json.loads(args.recent.read_text(encoding="utf-8")) if args.recent else None
     index, count = parse_shard_spec(args.shard) if args.shard else (0, 1)
     plan_info, shards, required = plan_mutants(
         per_crate_all, args.max_mutants, args.per_shard, args.max_shards, args.seed,
-        regressions, history, shard_count=None if args.plan else count, recent=recent,
+        regressions, history, shard_count=None if args.plan else count, recent=recent, contexts=contexts,
     )
     if args.plan:
-        unresolved = {identity(m) for m in history} - {identity(m) for m in required}
-        for case in sorted(unresolved):
+        resolved = {identity(m) for m in required}
+        if contexts is not None and not (args.windows_only or args.patterns or args.files):
+            touched = set(changed)
+            for pin in regressions:
+                if site_key(pin)[0] in touched and identity(pin) not in resolved:
+                    print(f"Unmatched pin in a touched file (check for a rename or removal): {pin}", file=sys.stderr)
+        for case in sorted({identity(m) for m in history} - resolved):
             print(f"Prior failure outside this lane's current diff: {case}", file=sys.stderr)
         print(json.dumps(plan_info))
         return
@@ -1562,6 +1598,11 @@ def main(argv=None):
 
         shutil.rmtree(results, ignore_errors=True)
         shutil.rmtree(stage1_dir, ignore_errors=True)
+        # A fresh attempt supersedes its old catches even if the process stops
+        # before it writes outcomes. Preserve catches belonging to other shards.
+        if not caught.isdisjoint(assigned):
+            caught.difference_update(assigned)
+            kept.write_text("".join(f"{mutant}\n" for mutant in sorted(caught)))
 
         use_two_stage = (
             not args.single_stage

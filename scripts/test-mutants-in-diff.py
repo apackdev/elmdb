@@ -725,10 +725,42 @@ class TwoStageSamplingAndPlanTests(unittest.TestCase):
     def test_ambiguous_replay_keeps_every_matching_site(self):
         a, b, c = [f"x.rs:{pos}: + in f" for pos in ("10:3", "20:3", "30:8")]
         crates = {"a": [a, b, c]}
-        self.assertEqual(mid.resolve_regressions(crates, [a]), {a, b})
-        self.assertEqual(mid.resolve_regressions(crates, ["x.rs:13:3: + in f"]), {a, b})
+        self.assertEqual(mid.resolve_regressions(crates, [a]), {a, b, c})
+        self.assertEqual(mid.resolve_regressions(crates, ["x.rs:13:3: + in f"]), {a, b, c})
         self.assertEqual(mid.resolve_regressions(crates, ["x.rs:13:1: + in f"]), {a, b, c})
         self.assertEqual(mid.resolve_regressions(crates, [a, "x.rs:13:1: + in f"]), {a, b, c})
+
+    def test_context_tracks_the_whole_column_including_unpinned_operators(self):
+        def case(line, column=4):
+            return f"quant.rs:{line}:{column}: replace + with * in decode"
+
+        with tempfile.TemporaryDirectory() as temp, contextlib.chdir(temp):
+            source = Path("quant.rs")
+            body = "SQ8\nif + 12\nSQ4\nif + 12\nF16\nif + 4\nF32\nif + 4\nother\n  if + 4\n"
+            source.write_text(body)
+            pin = case(6)
+            tied = [case(i) for i in (2, 4, 6, 8)]
+            contexts = {pin: mid.column_context(tied, {})}
+            cases = [*tied, case(10, 6)]
+
+            def replay(items):
+                return mid.plan_mutants({"vec": items}, 1, regressions=[pin], contexts=contexts)[2]
+
+            self.assertEqual(replay(cases), set(tied))
+            source.write_text("\n" + body)
+            self.assertEqual(replay([case(11, 6), *[case(i) for i in (3, 5, 7, 9)]]),
+                             {case(i) for i in (3, 5, 7, 9)})
+
+            # The old column still has three matches, but none of them is F16.
+            source.write_text(body.replace("F16\nif + 4", "F16\nif (+ 4)"))
+            moved = case(6, 5)
+            changed = [moved if n == pin else n for n in cases]
+            self.assertEqual(replay(changed), set(changed))
+            # Even a replacement on the old line and column cannot hide the move.
+            self.assertEqual(replay([*changed, pin]), set(changed) | {pin})
+            crates = {"vec": changed}
+            self.assertEqual(mid.resolve_regressions(crates, [pin], strict=True), set(changed))
+            self.assertEqual(mid.plan_mutants(crates, 1, history=[pin])[2], set(changed))
 
     def test_moved_replays_survive_other_operators_taking_their_old_lines(self):
         def case(line):
@@ -759,7 +791,7 @@ class TwoStageSamplingAndPlanTests(unittest.TestCase):
                 plan, _, required = mid.plan_mutants(crates, 1, **options)
                 self.assertEqual(required, {first, moved, other})
                 self.assertEqual(plan["effective"], 3)
-        self.assertEqual(mid.resolve_regressions(crates, [first, first]), {first})
+        self.assertEqual(mid.resolve_regressions(crates, [first, first]), {first, other, moved})
 
     def test_only_actual_recent_misses_get_the_second_stage_allowance(self):
         cases = [f"q.rs:{i}:17: replace + with - in dot" for i in range(1, 29)]
@@ -807,15 +839,21 @@ class TwoStageSamplingAndPlanTests(unittest.TestCase):
         cases = Path(__file__).with_name("mutant-regressions.txt").read_text(encoding="utf-8").splitlines()
         cases = [line for line in cases if line and not line.startswith("#")]
         self.assertGreater(len(cases), 0)
+        pins, contexts = mid.load_pins()
+        self.assertEqual(pins, cases)
+        self.assertTrue(contexts)
+        for tag in contexts.values():
+            self.assertRegex(tag, r"^[0-9a-f]{20}$")
         self.assertEqual(len(set(cases)), len(cases))
         for case in cases:
             self.assertRegex(case, r"^crates/[^:]+\.rs:\d+:\d+: .+")
 
-    def worker_result(self, name, outcomes, *, prior=(), cap=None, explicit=None):
-        with tempfile.TemporaryDirectory() as temp, contextlib.chdir(temp):
+    def worker_result(self, name, outcomes, *, prior=(), cap=None, explicit=None, workspace=None, extra=()):
+        directory = contextlib.nullcontext(workspace) if workspace else tempfile.TemporaryDirectory()
+        with directory as temp, contextlib.chdir(temp):
             path, line, _, _ = mid.site_key(name)
             src = Path(path)
-            src.parent.mkdir(parents=True)
+            src.parent.mkdir(parents=True, exist_ok=True)
             src.write_text("\n" * (line - 1) + "fn f() -> bool { !false }\n")
             owner = src.parts[1]
             package = Path("crates", owner).resolve()
@@ -824,7 +862,7 @@ class TwoStageSamplingAndPlanTests(unittest.TestCase):
                 "features": {}, "targets": [{"kind": ["lib"]}, {"kind": ["test"]}]}]}
             Path("prior.json").write_text(json.dumps(prior))
             Path("base.toml").write_text("")
-            args = ["HEAD"]
+            args = ["HEAD", *extra]
             if cap is not None:
                 args += ["--max-mutants", str(cap)]
             responses = [json.dumps(metadata)]
@@ -856,11 +894,33 @@ class TwoStageSamplingAndPlanTests(unittest.TestCase):
                 mock.patch.object(subprocess, "check_output", side_effect=responses),
                 mock.patch.object(subprocess, "run", side_effect=run),
                 contextlib.redirect_stdout(io.StringIO()),
-                self.assertRaises(SystemExit) as stopped,
             ):
-                mid.main(args)
+                if "--plan" in args:
+                    return mid.main(args)
+                with self.assertRaises(SystemExit) as stopped:
+                    mid.main(args)
             saved = Path("target/mutants-in-diff/failures.json")
             return stopped.exception.code, json.loads(saved.read_text()) if saved.exists() else None
+
+    def test_new_attempt_invalidates_cached_catch_before_resume(self):
+        name = next(pin for pin in mid.load_pins()[0] if "BackupRunLock::run_key" in pin)
+        with tempfile.TemporaryDirectory() as workspace:
+            def run(outcomes, *args):
+                return self.worker_result(name, outcomes, workspace=workspace, extra=args)
+
+            self.assertEqual(run(["caught"]), (0, []))
+            self.assertEqual(run([], "--resume"), (0, []))
+            self.assertEqual(run(["missed", "missed"]), (1, [name]))
+            self.assertEqual(run(["timeout"], "--resume"), (1, []))
+            self.assertEqual(run(["caught"], "--resume"), (0, []))
+            self.assertEqual(run([], "--resume"), (0, []))
+
+    def test_planner_warns_about_unmatched_pins_only_in_touched_files(self):
+        name = next(pin for pin in mid.load_pins()[0] if "BackupRunLock::run_key" in pin)
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.worker_result(name.replace("::run_key", "::staging_key"), [], extra=["--plan"])
+        self.assertIn(name, errors.getvalue())
+        self.assertNotIn("quant.rs", errors.getvalue())
 
     def test_worker_replays_need_an_actual_catch_and_only_final_misses_persist(self):
         name = "crates/a/src/lib.rs:1:1: delete ! in f"

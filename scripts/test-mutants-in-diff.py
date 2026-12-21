@@ -1116,6 +1116,19 @@ class TwoStageSamplingAndPlanTests(unittest.TestCase):
                 self.assertEqual(self.worker_result(pin, ["caught"], cap=cap), (0, []))
         self.assertEqual(self.worker_result("crates/a/src/lib.rs:1:1: delete ! in f", ["timeout"]), (0, []))
 
+    def test_every_assignment_needs_a_result_even_without_a_replay(self):
+        case = "crates/a/src/lib.rs:1:1: delete ! in f"
+        for cap in (0, 150):
+            for extra, first in (([], []), ([], ["missed"]), (["--single-stage"], [])):
+                with self.subTest(cap=cap, extra=extra, first=first):
+                    for result in ("caught", "timeout", "unviable"):
+                        self.assertEqual(self.worker_result(case, [*first, result], cap=cap, extra=extra), (0, []))
+                    with tempfile.TemporaryDirectory() as workspace:
+                        result = self.worker_result(case, [*first, "absent"], cap=cap, extra=extra, workspace=workspace)
+                        self.assertEqual(result, (1, []))
+                        summary = Path(workspace) / "target/mutants-in-diff/summary.json"
+                        self.assertEqual(json.loads(summary.read_text())["unconfirmed"], [case])
+
     def test_explicit_survivors_require_positive_identification_and_catches(self):
         old = "crates/a/src/lib.rs:1:1: delete ! in f"
         current = old.replace(":1:1:", ":2:4:")

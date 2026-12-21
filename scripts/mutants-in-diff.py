@@ -1888,8 +1888,13 @@ def main(argv=None):
             if run.returncode not in TESTED:
                 sys.exit(f"cargo-mutants failed for {name} with exit code {run.returncode}")
 
-        # Only final misses enter history. Stage 1 survivors may still be caught by a downstream test.
-        unconfirmed.extend(sorted((required & assigned_set) - caught_now))
+        # A successful invocation can select fewer cases than the planner listed. Every assignment
+        # needs a terminal outcome. A Stage 1 miss alone leaves Stage 2 unaccounted for.
+        unreported = assigned_set.difference(caught_now, missed, timeouts, damaged, lines_of(results / "unviable.txt"))
+        if use_two_stage:
+            unreported.difference_update(lines_of(s1_out / "unviable.txt"))
+        # Replays require a catch even where an ordinary assignment permits a timeout or unviable build.
+        unconfirmed.extend(sorted(unreported | ((required & assigned_set) - caught_now)))
         verified.update(caught_now)
 
     summary_data = {"missed": missed, "timeouts": timeouts, "damaged": damaged, "unconfirmed": unconfirmed}
@@ -1909,7 +1914,7 @@ def main(argv=None):
     for line in damaged:
         print(f"UNTESTED {line}")
     for line in unconfirmed:
-        print(f"REPLAY NOT CAUGHT  {line}")
+        print(f"UNCONFIRMED  {line}")
     if damaged:
         print(f"{len(damaged)} mutants were never tested: the tree they were built in lacked a file. Run again with --resume")
 
@@ -1929,7 +1934,7 @@ def main(argv=None):
                     f"> Deterministic stratified sample of **{plan_info['effective']} / {plan_info['total']}** mutants "
                     f"(seed `{args.seed}`). Exhaustive mutation sweep runs asynchronously on `main`.\n\n"
                 )
-            for heading, lines in (("Missed", missed), ("Untested", damaged), ("Timeouts", timeouts), ("Replays without a catch", unconfirmed)):
+            for heading, lines in (("Missed", missed), ("Untested", damaged), ("Timeouts", timeouts), ("Unconfirmed assignments", unconfirmed)):
                 if lines:
                     written.write(f"### {heading}\n\n" + "".join(f"- `{line}`\n" for line in lines) + "\n")
 

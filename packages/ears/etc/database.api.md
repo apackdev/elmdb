@@ -46,8 +46,7 @@ export interface AbortSignalLike {
 
 // @public
 export interface AfterClock {
-    // (undocumented)
-    after(ms: number, run: () => void): () => void;
+    after(ms: number, run: () => void, background?: boolean): () => void;
     monotonic?(): number;
     // (undocumented)
     now(): number;
@@ -291,7 +290,6 @@ export interface EarsClock {
     monotonic?(): number;
     // (undocumented)
     now(): number;
-    // (undocumented)
     setTimeout(callback: () => void, delayMs: number): unknown;
 }
 

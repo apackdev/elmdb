@@ -4,7 +4,7 @@ import type { EarsDatabase } from './database.ts';
 import { observeRejection } from './batch.ts';
 import { EarsError, isFatalHandleError, reportUnhandled, toEarsError, type EarsErrorCode } from './errors.ts';
 import type { EarsOperationObserver } from './observer.ts';
-import { TimerSlot } from './timer.ts';
+import { TimerSlot, unrefTimer } from './timer.ts';
 
 /** Warning payload emitted by `warn.unindexedWalk` when a filtered query performs a full scan. */
 export interface UnindexedWalkWarning {
@@ -46,7 +46,8 @@ export interface AfterClock {
   now(): number;
   /** Optional monotonic clock in ms used for watch elapsed-time and cooldown calculations when provided. */
   monotonic?(): number;
-  after(ms: number, run: () => void): () => void;
+  /** `background` is true for a timer that should not keep the process alive, such as the idle one of `autoMaintain`. */
+  after(ms: number, run: () => void, background?: boolean): () => void;
 }
 
 /**
@@ -57,6 +58,7 @@ export interface EarsClock {
   now(): number;
   /** Optional monotonic clock in ms used for watch elapsed-time and cooldown calculations when provided. */
   monotonic?(): number;
+  /** What it returns is passed to `clearTimeout`. When it has an `unref()`, a background timer calls that. */
   setTimeout(callback: () => void, delayMs: number): unknown;
   clearTimeout(handle: unknown): void;
 }
@@ -136,8 +138,9 @@ export function createSystemClock(): EarsClock & AfterClock {
   return {
     now,
     monotonic: now,
-    after: (ms, run) => {
+    after: (ms, run, background) => {
       const handle = globalThis.setTimeout(run, ms);
+      if (background) unrefTimer(handle);
       return () => {
         globalThis.clearTimeout(handle);
       };

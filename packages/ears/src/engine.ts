@@ -69,7 +69,10 @@ export interface GetEdgesOptions {
 export interface AutoMaintainOptions {
   /** Cooperative delay (ms) between consecutive active maintenance slices (default `16`). */
   readonly activeDelayMs?: number;
-  /** Optional periodic idle polling interval (ms); defaults to `0` (purely mutation-driven, zero idle timers). */
+  /**
+   * Optional periodic idle polling interval (ms); defaults to `0` (purely mutation-driven, zero idle timers).
+   * This timer does not keep the process alive.
+   */
   readonly idleIntervalMs?: number;
   /** Maximum entities / items processed per `driveBackgroundWork` slice (default `64`). */
   readonly maxEntities?: number;
@@ -811,7 +814,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       } else if (idleIntervalMs > 0) {
         scheduleMaintSlice('idle');
       }
-    });
+    }, 0, kind === 'idle');
   };
 
   const notifyMaintenanceWork = (): void => {

@@ -26,7 +26,8 @@ export class TimerSlot {
 
   // Monotonic time is only needed when comparing absolute deadlines.
   // Closure watches coalesce 1ms wakes and only upgrade to immediate.
-  arm(delayMs: number, onFire: () => void, nowMs = 0): void {
+  // A background timer does not keep the process alive.
+  arm(delayMs: number, onFire: () => void, nowMs = 0, background = false): void {
     if (this.#disposed) return;
     const safeDelay = Number.isFinite(delayMs) ? Math.max(0, Math.floor(delayMs)) : 0;
     const previous = this.#wake;
@@ -46,10 +47,11 @@ export class TimerSlot {
     let cancelHandle: () => void;
     try {
       if ('after' in this.#clock && typeof this.#clock.after === 'function') {
-        cancelHandle = this.#clock.after(safeDelay, run);
+        cancelHandle = this.#clock.after(safeDelay, run, background);
       } else {
         const clock = this.#clock as EarsClock;
         const handle = clock.setTimeout(run, safeDelay);
+        if (background) unrefTimer(handle);
         cancelHandle = () => clock.clearTimeout(handle);
       }
     } catch (error) {
@@ -75,6 +77,11 @@ export class TimerSlot {
     this.#disposed = true;
     this.cancel();
   }
+}
+
+/** Lets the process end while the timer is pending. Browsers have numbers for handles, and nothing to end. */
+export function unrefTimer(handle: unknown): void {
+  (handle as { readonly unref?: () => void } | null | undefined)?.unref?.();
 }
 
 function cancelSafely(cancel?: () => void): void {

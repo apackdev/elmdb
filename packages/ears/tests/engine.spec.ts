@@ -1659,3 +1659,32 @@ describe('@elmdb/ears engine, batches, hooks, schema evolution & durability', ()
     expect(fsErr.declaredBy).toBeUndefined();
   });
 });
+
+it('the idle timer of autoMaintain does not keep Node running, and still does its work', async () => {
+  const { setTimeout, clearTimeout } = globalThis;
+  const clocks = {
+    'the default clock': undefined,
+    'a clock with setTimeout': { now: Date.now, setTimeout, clearTimeout: (handle: unknown) => clearTimeout(handle as NodeJS.Timeout) },
+  };
+  // Only the timers that keep Node running are listed.
+  const keeping = (): number => process.getActiveResourcesInfo().filter(kind => kind === 'Timeout').length;
+  for (const [name, clock] of Object.entries(clocks)) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ears-idle-'));
+    const database = openDatabase({ path: dir, schema: baseSchema });
+    try {
+      let slices = 0;
+      const drive = database.driveBackgroundWork.bind(database);
+      database.driveBackgroundWork = max => {
+        slices += 1;
+        return drive(max);
+      };
+      const before = keeping();
+      createEarsEngine({ database, autoMaintain: { idleIntervalMs: 5 }, ...(clock && { clock }) });
+      expect(keeping() - before, name).toBe(0);
+      await expect.poll(() => slices, { message: name }).toBeGreaterThan(2);
+    } finally {
+      database.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});

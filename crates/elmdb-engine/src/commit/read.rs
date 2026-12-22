@@ -840,7 +840,7 @@ pub fn read_commit_seq<R: KvRead>(txn: &R, dbs: &SystemDbs) -> Result<u64> {
     Ok(txn.get_with(dbs.meta, META_COMMIT_SEQ_KEY, |b| decode_u64_le(b, "commit_seq"))?.unwrap_or(0))
 }
 
-/// Reads the monotonic maintenance sequence bumped exclusively by `Engine::run_maintenance_write`.
+/// Reads the maintenance sequence, which rises with every write to index data that no row delta covers.
 pub fn read_maint_seq<R: KvRead>(txn: &R, dbs: &SystemDbs) -> Result<u64> {
     Ok(txn.get_with(dbs.meta, META_MAINT_SEQ_KEY, |b| decode_u64_le(b, "maint_seq"))?.unwrap_or(0))
 }

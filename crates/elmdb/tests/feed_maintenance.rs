@@ -250,19 +250,21 @@ fn stats_tell_what_keeps_the_feed_from_being_pruned() {
     })
     .unwrap();
 
-    // The storage thread prunes once in 256 commits, and those succeed whatever becomes of it.
-    for i in 0..256 {
-        insert(&db, i);
-    }
-    let failures = db.stats().unwrap().background_failures;
+    // The storage thread prunes once in 256 commits, and those succeed whatever becomes of it. It does so after the
+    // last of them has returned, and before it answers anything else.
+    let failures_after = |commits: std::ops::Range<_>| {
+        for i in commits {
+            insert(&db, i);
+        }
+        db.replaced_elsewhere().unwrap();
+        db.stats().unwrap().background_failures
+    };
+    let failures = failures_after(0..256);
     assert!(failures.feed_prune.as_ref().is_some_and(|why| why.contains("feed key too short")), "{failures:?}");
     assert_eq!((failures.checkpoint, failures.wake), (None, None));
 
     let foreign = (std::ops::Bound::Unbounded, std::ops::Bound::Excluded(vec![1]));
     raw.write(|tx| Ok::<_, HardwoodError>(tx.delete_range(TREE_FEED, &foreign)?)).unwrap();
     raw.close();
-    for i in 256..512 {
-        insert(&db, i);
-    }
-    assert_eq!(db.stats().unwrap().background_failures, Default::default());
+    assert_eq!(failures_after(256..512), Default::default());
 }

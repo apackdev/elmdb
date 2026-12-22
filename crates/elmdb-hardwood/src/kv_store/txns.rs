@@ -298,8 +298,8 @@ impl HardwoodDirectReadTxn<'_> {
 
 /// Read-only transaction backed by an active `hardwood::Snap` on the owner thread.
 ///
-/// Intentionally `!Send` (matching `LmdbRoTxn`): `ACTIVE_ACTOR_READS` tracks live read handles in
-/// thread-local storage, so handles must be finished/dropped on the thread that opened them.
+/// Intentionally `!Send`: `ACTIVE_ACTOR_READS` tracks live read handles in thread-local storage, so
+/// handles must be finished/dropped on the thread that opened them.
 pub struct HardwoodActorReadTxn {
     pub(super) ro_queue: Arc<Queue<RoCmd>>,
     pub(super) txnid: u64,

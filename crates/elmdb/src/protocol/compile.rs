@@ -452,6 +452,27 @@ where
     Ok(LogicalPlan { root: node, cursor_identity })
 }
 
+/// Alternatives for the value of one field are a list of values, which an index can answer.
+fn any_of(alternatives: Vec<FilterExpr>) -> FilterExpr {
+    let field_of = |part: &FilterExpr| match part {
+        FilterExpr::Eq(field, _) | FilterExpr::In(field, _) | FilterExpr::IsNull(field) => Some(*field),
+        _ => None,
+    };
+    let Some(field) = alternatives.first().and_then(field_of) else { return FilterExpr::Or(alternatives) };
+    if alternatives.iter().any(|part| field_of(part) != Some(field)) {
+        return FilterExpr::Or(alternatives);
+    }
+    let mut values = Vec::with_capacity(alternatives.len());
+    for part in alternatives {
+        match part {
+            FilterExpr::Eq(_, value) => values.push(value),
+            FilterExpr::In(_, more) => values.extend(more),
+            _ => values.push(CanonicalValue::Null),
+        }
+    }
+    FilterExpr::In(field, values)
+}
+
 pub(super) fn compile_filter<F>(
     schema: &CompiledSchema,
     scope: TypeScope<'_>,
@@ -527,7 +548,7 @@ where
             for f in filters {
                 out.push(compile_filter(schema, scope, f, lit, resolve_ext_id)?);
             }
-            FilterExpr::Or(out)
+            any_of(out)
         }
         QueryFilter::Not { filter } => {
             FilterExpr::Not(Box::new(compile_filter(schema, scope, filter, lit, resolve_ext_id)?))

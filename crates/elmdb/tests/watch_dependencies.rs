@@ -125,7 +125,7 @@ fn predicate(rng: &mut SimRng, item: bool, depth: usize) -> Value {
         };
     }
     let word = pick(rng, WORDS);
-    match rng.gen_range(if item { 14 } else { 9 }) {
+    match rng.gen_range(if item { 15 } else { 9 }) {
         0 => json!({"op":"eq","field":"s","value":word}),
         1 => json!({"op":"in","field":"n","values":[rng.gen_range(6), 1.5]}),
         2 => json!({"op":"range","field":"n","low":[rng.gen_range(4), rng.gen_bool(1, 2)]}),
@@ -142,7 +142,10 @@ fn predicate(rng: &mut SimRng, item: bool, depth: usize) -> Value {
         10 => json!({"op":"ne","field":"grp","value":pick(rng, &["a", "b"])}),
         11 => json!({"op":pick(rng, &["eq", "eq", "ne"]),"field":"rf","value":some_id(rng)}),
         12 => json!({"op":"eq","field":"u","value":word}),
-        _ => json!({"op":"isPresent","field":"rf"}),
+        13 => json!({"op":"isPresent","field":"rf"}),
+        _ => json!({"op":"or","filters":[
+            {"op":"eq","field":"s","value":word}, {"op":"isNull","field":"s"}, {"op":"eq","field":"s","value":"beta"}
+        ]}),
     }
 }
 
@@ -384,7 +387,7 @@ fn no_change_is_missed_in_this_process() {
 #[test]
 fn no_change_is_missed_from_another_process() {
     // Fewer watches: a read-only handle maps the file again for every read.
-    let changes = watches_match_fresh_answers(100..101, 8, true);
+    let changes = watches_match_fresh_answers(101..102, 8, true);
     assert!(changes > 5, "only {changes} answers changed");
 }
 

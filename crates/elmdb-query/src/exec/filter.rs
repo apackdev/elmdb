@@ -4,6 +4,45 @@ use super::*;
 /// at most 64 candidates.
 const RESIDUAL_COST: u64 = 512;
 
+/// The index entries of every row that has a value in the first field of a `Value` index.
+const PRESENT_RANGE: (&[u8], &[u8]) = (&[value::TAG_MAIN, value::PART_NULL + 1], &[value::TAG_MAIN + 1]);
+
+/// Read the entity keys in one byte range of a `Value` index, in index order, and record the range.
+/// Leaves 8 bytes charged for each key.
+fn read_index_range<R: KvRead>(
+    ctx: &mut ExecCtx<'_, R>,
+    index_id: IndexId,
+    db: SubDbHandle,
+    start: Vec<u8>,
+    end: Vec<u8>,
+    is_covering: bool,
+) -> Result<Vec<EntityKey>> {
+    ctx.recorder.record_subdb_range(index_id, &start, &end);
+    let mut cur = ValueIndexChunkCursor::new(start, end, false);
+    let mut out = Vec::new();
+    let mut chunk = Vec::with_capacity(BATCH_SIZE);
+    loop {
+        ctx.check_cancel()?;
+        chunk.clear();
+        let n = if ctx.collect_ext_ids {
+            cur.next_keys_with_ext_ids(ctx.txn, db, BATCH_SIZE, is_covering, &mut chunk)?
+        } else {
+            let mut ks = Vec::with_capacity(BATCH_SIZE);
+            let n = cur.next_keys(ctx.txn, db, BATCH_SIZE, &mut ks)?;
+            chunk.extend(ks.into_iter().map(|key| (key, None)));
+            n
+        };
+        if n == 0 {
+            return Ok(out);
+        }
+        ctx.charge_heap(n * size_of::<EntityKey>())?;
+        for (key, ext_id) in chunk.drain(..) {
+            ctx.record_resolved_ext_id(key, ext_id)?;
+            out.push(key);
+        }
+    }
+}
+
 /// Estimates selectivity/cardinality for a single pushdown conjunct in O(log N) / O(1) using
 /// `count_eq` and `probe_range_cardinality`, enabling rarest-first `AND` execution.
 pub(super) fn estimate_conjunct_cost<R: KvRead>(
@@ -110,9 +149,8 @@ pub(super) fn estimate_conjunct_cost<R: KvRead>(
             if let Some(idx) = ctx.find_ready_value_index(type_id, *field)?
                 && let Some(db) = ctx.open_index_ro(idx.id)?
             {
-                let lo = [value::TAG_MAIN, value::PART_NULL + 1];
-                let hi = [value::TAG_MAIN + 1];
-                if let Some(cnt) = ctx.txn.count_in(db, Bound::Included(&lo[..]), Bound::Excluded(&hi[..]))? {
+                let (lo, hi) = PRESENT_RANGE;
+                if let Some(cnt) = ctx.txn.count_in(db, Bound::Included(lo), Bound::Excluded(hi))? {
                     return Ok(cnt);
                 }
             }
@@ -159,6 +197,17 @@ pub(super) fn estimate_conjunct_cost<R: KvRead>(
         | FilterExpr::Or(..)
         | FilterExpr::Not(..) => Ok(u64::MAX / 2),
     }
+}
+
+/// Whether at most one row in 16 of its type matches, as far as an ordinary snapshot can tell.
+fn matches_few_rows<R: KvRead>(ctx: &ExecCtx<'_, R>, type_id: TypeId, expr: &FilterExpr) -> Result<bool> {
+    if !ctx.may_estimate() {
+        return Ok(false);
+    }
+    let Some(rows) = count_type_keys(ctx.txn, &ctx.dbs, type_id, false)? else {
+        return Ok(false);
+    };
+    Ok(estimate_conjunct_cost(ctx, type_id, expr)? <= rows / 16)
 }
 
 /// Narrow the entries of one encoded value to those on the far side of a page boundary. Their keys
@@ -272,34 +321,8 @@ pub(super) fn eval_filter<R: KvRead>(
                     Vec::new()
                 }
                 Some((start_inc, end_exc)) => {
-                    ctx.recorder.record_subdb_range(m.index_id, &start_inc, &end_exc);
                     let is_covering = ctx.schema.index_by_id(m.index_id).is_some_and(index_is_covering);
-                    let mut cur = ValueIndexChunkCursor::new(start_inc, end_exc, false);
-                    let mut acc = Vec::new();
-                    let mut chunk = Vec::with_capacity(BATCH_SIZE);
-                    loop {
-                        ctx.check_cancel()?;
-                        chunk.clear();
-                        let n = if ctx.collect_ext_ids {
-                            cur.next_keys_with_ext_ids(ctx.txn, db, BATCH_SIZE, is_covering, &mut chunk)?
-                        } else {
-                            let mut ks = Vec::with_capacity(BATCH_SIZE);
-                            let n = cur.next_keys(ctx.txn, db, BATCH_SIZE, &mut ks)?;
-                            for ek in ks {
-                                chunk.push((ek, None));
-                            }
-                            n
-                        };
-                        if n == 0 {
-                            break;
-                        }
-                        ctx.charge_heap(n.saturating_mul(8))?;
-                        for (ek, ext_id) in chunk.drain(..) {
-                            ctx.record_resolved_ext_id(ek, ext_id)?;
-                            acc.push(ek);
-                        }
-                    }
-                    acc
+                    read_index_range(ctx, m.index_id, db, start_inc, end_exc, is_covering)?
                 }
             };
             ctx.explain.pushed_filters.push(format!("CompoundValue({})", m.index_name));
@@ -365,6 +388,16 @@ pub(super) fn eval_filter<R: KvRead>(
                 // mutant-skip: replace > with >= in eval_filter
                 // Heuristic threshold (`512` vs `513`) choosing residual evaluation over secondary index scan; output is identical.
                 && est > RESIDUAL_COST
+            {
+                residual.push(c.clone());
+                continue;
+            }
+            // Most rows have most fields. Their index is worth reading in full
+            // only as the first list, and a page that stops early on a plain
+            // scan does better unless few rows have the field.
+            let stops_early = keys.is_some() || limit_hint.is_some();
+            if matches!(c, FilterExpr::IsPresent(_))
+                && (!index_lists.is_empty() || stops_early && !matches_few_rows(ctx, *type_id, c)?)
             {
                 residual.push(c.clone());
                 continue;
@@ -823,8 +856,20 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
             ctx.heap_used = ctx.heap_used.saturating_sub(peers_charged);
             Ok(Some((linked, false, "HasLinkDriveFromTarget".into())))
         }
+        FilterExpr::IsPresent(field) => {
+            let Some(idx) = ctx.find_ready_value_index_cached(type_id, *field)? else {
+                return Ok(None);
+            };
+            let Some(db) = ctx.open_index_ro(idx.id)? else {
+                return Ok(None);
+            };
+            let (lo, hi) = PRESENT_RANGE;
+            let keys = read_index_range(ctx, idx.id, db, lo.to_vec(), hi.to_vec(), index_is_covering(idx))?;
+            // The caller charges for the list that it keeps.
+            ctx.heap_used -= keys.len() * size_of::<EntityKey>();
+            Ok(Some((keys, false, format!("ValueIsPresent({})", idx.name))))
+        }
         FilterExpr::Ne(..)
-        | FilterExpr::IsPresent(..)
         | FilterExpr::HasLink { target: None, .. }
         | FilterExpr::And(..)
         | FilterExpr::Or(..)

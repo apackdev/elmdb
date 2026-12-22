@@ -11,6 +11,7 @@ pub mod cursors;
 pub mod durability;
 pub mod error;
 pub mod feed;
+mod journal;
 pub mod kv;
 pub mod kv_store;
 pub mod layout;

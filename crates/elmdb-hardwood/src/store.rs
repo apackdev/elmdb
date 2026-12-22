@@ -1173,7 +1173,17 @@ impl HardwoodStore {
     /// Returns every `(Seq, Ranges)` published after `after`, or `None` if `after` predates the journal.
     pub fn changes(&self, after: Seq) -> Result<Option<Vec<(Seq, Ranges)>>, HardwoodError> {
         self.check_not_reentrant()?;
-        Ok(self.require_rw()?.changes(after)?)
+        let db = self.require_rw()?;
+        if after != db.committed() {
+            crate::op_counts::record_journal_read();
+        }
+        Ok(db.changes(after)?)
+    }
+
+    /// The least `after` that [`Self::changes`] answers now.
+    pub(crate) fn changes_floor(&self) -> Result<Seq, HardwoodError> {
+        self.check_not_reentrant()?;
+        Ok(self.require_rw()?.changes_floor()?)
     }
 
     pub(crate) fn feed_journal(&self) -> Result<Option<crate::feed::FeedJournal<'_>>, HardwoodError> {

@@ -22,6 +22,7 @@ use elmdb_storage::locks::sync::{Arc, Condvar, Mutex};
 use hardwood::{Ranges, Seq};
 
 use crate::error::HardwoodError;
+use crate::journal::LastReading;
 use crate::store::HardwoodStore;
 
 /// Maximum local commits remembered for out-of-order self-write filtering (pruned whenever
@@ -187,6 +188,8 @@ impl WakeState {
 pub(crate) struct WakeShared {
     state: Mutex<WakeState>,
     cv: Condvar,
+    /// Lives here because the owner, its actor and the wake thread all ask what the same commits changed.
+    pub(crate) journal: LastReading,
 }
 
 impl WakeShared {
@@ -296,7 +299,11 @@ pub(crate) struct ExternalChangePump {
 impl ExternalChangePump {
     pub(crate) fn new(initial_head: Seq) -> Self {
         Self {
-            shared: Arc::new(WakeShared { state: Mutex::new(WakeState::new(initial_head)), cv: Condvar::new() }),
+            shared: Arc::new(WakeShared {
+                state: Mutex::new(WakeState::new(initial_head)),
+                cv: Condvar::new(),
+                journal: LastReading::default(),
+            }),
             thread: None,
         }
     }
@@ -419,7 +426,7 @@ pub(crate) fn poll_shared(shared: &Arc<WakeShared>, store: &HardwoodStore) -> Re
                 Vec::new(),
             ));
         }
-        let changes = store.changes(prev)?;
+        let changes = shared.journal.changes(store, prev)?;
         if changes.is_none() {
             store.record_trimmed_through(prev);
         }
@@ -560,7 +567,7 @@ fn run_wake_loop(
         if head_seq == prev {
             continue;
         }
-        let changes = match worker_store.changes(prev) {
+        let changes = match shared.journal.changes(&worker_store, prev) {
             Ok(c) => c,
             Err(_) => {
                 if backoff(&shared) {

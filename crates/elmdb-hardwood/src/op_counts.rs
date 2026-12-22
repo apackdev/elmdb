@@ -43,6 +43,8 @@ pub struct OpCounts {
     pub overflow_reads: u64,
     /// Bytes in those copies, without rounding up to a page boundary.
     pub overflow_bytes: u64,
+    /// Readings of the journal from its start (`hardwood::Db::changes` for anything before the head).
+    pub journal_reads: u64,
 }
 
 impl OpCounts {
@@ -64,6 +66,7 @@ impl OpCounts {
             partial_bytes: self.partial_bytes.saturating_sub(earlier.partial_bytes),
             overflow_reads: self.overflow_reads.saturating_sub(earlier.overflow_reads),
             overflow_bytes: self.overflow_bytes.saturating_sub(earlier.overflow_bytes),
+            journal_reads: self.journal_reads.saturating_sub(earlier.journal_reads),
         }
     }
 }
@@ -89,6 +92,7 @@ mod imp {
     static PARTIAL_BYTES: AtomicU64 = AtomicU64::new(0);
     static OVERFLOW_READS: AtomicU64 = AtomicU64::new(0);
     static OVERFLOW_BYTES: AtomicU64 = AtomicU64::new(0);
+    static JOURNAL_READS: AtomicU64 = AtomicU64::new(0);
 
     pub fn snapshot() -> OpCounts {
         OpCounts {
@@ -107,6 +111,7 @@ mod imp {
             partial_bytes: PARTIAL_BYTES.load(Ordering::Relaxed),
             overflow_reads: OVERFLOW_READS.load(Ordering::Relaxed),
             overflow_bytes: OVERFLOW_BYTES.load(Ordering::Relaxed),
+            journal_reads: JOURNAL_READS.load(Ordering::Relaxed),
         }
     }
 
@@ -148,6 +153,10 @@ mod imp {
         HW_COUNTS.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn record_journal_read() {
+        JOURNAL_READS.fetch_add(1, Ordering::Relaxed);
+    }
+
     #[inline(always)]
     pub fn record_reads(snap: &hardwood::Snap<'_>) {
         let counts = snap.read_counts();
@@ -181,6 +190,7 @@ mod delta_tests {
             partial_bytes: 13,
             overflow_reads: 14,
             overflow_bytes: 15,
+            journal_reads: 16,
         };
         let later = OpCounts {
             snapshots: 11,
@@ -198,6 +208,7 @@ mod delta_tests {
             partial_bytes: 143,
             overflow_reads: 154,
             overflow_bytes: 165,
+            journal_reads: 176,
         };
         let d = later.delta_since(earlier);
         assert_eq!(
@@ -218,6 +229,7 @@ mod delta_tests {
                 partial_bytes: 130,
                 overflow_reads: 140,
                 overflow_bytes: 150,
+                journal_reads: 160,
             }
         );
     }
@@ -286,12 +298,15 @@ mod imp {
     #[inline(always)]
     pub fn record_hw_count() {}
     #[inline(always)]
+    pub fn record_journal_read() {}
+    #[inline(always)]
     pub fn record_reads(_snap: &hardwood::Snap<'_>) {}
 }
 
 pub use imp::snapshot;
 pub(crate) use imp::{
-    record_actor_hop, record_hw_count, record_hw_get, record_hw_get_many, record_hw_scan, record_reads, record_snapshot,
+    record_actor_hop, record_hw_count, record_hw_get, record_hw_get_many, record_hw_scan, record_journal_read,
+    record_reads, record_snapshot,
 };
 
 /// Zero-overhead row counter for [`HardwoodSnapTxn::scan_with`] and [`HardwoodWriteTxn::scan_with`].

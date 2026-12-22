@@ -30,6 +30,7 @@ use crate::error::HardwoodError;
 use crate::feed::{
     ChangedEntities, ChangedPosition, FeedDeltaEntry, changed_since_snap, changed_since_tx, write_feed_entries_tx,
 };
+use crate::journal::ChangeWindow;
 use crate::kv::{HardwoodAccess, HardwoodCursor, HardwoodSnapTxn, HardwoodWriteTxn, SubDbRegistry, WriteSubDbOverlay};
 use crate::layout::{seq_to_js_safe, seq_to_u64};
 use crate::replace::{BackupReceipt, ReplaceReceipt};
@@ -744,6 +745,19 @@ impl HardwoodKvStore {
         rx.recv().map_err(|_| HardwoodError::Closed)?
     }
 
+    /// What the commits after `after` changed. The owner thread answers itself from the last reading of the journal,
+    /// so any number of watches checked at one head cost one reading.
+    fn change_window(&self, after: Seq) -> Result<Option<Arc<ChangeWindow>>, HardwoodError> {
+        self.ensure_not_in_actor_read()?;
+        self.ensure_not_in_actor_write()?;
+        if thread_reader::try_current_thread_id() == Some(self.actor.owner_thread)
+            && let Some(known) = self.actor.wake_shared.journal.known(self.committed()?, after)
+        {
+            return Ok(known);
+        }
+        self.actor.cmd_queue.call(|reply| ActorCmd::ChangeWindow { after, reply }).map_err(|_| HardwoodError::Closed)?
+    }
+
     fn begin_read_with_kept(&self, kept: bool) -> Result<HardwoodActorReadTxn, StorageError> {
         if Self::holds_actor_write() {
             return Err(StorageError::InvalidArgument(
@@ -1017,19 +1031,16 @@ impl HardwoodKvStore {
     ///
     /// - On `read_only` handles (`hardwood::ReadOnly` has no commit journal and pins `seq()` until
     ///   refreshed), fails strictly safe with `(true, since)`.
-    /// - Journal path (one actor hop) uses Hardwood's `Db::changes(since)`
-    ///   to find the newest commit verified clean when the tracked ranges are unchanged.
+    /// - The journal gives the newest commit verified clean when the tracked ranges are unchanged. One reading of it
+    ///   answers every check at the same head. Of a very large backlog only the trees touched are kept, and a read of
+    ///   one of those counts as changed.
     /// - Fallback when `since` fell behind the journal: checks B-tree node stamps via `with_read`.
     pub fn ranges_changed_since(&self, ranges: &Ranges, since: Seq) -> Result<(bool, Seq), StorageError> {
         if self.actor.read_only {
             return Ok((true, since));
         }
-        if let Some(commits) = self.changes(since).map_err(StorageError::from)? {
-            if commits.iter().any(|(_, delta)| delta.meets(ranges)) {
-                return Ok((true, since));
-            }
-            let through = commits.last().map_or(since, |(s, _)| *s);
-            return Ok((false, through));
+        if let Some(window) = self.change_window(since).map_err(StorageError::from)? {
+            return Ok(if window.meets(since, ranges) { (true, since) } else { (false, window.through()) });
         }
         self.with_read(|ro| Ok((ro.ranges_changed_since(ranges, since)?, crate::layout::u64_to_seq(ro.txnid()))))
     }
@@ -1180,12 +1191,14 @@ impl KvStore for HardwoodKvStore {
         if self.actor.read_only {
             return Ok(None);
         }
-        let Some(commits) = self.changes(crate::layout::u64_to_seq(after_txnid)).map_err(StorageError::from)? else {
+        let after = crate::layout::u64_to_seq(after_txnid);
+        let Some(window) = self.change_window(after).map_err(StorageError::from)? else {
             return Ok(None);
         };
         const POINT_KEY_CAP: usize = 256;
-        let mut out = Vec::with_capacity(commits.len());
-        for (seq, ranges) in commits {
+        let commits = window.kept(after);
+        let mut out = Vec::with_capacity(commits.len() + 1);
+        for (seq, ranges) in window.folded(after).into_iter().chain(commits) {
             let mut has_broad_change = false;
             let mut point_keys = Vec::new();
             for (tree, tree_ranges) in ranges.of_trees() {
@@ -1236,7 +1249,7 @@ impl KvStore for HardwoodKvStore {
                 continue;
             }
             out.push(JournalCommitChanges {
-                txnid: seq_to_u64(seq),
+                txnid: seq_to_u64(*seq),
                 maintains: ranges.maintains(),
                 has_broad_change,
                 point_keys,

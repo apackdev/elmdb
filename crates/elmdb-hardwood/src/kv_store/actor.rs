@@ -698,7 +698,10 @@ pub(super) fn run_actor_thread(
                 reply.send(store.poll_pending());
             }
             ActorCmd::Changes { after, reply } => {
-                reply.send(store.changes(after));
+                reply.send(store.wake_shared_handle().journal.changes(&store, after));
+            }
+            ActorCmd::ChangeWindow { after, reply } => {
+                reply.send(store.wake_shared_handle().journal.window(&store, after));
             }
             ActorCmd::RefreshReadOnly { reply } => {
                 let res = store.refresh_read_only().and_then(|()| store.committed());

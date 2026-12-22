@@ -589,6 +589,46 @@ fn v3_read_and_watch_operation_counts_hold_invariants() {
 }
 
 #[test]
+fn any_number_of_closure_watches_read_the_journal_once_for_each_commit() {
+    let _serial = COUNT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_dir, db) = seed_fixture();
+    let items = spec(json!({
+        "source": { "kind": "type", "typeName": "Item" },
+        "steps": [],
+        "terminal": { "kind": "count" }
+    }));
+    let watch = |id| db.read_tracked_watch(id, |ro| ro.execute_query_spec(&items, ExecBudgets::default())).unwrap();
+    let write = |type_name: &str, ext_id: &str, fields: Vec<(String, CanonicalValue)>| {
+        db.execute_batch(&[WireOp::Create { type_name: type_name.into(), external_id: Some(ext_id.into()), fields }])
+            .unwrap();
+    };
+    let text = || CanonicalValue::String("x".into());
+    for id in 0..8 {
+        watch(id);
+    }
+    // One more is a commit behind the others.
+    write("Other", "o-late", vec![("note".into(), text())]);
+    watch(8);
+    write("Other", "o-later", vec![("note".into(), text())]);
+
+    let (changed, counts) = measure(|| (0..9).map(|id| db.tracked_watch_changed(id).unwrap()).collect::<Vec<_>>());
+    assert_eq!(changed, [false; 9], "no item changed");
+    assert_eq!(counts.journal_reads, 1, "{counts:?}");
+    let (_, counts) = measure(|| (0..9).for_each(|id| assert!(!db.tracked_watch_changed(id).unwrap())));
+    assert_eq!(counts.journal_reads, 0, "nothing was committed since: {counts:?}");
+
+    write(
+        "Item",
+        "i-new",
+        vec![("tag".into(), text()), ("score".into(), CanonicalValue::Int(1)), ("body".into(), text())],
+    );
+    let (changed, counts) = measure(|| (0..9).map(|id| db.tracked_watch_changed(id).unwrap()).collect::<Vec<_>>());
+    assert_eq!(changed, [true; 9]);
+    assert_eq!(counts.journal_reads, 1, "{counts:?}");
+    db.close().unwrap();
+}
+
+#[test]
 fn trash_and_restore_invalidate_both_live_and_with_trashed_count_watches() {
     let _serial = COUNT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (_dir, db) = seed_fixture();

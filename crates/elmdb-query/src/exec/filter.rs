@@ -294,13 +294,7 @@ pub(super) fn eval_filter<R: KvRead>(
                     ctx.explain.residual_filters += residual.len();
                     let res_expr =
                         if residual.len() == 1 { residual.pop().unwrap() } else { FilterExpr::And(residual) };
-                    stream = StreamOp::Filter {
-                        input: Box::new(stream),
-                        expr: res_expr,
-                        include_trashed: false,
-                        in_batch: Box::default(),
-                        in_pos: 0,
-                    };
+                    stream = stream.filter(res_expr, false);
                 }
                 return Ok(stream.with_limit(limit_hint));
             }
@@ -438,14 +432,7 @@ pub(super) fn eval_filter<R: KvRead>(
                 return Ok(base.with_limit(limit_hint));
             }
             let res_expr = if residual.len() == 1 { residual.pop().unwrap() } else { FilterExpr::And(residual) };
-            let filtered = StreamOp::Filter {
-                input: Box::new(base),
-                expr: res_expr,
-                include_trashed: false,
-                in_batch: Box::default(),
-                in_pos: 0,
-            };
-            return Ok(filtered.with_limit(limit_hint));
+            return Ok(base.filter(res_expr, false).with_limit(limit_hint));
         }
     }
 
@@ -460,14 +447,7 @@ pub(super) fn eval_filter<R: KvRead>(
         _ => eval_stream(ctx, input, None)?,
     };
     ctx.explain.residual_filters += 1;
-    let filtered = StreamOp::Filter {
-        input: Box::new(input_stream),
-        expr: expr.clone(),
-        include_trashed,
-        in_batch: Box::default(),
-        in_pos: 0,
-    };
-    Ok(filtered.with_limit(limit_hint))
+    Ok(input_stream.filter(expr.clone(), include_trashed).with_limit(limit_hint))
 }
 
 fn try_pushdown_eq_value<R: KvRead>(
@@ -989,14 +969,44 @@ pub(super) fn eval_predicate_field<'a, R: KvRead, T>(
     Ok(Some(eval(view, &ctx.regex_cache)?))
 }
 
+/// A filter prepared for checking many rows: each `In` list is sorted and has no duplicates, and
+/// each `Contains` needle has its case folded.
+pub(super) struct RowFilter(pub(super) FilterExpr);
+
+impl RowFilter {
+    pub(super) fn new(mut expr: FilterExpr) -> Self {
+        fn prepare(expr: &mut FilterExpr) {
+            match expr {
+                FilterExpr::In(_, values) => {
+                    values.sort_by(compare_values_total);
+                    values.dedup_by(|a, b| compare_values_total(a, b).is_eq());
+                }
+                FilterExpr::Contains(_, needle) => *needle = trigram::fold_case(needle),
+                FilterExpr::And(parts) | FilterExpr::Or(parts) => parts.iter_mut().for_each(prepare),
+                FilterExpr::Not(inner) => prepare(inner),
+                FilterExpr::Eq(..)
+                | FilterExpr::Ne(..)
+                | FilterExpr::Range { .. }
+                | FilterExpr::IsPresent(..)
+                | FilterExpr::IsNull(..)
+                | FilterExpr::StartsWith(..)
+                | FilterExpr::Regex(..)
+                | FilterExpr::HasLink { .. } => {}
+            }
+        }
+        prepare(&mut expr);
+        Self(expr)
+    }
+}
+
 pub(super) fn eval_predicate<R: KvRead>(
     ctx: &mut ExecCtx<'_, R>,
     key: EntityKey,
-    expr: &FilterExpr,
+    filter: &RowFilter,
     include_trashed: bool,
 ) -> Result<bool> {
     let mut lazy_row = LazyPackedRow::Unloaded;
-    let passed = eval_predicate_with_row(ctx, key, expr, include_trashed, &mut lazy_row)?;
+    let passed = eval_predicate_with_row(ctx, key, filter, include_trashed, &mut lazy_row)?;
     if passed && let LazyPackedRow::Loaded { raw, .. } = lazy_row {
         ctx.cache_raw_row(key, raw);
     }
@@ -1004,6 +1014,16 @@ pub(super) fn eval_predicate<R: KvRead>(
 }
 
 pub(super) fn eval_predicate_with_row<'a, R: KvRead>(
+    ctx: &mut ExecCtx<'a, R>,
+    key: EntityKey,
+    filter: &RowFilter,
+    include_trashed: bool,
+    lazy_row: &mut LazyPackedRow<'a>,
+) -> Result<bool> {
+    eval_prepared(ctx, key, &filter.0, include_trashed, lazy_row)
+}
+
+fn eval_prepared<'a, R: KvRead>(
     ctx: &mut ExecCtx<'a, R>,
     key: EntityKey,
     expr: &FilterExpr,
@@ -1028,7 +1048,7 @@ pub(super) fn eval_predicate_with_row<'a, R: KvRead>(
         }
         FilterExpr::In(field, targets) => Ok(eval_predicate_field(ctx, key, *field, lazy_row, |val_opt, _| {
             let val = val_opt.unwrap_or(ValueView::Ref(ScalarRef::Null));
-            Ok(targets.iter().any(|t| value_view_equal(val, t)))
+            Ok(sorted_values_contain(targets, val))
         })?
         .unwrap_or(false)),
         FilterExpr::Range { field, low, high } => {
@@ -1061,14 +1081,15 @@ pub(super) fn eval_predicate_with_row<'a, R: KvRead>(
             Ok(val_opt.and_then(ValueView::as_str).is_some_and(|s| s.starts_with(prefix.as_str())))
         })?
         .unwrap_or(false)),
-        FilterExpr::Contains(field, needle) => {
-            let low_needle = trigram::fold_case(needle);
+        FilterExpr::Contains(field, low_needle) => {
             Ok(eval_predicate_field(ctx, key, *field, lazy_row, |val_opt, _| match val_opt {
-                Some(ValueView::Ref(ScalarRef::String(s))) => Ok(trigram::fold_case(s).contains(&low_needle)),
-                Some(ValueView::Canon(CanonicalValue::String(s))) => Ok(trigram::fold_case(s).contains(&low_needle)),
-                Some(ValueView::Canon(CanonicalValue::Array(items))) => Ok(items
-                    .iter()
-                    .any(|it| matches!(it, CanonicalValue::String(s) if trigram::fold_case(s).contains(&low_needle)))),
+                Some(ValueView::Ref(ScalarRef::String(s))) => Ok(trigram::fold_case(s).contains(low_needle.as_str())),
+                Some(ValueView::Canon(CanonicalValue::String(s))) => {
+                    Ok(trigram::fold_case(s).contains(low_needle.as_str()))
+                }
+                Some(ValueView::Canon(CanonicalValue::Array(items))) => Ok(items.iter().any(
+                    |it| matches!(it, CanonicalValue::String(s) if trigram::fold_case(s).contains(low_needle.as_str())),
+                )),
                 _ => Ok(false),
             })?
             .unwrap_or(false))
@@ -1128,7 +1149,7 @@ pub(super) fn eval_predicate_with_row<'a, R: KvRead>(
         }
         FilterExpr::And(parts) => {
             for p in parts {
-                if !eval_predicate_with_row(ctx, key, p, include_trashed, lazy_row)? {
+                if !eval_prepared(ctx, key, p, include_trashed, lazy_row)? {
                     return Ok(false);
                 }
             }
@@ -1136,12 +1157,12 @@ pub(super) fn eval_predicate_with_row<'a, R: KvRead>(
         }
         FilterExpr::Or(parts) => {
             for p in parts {
-                if eval_predicate_with_row(ctx, key, p, include_trashed, lazy_row)? {
+                if eval_prepared(ctx, key, p, include_trashed, lazy_row)? {
                     return Ok(true);
                 }
             }
             Ok(false)
         }
-        FilterExpr::Not(inner) => Ok(!eval_predicate_with_row(ctx, key, inner, include_trashed, lazy_row)?),
+        FilterExpr::Not(inner) => Ok(!eval_prepared(ctx, key, inner, include_trashed, lazy_row)?),
     }
 }

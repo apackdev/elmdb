@@ -59,6 +59,24 @@ pub(super) fn value_view_equal(a: ValueView<'_>, b: &CanonicalValue) -> bool {
     }
 }
 
+/// Whether a list prepared by [`RowFilter`] holds `val`.
+pub(super) fn sorted_values_contain(sorted: &[CanonicalValue], val: ValueView<'_>) -> bool {
+    // Values of one type compare without a copy. The rest needs the total order.
+    let owned = std::cell::OnceCell::new();
+    let order = |item: &CanonicalValue| {
+        compare_value_view(val, item)
+            .unwrap_or_else(|| {
+                let val = match val {
+                    ValueView::Canon(val) => val,
+                    ValueView::Ref(val) => owned.get_or_init(|| DecodedFieldRef::Borrowed(val).into_owned()),
+                };
+                compare_values_total(val, item)
+            })
+            .reverse()
+    };
+    sorted.binary_search_by(order).is_ok_and(|i| value_view_equal(val, &sorted[i]))
+}
+
 pub(super) fn compare_value_view(a: ValueView<'_>, b: &CanonicalValue) -> Option<Ordering> {
     match a {
         ValueView::Canon(cv) => compare_values(cv, b),

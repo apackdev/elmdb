@@ -61,7 +61,7 @@ pub(super) enum StreamOp {
     },
     Filter {
         input: Box<StreamOp>,
-        expr: FilterExpr,
+        filter: RowFilter,
         include_trashed: bool,
         in_batch: Box<KeyBatch>,
         in_pos: usize,
@@ -223,6 +223,16 @@ impl StreamOp {
 
     pub(super) fn empty() -> Self {
         Self::from_vec(Vec::new())
+    }
+
+    pub(super) fn filter(self, expr: FilterExpr, include_trashed: bool) -> Self {
+        Self::Filter {
+            input: Box::new(self),
+            filter: RowFilter::new(expr),
+            include_trashed,
+            in_batch: Box::default(),
+            in_pos: 0,
+        }
     }
 
     pub(super) fn with_limit(self, limit: Option<u64>) -> Self {
@@ -514,7 +524,7 @@ impl StreamOp {
                 ctx.explain.batches_pulled += 1;
                 Ok(true)
             }
-            Self::Filter { input, expr, include_trashed, in_batch, in_pos } => {
+            Self::Filter { input, filter, include_trashed, in_batch, in_pos } => {
                 // Scale initial upstream pull to downstream demand (`cap`) and double up to
                 // `BATCH_SIZE` only when refills are needed — avoids pulling 256 index keys to
                 // answer `LIMIT 10` when the filter passes most rows.
@@ -531,7 +541,7 @@ impl StreamOp {
                     let sc = in_batch.scores[*in_pos];
                     *in_pos += 1;
                     ctx.check_cancel()?;
-                    if eval_predicate(ctx, ek, expr, *include_trashed)? {
+                    if eval_predicate(ctx, ek, filter, *include_trashed)? {
                         out.push(ek, sc);
                     }
                 }

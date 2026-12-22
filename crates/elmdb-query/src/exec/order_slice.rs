@@ -591,7 +591,7 @@ fn probe_filtered_order<R: KvRead>(
     ctx: &mut ExecCtx<'_, R>,
     db: SubDbHandle,
     mut cursor: ValueIndexChunkCursor,
-    expr: &FilterExpr,
+    filter: &RowFilter,
     cap: usize,
     mut pull: usize,
     mut remaining: u64,
@@ -622,7 +622,7 @@ fn probe_filtered_order<R: KvRead>(
         for &key in &batch.keys[..batch.len as usize] {
             ctx.check_cancel()?;
             let mut row = LazyPackedRow::Unloaded;
-            if !eval_predicate_with_row(ctx, key, expr, false, &mut row)? {
+            if !eval_predicate_with_row(ctx, key, filter, false, &mut row)? {
                 continue;
             }
             // Reuse the predicate read. Rejected rows never retain an ID or a cache entry.
@@ -1059,13 +1059,7 @@ pub(super) fn eval_order_slice<R: KvRead>(
             if !residual.is_empty() {
                 ctx.explain.residual_filters += residual.len();
                 let res_expr = if residual.len() == 1 { residual.pop().unwrap() } else { FilterExpr::And(residual) };
-                stream = StreamOp::Filter {
-                    input: Box::new(stream),
-                    expr: res_expr,
-                    include_trashed: false,
-                    in_batch: Box::default(),
-                    in_pos: 0,
-                };
+                stream = stream.filter(res_expr, false);
             }
             return Ok(stream.with_limit(limit));
         }
@@ -1079,7 +1073,8 @@ pub(super) fn eval_order_slice<R: KvRead>(
             ctx.explain.pushed_filters.push(format!("FilteredValueOrder({})", idx.name));
             ctx.explain.residual_filters += 1;
             let cursor = ValueIndexChunkCursor::new(start_inc, end_exc, reverse);
-            if let Some(stream) = probe_filtered_order(ctx, db, cursor, &expr, cap, first_pull, probe_limit)? {
+            let rows = RowFilter::new(expr);
+            if let Some(stream) = probe_filtered_order(ctx, db, cursor, &rows, cap, first_pull, probe_limit)? {
                 return Ok(stream);
             }
             ctx.explain.order_pushdown = None;

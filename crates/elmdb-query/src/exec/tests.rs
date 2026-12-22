@@ -1,6 +1,58 @@
 use super::*;
 use elmdb_storage::KvMut;
 
+/// A prepared list finds what a walk through the original list finds, for every pair of types.
+#[test]
+fn a_prepared_list_holds_the_same_values() {
+    use CanonicalValue as V;
+    fn scalar(value: &V) -> Option<ScalarRef<'_>> {
+        Some(match value {
+            V::Null => ScalarRef::Null,
+            V::Bool(v) => ScalarRef::Bool(*v),
+            V::Int(v) => ScalarRef::Int(*v),
+            V::Float(v) => ScalarRef::Float(*v),
+            V::Timestamp { ms, ns } => ScalarRef::Timestamp { ms: *ms, ns: *ns },
+            V::EntityRef(v) => ScalarRef::EntityRef(*v),
+            V::DanglingRef(v) => ScalarRef::DanglingRef(v),
+            V::String(v) => ScalarRef::String(v),
+            V::Bytes(v) => ScalarRef::Bytes(v),
+            V::Array(_) | V::Object(_) => return None,
+        })
+    }
+    let big = 1i64 << 53;
+    let mut all = vec![V::Null, V::Bool(false), V::Bool(true)];
+    all.extend([i64::MIN, -1, 0, 1, big, big + 1, i64::MAX].map(V::Int));
+    all.extend([f64::NEG_INFINITY, -0.0, 0.5, 1.0, big as f64, 1e300, f64::INFINITY].map(V::Float));
+    all.extend([(0, 0), (0, 1), (1, 0)].map(|(ms, ns)| V::Timestamp { ms, ns }));
+    all.extend([0, 1, u64::MAX].map(V::EntityRef));
+    for text in ["", "1", "a", "ab", "é"] {
+        all.extend([V::String(text.into()), V::DanglingRef(text.into()), V::Bytes(text.into())]);
+    }
+    all.extend([V::Array(vec![V::Int(1)]), V::Array(vec![V::Float(1.0)]), V::Array(vec![]), V::Object(vec![])]);
+    let mut rng = elmdb_sim::SimRng::seeded(7);
+    for _ in 0..200 {
+        let list: Vec<V> = (0..rng.gen_range(12)).map(|_| all[rng.gen_range(all.len())].clone()).collect();
+        let RowFilter(FilterExpr::In(_, sorted)) = RowFilter::new(FilterExpr::In(FieldId(1), list.clone())) else {
+            panic!("a list stays a list")
+        };
+        for value in &all {
+            for view in [Some(ValueView::Canon(value)), scalar(value).map(ValueView::Ref)].into_iter().flatten() {
+                let expected = list.iter().any(|item| value_view_equal(view, item));
+                assert_eq!(sorted_values_contain(&sorted, view), expected, "{value:?} in {list:?}");
+            }
+        }
+    }
+}
+
+/// Folding a needle once, before the first row, changes no match.
+#[test]
+fn folding_case_twice_is_folding_it_once() {
+    for c in ('\0'..=char::MAX).map(String::from) {
+        let once = trigram::fold_case(&c);
+        assert_eq!(trigram::fold_case(&once), once, "{c:?}");
+    }
+}
+
 #[test]
 fn default_heap_budget_is_64_mib() {
     assert_eq!(DEFAULT_MAX_HEAP_BYTES, 64 * 1024 * 1024);

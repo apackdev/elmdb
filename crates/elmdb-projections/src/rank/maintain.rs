@@ -9,6 +9,7 @@ pub struct RankSpec<'a> {
 }
 
 /// Applies coalesced entity & edge deltas to a Push PageRank index while preserving the exact ZLG invariant.
+/// Scores change only in drains, so a new node scores zero until the next one.
 pub fn apply_deltas<W: KvMut>(
     txn: &mut W,
     dbs: &SystemDbs,
@@ -21,6 +22,7 @@ pub fn apply_deltas<W: KvMut>(
     let relations = spec.relations;
     let weighted = spec.weighted;
     let (mut meta, mut budget) = load_rank_state(txn, db)?;
+    budget.scored &= meta.node_count > 0;
     let alpha = meta.damping;
     let teleport = 1.0 - alpha;
     let rel_set: FxHashSet<RelKindId> = relations.iter().copied().collect();
@@ -671,6 +673,8 @@ pub fn drain_pushes_in_txn<W: KvMut>(
         txn.del(db, &key)?;
     }
     let mut updated = ws.budget;
+    // The loop ends before the push limit only when it has nothing left to do.
+    updated.scored |= pushes < max_pushes || updated.settled();
     let mut nodes = ws.into_nodes();
     nodes.sort_unstable_by_key(|wn| wn.key);
     for wn in nodes {
@@ -849,8 +853,9 @@ pub(super) fn converge_in_memory(
 }
 
 /// Initializes a Push PageRank index from primary entities and adjacency.
-/// An eager build is queryable when published. If its synchronous push cap
-/// runs out before convergence, background maintenance or flush resumes it.
+/// An eager build can be queried at once. If its synchronous push cap runs out
+/// before convergence, or without `converge_now`, queries fail with
+/// `IndexNotReady` until background maintenance or a flush finishes the work.
 pub fn rebuild_in_txn<W: KvMut>(
     txn: &mut W,
     dbs: &SystemDbs,
@@ -926,5 +931,6 @@ pub fn rebuild_in_txn<W: KvMut>(
         budget.replace(0.0, 0.0, node.x, node.r)?;
         save_node(txn, db, ek, None, node, meta.epsilon, &mut budget)?;
     }
+    budget.scored = budget.settled();
     budget.save(txn, db, meta)
 }

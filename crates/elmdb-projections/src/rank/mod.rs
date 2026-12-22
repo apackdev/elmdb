@@ -6,10 +6,14 @@
 //! Online L1 error bound: `||x_exact - x||_1 <= (Σ_v |r(v)|) / (1 - α)`.
 //!
 //! Layout inside the rank index tree:
-//! - `0x00` -> `RankMeta { damping: f64, epsilon: f64, node_count: u64 }` plus i128 L1 budget balance, layout byte 3, a u64 changed-cell mask and one u64 LE live count per set bit in ascending bit order
+//! - `0x00` -> `RankMeta { damping: f64, epsilon: f64, node_count: u64 }` plus i128 L1 budget balance, layout byte (3, or 4 while no drain has settled the scores), a u64 changed-cell mask and one u64 LE live count per set bit in ascending bit order
 //! - `0x01 || EntityKey(8B BE)` -> `RankNode { x: f64, r: f64, out_weight: f64 }` (24 B LE), plus original order score (8 B LE) only after an in-cell move
 //! - `0x02 || inv_sortable_f64(indexed_x)(8B BE) || EntityKey(8B BE)` -> `()`
 //! - `0x03 || inv_dirty_bucket(r)(2B BE) || EntityKey(8B BE)` -> `()` (queued when `|r(v)| > epsilon`)
+//!
+//! Writes only adjust residuals, and drains turn them into scores. Until the first drain has settled an index
+//! that holds nodes, its scores mean nothing, so reads fail with `IndexNotReady`. After that the index stays
+//! readable, and its scores lag behind writes by at most the bound above.
 //!
 //! Partial drains seed the largest residual buckets first, then use exact
 //! magnitudes in the heap. An unversioned index (24-byte metadata, or 40

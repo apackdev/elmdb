@@ -32,7 +32,9 @@ impl RankMeta {
                     "unsupported preview rank layout v2, rebuild the rank index",
                 ));
             }
-            49.. if raw[40] == 3 => RankLayout::Cells(u64::from_le_bytes(raw[41..49].try_into().expect("8"))),
+            49.. if matches!(raw[40], CELLS_SCORED | CELLS_UNSCORED) => {
+                RankLayout::Cells(u64::from_le_bytes(raw[41..49].try_into().expect("8")))
+            }
             _ => return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt rank meta")),
         };
         let damping = f64::from_le_bytes(raw[0..8].try_into().expect("8"));
@@ -57,9 +59,14 @@ impl RankMeta {
                 bits &= bits - 1;
             }
         }
-        Ok((meta, RankBudget { rate: RankBudget::rate(damping), balance, layout, counts }))
+        let scored = raw.get(40) != Some(&CELLS_UNSCORED);
+        Ok((meta, RankBudget { rate: RankBudget::rate(damping), balance, layout, counts, scored }))
     }
 }
+
+/// Layout byte of an index with score cells, and whether it has been [`RankBudget::scored`].
+const CELLS_SCORED: u8 = 3;
+const CELLS_UNSCORED: u8 = 4;
 
 /// An unversioned index keeps its physical keys and metadata width until
 /// an explicit rebuild. No bounded mutation ever has to rewrite the tree.
@@ -91,6 +98,8 @@ pub(super) struct RankBudget {
     pub(super) layout: RankLayout,
     // Live exceptions per mask slot. Only occupied slots go on disk.
     pub(super) counts: [u64; 64],
+    /// A drain or an eager build has settled the scores at least once since the index last had no nodes.
+    pub(super) scored: bool,
 }
 
 impl RankBudget {
@@ -101,12 +110,23 @@ impl RankBudget {
     }
 
     pub(super) fn new(meta: RankMeta) -> Self {
-        Self { rate: Self::rate(meta.damping), balance: Some(0), layout: RankLayout::Cells(0), counts: [0; 64] }
+        Self {
+            rate: Self::rate(meta.damping),
+            balance: Some(0),
+            layout: RankLayout::Cells(0),
+            counts: [0; 64],
+            scored: false,
+        }
     }
 
     #[inline]
     pub(super) fn settled(&self) -> bool {
         self.balance.is_some_and(|balance| balance <= 0)
+    }
+
+    /// See [`is_unscored`]. An index within its error bound can be read whoever brought it there.
+    pub(super) fn unscored(&self, meta: RankMeta) -> bool {
+        meta.node_count > 0 && !self.scored && !self.settled()
     }
 
     #[inline]
@@ -149,7 +169,7 @@ impl RankBudget {
                     &raw[..41]
                 }
                 RankLayout::Cells(changed) => {
-                    raw[40] = 3;
+                    raw[40] = if self.scored { CELLS_SCORED } else { CELLS_UNSCORED };
                     raw[41..49].copy_from_slice(&changed.to_le_bytes());
                     let mut bits = changed;
                     let mut end = 49;
@@ -177,6 +197,12 @@ impl RankBudget {
 pub(super) fn load_rank_state<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<(RankMeta, RankBudget)> {
     let meta = RankMeta::default();
     Ok(txn.get_with(db, &[TAG_META], RankMeta::decode)?.unwrap_or((meta, RankBudget::new(meta))))
+}
+
+/// Whether the index holds nodes whose scores have never been computed.
+pub(crate) fn is_unscored<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<bool> {
+    let (meta, budget) = load_rank_state(txn, db)?;
+    Ok(budget.unscored(meta))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

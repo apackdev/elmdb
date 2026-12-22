@@ -59,8 +59,19 @@ pub fn l1_error_bound<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<f64> {
     Ok(sum_abs_r / (1.0 - meta.damping))
 }
 
-fn order_layout<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<RankLayout> {
-    Ok(txn.get_with(db, &[TAG_META], RankMeta::decode)?.map_or(RankLayout::Legacy, |(_, budget)| budget.layout))
+/// Layout of an index whose scores can be read. Until they have been computed once they are zeros, or halfway
+/// to their values, and reading them fails.
+fn readable_layout<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<RankLayout> {
+    let Some((meta, budget)) = txn.get_with(db, &[TAG_META], RankMeta::decode)? else {
+        return Ok(RankLayout::Legacy);
+    };
+    if budget.unscored(meta) {
+        return Err(ElmdbError::new(
+            ErrorCode::IndexNotReady,
+            "rank scores have not been computed yet, a flush or background maintenance computes them",
+        ));
+    }
+    Ok(budget.layout)
 }
 
 /// Returns the exact top `k`, highest PageRank first unless reversed.
@@ -87,7 +98,7 @@ pub fn scan_ranked_budgeted<R: KvRead>(
         return Ok(Vec::new());
     }
     budget.check_cancel()?;
-    if let RankLayout::Cells(changed) = order_layout(txn, db)?
+    if let RankLayout::Cells(changed) = readable_layout(txn, db)?
         && changed != 0
     {
         return cells::ranked(txn, db, changed, reverse, cap, budget);
@@ -109,9 +120,24 @@ pub fn scan_ranked_budgeted<R: KvRead>(
     Ok(out)
 }
 
+/// Fails with `IndexNotReady` until the scores have been computed once. A query that scores many keys with
+/// [`rank_of`] calls this first.
+pub fn require_scores<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<()> {
+    readable_layout(txn, db).map(drop)
+}
+
 /// Returns a single entity's current PageRank score `x` (or `None` if not in the rank index).
+///
+/// A computed score is always above zero, so only a zero costs a second read to tell a new node from an index
+/// without scores. This does not notice an index whose first drain is still under way.
 pub fn rank_of<R: KvRead>(txn: &R, db: SubDbHandle, key: EntityKey) -> Result<Option<f64>> {
-    Ok(load_node(txn, db, key)?.map(|n| n.x))
+    let Some(node) = load_node(txn, db, key)? else {
+        return Ok(None);
+    };
+    if node.x == 0.0 {
+        require_scores(txn, db)?;
+    }
+    Ok(Some(node.x))
 }
 
 /// Returns a single entity's exact 0-based ordinal position in `TAG_ORDER` (`(PageRank DESC, EntityKey ASC)`)
@@ -140,7 +166,7 @@ pub fn ordinal_ranks_budgeted<R: KvRead>(
 ) -> Result<()> {
     use std::ops::Bound;
     budget.check_cancel()?;
-    let layout = order_layout(txn, db)?;
+    let layout = readable_layout(txn, db)?;
     for batch in keys.chunks(ORDINAL_BATCH) {
         let mut marked = [(EntityKey(0), 0.0); ORDINAL_BATCH];
         let mut len = 0;

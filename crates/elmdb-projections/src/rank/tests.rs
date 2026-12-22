@@ -336,9 +336,13 @@ fn rebuild_in_txn_converges_weighted_graph_and_supports_deferred_mode() {
             let mismatches = check_rank(txn, dbs, Some(db), def.id, &def.name, spec)?;
             assert!(mismatches.is_empty(), "deferred check_rank failed: {mismatches:?}");
 
-            let top = scan_ranked(txn, db, false, None)?;
-            assert_eq!(top.len(), 3);
-            assert!(top.iter().all(|&(_, score)| score == 0.0), "converge_now=false must leave x=0: {top:?}");
+            // No score has been computed, so every way to read one refuses.
+            let live = scan_live_type_keys_in_range(txn, dbs, def.type_id, None, None, usize::MAX)?;
+            assert_eq!(live.len(), 3);
+            assert_eq!(load_node(txn, db, live[0])?.unwrap().x, 0.0);
+            assert_eq!(scan_ranked(txn, db, false, None).unwrap_err().code, ErrorCode::IndexNotReady);
+            assert_eq!(rank_of(txn, db, live[0]).unwrap_err().code, ErrorCode::IndexNotReady);
+            assert_eq!(ordinal_rank_of(txn, db, live[0]).unwrap_err().code, ErrorCode::IndexNotReady);
 
             // Every live node must be dirty so background drain converges them.
             let mut cur = txn.cursor(db)?;
@@ -1313,7 +1317,7 @@ fn check_legacy_rebuild(width: usize) {
             assert!(txn.get(db, &dirty_key(key))?.is_none());
             let mut raw = txn.get(db, &[TAG_META])?.unwrap().to_vec();
             assert_eq!(raw.len(), 49);
-            assert_eq!(raw[40], 3);
+            assert_eq!(raw[40], 4, "a deferred rebuild has computed no score yet");
             let mut preview = raw.clone();
             preview[40] = 2;
             assert!(RankMeta::decode(&preview).unwrap_err().message.contains("rebuild"));

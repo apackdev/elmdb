@@ -140,7 +140,9 @@ impl<S: KvStore> ProjectionRegistry<S> {
 
     /// Computes the effective `BuildState` for `def` in snapshot `txn`, deriving
     /// `BuildState::Rebuilding` whenever an `Order` index's persisted ICU collator stamp no longer
-    /// matches the current binary's ICU/CLDR stamp (even on read-only handles!).
+    /// matches the current binary's ICU/CLDR stamp (even on read-only handles!), and
+    /// `BuildState::Building` for a `Rank` index whose scores have never been computed. Such an index
+    /// holds every node, so both of its bounds are the last key.
     pub fn effective_build_state<C: Clock, R: KvRead>(
         &self,
         txn: &R,
@@ -149,6 +151,14 @@ impl<S: KvStore> ProjectionRegistry<S> {
         def: &IndexDef,
     ) -> Result<BuildState> {
         let state = read_build_state(txn, dbs, def.id)?.unwrap_or(BuildState::Ready);
+        if matches!(def.kind, IndexKind::Rank { .. })
+            && state.is_ready()
+            && let Some(db) = txn.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT)?
+            && rank::is_unscored(txn, db)?
+        {
+            let end = max_type_key(txn, dbs, def.type_id)?.unwrap_or(EntityKey(0));
+            return Ok(BuildState::Building { built_up_to: end, high_water: end });
+        }
         if let IndexKind::Order { locale, .. } = &def.kind
             && matches!(state, BuildState::Ready | BuildState::Building { .. })
         {
@@ -408,6 +418,9 @@ impl<S: KvStore> ProjectionRegistry<S> {
             let (ro, schema) = engine.begin_read_pinned()?;
             let dbs = engine.dbs();
             for def in &schema.indexes {
+                if matches!(def.kind, IndexKind::Rank { .. }) {
+                    continue; // `rank::drain_rank_chunk` finishes these.
+                }
                 match self.effective_build_state(&ro, engine, &dbs, def)? {
                     BuildState::Rebuilding { .. } => rebuilding_ids.push(def.id),
                     BuildState::Building { .. } => {
@@ -608,7 +621,8 @@ impl<S: KvStore> ProjectionRegistry<S> {
                 }
                 found_target = true;
                 let state = self.effective_build_state(txn, engine, &dbs, def)?;
-                if !state.is_ready() {
+                // A rank index that still waits for its scores can be verified like any other.
+                if !state.is_ready() && !matches!(def.kind, IndexKind::Rank { .. }) {
                     report.mismatches.push(IndexMismatch {
                         index_id: def.id,
                         index_name: def.name.clone(),

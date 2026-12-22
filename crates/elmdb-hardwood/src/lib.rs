@@ -50,4 +50,4 @@ pub use replace::{
     BackupReceipt, NamedTreeRows, ReplaceReceipt, register_dynamic_trees_tx, unregister_dynamic_trees_tx,
 };
 pub use store::{HardwoodOpenReport, HardwoodStore, OpenMode, RestoredInfo, tx_commit_seq};
-pub use wake::{ExternalChangeListener, ExternalPollOutcome};
+pub use wake::{BackgroundFailures, ExternalChangeListener, ExternalPollOutcome};

@@ -647,7 +647,10 @@ fn durability_seq_none_error_classification_and_reentrancy_guard() {
         StorageError::DurabilityFailed(_)
     ));
     assert!(!StorageError::from(HardwoodError::DurabilityNotYet { seq: c2.seq }).is_fatal());
-    assert!(matches!(StorageError::from(HardwoodError::ValueTooLarge("big".into())), StorageError::BadValSize { .. }));
+    assert!(matches!(
+        StorageError::from(HardwoodError::ValueTooLarge("no record holds it".into())),
+        StorageError::InvalidArgument(told) if told.contains("no record holds it")
+    ));
 }
 
 #[test]

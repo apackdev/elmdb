@@ -38,7 +38,7 @@ use crate::kv::{
 use crate::layout::{seq_to_js_safe, seq_to_u64};
 use crate::replace::{BackupReceipt, ReplaceReceipt};
 use crate::store::{HardwoodOpenReport, HardwoodStore, OpenMode, check_tx_seq_in_js_safe_range, tx_commit_seq};
-use crate::wake::{ExternalChangeListener, ExternalPollOutcome, LocalCommitGuard, WakeShared};
+use crate::wake::{BackgroundFailures, ExternalChangeListener, ExternalPollOutcome, LocalCommitGuard, WakeShared};
 
 mod actor;
 mod channel;
@@ -704,6 +704,13 @@ impl HardwoodKvStore {
             .send(ActorCmd::PruneUnretainedFeedMaint { unpinned_max_rows, reply: tx })
             .map_err(|_| HardwoodError::Closed)?;
         rx.recv().map_err(|_| HardwoodError::Closed)?
+    }
+
+    /// What this handle's background work last failed with and has not succeeded at since. Asks nothing of the storage
+    /// thread, so it answers at once.
+    #[must_use]
+    pub fn background_failures(&self) -> BackgroundFailures {
+        self.actor.wake_shared.background_failures()
     }
 
     pub fn on_found_elsewhere(&self, listener: ExternalChangeListener) -> Result<u64, HardwoodError> {

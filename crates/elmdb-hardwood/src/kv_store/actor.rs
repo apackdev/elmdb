@@ -479,12 +479,13 @@ pub(super) fn run_actor_thread(
     let readers = ReaderPool::new(source.clone(), MAX_READER_THREADS);
     let questions = Arc::new(LockedQuestions::new(source));
     exit_guard.readers = Some((Arc::clone(&readers), Arc::clone(&questions)));
+    let wake_shared = store.wake_shared_handle();
     let info = ActorStartupInfo {
         canonical_dir: store.dir().to_path_buf(),
         open_report: store.open_report(),
         was_fresh: !data_existed,
         page_size: store.page_size(),
-        wake_shared: store.wake_shared_handle(),
+        wake_shared: Arc::clone(&wake_shared),
         registry: Arc::clone(store.registry()),
         known_trimmed_through: store.known_trimmed_through_handle(),
         durability_sync_count: store.durability_sync_count_handle(),
@@ -690,6 +691,7 @@ pub(super) fn run_actor_thread(
                     reply.send(Ok(()));
                 } else {
                     let res = store.prune_unretained_feed_maint(Some(UNPINNED_FEED_MAX_ROWS));
+                    wake_shared.note_feed_prune(&res);
                     if res.is_ok() {
                         writes_until_prune = FEED_MAINTENANCE_INTERVAL;
                     }
@@ -701,7 +703,9 @@ pub(super) fn run_actor_thread(
                     reply.send(Ok(None));
                     continue;
                 }
-                reply.send(store.prune_unretained_feed_maint(unpinned_max_rows));
+                let res = store.prune_unretained_feed_maint(unpinned_max_rows);
+                wake_shared.note_feed_prune(&res);
+                reply.send(res);
             }
             ActorCmd::OnFoundElsewhere { listener, reply } => {
                 reply.send(store.on_found_elsewhere(listener));
@@ -728,13 +732,16 @@ pub(super) fn run_actor_thread(
                 return;
             }
         }
+        if published {
+            wake_shared.note_checkpoint(store.checkpoint_failed());
+        }
         if published && writes_until_prune > 0 {
             writes_until_prune -= 1;
             if writes_until_prune == 0 && !exit_guard.closed.load(Ordering::Acquire) {
                 // The receipt is already delivered. A failure here cannot change
                 // that outcome. Retry from a fresh snapshot at the next interval.
                 writes_until_prune = FEED_MAINTENANCE_INTERVAL;
-                let _ = store.prune_unretained_feed_maint(Some(UNPINNED_FEED_MAX_ROWS));
+                wake_shared.note_feed_prune(&store.prune_unretained_feed_maint(Some(UNPINNED_FEED_MAX_ROWS)));
             }
         }
     }

@@ -34,6 +34,9 @@ const MAX_TRACKED_LOCAL_COMMITS: usize = 4096;
 /// commits wake immediately while `close()` joins promptly without blocking indefinitely.
 const DEFAULT_WAKE_WAIT_TIMEOUT: Duration = Duration::from_millis(25);
 
+/// The longest the wake thread waits before it tries again after failures in a row. Each wait is twice the last.
+const MAX_WAKE_RETRY: Duration = Duration::from_secs(1);
+
 /// Hardwood's internal kernel epoch-tracking tree name (`crates/kernel/src/tree.rs`, `EPOCHS`).
 const HARDWOOD_EPOCHS_TREE: &[u8] = b"\0epochs";
 
@@ -52,6 +55,18 @@ pub struct ExternalPollOutcome {
     /// Journal change ranges between the previous observed sequence and `head_seq`, or `None` if
     /// the previous sequence fell behind `hardwood`'s retained journal or a recovery lost it.
     pub changes: Option<Vec<(Seq, Ranges)>>,
+}
+
+/// What a handle's background work last failed with, and has not succeeded at since. That work goes on trying, and no
+/// commit is lost by it, so no call of its own answers with these.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BackgroundFailures {
+    /// Taking a checkpoint. Until one is taken the journal keeps every segment and grows.
+    pub checkpoint: Option<String>,
+    /// Pruning the change feed. Until it is pruned it keeps rows that nobody can ask for.
+    pub feed_prune: Option<String>,
+    /// Watching for other processes' commits. Until it works listeners hear of none, and a poll still finds them.
+    pub wake: Option<String>,
 }
 
 /// Returns `true` if a catalog range touches only a single `0x00`-prefixed hardwood kernel tree
@@ -190,9 +205,27 @@ pub(crate) struct WakeShared {
     cv: Condvar,
     /// Lives here because the owner, its actor and the wake thread all ask what the same commits changed.
     pub(crate) journal: Arc<LastReading>,
+    failures: Mutex<BackgroundFailures>,
 }
 
 impl WakeShared {
+    pub(crate) fn background_failures(&self) -> BackgroundFailures {
+        self.failures.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub(crate) fn note_checkpoint(&self, failed: Option<HardwoodError>) {
+        self.failures.lock().unwrap_or_else(|e| e.into_inner()).checkpoint = failed.map(|err| err.to_string());
+    }
+
+    pub(crate) fn note_feed_prune<T>(&self, pruned: &Result<T, HardwoodError>) {
+        self.failures.lock().unwrap_or_else(|e| e.into_inner()).feed_prune =
+            pruned.as_ref().err().map(ToString::to_string);
+    }
+
+    fn note_wake(&self, failed: Option<&HardwoodError>) {
+        self.failures.lock().unwrap_or_else(|e| e.into_inner()).wake = failed.map(ToString::to_string);
+    }
+
     /// What the commits after `prev` changed. The answer is that they are lost if a recovery took back any commit this
     /// handle has seen, which may be one of its own after `prev`.
     fn changes_since(&self, store: &HardwoodStore, prev: Seq) -> Result<After<Vec<(Seq, Ranges)>>, HardwoodError> {
@@ -317,6 +350,7 @@ impl ExternalChangePump {
                 state: Mutex::new(WakeState::new(initial_head)),
                 cv: Condvar::new(),
                 journal,
+                failures: Mutex::default(),
             }),
             thread: None,
         }
@@ -538,6 +572,7 @@ fn run_wake_loop(
         }
     };
     let _death_guard = WorkerDeathGuard(Arc::clone(&shared));
+    let mut retry_after = poll_interval;
 
     loop {
         let (should_stop, has_listeners, prev) = {
@@ -561,33 +596,27 @@ fn run_wake_loop(
         }
         // Native bounded `Db::wait_for_commit`: wakes immediately when another process commits
         // while still returning within `poll_interval` so `close()` joins promptly.
-        let backoff = |shared: &WakeShared| -> bool {
-            let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.closing {
-                return true;
+        let found = worker_store.wait_for_commit(prev, poll_interval).and_then(|head| match head {
+            Some(head) if head != prev => Ok(Some((head, shared.changes_since(&worker_store, prev)?.known()))),
+            _ => Ok(None),
+        });
+        shared.note_wake(found.as_ref().err());
+        let (head_seq, changes) = match found {
+            Ok(Some(found)) => {
+                retry_after = poll_interval;
+                found
             }
-            let _ = shared.cv.wait_timeout(state, poll_interval);
-            false
-        };
-        let head_seq = match worker_store.wait_for_commit(prev, poll_interval) {
-            Ok(Some(seq)) => seq,
-            Ok(None) => continue,
-            Err(_) => {
-                if backoff(&shared) {
-                    return;
-                }
+            Ok(None) => {
+                retry_after = poll_interval;
                 continue;
             }
-        };
-        if head_seq == prev {
-            continue;
-        }
-        let changes = match shared.changes_since(&worker_store, prev) {
-            Ok(changes) => changes.known(),
             Err(_) => {
-                if backoff(&shared) {
+                let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.closing {
                     return;
                 }
+                let _ = shared.cv.wait_timeout(state, retry_after);
+                retry_after = MAX_WAKE_RETRY.min(retry_after * 2);
                 continue;
             }
         };

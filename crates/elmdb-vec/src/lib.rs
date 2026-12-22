@@ -18,7 +18,8 @@ pub use hnsw::{
     deterministic_level, drain_pending_batch, drain_pending_batch_with_receipt, drain_pending_in_txn, flush,
     read_entity_embeddings, restore_loaded_embeddings_batch_by_ext_id, search_like, search_like_budgeted, search_near,
     search_near_budgeted, set_entity_embeddings, set_entity_embeddings_batch_by_ext_id,
-    set_entity_embeddings_by_ext_id, set_entity_embeddings_in_txn, stats, vector_health_in_txn,
+    set_entity_embeddings_batch_by_ext_id_in_txn, set_entity_embeddings_by_ext_id, set_entity_embeddings_in_txn, stats,
+    vector_health_in_txn,
 };
 pub use quant::{
     PreparedQuery, QuantVec, QuantVecRef, Quantization, cosine_distance_f32, cosine_similarity_f32, f16_to_f32,

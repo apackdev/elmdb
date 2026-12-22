@@ -201,43 +201,55 @@ pub fn set_entity_embeddings_by_ext_id<S: KvStore, C: Clock>(
 }
 
 /// Atomically writes a batch of `(index_name, ext_id, chunks)` primary embeddings and `TAG_PENDING`
-/// entries inside a single maintenance write transaction, caching `HnswMeta` per touched `IndexId`
-/// and rolling back the entire batch on any validation error.
+/// entries inside a single maintenance write transaction, rolling back the entire batch on any
+/// validation error.
 pub fn set_entity_embeddings_batch_by_ext_id<S: KvStore, C: Clock>(
     engine: &Engine<S, C>,
     entries: &[(&str, &str, &[Vec<f32>])],
 ) -> Result<(Vec<IndexId>, MaintReceipt)> {
     engine.run_maintenance_write(|txn, schema, dbs| {
-        let mut metas: BTreeMap<IndexId, (SubDbHandle, HnswMeta)> = BTreeMap::new();
-        for &(index_name, ext_id, chunks) in entries {
-            let entity = elmdb_engine::lookup_ext_id_in_txn(txn, dbs, ext_id)?
-                .ok_or_else(|| ElmdbError::new(ErrorCode::EntityNotFound, format!("entity '{ext_id}' not found")))?;
-            let hdr = read_row_header(txn, dbs, entity)?
-                .ok_or_else(|| ElmdbError::new(ErrorCode::EntityNotFound, format!("entity '{ext_id}' not found")))?;
-            if hdr.is_trashed() {
-                return Err(ElmdbError::new(ErrorCode::EntityTrashed, "cannot embed trashed entity"));
-            }
-            let (def, dims) = resolve_vector_index_for_entity(schema, hdr.type_id, ext_id, index_name)?;
-            for c in chunks {
-                validate_vector(c, dims)?;
-            }
-            let (db, meta) = match metas.entry(def.id) {
-                std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
-                std::collections::btree_map::Entry::Vacant(v) => {
-                    let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
-                    let meta = load_meta_or_init(txn, db, def)?;
-                    v.insert((db, meta))
-                }
-            };
-            upsert_entity_chunks_with_meta(txn, dbs, def.id, *db, entity, chunks, meta)?;
-        }
-        let mut touched = Vec::with_capacity(metas.len());
-        for (index_id, (db, meta)) in metas {
-            txn.put(db, &[TAG_META], &meta.encode())?;
-            touched.push(index_id);
-        }
-        Ok(touched)
+        set_entity_embeddings_batch_by_ext_id_in_txn(txn, schema, dbs, entries)
     })
+}
+
+/// [`set_entity_embeddings_batch_by_ext_id`] inside a caller-owned write transaction. Returns the
+/// indexes it wrote. The caller rolls back on an error, because earlier entries may already be stored.
+pub fn set_entity_embeddings_batch_by_ext_id_in_txn<W: KvMut>(
+    txn: &mut W,
+    schema: &CompiledSchema,
+    dbs: &SystemDbs,
+    entries: &[(&str, &str, &[Vec<f32>])],
+) -> Result<Vec<IndexId>> {
+    // One `HnswMeta` per touched index, written back once.
+    let mut metas: BTreeMap<IndexId, (SubDbHandle, HnswMeta)> = BTreeMap::new();
+    for &(index_name, ext_id, chunks) in entries {
+        let entity = elmdb_engine::lookup_ext_id_in_txn(txn, dbs, ext_id)?
+            .ok_or_else(|| ElmdbError::new(ErrorCode::EntityNotFound, format!("entity '{ext_id}' not found")))?;
+        let hdr = read_row_header(txn, dbs, entity)?
+            .ok_or_else(|| ElmdbError::new(ErrorCode::EntityNotFound, format!("entity '{ext_id}' not found")))?;
+        if hdr.is_trashed() {
+            return Err(ElmdbError::new(ErrorCode::EntityTrashed, "cannot embed trashed entity"));
+        }
+        let (def, dims) = resolve_vector_index_for_entity(schema, hdr.type_id, ext_id, index_name)?;
+        for c in chunks {
+            validate_vector(c, dims)?;
+        }
+        let (db, meta) = match metas.entry(def.id) {
+            std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
+            std::collections::btree_map::Entry::Vacant(v) => {
+                let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
+                let meta = load_meta_or_init(txn, db, def)?;
+                v.insert((db, meta))
+            }
+        };
+        upsert_entity_chunks_with_meta(txn, dbs, def.id, *db, entity, chunks, meta)?;
+    }
+    let mut touched = Vec::with_capacity(metas.len());
+    for (index_id, (db, meta)) in metas {
+        txn.put(db, &[TAG_META], &meta.encode())?;
+        touched.push(index_id);
+    }
+    Ok(touched)
 }
 
 /// Restores primary embeddings during `dump::load` for both live entities (enqueuing `TAG_LIVE_MAP`

@@ -2051,14 +2051,9 @@ fn set_embeddings_batch_notifies_watches_and_enforces_scope_guards() {
     db.set_embeddings_batch(&[]).unwrap();
     assert_eq!(db.store.committed().unwrap(), seq_before, "empty batch must not execute a maintenance commit");
 
-    // Refused inside active transact_scoped or read_scoped.
+    // Refused inside read_scoped.
     let v1 = [vec![1.0f32, 0.0, 0.0, 0.0]];
     let v2 = [vec![0.0f32, 1.0, 0.0, 0.0]];
-    db.transact_scoped(TransactOptions::default(), || {
-        assert_eq!(db.set_embeddings_batch(&[("emb", "d1", &v1)]).unwrap_err().code, ErrorCode::InvalidArgument);
-        Ok(())
-    })
-    .unwrap();
     db.read_scoped(|_| {
         assert_eq!(db.set_embeddings_batch(&[("emb", "d1", &v1)]).unwrap_err().code, ErrorCode::ReadOnly);
         Ok(())
@@ -2626,6 +2621,13 @@ fn near(index: &str) -> QuerySpec {
     }
 }
 
+fn near_ids(db: &Database, index: &str) -> Vec<String> {
+    match db.execute_query_spec(&near(index), ExecBudgets::default()).unwrap().body {
+        crate::protocol::QueryAnswerBody::Ids { ids } => ids,
+        other => panic!("expected ids, got {other:?}"),
+    }
+}
+
 /// Claims every due watch.
 fn due_watches(db: &Database) -> Vec<WatchId> {
     let mut due = Vec::new();
@@ -2649,4 +2651,109 @@ fn an_embedding_batch_wakes_the_watches_of_every_index_it_writes() {
     let v = [vec![1.0f32, 0.0]];
     db.set_embeddings_batch(&[("titleEmb", "d", &v), ("bodyEmb", "d", &v)]).unwrap();
     assert_eq!(due_watches(&db), watches);
+}
+
+#[test]
+fn an_entity_and_its_embedding_commit_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_two_vector_indexes(dir.path());
+    let hook_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&hook_calls);
+    db.register_host_before_commit(
+        elmdb_engine::TypeMask::all(),
+        Arc::new(move |_: &HostHookDelta| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(None)
+        }),
+    )
+    .unwrap();
+    let title_watch =
+        db.register_query_watch(&near("titleEmb"), WatchPolicy::default(), db.watch_clock_ms()).unwrap().0;
+    let v = [vec![1.0f32, 0.0]];
+
+    let committed = db
+        .transact_scoped_receipt(TransactOptions::default(), || {
+            db.execute_batch(&[create_doc("d")])?;
+            db.set_embeddings("titleEmb", "d", &v)?;
+            assert_eq!(near_ids(&db, "titleEmb"), ["d"], "the unit reads its own embedding");
+            Ok(())
+        })
+        .unwrap();
+    assert!(committed.seq.is_some());
+    assert_eq!(near_ids(&db, "titleEmb"), ["d"]);
+    assert_eq!(due_watches(&db), [title_watch]);
+    assert_eq!(hook_calls.load(std::sync::atomic::Ordering::Relaxed), 1, "only the created row runs the hook");
+
+    // A unit that writes nothing but an embedding still commits, and reports no entity change.
+    let position = ChangedPosition::at(u64_to_seq(committed.seq.unwrap()));
+    let only =
+        db.transact_scoped_receipt(TransactOptions::default(), || db.set_embeddings("bodyEmb", "d", &v)).unwrap();
+    assert!(only.seq > committed.seq);
+    assert_eq!(near_ids(&db, "bodyEmb"), ["d"]);
+    assert_eq!(hook_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert!(db.changed_since(&["Doc"], &position, 10).unwrap().ids.is_empty());
+    assert!(db.check(None).unwrap().is_clean());
+}
+
+#[test]
+fn a_rolled_back_unit_leaves_no_embedding_and_wakes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_two_vector_indexes(dir.path());
+    db.execute_batch(&[create_doc("d")]).unwrap();
+    db.register_query_watch(&near("titleEmb"), WatchPolicy::default(), db.watch_clock_ms()).unwrap();
+    let v = [vec![1.0f32, 0.0]];
+    let fail = || ElmdbError::new(ErrorCode::ValidationFailed, "caller gave up");
+
+    let outer: Result<()> = db.transact_scoped(TransactOptions::default(), || {
+        db.set_embeddings("titleEmb", "d", &v)?;
+        Err(fail())
+    });
+    assert_eq!(outer.unwrap_err().code, ErrorCode::ValidationFailed);
+    assert!(near_ids(&db, "titleEmb").is_empty());
+    assert!(due_watches(&db).is_empty());
+
+    // A failed savepoint drops its embedding and keeps the rest of the unit.
+    db.transact_scoped(TransactOptions::default(), || {
+        db.set_embeddings("bodyEmb", "d", &v)?;
+        let inner: Result<()> = db.transact_scoped(TransactOptions::default(), || {
+            db.set_embeddings("titleEmb", "d", &v)?;
+            Err(fail())
+        });
+        assert!(inner.is_err());
+        // One bad entry undoes the whole call.
+        let wrong_dims = [vec![1.0f32]];
+        assert!(db.set_embeddings_batch(&[("titleEmb", "d", &v), ("titleEmb", "d", &wrong_dims)]).is_err());
+        Ok(())
+    })
+    .unwrap();
+    assert!(near_ids(&db, "titleEmb").is_empty());
+    assert_eq!(near_ids(&db, "bodyEmb"), ["d"]);
+    assert!(due_watches(&db).is_empty(), "the title index did not change");
+    assert!(db.check(None).unwrap().is_clean());
+}
+
+#[test]
+fn an_embedding_written_after_its_source_field_survives_the_unit() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_two_vector_indexes(dir.path());
+    db.execute_batch(&[create_doc("d")]).unwrap();
+    let v = [vec![1.0f32, 0.0]];
+    let retitle = |title: &str| {
+        db.execute_batch(&[WireOp::Patch {
+            target: EntityTarget::ExternalId("d".into()),
+            fields: vec![("title".into(), CanonicalValue::String(title.into()))],
+        }])
+    };
+    db.transact_scoped(TransactOptions::default(), || {
+        retitle("new")?;
+        db.set_embeddings("titleEmb", "d", &v)
+    })
+    .unwrap();
+    assert_eq!(near_ids(&db, "titleEmb"), ["d"]);
+    db.transact_scoped(TransactOptions::default(), || {
+        db.set_embeddings("titleEmb", "d", &v)?;
+        retitle("newer").map(|_| ())
+    })
+    .unwrap();
+    assert!(near_ids(&db, "titleEmb").is_empty(), "a later edit of the source field retires the embedding");
 }

@@ -545,6 +545,9 @@ pub struct TxnCtx<'a, S: KvStore, C: Clock> {
     saved_marks: Vec<SavepointMark>,
     /// True once any `beforeCommit` hook callback has actually been invoked in this attempt.
     hooks_invoked: bool,
+    /// Indexes written directly by [`TxnCtx::write_index_data`]. Row deltas don't cover them, so the
+    /// commit reports them separately and bumps `maint_seq`. A rolled-back savepoint truncates the list.
+    written_indexes: Vec<IndexId>,
 }
 
 /// Alias exposed to `beforeCommit` callbacks (same capabilities, inside a nested savepoint).
@@ -557,4 +560,7 @@ pub struct TxnCommitOutcome {
     pub receipt: CommitReceipt,
     pub durable: bool,
     pub summary: Option<CommitDeltaSummary>,
+    /// Indexes written outside row deltas, sorted and without duplicates. When it is not empty, the
+    /// commit bumped `maint_seq` once for all of them.
+    pub written_indexes: Vec<IndexId>,
 }

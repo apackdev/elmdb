@@ -184,6 +184,7 @@ impl BatchUndo {
 pub(super) struct SavepointMark {
     depth: u32,
     dirty: bool,
+    written_indexes: usize,
     // An active round is immutable. A savepoint keeps its identity, never a copy of its rows.
     active_round: Option<Arc<DeltaBatch>>,
     pending: BatchUndo,
@@ -227,6 +228,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
             pending_deltas: DeltaBatch::default(),
             saved_marks: Vec::new(),
             hooks_invoked: false,
+            written_indexes: Vec::new(),
         };
 
         let mut batch_slots: Vec<(EntityKey, String)> = Vec::new();
@@ -288,6 +290,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
             pending_deltas: DeltaBatch::default(),
             saved_marks: Vec::new(),
             hooks_invoked: false,
+            written_indexes: Vec::new(),
         })
     }
 }
@@ -321,6 +324,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
             pending_deltas: DeltaBatch::default(),
             saved_marks: Vec::new(),
             hooks_invoked: false,
+            written_indexes: Vec::new(),
         };
 
         let value = f(&mut ctx)?;
@@ -432,6 +436,25 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
         self.engine.dbs
     }
 
+    /// Writes data that belongs to indexes but not to a row, such as embeddings, as part of this unit.
+    ///
+    /// Earlier row changes reach the indexes first, so an edit of a source field retires the old
+    /// embeddings before `f` stores new ones. `f` returns the indexes it wrote. An error, a panic or an
+    /// enclosing rollback undoes the write.
+    pub fn write_index_data<F>(&mut self, f: F) -> Result<()>
+    where
+        F: FnOnce(&mut S::RwTxn, &CompiledSchema, &SystemDbs) -> Result<Vec<IndexId>>,
+    {
+        self.ensure_write_ready()?;
+        self.savepoint(|ctx| {
+            ctx.flush_projections()?;
+            let written = f(&mut ctx.txn, &ctx.schema, &ctx.engine.dbs)?;
+            ctx.dirty |= !written.is_empty();
+            ctx.written_indexes.extend(written);
+            Ok(())
+        })
+    }
+
     /// Atomically increments named counter `name` inside this transaction (rolls back on savepoint/txn abort).
     pub fn next_counter(&mut self, name: &str) -> Result<u64> {
         self.next_counter_bounded(name, u64::MAX)
@@ -507,6 +530,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
         self.saved_marks.push(SavepointMark {
             depth,
             dirty: self.dirty,
+            written_indexes: self.written_indexes.len(),
             active_round: self.active_hook_deltas.clone(),
             ..Default::default()
         });
@@ -579,6 +603,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
             mark.total.restore(&mut self.total_deltas);
             self.active_hook_deltas = mark.active_round;
             self.dirty = mark.dirty;
+            self.written_indexes.truncate(mark.written_indexes);
         }
     }
 
@@ -664,8 +689,14 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
         self.ensure_write_ready()?;
         let commit_seq = self.commit_seq();
         self.txn.put(self.engine.dbs.meta, META_COMMIT_SEQ_KEY, &commit_seq.to_le_bytes())?;
+        let mut written_indexes = std::mem::take(&mut self.written_indexes);
+        written_indexes.sort_unstable();
+        written_indexes.dedup();
+        if !written_indexes.is_empty() {
+            bump_maint_seq(&mut self.txn, &self.engine.dbs)?;
+        }
         let (receipt, durable, summary) = self.commit_with_summary_and_sync(want_summary, force_sync)?;
-        Ok(Some(TxnCommitOutcome { commit_seq, receipt, durable, summary }))
+        Ok(Some(TxnCommitOutcome { commit_seq, receipt, durable, summary, written_indexes }))
     }
 
     /// Executes a batch of wire ops inside an atomic nested savepoint (without eagerly flushing

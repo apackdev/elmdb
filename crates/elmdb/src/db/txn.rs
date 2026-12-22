@@ -376,6 +376,9 @@ impl Database {
         let out_meta = match committed {
             Some(outcome) => {
                 if let Some(ref s) = outcome.summary {
+                    // Report index writes at the previous sequence first. The hub then knows the unit's
+                    // `maint_seq` and doesn't take the commit for an unseen maintenance write.
+                    self.notify_index_writes(s.prev_seq, s.schema_epoch, s.maint_seq, &outcome.written_indexes);
                     self.hub.notify_commit(&committed_schema, s, self.watch_clock_ms());
                 }
                 Some((outcome.commit_seq, outcome.receipt, outcome.durable))
@@ -627,45 +630,51 @@ impl Database {
         eng.unregister_before_commit(id)
     }
 
-    /// Sets primary vector embeddings for `ext_id` on `index_name` (O(1) commit into `embeddings` + `vec_pending`),
-    /// resolving `ext_id` and its type-scoped vector index atomically inside ONE write txn (zero TOCTOU / ambiguity)
-    /// and notifying live vector watches immediately using the exact atomic `MaintReceipt`.
+    /// Stores the embeddings of `ext_id` for vector index `index_name`, replacing any it already had.
+    /// See [`Self::set_embeddings_batch`].
     pub fn set_embeddings(&self, index_name: &str, ext_id: &str, vectors: &[Vec<f32>]) -> Result<()> {
-        let eng = self.enter_op()?;
-        self.require_writable()?;
-        self.forbid_inside_txn("setEmbeddings")?;
-        let (idx_id, _hint, mr) = elmdb_vec::set_entity_embeddings_by_ext_id(&eng, index_name, ext_id, vectors)?;
-        self.hub.notify_subdb_write_with_maint(
-            mr.seq,
-            mr.schema_epoch,
-            mr.maint_seq,
-            idx_id,
-            &[0x01],
-            self.watch_clock_ms(),
-        );
-        Ok(())
+        self.set_embeddings_batch(&[(index_name, ext_id, vectors)])
     }
 
-    /// Atomically sets primary vector embeddings for a batch of `(index_name, ext_id, vectors)`
-    /// tuples inside a single maintenance write transaction and notifies live vector watches once
-    /// per touched index.
+    /// Stores embeddings for a batch of `(index_name, ext_id, vectors)`, all or none.
+    ///
+    /// Inside `transact()` or a `beforeCommit` hook the batch joins that unit: it commits or rolls back
+    /// with it, and later queries in the unit see it. Otherwise it commits on its own. Changing a source
+    /// field afterwards retires the embeddings, so write the field first.
+    ///
+    /// Embeddings are derived from fields the change feed already reports. They therefore add no
+    /// `changedSince` entry and run no `beforeCommit` hook, which also keeps a consumer that computes
+    /// embeddings from the feed from triggering itself. Live queries over the index do rerun.
     pub fn set_embeddings_batch(&self, entries: &[(&str, &str, &[Vec<f32>])]) -> Result<()> {
         let eng = self.enter_op()?;
+        self.forbid_inside_read_scope("setEmbeddings")?;
         self.require_writable()?;
-        self.forbid_inside_txn("setEmbeddings")?;
+        self.forbid_cross_db_write("setEmbeddings")?;
         if entries.is_empty() {
             return Ok(());
         }
+        if self.has_active_txn() {
+            return self.with_active_ctx_mut(|ctx| {
+                ctx.write_index_data(|txn, schema, dbs| {
+                    elmdb_vec::set_entity_embeddings_batch_by_ext_id_in_txn(txn, schema, dbs, entries)
+                })
+            });
+        }
         let (touched, mr) = elmdb_vec::set_entity_embeddings_batch_by_ext_id(&eng, entries)?;
+        self.notify_index_writes(mr.seq, mr.schema_epoch, mr.maint_seq, &touched);
+        Ok(())
+    }
+
+    /// Tells live queries over `index_ids` that one write changed index data that no row delta covers.
+    fn notify_index_writes(&self, seq: u64, schema_epoch: u64, maint_seq: u64, index_ids: &[elmdb_engine::IndexId]) {
         self.hub.notify_subdb_writes_with_maint(
-            mr.seq,
-            mr.schema_epoch,
-            mr.maint_seq,
-            &touched,
+            seq,
+            schema_epoch,
+            maint_seq,
+            index_ids,
             &[0x01],
             self.watch_clock_ms(),
         );
-        Ok(())
     }
 }
 

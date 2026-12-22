@@ -472,6 +472,8 @@ impl Database {
             hnsw_tombstone_ratio,
             rank_residual_l1,
             freelist_pages: store.free_pages()?,
+            // After the free pages, which the storage thread answers once it is done with what follows a commit.
+            background_failures: store.background_failures().into(),
         })
     }
 

@@ -179,7 +179,7 @@ export interface EarsAdmin {
   rebuild(indexName?: string): void;
   /** As `rebuild()`, on Node's worker pool. */
   rebuildAsync(indexName?: string): Promise<void>;
-  /** Counts and sizes of the database. */
+  /** Counts and sizes of the database, and in `backgroundFailures` what its background work keeps failing with. */
   stats(): DatabaseStats;
   /** The state of every index. */
   indexStatus(): IndexStatus[];

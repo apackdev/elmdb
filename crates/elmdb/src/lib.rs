@@ -46,7 +46,7 @@ pub use elmdb_wire::{
     encode_batch,
 };
 pub use protocol::{
-    BatchResult, CheckReport, DatabaseStats, DumpReport, Hit, IndexStatus, OpenReport, QueryAnswer, QueryAnswerBody,
-    QueryFilter, QueryScore, QuerySource, QuerySpec, QueryStep, QueryTerminal, RelationRow, Row, SCHEMA_LANGUAGE,
-    Schema, SchemaChange, WatchTick,
+    BackgroundFailures, BatchResult, CheckReport, DatabaseStats, DumpReport, Hit, IndexStatus, OpenReport, QueryAnswer,
+    QueryAnswerBody, QueryFilter, QueryScore, QuerySource, QuerySpec, QueryStep, QueryTerminal, RelationRow, Row,
+    SCHEMA_LANGUAGE, Schema, SchemaChange, WatchTick,
 };

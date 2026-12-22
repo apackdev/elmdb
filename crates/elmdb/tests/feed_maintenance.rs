@@ -230,3 +230,39 @@ fn abandoned_cursor_keeps_the_exact_floor_and_its_continuations() {
     assert_eq!(db.changed_since(&["Doc"], &resume, 1).unwrap().ids, ["batch-1-01"]);
     db.close().unwrap();
 }
+
+#[test]
+fn stats_tell_what_keeps_the_feed_from_being_pruned() {
+    let dir = tempfile::tempdir().unwrap();
+    create(dir.path());
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    assert_eq!(db.stats().unwrap().background_failures, Default::default());
+    // A feed at its cap, of rows that are none of elmdb's.
+    let raw = HardwoodStore::open_existing(db.dir()).unwrap();
+    raw.write(|tx| {
+        let mut load = tx.load();
+        for n in 0_u32..65_536 {
+            load.put(&[&[0], &n.to_be_bytes()[..]].concat(), b"")?;
+        }
+        let loaded = load.seal()?;
+        tx.plant(TREE_FEED, &loaded)?;
+        Ok::<_, HardwoodError>(())
+    })
+    .unwrap();
+
+    // The storage thread prunes once in 256 commits, and those succeed whatever becomes of it.
+    for i in 0..256 {
+        insert(&db, i);
+    }
+    let failures = db.stats().unwrap().background_failures;
+    assert!(failures.feed_prune.as_ref().is_some_and(|why| why.contains("feed key too short")), "{failures:?}");
+    assert_eq!((failures.checkpoint, failures.wake), (None, None));
+
+    let foreign = (std::ops::Bound::Unbounded, std::ops::Bound::Excluded(vec![1]));
+    raw.write(|tx| Ok::<_, HardwoodError>(tx.delete_range(TREE_FEED, &foreign)?)).unwrap();
+    raw.close();
+    for i in 256..512 {
+        insert(&db, i);
+    }
+    assert_eq!(db.stats().unwrap().background_failures, Default::default());
+}

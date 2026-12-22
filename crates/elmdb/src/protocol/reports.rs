@@ -150,6 +150,33 @@ impl CheckReport {
     }
 }
 
+/// What this handle's background work last failed with, and has not succeeded at since. The work goes on trying and no
+/// commit is lost by it, so no other call reports it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(TS))]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundFailures {
+    /// Taking a checkpoint. Until one succeeds the journal keeps growing.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub checkpoint: Option<String>,
+    /// Pruning the change feed. Until it succeeds the feed keeps rows that nobody can ask for.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub feed_prune: Option<String>,
+    /// Watching for other processes' commits. Until it succeeds live queries do not hear of them.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub wake: Option<String>,
+}
+
+impl From<elmdb_hardwood::BackgroundFailures> for BackgroundFailures {
+    fn from(failures: elmdb_hardwood::BackgroundFailures) -> Self {
+        let elmdb_hardwood::BackgroundFailures { checkpoint, feed_prune, wake } = failures;
+        Self { checkpoint, feed_prune, wake }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(TS))]
 #[cfg_attr(feature = "codegen", ts(export))]
@@ -172,6 +199,8 @@ pub struct DatabaseStats {
     pub rank_residual_l1: f64,
     // Pages ready for reuse at the latest commit. Unavailable for read-only handles.
     pub freelist_pages: Option<u64>,
+    #[cfg_attr(feature = "codegen", ts(inline))]
+    pub background_failures: BackgroundFailures,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

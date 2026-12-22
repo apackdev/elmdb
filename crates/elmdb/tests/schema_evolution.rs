@@ -530,3 +530,42 @@ fn tasks_beside_other_code() -> Schema {
         "Task": { "shortCode": "NEW", "fields": { "size": { "type": "integer", "optional": true } } }
     } }))
 }
+
+#[test]
+fn installing_the_current_schema_again_writes_nothing() {
+    let dir = tempdir().unwrap();
+    let db = open(dir.path());
+    let full = schema(json!({
+        "types": {
+            "Person": { "fields": { "name": { "type": "string" } } },
+            "Post": {
+                "shortCode": "PST", "additionalFields": true, "changeOrder": true,
+                "fields": {
+                    "title": { "type": "string" },
+                    "state": { "type": "enum", "values": ["open", "done"], "optional": true },
+                    "author": { "type": "ref", "to": ["Person"], "onDelete": "setNull", "optional": true, "nullable": true },
+                    "tags": { "type": "list", "of": { "type": "string" }, "optional": true }
+                },
+                "indexes": {
+                    "by_state": { "kind": "value", "fields": ["state"] },
+                    "by_title": { "kind": "order", "field": "title", "locale": "en" },
+                    "words": { "kind": "text", "fields": [["title", 2]] },
+                    "meaning": { "kind": "vector", "fields": ["title"], "dims": 4 },
+                    "weight": { "kind": "rank", "relations": ["cites"] }
+                }
+            }
+        },
+        "relations": { "cites": { "cardinality": "manyToMany", "endpoints": [{ "source": "Post", "target": "Post" }] } }
+    }));
+    db.set_schema(&full).unwrap();
+    let before = (db.schema().unwrap().epoch, db.stats().unwrap().commit_seq);
+
+    let change = db.set_schema(&full).unwrap();
+    assert!(change.added_indexes.is_empty() && change.removed_index_ids.is_empty(), "{change:?}");
+    assert_eq!((db.schema().unwrap().epoch, db.stats().unwrap().commit_seq), before);
+
+    let mut other = full.clone();
+    other.types.get_mut("Post").unwrap().change_order = false;
+    db.set_schema(&other).unwrap();
+    assert!(db.schema().unwrap().epoch > before.0, "another schema is still installed");
+}

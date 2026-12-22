@@ -13,8 +13,10 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
     ///
     /// [`CompiledSchema::compile`] says when a field may change its type. An archived type without
     /// entities holds nothing, so its fields and its short code are free again.
+    ///
+    /// Installing the schema that is already active writes nothing and keeps the epoch.
     pub fn set_schema(&self, raw: &RawSchema) -> Result<(Arc<CompiledSchema>, SchemaDiff)> {
-        self.apply_schema_evolution(false, |_| Ok(raw.clone()))
+        self.apply_schema_evolution(|_| Ok(raw.clone()))
     }
 
     /// Monotonically merges `partial` into the active schema in one atomic write transaction,
@@ -26,7 +28,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
     /// are never made stricter here: values of an enum and targets of a ref are added to the old ones,
     /// and an optional or nullable field stays so.
     pub fn declare_schema(&self, partial: &RawSchema) -> Result<(Arc<CompiledSchema>, SchemaDiff)> {
-        self.apply_schema_evolution(true, |cur| crate::catalog::merge_additive_schema(cur, partial))
+        self.apply_schema_evolution(|cur| crate::catalog::merge_additive_schema(cur, partial))
     }
 
     // A type that returns can be renamed before the next write. Bind the ID
@@ -39,7 +41,6 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
 
     pub(super) fn apply_schema_evolution(
         &self,
-        allow_noop: bool,
         build_raw: impl Fn(&CompiledSchema) -> Result<RawSchema>,
     ) -> Result<(Arc<CompiledSchema>, SchemaDiff)> {
         let (mut txn, _) = self.begin_write_with_fresh_schema()?;
@@ -47,7 +48,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         let mut cur_schema = stored.clone();
         release_empty_archived_types(&*txn, &self.dbs, &mut cur_schema)?;
         let raw = build_raw(&cur_schema)?;
-        if allow_noop && raw == stored.to_raw_schema() {
+        if raw == stored.to_raw_schema() {
             drop(txn);
             self.resolve_hook_filters(&stored);
             return Ok((Arc::new(stored), SchemaDiff::default()));

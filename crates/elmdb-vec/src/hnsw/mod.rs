@@ -77,7 +77,7 @@ pub const DEFAULT_DRAIN_BATCH: usize = 48;
 pub const PENDING_BACKPRESSURE_THRESHOLD: u64 = 1024;
 /// Tight filter candidate cardinality threshold below which exact F32 scan beats HNSW.
 pub const EXACT_SCAN_THRESHOLD: usize = 2048;
-/// Lazy ping-pong compaction trigger: > 1,024 total nodes and >= 25% tombstones.
+/// An index is compacted once it has more nodes than this and at least a quarter of them are dead.
 pub const COMPACT_MIN_NODES: u64 = 1024;
 
 /// Returned by embedding writes so callers can apply adaptive backpressure when `pending_count > 1024`.

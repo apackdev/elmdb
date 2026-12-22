@@ -563,13 +563,16 @@ impl<S: KvStore> ProjectionRegistry<S> {
         Ok(chunks)
     }
 
-    /// Rebuilds one index (or all indexes when `target == None`) from scratch into a fresh staging
-    /// `SubDbSlot` via atomic ping-pong `swap_index_slot` (leaving the live slot intact on failure!).
+    /// Rebuilds one index, or all of them without `target`, from scratch into a new tree that then replaces the old
+    /// one. After a failure the old tree is still in use.
+    ///
+    /// Value, order and trigram indexes are built in several commits. A text, rank or vector index is built in one,
+    /// which holds the write lock for as long as the build takes.
     pub fn rebuild<C: Clock>(&self, engine: &Engine<S, C>, target: Option<IndexId>) -> Result<usize> {
         Ok(self.rebuild_with_receipt(engine, target)?.0)
     }
 
-    /// Like `rebuild`, also returning the atomic `MaintReceipt` captured inside the final slot-swap txn.
+    /// Like `rebuild`, also returning the atomic `MaintReceipt` of the commit that swapped the last tree.
     pub fn rebuild_with_receipt<C: Clock>(
         &self,
         engine: &Engine<S, C>,

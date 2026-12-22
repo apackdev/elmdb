@@ -1,6 +1,6 @@
 //! Rarest-First Trigram projection (1 sub-DB per index, 1-byte table tags).
 //!
-//! Layout inside the index's pooled `SubDbSlot`:
+//! Layout inside the index's tree:
 //! - `0x01 || trigram_utf8 || 0x00 || block(u64 BE)` -> serialized `RoaringBitmap` of `u16` offsets
 //!   where `block = entity_key.0 >> 16` and `offset = (entity_key.0 & 0xFFFF) as u32`
 //! - `0x02 || trigram_utf8` -> `u32 LE` exact document frequency (`trig_df`, O(1) rarest-first planning!)

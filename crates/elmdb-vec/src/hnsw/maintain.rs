@@ -1032,14 +1032,13 @@ fn compact_step_in_txn<W: KvMut>(
     Ok(Some(CompactStep { switched_graph, needs_compaction: meta.should_compact() }))
 }
 
-/// Ping-pong compacts a vector index into a fresh staging `SubDbSlot` drawn from `SubDbPool`,
-/// rebuilding only live vectors (dropping all tombstoned `dead_nodes` and reclaiming `NodeId`s!),
-/// atomically swapping the active slot in `meta`, and truncating the retired slot in O(1)!
+/// Compacts a vector index in one commit: builds a new tree from the live vectors and swaps it in. The write lock
+/// is held for as long as that takes. Background maintenance uses [`compact_step`], which does not have this cost.
 pub fn compact_now<S: KvStore, C: Clock>(engine: &Engine<S, C>, index_id: IndexId) -> Result<VectorStats> {
     Ok(compact_now_with_receipt(engine, index_id)?.0)
 }
 
-/// Like `compact_now`, also returning the atomic `MaintReceipt` captured inside the slot-swap txn.
+/// Like `compact_now`, also returning the `MaintReceipt` of its commit.
 pub fn compact_now_with_receipt<S: KvStore, C: Clock>(
     engine: &Engine<S, C>,
     index_id: IndexId,

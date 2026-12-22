@@ -1,12 +1,13 @@
 #![forbid(unsafe_code)]
 
-//! Clean-room elmdb v2 unified incremental projection engine:
-//! - Single `ProjectionRegistry` implementing `elmdb_engine::ProjectionSink`
-//! - 1 pooled LMDB sub-DB per index (`SubDbSlot`) with 1-byte table tags (zero `MDB_DBS_FULL` leaks!)
-//! - Watermark-bounded chunked builds (`key <= built_up_to || key > high_water`, zero double-work)
-//! - Exact `check()` differential verifier (`derived == rebuild(primary)`)
-//! - Core projections: Value + Unique, ICU Collation Order, BM25F Full-Text with Block-Max WAND,
-//!   and Rarest-First Trigram (`RoaringBitmap` + `trig_df`).
+//! Derived indexes, kept up to date in the transaction that changes their rows.
+//!
+//! - [`ProjectionRegistry`] implements `elmdb_engine::ProjectionSink` and is the only caller of the index code. There
+//!   is no trait that all indexes share: value, order, text, trigram and rank are modules with functions of their
+//!   own. Only an index from another crate, such as `elmdb-vec`, implements a trait, [`ExternalProjection`].
+//! - Every index has a named tree of its own, in which the first byte of a key tells the kinds of entries apart.
+//! - An index added to existing rows is built in chunks (`key <= built_up_to || key > high_water`).
+//! - `check()` proves that an index equals one that is computed from the rows.
 
 pub mod order;
 pub mod rank;

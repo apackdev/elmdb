@@ -1,12 +1,15 @@
 #![forbid(unsafe_code)]
 
-//! Clean-room elmdb v2 LMDB-backed HNSW vector engine (`#![forbid(unsafe_code)]`):
-//! - Per-vector SQ8 default (1536-dim `< 2 KiB`, zero LMDB overflow pages), F16/F32 opt-in
-//! - Exact F32 rerank of top `max(4k, 64)` from primary `embeddings`
-//! - Persisted `vec_pending` queue drained in bounded 32–64 batches (zero commit-time HNSW stall!)
-//! - Pre-rerank `(entity, vec_gen)` / tombstone filtering (zero stale hits!)
-//! - Exact F32 scan fallback when predicate filter `|allowed| <= 2048`
-//! - Lazy 25% ping-pong compaction into pooled `SubDbSlot` via `Engine::swap_index_slot` (zero DBI leaks!)
+//! Vector index: an HNSW graph in a tree of its own, over quantized vectors.
+//!
+//! - SQ8 by default, SQ4, F16 or F32 on request. The exact F32 vectors stay in the primary `embeddings` tree.
+//! - A write only queues its vector. [`drain_pending_batch`] adds queued ones to the graph, a bounded number per
+//!   commit. Searches score the rest of the queue exactly, so they find every committed vector.
+//! - A search takes the best `max(4 * top_k, 64)` of the graph, or `max(8 * top_k, 96)` with SQ4, and ranks them
+//!   by their exact vectors. If that is more than 512, so with `top_k` above 128, or 64 with SQ4, it compares the
+//!   query with every vector instead. It does the same for a filter that leaves up to 2,048 rows.
+//! - Once a quarter of more than 1,024 nodes is dead, [`compact_step`] replaces the graph, a bounded number of
+//!   vectors per commit.
 
 pub mod hnsw;
 pub mod quant;

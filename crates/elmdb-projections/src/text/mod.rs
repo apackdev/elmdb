@@ -1,6 +1,6 @@
 //! Full-Text BM25F projection with Block-Max WAND (BMW) inside a single sub-DB.
 //!
-//! Table tags inside the index's pooled `SubDbSlot`:
+//! Table tags inside the index's tree:
 //! - `0x00` -> `TextStats { doc_count: u64, total_weighted_len: u64, field_len_totals: Vec<u64> }`
 //! - `0x01 || term_utf8` -> `TermDictEntry { doc_freq: u32, max_weighted_tf: u32 }`
 //! - `0x02 || term_utf8 || 0x00 || bucket(u64 BE)` -> BP128 fixed-128-doc bitpacked frame (`BlockMaxHeader(9B)` + bitpacked deltas and weighted TFs)
@@ -52,7 +52,7 @@ const MAX_DOC_BYTES: usize = 32 * 1024 * 1024;
 
 /// Position gap inserted between elements of a list-of-string field so phrases never span elements.
 pub const ELEMENT_GAP: u32 = 64;
-/// Maximum UTF-8 byte length of an indexed term.
+/// Maximum UTF-8 byte length of an indexed term. A longer word is not indexed, so no search finds it.
 pub const MAX_TERM_BYTES: usize = 128;
 /// Entities per posting block (`EntityKey >> 7`, 128-entity aligned buckets).
 pub const BLOCK_SHIFT: u32 = 7;

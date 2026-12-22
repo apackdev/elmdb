@@ -46,7 +46,7 @@ impl Rescale {
 
 /// Applies coalesced entity & edge deltas to a Push PageRank index while preserving the exact ZLG invariant.
 /// Scores change in drains, so a new node scores zero until the next one. Only the score of a node whose out
-/// edges change may move here too (see [`Rescale`]). This makes the cost of a changed edge independent of how
+/// edges change may move here too (see `Rescale`). This makes the cost of a changed edge independent of how
 /// many others its source has, on average over many changes.
 pub fn apply_deltas<W: KvMut>(
     txn: &mut W,

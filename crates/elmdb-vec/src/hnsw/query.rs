@@ -656,6 +656,7 @@ pub(super) fn search_layer_beam_filtered_with_caps<R: KvRead>(
 /// Options controlling `search_near`.
 #[derive(Debug, Clone, Copy)]
 pub struct SearchNearOpts<'a> {
+    /// Hits wanted. Above 128, or 64 with SQ4, the search compares the query with every vector of the index.
     pub top_k: usize,
     pub candidates: Option<&'a FxHashSet<EntityKey>>,
     pub best_chunk_per_entity: bool,

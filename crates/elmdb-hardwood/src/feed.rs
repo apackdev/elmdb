@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::ops::Bound;
 
 use elmdb_storage::locks::sync::Mutex;
-use hardwood::{Db, Seq, Snap, Tx};
+use hardwood::{Db, Seq, Snap};
 
 use crate::cursors::cursor_env_range;
 use crate::error::HardwoodError;
@@ -22,6 +22,7 @@ use crate::layout::{
     META_FEED_DELETED_THROUGH, TREE_FEED, TREE_META, seq_from_be_bytes, seq_to_be_bytes, seq_to_u64, u64_to_seq,
 };
 use crate::store::HardwoodStore;
+use crate::tx::Tx;
 
 const FLAG_DESTROYED: u8 = 0x01;
 const FLAG_CHANGED: u8 = 0x02;
@@ -162,7 +163,7 @@ pub(crate) fn parse_continuation_key(key: &str) -> Result<(u16, &str), HardwoodE
 /// last-write-wins (so update-then-destroy records `destroyed = true`, destroy-then-recreate of the
 /// same type records `destroyed = false`, and cross-type destroy+create keeps both entries).
 pub fn write_feed_entries_tx(
-    tx: &mut Tx<'_>,
+    tx: &mut Tx<'_, '_>,
     commit_seq: Seq,
     entries: &[FeedDeltaEntry],
 ) -> Result<usize, HardwoodError> {
@@ -206,7 +207,7 @@ pub fn has_feed_entries_after_snap(snap: &mut Snap<'_>, after: Seq) -> Result<bo
 }
 
 /// Reads `meta["feed_deleted_through"]` from a `Tx` (`Seq::NONE` when absent).
-pub fn read_feed_deleted_through_tx(tx: &mut Tx<'_>) -> Result<Seq, HardwoodError> {
+pub fn read_feed_deleted_through_tx(tx: &mut Tx<'_, '_>) -> Result<Seq, HardwoodError> {
     match tx.get(TREE_META, META_FEED_DELETED_THROUGH)? {
         Some(bytes) => decode_seq_meta(&bytes, "feed_deleted_through"),
         None => Ok(Seq::NONE),
@@ -297,7 +298,7 @@ pub fn changed_since_snap(
 /// Never calls `Db::changes()` (avoids `RefCell<Hold>` double-borrow inside `Db::write`), relying
 /// on `meta["feed_deleted_through"]`, the store's monotonic cached `known_trimmed_through` and `Tx::holds`.
 pub fn changed_since_tx(
-    tx: &mut Tx<'_>,
+    tx: &mut Tx<'_, '_>,
     type_ids: &[u16],
     position: &ChangedPosition,
     upper_seq: Seq,
@@ -425,7 +426,7 @@ fn scan_feed_bounded(
 /// deleted (no-op if no entries exist below `cursor_floor`).
 ///
 /// Preserves any in-commit continuation entries at `cursor_floor` itself.
-pub fn prune_feed_below_tx(tx: &mut Tx<'_>, cursor_floor: Seq) -> Result<Option<Seq>, HardwoodError> {
+pub fn prune_feed_below_tx(tx: &mut Tx<'_, '_>, cursor_floor: Seq) -> Result<Option<Seq>, HardwoodError> {
     if cursor_floor == Seq::NONE {
         return Ok(None);
     }

@@ -364,7 +364,8 @@ impl Database {
     ///   replacement or foreign-thread capture), fails strictly safe with `Ok(true)`.
     /// - Hardwood skips journal traversal at the published head. Otherwise the journal or a fresh
     ///   snapshot establishes the last commit checked. A replacement watch keeps its own watermark.
-    /// - The journal is read at most twice for one head, however many watches are checked at it.
+    /// - What this process commits is known without the journal. After a commit from elsewhere the journal is read at
+    ///   most twice for one head, however many watches are checked at it.
     pub fn tracked_watch_changed(&self, watch_id: u64) -> Result<bool> {
         let _eng = self.enter_op()?;
         self.forbid_inside_txn("trackedWatchChanged")?;

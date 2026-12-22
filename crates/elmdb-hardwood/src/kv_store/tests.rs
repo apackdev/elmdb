@@ -2022,7 +2022,13 @@ fn a_tracked_cursor_can_be_checked_after_the_journal_is_trimmed() {
         pass: crate::CursorPassTarget::None,
         version: 1,
     };
-    raw.write(|tx| crate::cursors::advance_cursor_tx(tx, "observed", None, &spec)).unwrap();
+    let advance = |name, from: Option<&StoredCursorValue>| {
+        raw.write(|tx| {
+            crate::cursors::advance_cursor_tx(&mut Tx::new(tx, &mut ChangeLog::default()), name, from, &spec)
+        })
+        .unwrap();
+    };
+    advance("observed", None);
     let read = |ro: &HardwoodDirectReadTxn<'_>| ro.read_cursor("observed").map_err(StorageError::from);
     let (value, since, ranges) = store.with_read_tracked(read).unwrap();
     let pin = value.unwrap();
@@ -2030,7 +2036,7 @@ fn a_tracked_cursor_can_be_checked_after_the_journal_is_trimmed() {
     assert_eq!(store.ranges_changed_since(&ranges, since).unwrap(), (false, since));
 
     // A different pin changes both the native cursor tree and the envelope tree.
-    raw.write(|tx| crate::cursors::advance_cursor_tx(tx, "other", None, &spec)).unwrap();
+    advance("other", None);
     assert_eq!(store.ranges_changed_since(&ranges, since).unwrap(), (false, raw.committed()));
     // Capture again after the other pin moved. Only unrelated data changes from here to the trim.
     let (_, since, ranges) = store.with_read_tracked(read).unwrap();
@@ -2041,7 +2047,7 @@ fn a_tracked_cursor_can_be_checked_after_the_journal_is_trimmed() {
     assert!(store.changes(since).unwrap().is_none(), "the journal no longer covers the read");
     assert_eq!(store.with_read(read).unwrap().as_ref(), Some(&pin));
     assert_eq!(store.ranges_changed_since(&ranges, since).unwrap(), (false, raw.committed()));
-    raw.write(|tx| crate::cursors::advance_cursor_tx(tx, "observed", Some(&pin), &spec)).unwrap();
+    advance("observed", Some(&pin));
     assert!(store.ranges_changed_since(&ranges, since).unwrap().0);
 }
 

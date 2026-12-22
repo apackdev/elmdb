@@ -102,7 +102,7 @@ pub(super) fn run_ro_loop(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_write_loop(
-    tx: &mut Tx<'_>,
+    tx: &mut Tx<'_, '_>,
     registry: &RwLock<SubDbRegistry>,
     overlay: &mut WriteSubDbOverlay,
     reads_from: u64,

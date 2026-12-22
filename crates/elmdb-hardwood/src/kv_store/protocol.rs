@@ -136,7 +136,7 @@ impl Drop for StreamCloseGuard<'_> {
 }
 
 pub(super) fn bulk_load_sorted_tx(
-    tx: &mut Tx<'_>,
+    tx: &mut Tx<'_, '_>,
     registry: &RwLock<SubDbRegistry>,
     overlay: &WriteSubDbOverlay,
     db: SubDbHandle,
@@ -192,7 +192,7 @@ pub(super) struct DeferredWrite {
     pub(super) val: Option<Vec<u8>>,
 }
 
-pub(super) fn apply_deferred(tx: &mut Tx<'_>, writes: &[DeferredWrite]) -> Result<(), HardwoodError> {
+pub(super) fn apply_deferred(tx: &mut Tx<'_, '_>, writes: &[DeferredWrite]) -> Result<(), HardwoodError> {
     for DeferredWrite { tree, key, val } in writes {
         match val {
             Some(val) => tx.put(tree, key, val)?,

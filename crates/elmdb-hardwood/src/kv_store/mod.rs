@@ -19,7 +19,7 @@ use elmdb_storage::{
     CommitReceipt, DbFlags, JournalCommitChanges, KvBytes, KvEntry, KvMut, KvRead, KvStore, KvWrite, LockScopeId,
     StorageError, SubDbHandle,
 };
-use hardwood::{Durability, Ranges, Row, Seq, Snap, Tx, Unit};
+use hardwood::{Durability, Ranges, Row, Seq, Snap, Unit};
 
 use crate::cursors::{
     CursorAdvanceSpec, DumpCursorEntry, StoredCursorValue, advance_cursor_in_unit, list_cursors_for_dump_snap,
@@ -38,6 +38,7 @@ use crate::kv::{
 use crate::layout::{seq_to_js_safe, seq_to_u64};
 use crate::replace::{BackupReceipt, ReplaceReceipt};
 use crate::store::{HardwoodOpenReport, HardwoodStore, OpenMode, check_tx_seq_in_js_safe_range, tx_commit_seq};
+use crate::tx::{ChangeLog, CommitChange, Tx};
 use crate::wake::{BackgroundFailures, ExternalChangeListener, ExternalPollOutcome, LocalCommitGuard, WakeShared};
 
 mod actor;
@@ -770,6 +771,11 @@ impl HardwoodKvStore {
         self.actor.cmd_queue.call(|reply| ActorCmd::ChangeWindow { after, reply }).map_err(|_| HardwoodError::Closed)?
     }
 
+    #[cfg(test)]
+    pub(crate) fn last_reading(&self) -> &crate::journal::LastReading {
+        &self.actor.wake_shared.journal
+    }
+
     fn begin_read_with_kept(&self, kept: bool) -> Result<HardwoodActorReadTxn, StorageError> {
         if Self::holds_actor_write() {
             return Err(StorageError::InvalidArgument(
@@ -1227,7 +1233,9 @@ impl KvStore for HardwoodKvStore {
         const POINT_KEY_CAP: usize = 256;
         let commits = window.kept(after);
         let mut out = Vec::with_capacity(commits.len() + 1);
-        for (seq, ranges) in window.folded(after).into_iter().chain(commits) {
+        let folded = window.folded(after).map(|(seq, ranges)| (seq, ranges, false));
+        let commits = commits.map(|CommitChange { seq, ranges, maintains }| (seq, ranges, *maintains));
+        for (seq, ranges, maintains) in folded.into_iter().chain(commits) {
             let mut has_broad_change = false;
             let mut point_keys = Vec::new();
             for (tree, tree_ranges) in ranges.of_trees() {
@@ -1274,15 +1282,10 @@ impl KvStore for HardwoodKvStore {
             }
             // Skip pure internal hardwood bookkeeping commits (`\0epochs` only) and non-data
             // counter writes that touched none of `meta`/`entities`/`adj`/`embeddings`.
-            if !has_broad_change && point_keys.is_empty() && !ranges.maintains() {
+            if !has_broad_change && point_keys.is_empty() && !maintains {
                 continue;
             }
-            out.push(JournalCommitChanges {
-                txnid: seq_to_u64(*seq),
-                maintains: ranges.maintains(),
-                has_broad_change,
-                point_keys,
-            });
+            out.push(JournalCommitChanges { txnid: seq_to_u64(*seq), maintains, has_broad_change, point_keys });
         }
         Ok(Some(out))
     }

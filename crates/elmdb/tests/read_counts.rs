@@ -16,8 +16,8 @@
 use std::sync::Mutex;
 
 use elmdb::{
-    CanonicalValue, Database, DrainDueWatch, ExecBudgets, OpenOptions, QueryAnswerBody, QuerySpec, Schema,
-    TransactOptions, WatchPolicy, WireOp,
+    CanonicalValue, Database, DrainDueWatch, EntityTarget, ExecBudgets, OpenOptions, QueryAnswerBody, QuerySpec,
+    Schema, TransactOptions, WatchPolicy, WireOp,
 };
 use elmdb_hardwood::op_counts::{OpCounts, measure};
 use serde_json::json;
@@ -589,9 +589,9 @@ fn v3_read_and_watch_operation_counts_hold_invariants() {
 }
 
 #[test]
-fn any_number_of_closure_watches_read_the_journal_once_for_each_commit() {
+fn any_number_of_closure_watches_read_the_journal_once_for_commits_from_elsewhere() {
     let _serial = COUNT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let (_dir, db) = seed_fixture();
+    let (dir, db) = seed_fixture();
     let items = spec(json!({
         "source": { "kind": "type", "typeName": "Item" },
         "steps": [],
@@ -624,7 +624,43 @@ fn any_number_of_closure_watches_read_the_journal_once_for_each_commit() {
     );
     let (changed, counts) = measure(|| (0..9).map(|id| db.tracked_watch_changed(id).unwrap()).collect::<Vec<_>>());
     assert_eq!(changed, [true; 9]);
-    assert_eq!(counts.journal_reads, 1, "{counts:?}");
+    assert_eq!(counts.journal_reads, 0, "this process knows what it changed itself: {counts:?}");
+
+    for id in 0..9 {
+        watch(id);
+    }
+    let elsewhere = elmdb_hardwood::HardwoodStore::open_existing(dir.path()).unwrap();
+    elsewhere.write(|tx| tx.put(b"elsewhere", b"k", b"v").map_err(elmdb_hardwood::HardwoodError::from)).unwrap();
+    let (changed, counts) = measure(|| (0..9).map(|id| db.tracked_watch_changed(id).unwrap()).collect::<Vec<_>>());
+    assert_eq!(changed, [false; 9]);
+    assert_eq!(counts.journal_reads, 1, "only the journal tells of a commit from elsewhere: {counts:?}");
+    db.close().unwrap();
+}
+
+#[test]
+fn a_closure_watch_reads_no_journal_for_the_commits_of_its_own_process() {
+    let _serial = COUNT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_dir, db) = seed_fixture();
+    db.read_tracked_watch(1, |ro| ro.get_row("item-0007")).unwrap();
+    let patch = |id: &str, score| {
+        let fields = vec![("score".into(), CanonicalValue::Int(score))];
+        db.execute_batch(&[WireOp::Patch { target: EntityTarget::ExternalId(id.into()), fields }]).unwrap();
+    };
+    patch("item-0100", 1);
+    assert!(!db.tracked_watch_changed(1).unwrap());
+    let ((), counts) = measure(|| {
+        for n in 0..100 {
+            patch(&format!("item-{:04}", 200 + n), n);
+            assert!(!db.tracked_watch_changed(1).unwrap(), "commit {n}");
+        }
+    });
+    assert_eq!(counts.journal_reads, 0, "{counts:?}");
+    let (changed, counts) = measure(|| {
+        patch("item-0007", -1);
+        db.tracked_watch_changed(1).unwrap()
+    });
+    assert!(changed);
+    assert_eq!(counts.journal_reads, 0, "{counts:?}");
     db.close().unwrap();
 }
 

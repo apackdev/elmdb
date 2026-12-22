@@ -18,6 +18,7 @@ pub mod layout;
 pub mod op_counts;
 pub mod replace;
 pub mod store;
+mod tx;
 pub mod wake;
 
 pub use cursors::{
@@ -32,9 +33,7 @@ pub use feed::{
     decode_feed_value, encode_feed_key, encode_feed_value, has_feed_entries_after_snap, prune_feed_below_tx,
     read_feed_deleted_through_snap, read_feed_deleted_through_tx, write_feed_entries_tx,
 };
-pub use hardwood::{
-    Commit, Db, Durability, Error, Loaded, Loading, Ranges, Row, Sealed, Seq, Snap, Staged, Tx, TxLoading,
-};
+pub use hardwood::{Commit, Db, Durability, Error, Loaded, Loading, Ranges, Row, Sealed, Seq, Snap, Staged, TxLoading};
 pub use kv::{HardwoodCursor, HardwoodSnapTxn, HardwoodWriteTxn, SubDbRegistry};
 pub use kv_store::{HardwoodActorReadTxn, HardwoodActorWriteTxn, HardwoodDirectReadTxn, HardwoodKvStore};
 pub use layout::{
@@ -50,4 +49,5 @@ pub use replace::{
     BackupReceipt, NamedTreeRows, ReplaceReceipt, register_dynamic_trees_tx, unregister_dynamic_trees_tx,
 };
 pub use store::{HardwoodOpenReport, HardwoodStore, OpenMode, RestoredInfo, tx_commit_seq};
+pub use tx::Tx;
 pub use wake::{BackgroundFailures, ExternalChangeListener, ExternalPollOutcome};

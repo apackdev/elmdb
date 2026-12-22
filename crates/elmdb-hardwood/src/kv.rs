@@ -15,7 +15,7 @@ use elmdb_storage::locks::sync::{Arc, RwLock};
 use elmdb_storage::{
     DbFlags, KvBytes, KvCursor, KvEntry, KvMut, KvRead, StorageError, SubDbHandle, USED_IN_ITS_OWN_CALLBACK,
 };
-use hardwood::{Commit, Row, Seq, Snap, Tx};
+use hardwood::{Commit, Row, Seq, Snap};
 
 use crate::cursors::{DumpCursorEntry, StoredCursorValue, list_cursors_for_dump_snap, read_cursor_snap};
 use crate::error::HardwoodError;
@@ -23,6 +23,7 @@ use crate::feed::{ChangedEntities, ChangedPosition, changed_since_snap};
 use crate::layout::{PRIMARY_TREES, seq_to_u64, validate_tree_name};
 use crate::replace::{register_dynamic_trees_tx, unregister_dynamic_trees_tx};
 use crate::store::HardwoodStore;
+use crate::tx::Tx;
 
 /// Initial prefetch on `seek_ge` / direction reversal (minimizes wasted rows on single-step seeks
 /// such as `ValueIndexChunkCursor::advance_main_key` and `seek_ge` + `prev()`).
@@ -1023,17 +1024,17 @@ impl KvRead for HardwoodSnapTxn<'_> {
 /// Uncommitted sub-DB allocations are staged in `overlay` and merged into `registry` ONLY on
 /// root commit, so concurrent readers never observe rolled-back handles or slot reuse.
 pub struct HardwoodWriteTxn<'t, 'w> {
-    tx: RefCell<&'t mut Tx<'w>>,
+    tx: RefCell<Tx<'t, 'w>>,
     registry: &'t RwLock<SubDbRegistry>,
     overlay: RefCell<WriteSubDbOverlay>,
     txnid: u64,
 }
 
 impl<'t, 'w> HardwoodWriteTxn<'t, 'w> {
-    pub fn new(tx: &'t mut Tx<'w>, registry: &'t RwLock<SubDbRegistry>) -> Result<Self, HardwoodError> {
+    pub fn new(tx: &'t mut Tx<'_, 'w>, registry: &'t RwLock<SubDbRegistry>) -> Result<Self, HardwoodError> {
         let next = crate::store::tx_commit_seq(tx)?;
         Ok(Self {
-            tx: RefCell::new(tx),
+            tx: RefCell::new(tx.reborrow()),
             registry,
             overlay: RefCell::new(WriteSubDbOverlay::new()),
             txnid: seq_to_u64(next),
@@ -1041,12 +1042,12 @@ impl<'t, 'w> HardwoodWriteTxn<'t, 'w> {
     }
 
     pub(crate) fn with_txnid_and_overlay(
-        tx: &'t mut Tx<'w>,
+        tx: &'t mut Tx<'_, 'w>,
         registry: &'t RwLock<SubDbRegistry>,
         overlay: WriteSubDbOverlay,
         txnid: u64,
     ) -> Self {
-        Self { tx: RefCell::new(tx), registry, overlay: RefCell::new(overlay), txnid }
+        Self { tx: RefCell::new(tx.reborrow()), registry, overlay: RefCell::new(overlay), txnid }
     }
 
     pub(crate) fn into_overlay(self) -> WriteSubDbOverlay {
@@ -1069,7 +1070,7 @@ impl<'t, 'w> HardwoodWriteTxn<'t, 'w> {
         let res = inner_tx
             .unit(|sub_tx| {
                 let mut child = HardwoodWriteTxn {
-                    tx: RefCell::new(sub_tx),
+                    tx: RefCell::new(sub_tx.reborrow()),
                     registry,
                     overlay: RefCell::new(child_overlay),
                     txnid,
@@ -1100,7 +1101,7 @@ impl<'t, 'w> HardwoodWriteTxn<'t, 'w> {
     }
 
     /// The transaction, unless a callback it runs is what asks for it.
-    fn tx(&self) -> Result<RefMut<'_, &'t mut Tx<'w>>, HardwoodError> {
+    fn tx(&self) -> Result<RefMut<'_, Tx<'t, 'w>>, HardwoodError> {
         self.tx.try_borrow_mut().map_err(|_| HardwoodError::InvalidArgument(USED_IN_ITS_OWN_CALLBACK.to_owned()))
     }
 

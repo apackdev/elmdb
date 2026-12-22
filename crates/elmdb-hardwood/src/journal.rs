@@ -1,15 +1,18 @@
 //! What the journal says changed, read once for every question about one head.
 //!
 //! Hardwood answers `Db::changes` by reading the journal from its start, up to 64 MiB of it. Each closure watch asks
-//! after each commit, so what one reading found is kept until the head moves on.
+//! after each commit, so what one reading found is kept, and what this process then commits is added to it. A commit
+//! that anyone else makes, or of which it is not known exactly what it changed, takes another reading.
 
 use std::cmp::Ordering;
+use std::collections::VecDeque;
 use std::ops::Bound;
 
 use elmdb_storage::locks::sync::{Arc, Mutex};
 use hardwood::{Db, Ranges, Seq};
 
 use crate::error::HardwoodError;
+use crate::tx::{ChangeLog, CommitChange, KeyRange};
 
 /// What there is to say of the commits after some sequence number.
 #[derive(Debug)]
@@ -35,44 +38,57 @@ impl<T> After<T> {
 /// About how much memory the ranges kept may take.
 const KEPT_BYTES: usize = 16 << 20;
 
+/// How many commits in a row are added to a reading that nobody asks for. Then nobody watches any more.
+const UNASKED_COMMITS: u32 = 1024;
+
 /// What the commits after one sequence number changed, up to the newest there was.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct ChangeWindow {
     after: Seq,
     through: Seq,
     /// Commits too large to keep key by key: the last of them, and every tree and name that any of them changed.
     folded: Option<(Seq, Ranges)>,
     /// The commits after those, oldest first.
-    commits: Vec<(Seq, Ranges)>,
+    commits: VecDeque<Arc<CommitChange>>,
+    /// About how much memory those take.
+    bytes: usize,
 }
 
 impl ChangeWindow {
     /// `commits` is every commit after `after` up to `through`, oldest first.
-    fn new(after: Seq, through: Seq, mut commits: Vec<(Seq, Ranges)>, budget: usize) -> Self {
-        let mut bytes = 0;
-        let newest_kept = commits.iter().rposition(|(_, ranges)| {
-            bytes += size_of_ranges(ranges);
-            bytes > budget
-        });
-        let mut folded = None;
-        if let Some(last) = newest_kept {
-            let mut all = Ranges::new();
-            for (_, ranges) in &commits[..=last] {
-                for (tree, _) in ranges.of_trees() {
-                    all.tree(tree);
-                }
-                for names in ranges.of_catalog() {
-                    all.names(names.clone());
-                }
-            }
-            folded = Some((commits[last].0, all));
-            commits.drain(..=last);
-            commits.shrink_to_fit();
-        }
-        Self { after, through, folded, commits }
+    fn new(after: Seq, through: Seq, commits: Vec<(Seq, Ranges)>, budget: usize) -> Self {
+        let bytes = commits.iter().map(|(_, ranges)| size_of_ranges(ranges)).sum();
+        let commits = commits.into_iter().map(|commit| Arc::new(commit.into())).collect();
+        let mut window = Self { after, through, folded: None, commits, bytes };
+        window.fold_to(budget);
+        window
     }
 
-    /// The newest commit there was when the journal was read.
+    /// Adds the commit right after the last.
+    fn push(&mut self, change: CommitChange, budget: usize) {
+        self.through = change.seq;
+        self.bytes += size_of_ranges(&change.ranges);
+        self.commits.push_back(Arc::new(change));
+        self.fold_to(budget);
+    }
+
+    fn fold_to(&mut self, budget: usize) {
+        while self.bytes > budget
+            && let Some(oldest) = self.commits.pop_front()
+        {
+            self.bytes -= size_of_ranges(&oldest.ranges);
+            let (last, all) = self.folded.get_or_insert_with(|| (oldest.seq, Ranges::new()));
+            *last = oldest.seq;
+            for (tree, _) in oldest.ranges.of_trees() {
+                all.tree(tree);
+            }
+            for names in oldest.ranges.of_catalog() {
+                all.names(names.clone());
+            }
+        }
+    }
+
+    /// The newest commit it tells of.
     pub(crate) fn through(&self) -> Seq {
         self.through
     }
@@ -80,7 +96,7 @@ impl ChangeWindow {
     /// Whether a commit after `after` may have changed something in `read`.
     pub(crate) fn meets(&self, after: Seq, read: &Ranges) -> bool {
         self.folded(after).is_some_and(|(_, ranges)| ranges.meets(read))
-            || self.kept(after).iter().any(|(_, ranges)| ranges.meets(read))
+            || self.kept(after).any(|commit| commit.ranges.meets(read))
     }
 
     /// The commits after `after` that are not kept key by key, as the last of them and all they touched.
@@ -89,22 +105,28 @@ impl ChangeWindow {
     }
 
     /// The commits after `after` that are kept key by key, oldest first.
-    pub(crate) fn kept(&self, after: Seq) -> &[(Seq, Ranges)] {
-        &self.commits[self.commits.partition_point(|(seq, _)| *seq <= after)..]
+    pub(crate) fn kept(&self, after: Seq) -> impl ExactSizeIterator<Item = &CommitChange> {
+        self.commits.range(self.commits.partition_point(|commit| commit.seq <= after)..).map(|commit| &**commit)
     }
 }
 
+/// About how much memory `ranges` take. A map has room for eleven entries once it has one, and a list for four.
 fn size_of_ranges(ranges: &Ranges) -> usize {
     let bound = |bound: &Bound<Vec<u8>>| match bound {
         Bound::Included(key) | Bound::Excluded(key) => key.len(),
         Bound::Unbounded => 0,
     };
-    let range = |(start, end): &(Bound<Vec<u8>>, Bound<Vec<u8>>)| {
-        size_of::<(Bound<Vec<u8>>, Bound<Vec<u8>>)>() + bound(start) + bound(end)
+    let list = |ranges: &[KeyRange]| {
+        let room = if ranges.is_empty() { 0 } else { ranges.len().max(4) };
+        room * size_of::<KeyRange>() + ranges.iter().map(|(start, end)| bound(start) + bound(end)).sum::<usize>()
     };
-    size_of::<Ranges>()
-        + ranges.of_catalog().iter().map(range).sum::<usize>()
-        + ranges.of_trees().map(|(tree, held)| tree.len() + held.iter().map(range).sum::<usize>()).sum::<usize>()
+    let (mut trees, mut held) = (0, 0);
+    for (tree, ranges) in ranges.of_trees() {
+        trees += 1;
+        held += tree.len() + list(ranges);
+    }
+    let room = usize::next_multiple_of(trees, 11) * size_of::<(Vec<u8>, Vec<KeyRange>)>();
+    size_of::<CommitChange>() + list(ranges.of_catalog()) + room + held
 }
 
 /// Which commits of earlier epochs the history still holds.
@@ -162,11 +184,14 @@ struct Reading {
     history: History,
     /// The journal no longer holds every commit after this one. What it drops does not come back.
     trimmed_through: Option<Seq>,
+    /// How many commits were added to the window since anyone asked for it.
+    unasked: u32,
 }
 
 impl Reading {
     /// What is known of the commits after `after` with `head` the newest, or `None` if the journal must be read.
-    fn known(&self, head: Seq, after: Seq) -> Option<After<Arc<ChangeWindow>>> {
+    fn known(&mut self, head: Seq, after: Seq) -> Option<After<Arc<ChangeWindow>>> {
+        self.unasked = 0;
         let held = self.history.holds(head, after);
         if held == Some(false) {
             return Some(After::Lost);
@@ -177,11 +202,49 @@ impl Reading {
         let window = self.window.as_ref().filter(|_| held == Some(true))?;
         (window.through == head && window.after <= after).then(|| After::Known(Arc::clone(window)))
     }
+
+    /// Adds `change`, the commit right after `base`, if the window ends at `base`.
+    fn follow(&mut self, base: Seq, change: CommitChange, budget: usize) {
+        let Some(window) = self.window.as_mut().filter(|window| window.through == base) else { return };
+        self.unasked += 1;
+        if self.unasked > UNASKED_COMMITS {
+            self.window = None;
+        } else if let Some(window) = Arc::get_mut(window) {
+            window.push(change, budget);
+        } else {
+            let mut longer = (**window).clone();
+            longer.push(change, budget);
+            *window = Arc::new(longer);
+        }
+    }
 }
 
 impl LastReading {
     pub(crate) fn known(&self, head: Seq, after: Seq) -> Option<After<Arc<ChangeWindow>>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).known(head, after)
+    }
+
+    /// A log for a write that builds on `base`. It notes nothing if there is no reading to add the commit to.
+    pub(crate) fn log_after(&self, base: Seq) -> ChangeLog {
+        // Whoever has the lock may be reading the journal, up to `base` it may be.
+        let ends_here = self
+            .0
+            .try_lock()
+            .map_or(true, |reading| reading.window.as_ref().is_some_and(|window| window.through == base));
+        if ends_here { ChangeLog::noting() } else { ChangeLog::default() }
+    }
+
+    /// Adds what a write that built on `base` committed as `seq`. Hardwood's own commit of a new epoch comes between
+    /// the two if one was made, and one that wrote nothing is no commit.
+    pub(crate) fn follow(&self, base: Seq, seq: Seq, log: ChangeLog) {
+        if seq.epoch() != base.epoch() || Some(seq.place()) != base.place().checked_add(1) {
+            return;
+        }
+        let Some(change) = log.into_change(seq) else { return };
+        // A commit does not wait for whoever reads the journal: that reading may have this commit, or takes another.
+        if let Ok(mut reading) = self.0.try_lock() {
+            reading.follow(base, change, KEPT_BYTES);
+        }
     }
 
     /// What the commits after `after` changed. Threads that ask at once wait for one reading.
@@ -221,8 +284,13 @@ impl LastReading {
             // Where the journal begins is either a commit or before every commit of its epoch.
             reading.history.learn(from, from != before || before == after, &commits);
             if commits.is_empty() {
-                // Nothing followed `after`, which Hardwood can tell without the journal.
-                return Ok(After::Known(Arc::new(ChangeWindow::new(after, after, commits, KEPT_BYTES))));
+                // Nothing followed `after`, which Hardwood can tell without the journal. What follows is added to this,
+                // unless what is kept goes further back.
+                let window = Arc::new(ChangeWindow::new(after, after, commits, KEPT_BYTES));
+                if reading.window.as_ref().is_none_or(|kept| kept.through != after) {
+                    reading.window = Some(Arc::clone(&window));
+                }
+                return Ok(After::Known(window));
             }
             let window = Arc::new(ChangeWindow::new(from, through, commits, KEPT_BYTES));
             reading.window = Some(Arc::clone(&window));
@@ -238,7 +306,13 @@ impl LastReading {
         Ok(match self.window(db, after)? {
             After::Trimmed => After::Trimmed,
             After::Lost => After::Lost,
-            After::Known(window) if window.folded(after).is_none() => After::Known(window.kept(after).to_vec()),
+            // Only Hardwood can say in ranges that a commit maintains.
+            After::Known(window)
+                if window.folded(after).is_none()
+                    && window.kept(after).all(|commit| commit.maintains == commit.ranges.maintains()) =>
+            {
+                After::Known(window.kept(after).map(|commit| (commit.seq, commit.ranges.clone())).collect())
+            }
             After::Known(_) => read(db, after)?.map_or(After::Trimmed, After::Known),
         })
     }
@@ -303,7 +377,7 @@ mod tests {
             vec![(seq(2), key(b"c", b"2")), (seq(3), large), (seq(4), small.clone()), (seq(5), key(b"b", b"5"))];
         let window = ChangeWindow::new(seq(1), seq(5), commits, budget);
 
-        assert_eq!(window.kept(seq(1)).iter().map(|(seq, _)| *seq).collect::<Vec<_>>(), [seq(4), seq(5)]);
+        assert_eq!(window.kept(seq(1)).map(|commit| commit.seq).collect::<Vec<_>>(), [seq(4), seq(5)]);
         assert_eq!(window.folded(seq(1)).map(|(last, _)| *last), Some(seq(3)));
         assert!(window.folded(seq(3)).is_none(), "nothing after that commit was folded");
         assert!(window.meets(seq(1), &key(b"a", b"any key of that tree")));
@@ -316,7 +390,7 @@ mod tests {
         assert!(window.meets(seq(3), &small));
 
         let all_folded = ChangeWindow::new(seq(1), seq(2), vec![(seq(2), key(b"a", b"2"))], 0);
-        assert!(all_folded.kept(seq(1)).is_empty());
+        assert_eq!(all_folded.kept(seq(1)).len(), 0);
         assert!(all_folded.meets(seq(1), &key(b"a", b"3")));
         assert_eq!(all_folded.through(), seq(2));
     }
@@ -324,13 +398,69 @@ mod tests {
     #[test]
     fn a_reading_serves_until_the_head_moves_and_remembers_what_was_trimmed() {
         let window = Arc::new(ChangeWindow::new(seq(2), seq(4), vec![(seq(4), key(b"a", b"4"))], KEPT_BYTES));
-        let reading = Reading { window: Some(window), history: History::default(), trimmed_through: Some(seq(1)) };
+        let mut reading = Reading { window: Some(window), trimmed_through: Some(seq(1)), ..Reading::default() };
         assert!(matches!(reading.known(seq(4), seq(2)), Some(After::Known(_))));
         assert!(matches!(reading.known(seq(4), seq(4)), Some(After::Known(_))));
         assert!(reading.known(seq(5), seq(2)).is_none(), "a newer commit is not in it");
         assert!(matches!(reading.known(seq(4), seq(5)), Some(After::Lost)), "the head never goes back otherwise");
         assert!(matches!(reading.known(seq(5), seq(1)), Some(After::Trimmed)));
         assert!(Reading { trimmed_through: None, ..reading }.known(seq(4), seq(1)).is_none());
+    }
+
+    #[test]
+    fn a_commit_is_added_only_right_after_the_last_and_while_somebody_asks() {
+        let change = |place: u32| CommitChange::from((seq(place), key(b"a", &place.to_be_bytes())));
+        let window = Arc::new(ChangeWindow::new(seq(1), seq(2), vec![(seq(2), key(b"a", b"2"))], KEPT_BYTES));
+        let mut reading = Reading { window: Some(Arc::clone(&window)), ..Reading::default() };
+        reading.follow(seq(3), change(4), KEPT_BYTES);
+        assert_eq!(reading.window.as_ref().unwrap().through(), seq(2), "a commit is missing between");
+        reading.follow(seq(2), change(3), KEPT_BYTES);
+        assert_eq!(window.through(), seq(2), "whoever has the window keeps what they had");
+        let Some(After::Known(longer)) = reading.known(seq(3), seq(1)) else { panic!("known") };
+        assert!(longer.meets(seq(2), &key(b"a", &3u32.to_be_bytes())));
+        assert!(longer.meets(seq(1), &key(b"a", b"2")));
+        assert!(!longer.meets(seq(2), &key(b"a", b"2")));
+        drop((window, longer));
+
+        for place in 4..4 + UNASKED_COMMITS {
+            reading.follow(seq(place - 1), change(place), KEPT_BYTES);
+        }
+        assert_eq!(reading.window.as_ref().unwrap().through(), seq(3 + UNASKED_COMMITS));
+        assert!(reading.known(seq(3 + UNASKED_COMMITS), seq(1)).is_some(), "asked in time");
+        for place in 4 + UNASKED_COMMITS..5 + 2 * UNASKED_COMMITS {
+            reading.follow(seq(place - 1), change(place), KEPT_BYTES);
+        }
+        assert!(reading.window.is_none());
+    }
+
+    #[test]
+    fn only_the_very_next_commit_of_the_same_epoch_follows() {
+        let through = |committed: Seq| {
+            let window = ChangeWindow::new(seq(1), seq(2), vec![(seq(2), key(b"a", b"2"))], KEPT_BYTES);
+            let last = LastReading(Mutex::new(Reading { window: Some(Arc::new(window)), ..Reading::default() }));
+            last.follow(seq(2), committed, ChangeLog::noting());
+            last.0.into_inner().unwrap().window.unwrap().through()
+        };
+        assert_eq!(through(seq(3)), seq(3));
+        assert_eq!(through(seq(2)), seq(2), "it wrote nothing");
+        assert_eq!(through(seq(4)), seq(2));
+        assert_eq!(through(Seq::new(seq(2).epoch() + 1, 3)), seq(2), "the epoch's own commit came first");
+    }
+
+    #[test]
+    fn a_window_stays_within_its_budget_as_commits_are_added() {
+        let commit = |place: u32| CommitChange::from((seq(place), key(b"a", &place.to_be_bytes())));
+        let one = size_of_ranges(&commit(2).ranges);
+        let mut window = ChangeWindow::new(seq(1), seq(1), Vec::new(), KEPT_BYTES);
+        for place in 2..50 {
+            window.push(commit(place), one * 5);
+            assert_eq!(window.bytes, window.kept(seq(1)).map(|kept| size_of_ranges(&kept.ranges)).sum::<usize>());
+        }
+        assert_eq!(window.kept(seq(1)).len(), 5);
+        assert_eq!(window.folded(seq(1)).unwrap().0, seq(44));
+        for place in 2..50u32 {
+            assert!(window.meets(seq(place - 1), &key(b"a", &place.to_be_bytes())));
+        }
     }
 
     #[test]

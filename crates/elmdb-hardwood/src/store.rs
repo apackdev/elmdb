@@ -13,7 +13,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use hardwood::{Commit, Db, Durability, Loading, Ranges, ReadOnly, Seq, Snap, Staged, Tx};
+use hardwood::{Commit, Db, Durability, Loading, Ranges, ReadOnly, Seq, Snap, Staged};
 
 use crate::backup::BackupLease;
 use crate::durability::{
@@ -26,6 +26,7 @@ use crate::layout::{
     decode_meta_u64, encode_meta_u64, is_unmade_or_partial_journal_header, seq_to_js_safe,
     validate_hardwood_data_header, validate_hardwood_journal_header,
 };
+use crate::tx::{ChangeLog, Tx};
 use crate::wake::{
     ExternalChangeListener, ExternalChangePump, ExternalPollOutcome, LocalCommitGuard, PendingPoll, poll_shared,
 };
@@ -798,7 +799,7 @@ impl HardwoodStore {
     /// Runs a write transaction while universally enforcing the `replacement_epoch` write fence
     /// (`api-decisions.md` §16) and the JS-safe sequence epoch bound (`epoch < 2^21`) under the
     /// writer lock before invoking `f`.
-    pub fn write<T, E>(&self, f: impl FnOnce(&mut Tx<'_>) -> Result<T, E>) -> Result<(T, Commit), E>
+    pub fn write<T, E>(&self, f: impl FnOnce(&mut Tx<'_, '_>) -> Result<T, E>) -> Result<(T, Commit), E>
     where
         E: From<HardwoodError>,
     {
@@ -807,8 +808,10 @@ impl HardwoodStore {
         let known = self.known_replacement_epoch.get();
         let local_guard = LocalCommitGuard::new(self.wake_pump.borrow().shared_handle());
         let mut reads_from = Seq::NONE;
+        let mut log = ChangeLog::default();
         let (val, commit) = db
             .write(|tx| {
+                let tx = &mut Tx::new(tx, &mut log);
                 let (base, next_seq) = check_tx_seq_in_js_safe_range(tx).map_err(|e| DoorErrAdapter(E::from(e)))?;
                 let current = read_replacement_epoch_tx(tx).map_err(|e| DoorErrAdapter(E::from(e)))?;
                 if current != known {
@@ -819,6 +822,7 @@ impl HardwoodStore {
                 }
                 reads_from = base;
                 local_guard.mark_in_flight(next_seq);
+                tx.note_changes(self.last_reading.log_after(base));
                 match f(tx) {
                     Ok(out) => Ok(out),
                     Err(err) => {
@@ -830,6 +834,7 @@ impl HardwoodStore {
                 }
             })
             .map_err(|e| e.0)?;
+        self.last_reading.follow(reads_from, commit.seq, log);
         local_guard.commit(reads_from, commit.seq);
         Ok((val, commit))
     }
@@ -843,7 +848,7 @@ impl HardwoodStore {
     /// 4. Advances this handle's `known_replacement_epoch` to `new_epoch` ONLY after commit succeeds.
     pub fn write_replacement<T, E>(
         &self,
-        f: impl FnOnce(&mut Tx<'_>, u64) -> Result<T, E>,
+        f: impl FnOnce(&mut Tx<'_, '_>, u64) -> Result<T, E>,
     ) -> Result<(T, Commit, u64), E>
     where
         E: From<HardwoodError>,
@@ -854,8 +859,11 @@ impl HardwoodStore {
         let local_guard = LocalCommitGuard::new(self.wake_pump.borrow().shared_handle());
         let mut committed_epoch = known;
         let mut reads_from = Seq::NONE;
+        // Everything changes, so nobody keeps what they read.
+        let mut log = ChangeLog::default();
         let (val, commit) = db
             .write(|tx| {
+                let tx = &mut Tx::new(tx, &mut log);
                 let (base, next_seq) = check_tx_seq_in_js_safe_range(tx).map_err(|e| DoorErrAdapter(E::from(e)))?;
                 let current = read_replacement_epoch_tx(tx).map_err(|e| DoorErrAdapter(E::from(e)))?;
                 if current != known {
@@ -929,7 +937,7 @@ impl HardwoodStore {
     }
 
     /// Checks this handle's `replacement_epoch` fence inside an already-upgraded write transaction.
-    pub(crate) fn check_replacement_fence_tx(&self, tx: &mut Tx<'_>) -> Result<(), HardwoodError> {
+    pub(crate) fn check_replacement_fence_tx(&self, tx: &mut Tx<'_, '_>) -> Result<(), HardwoodError> {
         let known = self.known_replacement_epoch.get();
         let current = read_replacement_epoch_tx(tx)?;
         if current != known {
@@ -1262,13 +1270,13 @@ impl<E: From<HardwoodError>> From<hardwood::Error> for ReadErrAdapter<E> {
 
 /// Returns the exact `Seq` that the currently open write transaction `tx` will receive on commit
 /// via native `hardwood::Tx::seq()`.
-pub fn tx_commit_seq(tx: &Tx<'_>) -> Result<Seq, HardwoodError> {
+pub fn tx_commit_seq(tx: &Tx<'_, '_>) -> Result<Seq, HardwoodError> {
     Ok(tx.seq()?)
 }
 
 /// Verifies that the active write transaction's `reads_from()` and commit sequence stay within
 /// the JavaScript safe-integer epoch bound (`epoch < 2^21`) before any mutation is written.
-pub(crate) fn check_tx_seq_in_js_safe_range(tx: &Tx<'_>) -> Result<(Seq, Seq), HardwoodError> {
+pub(crate) fn check_tx_seq_in_js_safe_range(tx: &Tx<'_, '_>) -> Result<(Seq, Seq), HardwoodError> {
     let base = tx.reads_from()?;
     let _ = seq_to_js_safe(base)?;
     let next = tx.seq()?;
@@ -1285,7 +1293,7 @@ pub(crate) fn read_replacement_epoch_snap(snap: &mut Snap<'_>) -> Result<u64, Ha
 }
 
 /// Reads `meta["replacement_epoch"]` from an open `Tx` (`0` when absent).
-pub(crate) fn read_replacement_epoch_tx(tx: &mut Tx<'_>) -> Result<u64, HardwoodError> {
+pub(crate) fn read_replacement_epoch_tx(tx: &mut Tx<'_, '_>) -> Result<u64, HardwoodError> {
     match tx.get(TREE_META, META_REPLACEMENT_EPOCH)? {
         Some(bytes) => decode_meta_u64(&bytes, "replacement_epoch"),
         None => Ok(0),

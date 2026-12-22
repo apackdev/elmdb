@@ -196,6 +196,31 @@ fn a_phrase_matches_a_camel_case_word_anywhere_in_it() {
 }
 
 #[test]
+fn a_phrase_skips_elements_without_a_word() {
+    let notes = Notes::with(&[
+        ("and", "watch Tom & Jerry tonight"),
+        ("plain", "watch tom\u{2026} jerry tonight"),
+        ("apart", "watch Tom and Jerry tonight"),
+        ("reverse", "watch Jerry & Tom tonight"),
+    ]);
+    for phrase in [
+        &["Tom", "&", "Jerry"][..],
+        &["Tom", "Jerry"],
+        &["Tom & Jerry"],
+        &["-", "Tom", "", " ", "Jerry", "!?"],
+        &["\u{201c}Tom", "&", "Jerry\u{201d}", "\u{2026}", "tonight"],
+    ] {
+        assert_eq!(notes.with_phrase("watch", phrase), set(&["and", "plain"]), "{phrase:?}");
+    }
+    // Symbols that are words of the text stay part of a phrase.
+    let notes = Notes::with(&[("arrow", "ship \u{1f680} now"), ("words", "ship it now")]);
+    assert_eq!(notes.with_phrase("ship", &["ship", "\u{1f680}", "now"]), set(&["arrow"]));
+    assert_eq!(notes.with_phrase("ship", &["ship", "now"]), set(&[]));
+    // A phrase without any word asks for nothing.
+    assert_eq!(notes.with_phrase("ship", &["&", "..."]), set(&["arrow", "words"]));
+}
+
+#[test]
 fn codes_are_found_with_and_without_a_camel_case_name() {
     let notes = Notes::with(&[
         ("code", "see THR-12 for details"),

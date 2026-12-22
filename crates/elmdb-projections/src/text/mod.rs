@@ -86,7 +86,8 @@ struct WrittenWord {
 fn written_words(text: &str) -> Vec<WrittenWord> {
     let mut words: Vec<AnalyzedToken> = Vec::new();
     for token in text.tokenize() {
-        if !token.is_word() || token.lemma().is_empty() {
+        // The ellipsis character comes as the word `...`, which three typed dots are not.
+        if !token.is_word() || token.lemma().chars().all(|c| c == '.') {
             continue;
         }
         words.push(AnalyzedToken {

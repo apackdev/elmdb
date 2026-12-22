@@ -23,21 +23,14 @@ pub fn bm25_term_score(idf: f64, weighted_tf: u32, weighted_doc_len: u64, avgdl:
 ///
 /// - A camelCase word is one term, so `JavaScript` in a phrase matches it in any casing.
 /// - `THR-12` gives `thr` and `thr-12` at one position and `12` at the next.
+/// - An element without a word, such as `&`, is left out: it has no position in a text either.
 /// - A word longer than `MAX_TERM_BYTES` stays in the phrase. It has no postings, so the phrase then matches
 ///   nothing instead of matching without it.
 pub fn analyze_phrase(terms: &[String]) -> Vec<(String, u32)> {
     let mut out = Vec::new();
     let mut position = 0u32;
     for element in terms {
-        let words = written_words(element);
-        if words.is_empty() {
-            let folded = crate::trigram::fold_case(element);
-            if !folded.is_empty() {
-                out.push((folded, position));
-                position += 1;
-            }
-        }
-        for WrittenWord { token, code, .. } in words {
+        for WrittenWord { token, code, .. } in written_words(element) {
             out.push((token.term, position));
             out.extend(code.map(|code| (code.term, position)));
             position += 1;

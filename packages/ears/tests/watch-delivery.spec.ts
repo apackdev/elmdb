@@ -284,7 +284,8 @@ test('a purge hook defers barriers and first subscriptions until commit or rollb
     off();
     expect(wake).toBeDefined();
     const after = owner.lastCommit();
-    expect(after).toBe(before + (mode === 'abort' ? 0 : 1));
+    // One commit destroys the rows, and one releases the definition of the type.
+    expect(after).toBe(before + (mode === 'abort' ? 0 : 2));
     await Promise.resolve();
     clock.advance(1);
     await expect(barrier).resolves.toBe(after);

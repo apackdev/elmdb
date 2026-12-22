@@ -21,11 +21,13 @@ pub(crate) fn js_to_query_filter_with_literals(
     }
     *budget -= 1;
     let mut vtype = napi::sys::ValueType::napi_undefined;
+    // SAFETY: `raw_env` and `raw_val` are valid handles on the current JS thread.
     let st = unsafe { napi::sys::napi_typeof(raw_env, raw_val, &mut vtype) };
     if st != napi::sys::Status::napi_ok || vtype != napi::sys::ValueType::napi_object {
         return Err(read_failed(raw_env, "invalid query filter: expected plain object"));
     }
     let mut is_arr = false;
+    // SAFETY: `raw_env` and `raw_val` are valid handles on the current JS thread.
     let st = unsafe { napi::sys::napi_is_array(raw_env, raw_val, &mut is_arr) };
     if st != napi::sys::Status::napi_ok || is_arr || !is_plain_js_object(raw_env, raw_val)? {
         return Err(read_failed(raw_env, "invalid query filter: expected plain object"));
@@ -71,6 +73,7 @@ pub(crate) fn js_to_query_filter_with_literals(
             for bound_key in ["low", "high"] {
                 if let Some(b_raw) = get_own_prop_raw(raw_env, raw_val, bound_key)? {
                     let mut bt = napi::sys::ValueType::napi_undefined;
+                    // SAFETY: `b_raw` is the property N-API just returned.
                     let st = unsafe { napi::sys::napi_typeof(raw_env, b_raw, &mut bt) };
                     if st != napi::sys::Status::napi_ok {
                         return Err(read_failed(raw_env, format!("invalid range '{bound_key}'")));
@@ -165,11 +168,13 @@ pub(crate) fn js_to_query_step_with_literals(
         return Err(bad_arg(format!("JSON nesting exceeds max depth {MAX_JS_JSON_DEPTH}")));
     }
     let mut vtype = napi::sys::ValueType::napi_undefined;
+    // SAFETY: `raw_env` and `raw_val` are valid handles on the current JS thread.
     let st = unsafe { napi::sys::napi_typeof(raw_env, raw_val, &mut vtype) };
     if st != napi::sys::Status::napi_ok || vtype != napi::sys::ValueType::napi_object {
         return Err(read_failed(raw_env, "invalid query step: expected plain object"));
     }
     let mut is_arr = false;
+    // SAFETY: `raw_env` and `raw_val` are valid handles on the current JS thread.
     let st = unsafe { napi::sys::napi_is_array(raw_env, raw_val, &mut is_arr) };
     if st != napi::sys::Status::napi_ok || is_arr || !is_plain_js_object(raw_env, raw_val)? {
         return Err(read_failed(raw_env, "invalid query step: expected plain object"));
@@ -197,11 +202,13 @@ pub(crate) fn js_to_query_step_with_literals(
             let _ = extract_bounded_array(raw_env, keys_arr, cap, "orderSlice keys", |env, key_raw| {
                 let key_str = strict_raw_str(env, key_raw)?;
                 let mut val_raw = std::ptr::null_mut();
+                // SAFETY: `raw_val` is a JS object and `key_raw` one of its own string keys.
                 let st = unsafe { napi::sys::napi_get_property(env, raw_val, key_raw, &mut val_raw) };
                 if st != napi::sys::Status::napi_ok {
                     return Err(read_failed(env, format!("failed to read property '{key_str}'")));
                 }
                 let mut et = napi::sys::ValueType::napi_undefined;
+                // SAFETY: `val_raw` is the property N-API just returned.
                 let st = unsafe { napi::sys::napi_typeof(env, val_raw, &mut et) };
                 if st != napi::sys::Status::napi_ok {
                     return Err(read_failed(env, format!("failed to inspect property '{key_str}'")));
@@ -242,11 +249,13 @@ pub(crate) fn parse_query_spec_js(env: &Env, spec: Unknown<'_>) -> Result<Canoni
     let raw_val = spec.raw();
     let mut budget = MAX_JS_JSON_NODES;
     let mut vtype = napi::sys::ValueType::napi_undefined;
+    // SAFETY: `raw_env` and `raw_val` are valid handles on the current JS thread.
     let st = unsafe { napi::sys::napi_typeof(raw_env, raw_val, &mut vtype) };
     if st != napi::sys::Status::napi_ok || vtype != napi::sys::ValueType::napi_object {
         return Err(read_failed(raw_env, "invalid query spec: expected plain object"));
     }
     let mut is_arr = false;
+    // SAFETY: `raw_env` and `raw_val` are valid handles on the current JS thread.
     let st = unsafe { napi::sys::napi_is_array(raw_env, raw_val, &mut is_arr) };
     if st != napi::sys::Status::napi_ok || is_arr || !is_plain_js_object(raw_env, raw_val)? {
         return Err(read_failed(raw_env, "invalid query spec: expected plain object"));
@@ -258,11 +267,13 @@ pub(crate) fn parse_query_spec_js(env: &Env, spec: Unknown<'_>) -> Result<Canoni
     let _ = extract_bounded_array(raw_env, keys_arr, cap, "query spec keys", |env2, key_raw| {
         let key_str = strict_raw_str(env2, key_raw)?;
         let mut val_raw = std::ptr::null_mut();
+        // SAFETY: `raw_val` is a JS object and `key_raw` one of its own string keys.
         let st = unsafe { napi::sys::napi_get_property(env2, raw_val, key_raw, &mut val_raw) };
         if st != napi::sys::Status::napi_ok {
             return Err(read_failed(env2, format!("failed to read property '{key_str}'")));
         }
         let mut et = napi::sys::ValueType::napi_undefined;
+        // SAFETY: `val_raw` is the property N-API just returned.
         let st = unsafe { napi::sys::napi_typeof(env2, val_raw, &mut et) };
         if st != napi::sys::Status::napi_ok {
             return Err(read_failed(env2, format!("failed to inspect property '{key_str}'")));

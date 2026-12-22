@@ -6,6 +6,8 @@
 //! - Kernel-enforced single-binary-per-process claim (`process.rs`) and clean env/process exit teardown (`exit.rs`).
 //! - Zero MsgPack: binary write batches speak `elmdb-wire` directly via `executeWireBatch`.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;

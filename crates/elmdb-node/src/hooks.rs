@@ -57,6 +57,8 @@ pub(crate) fn take_pending_exception(raw_env: napi::sys::napi_env) -> Option<nap
         && is_pending
     {
         let mut raw_exc = std::ptr::null_mut();
+        // SAFETY: `raw_env` is the active N-API environment on the current JS thread, and `raw_exc` a local to write
+        // to.
         if unsafe { napi::sys::napi_get_and_clear_last_exception(raw_env, &mut raw_exc) } == napi::sys::Status::napi_ok
             && !raw_exc.is_null()
         {
@@ -108,8 +110,8 @@ pub(crate) fn extract_hook_error_value(
     let mut js_code: Option<String> = None;
     let mut extracted: Option<String> = None;
 
-    // SAFETY: `raw_env` is the active N-API environment on the current JS thread and `raw_exc` came from it.
     if let Some(raw_exc) = raw_exc
+        // SAFETY: `raw_exc` was taken from `raw_env`, the environment of this JS thread, as its pending exception.
         && let Ok(exc) = unsafe { Unknown::from_napi_value(raw_env, raw_exc) }
     {
         if let Ok(vtype) = exc.get_type()
@@ -191,6 +193,7 @@ pub(crate) fn call_js_hook_sync<'env>(
     if recv_status != napi::sys::Status::napi_ok {
         return Err(extract_and_clear_hook_error(env, napi::Error::from_status(napi::Status::from(recv_status))));
     }
+    // SAFETY: `recv` is `undefined`, `func` a JS function, and `raw_arg` the one argument that the count names.
     let status = unsafe { napi::sys::napi_call_function(raw_env, recv, func.raw(), 1, &raw_arg, &mut ret) };
     if status != napi::sys::Status::napi_ok {
         return Err(extract_and_clear_hook_error(env, napi::Error::from_status(napi::Status::from(status))));
@@ -281,6 +284,7 @@ pub(crate) fn check_not_thenable_raw(raw_env: napi::sys::napi_env, raw_val: napi
             return fail(st);
         }
         let mut then_type = napi::sys::ValueType::napi_undefined;
+        // SAFETY: `then_val` is the property N-API just returned.
         let st = unsafe { napi::sys::napi_typeof(raw_env, then_val, &mut then_type) };
         if st != napi::sys::Status::napi_ok {
             return fail(st);

@@ -58,16 +58,21 @@ pub(crate) fn cached_object_prototype(raw_env: napi::sys::napi_env) -> Option<na
     let mut global = std::ptr::null_mut();
     let mut obj_ctor = std::ptr::null_mut();
     let mut obj_proto = std::ptr::null_mut();
+    // SAFETY: `raw_env` is the environment of this JS thread, and `global` is a local to write to.
     if unsafe { napi::sys::napi_get_global(raw_env, &mut global) } == napi::sys::Status::napi_ok
+        // SAFETY: `global` is the object just returned, and the name ends in NUL.
         && unsafe { napi::sys::napi_get_named_property(raw_env, global, c"Object".as_ptr(), &mut obj_ctor) }
             == napi::sys::Status::napi_ok
+        // SAFETY: `obj_ctor` is the value just returned, and the name ends in NUL.
         && unsafe { napi::sys::napi_get_named_property(raw_env, obj_ctor, c"prototype".as_ptr(), &mut obj_proto) }
             == napi::sys::Status::napi_ok
     {
         let mut proto_ref = std::ptr::null_mut();
+        // SAFETY: `obj_proto` is the object just returned.
         if unsafe { napi::sys::napi_create_reference(raw_env, obj_proto, 1, &mut proto_ref) }
             == napi::sys::Status::napi_ok
         {
+            // SAFETY: the hook takes `raw_env` back as its argument, and Node runs it once, before `raw_env` goes away.
             let hook_st = unsafe {
                 napi::sys::napi_add_env_cleanup_hook(raw_env, Some(cleanup_object_proto_ref), raw_env.cast())
             };
@@ -76,6 +81,7 @@ pub(crate) fn cached_object_prototype(raw_env: napi::sys::napi_env) -> Option<na
                     cell.borrow_mut().insert(key, proto_ref);
                 });
             } else {
+                // SAFETY: `proto_ref` was just created on `raw_env`, and nothing else has it.
                 let _ = unsafe { napi::sys::napi_delete_reference(raw_env, proto_ref) };
             }
         }
@@ -116,6 +122,7 @@ pub(crate) fn is_plain_js_object(raw_env: napi::sys::napi_env, raw_val: napi::sy
         return Err(read_failed(raw_env, "failed to inspect JS object prototype"));
     }
     let mut proto_type = napi::sys::ValueType::napi_undefined;
+    // SAFETY: `proto` is the handle N-API just returned.
     let st = unsafe { napi::sys::napi_typeof(raw_env, proto, &mut proto_type) };
     if st != napi::sys::Status::napi_ok {
         return Err(read_failed(raw_env, "failed to inspect JS object prototype type"));
@@ -127,6 +134,7 @@ pub(crate) fn is_plain_js_object(raw_env: napi::sys::napi_env, raw_val: napi::sy
     // Fast path: `proto === globalThis.Object.prototype` (cached per-env via `napi_ref`).
     if let Some(obj_proto) = cached_object_prototype(raw_env) {
         let mut eq = false;
+        // SAFETY: both handles were returned by N-API in this call, on this JS thread.
         let st4 = unsafe { napi::sys::napi_strict_equals(raw_env, proto, obj_proto, &mut eq) };
         if st4 == napi::sys::Status::napi_ok && eq {
             return Ok(true);
@@ -137,24 +145,28 @@ pub(crate) fn is_plain_js_object(raw_env: napi::sys::napi_env, raw_val: napi::sy
     // Cross-realm plain object: its prototype is another realm's `Object.prototype` whose own
     // `[[Prototype]]` is `null` and which has own `hasOwnProperty`.
     let mut grand_proto = std::ptr::null_mut();
+    // SAFETY: `proto` is an object: a prototype is an object or null, and null has returned above.
     let st = unsafe { napi::sys::napi_get_prototype(raw_env, proto, &mut grand_proto) };
     if st != napi::sys::Status::napi_ok {
         clear_pending_exception(raw_env);
         return Ok(false);
     }
     let mut gp_type = napi::sys::ValueType::napi_undefined;
+    // SAFETY: `grand_proto` is the handle N-API just returned.
     let st = unsafe { napi::sys::napi_typeof(raw_env, grand_proto, &mut gp_type) };
     if st != napi::sys::Status::napi_ok || gp_type != napi::sys::ValueType::napi_null {
         clear_pending_exception(raw_env);
         return Ok(false);
     }
     let mut has_key_str = std::ptr::null_mut();
+    // SAFETY: the literal is 14 bytes of ASCII, which N-API copies.
     let st = unsafe { napi::sys::napi_create_string_utf8(raw_env, c"hasOwnProperty".as_ptr(), 14, &mut has_key_str) };
     if st != napi::sys::Status::napi_ok {
         clear_pending_exception(raw_env);
         return Ok(false);
     }
     let mut has_own = false;
+    // SAFETY: `proto` is an object and `has_key_str` the string just made.
     let st = unsafe { napi::sys::napi_has_own_property(raw_env, proto, has_key_str, &mut has_own) };
     if st != napi::sys::Status::napi_ok {
         clear_pending_exception(raw_env);
@@ -402,6 +414,7 @@ pub(crate) fn js_to_strict_json(
                 return Ok(serde_json::Value::Number(serde_json::Number::from(i)));
             }
             let mut u = 0u64;
+            // SAFETY: `raw_val` is a JS BigInt.
             let st = unsafe { napi::sys::napi_get_value_bigint_uint64(raw_env, raw_val, &mut u, &mut lossless) };
             if st == napi::sys::Status::napi_ok && lossless {
                 return Ok(serde_json::Value::Number(serde_json::Number::from(u)));
@@ -479,6 +492,7 @@ pub(crate) fn js_to_strict_json(
                         return Err(read_failed(raw_env, format!("failed to read property '{key_str}'")));
                     }
                     let mut elem_type = napi::sys::ValueType::napi_undefined;
+                    // SAFETY: `val_raw` is the property N-API just returned.
                     let st = unsafe { napi::sys::napi_typeof(raw_env, val_raw, &mut elem_type) };
                     if st != napi::sys::Status::napi_ok {
                         return Err(read_failed(raw_env, format!("failed to inspect property '{key_str}'")));
@@ -641,6 +655,7 @@ pub(crate) fn js_to_canonical_value(
     }
     *budget -= 1;
     let mut vtype = napi::sys::ValueType::napi_undefined;
+    // SAFETY: `raw_env` and `raw_val` are valid handles on the current JS thread.
     let st = unsafe { napi::sys::napi_typeof(raw_env, raw_val, &mut vtype) };
     if st != napi::sys::Status::napi_ok {
         return Err(read_failed(raw_env, "failed to inspect JS query value type"));
@@ -649,6 +664,7 @@ pub(crate) fn js_to_canonical_value(
         napi::sys::ValueType::napi_null | napi::sys::ValueType::napi_undefined => Ok(CanonicalValue::Null),
         napi::sys::ValueType::napi_boolean => {
             let mut b = false;
+            // SAFETY: `raw_val` is a JS boolean.
             let st = unsafe { napi::sys::napi_get_value_bool(raw_env, raw_val, &mut b) };
             if st != napi::sys::Status::napi_ok {
                 return Err(read_failed(raw_env, "invalid boolean query value"));
@@ -657,6 +673,7 @@ pub(crate) fn js_to_canonical_value(
         }
         napi::sys::ValueType::napi_number => {
             let mut f = 0.0f64;
+            // SAFETY: `raw_val` is a JS number.
             let st = unsafe { napi::sys::napi_get_value_double(raw_env, raw_val, &mut f) };
             if st != napi::sys::Status::napi_ok {
                 return Err(read_failed(raw_env, "invalid numeric query value"));
@@ -674,6 +691,7 @@ pub(crate) fn js_to_canonical_value(
         napi::sys::ValueType::napi_bigint => {
             let mut i = 0i64;
             let mut lossless = false;
+            // SAFETY: `raw_val` is a JS BigInt.
             let st = unsafe { napi::sys::napi_get_value_bigint_int64(raw_env, raw_val, &mut i, &mut lossless) };
             if st == napi::sys::Status::napi_ok && lossless {
                 return Ok(CanonicalValue::Int(i));
@@ -685,12 +703,14 @@ pub(crate) fn js_to_canonical_value(
         napi::sys::ValueType::napi_object => {
             // 1. Genuine JS `Date` (including cross-realm `Date`, rejecting spoofed prototypes).
             let mut is_date = false;
+            // SAFETY: `raw_env` and `raw_val` are valid handles on the current JS thread.
             let st = unsafe { napi::sys::napi_is_date(raw_env, raw_val, &mut is_date) };
             if st != napi::sys::Status::napi_ok {
                 return Err(read_failed(raw_env, "failed to inspect JS Date"));
             }
             if is_date {
                 let mut ms = 0.0f64;
+                // SAFETY: `raw_val` is a JS Date.
                 let st = unsafe { napi::sys::napi_get_date_value(raw_env, raw_val, &mut ms) };
                 if st != napi::sys::Status::napi_ok {
                     return Err(read_failed(raw_env, "failed to read JS Date timestamp"));
@@ -718,6 +738,7 @@ pub(crate) fn js_to_canonical_value(
 
             // 3. JS `Array`.
             let mut is_arr = false;
+            // SAFETY: `raw_env` and `raw_val` are valid handles on the current JS thread.
             let st = unsafe { napi::sys::napi_is_array(raw_env, raw_val, &mut is_arr) };
             if st != napi::sys::Status::napi_ok {
                 return Err(read_failed(raw_env, "failed to inspect JS array"));
@@ -743,11 +764,13 @@ pub(crate) fn js_to_canonical_value(
                     return Err(bad_arg("reserved key '__proto__' is not permitted"));
                 }
                 let mut val_raw = std::ptr::null_mut();
+                // SAFETY: `raw_val` is a JS object and `key_raw` one of its own string keys.
                 let st = unsafe { napi::sys::napi_get_property(env, raw_val, key_raw, &mut val_raw) };
                 if st != napi::sys::Status::napi_ok {
                     return Err(read_failed(env, format!("failed to read property '{key_str}'")));
                 }
                 let mut elem_type = napi::sys::ValueType::napi_undefined;
+                // SAFETY: `val_raw` is the property N-API just returned.
                 let st = unsafe { napi::sys::napi_typeof(env, val_raw, &mut elem_type) };
                 if st != napi::sys::Status::napi_ok {
                     return Err(read_failed(env, format!("failed to inspect property '{key_str}'")));
@@ -802,12 +825,14 @@ pub(crate) fn get_own_prop_raw(
     name: &str,
 ) -> Result<Option<napi::sys::napi_value>, Code> {
     let mut key_val = std::ptr::null_mut();
+    // SAFETY: pointer and length are those of the `str` `name`, which N-API copies.
     let st =
         unsafe { napi::sys::napi_create_string_utf8(raw_env, name.as_ptr().cast(), name.len() as isize, &mut key_val) };
     if st != napi::sys::Status::napi_ok {
         return Err(read_failed(raw_env, format!("failed to allocate key '{name}'")));
     }
     let mut has_own = false;
+    // SAFETY: `raw_obj` is a JS object and `key_val` the string just made.
     let st = unsafe { napi::sys::napi_has_own_property(raw_env, raw_obj, key_val, &mut has_own) };
     if st != napi::sys::Status::napi_ok {
         return Err(read_failed(raw_env, format!("failed to check property '{name}'")));
@@ -816,11 +841,13 @@ pub(crate) fn get_own_prop_raw(
         return Ok(None);
     }
     let mut val_raw = std::ptr::null_mut();
+    // SAFETY: `raw_obj` is a JS object and `key_val` the string just made.
     let st = unsafe { napi::sys::napi_get_property(raw_env, raw_obj, key_val, &mut val_raw) };
     if st != napi::sys::Status::napi_ok {
         return Err(read_failed(raw_env, format!("failed to read property '{name}'")));
     }
     let mut vtype = napi::sys::ValueType::napi_undefined;
+    // SAFETY: `val_raw` is the property N-API just returned.
     let st = unsafe { napi::sys::napi_typeof(raw_env, val_raw, &mut vtype) };
     if st != napi::sys::Status::napi_ok {
         return Err(read_failed(raw_env, format!("failed to inspect property '{name}'")));
@@ -841,15 +868,20 @@ pub(crate) fn canonical_value_to_raw(
     }
     let mut out = std::ptr::null_mut();
     let st = match val {
+        // SAFETY: `raw_env` is the environment of this JS thread, and `out` a local to write to.
         CanonicalValue::Null => unsafe { napi::sys::napi_get_null(raw_env, &mut out) },
+        // SAFETY: `raw_env` is the environment of this JS thread, and `out` a local to write to.
         CanonicalValue::Bool(b) => unsafe { napi::sys::napi_get_boolean(raw_env, *b, &mut out) },
         CanonicalValue::Int(i) => {
             if (-MAX_SAFE_JS_I64..=MAX_SAFE_JS_I64).contains(i) {
+                // SAFETY: `raw_env` is the environment of this JS thread, and `out` a local to write to.
                 unsafe { napi::sys::napi_create_double(raw_env, *i as f64, &mut out) }
             } else {
+                // SAFETY: `raw_env` is the environment of this JS thread, and `out` a local to write to.
                 unsafe { napi::sys::napi_create_bigint_int64(raw_env, *i, &mut out) }
             }
         }
+        // SAFETY: `raw_env` is the environment of this JS thread, and `out` a local to write to.
         CanonicalValue::Float(f) => unsafe { napi::sys::napi_create_double(raw_env, *f, &mut out) },
         CanonicalValue::Timestamp { ms, .. } => {
             if !(elmdb_wire::MIN_TIMESTAMP_MS..=elmdb_wire::MAX_TIMESTAMP_MS).contains(ms) {
@@ -859,18 +891,23 @@ pub(crate) fn canonical_value_to_raw(
                     elmdb_wire::MAX_TIMESTAMP_MS
                 )));
             }
+            // SAFETY: `raw_env` is the environment of this JS thread, and `out` a local to write to.
             unsafe { napi::sys::napi_create_date(raw_env, *ms as f64, &mut out) }
         }
+        // SAFETY: pointer and length are those of the string `s`, which N-API copies.
         CanonicalValue::String(s) | CanonicalValue::DanglingRef(s) => unsafe {
             napi::sys::napi_create_string_utf8(raw_env, s.as_ptr().cast(), s.len() as isize, &mut out)
         },
         CanonicalValue::EntityRef(k) => {
             let s = format!("__entity_key:{k}");
+            // SAFETY: pointer and length are those of the string `s`, which N-API copies.
             unsafe { napi::sys::napi_create_string_utf8(raw_env, s.as_ptr().cast(), s.len() as isize, &mut out) }
         }
         CanonicalValue::Bytes(b) => {
             let mut data_ptr = std::ptr::null_mut();
             let mut ab = std::ptr::null_mut();
+            // SAFETY: `raw_env` is the environment of this JS thread, and both out-pointers are locals of the type
+            // N-API writes.
             let st = unsafe { napi::sys::napi_create_arraybuffer(raw_env, b.len(), &mut data_ptr, &mut ab) };
             if st != napi::sys::Status::napi_ok {
                 clear_pending_exception(raw_env);
@@ -883,6 +920,7 @@ pub(crate) fn canonical_value_to_raw(
                 // SAFETY: `napi_create_arraybuffer` allocated `b.len()` writable bytes at `data_ptr`.
                 unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), data_ptr.cast::<u8>(), b.len()) };
             }
+            // SAFETY: `ab` is the ArrayBuffer just made, of `b.len()` bytes, and the view starts at 0.
             unsafe {
                 napi::sys::napi_create_typedarray(
                     raw_env,
@@ -895,6 +933,7 @@ pub(crate) fn canonical_value_to_raw(
             }
         }
         CanonicalValue::Array(items) => {
+            // SAFETY: the environment is that of this JS thread, and the out-pointer a local to write to.
             let st = unsafe { napi::sys::napi_create_array_with_length(raw_env, items.len(), &mut out) };
             if st != napi::sys::Status::napi_ok {
                 clear_pending_exception(raw_env);
@@ -908,6 +947,7 @@ pub(crate) fn canonical_value_to_raw(
                     let elem = canonical_value_to_raw(raw_env, item, depth + 1)?;
                     let idx_u32 = u32::try_from(base + offset)
                         .map_err(|_| napi::Error::from_reason("JS array length exceeds u32::MAX"))?;
+                    // SAFETY: `out` is the array made above and `elem` a value made on the same `raw_env`.
                     let st = unsafe { napi::sys::napi_set_element(raw_env, out, idx_u32, elem) };
                     if st != napi::sys::Status::napi_ok {
                         clear_pending_exception(raw_env);
@@ -918,6 +958,7 @@ pub(crate) fn canonical_value_to_raw(
             napi::sys::Status::napi_ok
         }
         CanonicalValue::Object(entries) => {
+            // SAFETY: `raw_env` is the environment of this JS thread, and `out` a local to write to.
             let st = unsafe { napi::sys::napi_create_object(raw_env, &mut out) };
             if st != napi::sys::Status::napi_ok {
                 clear_pending_exception(raw_env);
@@ -948,6 +989,7 @@ pub(crate) fn set_own_prop_utf8(
     val: napi::sys::napi_value,
 ) -> napi::Result<()> {
     let mut key_val = std::ptr::null_mut();
+    // SAFETY: pointer and length are those of the `str` `key`, which N-API copies.
     let st =
         unsafe { napi::sys::napi_create_string_utf8(raw_env, key.as_ptr().cast(), key.len() as isize, &mut key_val) };
     if st != napi::sys::Status::napi_ok {
@@ -968,6 +1010,8 @@ pub(crate) fn set_own_prop_utf8(
                 | napi::sys::PropertyAttributes::configurable,
             data: std::ptr::null_mut(),
         };
+        // SAFETY: `desc` is the one descriptor the count names, and lives through the call; `obj`, `key_val` and `val`
+        // are valid handles.
         let st = unsafe { napi::sys::napi_define_properties(raw_env, obj, 1, &desc) };
         if st != napi::sys::Status::napi_ok {
             clear_pending_exception(raw_env);
@@ -975,6 +1019,7 @@ pub(crate) fn set_own_prop_utf8(
         }
         return Ok(());
     }
+    // SAFETY: `obj` is a JS object, `key_val` the string just made, and `val` a valid handle.
     let st = unsafe { napi::sys::napi_set_property(raw_env, obj, key_val, val) };
     if st != napi::sys::Status::napi_ok {
         clear_pending_exception(raw_env);
@@ -985,6 +1030,7 @@ pub(crate) fn set_own_prop_utf8(
 
 pub(crate) fn raw_utf8_str(raw_env: napi::sys::napi_env, s: &str) -> napi::Result<napi::sys::napi_value> {
     let mut out = std::ptr::null_mut();
+    // SAFETY: pointer and length are those of the string `s`, which N-API copies.
     let st = unsafe { napi::sys::napi_create_string_utf8(raw_env, s.as_ptr().cast(), s.len() as isize, &mut out) };
     if st != napi::sys::Status::napi_ok {
         clear_pending_exception(raw_env);
@@ -996,8 +1042,10 @@ pub(crate) fn raw_utf8_str(raw_env: napi::sys::napi_env, s: &str) -> napi::Resul
 pub(crate) fn raw_u64(raw_env: napi::sys::napi_env, n: u64) -> napi::Result<napi::sys::napi_value> {
     let mut out = std::ptr::null_mut();
     let st = if n <= MAX_SAFE_JS_U64 {
+        // SAFETY: `raw_env` is the environment of this JS thread, and `out` a local to write to.
         unsafe { napi::sys::napi_create_double(raw_env, n as f64, &mut out) }
     } else {
+        // SAFETY: `raw_env` is the environment of this JS thread, and `out` a local to write to.
         unsafe { napi::sys::napi_create_bigint_uint64(raw_env, n, &mut out) }
     };
     if st != napi::sys::Status::napi_ok {
@@ -1009,6 +1057,7 @@ pub(crate) fn raw_u64(raw_env: napi::sys::napi_env, n: u64) -> napi::Result<napi
 
 pub(crate) fn raw_f64(raw_env: napi::sys::napi_env, f: f64) -> napi::Result<napi::sys::napi_value> {
     let mut out = std::ptr::null_mut();
+    // SAFETY: `raw_env` is the environment of this JS thread, and `out` a local to write to.
     let st = unsafe { napi::sys::napi_create_double(raw_env, f, &mut out) };
     if st != napi::sys::Status::napi_ok {
         clear_pending_exception(raw_env);
@@ -1019,6 +1068,7 @@ pub(crate) fn raw_f64(raw_env: napi::sys::napi_env, f: f64) -> napi::Result<napi
 
 pub(crate) fn raw_bool(raw_env: napi::sys::napi_env, b: bool) -> napi::Result<napi::sys::napi_value> {
     let mut out = std::ptr::null_mut();
+    // SAFETY: `raw_env` is the environment of this JS thread, and `out` a local to write to.
     let st = unsafe { napi::sys::napi_get_boolean(raw_env, b, &mut out) };
     if st != napi::sys::Status::napi_ok {
         clear_pending_exception(raw_env);
@@ -1029,6 +1079,7 @@ pub(crate) fn raw_bool(raw_env: napi::sys::napi_env, b: bool) -> napi::Result<na
 
 pub(crate) fn raw_null(raw_env: napi::sys::napi_env) -> napi::Result<napi::sys::napi_value> {
     let mut out = std::ptr::null_mut();
+    // SAFETY: `raw_env` is the environment of this JS thread, and `out` a local to write to.
     let st = unsafe { napi::sys::napi_get_null(raw_env, &mut out) };
     if st != napi::sys::Status::napi_ok {
         clear_pending_exception(raw_env);
@@ -1039,6 +1090,7 @@ pub(crate) fn raw_null(raw_env: napi::sys::napi_env) -> napi::Result<napi::sys::
 
 pub(crate) fn raw_obj(raw_env: napi::sys::napi_env) -> napi::Result<napi::sys::napi_value> {
     let mut out = std::ptr::null_mut();
+    // SAFETY: `raw_env` is the environment of this JS thread, and `out` a local to write to.
     let st = unsafe { napi::sys::napi_create_object(raw_env, &mut out) };
     if st != napi::sys::Status::napi_ok {
         clear_pending_exception(raw_env);
@@ -1053,6 +1105,7 @@ pub(crate) fn raw_arr<T>(
     mut encode: impl FnMut(napi::sys::napi_env, &T) -> napi::Result<napi::sys::napi_value>,
 ) -> napi::Result<napi::sys::napi_value> {
     let mut out = std::ptr::null_mut();
+    // SAFETY: the environment is that of this JS thread, and the out-pointer a local to write to.
     let st = unsafe { napi::sys::napi_create_array_with_length(raw_env, items.len(), &mut out) };
     if st != napi::sys::Status::napi_ok {
         clear_pending_exception(raw_env);
@@ -1066,6 +1119,7 @@ pub(crate) fn raw_arr<T>(
             let elem = encode(raw_env, item)?;
             let idx_u32 = u32::try_from(base + offset)
                 .map_err(|_| napi::Error::from_reason("JS array length exceeds u32::MAX"))?;
+            // SAFETY: `out` is the array made above and `elem` a value made on the same `raw_env`.
             let st = unsafe { napi::sys::napi_set_element(raw_env, out, idx_u32, elem) };
             if st != napi::sys::Status::napi_ok {
                 clear_pending_exception(raw_env);
@@ -1123,6 +1177,7 @@ pub(crate) fn set_prop_interned(
     key: napi::sys::napi_value,
     val: napi::sys::napi_value,
 ) -> napi::Result<()> {
+    // SAFETY: the caller made `obj`, `key` and `val` on `raw_env`, in scopes that are still open.
     let st = unsafe { napi::sys::napi_set_property(raw_env, obj, key, val) };
     if st != napi::sys::Status::napi_ok {
         clear_pending_exception(raw_env);
@@ -1240,6 +1295,7 @@ pub(crate) fn canonical_row_opt_to_js(env: &Env, row: Option<&CanonicalRow>) -> 
         Some(r) => canonical_row_to_raw(env.raw(), r),
     }
     .map_err(|e| napi::Error::new(Code::from(ErrorCode::Internal), e.reason.clone()))?;
+    // SAFETY: `raw` was made just above in `env`.
     unsafe { Unknown::from_napi_value(env.raw(), raw) }
         .map_err(|e| napi::Error::new(Code::from(ErrorCode::Internal), e.reason.clone()))
 }
@@ -1259,6 +1315,7 @@ pub(crate) fn canonical_edges_to_js(env: &Env, edges: &[CanonicalRelationRow]) -
         Ok(obj)
     })
     .map_err(|e| napi::Error::new(Code::from(ErrorCode::Internal), e.reason.clone()))?;
+    // SAFETY: `raw` was made just above in `env`.
     unsafe { Unknown::from_napi_value(env.raw(), raw) }
         .map_err(|e| napi::Error::new(Code::from(ErrorCode::Internal), e.reason.clone()))
 }
@@ -1279,6 +1336,7 @@ pub(crate) fn canonical_hit_to_raw(
         for (field, spans) in hl.as_ref() {
             let spans_arr = raw_arr(raw_env, spans, |env, &(el, s, e)| {
                 let mut tuple = std::ptr::null_mut();
+                // SAFETY: the environment is that of this JS thread, and the out-pointer a local to write to.
                 let st = unsafe { napi::sys::napi_create_array_with_length(env, 3, &mut tuple) };
                 if st != napi::sys::Status::napi_ok {
                     clear_pending_exception(env);
@@ -1288,6 +1346,7 @@ pub(crate) fn canonical_hit_to_raw(
                     .into_iter()
                     .enumerate()
                 {
+                    // SAFETY: `tuple` is the array made above and `val` a number made on the same `env`.
                     let st = unsafe { napi::sys::napi_set_element(env, tuple, i as u32, val) };
                     if st != napi::sys::Status::napi_ok {
                         clear_pending_exception(env);
@@ -1360,6 +1419,7 @@ pub(crate) fn canonical_answer_to_js(env: &Env, ans: &CanonicalQueryAnswer) -> n
             set_own_prop_utf8(raw_env, obj, "kind", raw_utf8_str(raw_env, "groupCounts")?)?;
             let g_arr = raw_arr(raw_env, groups, |e, (k, c)| {
                 let mut pair = std::ptr::null_mut();
+                // SAFETY: the environment is that of this JS thread, and the out-pointer a local to write to.
                 let st = unsafe { napi::sys::napi_create_array_with_length(e, 2, &mut pair) };
                 if st != napi::sys::Status::napi_ok {
                     clear_pending_exception(e);
@@ -1367,6 +1427,7 @@ pub(crate) fn canonical_answer_to_js(env: &Env, ans: &CanonicalQueryAnswer) -> n
                 }
                 let kv = canonical_value_to_raw(e, k, 0)?;
                 let cv = raw_u64(e, *c)?;
+                // SAFETY: `pair` is the array made above, and both values were made on the same `e`.
                 unsafe {
                     if napi::sys::napi_set_element(e, pair, 0, kv) != napi::sys::Status::napi_ok
                         || napi::sys::napi_set_element(e, pair, 1, cv) != napi::sys::Status::napi_ok
@@ -1383,6 +1444,7 @@ pub(crate) fn canonical_answer_to_js(env: &Env, ans: &CanonicalQueryAnswer) -> n
             set_own_prop_utf8(raw_env, obj, "kind", raw_utf8_str(raw_env, "groups")?)?;
             let g_arr = raw_arr(raw_env, groups, |e, (k, ids)| {
                 let mut pair = std::ptr::null_mut();
+                // SAFETY: the environment is that of this JS thread, and the out-pointer a local to write to.
                 let st = unsafe { napi::sys::napi_create_array_with_length(e, 2, &mut pair) };
                 if st != napi::sys::Status::napi_ok {
                     clear_pending_exception(e);
@@ -1390,6 +1452,7 @@ pub(crate) fn canonical_answer_to_js(env: &Env, ans: &CanonicalQueryAnswer) -> n
                 }
                 let kv = canonical_value_to_raw(e, k, 0)?;
                 let id_arr = raw_arr(e, ids, |env2, s| raw_utf8_str(env2, s))?;
+                // SAFETY: `pair` is the array made above, and both values were made on the same `e`.
                 unsafe {
                     if napi::sys::napi_set_element(e, pair, 0, kv) != napi::sys::Status::napi_ok
                         || napi::sys::napi_set_element(e, pair, 1, id_arr) != napi::sys::Status::napi_ok
@@ -1406,6 +1469,7 @@ pub(crate) fn canonical_answer_to_js(env: &Env, ans: &CanonicalQueryAnswer) -> n
             set_own_prop_utf8(raw_env, obj, "kind", raw_utf8_str(raw_env, "degrees")?)?;
             let d_arr = raw_arr(raw_env, degrees, |e, (id, d)| {
                 let mut pair = std::ptr::null_mut();
+                // SAFETY: the environment is that of this JS thread, and the out-pointer a local to write to.
                 let st = unsafe { napi::sys::napi_create_array_with_length(e, 2, &mut pair) };
                 if st != napi::sys::Status::napi_ok {
                     clear_pending_exception(e);
@@ -1413,6 +1477,7 @@ pub(crate) fn canonical_answer_to_js(env: &Env, ans: &CanonicalQueryAnswer) -> n
                 }
                 let iv = raw_utf8_str(e, id)?;
                 let dv = raw_u64(e, *d)?;
+                // SAFETY: `pair` is the array made above, and both values were made on the same `e`.
                 unsafe {
                     if napi::sys::napi_set_element(e, pair, 0, iv) != napi::sys::Status::napi_ok
                         || napi::sys::napi_set_element(e, pair, 1, dv) != napi::sys::Status::napi_ok
@@ -1454,6 +1519,7 @@ pub(crate) fn canonical_answer_to_js(env: &Env, ans: &CanonicalQueryAnswer) -> n
     if let Some(ref cur) = ans.next_cursor {
         set_own_prop_utf8(raw_env, obj, "nextCursor", raw_utf8_str(raw_env, cur)?)?;
     }
+    // SAFETY: `obj` was made just above in `raw_env`.
     unsafe { Unknown::from_napi_value(raw_env, obj) }
 }
 

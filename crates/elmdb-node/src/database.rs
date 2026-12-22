@@ -358,6 +358,8 @@ impl Database {
             *thrown_js = Some(napi::Error::from_status(napi::Status::from(recv_st)));
             return Err(ElmdbError::new(ErrorCode::Cancelled, "JS transaction receiver lookup failed"));
         }
+        // SAFETY: `recv` is `undefined`, `raw_fn` a JS function, and with a count of 0 the null argument list is not
+        // read.
         let call_st = unsafe { napi::sys::napi_call_function(raw_env, recv, raw_fn, 0, std::ptr::null(), &mut ret) };
         if call_st != napi::sys::Status::napi_ok {
             *thrown_raw_exc = take_pending_exception(raw_env);
@@ -477,6 +479,7 @@ impl Database {
                         if elmdb_err.code == ErrorCode::Cancelled
                             && let Some(raw_exc) = thrown_raw_exc
                         {
+                            // SAFETY: `raw_exc` was taken from `raw_env` as its pending exception, during this call.
                             let _ = unsafe { napi::sys::napi_throw(raw_env, raw_exc) };
                             Err(napi::Error::from_status(napi::Status::PendingException))
                         } else if elmdb_err.code == ErrorCode::Cancelled
@@ -1113,6 +1116,7 @@ impl Database {
                     set_raw("error", err_obj)?;
                 }
             }
+            // SAFETY: `obj` was made just above in `raw_env`.
             unsafe { Unknown::from_napi_value(raw_env, obj) }
                 .map_err(|e| napi::Error::new(Code::from(ErrorCode::Internal), e.reason))
         })
@@ -1152,6 +1156,7 @@ impl Database {
             };
             set_own_prop_utf8(raw_env, obj, "nextWakeDelayMs", delay_val).map_err(map_e)?;
             set_own_prop_utf8(raw_env, obj, "settled", raw_bool(raw_env, t.settled).map_err(map_e)?).map_err(map_e)?;
+            // SAFETY: `obj` was made just above in `raw_env`.
             unsafe { Unknown::from_napi_value(raw_env, obj) }.map_err(map_e)
         })
     }
@@ -1251,6 +1256,7 @@ impl Database {
                     if elmdb_err.code == ErrorCode::Cancelled
                         && let Some(raw_exc) = thrown_raw_exc
                     {
+                        // SAFETY: `raw_exc` was taken from `raw_env` as its pending exception, during this call.
                         let _ = unsafe { napi::sys::napi_throw(raw_env, raw_exc) };
                         Err(napi::Error::from_status(napi::Status::PendingException))
                     } else if elmdb_err.code == ErrorCode::Cancelled
@@ -1539,6 +1545,7 @@ impl Database {
                                 let obj = raw_obj(raw_env)?;
                                 set_own_prop_utf8(raw_env, obj, "state", raw_utf8_str(raw_env, "durable")?)?;
                                 set_own_prop_utf8(raw_env, obj, "durableSeq", raw_u64(raw_env, safe)?)?;
+                                // SAFETY: `obj` was made just above in `raw_env`.
                                 unsafe { Unknown::from_napi_value(raw_env, obj) }
                             }
                             Err(hw_err) => {
@@ -1550,6 +1557,7 @@ impl Database {
                             let raw_env = env.raw();
                             let obj = raw_obj(raw_env)?;
                             set_own_prop_utf8(raw_env, obj, "state", raw_utf8_str(raw_env, "lost")?)?;
+                            // SAFETY: `obj` was made just above in `raw_env`.
                             unsafe { Unknown::from_napi_value(raw_env, obj) }
                         }
                         Err(hw_err) => {
@@ -1559,8 +1567,8 @@ impl Database {
                     });
                 }),
             );
-            // SAFETY: `promise` is a live N-API Promise created on `env`.
             let raw = promise.raw();
+            // SAFETY: `raw` is the promise just created on `env`.
             unsafe { Unknown::from_napi_value(env.raw(), raw) }
                 .map_err(|e| napi::Error::new(Code::from(ErrorCode::Internal), e.reason))
         })
@@ -1687,6 +1695,7 @@ impl Database {
             set_own_prop_utf8(raw_env, out, "next", next_obj).map_err(map_e)?;
             set_own_prop_utf8(raw_env, out, "complete", raw_bool(raw_env, page.complete).map_err(map_e)?)
                 .map_err(map_e)?;
+            // SAFETY: `out` was made just above in `raw_env`.
             unsafe { Unknown::from_napi_value(raw_env, out) }.map_err(map_e)
         })
     }
@@ -1709,9 +1718,11 @@ impl Database {
             let map_e = |e: napi::Error| napi::Error::new(Code::from(ErrorCode::Internal), e.reason);
             let Some(cur) = cur_opt else {
                 let n = raw_null(raw_env).map_err(map_e)?;
+                // SAFETY: `n` was made just above in `raw_env`.
                 return unsafe { Unknown::from_napi_value(raw_env, n) }.map_err(map_e);
             };
             let raw = stored_cursor_to_raw(raw_env, &cur, self.inner.pending_commit_seq())?;
+            // SAFETY: `raw` was made just above in `raw_env`.
             unsafe { Unknown::from_napi_value(raw_env, raw) }.map_err(map_e)
         })
     }
@@ -1794,6 +1805,7 @@ impl Database {
             let stored = self.inner.advance_cursor(&name, expected.as_ref(), &parsed).map_err(to_js)?;
             let raw_env = env.raw();
             let raw = stored_cursor_to_raw(raw_env, &stored, self.inner.pending_commit_seq())?;
+            // SAFETY: `raw` was made just above in `raw_env`.
             unsafe { Unknown::from_napi_value(raw_env, raw) }
                 .map_err(|e| napi::Error::new(Code::from(ErrorCode::Internal), e.reason))
         })

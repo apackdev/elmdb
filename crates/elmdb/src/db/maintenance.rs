@@ -329,6 +329,9 @@ impl Database {
     /// Destroys all entities belonging to an archived type in a single atomic transaction.
     /// Routes through `transact_scoped_with_receipt` so both Rust and host/JS `beforeCommit` hooks
     /// run, live watches receive direct deltas, and 0-row purges abort without bumping `commit_seq`.
+    ///
+    /// A second commit then releases the definition of the type: a later schema may give the type other
+    /// fields, and its short code to another type. If only that commit fails, purging again completes it.
     pub fn purge_archived(&self, type_name: &str) -> Result<u64> {
         let eng = self.enter_op()?;
         self.require_writable()?;
@@ -354,6 +357,9 @@ impl Database {
                 Ok(count)
             })
         })?;
+        if let Some(compiled) = eng.release_archived_type(type_name)? {
+            self.schema_change_committed(&eng, &compiled);
+        }
         Ok(count)
     }
 

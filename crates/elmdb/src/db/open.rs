@@ -161,7 +161,7 @@ impl Database {
     /// Refreshes the plan cache and every watch after a schema change has committed.
     ///
     /// The change is durable state by now, so nothing here may turn it into an error for the caller.
-    fn schema_change_committed(&self, eng: &EngineHandle, compiled: &CompiledSchema) {
+    pub(super) fn schema_change_committed(&self, eng: &EngineHandle, compiled: &CompiledSchema) {
         let position = retry_on_snapshot_expired(|| {
             eng.with_read_pinned(|ro, schema| {
                 Ok((read_commit_seq(ro, &eng.dbs())?, read_maint_seq(ro, &eng.dbs())?, schema.epoch))

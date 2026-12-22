@@ -524,7 +524,7 @@ impl Database {
     }
 
     /// Atomically increments generic transactional counter `name` iff the new value is `<= max_value`
-    /// (never mutating or committing LMDB when the bound would be exceeded).
+    /// (changing nothing when the bound would be exceeded).
     pub fn next_counter_bounded(&self, name: &str, max_value: u64) -> Result<u64> {
         let eng = self.enter_op()?;
         self.forbid_inside_read_scope("nextCounter")?;
@@ -562,7 +562,7 @@ impl Database {
         Ok(())
     }
 
-    /// Runs an atomic read-write closure inside a single LMDB write transaction (Rust `&mut TxnCtx` API).
+    /// Runs an atomic read-write closure inside a single write transaction (Rust `&mut TxnCtx` API).
     /// Routes through the unified `transact_scoped` hook/commit pipeline so both Rust and host/JS
     /// `beforeCommit` hooks run, live watches receive direct delta notifications, and read-only/empty
     /// closures abort cleanly without bumping `commit_seq`.

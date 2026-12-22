@@ -1,5 +1,4 @@
-//! Unified clean-room elmdb v2 `Database` facade composing:
-//! `elmdb-hardwood` + `elmdb-os` + `elmdb-engine` + `elmdb-projections` + `elmdb-vec` + `elmdb-query` + `elmdb-invalidation`.
+//! The `Database` facade: opens a database and joins storage, engine, indexes, queries and live watches.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;

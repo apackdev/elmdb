@@ -14,7 +14,9 @@ use crate::read_set::WatchId;
 
 /// Default minimum gap between successive runs of the same watch (`16ms` ≈ 1 frame at 60 Hz).
 pub const DEFAULT_MIN_GAP_MS: u64 = 16;
-/// Default adaptive multiplier (`4 * last_cost_ms`, capping single-watch CPU share to <= 20%).
+/// Default adaptive multiplier: the next run may start `4 * last_cost_ms` after the last one. A drain
+/// passes the time at which it claimed the watch, so the gap counts from the start of a run and
+/// caps one watch at about 25% of a core.
 pub const DEFAULT_ADAPTIVE_MULTIPLIER: u64 = 4;
 /// Default cooperative turn slice budget (`8ms`).
 pub const DEFAULT_TURN_SLICE_MS: u64 = 8;

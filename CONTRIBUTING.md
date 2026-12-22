@@ -27,8 +27,20 @@ their pull requests pass the check without an individual signature.
 
 ## Making a change
 
-Read [`docs/architecture/design.md`](docs/architecture/design.md) first, and the document that owns the part you are
-changing; [`docs/README.md`](docs/README.md) says what each holds. [CLAUDE.md](CLAUDE.md) lists the checks a change
+Start with [CLAUDE.md](CLAUDE.md), whose table says what each crate and package does. Then read the document that owns
+the part you are changing:
+
+| You are changing | Read |
+|---|---|
+| Storage, durability, cursors or cross-process behavior | [The storage contract](docs/v3/seam.md) |
+| Anything callers see: the API, schemas, errors or migration | [The v3 API decisions](docs/v3/api-decisions.md) |
+| Queries, indexes, watches or the wire format | [The base design](docs/architecture/v2-design.md); the two documents above win where they differ |
+| Tests or CI | [Testing](docs/architecture/testing.md) |
+
+`docs/architecture/design.md` and the documents beside it that [`docs/README.md`](docs/README.md) marks as superseded
+describe v1, so don't design against them.
+
+[CLAUDE.md](CLAUDE.md) also lists the checks a change
 must pass and the repository's rules: its vocabulary, how errors and comments are written, and that a new check is
 shown failing once. Before you push, run them in one command:
 

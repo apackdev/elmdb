@@ -1,4 +1,8 @@
-# Roadmap
+# Roadmap (v1, historical)
+
+> This is the plan for v1, which stored data in LMDB. V3 replaced it and changed the storage format, so nothing here is
+> a commitment or a description of the current library. For v3, read the [API decisions](v3/api-decisions.md) and the
+> [storage contract](v3/seam.md).
 
 What is built, the road to 1.0, what is designed and waiting, and what comes later.
 

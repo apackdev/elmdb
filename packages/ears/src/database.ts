@@ -138,6 +138,7 @@ export interface EarsDatabase {
   stopWatches(): void;
   readTrackedWatch(watchId: number, callback: () => unknown): { value: unknown; readSeq: number };
   trackedWatchChanged(watchId: number): boolean;
+  trackedWatchesChanged(watchIds: ReadonlyArray<number>): { changed: Array<number>; commit: number };
   unregisterTrackedWatch(watchId: number): boolean;
   driveBackgroundWork(maxEntities?: number | undefined | null): boolean;
   sync(): void;

@@ -136,6 +136,11 @@ export declare class Database {
    * its last tracked snapshot (0 disk reads on hardwood's in-memory commit journal).
    */
   trackedWatchChanged(watchId: number): boolean
+  /**
+   * Asks `trackedWatchChanged` about every watch in `watchIds` with one call. `commit` is read before the check, so
+   * what another process commits meanwhile is never taken for something these watches have seen.
+   */
+  trackedWatchesChanged(watchIds: ReadonlyArray<number>): TrackedWatchCheck
   /** Releases the tracked read ranges recorded for closure watch `watch_id`. */
   unregisterTrackedWatch(watchId: number): boolean
   driveBackgroundWork(maxEntities?: number | undefined | null): boolean
@@ -192,6 +197,14 @@ export interface OpenOptions {
   unsafeTestFeedCapSegments?: number
   /** Test-only no-sync mode forwarded to `hardwood::Options::test_no_sync` (`api-decisions.md` §6). */
   unsafeTestNoSync?: boolean
+}
+
+/** Return value of `trackedWatchesChanged`. */
+export interface TrackedWatchCheck {
+  /** The watches that may read something else now, in the order they were asked about. */
+  changed: Array<number>
+  /** The other watches would read the same as before at this commit. */
+  commit: number
 }
 
 /**

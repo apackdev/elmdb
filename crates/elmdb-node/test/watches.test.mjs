@@ -164,6 +164,33 @@ test('readTrackedWatch / trackedWatchChanged / unregisterTrackedWatch enforce re
   assert.equal(db.unregisterTrackedWatch(1), false);
 });
 
+test('trackedWatchesChanged answers for many tracked watches at once, as of a commit read before the check', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'elmdb-tracked-watches-'));
+  const db = Database.open(dir, { schema, unsafeTestNoSync: true });
+  t.after(() => {
+    try { db.close(); } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  const write = (fn) => {
+    db.executeWireBatch(buildWireBatch(fn));
+    return db.lastCommit();
+  };
+  write((b) => { for (const id of ['a', 'b', 'c']) b.create('Task', { title: id, done: false }, id); });
+  for (const [index, id] of ['a', 'b', 'c'].entries()) db.readTrackedWatch(index + 1, () => db.get(id));
+  assert.deepEqual(db.trackedWatchesChanged([1, 2, 3]), { changed: [], commit: db.lastCommit() });
+
+  write((b) => { b.patch('b', { title: 'new' }); });
+  const commit = write((b) => { b.create('Other', { name: 'noise' }); });
+  assert.deepEqual(db.trackedWatchesChanged([3, 2, 1]), { changed: [2], commit });
+  assert.deepEqual(db.trackedWatchesChanged([]), { changed: [], commit });
+  // One it knows nothing about has to be read, as trackedWatchChanged says of it.
+  assert.deepEqual(db.trackedWatchesChanged([1, 99]), { changed: [99], commit });
+
+  for (const bad of [[0], [1.5], ['1'], [NaN], null, { length: 1 }, new Array(0xffffffff)]) {
+    assert.throws(() => db.trackedWatchesChanged(bad), { code: 'INVALID_ARGUMENT' });
+  }
+  assert.throws(() => db.transact(() => db.trackedWatchesChanged([1])), { code: 'INVALID_ARGUMENT' });
+});
+
 test('changedSince refuses a type name that is no type, a former name included, inside and outside a read', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'elmdb-feed-names-'));
   const db = Database.open(dir, { schema: { types: { Doc: { fields: {} } } }, unsafeTestNoSync: true });

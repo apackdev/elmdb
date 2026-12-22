@@ -112,6 +112,15 @@ pub struct WatchRerun {
     pub changed: bool,
 }
 
+/// Return value of `trackedWatchesChanged`.
+#[napi(object)]
+pub struct TrackedWatchCheck {
+    /// The watches that may read something else now, in the order they were asked about.
+    pub changed: Vec<f64>,
+    /// The other watches would read the same as before at this commit.
+    pub commit: f64,
+}
+
 /// Return value of `nextDueWatch`.
 #[napi(object)]
 pub struct NextDueWatch {

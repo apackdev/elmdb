@@ -303,25 +303,23 @@ pub(crate) fn parse_embedding(raw_env: napi::sys::napi_env, raw_val: napi::sys::
     Ok(vector)
 }
 
+/// Reads a finite JS number, or refuses with `expected`. Any other value is refused, never converted.
+pub(crate) fn finite_number(
+    raw_env: napi::sys::napi_env,
+    raw_val: napi::sys::napi_value,
+    expected: &str,
+) -> Result<f64, Code> {
+    let mut number = 0.0f64;
+    // SAFETY: `raw_env` and `raw_val` are valid on the current JS thread. N-API checks the type of `raw_val` itself.
+    let st = unsafe { napi::sys::napi_get_value_double(raw_env, raw_val, &mut number) };
+    if st != napi::sys::Status::napi_ok || !number.is_finite() {
+        return Err(read_failed(raw_env, expected));
+    }
+    Ok(number)
+}
+
 pub(crate) fn parse_finite_f32(raw_env: napi::sys::napi_env, raw_val: napi::sys::napi_value) -> Result<f32, Code> {
-    let mut vtype = napi::sys::ValueType::napi_undefined;
-    // SAFETY: `raw_env` and `raw_val` are valid on the current JS thread.
-    let st = unsafe { napi::sys::napi_typeof(raw_env, raw_val, &mut vtype) };
-    if st != napi::sys::Status::napi_ok {
-        return Err(read_failed(raw_env, "failed to inspect embedding component"));
-    }
-    if vtype != napi::sys::ValueType::napi_number {
-        return Err(bad_arg("embedding components must be finite numbers"));
-    }
-    let mut f = 0.0f64;
-    let st = unsafe { napi::sys::napi_get_value_double(raw_env, raw_val, &mut f) };
-    if st != napi::sys::Status::napi_ok {
-        return Err(read_failed(raw_env, "failed to read embedding component"));
-    }
-    if !f.is_finite() {
-        return Err(bad_arg("embedding components must be finite numbers"));
-    }
-    let out = f as f32;
+    let out = finite_number(raw_env, raw_val, "embedding components must be finite numbers")? as f32;
     if !out.is_finite() {
         return Err(bad_arg("embedding component overflows f32 range"));
     }

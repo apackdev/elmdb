@@ -47,7 +47,53 @@ afterEach(() => {
   temps.disposeAll();
 });
 
+/** Counts the calls into the native handle, whoever makes them. */
+function countNativeCalls(database: EarsDatabase): { reset(): void; readonly calls: Readonly<Record<string, number>> } {
+  let calls: Record<string, number> = {};
+  const target = database as unknown as Record<string, unknown>;
+  for (const [name, { value }] of Object.entries(Object.getOwnPropertyDescriptors(Database.prototype))) {
+    if (name === 'constructor' || typeof value !== 'function') continue;
+    const call = target[name] as (...args: unknown[]) => unknown;
+    target[name] = (...args: unknown[]): unknown => {
+      calls[name] = (calls[name] ?? 0) + 1;
+      return Reflect.apply(call, database, args);
+    };
+  }
+  return { reset: () => { calls = {}; }, get calls() { return calls; } };
+}
+
 describe('@elmdb/ears sans-I/O WatchPump', () => {
+  it('checks every closure watch after a write in one native call, and reads only those it touched', () => {
+    const { database } = temps.open({ schema: watchSchema });
+    const native = countNativeCalls(database);
+    const clock = createFakeClock();
+    const engine = createEarsEngine({ database, clock });
+    const heard: string[] = [];
+    engine.batch(b => { for (let i = 0; i < 100; i++) b.create('Task', { title: 'a', done: false }, `t${i}`); });
+    for (let i = 0; i < 100; i++) {
+      engine.watch(() => engine.get(`t${i}`)!.fields.title, title => { heard.push(`t${i}=${String(title)}`); });
+    }
+    clock.advance(1);
+    expect(heard).toHaveLength(100);
+    heard.length = 0;
+
+    native.reset();
+    engine.create('Other', { name: 'noise' });
+    clock.advance(5);
+    expect(heard).toEqual([]);
+    const { executeWireBatch, ...checks } = native.calls;
+    expect(executeWireBatch).toBe(1);
+    expect(checks['trackedWatchesChanged']).toBe(1);
+    expect(Object.values(checks).reduce((sum, count) => sum + count, 0)).toBeLessThan(10);
+
+    native.reset();
+    engine.patch('t7', { title: 'b' });
+    clock.advance(5);
+    expect(heard).toEqual(['t7=b']);
+    expect(native.calls['readTrackedWatch']).toBe(1);
+    expect(Object.values(native.calls).reduce((sum, count) => sum + count, 0)).toBeLessThan(20);
+  });
+
   it('captures the published head after default transactions, raw receipts and aborts', async () => {
     const handle = temps.open({ schema: watchSchema });
     const clock = createFakeClock();

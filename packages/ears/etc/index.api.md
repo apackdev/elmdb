@@ -458,6 +458,11 @@ export interface EarsDatabase {
     // (undocumented)
     trackedWatchChanged(watchId: number): boolean;
     // (undocumented)
+    trackedWatchesChanged(watchIds: ReadonlyArray<number>): {
+        changed: Array<number>;
+        commit: number;
+    };
+    // (undocumented)
     transact(callback: () => unknown, options?: TransactOptions | undefined | null): unknown;
     // (undocumented)
     transactWithReceipt(callback: () => unknown, options?: TransactOptions | undefined | null): TransactReceipt<unknown>;

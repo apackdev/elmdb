@@ -1258,6 +1258,33 @@ impl Database {
         })
     }
 
+    /// Asks `trackedWatchChanged` about every watch in `watchIds` with one call. `commit` is read before the check, so
+    /// what another process commits meanwhile is never taken for something these watches have seen.
+    #[napi]
+    pub fn tracked_watches_changed(
+        &self,
+        env: Env,
+        #[napi(ts_arg_type = "ReadonlyArray<number>")] watch_ids: Unknown<'_>,
+    ) -> Result<TrackedWatchCheck, Code> {
+        self.health.guarded("Database.trackedWatchesChanged", || {
+            self.forbid_inside_read_view("trackedWatchesChanged")?;
+            self.inner.forbid_inside_txn("trackedWatchesChanged").map_err(to_js)?;
+            let watch_ids =
+                extract_bounded_array(env.raw(), watch_ids.raw(), MAX_JS_JSON_NODES, "watchIds", |raw_env, raw_id| {
+                    let id = finite_number(raw_env, raw_id, "watchIds must be whole numbers")?;
+                    Ok(whole("watchIds", Some(id), 1.0)?.expect("required"))
+                })?;
+            let commit = js_safe_seq_f64(self.inner.last_commit().map_err(to_js)?).map_err(to_js)?;
+            let mut changed = Vec::new();
+            for watch_id in watch_ids {
+                if self.inner.tracked_watch_changed(watch_id).map_err(to_js)? {
+                    changed.push(watch_id as f64);
+                }
+            }
+            Ok(TrackedWatchCheck { changed, commit })
+        })
+    }
+
     /// Releases the tracked read ranges recorded for closure watch `watch_id`.
     #[napi]
     pub fn unregister_tracked_watch(&self, watch_id: f64) -> Result<bool, Code> {

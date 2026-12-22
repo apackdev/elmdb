@@ -570,42 +570,46 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
   };
 
   /**
-   * Returns the pre-check head commit sequence when `entry`'s tracked read ranges are confirmed
-   * unchanged through that sequence, or `null` if the watch must re-run (or cannot be checked
-   * safely, e.g. while inside a write transaction).
+   * Asks with one native call which of `entries` would read the same as before, and gives those the commit that this
+   * holds for as their `lastCommit`. Returns the others, which have to read again. So do all of them where it cannot
+   * ask, as inside a write transaction.
    */
-  const checkTrackedCleanHead = (entry: ClosureWatchEntry): number | null => {
-    if (!entry.hasTracked || db.readOnly || isInWriteTxn()) return null;
+  const withoutClean = (entries: readonly ClosureWatchEntry[]): readonly ClosureWatchEntry[] => {
+    if (entries.length === 0) return entries;
     try {
-      // Capture `headBefore` BEFORE checking ranges so a concurrent cross-process commit landing
-      // after `trackedWatchChanged` can never be marked as already observed.
-      const headBefore = db.lastCommit();
-      return db.trackedWatchChanged(entry.watchId) ? null : headBefore;
+      let isChanged: (entry: ClosureWatchEntry) => boolean;
+      let commit: number;
+      if (db.readOnly) {
+        // A read-only refresh can replay the journal, so only an unchanged snapshot counts as clean.
+        const head = commit = db.lastCommit();
+        isChanged = entry => entry.lastCommit !== head;
+      } else {
+        if (isInWriteTxn()) return entries;
+        const checked = db.trackedWatchesChanged(entries.map(entry => entry.watchId));
+        const changed = new Set(checked.changed);
+        commit = checked.commit;
+        isChanged = entry => changed.has(entry.watchId);
+      }
+      const others: ClosureWatchEntry[] = [];
+      for (const entry of entries) {
+        if (!entry.hasTracked || isChanged(entry)) others.push(entry);
+        else entry.lastCommit = commit;
+      }
+      return others;
     } catch {
-      return null;
+      return entries;
     }
   };
 
   const notifyClosureWatches = (): void => {
     if (closureWatchesClosed || closureWatches.size === 0) return;
-    // A read-only refresh can replay the journal. Sample once per wake,
-    // regardless of subscriber count, and skip unchanged snapshots.
-    let readOnlyHead: number | undefined;
-    if (db.readOnly) {
-      try { readOnlyHead = db.lastCommit(); } catch { /* Retry through the watch read. */ }
-    }
-    for (const entry of closureWatches) {
-      if (entry.stopped) continue;
-      if (entry.hasTracked && !entry.dirty && !entry.running) {
-        const cleanHead = db.readOnly
-          ? (readOnlyHead === entry.lastCommit ? entry.lastCommit : null)
-          : checkTrackedCleanHead(entry);
-        if (cleanHead !== null) {
-          entry.lastCommit = cleanHead;
-          settleBarriers(entry);
-          continue;
-        }
-      }
+    const idle = [...closureWatches].filter(entry => entry.hasTracked && !entry.dirty && !entry.running);
+    const clean = new Set(idle);
+    for (const entry of withoutClean(idle)) clean.delete(entry);
+    for (const entry of clean) settleBarriers(entry);
+    // A clock may run a watch at once, and so call this again: only the entries found clean above are skipped.
+    for (const entry of [...closureWatches]) {
+      if (entry.stopped || clean.has(entry)) continue;
       entry.dirty = true;
       if (!entry.running) {
         scheduleClosureWatch(entry, 1);
@@ -1553,10 +1557,8 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
             });
             return;
           }
-          const cleanHead = checkTrackedCleanHead(entry);
-          if (cleanHead !== null) {
+          if (entry.hasTracked && !db.readOnly && withoutClean([entry]).length === 0) {
             entry.dirty = false;
-            entry.lastCommit = cleanHead;
             settleBarriers(entry);
             pump.notifyClosureSettled();
             return;
@@ -1696,9 +1698,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
           return Promise.resolve();
         }
         if (!entry.dirty && !entry.running && !isInWriteTxn()) {
-          const cleanHead = checkTrackedCleanHead(entry);
-          if (cleanHead !== null && cleanHead === head) {
-            entry.lastCommit = cleanHead;
+          if (entry.hasTracked && !db.readOnly && withoutClean([entry]).length === 0 && entry.lastCommit >= head) {
             return Promise.resolve();
           }
         }

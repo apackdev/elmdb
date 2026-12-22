@@ -448,3 +448,35 @@ fn replace_and_backup_errors_leave_original_database_untouched() {
         store.read(|snap| Ok::<_, HardwoodError>(snap.get(TREE_ENTITIES, b"keep")?)).expect("read after 0-commit");
     assert_eq!(after_empty, None);
 }
+
+#[test]
+fn the_owner_thread_keeps_its_reader_of_a_restored_backup_open_between_reads() {
+    use elmdb_hardwood::HardwoodKvStore;
+    use elmdb_hardwood::backup::BACKUP_MARKER;
+    use elmdb_storage::{DbFlags, KvRead, KvStore};
+
+    // A handle that is open holds the lock of its `own-*` file. One that was closed leaves the file behind.
+    let open_handles = |dir: &std::path::Path| {
+        std::fs::read_dir(dir)
+            .expect("read dir")
+            .map(|entry| entry.expect("entry"))
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("own-"))
+            .filter(|entry| std::fs::File::open(entry.path()).expect("own file").try_lock().is_err())
+            .count()
+    };
+    let temp = tempdir().expect("tempdir");
+    let copy = temp.path().join("copy");
+    let source = HardwoodKvStore::open(temp.path().join("source"), false).expect("open source");
+    source.backup_to(&copy).expect("backup");
+    std::fs::write(copy.join(BACKUP_MARKER), b"elmdb-v2-backup\n").expect("mark");
+
+    let restored = HardwoodKvStore::open(&copy, false).expect("open the copy for writing");
+    assert_eq!(open_handles(&copy), 1, "the actor's");
+    for _ in 0..2 {
+        restored.with_read(|snap| snap.open_subdb_existing("meta", DbFlags::DEFAULT).map(|_| ())).expect("read");
+        assert_eq!(open_handles(&copy), 2, "the actor's and the owner thread's");
+    }
+    assert!(!copy.join(BACKUP_MARKER).exists());
+    restored.close();
+    source.close();
+}

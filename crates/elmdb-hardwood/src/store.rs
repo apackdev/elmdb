@@ -91,7 +91,7 @@ pub struct HardwoodStore {
     known_trimmed_through: elmdb_storage::locks::sync::Arc<elmdb_storage::locks::sync::Mutex<Option<Seq>>>,
     registry: elmdb_storage::locks::sync::Arc<elmdb_storage::locks::sync::RwLock<SubDbRegistry>>,
     closed: Cell<bool>,
-    // Declared last so the path lease outlives the storage handle.
+    // Held by a read-only handle of a backup. Declared last so the path lease outlives the storage handle.
     _backup: Option<BackupLease>,
 }
 
@@ -566,6 +566,8 @@ impl HardwoodStore {
 
     /// Opens a `hardwood` database in `dir` with explicit `test_no_sync` tracking so preflight
     /// header validation, `DurabilityWorker`, and `ExternalChangePump` preserve `hardtest` mode.
+    ///
+    /// A backup opened this way stops being one before this returns ([`BackupLease::retire`]).
     pub(crate) fn open_with_mode_options_and_no_sync(
         dir: impl AsRef<Path>,
         mode: OpenMode,
@@ -603,6 +605,9 @@ impl HardwoodStore {
 
         let (epoch, _) = db.read(read_replacement_epoch_snap)?;
         let initial_head = db.committed();
+        if let Some(backup) = backup {
+            backup.retire(&canonical_dir)?;
+        }
 
         Ok(Self {
             durability_worker: elmdb_storage::locks::sync::Arc::new(elmdb_storage::locks::sync::Mutex::new(None)),
@@ -618,7 +623,7 @@ impl HardwoodStore {
                 SubDbRegistry::new(),
             )),
             closed: Cell::new(false),
-            _backup: backup,
+            _backup: None,
         })
     }
 

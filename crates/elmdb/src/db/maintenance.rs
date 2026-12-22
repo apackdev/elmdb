@@ -455,6 +455,10 @@ impl Database {
 
     /// Creates a consistent, durable Hardwood backup. Replacing an existing
     /// backup uses directory exchange or a recoverable two-rename swap.
+    /// Copies one commit of this database into `target`.
+    ///
+    /// The copy carries a marker that lets a later [`BackupInto::Backups`] replace it. Opening the copy for writing
+    /// takes the marker away for good, so a restored backup is never overwritten. Open it read-only to inspect it.
     pub fn backup_into(&self, target: impl AsRef<Path>, into: BackupInto) -> Result<()> {
         let eng = self.enter_op()?;
         self.forbid_inside_txn("backup")?;

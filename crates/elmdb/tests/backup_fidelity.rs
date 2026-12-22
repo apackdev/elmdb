@@ -19,8 +19,8 @@ fn open_backup_refuses_publication_across_processes_then_reopens_fresh() {
     let db = Database::open(temp.path().join("source"), OpenOptions::default()).unwrap();
     db.next_counter("revision").unwrap();
     db.backup_into(&path, BackupInto::New).unwrap();
-    let first = Database::open(&path, OpenOptions::default()).unwrap();
-    let reader = Database::open_existing(&path, OpenOptions { read_only: true, ..Default::default() }).unwrap();
+    let open = || Database::open_existing(&path, OpenOptions { read_only: true, ..Default::default() }).unwrap();
+    let (first, reader) = (open(), open());
     assert_eq!(first.get_counter("revision").unwrap(), 1);
     assert_eq!(reader.get_counter("revision").unwrap(), 1);
     db.next_counter("revision").unwrap();
@@ -33,14 +33,40 @@ fn open_backup_refuses_publication_across_processes_then_reopens_fresh() {
         .status()
         .unwrap();
     assert!(status.success());
-    assert_eq!(first.next_counter("writable").unwrap(), 1);
     first.close().unwrap();
     assert_eq!(db.backup_into(&path, BackupInto::Backups).unwrap_err().code, ErrorCode::AlreadyExists);
     reader.close().unwrap();
     db.backup_into(&path, BackupInto::Backups).unwrap();
-    let next = Database::open_existing(&path, OpenOptions::default()).unwrap();
-    assert_eq!(next.get_counter("revision").unwrap(), 2);
-    assert_eq!(next.get_counter("writable").unwrap(), 0);
+    assert_eq!(open().get_counter("revision").unwrap(), 2);
+}
+
+#[test]
+fn a_backup_opened_for_writing_is_never_replaced_by_a_later_backup() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("copy");
+    let source = Database::open(temp.path().join("source"), OpenOptions::default()).unwrap();
+    source.next_counter("revision").unwrap();
+    source.backup_into(&path, BackupInto::New).unwrap();
+    let refused = || {
+        for into in [BackupInto::New, BackupInto::Backups] {
+            assert_eq!(source.backup_into(&path, into).unwrap_err().code, ErrorCode::AlreadyExists);
+        }
+    };
+
+    let restored = Database::open_existing(&path, OpenOptions::default()).unwrap();
+    // From the open on, before anything is written, and with the handle open or closed.
+    refused();
+    assert_eq!(restored.next_counter("written-after-restoring").unwrap(), 1);
+    refused();
+    restored.close().unwrap();
+    refused();
+
+    let again = Database::open_existing(&path, OpenOptions { read_only: true, ..Default::default() }).unwrap();
+    assert_eq!(again.get_counter("written-after-restoring").unwrap(), 1);
+    // A copy of it is a backup again.
+    let next = temp.path().join("next");
+    again.backup_into(&next, BackupInto::New).unwrap();
+    again.backup_into(&next, BackupInto::Backups).unwrap();
 }
 
 #[test]
@@ -84,30 +110,28 @@ fn a_rename_never_shadows_inline_or_spilled_extras_and_a_dump_retains_them() {
 fn a_foreign_close_allows_publication_while_the_reader_thread_is_idle() {
     let temp = tempfile::tempdir().unwrap();
     let db = Database::open(temp.path().join("live"), OpenOptions::default()).unwrap();
-    for read_only in [false, true] {
-        let path = temp.path().join(format!("copy-{read_only}"));
-        let revision = db.next_counter("revision").unwrap();
-        db.backup_into(&path, BackupInto::New).unwrap();
-        std::thread::scope(|scope| {
-            let (send, recv) = std::sync::mpsc::channel();
-            let (resume, idle) = std::sync::mpsc::channel::<()>();
-            let target = &path;
-            scope.spawn(move || {
-                let copy = Database::open_existing(target, OpenOptions { read_only, ..Default::default() }).unwrap();
-                assert_eq!(copy.get_counter("revision").unwrap(), revision);
-                send.send(copy).unwrap();
-                let _ = idle.recv();
-            });
-            let copy = recv.recv().unwrap();
-            copy.close().unwrap();
-            drop(copy);
-            db.next_counter("revision").unwrap();
-            db.backup_into(&path, BackupInto::Backups).unwrap();
-            let fresh = Database::open_existing(&path, OpenOptions::default()).unwrap();
-            assert_eq!(fresh.get_counter("revision").unwrap(), revision + 1);
-            drop(resume);
+    let path = temp.path().join("copy");
+    let revision = db.next_counter("revision").unwrap();
+    db.backup_into(&path, BackupInto::New).unwrap();
+    std::thread::scope(|scope| {
+        let (send, recv) = std::sync::mpsc::channel();
+        let (resume, idle) = std::sync::mpsc::channel::<()>();
+        let target = &path;
+        scope.spawn(move || {
+            let copy = Database::open_existing(target, OpenOptions { read_only: true, ..Default::default() }).unwrap();
+            assert_eq!(copy.get_counter("revision").unwrap(), revision);
+            send.send(copy).unwrap();
+            let _ = idle.recv();
         });
-    }
+        let copy = recv.recv().unwrap();
+        copy.close().unwrap();
+        drop(copy);
+        db.next_counter("revision").unwrap();
+        db.backup_into(&path, BackupInto::Backups).unwrap();
+        let fresh = Database::open_existing(&path, OpenOptions::default()).unwrap();
+        assert_eq!(fresh.get_counter("revision").unwrap(), revision + 1);
+        drop(resume);
+    });
 }
 
 #[cfg(unix)]

@@ -76,8 +76,13 @@ impl From<ErrorCode> for Code {
 }
 
 pub(crate) fn to_js(error: elmdb::Error) -> napi::Error<Code> {
+    let cause = (error.code == ErrorCode::HookAborted).then(|| hooks::take_hook_cause(&error.message)).flatten();
     let code = Code { code: error.code.as_str(), path: error.path, declared_by: error.declared_by };
-    napi::Error::new(code, error.message)
+    let mut error = napi::Error::new(code, error.message);
+    if let Some(cause) = cause {
+        error.set_cause(cause);
+    }
+    error
 }
 
 pub(crate) fn to_js_error_raw(env: &Env, error: elmdb::Error) -> napi::Error {

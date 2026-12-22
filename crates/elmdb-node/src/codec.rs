@@ -1,6 +1,6 @@
 use crate::*;
 
-use crate::hooks::{clear_pending_exception, js_safe_seq_f64};
+use crate::hooks::{clear_pending_exception, js_safe_seq_f64, read_failed};
 
 /// Converts a raw N-API string handle to Rust `String` via UTF-16, rejecting unpaired surrogates.
 pub(crate) fn strict_raw_str(raw_env: napi::sys::napi_env, raw_val: napi::sys::napi_value) -> Result<String, Code> {
@@ -8,8 +8,7 @@ pub(crate) fn strict_raw_str(raw_env: napi::sys::napi_env, raw_val: napi::sys::n
     // SAFETY: `raw_env` and `raw_val` are valid string handles on the active JS thread.
     let st = unsafe { napi::sys::napi_get_value_string_utf16(raw_env, raw_val, std::ptr::null_mut(), 0, &mut len) };
     if st != napi::sys::Status::napi_ok {
-        clear_pending_exception(raw_env);
-        return Err(bad_arg("invalid string argument"));
+        return Err(read_failed(raw_env, "invalid string argument"));
     }
     let mut buf = vec![0u16; len + 1];
     let mut written = 0usize;
@@ -17,8 +16,7 @@ pub(crate) fn strict_raw_str(raw_env: napi::sys::napi_env, raw_val: napi::sys::n
     let st =
         unsafe { napi::sys::napi_get_value_string_utf16(raw_env, raw_val, buf.as_mut_ptr(), buf.len(), &mut written) };
     if st != napi::sys::Status::napi_ok {
-        clear_pending_exception(raw_env);
-        return Err(bad_arg("invalid string argument"));
+        return Err(read_failed(raw_env, "invalid string argument"));
     }
     String::from_utf16(&buf[..written]).map_err(|_| bad_arg("string argument contains an unpaired UTF-16 surrogate"))
 }
@@ -98,8 +96,7 @@ pub(crate) fn is_plain_js_object(raw_env: napi::sys::napi_env, raw_val: napi::sy
             // SAFETY: `raw_env` and `raw_val` are valid on the current JS thread.
             let st = unsafe { $check(raw_env, raw_val, &mut flag) };
             if st != napi::sys::Status::napi_ok {
-                clear_pending_exception(raw_env);
-                return Err(bad_arg("failed to inspect JS object brand"));
+                return Err(read_failed(raw_env, "failed to inspect JS object brand"));
             }
             if flag {
                 return Ok(false);
@@ -116,14 +113,12 @@ pub(crate) fn is_plain_js_object(raw_env: napi::sys::napi_env, raw_val: napi::sy
     // SAFETY: `raw_val` is a JS object.
     let st = unsafe { napi::sys::napi_get_prototype(raw_env, raw_val, &mut proto) };
     if st != napi::sys::Status::napi_ok {
-        clear_pending_exception(raw_env);
-        return Err(bad_arg("failed to inspect JS object prototype"));
+        return Err(read_failed(raw_env, "failed to inspect JS object prototype"));
     }
     let mut proto_type = napi::sys::ValueType::napi_undefined;
     let st = unsafe { napi::sys::napi_typeof(raw_env, proto, &mut proto_type) };
     if st != napi::sys::Status::napi_ok {
-        clear_pending_exception(raw_env);
-        return Err(bad_arg("failed to inspect JS object prototype type"));
+        return Err(read_failed(raw_env, "failed to inspect JS object prototype type"));
     }
     if proto_type == napi::sys::ValueType::napi_null {
         return Ok(true);
@@ -170,7 +165,7 @@ pub(crate) fn is_plain_js_object(raw_env: napi::sys::napi_env, raw_val: napi::sy
 
 /// Single audited N-API array extractor: enforces `napi_is_array`, hard `max_len` BEFORE allocation,
 /// `.min(1024)` pre-allocation cap (defeating `new Array(0xffffffff)` OOM / SIGABRT), `RawHandleScope`
-/// chunking, and `clear_pending_exception` on any hostile getter / Proxy trap.
+/// chunking, and `read_failed` on any hostile getter / Proxy trap.
 pub(crate) fn extract_bounded_array<T>(
     raw_env: napi::sys::napi_env,
     raw_arr: napi::sys::napi_value,
@@ -182,8 +177,7 @@ pub(crate) fn extract_bounded_array<T>(
     // SAFETY: `raw_env` and `raw_arr` are valid handles on the current JS thread.
     let st = unsafe { napi::sys::napi_is_array(raw_env, raw_arr, &mut is_arr) };
     if st != napi::sys::Status::napi_ok {
-        clear_pending_exception(raw_env);
-        return Err(bad_arg(format!("failed to inspect {label} array")));
+        return Err(read_failed(raw_env, format!("failed to inspect {label} array")));
     }
     if !is_arr {
         return Err(bad_arg(format!("{label} must be an Array")));
@@ -192,8 +186,7 @@ pub(crate) fn extract_bounded_array<T>(
     // SAFETY: `raw_arr` is a JS array.
     let st = unsafe { napi::sys::napi_get_array_length(raw_env, raw_arr, &mut len) };
     if st != napi::sys::Status::napi_ok {
-        clear_pending_exception(raw_env);
-        return Err(bad_arg(format!("failed to read {label} length")));
+        return Err(read_failed(raw_env, format!("failed to read {label} length")));
     }
     if (len as usize) > max_len {
         return Err(bad_arg(format!("{label} length {len} exceeds maximum {max_len}")));
@@ -208,8 +201,7 @@ pub(crate) fn extract_bounded_array<T>(
             // SAFETY: `idx < len` on JS array `raw_arr`.
             let st = unsafe { napi::sys::napi_get_element(raw_env, raw_arr, idx, &mut elem) };
             if st != napi::sys::Status::napi_ok {
-                clear_pending_exception(raw_env);
-                return Err(bad_arg(format!("failed to read {label} element at index {idx}")));
+                return Err(read_failed(raw_env, format!("failed to read {label} element at index {idx}")));
             }
             out.push(parse_elem(raw_env, elem)?);
             idx += 1;
@@ -223,8 +215,7 @@ pub(crate) fn parse_finite_f32(raw_env: napi::sys::napi_env, raw_val: napi::sys:
     // SAFETY: `raw_env` and `raw_val` are valid on the current JS thread.
     let st = unsafe { napi::sys::napi_typeof(raw_env, raw_val, &mut vtype) };
     if st != napi::sys::Status::napi_ok {
-        clear_pending_exception(raw_env);
-        return Err(bad_arg("failed to inspect embedding component"));
+        return Err(read_failed(raw_env, "failed to inspect embedding component"));
     }
     if vtype != napi::sys::ValueType::napi_number {
         return Err(bad_arg("embedding components must be finite numbers"));
@@ -232,8 +223,7 @@ pub(crate) fn parse_finite_f32(raw_env: napi::sys::napi_env, raw_val: napi::sys:
     let mut f = 0.0f64;
     let st = unsafe { napi::sys::napi_get_value_double(raw_env, raw_val, &mut f) };
     if st != napi::sys::Status::napi_ok {
-        clear_pending_exception(raw_env);
-        return Err(bad_arg("failed to read embedding component"));
+        return Err(read_failed(raw_env, "failed to read embedding component"));
     }
     if !f.is_finite() {
         return Err(bad_arg("embedding components must be finite numbers"));
@@ -266,8 +256,7 @@ pub(crate) fn js_to_strict_json(
     // SAFETY: `raw_env` and `raw_val` are valid handles on the current JS thread.
     let st = unsafe { napi::sys::napi_typeof(raw_env, raw_val, &mut vtype) };
     if st != napi::sys::Status::napi_ok {
-        clear_pending_exception(raw_env);
-        return Err(bad_arg("failed to inspect JS argument type"));
+        return Err(read_failed(raw_env, "failed to inspect JS argument type"));
     }
     match vtype {
         napi::sys::ValueType::napi_null | napi::sys::ValueType::napi_undefined => Ok(serde_json::Value::Null),
@@ -276,8 +265,7 @@ pub(crate) fn js_to_strict_json(
             // SAFETY: `raw_val` is a JS boolean.
             let st = unsafe { napi::sys::napi_get_value_bool(raw_env, raw_val, &mut b) };
             if st != napi::sys::Status::napi_ok {
-                clear_pending_exception(raw_env);
-                return Err(bad_arg("invalid boolean argument"));
+                return Err(read_failed(raw_env, "invalid boolean argument"));
             }
             Ok(serde_json::Value::Bool(b))
         }
@@ -286,8 +274,7 @@ pub(crate) fn js_to_strict_json(
             // SAFETY: `raw_val` is a JS number.
             let st = unsafe { napi::sys::napi_get_value_double(raw_env, raw_val, &mut f) };
             if st != napi::sys::Status::napi_ok {
-                clear_pending_exception(raw_env);
-                return Err(bad_arg("invalid number argument"));
+                return Err(read_failed(raw_env, "invalid number argument"));
             }
             if !f.is_finite() {
                 return Err(bad_arg("non-finite number (NaN/Infinity) is not valid JSON"));
@@ -326,16 +313,14 @@ pub(crate) fn js_to_strict_json(
             // SAFETY: `raw_val` is a JS object.
             let st = unsafe { napi::sys::napi_is_array(raw_env, raw_val, &mut is_arr) };
             if st != napi::sys::Status::napi_ok {
-                clear_pending_exception(raw_env);
-                return Err(bad_arg("failed to inspect JS object"));
+                return Err(read_failed(raw_env, "failed to inspect JS object"));
             }
             if is_arr {
                 let mut len = 0u32;
                 // SAFETY: `raw_val` is a JS array.
                 let st = unsafe { napi::sys::napi_get_array_length(raw_env, raw_val, &mut len) };
                 if st != napi::sys::Status::napi_ok {
-                    clear_pending_exception(raw_env);
-                    return Err(bad_arg("failed to read JS array length"));
+                    return Err(read_failed(raw_env, "failed to read JS array length"));
                 }
                 if (len as usize) > *budget {
                     return Err(bad_arg(format!("JSON payload exceeds max node count {MAX_JS_JSON_NODES}")));
@@ -351,8 +336,7 @@ pub(crate) fn js_to_strict_json(
                         // SAFETY: `idx < len` on JS array `raw_val`.
                         let st = unsafe { napi::sys::napi_get_element(raw_env, raw_val, idx, &mut elem) };
                         if st != napi::sys::Status::napi_ok {
-                            clear_pending_exception(raw_env);
-                            return Err(bad_arg("failed to read JS array element"));
+                            return Err(read_failed(raw_env, "failed to read JS array element"));
                         }
                         items.push(js_to_strict_json(raw_env, elem, depth + 1, budget)?);
                         idx += 1;
@@ -368,8 +352,7 @@ pub(crate) fn js_to_strict_json(
             // SAFETY: `keys_arr` is the JS array `own_keys` made.
             let st = unsafe { napi::sys::napi_get_array_length(raw_env, keys_arr, &mut len) };
             if st != napi::sys::Status::napi_ok {
-                clear_pending_exception(raw_env);
-                return Err(bad_arg("failed to read JS object property count"));
+                return Err(read_failed(raw_env, "failed to read JS object property count"));
             }
             if (len as usize) > *budget {
                 return Err(bad_arg(format!("JSON payload exceeds max node count {MAX_JS_JSON_NODES}")));
@@ -384,22 +367,19 @@ pub(crate) fn js_to_strict_json(
                     // SAFETY: `idx < len` on `keys_arr`.
                     let st = unsafe { napi::sys::napi_get_element(raw_env, keys_arr, idx, &mut key_raw) };
                     if st != napi::sys::Status::napi_ok {
-                        clear_pending_exception(raw_env);
-                        return Err(bad_arg("failed to read JS object property name"));
+                        return Err(read_failed(raw_env, "failed to read JS object property name"));
                     }
                     let key_str = strict_raw_str(raw_env, key_raw)?;
                     let mut val_raw = std::ptr::null_mut();
                     // SAFETY: `raw_val` is a JS object and `key_raw` is a JS string key.
                     let st = unsafe { napi::sys::napi_get_property(raw_env, raw_val, key_raw, &mut val_raw) };
                     if st != napi::sys::Status::napi_ok {
-                        clear_pending_exception(raw_env);
-                        return Err(bad_arg(format!("failed to read property '{key_str}'")));
+                        return Err(read_failed(raw_env, format!("failed to read property '{key_str}'")));
                     }
                     let mut elem_type = napi::sys::ValueType::napi_undefined;
                     let st = unsafe { napi::sys::napi_typeof(raw_env, val_raw, &mut elem_type) };
                     if st != napi::sys::Status::napi_ok {
-                        clear_pending_exception(raw_env);
-                        return Err(bad_arg(format!("failed to inspect property '{key_str}'")));
+                        return Err(read_failed(raw_env, format!("failed to inspect property '{key_str}'")));
                     }
                     if elem_type != napi::sys::ValueType::napi_undefined {
                         let val_json = js_to_strict_json(raw_env, val_raw, depth + 1, budget)?;
@@ -561,8 +541,7 @@ pub(crate) fn js_to_canonical_value(
     let mut vtype = napi::sys::ValueType::napi_undefined;
     let st = unsafe { napi::sys::napi_typeof(raw_env, raw_val, &mut vtype) };
     if st != napi::sys::Status::napi_ok {
-        clear_pending_exception(raw_env);
-        return Err(bad_arg("failed to inspect JS query value type"));
+        return Err(read_failed(raw_env, "failed to inspect JS query value type"));
     }
     match vtype {
         napi::sys::ValueType::napi_null | napi::sys::ValueType::napi_undefined => Ok(CanonicalValue::Null),
@@ -570,8 +549,7 @@ pub(crate) fn js_to_canonical_value(
             let mut b = false;
             let st = unsafe { napi::sys::napi_get_value_bool(raw_env, raw_val, &mut b) };
             if st != napi::sys::Status::napi_ok {
-                clear_pending_exception(raw_env);
-                return Err(bad_arg("invalid boolean query value"));
+                return Err(read_failed(raw_env, "invalid boolean query value"));
             }
             Ok(CanonicalValue::Bool(b))
         }
@@ -579,8 +557,7 @@ pub(crate) fn js_to_canonical_value(
             let mut f = 0.0f64;
             let st = unsafe { napi::sys::napi_get_value_double(raw_env, raw_val, &mut f) };
             if st != napi::sys::Status::napi_ok {
-                clear_pending_exception(raw_env);
-                return Err(bad_arg("invalid numeric query value"));
+                return Err(read_failed(raw_env, "invalid numeric query value"));
             }
             if !f.is_finite() {
                 return Err(bad_arg("non-finite number (NaN/Infinity) is not a valid query value"));
@@ -608,15 +585,13 @@ pub(crate) fn js_to_canonical_value(
             let mut is_date = false;
             let st = unsafe { napi::sys::napi_is_date(raw_env, raw_val, &mut is_date) };
             if st != napi::sys::Status::napi_ok {
-                clear_pending_exception(raw_env);
-                return Err(bad_arg("failed to inspect JS Date"));
+                return Err(read_failed(raw_env, "failed to inspect JS Date"));
             }
             if is_date {
                 let mut ms = 0.0f64;
                 let st = unsafe { napi::sys::napi_get_date_value(raw_env, raw_val, &mut ms) };
                 if st != napi::sys::Status::napi_ok {
-                    clear_pending_exception(raw_env);
-                    return Err(bad_arg("failed to read JS Date timestamp"));
+                    return Err(read_failed(raw_env, "failed to read JS Date timestamp"));
                 }
                 if !ms.is_finite()
                     || !((elmdb_wire::MIN_TIMESTAMP_MS as f64)..=(elmdb_wire::MAX_TIMESTAMP_MS as f64))
@@ -631,8 +606,7 @@ pub(crate) fn js_to_canonical_value(
             let mut is_ta = false;
             let st = unsafe { napi::sys::napi_is_typedarray(raw_env, raw_val, &mut is_ta) };
             if st != napi::sys::Status::napi_ok {
-                clear_pending_exception(raw_env);
-                return Err(bad_arg("failed to inspect JS TypedArray"));
+                return Err(read_failed(raw_env, "failed to inspect JS TypedArray"));
             }
             if is_ta {
                 let mut ta_type = napi::sys::TypedarrayType::uint8_array;
@@ -652,8 +626,7 @@ pub(crate) fn js_to_canonical_value(
                     )
                 };
                 if st != napi::sys::Status::napi_ok {
-                    clear_pending_exception(raw_env);
-                    return Err(bad_arg("failed to read JS TypedArray info"));
+                    return Err(read_failed(raw_env, "failed to read JS TypedArray info"));
                 }
                 if ta_type != napi::sys::TypedarrayType::uint8_array {
                     return Err(bad_arg("only Uint8Array is supported for binary query values"));
@@ -678,8 +651,7 @@ pub(crate) fn js_to_canonical_value(
             let mut is_arr = false;
             let st = unsafe { napi::sys::napi_is_array(raw_env, raw_val, &mut is_arr) };
             if st != napi::sys::Status::napi_ok {
-                clear_pending_exception(raw_env);
-                return Err(bad_arg("failed to inspect JS array"));
+                return Err(read_failed(raw_env, "failed to inspect JS array"));
             }
             if is_arr {
                 let cap = *budget;
@@ -704,14 +676,12 @@ pub(crate) fn js_to_canonical_value(
                 let mut val_raw = std::ptr::null_mut();
                 let st = unsafe { napi::sys::napi_get_property(env, raw_val, key_raw, &mut val_raw) };
                 if st != napi::sys::Status::napi_ok {
-                    clear_pending_exception(env);
-                    return Err(bad_arg(format!("failed to read property '{key_str}'")));
+                    return Err(read_failed(env, format!("failed to read property '{key_str}'")));
                 }
                 let mut elem_type = napi::sys::ValueType::napi_undefined;
                 let st = unsafe { napi::sys::napi_typeof(env, val_raw, &mut elem_type) };
                 if st != napi::sys::Status::napi_ok {
-                    clear_pending_exception(env);
-                    return Err(bad_arg(format!("failed to inspect property '{key_str}'")));
+                    return Err(read_failed(env, format!("failed to inspect property '{key_str}'")));
                 }
                 if elem_type == napi::sys::ValueType::napi_undefined {
                     if *budget == 0 {
@@ -750,8 +720,7 @@ pub(crate) fn own_keys(
         )
     };
     if st != napi::sys::Status::napi_ok {
-        clear_pending_exception(raw_env);
-        return Err(bad_arg("failed to list the keys of an object"));
+        return Err(read_failed(raw_env, "failed to list the keys of an object"));
     }
     Ok(keys)
 }
@@ -767,14 +736,12 @@ pub(crate) fn get_own_prop_raw(
     let st =
         unsafe { napi::sys::napi_create_string_utf8(raw_env, name.as_ptr().cast(), name.len() as isize, &mut key_val) };
     if st != napi::sys::Status::napi_ok {
-        clear_pending_exception(raw_env);
-        return Err(bad_arg(format!("failed to allocate key '{name}'")));
+        return Err(read_failed(raw_env, format!("failed to allocate key '{name}'")));
     }
     let mut has_own = false;
     let st = unsafe { napi::sys::napi_has_own_property(raw_env, raw_obj, key_val, &mut has_own) };
     if st != napi::sys::Status::napi_ok {
-        clear_pending_exception(raw_env);
-        return Err(bad_arg(format!("failed to check property '{name}'")));
+        return Err(read_failed(raw_env, format!("failed to check property '{name}'")));
     }
     if !has_own {
         return Ok(None);
@@ -782,14 +749,12 @@ pub(crate) fn get_own_prop_raw(
     let mut val_raw = std::ptr::null_mut();
     let st = unsafe { napi::sys::napi_get_property(raw_env, raw_obj, key_val, &mut val_raw) };
     if st != napi::sys::Status::napi_ok {
-        clear_pending_exception(raw_env);
-        return Err(bad_arg(format!("failed to read property '{name}'")));
+        return Err(read_failed(raw_env, format!("failed to read property '{name}'")));
     }
     let mut vtype = napi::sys::ValueType::napi_undefined;
     let st = unsafe { napi::sys::napi_typeof(raw_env, val_raw, &mut vtype) };
     if st != napi::sys::Status::napi_ok {
-        clear_pending_exception(raw_env);
-        return Err(bad_arg(format!("failed to inspect property '{name}'")));
+        return Err(read_failed(raw_env, format!("failed to inspect property '{name}'")));
     }
     if vtype == napi::sys::ValueType::napi_undefined { Ok(None) } else { Ok(Some(val_raw)) }
 }

@@ -1,7 +1,7 @@
 use crate::*;
 
 use crate::codec::*;
-use crate::hooks::clear_pending_exception;
+use crate::hooks::read_failed;
 
 /// Converts a JS `QueryFilter` object into structural JSON while extracting every filter literal
 /// (`eq.value`, `ne.value`, `in.values[*]`, `range.low[0]` THEN `range.high[0]`, recursively through
@@ -23,14 +23,12 @@ pub(crate) fn js_to_query_filter_with_literals(
     let mut vtype = napi::sys::ValueType::napi_undefined;
     let st = unsafe { napi::sys::napi_typeof(raw_env, raw_val, &mut vtype) };
     if st != napi::sys::Status::napi_ok || vtype != napi::sys::ValueType::napi_object {
-        clear_pending_exception(raw_env);
-        return Err(bad_arg("invalid query filter: expected plain object"));
+        return Err(read_failed(raw_env, "invalid query filter: expected plain object"));
     }
     let mut is_arr = false;
     let st = unsafe { napi::sys::napi_is_array(raw_env, raw_val, &mut is_arr) };
     if st != napi::sys::Status::napi_ok || is_arr || !is_plain_js_object(raw_env, raw_val)? {
-        clear_pending_exception(raw_env);
-        return Err(bad_arg("invalid query filter: expected plain object"));
+        return Err(read_failed(raw_env, "invalid query filter: expected plain object"));
     }
 
     let op_raw =
@@ -75,8 +73,7 @@ pub(crate) fn js_to_query_filter_with_literals(
                     let mut bt = napi::sys::ValueType::napi_undefined;
                     let st = unsafe { napi::sys::napi_typeof(raw_env, b_raw, &mut bt) };
                     if st != napi::sys::Status::napi_ok {
-                        clear_pending_exception(raw_env);
-                        return Err(bad_arg(format!("invalid range '{bound_key}'")));
+                        return Err(read_failed(raw_env, format!("invalid range '{bound_key}'")));
                     }
                     if bt == napi::sys::ValueType::napi_null {
                         map.insert(bound_key.into(), serde_json::Value::Null);
@@ -170,14 +167,12 @@ pub(crate) fn js_to_query_step_with_literals(
     let mut vtype = napi::sys::ValueType::napi_undefined;
     let st = unsafe { napi::sys::napi_typeof(raw_env, raw_val, &mut vtype) };
     if st != napi::sys::Status::napi_ok || vtype != napi::sys::ValueType::napi_object {
-        clear_pending_exception(raw_env);
-        return Err(bad_arg("invalid query step: expected plain object"));
+        return Err(read_failed(raw_env, "invalid query step: expected plain object"));
     }
     let mut is_arr = false;
     let st = unsafe { napi::sys::napi_is_array(raw_env, raw_val, &mut is_arr) };
     if st != napi::sys::Status::napi_ok || is_arr || !is_plain_js_object(raw_env, raw_val)? {
-        clear_pending_exception(raw_env);
-        return Err(bad_arg("invalid query step: expected plain object"));
+        return Err(read_failed(raw_env, "invalid query step: expected plain object"));
     }
     let Some(kind_raw) = get_own_prop_raw(raw_env, raw_val, "kind")? else {
         return js_to_strict_json(raw_env, raw_val, depth, budget);
@@ -204,14 +199,12 @@ pub(crate) fn js_to_query_step_with_literals(
                 let mut val_raw = std::ptr::null_mut();
                 let st = unsafe { napi::sys::napi_get_property(env, raw_val, key_raw, &mut val_raw) };
                 if st != napi::sys::Status::napi_ok {
-                    clear_pending_exception(env);
-                    return Err(bad_arg(format!("failed to read property '{key_str}'")));
+                    return Err(read_failed(env, format!("failed to read property '{key_str}'")));
                 }
                 let mut et = napi::sys::ValueType::napi_undefined;
                 let st = unsafe { napi::sys::napi_typeof(env, val_raw, &mut et) };
                 if st != napi::sys::Status::napi_ok {
-                    clear_pending_exception(env);
-                    return Err(bad_arg(format!("failed to inspect property '{key_str}'")));
+                    return Err(read_failed(env, format!("failed to inspect property '{key_str}'")));
                 }
                 if et == napi::sys::ValueType::napi_undefined {
                     if *budget == 0 {
@@ -251,14 +244,12 @@ pub(crate) fn parse_query_spec_js(env: &Env, spec: Unknown<'_>) -> Result<Canoni
     let mut vtype = napi::sys::ValueType::napi_undefined;
     let st = unsafe { napi::sys::napi_typeof(raw_env, raw_val, &mut vtype) };
     if st != napi::sys::Status::napi_ok || vtype != napi::sys::ValueType::napi_object {
-        clear_pending_exception(raw_env);
-        return Err(bad_arg("invalid query spec: expected plain object"));
+        return Err(read_failed(raw_env, "invalid query spec: expected plain object"));
     }
     let mut is_arr = false;
     let st = unsafe { napi::sys::napi_is_array(raw_env, raw_val, &mut is_arr) };
     if st != napi::sys::Status::napi_ok || is_arr || !is_plain_js_object(raw_env, raw_val)? {
-        clear_pending_exception(raw_env);
-        return Err(bad_arg("invalid query spec: expected plain object"));
+        return Err(read_failed(raw_env, "invalid query spec: expected plain object"));
     }
     let keys_arr = own_keys(raw_env, raw_val)?;
     let mut literals = Vec::new();
@@ -269,14 +260,12 @@ pub(crate) fn parse_query_spec_js(env: &Env, spec: Unknown<'_>) -> Result<Canoni
         let mut val_raw = std::ptr::null_mut();
         let st = unsafe { napi::sys::napi_get_property(env2, raw_val, key_raw, &mut val_raw) };
         if st != napi::sys::Status::napi_ok {
-            clear_pending_exception(env2);
-            return Err(bad_arg(format!("failed to read property '{key_str}'")));
+            return Err(read_failed(env2, format!("failed to read property '{key_str}'")));
         }
         let mut et = napi::sys::ValueType::napi_undefined;
         let st = unsafe { napi::sys::napi_typeof(env2, val_raw, &mut et) };
         if st != napi::sys::Status::napi_ok {
-            clear_pending_exception(env2);
-            return Err(bad_arg(format!("failed to inspect property '{key_str}'")));
+            return Err(read_failed(env2, format!("failed to inspect property '{key_str}'")));
         }
         if et == napi::sys::ValueType::napi_undefined {
             return Ok(());

@@ -29,6 +29,7 @@ pub(crate) fn ensure_js_hook_env_cleanup(env: &Env) -> Result<(), Code> {
                 let mut map = m.borrow_mut();
                 map.retain(|_, (hook_env, _)| (*hook_env as usize) != env_addr);
             });
+            let _ = HOOK_THREW.try_with(RefCell::take);
             let _ = CLEANUP_REGISTERED.try_with(|s| {
                 s.borrow_mut().remove(&env_addr);
             });
@@ -67,6 +68,36 @@ pub(crate) fn take_pending_exception(raw_env: napi::sys::napi_env) -> Option<nap
 
 pub(crate) fn clear_pending_exception(raw_env: napi::sys::napi_env) {
     let _ = take_pending_exception(raw_env);
+}
+
+/// What JavaScript threw, kept as it is to be the `cause` of the error elmdb throws for it
+fn thrown_value(raw_env: napi::sys::napi_env, raw_exc: napi::sys::napi_value) -> napi::Error {
+    // SAFETY: `raw_exc` was just taken from `raw_env` as its pending exception, on the JS thread that owns both.
+    let value = unsafe { Unknown::from_raw_unchecked(raw_env, raw_exc) };
+    napi::Error::from_unknown_without_coercion(value)
+}
+
+/// The refusal of an argument that could not be read. When its own code threw, as a getter or a Proxy trap can, the
+/// message ends with that error's and the error itself is the `cause`.
+pub(crate) fn read_failed(raw_env: napi::sys::napi_env, what: impl Into<String>) -> napi::Error<Code> {
+    let what = what.into();
+    let Some(cause) = take_pending_exception(raw_env).map(|raw_exc| thrown_value(raw_env, raw_exc)) else {
+        return bad_arg(what);
+    };
+    let mut error = bad_arg(if cause.reason.is_empty() { what } else { format!("{what}: {}", cause.reason) });
+    error.set_cause(cause);
+    error
+}
+
+thread_local! {
+    /// What the last `beforeCommit` hook to fail on this thread threw, with the message its `HOOK_ABORTED` has. The error
+    /// passes through the engine, which carries no JavaScript value, so `to_js` puts the two together again.
+    static HOOK_THREW: RefCell<Option<(String, napi::Error)>> = const { RefCell::new(None) };
+}
+
+/// The value a hook threw to abort with `message`, if that is what this thread's last failed hook did
+pub(crate) fn take_hook_cause(message: &str) -> Option<napi::Error> {
+    HOOK_THREW.with(|last| last.borrow_mut().take_if(|(threw, _)| threw == message)).map(|(_, cause)| cause)
 }
 
 pub(crate) fn extract_hook_error_value(
@@ -128,6 +159,9 @@ pub(crate) fn extract_hook_error_value(
         Some(c) if c == ErrorCode::AsyncCallbackForbidden.as_str() => ErrorCode::AsyncCallbackForbidden,
         _ => ErrorCode::HookAborted,
     };
+    let threw = raw_exc.map(|raw_exc| (message.clone(), thrown_value(raw_env, raw_exc)));
+    // The value replaced is dropped after the borrow ends, since releasing it calls into N-API.
+    let _before = HOOK_THREW.with(|last| last.replace(threw));
     ElmdbError::new(code, message)
 }
 

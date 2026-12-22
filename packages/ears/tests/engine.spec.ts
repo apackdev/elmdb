@@ -433,6 +433,29 @@ describe('@elmdb/ears engine, batches, hooks, schema evolution & durability', ()
     watch.stop();
   });
 
+  it('gives an aborted commit the error its hook threw as cause, so a caller can tell why', () => {
+    class QuotaError extends Error {
+      constructor(readonly left: number) {
+        super(`only ${left} left`);
+      }
+    }
+    const engine = createEarsEngine({ database: temps.open({ schema: baseSchema }).database });
+    const thrown = new QuotaError(3);
+    engine.beforeCommit(['Task'], () => { throw thrown; });
+    const writes = [
+      () => engine.create('Task', { title: 'a', done: false }),
+      () => engine.transact(() => { engine.create('Task', { title: 'b', done: false }); }),
+    ];
+    for (const write of writes) {
+      expect(write).toThrowError(expect.objectContaining({ code: 'HOOK_ABORTED', message: 'only 3 left' }));
+      try {
+        write();
+      } catch (error) {
+        expect((error as EarsError).cause).toBe(thrown);
+      }
+    }
+  });
+
   it('preserves JS error messages from throwing beforeCommit hooks and clears pending N-API exceptions (P1-12) and avoids phantom sequence on rolled-back nested transact (P1-15)', () => {
     const events: Array<{ op: EarsOperation; res: EarsOperationResult }> = [];
     const observer: EarsOperationObserver = {

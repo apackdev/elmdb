@@ -201,7 +201,8 @@ export function hasKnownErrorCode(error: unknown): boolean {
 
 /**
  * Normalizes any thrown error (native `elmdb` N-API error or JS error) into an `EarsError`
- * while preserving its canonical `code` and original error as `cause`.
+ * while preserving its canonical `code` and original error as `cause`. For `HOOK_ABORTED` the `cause` is what the
+ * `beforeCommit` hook threw.
  */
 export function toEarsError(error: unknown, fallbackCode: EarsErrorCode = 'INTERNAL'): EarsError {
   if (isEarsError(error)) return error;
@@ -224,7 +225,7 @@ export function toEarsError(error: unknown, fallbackCode: EarsErrorCode = 'INTER
     const path = typeof maybePath === 'string' && maybePath.length > 0 ? maybePath : undefined;
     const declaredBy = typeof maybeDeclaredBy === 'string' && maybeDeclaredBy.length > 0 ? maybeDeclaredBy : undefined;
     return new EarsError(code, message, {
-      cause: error,
+      cause: code === 'HOOK_ABORTED' ? (safeReadProperty(error, 'cause') ?? error) : error,
       ...(path !== undefined && { path }),
       ...(declaredBy !== undefined && { declaredBy }),
     });

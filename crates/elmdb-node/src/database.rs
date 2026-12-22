@@ -358,9 +358,11 @@ impl Database {
             *thrown_js = Some(napi::Error::from_status(napi::Status::from(recv_st)));
             return Err(ElmdbError::new(ErrorCode::Cancelled, "JS transaction receiver lookup failed"));
         }
+        let calling_back = exit::CallingBack::new(exit::address(&self.inner));
         // SAFETY: `recv` is `undefined`, `raw_fn` a JS function, and with a count of 0 the null argument list is not
         // read.
         let call_st = unsafe { napi::sys::napi_call_function(raw_env, recv, raw_fn, 0, std::ptr::null(), &mut ret) };
+        drop(calling_back);
         if call_st != napi::sys::Status::napi_ok {
             *thrown_raw_exc = take_pending_exception(raw_env);
             *thrown_js = Some(napi::Error::from_status(napi::Status::from(call_st)));
@@ -705,6 +707,7 @@ impl Database {
             JS_HOOKS.with(|m| m.borrow_mut().insert(js_key, (env.raw(), func_ref)));
             let expected_thread: ThreadId = std::thread::current().id();
             let hook_health = self.health.clone();
+            let address = exit::address(&self.inner);
 
             let register_res = self.inner.register_host_before_commit(
                 wants,
@@ -768,7 +771,9 @@ impl Database {
                                     if async_hook {
                                         return Err(async_callback_error());
                                     }
+                                    let calling_back = exit::CallingBack::new(address);
                                     let call_res = call_js_hook_sync(&js_env, func, payload);
+                                    drop(calling_back);
                                     if let Some(refused) = hook_health.refusal("Database.beforeCommit") {
                                         return Err(refused);
                                     }

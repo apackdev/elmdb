@@ -37,6 +37,9 @@ export const createdId: string = created;
 engine.admin.flush();
 `;
 
+/** The code in the README that npm shows */
+const readmeExample = (): string => /```ts\n(.*?)```/s.exec(fs.readFileSync(path.join(consumer().installed, 'README.md'), 'utf8'))![1]!;
+
 describe('the packed package', () => {
   it('parses a successful pack result even when npm prints a notice to stderr', async () => {
     const files = [{ filename: 'ears.tgz' }];
@@ -49,8 +52,8 @@ describe('the packed package', () => {
     expect(JSON.parse(packed.stdout)).toEqual(files);
   });
 
-  it('ships its build, its manifest and its licenses, and no source maps', () => {
-    expect(fs.readdirSync(consumer().installed).sort()).toEqual(['LICENSE-APACHE', 'LICENSE-MIT', 'dist', 'package.json']);
+  it('ships its build, its manifest, its README and its licenses, and no source maps', () => {
+    expect(fs.readdirSync(consumer().installed).sort()).toEqual(['LICENSE-APACHE', 'LICENSE-MIT', 'README.md', 'dist', 'package.json']);
     const shipped = fs.readdirSync(path.join(consumer().installed, 'dist'), { recursive: true }).map(String);
     expect(shipped.filter((file) => file.endsWith('.js')).length, 'no built module shipped').toBeGreaterThan(0);
     // A map would point at `src`, which isn't published
@@ -75,6 +78,8 @@ describe('the packed package', () => {
       // Every export, so one that resolves to nothing, or to code without declarations (`any` under noImplicitAny), fails
       'exports.ts': codeExports(consumer()).map((specifier, i) => `export * as m${i} from '${specifier}';`).join('\n'),
       'typed.ts': TYPED,
+      // It has no Node types, and so no console
+      'readme.ts': `declare const console: { log(text: unknown): void };\n${readmeExample()}`,
     });
     expect(await run(process.execPath, [compilers()[tsc], '-p', dir], dir)).toEqual({ code: 0, stdout: '', stderr: '' });
   });
@@ -108,6 +113,12 @@ describe('the packed package', () => {
     const loaded = JSON.parse(stdout) as Array<[string, number]>;
     expect(loaded).toHaveLength(specifiers.length);
     expect(loaded.filter(([, exported]) => exported === 0)).toEqual([]);
+  });
+
+  it('does what its README says its example does', async () => {
+    const dir = path.join(consumer().dir, 'readme');
+    writeFiles(dir, { 'package.json': MODULE_MANIFEST, 'example.js': ts.transpile(readmeExample(), { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext }) });
+    expect(await run(process.execPath, ['example.js'], dir)).toEqual({ code: 0, stdout: '0 open\n2 open\nWrite the report\n1 open\n', stderr: '' });
   });
 
   it('exposes no any in any export', () => {

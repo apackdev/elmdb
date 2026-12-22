@@ -41,6 +41,7 @@
     "client.d.ts",
     "protocol/*.d.ts",
     "protocol/schema-2.json",
+    "README.md",
     "LICENSE-MIT",
     "LICENSE-APACHE",
     "THIRD-PARTY-NOTICES",

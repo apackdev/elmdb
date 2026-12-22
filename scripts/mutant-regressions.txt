@@ -65,16 +65,16 @@ crates/elmdb-vec/src/hnsw/query.rs:169:47: replace < with <= in search_layer_bea
 # context: abc7a9e9cd2b2354d17c
 crates/elmdb-vec/src/hnsw/query.rs:169:18: replace < with > in search_layer_beam
 # Runs 48798200877, 47697484961 on #299
-# context: 8729dab4ad5ef69385e1
-crates/elmdb-vec/src/hnsw/maintain.rs:455:12: delete ! in restore_chunks_for_entity
+# A restored vector is counted as pending where every other stored vector is, by a test with no operator to mutate.
+crates/elmdb-vec/src/hnsw/maintain.rs:45:5: replace queue_stored_vector -> Result<()> with Ok(())
 # Run 48781851510 on #299
 # context: 04ab21ea19691ec86902
 crates/elmdb-vec/src/quant.rs:1068:27: replace >> with << in f32_to_f16
 # context: f2674c410560fcca24c2
 crates/elmdb-vec/src/hnsw/codec.rs:323:14: replace ^ with & in deterministic_level
 # Run 48771600384 on #299
-# context: a424fcc5a875203f9bc0
-crates/elmdb-invalidation/src/index.rs:972:46: replace || with && in InvalidationIndex::notify_commit
+# What concerns a watch on all entities is worked out apart from the watches now. Require both of its operators.
+crates/elmdb-invalidation/src/index.rs:1552:39: replace || with && in MembershipChange::of
 # context: 2d0246cdb0185238eef7
 crates/elmdb/src/protocol/coerce.rs:207:68: replace && with || in json_as_whole_i64
 # Run 48718085838 on #299
@@ -96,13 +96,13 @@ crates/elmdb-invalidation/src/index.rs:1666:28: replace && with || in entry_matc
 # TempDir owns cleanup now. Exercise publication through its observable result.
 crates/elmdb/src/fs_publish.rs:185:5: replace atomic_publish_dir_new -> Result<()> with Ok(())
 crates/elmdb/src/protocol/coerce.rs:101:5: replace resolve_rel_kinds -> Result<Vec<RelKindId>> with Ok(vec![])
-# context: 1fd58f9b59b35e525d15
-crates/elmdb-invalidation/src/index.rs:1446:12: delete ! in InvalidationIndex::apply_cross_proc_summary_at_maint
+# context: a676dfad05ae75c2ac07
+crates/elmdb-invalidation/src/index.rs:1477:12: delete ! in InvalidationIndex::apply_cross_proc_summary_at_maint
 # Run 48642574062 on #299
 # context: 9250499e3dab433c3ce1
 crates/elmdb-vec/src/hnsw/codec.rs:329:19: replace / with % in deterministic_level
-# context: 1fd58f9b59b35e525d15
-crates/elmdb-invalidation/src/index.rs:1375:12: delete ! in InvalidationIndex::apply_cross_proc_summary_at_maint
+# context: a676dfad05ae75c2ac07
+crates/elmdb-invalidation/src/index.rs:1406:12: delete ! in InvalidationIndex::apply_cross_proc_summary_at_maint
 # Runs 48642574062, 47697484961 on #299
 crates/elmdb-sim/src/kv.rs:527:9: replace <impl KvCursor<'txn> for SimCursor<'txn>>::prev -> Result<Option<KvEntry<'txn>>, StorageError> with Ok(None)
 # Run 48642574062 on #299
@@ -138,10 +138,10 @@ crates/elmdb/src/protocol/coerce.rs:280:9: delete match arm FieldKind::Bytes in 
 crates/elmdb-vec/src/quant.rs:314:42: replace || with && in QuantVecRef<'a>::decode
 crates/elmdb-vec/src/hnsw/maintain.rs:728:33: replace || with && in drain_pending_in_txn
 # Run 48310304693 on #299
-# context: b18ad7ad8462b16dad8b
-crates/elmdb-vec/src/hnsw/codec.rs:79:30: replace > with >= in HnswMeta::decode
-# context: 483e589326c1e896c0f3
-crates/elmdb-invalidation/src/index.rs:1676:63: delete ! in entry_matches_cross_proc
+# context: 8e6444168301183e3200
+crates/elmdb-vec/src/hnsw/codec.rs:209:30: replace > with >= in HnswMeta::decode
+# context: 955172830095cf6d792c
+crates/elmdb-invalidation/src/index.rs:1762:45: delete ! in entry_matches_cross_proc
 crates/elmdb-query/src/graph.rs:761:5: replace scc -> Vec<Vec<EntityKey>> with vec![]
 crates/elmdb-vec/src/hnsw/query.rs:142:47: replace >= with < in search_layer_beam
 crates/elmdb-invalidation/src/lib.rs:72:9: replace LiveQueryHub::from_engine -> Result<Self> with Ok(Default::default())
@@ -180,13 +180,14 @@ crates/elmdb-query/src/graph.rs:804:31: replace += with *= in scc_cancellable
 # Run 47697484961 on #299
 crates/elmdb-invalidation/src/scheduler.rs:204:9: replace WatchScheduler::turn_slice_ms -> u64 with 1
 crates/elmdb-sim/src/kv.rs:1306:24: replace || with && in <impl KvWrite for SimRwTxn>::commit_savepoint
-crates/elmdb-engine/src/commit/schema_ops.rs:55:24: delete ! in Engine<S, C>::apply_schema_evolution
+# Every deletion of embeddings goes through one function now, which stops after the last key with the prefix.
+crates/elmdb-engine/src/commit/vectors.rs:26:16: delete ! in delete_embeddings
 # context: f97ca76bd82a359f15b8
 crates/elmdb-vec/src/hnsw/codec.rs:323:61: replace ^ with | in deterministic_level
 # context: 18b6db4dba8f065ab9dc
 crates/elmdb-wire/src/wire.rs:224:17: replace > with >= in decode_batch_with_max_bytes
-# context: 38c1a04f3d524c332795
-crates/elmdb-query/src/optimizer.rs:560:21: delete match arm HirKind::Capture(cap) in collect_required_literals
+# The match has no wildcard any more, so no arm can be deleted. Require the text that the arms add instead.
+crates/elmdb-query/src/optimizer.rs:552:5: replace follow_regex -> Vec<RegexPath> with vec![Default::default()]
 crates/elmdb-engine/src/row.rs:1764:33: replace < with > in compress_blob
 # context: 8aa3f4a2fca88410a38e
 crates/elmdb-vec/src/quant.rs:1023:13: replace * with / in l2_norm
@@ -207,11 +208,11 @@ crates/elmdb-invalidation/src/lib.rs:498:9: replace LiveQueryHub::caught_up -> b
 crates/elmdb-sim/src/kv.rs:1185:9: replace <impl KvMut for SimRwTxn>::put_no_overwrite -> Result<bool, StorageError> with Ok(true)
 # Run 47590375881 on #299
 crates/elmdb/src/fs_publish.rs:478:9: replace BackupRunLock::run_key -> &str with ""
-# context: a750f94814891064ed5b
-crates/elmdb-invalidation/src/index.rs:1698:9: replace && with || in entry_matches_cross_proc
+# context: 9622279d01e1a0ff3250
+crates/elmdb-invalidation/src/index.rs:1785:9: replace && with || in entry_matches_cross_proc
 # Run 47470844412 on #299
-# context: 297e4752cdce053e579d
-crates/elmdb-query/src/optimizer.rs:612:24: delete ! in expand_small_class
+# context: b3330123a064a847c66b
+crates/elmdb-query/src/optimizer.rs:626:20: delete ! in expand_small_class
 crates/elmdb-vec/src/hnsw/codec.rs:328:31: replace + with - in deterministic_level
 # context: 8647869bb74633fb8261
 crates/elmdb-vec/src/quant.rs:1093:36: replace | with & in f16_to_f32

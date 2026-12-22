@@ -317,6 +317,22 @@ impl FilterField<'_> {
         Err(self.unexpected(ErrorCode::InvalidArgument, given, note))
     }
 
+    /// Checks that `op`, a filter by a part of a text, can match what the field stores.
+    pub(super) fn has_text(&self, op: &str) -> Result<FieldId> {
+        let is_text = |kind: &FieldKind| matches!(kind, FieldKind::String | FieldKind::Enum(_) | FieldKind::Any);
+        // Only a prefix is not looked for in the items of a list.
+        let matches = |kind: &FieldKind| match kind {
+            FieldKind::List(of) if op != "startsWith" => is_text(of),
+            kind => is_text(kind),
+        };
+        if self.kinds().any(matches) {
+            return Ok(self.id);
+        }
+        let kinds = self.kinds().map(kind_name).collect::<Vec<_>>().join(" or ");
+        let message = format!("filter '{op}' on field '{}' needs text, and the field is {kinds}", self.name);
+        Err(ElmdbError::new(ErrorCode::InvalidArgument, message))
+    }
+
     fn kinds(&self) -> impl Iterator<Item = &FieldKind> {
         std::iter::once(self.kind).chain(self.others.iter().copied())
     }

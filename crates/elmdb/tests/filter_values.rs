@@ -169,6 +169,48 @@ fn a_range_end_that_never_compares_is_rejected() {
 }
 
 #[test]
+fn a_filter_by_part_of_a_text_needs_a_field_that_can_hold_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let filters = |field: &str| {
+        [
+            json!({"op":"startsWith","field":field,"prefix":"op"}),
+            json!({"op":"contains","field":field,"needle":"op"}),
+            json!({"op":"regex","field":field,"pattern":"^op"}),
+        ]
+    };
+    for filter in filters("status") {
+        assert_eq!(tasks(&db, filter.clone()).unwrap(), ["full"], "{filter}");
+    }
+    for filter in ["title", "extra"].iter().flat_map(|field| filters(field)) {
+        assert_eq!(tasks(&db, filter.clone()).unwrap(), Vec::<String>::new(), "{filter}");
+    }
+    for (field, kind) in [
+        ("score", "number"),
+        ("count", "integer"),
+        ("big", "int64"),
+        ("done", "boolean"),
+        ("due", "timestamp"),
+        ("raw", "bytes"),
+        ("meta", "object"),
+        ("owner", "ref"),
+    ] {
+        for filter in filters(field) {
+            assert_rejected(tasks(&db, filter), &[&format!("'{field}' needs text"), kind]);
+        }
+    }
+    // The items of a list are searched for a part, but not for a prefix.
+    let [prefix, part, pattern] = [
+        json!({"op":"startsWith","field":"tags","prefix":"a"}),
+        json!({"op":"contains","field":"tags","needle":"a"}),
+        json!({"op":"regex","field":"tags","pattern":"^a$"}),
+    ];
+    assert_rejected(tasks(&db, prefix), &["'startsWith' on field 'tags' needs text", "list of string"]);
+    assert_eq!(tasks(&db, part).unwrap(), ["full"]);
+    assert_eq!(tasks(&db, pattern).unwrap(), ["full"]);
+}
+
+#[test]
 fn null_and_every_value_of_the_right_kind_keep_their_meaning() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());

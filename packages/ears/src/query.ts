@@ -238,9 +238,12 @@ export interface FieldPredicate {
   readonly lte?: unknown;
   /** A string that starts with this one. */
   readonly startsWith?: string;
-  /** A string that this one is part of. */
+  /** A string that this one is part of, or a list with such a string. */
   readonly contains?: string;
-  /** A string that this regular expression matches. It can't look ahead or behind, nor refer back to a group. */
+  /**
+   * A string that this regular expression matches, or a list with such a string. It can't look ahead or behind, nor
+   * refer back to a group.
+   */
   readonly regex?: string;
   /** `true` for entities whose value is `null` or missing, `false` for the others. */
   readonly isNull?: boolean;

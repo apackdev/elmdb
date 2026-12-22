@@ -519,13 +519,13 @@ where
             FilterExpr::Range { field: field.id, low: bound(low)?, high: bound(high)? }
         }
         QueryFilter::StartsWith { field, prefix } => {
-            FilterExpr::StartsWith(resolve_field_id(schema, scope, field)?, prefix.clone())
+            FilterExpr::StartsWith(resolve_filter_field(schema, scope, field)?.has_text("startsWith")?, prefix.clone())
         }
         QueryFilter::Contains { field, needle } => {
-            FilterExpr::Contains(resolve_field_id(schema, scope, field)?, needle.clone())
+            FilterExpr::Contains(resolve_filter_field(schema, scope, field)?.has_text("contains")?, needle.clone())
         }
         QueryFilter::Regex { field, pattern } => {
-            FilterExpr::Regex(resolve_field_id(schema, scope, field)?, pattern.clone())
+            FilterExpr::Regex(resolve_filter_field(schema, scope, field)?.has_text("regex")?, pattern.clone())
         }
         QueryFilter::IsNull { field } => FilterExpr::IsNull(resolve_field_id(schema, scope, field)?),
         QueryFilter::IsPresent { field } => FilterExpr::IsPresent(resolve_field_id(schema, scope, field)?),

@@ -4,7 +4,6 @@
 //! [`Tx`], so what a commit of this process changed is known without that, and [`crate::journal`] adds it to what it
 //! last read.
 
-use std::cmp::Ordering;
 use std::ops::{Bound, ControlFlow};
 
 use hardwood::{Error, Loaded, Ranges, Row, Sealed, Seq, TxLoading};
@@ -117,13 +116,8 @@ impl ChangeLog {
     /// What the write changed, as the commit `seq`, or `None` if that is not known.
     pub(crate) fn into_change(self, seq: Seq) -> Option<CommitChange> {
         let Noted { trees, mut changes, .. } = self.0?;
-        // `Ranges` adds a key past the last one at once, and puts any other in its place among those it has.
-        changes.sort_unstable_by(|a, b| match (a, b) {
-            (Change::Key(tree, key), Change::Key(other_tree, other)) => (tree, key).cmp(&(other_tree, other)),
-            (Change::Key(..), _) => Ordering::Less,
-            (_, Change::Key(..)) => Ordering::Greater,
-            _ => Ordering::Equal,
-        });
+        // `Ranges` adds what begins past its last range at once, and moves those behind anything else.
+        changes.sort_unstable_by(|a, b| a.begins().cmp(&b.begins()));
         let mut ranges = Ranges::new();
         let mut maintains = false;
         for change in changes {
@@ -148,6 +142,15 @@ impl Noted {
 }
 
 impl Change {
+    /// Its tree, and about where in it the change begins.
+    fn begins(&self) -> (usize, &[u8]) {
+        match self {
+            Self::Key(tree, key) | Self::Range(tree, (Bound::Included(key) | Bound::Excluded(key), _)) => (*tree, key),
+            Self::Range(tree, (Bound::Unbounded, _)) | Self::Name(tree) => (*tree, &[]),
+            Self::Maintains => (0, &[]),
+        }
+    }
+
     fn size(&self) -> usize {
         let bound = |bound: &Bound<Vec<u8>>| match bound {
             Bound::Included(key) | Bound::Excluded(key) => key.len(),

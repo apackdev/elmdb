@@ -174,6 +174,28 @@ fn an_index_emptied_before_its_first_drain_becomes_ready() {
 }
 
 #[test]
+fn an_index_that_was_ready_stays_so_when_all_its_documents_are_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    db.set_schema(&schema(true)).unwrap();
+    write_star(&db, 1);
+    db.flush().unwrap();
+    let gone: Vec<WireOp> =
+        ["hub", "leaf0"].map(|id| WireOp::Destroy { target: EntityTarget::ExternalId(id.into()) }).into();
+    db.execute_batch(&gone).unwrap();
+    assert_eq!(scores(&db), Some(vec![]));
+    db.flush().unwrap();
+    db.close().unwrap();
+    db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    write_star(&db, 3);
+    assert_eq!(state(&db), "ready");
+    assert!(scores(&db).unwrap().iter().all(|(_, score)| *score == 0.0), "new documents score zero until a drain");
+    assert!(db.check(None).unwrap().is_clean());
+    db.flush().unwrap();
+    assert_star_ranking(&db, 3);
+}
+
+#[test]
 fn a_watch_on_a_rank_index_recovers_when_the_index_settles() {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(dir.path(), OpenOptions::default()).unwrap();

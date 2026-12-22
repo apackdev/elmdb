@@ -98,7 +98,8 @@ pub(super) struct RankBudget {
     pub(super) layout: RankLayout,
     // Live exceptions per mask slot. Only occupied slots go on disk.
     pub(super) counts: [u64; 64],
-    /// A drain or an eager build has settled the scores at least once since the index last had no nodes.
+    /// A drain or an eager build has settled the scores of some nodes since the index was built. It stays set when
+    /// those nodes are gone, so that an app which deletes everything and starts over keeps its ranking.
     pub(super) scored: bool,
 }
 

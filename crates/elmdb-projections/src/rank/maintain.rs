@@ -22,7 +22,6 @@ pub fn apply_deltas<W: KvMut>(
     let relations = spec.relations;
     let weighted = spec.weighted;
     let (mut meta, mut budget) = load_rank_state(txn, db)?;
-    budget.scored &= meta.node_count > 0;
     let alpha = meta.damping;
     let teleport = 1.0 - alpha;
     let rel_set: FxHashSet<RelKindId> = relations.iter().copied().collect();
@@ -674,7 +673,7 @@ pub fn drain_pushes_in_txn<W: KvMut>(
     }
     let mut updated = ws.budget;
     // The loop ends before the push limit only when it has nothing left to do.
-    updated.scored |= pushes < max_pushes || updated.settled();
+    updated.scored |= meta.node_count > 0 && (pushes < max_pushes || updated.settled());
     let mut nodes = ws.into_nodes();
     nodes.sort_unstable_by_key(|wn| wn.key);
     for wn in nodes {
@@ -931,6 +930,6 @@ pub fn rebuild_in_txn<W: KvMut>(
         budget.replace(0.0, 0.0, node.x, node.r)?;
         save_node(txn, db, ek, None, node, meta.epsilon, &mut budget)?;
     }
-    budget.scored = budget.settled();
+    budget.scored = n > 0 && budget.settled();
     budget.save(txn, db, meta)
 }

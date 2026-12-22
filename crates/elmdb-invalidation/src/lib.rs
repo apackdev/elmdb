@@ -43,7 +43,7 @@ pub struct LiveQueryHub {
 /// Compile-time external ID resolution dependencies observed while compiling a watched query.
 #[derive(Debug, Default)]
 pub struct CompileReadNotes {
-    /// Set if any external ID failed to resolve (`None`), requiring a Tier-3 entity watch.
+    /// Set if any external ID failed to resolve (`None`), so creating an entity invalidates.
     pub unresolved_ext_id: bool,
     /// Every external ID that resolved to `Some(EntityKey)`, recorded as a Tier-1 point-entity
     /// read so destroying/recreating that entity invalidates even when the query matches 0 rows.
@@ -241,7 +241,7 @@ impl LiveQueryHub {
                     );
                 }
                 if notes.unresolved_ext_id {
-                    elmdb_query::QueryReadRecorder::record_all_entities(&mut read_set);
+                    read_set.record_absent_id();
                 }
                 Ok((read_seq, read_maint_seq, read_epoch, answer, hash, read_set))
             })?;
@@ -333,7 +333,7 @@ impl LiveQueryHub {
                     );
                 }
                 if notes.unresolved_ext_id {
-                    elmdb_query::QueryReadRecorder::record_all_entities(&mut read_set);
+                    read_set.record_absent_id();
                 }
                 Ok(RerunSnap { read_seq, read_maint_seq, read_epoch, answer, hash, read_set })
             })?;

@@ -167,7 +167,10 @@ pub trait QueryReadRecorder {
     fn record_point_entity_all_fields(&mut self, _key: EntityKey) {}
     fn record_indexed_eq(&mut self, _index_id: IndexId, _value_hash: u64) {}
     fn record_edge_adj(&mut self, _entity: EntityKey, _rel_kinds: &[RelKindId], _dir: EdgeDir) {}
+    /// Records a read of which entities of the type exist and are live. It covers no field or edge:
+    /// every value read during the scan must be recorded on its own entity.
     fn record_type_scan(&mut self, _type_id: TypeId) {}
+    /// [`record_type_scan`](Self::record_type_scan) for every type.
     fn record_all_entities(&mut self) {}
     fn record_subdb_range(&mut self, _index_id: IndexId, _low: &[u8], _high: &[u8]) {}
     /// Records an exact Top-K boundary watermark for unfiltered live `OrderSlice(Source(Type), Field { locale: None }, after: None, limit: Some(K))`

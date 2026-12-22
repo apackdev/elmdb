@@ -112,7 +112,11 @@ type RawRangeList = Vec<(Vec<u8>, Vec<u8>)>;
 /// Collects Tier 1 structural predicates and Tier 2 raw ranges, coalescing them on demand.
 #[derive(Debug, Default, Clone)]
 pub struct ReadSet {
+    /// Which entities exist and are live, across all types. Never covers a field or an edge.
     pub all_entities: bool,
+    /// An ID resolved to nothing, so the answer can change when an entity is created.
+    pub entity_created: bool,
+    /// Which entities of these types exist and are live. Never covers a field or an edge.
     pub type_scans: FxHashSet<TypeId>,
     pub point_entities: FxHashMap<EntityKey, PointWatch>,
     pub indexed_eqs: FxHashSet<(IndexId, u64)>,
@@ -128,12 +132,18 @@ impl ReadSet {
 
     pub fn is_empty(&self) -> bool {
         !self.all_entities
+            && !self.entity_created
             && self.type_scans.is_empty()
             && self.point_entities.is_empty()
             && self.indexed_eqs.is_empty()
             && self.edge_adjs.is_empty()
             && self.topk_watermarks.is_empty()
             && self.raw_ranges.is_empty()
+    }
+
+    /// Records that an ID resolved to nothing. Only a creation can change that.
+    pub fn record_absent_id(&mut self) {
+        self.entity_created = true;
     }
 
     /// Sorts and merges overlapping or adjacent `[low, high)` ranges per `IndexId`!

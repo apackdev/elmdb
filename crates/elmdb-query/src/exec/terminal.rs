@@ -75,12 +75,20 @@ pub(super) fn collect_bm25f_specs<'a>(node: &'a LogicalNode, out: &mut Vec<Bm25f
     }
 }
 
-fn record_projection<R: KvRead>(ctx: &mut ExecCtx<'_, R>, key: EntityKey, fields: &FieldMask) {
-    if !ctx.recorder.is_noop() && fields.iter().into_iter().any(|f| ctx.schema.is_query_binding(f)) {
-        ctx.recorder.record_point_entity_all_fields(key);
-    } else {
-        ctx.recorder.record_point_entity(key, fields);
+/// Records the projected fields in the slots that this row's type gives them.
+fn record_projection<R: KvRead>(ctx: &mut ExecCtx<'_, R>, key: EntityKey, fields: &FieldMask, row: Option<&PackedRow>) {
+    if ctx.recorder.is_noop() {
+        return;
     }
+    let mut slots = FieldMask::empty();
+    if let Some(row) = row {
+        for field in fields.iter() {
+            if let Some(slot) = ctx.schema.physical_field(row.header.type_id, field) {
+                slots.insert(slot);
+            }
+        }
+    }
+    ctx.recorder.record_point_entity(key, &slots);
 }
 
 // These pairs remain live while the result is allocated. Account for spare
@@ -202,7 +210,7 @@ pub(super) fn materialize_hits<R: KvRead>(
 
             let proj_row = match fields {
                 Some(fm) => {
-                    record_projection(ctx, ek, fm);
+                    record_projection(ctx, ek, fm, row_opt);
                     if let Some(row) = row_opt {
                         let schema = ctx.schema;
                         let selected = || {
@@ -502,7 +510,7 @@ pub(super) fn eval_terminal<R: KvRead>(
                         None
                     };
                     match fields {
-                        Some(fm) => record_projection(ctx, ek, fm),
+                        Some(fm) => record_projection(ctx, ek, fm, row_opt.as_ref()),
                         None => ctx.recorder.record_point_entity_all_fields(ek),
                     }
                     if let Some(row) = row_opt {

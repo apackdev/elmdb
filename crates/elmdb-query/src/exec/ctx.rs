@@ -230,15 +230,19 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
         Ok(Some((type_id, trashed)))
     }
 
+    /// Finds the slot of a shared field on this entity, and records the dependency on that slot.
+    /// An entity never changes type, so its other fields cannot affect the outcome.
     pub(super) fn resolve_slot(&mut self, key: EntityKey, binding: FieldId) -> Result<Option<FieldId>> {
         if !self.schema.is_query_binding(binding) {
             return Ok(Some(binding));
         }
-        self.recorder.record_point_entity_all_fields(key);
-        let Some((ty, _)) = self.read_header_meta(key)? else {
-            return Ok(None);
-        };
-        Ok(self.schema.physical_field(ty, binding))
+        let slot = self.read_header_meta(key)?.and_then(|(ty, _)| self.schema.physical_field(ty, binding));
+        let mut mask = FieldMask::empty();
+        if let Some(slot) = slot {
+            mask.insert(slot);
+        }
+        self.recorder.record_point_entity(key, &mask);
+        Ok(slot)
     }
 
     /// Reads a single declared `FieldId` zero-copy from `raw_row_cache` or `PackedRowRef`,

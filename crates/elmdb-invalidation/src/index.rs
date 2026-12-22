@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 
 use elmdb_engine::{
     CommitDeltaSummary, CompiledSchema, CrossProcCommitSummary, EdgeDelta, Engine, EntityDelta, EntityKey, FieldId,
-    IndexId, IndexKind, PackedEdge, PackedRow, RelKindId, TypeId,
+    IndexId, IndexKind, PackedEdge, PackedRow, RelKindId, TypeId, TypeMask,
 };
 use elmdb_projections::value;
 use elmdb_query::{EdgeDir, OrderDir, compare_values_total, hash_canonical_value, value_payload_bytes};
@@ -498,6 +498,7 @@ impl TopKWatchIndex {
 struct WatchEntry {
     owner_idx: u32,
     all_entities: bool,
+    entity_created: bool,
     type_scans: Vec<TypeId>,
     point_entities: Vec<(EntityKey, PointWatch)>,
     indexed_eqs: Vec<(IndexId, u64)>,
@@ -553,6 +554,8 @@ pub struct InvalidationIndex {
 
     // Tier 1 structural inverted maps.
     all_entities_watchers: FxHashSet<WatchId>,
+    /// Watches that resolved an ID to nothing.
+    creation_watchers: FxHashSet<WatchId>,
     by_type: FxHashMap<TypeId, FxHashSet<WatchId>>,
     by_point: FxHashMap<EntityKey, FxHashMap<WatchId, (u32, PointWatch)>>,
     by_indexed_eq: FxHashMap<(IndexId, u64), FxHashSet<WatchId>>,
@@ -639,6 +642,9 @@ impl InvalidationIndex {
     fn remove_entry_from_tables(&mut self, watch_id: WatchId, entry: &WatchEntry) {
         if entry.all_entities {
             self.all_entities_watchers.remove(&watch_id);
+        }
+        if entry.entity_created {
+            self.creation_watchers.remove(&watch_id);
         }
         for &tid in &entry.type_scans {
             if let Some(set) = self.by_type.get_mut(&tid) {
@@ -778,6 +784,9 @@ impl InvalidationIndex {
         if read_set.all_entities {
             self.all_entities_watchers.insert(watch_id);
         }
+        if read_set.entity_created {
+            self.creation_watchers.insert(watch_id);
+        }
         for &tid in &type_scans {
             self.by_type.entry(tid).or_default().insert(watch_id);
         }
@@ -816,6 +825,7 @@ impl InvalidationIndex {
         let entry = WatchEntry {
             owner_idx,
             all_entities: read_set.all_entities,
+            entity_created: read_set.entity_created,
             type_scans,
             point_entities,
             indexed_eqs,
@@ -986,46 +996,20 @@ impl InvalidationIndex {
         let num_owners = self.next_owner_idx as usize;
         self.scratch_touched.reset(num_owners);
 
-        // 1. `AllEntities` watchers (any entity or edge delta invalidates).
-        if !summary.entity_deltas.is_empty() || !summary.edge_deltas.is_empty() {
-            for &wid in &self.all_entities_watchers {
-                if let Some(we) = self.watches.get(&wid)
-                    && self.scratch_touched.set(we.owner_idx)
-                {
-                    out.push(wid);
-                }
+        // 1. Membership: `AllEntities`, `TypeScan(type_id)` and watches on an absent ID.
+        let membership = MembershipChange::of(summary);
+        let all_entities = (!membership.types.is_empty()).then_some(&self.all_entities_watchers);
+        let created = membership.created.then_some(&self.creation_watchers);
+        let scans = self.by_type.iter().filter(|(tid, _)| membership.types.contains(**tid)).map(|(_, set)| set);
+        for &wid in all_entities.into_iter().chain(created).chain(scans).flatten() {
+            if let Some(we) = self.watches.get(&wid)
+                && self.scratch_touched.set(we.owner_idx)
+            {
+                out.push(wid);
             }
         }
 
-        // 2. `TypeScan(type_id)` watchers.
-        match summary.touched_types.specific_ids() {
-            Some(ids) => {
-                for tid in ids {
-                    if let Some(set) = self.by_type.get(&tid) {
-                        for &wid in set {
-                            if let Some(we) = self.watches.get(&wid)
-                                && self.scratch_touched.set(we.owner_idx)
-                            {
-                                out.push(wid);
-                            }
-                        }
-                    }
-                }
-            }
-            None => {
-                for set in self.by_type.values() {
-                    for &wid in set {
-                        if let Some(we) = self.watches.get(&wid)
-                            && self.scratch_touched.set(we.owner_idx)
-                        {
-                            out.push(wid);
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3. `PointEntity(ek, fields)` watchers — true field-level precision!
+        // 2. `PointEntity(ek, fields)` watchers — true field-level precision!
         for delta in &summary.entity_deltas {
             if let Some(map) = self.by_point.get(&delta.key) {
                 for (&wid, (owner_idx, pw)) in map {
@@ -1039,7 +1023,7 @@ impl InvalidationIndex {
             }
         }
 
-        // 4. `EdgeAdj(entity, rel_kinds, dir)` watchers.
+        // 3. `EdgeAdj(entity, rel_kinds, dir)` watchers.
         for ed in &summary.edge_deltas {
             let (src, dst) = edge_endpoints(ed);
             if let Some(src_ek) = src
@@ -1072,7 +1056,7 @@ impl InvalidationIndex {
             }
         }
 
-        // 4b. `TopKWatermark(type_id, field_id, dir, boundary)` watchers — O(log W + k_matched)!
+        // 4. `TopKWatermark(type_id, field_id, dir, boundary)` watchers — O(log W + k_matched)!
         if !self.by_topk.is_empty() {
             for delta in &summary.entity_deltas {
                 let Some(field_map) = self.by_topk.get_mut(&delta.type_id) else {
@@ -1408,9 +1392,10 @@ impl InvalidationIndex {
         let mut out = Vec::new();
         self.scratch_touched.reset(self.next_owner_idx as usize);
 
-        // 1. AllEntities watchers.
+        // 1. AllEntities and absent-ID watchers. The journal does not say which entities were
+        //    created or removed, so any write counts here, and any write to the type below.
         if !cp.touched_types.is_empty() || !cp.touched_rel_kinds.is_empty() {
-            for &wid in &self.all_entities_watchers {
+            for &wid in self.all_entities_watchers.iter().chain(&self.creation_watchers) {
                 if let Some(we) = self.watches.get(&wid)
                     && self.scratch_touched.set(we.owner_idx)
                 {
@@ -1515,6 +1500,7 @@ impl InvalidationIndex {
     pub fn clear_all_watches(&mut self) {
         self.watches.clear();
         self.all_entities_watchers.clear();
+        self.creation_watchers.clear();
         self.by_type.clear();
         self.by_point.clear();
         self.by_indexed_eq.clear();
@@ -1536,6 +1522,32 @@ impl InvalidationIndex {
 // ---------------------------------------------------------------------------
 // Helpers shared by live `notify_commit` and `CommitRing` catch-up replay
 // ---------------------------------------------------------------------------
+
+/// The part of a commit that a scan depends on: which entities exist and are live. Every field or
+/// edge that a query reads during a scan has its own dependency on that entity.
+struct MembershipChange {
+    /// Types with an entity created, destroyed, trashed or restored.
+    types: TypeMask,
+    created: bool,
+}
+
+impl MembershipChange {
+    fn of(summary: &CommitDeltaSummary) -> Self {
+        // A summary that cannot name its types cannot rule out a creation either.
+        if summary.touched_types.is_all() {
+            return Self { types: summary.touched_types.clone(), created: true };
+        }
+        let mut change = Self { types: TypeMask::empty(), created: false };
+        for delta in &summary.entity_deltas {
+            let created = delta.before.is_none();
+            if delta.liveness_changed || created || delta.after.is_none() {
+                change.types.insert(delta.type_id);
+                change.created |= created;
+            }
+        }
+        change
+    }
+}
 
 /// Estimates the heap a cloned summary owns. Map nodes are approximated by their entry size.
 fn commit_heap_bytes(summary: &CommitDeltaSummary) -> usize {
@@ -1604,11 +1616,14 @@ fn entry_matches_subdb_key(entry: &WatchEntry, index_id: IndexId, key: &[u8]) ->
 }
 
 fn entry_matches_local_commit(entry: &WatchEntry, schema: &CompiledSchema, summary: &CommitDeltaSummary) -> bool {
-    if entry.all_entities && (!summary.entity_deltas.is_empty() || !summary.edge_deltas.is_empty()) {
-        return true;
-    }
-    if entry.type_scans.iter().any(|tid| summary.touched_types.contains(*tid)) {
-        return true;
+    if entry.all_entities || entry.entity_created || !entry.type_scans.is_empty() {
+        let membership = MembershipChange::of(summary);
+        if (entry.all_entities && !membership.types.is_empty())
+            || (entry.entity_created && membership.created)
+            || entry.type_scans.iter().any(|tid| membership.types.contains(*tid))
+        {
+            return true;
+        }
     }
     for delta in &summary.entity_deltas {
         if entry
@@ -1734,7 +1749,9 @@ fn entry_matches_local_commit(entry: &WatchEntry, schema: &CompiledSchema, summa
 }
 
 fn entry_matches_cross_proc(entry: &WatchEntry, schema: &CompiledSchema, cp: &CrossProcCommitSummary) -> bool {
-    if entry.all_entities && (!cp.touched_types.is_empty() || !cp.touched_rel_kinds.is_empty()) {
+    if (entry.all_entities || entry.entity_created)
+        && (!cp.touched_types.is_empty() || !cp.touched_rel_kinds.is_empty())
+    {
         return true;
     }
     if entry.type_scans.iter().any(|tid| cp.touched_types.contains(tid)) {
@@ -1976,6 +1993,70 @@ mod ring_budget_tests {
         // An in-flight reader pinned at seq 1 (< 2) must fail-safely mark dirty.
         let (dirty, _) = idx.register_after_read(WatchId(2), 1, epoch, &rs, &schema);
         assert!(dirty, "in-flight reader before oversized commit must fail-safely mark dirty");
+    }
+
+    #[test]
+    fn scans_and_absent_ids_depend_on_membership_in_live_and_replayed_commits() {
+        let schema = empty_schema();
+        let epoch = schema.epoch;
+        let row = || patch_of_long_text(1, epoch, 1).entity_deltas.remove(0).after;
+        let commit = |before, after, liveness_changed, ty| {
+            let mut summary = commit_with_deltas(1, epoch, 1, 1);
+            summary.touched_types.insert(TypeId(ty));
+            let delta = &mut summary.entity_deltas[0];
+            (delta.before, delta.after, delta.type_id) = (before, after, TypeId(ty));
+            delta.liveness_changed = liveness_changed;
+            delta.changed_fields.insert(FieldId(0));
+            summary
+        };
+        let mut reads = [ReadSet::new(), ReadSet::new(), ReadSet::new()];
+        reads[0].record_type_scan(TypeId(1));
+        reads[1].record_all_entities();
+        reads[2].record_absent_id();
+
+        // Expected matches for a scan of type 1, a scan of all types and an absent ID.
+        for (what, summary, expected) in [
+            ("create", commit(None, row(), true, 1), [true, true, true]),
+            ("create in another type", commit(None, row(), true, 2), [false, true, true]),
+            ("trash or restore", commit(row(), row(), true, 1), [true, true, false]),
+            ("destroy", commit(row(), None, true, 1), [true, true, false]),
+            ("write a field and link", commit(row(), row(), false, 1), [false, false, false]),
+        ] {
+            for (read, expected) in reads.iter().zip(expected) {
+                let mut live = InvalidationIndex::new(0, epoch);
+                assert!(!live.register_after_read(WatchId(1), 0, epoch, read, &schema).0);
+                assert_eq!(!live.notify_commit(&schema, &summary).is_empty(), expected, "live: {what}");
+
+                let mut replay = InvalidationIndex::new(0, epoch);
+                replay.notify_commit(&schema, &summary);
+                assert_eq!(
+                    replay.register_after_read(WatchId(1), 0, epoch, read, &schema).0,
+                    expected,
+                    "replay: {what}"
+                );
+
+                // The journal names types, not membership, so another process may only over-report.
+                let cp = CrossProcCommitSummary {
+                    seq: 1,
+                    prev_seq: 0,
+                    schema_epoch: epoch,
+                    touched_types: summary.touched_types.specific_ids().unwrap(),
+                    touched_rel_kinds: Vec::new(),
+                    touched_entities: Some(vec![summary.entity_deltas[0].key]),
+                };
+                let mut other = InvalidationIndex::new(0, epoch);
+                assert!(!other.register_after_read(WatchId(1), 0, epoch, read, &schema).0);
+                let live = !other.apply_cross_proc_summary(&schema, &cp).is_empty();
+                let replayed = other.register_after_read(WatchId(1), 0, epoch, read, &schema).0;
+                assert!(live >= expected && replayed == live, "cross-process: {what}");
+            }
+        }
+
+        // Unregistering leaves no entry behind.
+        let mut idx = InvalidationIndex::new(0, epoch);
+        assert!(!idx.register_after_read(WatchId(1), 0, epoch, &reads[2], &schema).0);
+        assert!(idx.unregister_watch(WatchId(1)));
+        assert!(idx.creation_watchers.is_empty());
     }
 
     #[test]
@@ -3212,7 +3293,9 @@ mod ring_budget_tests {
         all.record_all_entities();
         let mut live = InvalidationIndex::new(1, schema.epoch);
         assert!(!live.register_after_read(WatchId(1), 1, schema.epoch, &all, &schema).0);
-        assert_eq!(live.notify_commit(&schema, &rank_commit), [WatchId(1)]);
+        // A scan reads which entities exist. An edge has its own dependency on both endpoints.
+        assert!(live.notify_commit(&schema, &rank_commit).is_empty());
+        assert!(!replay_matches(rank_commit.clone(), &all));
         for (entity, expected) in [(EntityKey(1), true), (EntityKey(2), false)] {
             let mut outgoing = ReadSet::new();
             // Repeating a read must not broaden its direction to include incoming edges.

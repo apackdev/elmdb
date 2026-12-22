@@ -4,9 +4,20 @@ import * as path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { afterEach, describe, expect, it } from 'vitest';
-import { EarsError, createEarsEngine, createSystemClock, type AfterClock, type EarsClock, type Schema } from '../src/index.ts';
+import { Database } from 'elmdb';
+import {
+  EarsError,
+  createEarsEngine,
+  createSystemClock,
+  type AfterClock,
+  type EarsClock,
+  type EarsDatabase,
+  type EarsEngine,
+  type Schema,
+  type WatchHandle,
+} from '../src/index.ts';
 import { createFakeClock } from './_support/clock.ts';
-import { createTemporaryDatabases, openEngine } from '../src/database/index.ts';
+import { createTemporaryDatabases, openDatabase, openEngine } from '../src/database/index.ts';
 
 const require = createRequire(import.meta.url);
 const nativeElmdbPath = require.resolve('elmdb');
@@ -1705,6 +1716,44 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
         reader.admin.close();
       }
     } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('createEarsEngine hears other processes on any handle, as openEngine does, unless crossProcessWake is false', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ears-default-wake-'));
+    openDatabase({ path: dir, schema: watchSchema }).close();
+    const writer = `
+      const { Database } = require(${JSON.stringify(nativeElmdbPath)});
+      const { buildWireBatch } = require(${JSON.stringify(clientElmdbPath)});
+      const db = Database.open(${JSON.stringify(dir)});
+      db.executeWireBatch(buildWireBatch((b) => { b.create('Task', { title: 'remote', done: false }); }));
+      db.close();
+    `;
+    const handles: EarsDatabase[] = [
+      openDatabase({ path: dir }),
+      openDatabase({ path: dir, readOnly: true }),
+      Database.open(dir),
+    ];
+    const deaf = createEarsEngine({ database: openDatabase({ path: dir }), crossProcessWake: false });
+    const engines = handles.map((database) => createEarsEngine({ database }));
+    try {
+      const count = (engine: EarsEngine, seen: number[]): WatchHandle => engine.query.of('Task').watchCount((n) => seen.push(n));
+      const heard = engines.map((): number[] => []);
+      const unheard: number[] = [];
+      engines.forEach((engine, i) => count(engine, heard[i]!));
+      count(deaf, unheard);
+      execFileSync(process.execPath, ['-e', writer], { stdio: 'pipe' });
+      const deadline = Date.now() + 10_000;
+      while (heard.some((seen) => seen.at(-1) !== 1) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 15));
+      expect(heard).toEqual([[0, 1], [0, 1], [0, 1]]);
+      expect(unheard).toEqual([0]);
+      // It can still ask.
+      deaf.watches.catchUpCrossProcess();
+      deaf.watches.flushSync();
+      expect(unheard).toEqual([0, 1]);
+    } finally {
+      for (const engine of [...engines, deaf]) engine.admin.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });

@@ -156,7 +156,7 @@ export interface CreateEarsEngineOptions {
     readonly autoMaintain?: AutoMaintainOptions;
     // (undocumented)
     readonly clock?: EarsClock | AfterClock;
-    readonly crossProcessWake?: CrossProcessWakeSource;
+    readonly crossProcessWake?: CrossProcessWakeSource | false;
     // (undocumented)
     readonly database: EarsDatabase;
     readonly observer?: EarsOperationObserver;

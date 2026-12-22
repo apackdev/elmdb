@@ -16,7 +16,8 @@ export const DATABASE_FORMAT = 'elmdb/3';
 
 /**
  * Non-writing OS directory wake source used ONLY for `readOnly: true` handles (where hardwood
- * writes zero session files so `onFoundElsewhere` is unavailable).
+ * writes zero session files so `onFoundElsewhere` is unavailable). Attached only while an engine
+ * on the handle has watches.
  */
 function createReadOnlyFsWake(dir: string): CrossProcessWakeSource {
   return {
@@ -51,36 +52,6 @@ function createReadOnlyFsWake(dir: string): CrossProcessWakeSource {
   };
 }
 
-/**
- * Built-in native cross-process wake source backed by hardwood's `Db::on_found_elsewhere`
- * (`Database.registerFoundElsewhere`), delivering instant cross-process wakeups without
- * `fs.watch` or periodic `setInterval` polling. Lazily attached ONLY while watches are active
- * and torn down immediately on last unregister / `close()`. Falls back to non-writing directory
- * watch on `readOnly: true` handles (which write zero session files).
- */
-function createNativeCrossProcessWake(database: EarsDatabase): CrossProcessWakeSource {
-  if (database.readOnly) {
-    return createReadOnlyFsWake(database.path);
-  }
-  return {
-    subscribe(onWake: () => void): () => void {
-      let active = true;
-      const subId = database.registerFoundElsewhere(() => {
-        if (active) onWake();
-      });
-      return () => {
-        if (!active) return;
-        active = false;
-        try {
-          database.unregisterFoundElsewhere(subId);
-        } catch {
-          // Best-effort if database was already closed.
-        }
-      };
-    },
-  };
-}
-
 /** Options for opening an elmdb v3 database via `@elmdb/ears/database`. */
 export interface DatabaseOptions {
   /** Database directory path (created unless `readOnly` is `true`). */
@@ -106,8 +77,8 @@ export interface OpenEngineOptions extends DatabaseOptions {
   /** Optional cooperative background maintenance scheduler configuration. */
   readonly autoMaintain?: AutoMaintainOptions;
   /**
-   * Optional cross-process wake source override. Defaults to the native hardwood
-   * `onFoundElsewhere` wake channel; pass `false` to disable automatic cross-process wake.
+   * What wakes this engine's watches when another process commits. Defaults to the database's own notification, or to
+   * watching its directory when it is read-only; `false` turns it off.
    */
   readonly crossProcessWake?: CrossProcessWakeSource | false;
   /** Optional diagnostic warning sinks (`unindexedWalk`, `slowWatch`; zero overhead when omitted). */
@@ -156,9 +127,13 @@ export function openDatabase(options: DatabaseOptions): EarsDatabase {
   return openNative(options);
 }
 
+function prepare(database: EarsDatabase): EarsDatabase {
+  return prepareNativeDatabase(database, database.readOnly ? createReadOnlyFsWake(database.path) : undefined);
+}
+
 function openNative(options: DatabaseOptions): EarsDatabase {
   try {
-    return prepareNativeDatabase(Database.open(options.path, toNativeOpenOptions(options)));
+    return prepare(Database.open(options.path, toNativeOpenOptions(options)));
   } catch (error) {
     throw toEarsError(error);
   }
@@ -174,7 +149,7 @@ export async function openDatabaseAsync(options: DatabaseOptions): Promise<EarsD
 
 async function openNativeAsync(options: DatabaseOptions): Promise<EarsDatabase> {
   try {
-    return prepareNativeDatabase(await Database.openAsync(options.path, toNativeOpenOptions(options)));
+    return prepare(await Database.openAsync(options.path, toNativeOpenOptions(options)));
   } catch (error) {
     throw toEarsError(error);
   }
@@ -185,10 +160,6 @@ export function openEngine(options: OpenEngineOptions): EarsEngine {
   checkOptions(options, OPEN_ENGINE_KEYS, 'openEngine() options');
   const database = openNative(options);
   try {
-    const crossProcessWake =
-      options.crossProcessWake === false
-        ? undefined
-        : (options.crossProcessWake ?? createNativeCrossProcessWake(database));
     return createEarsEngine({
       database,
       ...(options.clock !== undefined && { clock: options.clock }),
@@ -196,7 +167,7 @@ export function openEngine(options: OpenEngineOptions): EarsEngine {
       ...(options.observer !== undefined && { observer: options.observer }),
       ...(options.watchTurnSliceMs !== undefined && { watchTurnSliceMs: options.watchTurnSliceMs }),
       ...(options.autoMaintain !== undefined && { autoMaintain: options.autoMaintain }),
-      ...(crossProcessWake !== undefined && { crossProcessWake }),
+      ...(options.crossProcessWake !== undefined && { crossProcessWake: options.crossProcessWake }),
       ...(options.warn !== undefined && { warn: options.warn }),
     });
   } catch (error) {
@@ -214,10 +185,6 @@ export async function openEngineAsync(options: OpenEngineOptions): Promise<EarsE
   checkOptions(options, OPEN_ENGINE_KEYS, 'openEngineAsync() options');
   const database = await openNativeAsync(options);
   try {
-    const crossProcessWake =
-      options.crossProcessWake === false
-        ? undefined
-        : (options.crossProcessWake ?? createNativeCrossProcessWake(database));
     return createEarsEngine({
       database,
       ...(options.clock !== undefined && { clock: options.clock }),
@@ -225,7 +192,7 @@ export async function openEngineAsync(options: OpenEngineOptions): Promise<EarsE
       ...(options.observer !== undefined && { observer: options.observer }),
       ...(options.watchTurnSliceMs !== undefined && { watchTurnSliceMs: options.watchTurnSliceMs }),
       ...(options.autoMaintain !== undefined && { autoMaintain: options.autoMaintain }),
-      ...(crossProcessWake !== undefined && { crossProcessWake }),
+      ...(options.crossProcessWake !== undefined && { crossProcessWake: options.crossProcessWake }),
       ...(options.warn !== undefined && { warn: options.warn }),
     });
   } catch (error) {

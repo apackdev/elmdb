@@ -89,8 +89,12 @@ export interface CreateEarsEngineOptions {
   readonly watchTurnSliceMs?: number;
   /** Optional cooperative background maintenance scheduler (disabled by default; stops cleanly on `close()`). */
   readonly autoMaintain?: AutoMaintainOptions;
-  /** Optional cross-process change notification source subscribed lazily while watches are active. */
-  readonly crossProcessWake?: CrossProcessWakeSource;
+  /**
+   * What wakes this engine's watches when another process commits, subscribed to only while there are watches. Defaults to
+   * the database's own notification; `false` turns it off, and `watches.catchUpCrossProcess()` then asks for
+   * them. A read-only database has a default only if it was opened by `openDatabase` or `openEngine`.
+   */
+  readonly crossProcessWake?: CrossProcessWakeSource | false;
   /** Optional diagnostic warning sinks (`unindexedWalk`, `slowWatch`; zero overhead when omitted). */
   readonly warn?: EarsWarnOptions;
 }
@@ -316,6 +320,8 @@ interface DatabaseState {
   scopeDepth: number;
   afterScope?: Array<() => void> | undefined;
   maintenanceOwner?: EarsDatabase;
+  /** What tells the handle's engines of other processes' writes, where the handle cannot itself */
+  wake?: CrossProcessWakeSource | undefined;
 }
 
 function stateFor(database: object & { [databaseState]?: DatabaseState }): DatabaseState {
@@ -364,11 +370,39 @@ function inScope<T>(state: DatabaseState, run: () => T): T {
 }
 
 /**
+ * The wake source of an engine that is given none: the handle's own notification of other processes' writes, or what was
+ * left with the handle because it has none.
+ */
+function defaultWake(db: EarsDatabase): CrossProcessWakeSource {
+  return {
+    subscribe(onWake) {
+      const { wake } = stateFor(db);
+      if (wake !== undefined) return wake.subscribe(onWake);
+      let active = true;
+      const subId = db.registerFoundElsewhere(() => {
+        if (active) onWake();
+      });
+      return () => {
+        if (!active) return;
+        active = false;
+        try {
+          db.unregisterFoundElsewhere(subId);
+        } catch {
+          // Best-effort if database was already closed.
+        }
+      };
+    },
+  };
+}
+
+/**
  * Observe committed native writes once per handle. A nested savepoint has
  * no commit sequence and must leave notification to the enclosing unit.
+ * `wake` is for a handle with no notification of its own of other processes' writes.
  */
-export function prepareNativeDatabase(db: EarsDatabase): EarsDatabase {
+export function prepareNativeDatabase(db: EarsDatabase, wake?: CrossProcessWakeSource): EarsDatabase {
   const state = stateFor(db);
+  if (wake !== undefined) state.wake = wake;
   if (state.tracksTransactions) return db;
   const { read, readTrackedWatch, transact, transactWithReceipt, executeWireBatch, purgeArchived, stopWatches, close } = db;
   db.read = fn => inScope(state, () => read.call(db, fn));
@@ -604,7 +638,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     observer,
     options.watchTurnSliceMs,
     isInWriteTxn,
-    options.crossProcessWake,
+    options.crossProcessWake === false ? undefined : (options.crossProcessWake ?? defaultWake(db)),
     {
       activeCount: () => closureWatches.size,
       isSettled: () => {

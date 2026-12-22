@@ -55,7 +55,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         schema.retained_vectors.retain(|def| def.type_id != type_id);
         schema.epoch = schema.epoch.saturating_add(1);
         let seq = self.next_commit_seq(&*txn)?;
-        persist_schema(&mut *txn, &self.dbs, &schema, seq)?;
+        persist_schema(&mut *txn, &self.dbs, &mut schema, seq)?;
         txn.commit()?;
         let schema = Arc::new(schema);
         self.publish_schema_monotonic(Arc::clone(&schema));
@@ -106,7 +106,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         self.projections.on_schema_change(&mut *txn, &compiled, &self.dbs, &diff)?;
 
         let seq = self.next_commit_seq(&*txn)?;
-        persist_schema(&mut *txn, &self.dbs, &compiled, seq)?;
+        persist_schema(&mut *txn, &self.dbs, &mut compiled, seq)?;
         txn.commit()?;
 
         self.resolve_hook_filters(&compiled);
@@ -247,7 +247,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
             }
         }
 
-        persist_schema(&mut *txn, &self.dbs, &next, seq)?;
+        persist_schema(&mut *txn, &self.dbs, &mut next, seq)?;
         before_commit(&mut *txn, seq, type_id, &rewritten_pairs)?;
         txn.commit()?;
 
@@ -262,14 +262,14 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
     {
         let (mut txn, _) = self.begin_write_with_fresh_schema()?;
         let cur_schema = load_schema(&*txn, &self.dbs)?;
-        let next = f(&cur_schema)?;
+        let mut next = f(&cur_schema)?;
         adopt_undeclared_values(&mut *txn, &self.dbs, &cur_schema, &next, |txn, delta| {
             let delta = std::slice::from_ref(&delta);
             self.projections.apply_deltas(txn, &next, &self.dbs, delta, &[])?;
             retire_stale_retained_embeddings(txn, &self.dbs, &next, delta)
         })?;
         let seq = self.next_commit_seq(&*txn)?;
-        persist_schema(&mut *txn, &self.dbs, &next, seq)?;
+        persist_schema(&mut *txn, &self.dbs, &mut next, seq)?;
         txn.commit()?;
         let arc = Arc::new(next);
         self.publish_schema_monotonic(Arc::clone(&arc));
@@ -326,7 +326,8 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         let txn = if lazy { self.begin_lazy_write_txn()? } else { self.begin_write_txn()? };
         let disk_epoch = read_schema_epoch(&*txn, &self.dbs)?;
         verify_dataset(&*txn, &self.dbs, &state.schema)?;
-        if disk_epoch <= state.schema.epoch {
+        // An older one is there if a recovery lost the commit that made the one in use.
+        if disk_epoch == state.schema.epoch {
             let schema = Arc::clone(&state.schema);
             drop(state);
             return Ok((txn, schema));
@@ -377,12 +378,12 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         let _ = txn.drop_subdb(&old_name)?;
 
         let seq = self.next_commit_seq(&*txn)?;
-        let maint_seq = bump_maint_seq(&mut *txn, &self.dbs)?;
-        persist_schema(&mut *txn, &self.dbs, &schema, seq)?;
+        let maint = bump_maint_seq(&mut *txn, &self.dbs, seq)?;
+        persist_schema(&mut *txn, &self.dbs, &mut schema, seq)?;
         let schema_epoch = schema.epoch;
         let receipt = txn.commit()?;
         self.publish_schema_monotonic(Arc::new(schema));
-        Ok((out, MaintReceipt { seq, schema_epoch, maint_seq, receipt }))
+        Ok((out, MaintReceipt { seq, schema_epoch, maint, receipt }))
     }
 
     /// Rebuilds an index into an invisible generation staging tree (`idx/<id>/<gen+1>`) in bounded
@@ -616,11 +617,11 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                         finish(&mut *txn, &self.dbs, index_id)?;
 
                         let seq = self.next_commit_seq(&*txn)?;
-                        let maint_seq = bump_maint_seq(&mut *txn, &self.dbs)?;
-                        persist_schema(&mut *txn, &self.dbs, &schema, seq)?;
+                        let maint = bump_maint_seq(&mut *txn, &self.dbs, seq)?;
+                        persist_schema(&mut *txn, &self.dbs, &mut schema, seq)?;
                         let schema_epoch = schema.epoch;
                         let receipt = txn.commit()?;
-                        Ok((MaintReceipt { seq, schema_epoch, maint_seq, receipt }, schema))
+                        Ok((MaintReceipt { seq, schema_epoch, maint, receipt }, schema))
                     })();
                     match finalize_res {
                         Ok((mr, next_schema)) => {
@@ -659,10 +660,11 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         let (mut txn, schema) = self.begin_write_with_fresh_schema()?;
         let out = f(&mut *txn, &schema, &self.dbs)?;
         let seq = read_commit_seq(&*txn, &self.dbs)?;
-        let maint_seq = bump_maint_seq(&mut *txn, &self.dbs)?;
+        let written_as = self.next_commit_seq(&*txn)?;
+        let maint = bump_maint_seq(&mut *txn, &self.dbs, written_as)?;
         let schema_epoch = schema.epoch;
         let receipt = txn.commit()?;
-        Ok((out, MaintReceipt { seq, schema_epoch, maint_seq, receipt }))
+        Ok((out, MaintReceipt { seq, schema_epoch, maint, receipt }))
     }
 
     /// Runs a conditional maintenance write transaction: if `f` returns `Ok(None)` (e.g. a concurrent
@@ -678,10 +680,11 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
             return Ok(None);
         };
         let seq = read_commit_seq(&*txn, &self.dbs)?;
-        let maint_seq = bump_maint_seq(&mut *txn, &self.dbs)?;
+        let written_as = self.next_commit_seq(&*txn)?;
+        let maint = bump_maint_seq(&mut *txn, &self.dbs, written_as)?;
         let schema_epoch = schema.epoch;
         let receipt = txn.commit()?;
-        Ok(Some((out, MaintReceipt { seq, schema_epoch, maint_seq, receipt })))
+        Ok(Some((out, MaintReceipt { seq, schema_epoch, maint, receipt })))
     }
 }
 

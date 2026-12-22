@@ -228,7 +228,10 @@ describe('@elmdb/ears engine, batches, hooks, schema evolution & durability', ()
         buildPolicy: 'eager',
       });
       engine.create('Task', { title: 'Rename me', done: false }, 't-1');
-      expect(engine.admin.renameField('Task', 'title', 'heading')).toBe(2);
+      const { schemaEpoch } = engine.admin.stats();
+      const renamed = engine.admin.renameField('Task', 'title', 'heading');
+      expect(renamed).toBeGreaterThan(schemaEpoch);
+      expect(engine.admin.stats().schemaEpoch).toBe(renamed);
       expect(engine.get('t-1')?.fields['heading']).toBe('Rename me');
 
       const gotSchema = engine.admin.getSchema();

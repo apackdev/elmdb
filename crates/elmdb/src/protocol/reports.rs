@@ -182,6 +182,7 @@ impl From<elmdb_hardwood::BackgroundFailures> for BackgroundFailures {
 #[cfg_attr(feature = "codegen", ts(export))]
 #[serde(rename_all = "camelCase")]
 pub struct DatabaseStats {
+    /// Rises with every change of the schema, but not by one.
     pub schema_epoch: u64,
     pub commit_seq: u64,
     pub txnid: u64,

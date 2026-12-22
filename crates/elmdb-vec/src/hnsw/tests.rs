@@ -1985,7 +1985,7 @@ fn set_entity_embeddings_batch_by_ext_id_commits_atomically_and_rolls_back_on_er
     let (touched, mr) =
         set_entity_embeddings_batch_by_ext_id(&eng, &[("emb", "d1", &v1), ("Doc.emb", "d2", &v2)]).unwrap();
     assert_eq!(touched, vec![idx]);
-    assert!(mr.maint_seq > 0);
+    assert!(mr.maint.1 > mr.maint.0);
     assert_eq!(flush(&eng, idx).unwrap(), 2);
     let vproj = VectorProjection;
     let mismatches = eng

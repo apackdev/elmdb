@@ -105,13 +105,13 @@ export interface EarsDatabase {
   /** The current schema. */
   getSchema(): Schema;
   /**
-   * Renames a type and keeps its data. With `rewriteIds`, the ID `Old-1` becomes `New-1` as well. Returns the schema's
-   * new epoch.
+   * Renames a type and keeps its data. With `rewriteIds`, the ID `Old-1` becomes `New-1` as well. Returns the new
+   * `schemaEpoch` of `stats()`.
    */
   renameType(oldType: string, newType: string, rewriteIds?: boolean | undefined | null): number;
-  /** Renames a field and keeps its data. Returns the schema's new epoch. */
+  /** Renames a field and keeps its data. Returns the new `schemaEpoch` of `stats()`. */
   renameField(typeName: string, oldField: string, newField: string): number;
-  /** Renames a relation and keeps its data. Returns the schema's new epoch. */
+  /** Renames a relation and keeps its data. Returns the new `schemaEpoch` of `stats()`. */
   renameRelation(oldRel: string, newRel: string): number;
   /** Makes the writes of an encoded batch in one commit. */
   executeWireBatch(payload: Uint8Array): BatchResult;

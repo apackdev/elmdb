@@ -79,22 +79,31 @@ fn sample_schema() -> RawSchema {
 }
 
 /// Minimal pure-Rust reference oracle verifying primary entity + field + blob + trash state.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct ReferenceOracle {
     rows: BTreeMap<String, (String, bool, BTreeMap<String, CanonicalValue>)>,
 }
 
 #[test]
 fn dst_engine_matches_reference_oracle_across_crud_blobs_and_reboots() {
-    let mut rng = SimRng::seeded(0xC0FF_EE42);
+    for seed in 0..40 {
+        engine_matches_reference_oracle(0xC0FF_EE42 + seed);
+    }
+}
+
+fn engine_matches_reference_oracle(seed: u64) {
+    let mut rng = SimRng::seeded(seed);
     let store = SimKvStore::new(SimKvConfig::default());
     let clock = SimClock::new(1_700_000_000_000);
 
-    let engine = Engine::open(store.clone(), clock).unwrap();
+    let mut engine = Engine::open(store.clone(), clock).unwrap();
     engine.set_schema(&sample_schema()).unwrap();
+    engine.sync().unwrap();
 
     let mut oracle = ReferenceOracle::default();
     let mut ids: Vec<String> = Vec::new();
+    // What there was after each commit that a crash may go back to.
+    let mut history = vec![(store.last_txnid().unwrap(), oracle.clone(), ids.clone())];
 
     for step in 0..80usize {
         engine.clock().advance_ms(10);
@@ -176,13 +185,18 @@ fn dst_engine_matches_reference_oracle_across_crud_blobs_and_reboots() {
             oracle.rows.remove(&id);
         }
 
-        // Periodically crash + reboot and verify full state matches ReferenceOracle bit-for-bit.
-        if step % 20 == 19 {
+        history.push((store.last_txnid().unwrap(), oracle.clone(), ids.clone()));
+        if rng.gen_range(6) == 0 {
             engine.sync().unwrap();
-            store.crash_power_loss();
-            let reopened = Engine::open(store.clone(), SimClock::new(1_700_000_000_000)).unwrap();
-            let rows = reopened.list_by_type("Task", true).unwrap();
-            assert_eq!(rows.len(), oracle.rows.len());
+        }
+        // Crash back to a commit since the last sync, reboot, and verify that the state is that of the commit.
+        if rng.gen_range(8) == 0 {
+            let kept = store.crash_power_loss_at_random(&mut rng);
+            history.retain(|(seq, ..)| *seq <= kept);
+            (_, oracle, ids) = history.last().unwrap().clone();
+            engine = Engine::open(store.clone(), SimClock::new(1_700_000_000_000 + step as i64 * 10)).unwrap();
+            let rows = engine.list_by_type("Task", true).unwrap();
+            assert_eq!(rows.len(), oracle.rows.len(), "seed {seed} step {step}");
             for row in rows {
                 let (ty, trashed, expected_fields) = oracle.rows.get(&row.id).unwrap();
                 assert_eq!(&row.type_name, ty);
@@ -2335,4 +2349,80 @@ fn stack2_review_hardening_format_catalog_loaded_validation_and_all_delta_undo_a
         assert_eq!(sp_a.fields.get("title"), Some(&CanonicalValue::String("outer-a-pending".into())));
         assert_eq!(sum.edge_deltas.len(), 2, "both outer edges preserved and inner edges aborted");
     }
+}
+
+/// The sample schema and `extra` types that have a name.
+fn with_types(extra: impl IntoIterator<Item = String>) -> RawSchema {
+    let mut schema = sample_schema();
+    for ty in extra {
+        let name = RawField { kind: RawFieldKind::String, optional: false, nullable: false };
+        let fields = BTreeMap::from([("name".into(), name)]);
+        schema.types.insert(ty, RawType { fields, ..RawType::default() });
+    }
+    schema
+}
+
+fn create_with(type_name: String, field: &str, value: String) -> WireOp {
+    WireOp::Create { type_name, external_id: None, fields: vec![(field.into(), CanonicalValue::String(value))] }
+}
+
+/// An engine that goes on after the store lost some of its commits answers as one that was opened then, whether the
+/// commits changed rows or the schema, and also if it does not know what became of a commit.
+#[test]
+fn an_engine_that_lived_through_a_loss_answers_as_a_new_one() {
+    let mut losses = 0;
+    for seed in 0..60 {
+        let mut rng = SimRng::seeded(seed);
+        let store = SimKvStore::new(SimKvConfig::default());
+        let engine = Engine::open(store.clone(), SimClock::new(1_700_000_000_000)).unwrap();
+        engine.set_schema(&sample_schema()).unwrap();
+        engine.sync().unwrap();
+        let mut unknown = false;
+        for step in 0..40 {
+            engine.clock().advance_ms(10);
+            if rng.gen_range(6) == 0 {
+                store.inject_unknown_commit(rng.gen_bool(1, 2));
+                unknown = true;
+            }
+            let done = match rng.gen_range(5) {
+                0 | 1 => engine.execute_batch(&[create_with("Task".into(), "title", format!("T{step}"))]).map(drop),
+                2 => {
+                    let extra = rng.gen_range(4);
+                    engine.set_schema(&with_types((0..extra).map(|n| format!("Extra{n}")))).map(drop)
+                }
+                3 => {
+                    let ty = format!("Extra{}", rng.gen_range(4));
+                    engine.execute_batch(&[create_with(ty, "name", format!("E{step}"))]).map(drop)
+                }
+                _ => match engine.list_by_type("Task", true).unwrap() {
+                    rows if rows.is_empty() => Ok(()),
+                    rows => {
+                        let target = EntityTarget::ExternalId(rows[rng.gen_range(rows.len())].id.clone());
+                        engine.execute_batch(&[WireOp::Destroy { target }]).map(drop)
+                    }
+                },
+            };
+            match done.map_err(|err| err.code) {
+                Ok(()) | Err(ErrorCode::UnknownType | ErrorCode::TypeArchived) => {}
+                Err(ErrorCode::DurabilityFailed) if unknown => unknown = false,
+                Err(code) => panic!("seed {seed} step {step}: {code:?}"),
+            }
+            if rng.gen_range(5) == 0 {
+                engine.sync().unwrap();
+            }
+            if rng.gen_range(6) == 0 {
+                let newest = store.last_txnid().unwrap();
+                losses += usize::from(store.crash_power_loss_at_random(&mut rng) < newest);
+            }
+            let new = Engine::open(store.clone(), SimClock::new(1_700_000_000_000)).unwrap();
+            for ty in ["Task", "Extra0", "Extra1", "Extra2", "Extra3"] {
+                let rows = |engine: &Engine<SimKvStore, SimClock>| match engine.list_by_type(ty, true) {
+                    Ok(rows) => Ok(rows.into_iter().map(|row| (row.id, row.type_name, row.fields)).collect::<Vec<_>>()),
+                    Err(err) => Err(err.code),
+                };
+                assert_eq!(rows(&engine), rows(&new), "seed {seed} step {step}: {ty}");
+            }
+        }
+    }
+    assert!(losses > 100, "{losses}");
 }

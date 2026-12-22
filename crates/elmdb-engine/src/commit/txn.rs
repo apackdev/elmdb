@@ -695,11 +695,14 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
         let mut written_indexes = std::mem::take(&mut self.written_indexes);
         written_indexes.sort_unstable();
         written_indexes.dedup();
-        if !written_indexes.is_empty() {
-            bump_maint_seq(&mut self.txn, &self.engine.dbs)?;
-        }
+        let index_writes = if written_indexes.is_empty() {
+            None
+        } else {
+            let maint = bump_maint_seq(&mut self.txn, &self.engine.dbs, commit_seq)?;
+            Some(IndexWrites { indexes: written_indexes, maint })
+        };
         let (receipt, durable, summary) = self.commit_with_summary_and_sync(want_summary, force_sync)?;
-        Ok(Some(TxnCommitOutcome { commit_seq, receipt, durable, summary, written_indexes }))
+        Ok(Some(TxnCommitOutcome { commit_seq, receipt, durable, summary, index_writes }))
     }
 
     /// Executes a batch of wire ops inside an atomic nested savepoint (without eagerly flushing

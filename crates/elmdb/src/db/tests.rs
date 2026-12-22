@@ -1578,7 +1578,8 @@ fn stage1c_clear_and_replace_with_reset_watch_clocks_and_accept_subsequent_commi
         post_rep_seq,
         "replace_with must reset hub latest_seq to post-replace commit_seq"
     );
-    assert_eq!(db.hub.stats().latest_maint_seq, 0);
+    // The rows came to this directory in that commit, and so did what the indexes hold.
+    assert_eq!(db.hub.stats().latest_maint_seq, post_rep_seq);
     assert_eq!(db.tick_watches(500).due_ids, vec![wid]);
     let (after_rep, changed3) = db.rerun_query_watch(wid, &spec, 500, 1).unwrap();
     assert!(changed3);
@@ -2693,6 +2694,22 @@ fn an_entity_and_its_embedding_commit_together() {
     assert_eq!(hook_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
     assert!(db.changed_since(&["Doc"], &position, 10).unwrap().ids.is_empty());
     assert!(db.check(None).unwrap().is_clean());
+}
+
+#[test]
+fn a_write_to_one_index_leaves_the_watches_of_another_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_two_vector_indexes(dir.path());
+    db.execute_batch(&[create_doc("d"), create_doc("e")]).unwrap();
+    let title_watch =
+        db.register_query_watch(&near("titleEmb"), WatchPolicy::default(), db.watch_clock_ms()).unwrap().0;
+    for doc in ["d", "e"] {
+        db.set_embeddings("bodyEmb", doc, &[vec![1.0f32, 0.0]]).unwrap();
+        assert_eq!(db.drain_vector_pending("bodyEmb", 10).unwrap(), 1);
+        assert!(due_watches(&db).is_empty(), "the title index did not change");
+    }
+    db.set_embeddings("titleEmb", "d", &[vec![1.0f32, 0.0]]).unwrap();
+    assert_eq!(due_watches(&db), [title_watch]);
 }
 
 #[test]

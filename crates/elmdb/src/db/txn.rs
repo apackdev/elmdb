@@ -378,7 +378,9 @@ impl Database {
                 if let Some(ref s) = outcome.summary {
                     // Report index writes at the previous sequence first. The hub then knows the unit's
                     // `maint_seq` and doesn't take the commit for an unseen maintenance write.
-                    self.notify_index_writes(s.prev_seq, s.schema_epoch, s.maint_seq, &outcome.written_indexes);
+                    if let Some(writes) = &outcome.index_writes {
+                        self.notify_index_writes(s.prev_seq, s.schema_epoch, writes.maint, &writes.indexes);
+                    }
                     self.hub.notify_commit(&committed_schema, s, self.watch_clock_ms());
                 }
                 Some((outcome.commit_seq, outcome.receipt, outcome.durable))
@@ -661,20 +663,13 @@ impl Database {
             });
         }
         let (touched, mr) = elmdb_vec::set_entity_embeddings_batch_by_ext_id(&eng, entries)?;
-        self.notify_index_writes(mr.seq, mr.schema_epoch, mr.maint_seq, &touched);
+        self.notify_index_writes(mr.seq, mr.schema_epoch, mr.maint, &touched);
         Ok(())
     }
 
     /// Tells live queries over `index_ids` that one write changed index data that no row delta covers.
-    fn notify_index_writes(&self, seq: u64, schema_epoch: u64, maint_seq: u64, index_ids: &[elmdb_engine::IndexId]) {
-        self.hub.notify_subdb_writes_with_maint(
-            seq,
-            schema_epoch,
-            maint_seq,
-            index_ids,
-            &[0x01],
-            self.watch_clock_ms(),
-        );
+    fn notify_index_writes(&self, seq: u64, schema_epoch: u64, maint: (u64, u64), index_ids: &[elmdb_engine::IndexId]) {
+        self.hub.notify_subdb_writes_with_maint(seq, schema_epoch, maint, index_ids, &[0x01], self.watch_clock_ms());
     }
 }
 

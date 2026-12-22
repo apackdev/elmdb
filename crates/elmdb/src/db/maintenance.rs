@@ -19,7 +19,7 @@ impl Database {
 
         if let Some(mr) = self.registry.drive_build_chunk_with_receipt(&eng, max_entities.max(1))? {
             more = true;
-            self.hub.notify_full_rebuild_with_maint(mr.seq, mr.schema_epoch, mr.maint_seq, now_ms);
+            self.hub.notify_full_rebuild_with_maint(mr.seq, mr.schema_epoch, mr.maint.1, now_ms);
         }
         let schema = self.fresh_schema(&eng)?;
         let snap_epoch = schema.epoch;
@@ -58,7 +58,7 @@ impl Database {
                         self.hub.notify_subdb_write_with_maint(
                             mr.seq,
                             mr.schema_epoch,
-                            mr.maint_seq,
+                            mr.maint,
                             def.id,
                             &[0x01],
                             now_ms,
@@ -94,7 +94,7 @@ impl Database {
                         self.hub.notify_subdb_write_with_maint(
                             mr.seq,
                             mr.schema_epoch,
-                            mr.maint_seq,
+                            mr.maint,
                             def.id,
                             &[0x01],
                             now_ms,
@@ -120,7 +120,7 @@ impl Database {
         let Some(mr) = receipt else { return };
         // Only a step that gives searches another graph can change what a watched query returns.
         let key = if step.switched_graph { &[0x01][..] } else { elmdb_vec::hnsw::RANGE_ALL.1 };
-        self.hub.notify_subdb_write_with_maint(mr.seq, mr.schema_epoch, mr.maint_seq, index_id, key, now_ms);
+        self.hub.notify_subdb_write_with_maint(mr.seq, mr.schema_epoch, mr.maint, index_id, key, now_ms);
     }
 
     /// Drains up to `max_batch` pending vector index entries for `index_name` WITHOUT triggering
@@ -140,7 +140,7 @@ impl Database {
             self.hub.notify_subdb_write_with_maint(
                 mr.seq,
                 mr.schema_epoch,
-                mr.maint_seq,
+                mr.maint,
                 def.id,
                 &[0x01],
                 self.watch_clock_ms(),
@@ -162,7 +162,7 @@ impl Database {
             .find(|i| i.name == index_name && matches!(i.kind, IndexKind::Vector { .. }))
             .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown vector index '{index_name}'")))?;
         let (_, cmr) = elmdb_vec::compact_now_with_receipt(&eng, def.id)?;
-        self.hub.notify_schema_change_with_maint(cmr.seq, cmr.schema_epoch, cmr.maint_seq, self.watch_clock_ms());
+        self.hub.notify_schema_change_with_maint(cmr.seq, cmr.schema_epoch, cmr.maint.1, self.watch_clock_ms());
         Ok(())
     }
 
@@ -183,7 +183,7 @@ impl Database {
         self.require_writable()?;
         let now_ms = self.watch_clock_ms();
         while let Some(mr) = self.registry.drive_build_chunk_with_receipt(&eng, 2048)? {
-            self.hub.notify_full_rebuild_with_maint(mr.seq, mr.schema_epoch, mr.maint_seq, now_ms);
+            self.hub.notify_full_rebuild_with_maint(mr.seq, mr.schema_epoch, mr.maint.1, now_ms);
         }
         let schema = self.fresh_schema(&eng)?;
         let snap_epoch = schema.epoch;
@@ -203,7 +203,7 @@ impl Database {
                             self.hub.notify_subdb_write_with_maint(
                                 mr.seq,
                                 mr.schema_epoch,
-                                mr.maint_seq,
+                                mr.maint,
                                 def.id,
                                 &[0x01],
                                 now_ms,
@@ -237,7 +237,7 @@ impl Database {
                             self.hub.notify_subdb_write_with_maint(
                                 mr.seq,
                                 mr.schema_epoch,
-                                mr.maint_seq,
+                                mr.maint,
                                 def.id,
                                 &[0x01],
                                 now_ms,
@@ -347,7 +347,7 @@ impl Database {
             };
             let (_, mr) = self.registry.rebuild_with_receipt(&eng, idx_id)?;
             self.query_engine.clear_cache();
-            self.hub.notify_full_rebuild_with_maint(mr.seq, mr.schema_epoch, mr.maint_seq, self.watch_clock_ms());
+            self.hub.notify_full_rebuild_with_maint(mr.seq, mr.schema_epoch, mr.maint.1, self.watch_clock_ms());
             Ok(())
         });
         op.ended(res)

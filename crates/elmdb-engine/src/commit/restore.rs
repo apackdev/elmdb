@@ -200,14 +200,14 @@ pub fn read_auto_id_hwms_in_txn<R: KvRead>(
 impl<S: KvStore, C: Clock> Engine<S, C> {
     /// Atomically installs an already-compiled `CompiledSchema` on a fresh staging database
     /// during `dump::load`, pre-opening active index trees and initializing empty projections.
-    pub fn install_loaded_schema(&self, compiled: CompiledSchema, diff: &SchemaDiff) -> Result<()> {
+    pub fn install_loaded_schema(&self, mut compiled: CompiledSchema, diff: &SchemaDiff) -> Result<()> {
         let (mut txn, _) = self.begin_write_with_fresh_schema()?;
         for def in &compiled.indexes {
             let _ = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
         }
         self.projections.on_schema_change(&mut *txn, &compiled, &self.dbs, diff)?;
         let seq = self.next_commit_seq(&*txn)?;
-        persist_schema(&mut *txn, &self.dbs, &compiled, seq)?;
+        persist_schema(&mut *txn, &self.dbs, &mut compiled, seq)?;
         txn.commit()?;
         self.publish_schema_monotonic(Arc::new(compiled));
         Ok(())
@@ -620,9 +620,8 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         }
         next_schema.epoch = next_schema.epoch.saturating_add(1);
         let seq = self.next_commit_seq(&*txn)?;
-        persist_schema(&mut *txn, &self.dbs, &next_schema, seq)?;
-        let next_maint = read_maint_seq(&*txn, &self.dbs)?.saturating_add(1);
-        txn.put(self.dbs.meta, META_MAINT_SEQ_KEY, &next_maint.to_le_bytes())?;
+        persist_schema(&mut *txn, &self.dbs, &mut next_schema, seq)?;
+        bump_maint_seq(&mut *txn, &self.dbs, seq)?;
 
         for (ext_id, field_vals) in retired_values {
             let Some(key) = lookup_ext_id_in_txn(&*txn, &self.dbs, ext_id)? else {

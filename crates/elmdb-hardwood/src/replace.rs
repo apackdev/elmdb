@@ -191,6 +191,7 @@ impl HardwoodStore {
                 }
                 capture_hook_catalog(tx, &mut meta_rows, next_epoch)?;
                 start_replacement_timeline(&mut meta_rows, next_epoch, deleted_through)?;
+                restart_counters(&mut meta_rows, deleted_through);
                 if incoming_dynamic.is_empty() {
                     meta_rows.remove(META_TREE_MANIFEST);
                 } else {
@@ -303,6 +304,7 @@ impl HardwoodStore {
             }
             capture_hook_catalog(tx, &mut meta_rows, next_epoch)?;
             start_replacement_timeline(&mut meta_rows, next_epoch, deleted_through)?;
+            restart_counters(&mut meta_rows, deleted_through);
             if incoming_dynamic.is_empty() {
                 meta_rows.remove(META_TREE_MANIFEST);
             } else {
@@ -522,6 +524,7 @@ impl HardwoodStore {
                             crate::layout::seq_to_u64(backup_deleted_through).to_le_bytes().to_vec(),
                         );
                     }
+                    restart_counters(&mut meta_rows, backup_deleted_through);
                     if !backup_dynamic.is_empty() {
                         meta_rows.insert(META_TREE_MANIFEST.to_vec(), encode_tree_manifest(&backup_dynamic)?);
                     }
@@ -598,6 +601,15 @@ fn start_replacement_timeline(
         meta.insert(b"commit_seq".to_vec(), crate::layout::seq_to_u64(deleted_through).to_le_bytes().to_vec());
     }
     Ok(())
+}
+
+/// The engine's counters follow the commit sequence of their directory, which the rows came to in `seq`.
+fn restart_counters(meta: &mut BTreeMap<Vec<u8>, Vec<u8>>, seq: Seq) {
+    for counter in [b"schema_epoch".as_slice(), b"maint_seq"] {
+        if let Some(value) = meta.get_mut(counter) {
+            *value = crate::layout::seq_to_u64(seq).to_le_bytes().to_vec();
+        }
+    }
 }
 
 fn is_primary_tree(name: &[u8]) -> bool {

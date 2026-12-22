@@ -237,7 +237,8 @@ pub struct CommitDeltaSummary {
 pub struct MaintReceipt {
     pub seq: u64,
     pub schema_epoch: u64,
-    pub maint_seq: u64,
+    /// The maintenance sequence before and after the write. Numbers are left out between them.
+    pub maint: (u64, u64),
     pub receipt: CommitReceipt,
 }
 
@@ -569,7 +570,15 @@ pub struct TxnCommitOutcome {
     pub receipt: CommitReceipt,
     pub durable: bool,
     pub summary: Option<CommitDeltaSummary>,
-    /// Indexes written outside row deltas, sorted and without duplicates. When it is not empty, the
-    /// commit bumped `maint_seq` once for all of them.
-    pub written_indexes: Vec<IndexId>,
+    /// What the commit wrote outside row deltas, if anything.
+    pub index_writes: Option<IndexWrites>,
+}
+
+/// Index data that one commit wrote outside row deltas.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexWrites {
+    /// Sorted and without duplicates.
+    pub indexes: Vec<IndexId>,
+    /// The maintenance sequence before and after the commit, which raised it once for all of them.
+    pub maint: (u64, u64),
 }

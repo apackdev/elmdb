@@ -388,8 +388,10 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         enum Step<R> {
             Done(R),
             Reload { schema: Arc<CompiledSchema>, disk_epoch: u64 },
+            LookBack,
         }
         let mut f = Some(f);
+        let mut looked_back = false;
         loop {
             let (cached, verified_seq) = {
                 let st = self.schema_state.read();
@@ -413,6 +415,9 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                     let func = f.take().expect("with_read_pinned closure invoked once");
                     return Ok(Step::Done(func(ro, &cached)?));
                 }
+                if disk_epoch < cached.epoch && !looked_back {
+                    return Ok(Step::LookBack);
+                }
                 if disk_epoch < cached.epoch {
                     let historical = load_schema(ro, &self.dbs)?;
                     let func = f.take().expect("with_read_pinned closure invoked once");
@@ -424,6 +429,10 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
             let step = if kept { self.store.with_read_kept(run_step)? } else { self.store.with_read(run_step)? };
             match step {
                 Step::Done(res) => return Ok(res),
+                Step::LookBack => {
+                    self.forget_lost_schema()?;
+                    looked_back = true;
+                }
                 Step::Reload { schema, disk_epoch } => {
                     let mut state = self.schema_state.write();
                     if disk_epoch > state.schema.epoch {
@@ -435,13 +444,27 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         }
     }
 
+    /// Goes back to the stored schema if a recovery lost the commit that made the one in use.
+    fn forget_lost_schema(&self) -> Result<()> {
+        let mut state = self.schema_state.write();
+        let stored = self.store.with_read(|ro| {
+            let lost = read_schema_epoch(ro, &self.dbs)? < state.schema.epoch;
+            lost.then(|| load_schema(ro, &self.dbs)).transpose()
+        })?;
+        // A replacement is for the caller to adopt.
+        if let Some(stored) = stored.filter(|stored| stored.replacement_epoch == state.schema.replacement_epoch) {
+            state.schema = Arc::new(stored);
+            state.verified_seq = Arc::new(AtomicU64::new(0));
+        }
+        Ok(())
+    }
+
     /// Opens a read-only transaction pinned to the exact `Arc<CompiledSchema>` for its MVCC snapshot.
     ///
-    /// Monotonicity invariant: only advances shared `schema_state` when `disk_epoch > cached.epoch`.
-    /// If a concurrent writer already advanced `schema_state` ahead of `ro`'s snapshot
-    /// (`disk_epoch < cached.epoch`), deserializes the snapshot's historical schema locally so
-    /// shared state never regresses backwards!
+    /// A snapshot newer than the shared schema brings that up to date. One that is older reads by its own, unless a
+    /// recovery lost the shared one: then the shared one goes back.
     pub fn begin_read_pinned(&self) -> Result<(S::RoTxn<'_>, Arc<CompiledSchema>)> {
+        let mut looked_back = false;
         loop {
             let (cached, verified_seq) = {
                 let st = self.schema_state.read();
@@ -461,6 +484,12 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                     verified_seq.store(seq, Ordering::Release);
                 }
                 return Ok((ro, cached));
+            }
+            if disk_epoch < cached.epoch && !looked_back {
+                drop(ro);
+                self.forget_lost_schema()?;
+                looked_back = true;
+                continue;
             }
             if disk_epoch < cached.epoch {
                 let historical = load_schema(&ro, &self.dbs)?;
@@ -816,10 +845,13 @@ pub fn read_maint_seq<R: KvRead>(txn: &R, dbs: &SystemDbs) -> Result<u64> {
     Ok(txn.get_with(dbs.meta, META_MAINT_SEQ_KEY, |b| decode_u64_le(b, "maint_seq"))?.unwrap_or(0))
 }
 
-pub(super) fn bump_maint_seq<W: KvMut>(txn: &mut W, dbs: &SystemDbs) -> Result<u64> {
-    let next = read_maint_seq(txn, dbs)?.saturating_add(1);
+/// Raises the maintenance sequence in the write that commits as `commit_seq` (see [`persist_schema`]), and returns it
+/// from before and after.
+pub(super) fn bump_maint_seq<W: KvMut>(txn: &mut W, dbs: &SystemDbs, commit_seq: u64) -> Result<(u64, u64)> {
+    let last = read_maint_seq(txn, dbs)?;
+    let next = last.saturating_add(1).max(commit_seq);
     txn.put(dbs.meta, META_MAINT_SEQ_KEY, &next.to_le_bytes())?;
-    Ok(next)
+    Ok((last, next))
 }
 
 pub(super) fn read_generation<R: KvRead>(txn: &R, dbs: &SystemDbs, key: &[u8]) -> Result<u64> {
@@ -852,11 +884,13 @@ fn schema_after_reset<R: KvRead>(
     }
     let mut snapshot = load_schema(txn, dbs)?;
     let cursor_epoch = std::mem::replace(&mut snapshot.cursor_epoch, cached.cursor_epoch);
+    let epoch = std::mem::replace(&mut snapshot.epoch, cached.epoch);
     snapshot.replacement_epoch = cached.replacement_epoch;
     if &snapshot != cached {
         return Err(ElmdbError::new(ErrorCode::DataReplaced, "catalog replaced; adopt the replacement before reading"));
     }
     snapshot.replacement_epoch = generation;
+    snapshot.epoch = epoch;
     snapshot.cursor_epoch = cursor_epoch;
     Ok(Some(Arc::new(snapshot)))
 }
@@ -880,12 +914,17 @@ pub fn read_schema_epoch<R: KvRead>(txn: &R, dbs: &SystemDbs) -> Result<u64> {
     }
 }
 
+/// Stores `schema` in the write that commits as `commit_seq`, and raises its epoch to that.
+///
+/// A recovery after a failed sync can lose the commit that raised a counter, while this process still knows its value.
+/// Storage never gives out a commit's number twice, so a counter that follows it never stands for something else later.
 pub(super) fn persist_schema<W: KvMut>(
     txn: &mut W,
     dbs: &SystemDbs,
-    schema: &CompiledSchema,
+    schema: &mut CompiledSchema,
     commit_seq: u64,
 ) -> Result<()> {
+    schema.epoch = schema.epoch.max(commit_seq);
     let bytes = serde_json::to_vec(schema).map_err(|e| ElmdbError::new(ErrorCode::Internal, e.to_string()))?;
     txn.put(dbs.meta, META_SCHEMA_KEY, &bytes)?;
     txn.put(dbs.meta, META_SCHEMA_EPOCH_KEY, &schema.epoch.to_le_bytes())?;

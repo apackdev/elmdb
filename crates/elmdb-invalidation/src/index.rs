@@ -621,6 +621,11 @@ impl InvalidationIndex {
         self.latest_seq
     }
 
+    /// The newest `(commit_seq, maint_seq, schema_epoch)` it has heard of.
+    pub fn clocks(&self) -> (u64, u64, u64) {
+        (self.latest_seq, self.latest_maint_seq, self.latest_schema_epoch)
+    }
+
     pub fn latest_schema_epoch(&self) -> u64 {
         self.latest_schema_epoch
     }
@@ -1182,27 +1187,31 @@ impl InvalidationIndex {
 
     /// Notifies a direct index tree write outside `execute_batch` (e.g., `set_entity_embeddings` or background vector/rank drain).
     pub fn notify_subdb_write(&mut self, seq: u64, schema_epoch: u64, index_id: IndexId, key: &[u8]) -> Vec<WatchId> {
-        self.notify_subdb_write_at_maint(seq, schema_epoch, 0, index_id, key)
+        let last = self.latest_maint_seq;
+        self.notify_subdb_writes_at_maint(seq, schema_epoch, (last, last.saturating_add(1)), &[index_id], key)
     }
 
     pub fn notify_subdb_write_at_maint(
         &mut self,
         seq: u64,
         schema_epoch: u64,
-        maint_seq: u64,
+        maint: (u64, u64),
         index_id: IndexId,
         key: &[u8],
     ) -> Vec<WatchId> {
-        self.notify_subdb_writes_at_maint(seq, schema_epoch, maint_seq, &[index_id], key)
+        self.notify_subdb_writes_at_maint(seq, schema_epoch, maint, &[index_id], key)
     }
 
     /// Notifies one maintenance write that touched several indexes. They share one `maint_seq`, so
     /// separate notifications would drop every index after the first as already seen.
+    ///
+    /// `maint` is the maintenance sequence before and after the write. If the one before is not the last that was heard
+    /// of, a write was missed.
     pub fn notify_subdb_writes_at_maint(
         &mut self,
         seq: u64,
         schema_epoch: u64,
-        maint_seq: u64,
+        (last_maint, maint_seq): (u64, u64),
         index_ids: &[IndexId],
         key: &[u8],
     ) -> Vec<WatchId> {
@@ -1214,23 +1223,22 @@ impl InvalidationIndex {
         let prev_epoch = self.latest_schema_epoch;
 
         // Ignore stale delayed receipts already superseded by a newer catch-up, schema change, or barrier.
-        if maint_seq > 0 && maint_seq <= prev_maint && seq <= prev_seq && schema_epoch <= prev_epoch {
+        if maint_seq <= prev_maint && seq <= prev_seq && schema_epoch <= prev_epoch {
             return Vec::new();
         }
 
         let schema_changed = schema_epoch != prev_epoch;
         let seq_gap = seq > prev_seq;
-        let effective_maint = if maint_seq > 0 { maint_seq } else { prev_maint.saturating_add(1) };
-        let maint_gap = effective_maint > prev_maint.saturating_add(1);
+        let maint_gap = last_maint != prev_maint;
 
         if seq_gap || maint_gap || schema_changed {
-            self.record_full_invalidation(seq, effective_maint, schema_epoch);
+            self.record_full_invalidation(seq, maint_seq, schema_epoch);
             return self.all_watch_ids();
         }
         let mut out = Vec::new();
         self.scratch_touched.reset(self.next_owner_idx as usize);
         for &index_id in index_ids {
-            self.push_ring(seq, effective_maint, 1, key.len(), || CommitRingPayload::SubDbWrite {
+            self.push_ring(seq, maint_seq, 1, key.len(), || CommitRingPayload::SubDbWrite {
                 index_id,
                 key: key.to_vec(),
             });
@@ -1252,7 +1260,8 @@ impl InvalidationIndex {
     }
 
     /// Resets hub clocks and drops the commit ring directly to `(new_seq, new_maint, new_epoch)`
-    /// after whole-database replacement, `clear()`, `reset()`, or `adopt_replacement()`.
+    /// after whole-database replacement, `clear()`, `reset()`, or `adopt_replacement()`, or a
+    /// recovery that lost commits.
     ///
     /// Unlike `record_full_invalidation`, this assigns directly (without `.max(...)`) so lowering
     /// clocks never strands pre-existing watches or drops subsequent commits, and never invents a
@@ -1947,7 +1956,7 @@ mod ring_budget_tests {
         let mut idx = InvalidationIndex::new(0, epoch);
 
         // First entry is a SubDbWrite (maint_seq = 1), followed by COMMIT_RING_CAP - 1 single-delta commits.
-        idx.notify_subdb_write_at_maint(0, epoch, 1, IndexId(7), b"k1");
+        idx.notify_subdb_write_at_maint(0, epoch, (0, 1), IndexId(7), b"k1");
         for seq in 1..(COMMIT_RING_CAP as u64) {
             idx.notify_commit(&schema, &commit_with_deltas(seq, epoch, 1, 0));
         }
@@ -3378,7 +3387,7 @@ mod ring_budget_tests {
         // 6. SubDbWrite CommitRing replay (`maint_seq > read_at_maint_seq` + `entry_matches_subdb_key`):
         //    kills all 8 mutants at `index.rs:839` and `index.rs:1546`!
         let mut idx_sub = InvalidationIndex::new_with_maint_seq(1, schema.epoch, 5);
-        let _ = idx_sub.notify_subdb_write_at_maint(1, schema.epoch, 6, id_vec, &[0x01, 0x05]);
+        let _ = idx_sub.notify_subdb_write_at_maint(1, schema.epoch, (5, 6), id_vec, &[0x01, 0x05]);
         assert!(
             idx_sub
                 .register_after_read_with_maint(

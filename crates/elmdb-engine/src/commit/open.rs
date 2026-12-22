@@ -369,6 +369,7 @@ pub(super) fn load_schema<R: KvRead>(txn: &R, dbs: &SystemDbs) -> Result<Compile
         schema.dataset_id =
             id.as_ref().try_into().map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid dataset ID"))?;
     }
+    schema.epoch = read_schema_epoch(txn, dbs)?;
     schema.replacement_epoch = read_generation(txn, dbs, b"replacement_epoch")?;
     if schema.replacement_epoch != 0
         && let Some(catalog) = txn.get(dbs.meta, elmdb_storage::hook_catalog::META_HOOK_CATALOG)?

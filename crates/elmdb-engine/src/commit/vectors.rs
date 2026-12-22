@@ -138,7 +138,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         schema.retained_vectors = kept;
         schema.epoch = schema.epoch.saturating_add(1);
         let seq = self.next_commit_seq(&*txn)?;
-        persist_schema(&mut *txn, &self.dbs, &schema, seq)?;
+        persist_schema(&mut *txn, &self.dbs, &mut schema, seq)?;
         txn.commit()?;
         let schema = Arc::new(schema);
         self.publish_schema_monotonic(Arc::clone(&schema));

@@ -62,6 +62,7 @@ export interface DatabaseOptions {
   readonly readOnly?: boolean;
   /** Index build policy: `'deferred'` (default) or `'eager'`. */
   readonly buildPolicy?: BuildPolicy;
+  /** How long watches may run in one turn before they yield, in milliseconds. Default: 8. */
   readonly watchTurnSliceMs?: number;
   /** Test-only journal segment retention cap forwarded to `hardwood::Options::feed_cap_segments`. */
   readonly unsafeTestFeedCapSegments?: number;
@@ -71,9 +72,11 @@ export interface DatabaseOptions {
 
 /** Options for opening an `EarsEngine` directly in one call. */
 export interface OpenEngineOptions extends DatabaseOptions {
+  /** Time and timers for watches and maintenance. Default: the system's. */
   readonly clock?: EarsClock | AfterClock;
   /** Called with the error of a watch that has no `onError` of its own. Defaults to `console.error`. */
   readonly onWatchError?: (error: EarsError) => void;
+  /** Told of each operation as it starts and ends. */
   readonly observer?: EarsOperationObserver;
   /** Optional cooperative background maintenance scheduler configuration. */
   readonly autoMaintain?: AutoMaintainOptions;
@@ -217,15 +220,21 @@ export function loadDump(dumpFile: string, targetDir: string): DumpReport {
 
 /** Temporary database handle created by `createTemporaryDatabases()`. Supports `using`. */
 export interface TemporaryDatabaseHandle {
+  /** Its directory. */
   readonly path: string;
+  /** The open database. */
   readonly database: EarsDatabase;
+  /** Closes the database and deletes its directory. */
   dispose(): void;
+  /** As `dispose()`. */
   [Symbol.dispose](): void;
 }
 
 /** Factory for isolated temporary elmdb v3 databases (tests & ephemeral tooling). */
 export interface TemporaryDatabases {
+  /** Opens a new, empty database in a temporary directory. */
   open(options?: Omit<DatabaseOptions, 'path'>): TemporaryDatabaseHandle;
+  /** Disposes every database it opened. */
   disposeAll(): void;
 }
 

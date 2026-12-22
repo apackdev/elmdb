@@ -8,16 +8,23 @@ import { TimerSlot, unrefTimer } from './timer.ts';
 
 /** Warning payload emitted by `warn.unindexedWalk` when a filtered query performs a full scan. */
 export interface UnindexedWalkWarning {
+  /** How the planner reads the entities, such as `'PrimaryScan'`. */
   readonly accessPath: string;
+  /** How many entities were read. */
   readonly rowsScanned: number;
+  /** How many of them matched. */
   readonly rowsReturned: number;
+  /** The query. */
   readonly spec: QuerySpec;
 }
 
 /** Warning payload emitted by `warn.slowWatch` when a watch rerun meets or exceeds `slowWatchThresholdMs`. */
 export interface SlowWatchWarning {
+  /** The `id` of the watch's handle. */
   readonly watchId: number;
+  /** How long the rerun took, in milliseconds. */
   readonly costMs: number;
+  /** The query, for a query watch. */
   readonly spec?: QuerySpec;
 }
 
@@ -36,6 +43,7 @@ export interface EarsWarnOptions {
  * one watch is active, and unsubscribed immediately when the last watch stops or the engine closes.
  */
 export interface CrossProcessWakeSource {
+  /** Calls `onWake` whenever another process may have committed. Returns what ends that. */
   subscribe(onWake: () => void): () => void;
 }
 
@@ -43,10 +51,14 @@ export interface CrossProcessWakeSource {
  * Clock interface matching `@apackdev/clock` / `@apackdev/state` (`now()` + `after(ms, run) => cancel`).
  */
 export interface AfterClock {
+  /** The time in milliseconds since 1970. */
   now(): number;
   /** Optional monotonic clock in ms used for watch elapsed-time and cooldown calculations when provided. */
   monotonic?(): number;
-  /** `background` is true for a timer that should not keep the process alive, such as the idle one of `autoMaintain`. */
+  /**
+   * Calls `run` after `ms` milliseconds. Returns what cancels that. `background` is true for a timer that should not
+   * keep the process alive, such as the idle one of `autoMaintain`.
+   */
   after(ms: number, run: () => void, background?: boolean): () => void;
 }
 
@@ -55,11 +67,13 @@ export interface AfterClock {
  * Works identically in Node.js, Electron renderers, browsers, and deterministic unit tests.
  */
 export interface EarsClock {
+  /** The time in milliseconds since 1970. */
   now(): number;
   /** Optional monotonic clock in ms used for watch elapsed-time and cooldown calculations when provided. */
   monotonic?(): number;
   /** What it returns is passed to `clearTimeout`. When it has an `unref()`, a background timer calls that. */
   setTimeout(callback: () => void, delayMs: number): unknown;
+  /** Cancels what `setTimeout` returned. */
   clearTimeout(handle: unknown): void;
 }
 
@@ -88,9 +102,13 @@ export interface WatchOptions {
 
 /** Handle returned when subscribing to a live query watch. Supports explicit resource management (`using`). */
 export interface WatchHandle {
+  /** Tells this watch from the others on the same database. */
   readonly id: number;
+  /** `false` once the watch has stopped. */
   readonly active: boolean;
+  /** Stops the watch. Its callback is not called again. */
   stop(): void;
+  /** As `stop()`. */
   [Symbol.dispose](): void;
 }
 

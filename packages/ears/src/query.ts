@@ -202,12 +202,18 @@ export type EmbeddingVector = readonly number[] | Float32Array;
 
 /** Page result returned by `QueryBuilder.page()` and `QueryBuilder.pageAsync()`. */
 export interface QueryPage<TResult> {
+  /** The rows of this page, in order. */
   readonly rows: TResult[];
+  /**
+   * Where the next page starts, for `afterCursor()`. A page with rows of a query with a `limit()` has one, the last
+   * page too: the page after that is empty and has none.
+   */
   readonly nextCursor?: string;
 }
 
 /** Options for source selectors (`of`, `ofTypes`, `allEntities`). */
 export interface SourceOptions {
+  /** Whether trashed entities are included. Default: `false`. */
   readonly includeTrashed?: boolean;
 }
 
@@ -216,17 +222,29 @@ export interface SourceOptions {
  * all required to match, and one that holds `undefined` throws.
  */
 export interface FieldPredicate {
+  /** Equal to this value. */
   readonly eq?: unknown;
+  /** Not equal to this value. */
   readonly ne?: unknown;
+  /** Equal to one of these values. */
   readonly in?: readonly unknown[];
+  /** Greater than this value. */
   readonly gt?: unknown;
+  /** Greater than or equal to this value. */
   readonly gte?: unknown;
+  /** Less than this value. */
   readonly lt?: unknown;
+  /** Less than or equal to this value. */
   readonly lte?: unknown;
+  /** A string that starts with this one. */
   readonly startsWith?: string;
+  /** A string that this one is part of. */
   readonly contains?: string;
+  /** A string that this regular expression matches. It can't look ahead or behind, nor refer back to a group. */
   readonly regex?: string;
+  /** `true` for entities whose value is `null` or missing, `false` for the others. */
   readonly isNull?: boolean;
+  /** `true` for entities with a value that is not `null`, `false` for the others. */
   readonly isPresent?: boolean;
 }
 
@@ -243,17 +261,25 @@ export type WhereInput =
 
 /** Options for `QueryBuilder.search(...)` (BM25F full-text search). */
 export interface SearchOptions {
+  /** Whether an entity has to have every word of the query instead of any. Default: `false`. */
   readonly requireAll?: boolean;
+  /** Whether a word of the query also stands for the words that start with it. Default: `false`. */
   readonly prefix?: boolean;
+  /** Words that an entity also has to have, next to each other and in this order. */
   readonly phrase?: readonly string[];
+  /** Keeps the best `topK` matches. Default: all of them. */
   readonly topK?: number;
 }
 
 /** What a query asks of an `AbortSignal`. Named here, so that these types need neither the DOM's nor Node's. */
 export interface AbortSignalLike {
+  /** Whether the signal has aborted. */
   readonly aborted: boolean;
+  /** What it was aborted with. */
   readonly reason?: unknown;
+  /** Calls `listener` once the signal aborts. */
   addEventListener(type: 'abort', listener: () => void): void;
+  /** Takes back `addEventListener` with the same `listener`. */
   removeEventListener(type: 'abort', listener: () => void): void;
 }
 
@@ -268,7 +294,13 @@ export interface AsyncQueryOptions {
 
 /** Options for `QueryBuilder.hits(...)` and `QueryBuilder.hitsAsync(...)`. */
 export interface HitsOptions {
+  /** Gives each hit a `row` with these fields. Without it hits have no `row`. */
   readonly fields?: readonly string[];
+  /**
+   * Whether each hit says where the words of `search()` were found: for each field a list of `[element, start, end]`,
+   * with `start` and `end` in UTF-16 units as in `slice()`. `element` is the position in a field that is an array, or
+   * 0. Default: `false`.
+   */
   readonly highlights?: boolean;
 }
 
@@ -283,96 +315,135 @@ export interface WatchRowsOptions<TField extends string = string> extends WatchO
 
 /** Options for `QueryBuilder.recency(...)`. */
 export interface RecencyOptions {
+  /** The time to measure age from, in milliseconds since 1970. */
   readonly nowMs: number;
+  /** The age at which the score is a half, in milliseconds. */
   readonly halfLifeMs: number;
 }
 
 /** Options for `QueryBuilder.fuse(...)`. */
 export interface FuseOptions {
+  /** `'rrf'` adds up reciprocal ranks, `'linear'` normalized scores. Default: `'rrf'`. */
   readonly method?: FusionMethod;
+  /** The constant `k` of `'rrf'`: the higher, the less the first ranks stand out. Default: 60. */
   readonly rrfK?: number;
 }
 
 /** Options for `QueryBuilder.hops(...)`. */
 export interface HopsOptions {
+  /** The kinds of relation to follow. Default: every kind. */
   readonly relKinds?: readonly string[];
+  /** Which relations to follow, seen from the entity. Default: `'out'`. */
   readonly dir?: EdgeDirection;
+  /** The least number of relations between a result and a start. 0 includes the starts. Default: 1. */
   readonly minHops?: number;
+  /** The most relations to follow from a start. */
   readonly maxHops: number;
 }
 
 /** Options for `QueryBuilder.shortestPath(...)`. */
 export interface ShortestPathOptions {
+  /** The kinds of relation to follow. Default: every kind. */
   readonly relKinds?: readonly string[];
+  /** Which relations to follow, seen from the entity. Default: `'out'`. */
   readonly dir?: EdgeDirection;
+  /** The most relations that the path may have. Without a path that short there are no results. */
   readonly maxHops: number;
 }
 
 /** Options for `QueryBuilder.hasLink(...)`. */
 export interface HasLinkOptions {
+  /** The kinds of relation that count. Default: every kind. */
   readonly relKinds?: readonly string[];
+  /** Whether the relation leaves the entity, arrives at it, or either. Default: `'out'`. */
   readonly dir?: EdgeDirection;
+  /** The entity at the other end. Default: any. */
   readonly targetId?: string;
 }
 
 /** Options for `QueryBuilder.orderBy(...)`. */
 export interface OrderByOptions {
+  /** Sorts strings as this language does, such as `'de'` or `'sv'`. Default: by code point. */
   readonly locale?: string;
 }
 
 /** Keyset pagination cursor for `QueryBuilder.after(...)`. `id` is required as the tie-breaker key. */
 export interface KeysetCursor {
+  /** The ID of the last row that was seen. */
   readonly id: string;
+  /** Its score, when the order is by score. */
   readonly score?: number;
+  /** Its value of the field that the order is by. */
   readonly value?: unknown;
 }
 
 /** Options for `QueryBuilder.ppr(...)` (Personalized PageRank). */
 export interface PprOptions {
+  /** The kinds of relation to follow. Default: every kind. */
   readonly relKinds?: readonly string[];
+  /** Whether a relation counts for its `weight` instead of for 1. Default: `false`. */
   readonly weighted?: boolean;
+  /** The chance of following a relation instead of going back to a seed. Default: 0.85. */
   readonly damping?: number;
+  /** The most rounds to compute, at most 10,000. Default: 50. */
   readonly iterations?: number;
+  /** Stops once a round changes the scores by less than this in total. Default: 1e-6. */
   readonly tolerance?: number;
 }
 
 /** Options for `QueryBuilder.leiden(...)` community detection. */
 export interface LeidenOptions {
+  /** The kinds of relation to follow. Default: every kind. */
   readonly relKinds?: readonly string[];
+  /** Whether a relation counts for its `weight` instead of for 1. Default: `false`. */
   readonly weighted?: boolean;
+  /** Higher gives more and smaller groups. Default: 1. */
   readonly resolution?: number;
+  /** The start of the random choices. The same seed gives the same groups. Default: 42. */
   readonly seed?: number;
+  /** The most rounds to compute, at most 10,000. Default: 10. */
   readonly iterations?: number;
 }
 
 /** Options for `QueryBuilder.jaccard(...)` and `QueryBuilder.adamicAdar(...)`. */
 export interface SimilarityOptions {
+  /** The kinds of relation that count. Default: every kind. */
   readonly relKinds?: readonly string[];
+  /** Which relations count, seen from the entity. Default: `'both'`. */
   readonly dir?: EdgeDirection;
 }
 
 /** Options for `QueryBuilder.degrees(...)`. */
 export interface DegreesOptions {
+  /** The kinds of relation that count. Default: every kind. */
   readonly relKinds?: readonly string[];
+  /** Which relations count, seen from the entity. Default: `'both'`. */
   readonly dir?: EdgeDirection;
 }
 
 /** Result of `QueryBuilder.minMax(...)`. Both are `null` when no entity has a value. */
 export interface MinMaxResult<TValue = unknown> {
+  /** The least value. */
   readonly min: TValue | null;
+  /** The greatest value. */
   readonly max: TValue | null;
 }
 
 /** Result of `QueryBuilder.graphTopo()`. */
 export interface GraphTopoResult {
+  /** All entities, each before those it has relations to. The entities of a cycle are next to each other. */
   readonly order: string[];
+  /** The number of groups of entities that reach each other and so have no order. */
   readonly cycles: number;
 }
 
 /** Result of `QueryBuilder.graphPpr()`. */
 export interface GraphPprResult {
+  /** The entities with their scores, the highest first. */
   readonly scores: Hit[];
+  /** Whether the scores came to rest, within `tolerance`, before `iterations` ran out. */
   readonly converged: boolean;
+  /** How many rounds were computed. */
   readonly iterations: number;
 }
 
@@ -718,6 +789,7 @@ function isGraphHitsStep(step: QueryStep | undefined): boolean {
 export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
   /** Adds a raw `QueryFilter` AST or a `where(field, valueOrPredicate)` filter step. */
   where(filter: QueryFilter): QueryBuilder<TResult>;
+  /** Keeps the entities whose `field` equals a value or fits a predicate such as `{ gte: 3, lt: 7 }`. */
   where(field: EntityFieldKey<TResult>, valueOrPredicate: WhereInput): QueryBuilder<TResult>;
   /** Adds a negated filter step (`NOT filter`). */
   whereNot(filter: QueryFilter): QueryBuilder<TResult>;
@@ -806,42 +878,69 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
 
   /** Materializes matching entity rows synchronously. */
   all(): TResult[];
+  /** As `all()`. Its rows have only the fields that `fields` names. */
   all<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
     fields: TKeys,
   ): ProjectedEntityRow<TResult, TKeys>[];
+  /**
+   * As `all()`. Its rows have only the fields that `fields` names. Which ones is not known here, so each is optional.
+   */
   all(fields?: readonly EntityFieldKey<TResult>[]): PartialProjectedEntityRow<TResult>[];
   /** Materializes matching entity rows asynchronously on Node's worker pool. */
   allAsync(fields?: undefined, opts?: AsyncQueryOptions): Promise<TResult[]>;
+  /** As `allAsync()`. Its rows have only the fields that `fields` names. */
   allAsync<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
     fields: TKeys,
     opts?: AsyncQueryOptions,
   ): Promise<ProjectedEntityRow<TResult, TKeys>[]>;
+  /**
+   * As `allAsync()`. Its rows have only the fields that `fields` names. Which ones is not known here, so each is
+   * optional.
+   */
   allAsync(fields?: readonly EntityFieldKey<TResult>[], opts?: AsyncQueryOptions): Promise<PartialProjectedEntityRow<TResult>[]>;
   /** Materializes one page of rows alongside its opaque `nextCursor` (when available) synchronously. */
   page(): QueryPage<TResult>;
+  /** As `page()`. Its rows have only the fields that `fields` names. */
   page<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
     fields: TKeys,
   ): QueryPage<ProjectedEntityRow<TResult, TKeys>>;
+  /**
+   * As `page()`. Its rows have only the fields that `fields` names. Which ones is not known here, so each is optional.
+   */
   page(fields?: readonly EntityFieldKey<TResult>[]): QueryPage<PartialProjectedEntityRow<TResult>>;
   /** Materializes one page of rows alongside its opaque `nextCursor` (when available) asynchronously. */
   pageAsync(fields?: undefined, opts?: AsyncQueryOptions): Promise<QueryPage<TResult>>;
+  /** As `pageAsync()`. Its rows have only the fields that `fields` names. */
   pageAsync<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
     fields: TKeys,
     opts?: AsyncQueryOptions,
   ): Promise<QueryPage<ProjectedEntityRow<TResult, TKeys>>>;
+  /**
+   * As `pageAsync()`. Its rows have only the fields that `fields` names. Which ones is not known here, so each is
+   * optional.
+   */
   pageAsync(fields?: readonly EntityFieldKey<TResult>[], opts?: AsyncQueryOptions): Promise<QueryPage<PartialProjectedEntityRow<TResult>>>;
   /** Materializes the first matching entity row (or `null`) synchronously. */
   first(): TResult | null;
+  /** As `first()`. Its rows have only the fields that `fields` names. */
   first<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
     fields: TKeys,
   ): ProjectedEntityRow<TResult, TKeys> | null;
+  /**
+   * As `first()`. Its rows have only the fields that `fields` names. Which ones is not known here, so each is optional.
+   */
   first(fields?: readonly EntityFieldKey<TResult>[]): PartialProjectedEntityRow<TResult> | null;
   /** Materializes the first matching entity row (or `null`) asynchronously. */
   firstAsync(fields?: undefined, opts?: AsyncQueryOptions): Promise<TResult | null>;
+  /** As `firstAsync()`. Its rows have only the fields that `fields` names. */
   firstAsync<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
     fields: TKeys,
     opts?: AsyncQueryOptions,
   ): Promise<ProjectedEntityRow<TResult, TKeys> | null>;
+  /**
+   * As `firstAsync()`. Its rows have only the fields that `fields` names. Which ones is not known here, so each is
+   * optional.
+   */
   firstAsync(fields?: readonly EntityFieldKey<TResult>[], opts?: AsyncQueryOptions): Promise<PartialProjectedEntityRow<TResult> | null>;
   /** Returns matching entity IDs synchronously. */
   ids(): Array<TResult['id']>;
@@ -909,10 +1008,14 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
     callback: (rows: TResult[], watch: WatchHandle) => void,
     opts?: Omit<WatchRowsOptions<EntityFieldKey<TResult>>, 'fields'> & { readonly fields?: undefined },
   ): WatchHandle;
+  /** As `watch()`. Its rows have only the fields that `fields` names. */
   watch<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
     callback: (rows: ProjectedEntityRow<TResult, TKeys>[], watch: WatchHandle) => void,
     opts: Omit<WatchRowsOptions<EntityFieldKey<TResult>>, 'fields'> & { readonly fields: TKeys },
   ): WatchHandle;
+  /**
+   * As `watch()`. Its rows have only the fields that `fields` names. Which ones is not known here, so each is optional.
+   */
   watch(
     callback: (rows: PartialProjectedEntityRow<TResult>[], watch: WatchHandle) => void,
     opts?: WatchRowsOptions<EntityFieldKey<TResult>>,
@@ -927,11 +1030,17 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
 
 /** Root query entrypoints bound to an `EarsEngine`. */
 export interface QueryRoot {
+  /** Starts a query for the entities of one type. */
   of(typeName: string, opts?: SourceOptions): QueryBuilder<EntityRow>;
+  /** Starts a query for the entities of any of these types. */
   ofTypes(typeNames: readonly string[], opts?: SourceOptions): QueryBuilder<EntityRow>;
+  /** Starts a query for the entities of every type. */
   allEntities(opts?: SourceOptions): QueryBuilder<EntityRow>;
+  /** Starts a query for these entities, in this order. An ID that no entity has is left out. */
   ids(ids: readonly string[]): QueryBuilder<EntityRow>;
+  /** Runs a `QuerySpec`, such as one from `toSpec()`. */
   raw(spec: QuerySpec): QueryAnswer;
+  /** Runs a `QuerySpec` on Node's worker pool. */
   rawAsync(spec: QuerySpec, opts?: AsyncQueryOptions): Promise<QueryAnswer>;
 }
 

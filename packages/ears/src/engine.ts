@@ -61,8 +61,11 @@ export type BeforeCommitHook = (
 
 /** Options for `EarsEngine.getEdges`. */
 export interface GetEdgesOptions {
+  /** The kind of relation. Default: every kind. */
   readonly relKind?: string;
+  /** Whether the relations leave the entity, arrive at it, or either. Default: `'out'`. */
   readonly dir?: EdgeDirection;
+  /** The entity at the other end. Default: any. */
   readonly targetId?: string;
 }
 
@@ -83,7 +86,9 @@ export interface AutoMaintainOptions {
 
 /** Options for `createEarsEngine`. */
 export interface CreateEarsEngineOptions {
+  /** The open database, such as from `openDatabase()`. */
   readonly database: EarsDatabase;
+  /** Time and timers for watches and maintenance. Default: the system's. */
   readonly clock?: EarsClock | AfterClock;
   /** Called with the error of a watch that has no `onError` of its own. Defaults to `console.error`. */
   readonly onWatchError?: (error: EarsError) => void;
@@ -112,20 +117,36 @@ export interface ClosureWatchHandle {
    * A failed read rejects the barrier. Stopping or closing releases it. Pass `{ soon: true }` to run sooner.
    */
   caughtUp(options?: { readonly soon?: boolean }): Promise<void>;
+  /** As `stop()`. */
   [Symbol.dispose](): void;
 }
 
 /** Administrative, schema evolution, and maintenance operations on an `EarsEngine`. */
 export interface EarsAdmin {
+  /** The directory of the database. */
   readonly path: string;
+  /** Whether it was opened with `readOnly: true`. */
   readonly readOnly: boolean;
+  /**
+   * Has `restored` when a crash had cut a write short: `restored.sequence` is the commit that the database came back to.
+   */
   readonly openReport: OpenReport;
+  /** Makes `schema` the whole schema. Types, fields and relations it leaves out are archived, with their data. */
   setSchema(schema: Schema): SchemaChange;
+  /** Adds what `partial` names to the schema, and archives nothing. */
   declare(partial: Schema): SchemaChange;
+  /** The current schema. */
   getSchema(): Schema;
+  /**
+   * Renames a type and keeps its data. With `rewriteIds`, the ID `Old-1` becomes `New-1` as well. Returns the schema's
+   * new epoch.
+   */
   renameType(oldType: string, newType: string, rewriteIds?: boolean): number;
+  /** Renames a field and keeps its data. Returns the schema's new epoch. */
   renameField(typeName: string, oldField: string, newField: string): number;
+  /** Renames a relation and keeps its data. Returns the schema's new epoch. */
   renameRelation(oldRel: string, newRel: string): number;
+  /** Deletes the entities of an archived type for good. Returns how many there were. */
   purgeArchived(typeName: string): number;
   /**
    * Embeddings kept for vector indexes that are no longer declared. They come back when an index with the same type,
@@ -137,19 +158,38 @@ export interface EarsAdmin {
    * The embeddings of a declared index are never touched.
    */
   purgeRetainedVectors(typeName: string, indexName: string): number;
+  /**
+   * Does a slice of the pending index work, on up to `maxEntities` entities. Returns whether there is more.
+   * `autoMaintain` calls this for you.
+   */
   driveBackgroundWork(maxEntities?: number): boolean;
+  /** Makes every commit so far durable, without doing pending index work. */
   sync(): void;
+  /** As `sync()`, off the calling thread. */
   syncAsync(): Promise<void>;
+  /** Does all pending index work, and makes every commit so far durable. */
   flush(): void;
+  /** As `flush()`, off the calling thread. */
   flushAsync(): Promise<void>;
+  /** Compares an index, or every one, with the entities it is built from. */
   check(indexName?: string): CheckReport;
+  /** As `check()`, on Node's worker pool. */
   checkAsync(indexName?: string): Promise<CheckReport>;
+  /** Builds an index, or every one, again from the entities. */
   rebuild(indexName?: string): void;
+  /** As `rebuild()`, on Node's worker pool. */
   rebuildAsync(indexName?: string): Promise<void>;
+  /** Counts and sizes of the database. */
   stats(): DatabaseStats;
+  /** The state of every index. */
   indexStatus(): IndexStatus[];
+  /**
+   * Copies the database, as of now, to a new directory. With `overwriteBackup` it replaces the backup that is there.
+   */
   backup(targetDir: string, overwriteBackup?: boolean): void;
+  /** As `backup()`, on Node's worker pool. */
   backupAsync(targetDir: string, overwriteBackup?: boolean): Promise<void>;
+  /** Writes the whole database to a JSON file, which `loadDump()` reads. */
   dump(targetFile: string): DumpReport;
   /** Non-syncing read-only durability query (`'durable' | 'not_yet' | 'lost'`). */
   durable(seq: number): DurabilityState;
@@ -183,6 +223,7 @@ export interface EarsAdmin {
    * may still be registered afterward while the database remains open.
    */
   stopWatches(): void;
+  /** Closes the database, for every engine on it. */
   close(): void;
 }
 
@@ -192,21 +233,44 @@ export interface EarsAdmin {
  * Holds zero module-level state: every write, query, hook, and watch is scoped strictly to this instance.
  */
 export interface EarsEngine {
+  /** Queries, starting from `query.of(typeName)`. */
   readonly query: QueryRoot;
+  /** Drives and inspects the engine's watches. */
   readonly watches: WatchController;
+  /** The schema, maintenance, backups, the change feed and `close()`. */
   readonly admin: EarsAdmin;
 
+  /** The entity with this ID, trashed or not, or `null`. */
   get(id: string): EntityRow | null;
+  /** One field of an entity: `null` if that is its value, `undefined` if there is no such entity or value. */
   getField(id: string, field: string): unknown;
+  /** The relations of an entity. Default: those that leave it. */
   getEdges(id: string, opts?: GetEdgesOptions): RelationRow[];
 
+  /** Creates an entity and returns its ID, which is generated unless `externalId` gives one. */
   create(typeName: string, fields: Record<string, unknown>, externalId?: string): string;
+  /**
+   * Changes the fields that `fields` names. `null` is stored as a value, and a field that holds `undefined` is left as
+   * it is.
+   */
   patch(id: string, fields: Record<string, unknown>): BatchResult;
+  /**
+   * Creates the entity `row.id` with the other fields of `row`, or changes those fields if it exists. Fields that `row`
+   * does not name stay as they are.
+   */
   upsert(typeName: string, row: { readonly id: string } & Record<string, unknown>): BatchResult;
+  /** Removes these fields. Only optional ones can be removed. */
   unset(id: string, fields: readonly string[]): BatchResult;
+  /** Hides an entity from queries until `restore()`. `get()` still returns it, with `trashed: true`. */
   trash(id: string): BatchResult;
+  /** Takes an entity out of the trash. */
   restore(id: string): BatchResult;
+  /** Deletes an entity for good, together with its relations. */
   destroy(id: string): BatchResult;
+  /**
+   * Adds a relation from `sourceId` to `targetId`. With `manyToMany` each call adds one more. Otherwise a second one
+   * between the same two throws `RELATION_ALREADY_EXISTS`.
+   */
   link(sourceId: string, relKind: string, targetId: string, opts?: LinkOptions): BatchResult;
   /** Removes the `relKind` relations from `sourceId` to `targetId`. A missing or undefined argument throws; `unlinkAll` is the wide form. */
   unlink(sourceId: string, relKind: string, targetId: string): BatchResult;
@@ -214,6 +278,7 @@ export interface EarsEngine {
   unlinkAll(sourceId: string): BatchResult;
   /** Removes every `relKind` relation leaving `sourceId`. An undefined `relKind` throws. */
   unlinkAll(sourceId: string, relKind: string): BatchResult;
+  /** Sets the vectors of an entity in a vector index, in place of those it had. */
   setEmbeddings(indexName: string, id: string, vectors: ReadonlyArray<EmbeddingVector>): void;
 
   /** Executes a synchronous multi-operation atomic batch in a single `elmdb-wire` FFI crossing. */

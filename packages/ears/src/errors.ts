@@ -6,7 +6,10 @@ import type { ErrorCode } from 'elmdb';
  */
 export type EarsErrorCode = ErrorCode;
 
-/** Field names reserved by the elmdb v3 wire protocol and row model. */
+/**
+ * Names to avoid for a field. The database refuses only `__proto__`. The others are names of a row's own properties, and
+ * `upsert()` takes `id` for the entity's ID, so it can't set a field of that name.
+ */
 export const RESERVED_FIELDS: readonly string[] = Object.freeze([
   '__proto__',
   'id',
@@ -14,7 +17,7 @@ export const RESERVED_FIELDS: readonly string[] = Object.freeze([
   'trashed',
 ]);
 
-/** Entity type names reserved by the engine. */
+/** Names that the database refuses for an entity type. It also refuses a name with a `-` in it. */
 export const RESERVED_ENTITY_TYPES: readonly string[] = Object.freeze([
   '__proto__',
 ]);
@@ -92,8 +95,11 @@ const EARS_ERROR_BRAND = Symbol('elmdb.EarsError');
  * Typed error raised by `@elmdb/ears` carrying a canonical `EarsErrorCode`.
  */
 export class EarsError extends Error {
+  /** Which error it is. */
   readonly code: EarsErrorCode;
+  /** The place in the schema or the options that is wrong, such as `types.Task.fields.title`. */
   readonly path?: string;
+  /** The `declaredBy` of the definition that is wrong. */
   readonly declaredBy?: string;
 
   constructor(

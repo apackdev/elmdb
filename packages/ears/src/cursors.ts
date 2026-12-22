@@ -10,17 +10,28 @@ export type SettledDurability =
 
 /** Cursor position within the change feed (`api-decisions.md` §14). */
 export interface ChangedPosition {
+  /** The commit. */
   sequence: number;
+  /** Where to go on within that commit, when a page ended in the middle of it. */
   key?: string;
 }
 
 /** Bounded change-feed page returned by `admin.changedSince(...)` (`api-decisions.md` §14). */
 export interface ChangedEntities {
+  /** The entities that were changed and still exist, one entry for each commit that changed one. */
   ids: string[];
+  /** The commit of each entry of `ids`. */
   sequences: number[];
+  /** The entities that were destroyed. */
   destroyed: string[];
+  /** Whether these are the last changes so far. If not, ask again from `next`. */
   done: boolean;
+  /** Where the next call starts. */
   next: ChangedPosition;
+  /**
+   * `false` when changes after the position are no longer kept. The only way to catch up is then to read everything
+   * again.
+   */
   complete: boolean;
 }
 
@@ -31,15 +42,24 @@ export interface ChangedEntities {
  * the symbolic `'thisCommit'` sentinel (never a provisional integer) until commit finalization.
  */
 export interface CursorValue {
+  /** How far the reader has come in the change feed. */
   readonly position: ChangedPosition | 'thisCommit';
+  /** The commit up to which the reader is now reading, if it keeps one. */
   readonly pass?: number | 'thisCommit';
+  /** A number that the reader chooses, such as the version of its own code. */
   readonly version: number;
 }
 
 /** Target value passed to `admin.advanceCursor(token, value)` (`api-decisions.md` §14). */
 export interface CursorAdvanceInput {
+  /**
+   * How far the reader has come in the change feed. `'thisCommit'` is the commit of this unit, `'readsFrom'` the last
+   * one that it can see.
+   */
   readonly position: ChangedPosition | 'thisCommit' | 'readsFrom';
+  /** The commit up to which the reader is now reading, if it keeps one. It takes the same two words. */
   readonly pass?: number | 'thisCommit' | 'readsFrom';
+  /** A number that the reader chooses, such as the version of its own code. */
   readonly version: number;
 }
 
@@ -49,8 +69,11 @@ export interface CursorAdvanceInput {
  * positions can resume a change-feed scan.
  */
 export interface RawStoredCursor {
+  /** How far the reader has come, or `'thisCommit'` in the unit that wrote it. */
   position: ChangedPosition | 'thisCommit';
+  /** The commit up to which the reader is now reading, if it keeps one. */
   pass?: number | 'thisCommit';
+  /** A number that the reader chooses. */
   version: number;
   /** Return this opaque pin together with rev. A pending pin expires with its unit. */
   nativePin: number;
@@ -68,7 +91,9 @@ export interface RawStoredCursor {
  */
 export abstract class CursorToken {
   declare private readonly __cursorTokenBrand: 'CursorToken';
+  /** The name that `cursor()` was called with. */
   readonly name: string;
+  /** What the cursor holds, or `undefined` if it was never advanced. */
   readonly value: CursorValue | undefined;
 
   protected constructor(name: string, value: CursorValue | undefined) {

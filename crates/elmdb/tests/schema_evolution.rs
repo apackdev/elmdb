@@ -504,34 +504,6 @@ fn both_schema_calls_apply_the_same_rule_to_a_field_that_returns_with_another_ty
 }
 
 #[test]
-fn purging_an_archived_type_releases_its_definition() {
-    for install in BOTH_CALLS {
-        let dir = tempdir().unwrap();
-        let db = open(dir.path());
-        db.set_schema(&tasks(Some("string"), "TSK")).unwrap();
-        db.execute_batch(&[create("Task", "one", &[("size", text("large"))])]).unwrap();
-        let without =
-            |other_code: &str| schema(json!({ "types": { "Other": { "shortCode": other_code, "fields": {} } } }));
-        db.set_schema(&without("OTH")).unwrap();
-        assert_eq!(install(&db, &without("TSK")).unwrap_err().code, ErrorCode::InvalidSchema);
-
-        assert_eq!(db.purge_archived("Task").unwrap(), 1);
-        db.set_schema(&without("TSK")).unwrap();
-        install(&db, &tasks_beside_other_code()).unwrap();
-        db.execute_batch(&[create("Task", "one", &[("size", CanonicalValue::Int(3))])]).unwrap();
-        assert_eq!(field(&db, "one", "size"), Some(CanonicalValue::Int(3)));
-        assert_clean(&db);
-    }
-}
-
-fn tasks_beside_other_code() -> Schema {
-    schema(json!({ "types": {
-        "Other": { "shortCode": "TSK", "fields": {} },
-        "Task": { "shortCode": "NEW", "fields": { "size": { "type": "integer", "optional": true } } }
-    } }))
-}
-
-#[test]
 fn installing_the_current_schema_again_writes_nothing() {
     let dir = tempdir().unwrap();
     let db = open(dir.path());

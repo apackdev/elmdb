@@ -11,8 +11,8 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
     ///
     /// A field that takes over the name of undeclared values adopts them, or the change is refused.
     ///
-    /// [`CompiledSchema::compile`] says when a field may change its type. An archived type without
-    /// entities holds nothing, so its fields and its short code are free again.
+    /// [`CompiledSchema::compile`] says when a field may change its type. An archived type keeps its
+    /// definition, and its short code reserved, until [`Self::release_archived_type`].
     ///
     /// Installing the schema that is already active writes nothing and keeps the epoch.
     pub fn set_schema(&self, raw: &RawSchema) -> Result<(Arc<CompiledSchema>, SchemaDiff)> {
@@ -31,6 +31,37 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         self.apply_schema_evolution(|cur| crate::catalog::merge_additive_schema(cur, partial))
     }
 
+    /// Forgets the fields and the short code of an archived type that has no entities left, live or
+    /// trashed, so that a later schema is free to choose them. This completes a purge of the type.
+    ///
+    /// Returns `None` and writes nothing when there is nothing to release: the type is active, still has
+    /// entities, or was released before.
+    pub fn release_archived_type(&self, type_name: &str) -> Result<Option<Arc<CompiledSchema>>> {
+        let (mut txn, _) = self.begin_write_with_fresh_schema()?;
+        let mut schema = load_schema(&*txn, &self.dbs)?;
+        let tdef = schema
+            .types
+            .iter_mut()
+            .find(|tdef| tdef.name == type_name)
+            .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{type_name}'")))?;
+        let type_id = tdef.id;
+        let released = tdef.fields().is_empty() && tdef.short_code.is_none();
+        if !tdef.archived || released || !scan_type_keys_in_range(&*txn, &self.dbs, type_id, None, None, 1)?.is_empty()
+        {
+            return Ok(None);
+        }
+        tdef.release_definition();
+        // Without entities there are no embeddings, and these definitions name the released fields.
+        schema.retained_vectors.retain(|def| def.type_id != type_id);
+        schema.epoch = schema.epoch.saturating_add(1);
+        let seq = self.next_commit_seq(&*txn)?;
+        persist_schema(&mut *txn, &self.dbs, &schema, seq)?;
+        txn.commit()?;
+        let schema = Arc::new(schema);
+        self.publish_schema_monotonic(Arc::clone(&schema));
+        Ok(Some(schema))
+    }
+
     // A type that returns can be renamed before the next write. Bind the ID
     // as soon as we observe the declaration, including a sibling's declaration.
     fn resolve_hook_filters(&self, schema: &CompiledSchema) {
@@ -44,14 +75,12 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         build_raw: impl Fn(&CompiledSchema) -> Result<RawSchema>,
     ) -> Result<(Arc<CompiledSchema>, SchemaDiff)> {
         let (mut txn, _) = self.begin_write_with_fresh_schema()?;
-        let stored = load_schema(&*txn, &self.dbs)?;
-        let mut cur_schema = stored.clone();
-        release_empty_archived_types(&*txn, &self.dbs, &mut cur_schema)?;
+        let cur_schema = load_schema(&*txn, &self.dbs)?;
         let raw = build_raw(&cur_schema)?;
-        if raw == stored.to_raw_schema() {
+        if raw == cur_schema.to_raw_schema() {
             drop(txn);
-            self.resolve_hook_filters(&stored);
-            return Ok((Arc::new(stored), SchemaDiff::default()));
+            self.resolve_hook_filters(&cur_schema);
+            return Ok((Arc::new(cur_schema), SchemaDiff::default()));
         }
         let (mut compiled, diff) = CompiledSchema::compile(&raw, Some(&cur_schema))?;
         let retained = std::mem::take(&mut compiled.retained_vectors);
@@ -654,17 +683,6 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         let receipt = txn.commit()?;
         Ok(Some((out, MaintReceipt { seq, schema_epoch, maint_seq, receipt })))
     }
-}
-
-/// Releases the definition of every archived type that has no entities, live or trashed. That is how
-/// `purge_archived` gives back the fields and the short code of a type.
-fn release_empty_archived_types<R: KvRead>(txn: &R, dbs: &SystemDbs, schema: &mut CompiledSchema) -> Result<()> {
-    for tdef in schema.types.iter_mut().filter(|tdef| tdef.archived) {
-        if scan_type_keys_in_range(txn, dbs, tdef.id, None, None, 1)?.is_empty() {
-            tdef.release_definition();
-        }
-    }
-    Ok(())
 }
 
 pub(super) fn cardinality_tightened(prev: Cardinality, next: Cardinality) -> bool {

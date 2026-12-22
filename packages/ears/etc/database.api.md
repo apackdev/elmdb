@@ -71,8 +71,9 @@ export interface BatchWriter {
     restore(target: EntityTarget): this;
     // (undocumented)
     trash(target: EntityTarget): this;
-    // (undocumented)
-    unlink(source: EntityTarget, relKind?: string, target?: EntityTarget): this;
+    unlink(source: EntityTarget, relKind: string, target: EntityTarget): this;
+    unlinkAll(source: EntityTarget): this;
+    unlinkAll(source: EntityTarget, relKind: string): this;
     // (undocumented)
     unset(target: EntityTarget, fields: readonly string[]): this;
     // (undocumented)
@@ -461,8 +462,9 @@ export interface EarsEngine {
     transactWithReceipt<T>(fn: SyncCallback<T>, opts?: TransactOptions): TransactReceipt<T>;
     // (undocumented)
     trash(id: string): BatchResult;
-    // (undocumented)
-    unlink(sourceId: string, relKind?: string, targetId?: string): BatchResult;
+    unlink(sourceId: string, relKind: string, targetId: string): BatchResult;
+    unlinkAll(sourceId: string): BatchResult;
+    unlinkAll(sourceId: string, relKind: string): BatchResult;
     // (undocumented)
     unset(id: string, fields: readonly string[]): BatchResult;
     // (undocumented)

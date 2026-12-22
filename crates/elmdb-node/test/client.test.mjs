@@ -455,3 +455,63 @@ test('encode() can be repeated, and an earlier frame does not change as the batc
   assert.equal(flagged[4], 3);
   assert.equal(new DataView(flagged.buffer, flagged.byteOffset).getUint32(5, true), 2);
 });
+
+test('unlink needs all three arguments, and a missing one throws instead of removing more', () => {
+  const b = new WireBatchBuilder();
+  const missing = /** @type {any} */ (undefined);
+  assert.throws(() => /** @type {any} */ (b).unlink('item-1'), /unlinkAll/);
+  assert.throws(() => /** @type {any} */ (b).unlink('item-1', 'links'), /unlinkAll/);
+  assert.throws(() => b.unlink('item-1', 'links', missing), /unlinkAll/);
+  assert.throws(() => b.unlink('item-1', missing, 'item-2'), /unlinkAll/);
+  assert.throws(() => b.unlink('item-1', 'links', /** @type {any} */ (null)), /unlinkAll/);
+  assert.throws(() => b.unlink('item-1', /** @type {any} */ (null), 'item-2'), /unlinkAll/);
+  assert.throws(() => b.unlinkAll('item-1', missing), /relKind/);
+  assert.throws(() => b.unlinkAll('item-1', /** @type {any} */ (null)), /relKind/);
+  assert.throws(() => b.unlinkAll(missing), /Entity target/);
+  assert.equal(b.length, 0);
+});
+
+test('unlinkAll removes every relation leaving an entity, or every one of a kind', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'elmdb-unlink-all-'));
+  const db = Database.open(dir, {
+    schema: {
+      types: { Item: { fields: { title: { type: 'string' } } } },
+      relations: {
+        links: { endpoints: [{ source: 'Item', target: 'Item' }] },
+        cites: { endpoints: [{ source: 'Item', target: 'Item' }] },
+      },
+    },
+    unsafeTestNoSync: true,
+  });
+  t.after(() => {
+    try { db.close(); } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  const edges = () => db.getEdges('a', null, 'both').map((e) => `${e.sourceId}-${e.relKind}-${e.targetId}`).sort();
+  const write = (/** @type {(b: WireBatchBuilder) => void} */ fn) => db.executeWireBatch(buildWireBatch(fn));
+  write((b) => {
+    for (const id of ['a', 'b', 'c']) b.create('Item', { title: id }, id);
+    b.link('a', 'links', 'b').link('a', 'links', 'c').link('a', 'cites', 'b').link('b', 'links', 'a');
+  });
+  write((b) => { b.unlink('a', 'links', 'c'); });
+  assert.deepEqual(edges(), ['a-cites-b', 'a-links-b', 'b-links-a']);
+  write((b) => { b.unlinkAll('a', 'links'); });
+  assert.deepEqual(edges(), ['a-cites-b', 'b-links-a']);
+  write((b) => { b.unlinkAll('a'); });
+  assert.deepEqual(edges(), ['b-links-a']);
+});
+
+test('a many-to-many relation keeps every link between two entities, and unlink removes them all', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'elmdb-repeated-link-'));
+  const db = Database.open(dir, { schema, unsafeTestNoSync: true });
+  t.after(() => {
+    try { db.close(); } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  db.executeWireBatch(buildWireBatch((b) => {
+    b.create('Item', { title: 'a' }, 'a');
+    b.create('Item', { title: 'b' }, 'b');
+    b.link('a', 'links', 'b', { info: { via: 1 } }).link('a', 'links', 'b', { info: { via: 2 } }).link('a', 'links', 'b');
+  }));
+  assert.equal(db.getEdges('a', 'links', 'out', 'b').length, 3);
+  db.executeWireBatch(buildWireBatch((b) => { b.unlink('a', 'links', 'b'); }));
+  assert.deepEqual(db.getEdges('a', 'links', 'out', 'b'), []);
+});

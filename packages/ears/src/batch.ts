@@ -22,7 +22,12 @@ export interface BatchWriter {
   restore(target: EntityTarget): this;
   destroy(target: EntityTarget): this;
   link(source: EntityTarget, relKind: string, target: EntityTarget, opts?: LinkOptions): this;
-  unlink(source: EntityTarget, relKind?: string, target?: EntityTarget): this;
+  /** Removes the `relKind` relations from `source` to `target`. A missing or undefined argument throws; `unlinkAll` is the wide form. */
+  unlink(source: EntityTarget, relKind: string, target: EntityTarget): this;
+  /** Removes every relation leaving `source`, of every kind. */
+  unlinkAll(source: EntityTarget): this;
+  /** Removes every `relKind` relation leaving `source`. An undefined `relKind` throws. */
+  unlinkAll(source: EntityTarget, relKind: string): this;
   upsert(typeName: string, row: { readonly id: string } & Record<string, unknown>): this;
   readonly length: number;
   encode(returnFlags?: number): Uint8Array;
@@ -102,11 +107,17 @@ class WireBatchWriterImpl implements BatchWriter {
     return this;
   }
 
-  unlink(source: EntityTarget, relKind?: string, target?: EntityTarget): this {
+  unlink(source: EntityTarget, relKind: string, target: EntityTarget): this {
     wrapBuilderOp(() => {
-      if (relKind === undefined && target === undefined) this.#inner.unlink(source);
-      else if (target === undefined) this.#inner.unlink(source, relKind);
-      else this.#inner.unlink(source, relKind, target);
+      this.#inner.unlink(source, relKind, target);
+    });
+    return this;
+  }
+
+  // The arguments are passed on as given: an undefined relation kind has to reach the encoder to be refused there.
+  unlinkAll(...args: [source: EntityTarget, relKind?: string]): this {
+    wrapBuilderOp(() => {
+      this.#inner.unlinkAll(...(args as [EntityTarget, string]));
     });
     return this;
   }

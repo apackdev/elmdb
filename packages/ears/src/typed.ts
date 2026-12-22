@@ -129,10 +129,20 @@ export interface TypedBatchWriter<TSchema extends EarsSchemaShape> {
     target: EARS.EntityId<EntityTypeName<TSchema>> | EARS.TypedBatchSlot<EntityTypeName<TSchema>>,
     opts?: LinkOptions,
   ): this;
+  /** Removes the `relKind` relations from `source` to `target`. A missing or undefined argument throws; `unlinkAll` is the wide form. */
   unlink(
     source: EARS.EntityId<EntityTypeName<TSchema>> | EARS.TypedBatchSlot<EntityTypeName<TSchema>>,
-    relKind?: RelationKindName<TSchema>,
-    target?: EARS.EntityId<EntityTypeName<TSchema>> | EARS.TypedBatchSlot<EntityTypeName<TSchema>>,
+    relKind: RelationKindName<TSchema>,
+    target: EARS.EntityId<EntityTypeName<TSchema>> | EARS.TypedBatchSlot<EntityTypeName<TSchema>>,
+  ): this;
+  /** Removes every relation leaving `source`, of every kind. */
+  unlinkAll(
+    source: EARS.EntityId<EntityTypeName<TSchema>> | EARS.TypedBatchSlot<EntityTypeName<TSchema>>,
+  ): this;
+  /** Removes every `relKind` relation leaving `source`. An undefined `relKind` throws. */
+  unlinkAll(
+    source: EARS.EntityId<EntityTypeName<TSchema>> | EARS.TypedBatchSlot<EntityTypeName<TSchema>>,
+    relKind: RelationKindName<TSchema>,
   ): this;
   readonly length: number;
 }
@@ -201,11 +211,16 @@ export interface TypedEars<TSchema extends EarsSchemaShape> {
     targetId: EARS.EntityId<EntityTypeName<TSchema>>,
     opts?: LinkOptions,
   ): BatchResult;
+  /** Removes the `relKind` relations from `sourceId` to `targetId`. A missing or undefined argument throws; `unlinkAll` is the wide form. */
   unlink(
     sourceId: EARS.EntityId<EntityTypeName<TSchema>>,
-    relKind?: RelationKindName<TSchema>,
-    targetId?: EARS.EntityId<EntityTypeName<TSchema>>,
+    relKind: RelationKindName<TSchema>,
+    targetId: EARS.EntityId<EntityTypeName<TSchema>>,
   ): BatchResult;
+  /** Removes every relation leaving `sourceId`, of every kind. Relations that point at it stay. */
+  unlinkAll(sourceId: EARS.EntityId<EntityTypeName<TSchema>>): BatchResult;
+  /** Removes every `relKind` relation leaving `sourceId`. An undefined `relKind` throws. */
+  unlinkAll(sourceId: EARS.EntityId<EntityTypeName<TSchema>>, relKind: RelationKindName<TSchema>): BatchResult;
   setEmbeddings(
     indexName: string,
     id: EARS.EntityId<EntityTypeName<TSchema>>,
@@ -305,6 +320,9 @@ export function defineEars<TSchema extends EarsSchemaShape>(
     },
     unlink(sourceId, relKind, targetId) {
       return getEngine().unlink(sourceId, relKind, targetId);
+    },
+    unlinkAll(...args: [sourceId: string, relKind?: string]) {
+      return getEngine().unlinkAll(...(args as [string, string]));
     },
     setEmbeddings(indexName, id, vectors) {
       getEngine().setEmbeddings(indexName, id, vectors);

@@ -427,6 +427,12 @@ function compareBytes(a, b) {
 /** Bytes before the first op: the magic `EWB2`, the return flags and the op count. */
 const FRAME_HEADER_LEN = 9;
 
+/** @param {unknown} v @param {string} message @returns {string | BatchSlot} */
+function requireTarget(v, message) {
+  if (typeof v !== 'string' && !(v instanceof BatchSlot)) throw new TypeError(message);
+  return v;
+}
+
 /**
  * Builder for constructing an atomic `elmdb-wire` EWB2 binary write batch.
  * Supports intra-batch references via `BatchSlot` handles returned by `create(...)`.
@@ -570,20 +576,49 @@ class WireBatchBuilder {
   }
 
   /**
+   * Removes the `relKind` relations from `source` to `target`: usually one, or every one of them where a many-to-many
+   * kind was linked more than once. All three arguments are required, so an undefined variable never removes more than
+   * was asked for. `unlinkAll` is the wide form.
    * @param {string | BatchSlot} source
-   * @param {string} [relKind]
-   * @param {string | BatchSlot} [target]
+   * @param {string} relKind
+   * @param {string | BatchSlot} target
    */
   unlink(source, relKind, target) {
+    if (typeof relKind !== 'string') {
+      throw new TypeError('unlink() needs a relation kind; use unlinkAll(source) to remove every relation leaving it');
+    }
+    requireTarget(target, 'unlink() needs a target; use unlinkAll(source, relKind) to remove every relation of a kind');
+    return this._unlink(source, relKind, target);
+  }
+
+  /**
+   * Removes every relation leaving `source`, or every one of kind `relKind` when it is given. Relations that point at
+   * `source` stay. Passing `undefined` as `relKind` throws instead of removing every kind.
+   * @param {string | BatchSlot} source
+   * @param {string} [relKind]
+   */
+  unlinkAll(source, relKind) {
+    if (arguments.length > 1 && typeof relKind !== 'string') {
+      throw new TypeError('unlinkAll() relKind must be a string; leave it out to remove relations of every kind');
+    }
+    return this._unlink(source, relKind, undefined);
+  }
+
+  /**
+   * @param {string | BatchSlot} source
+   * @param {string | undefined} relKind
+   * @param {string | BatchSlot | undefined} target
+   */
+  _unlink(source, relKind, target) {
     return this._op(8, (w) => {
       w.target(source, this);
-      if (relKind !== undefined && relKind !== null) {
+      if (relKind !== undefined) {
         w.u8(1);
         w.ident(relKind, 'Relation kind');
       } else {
         w.u8(0);
       }
-      if (target !== undefined && target !== null) {
+      if (target !== undefined) {
         w.u8(1);
         w.target(target, this);
       } else {

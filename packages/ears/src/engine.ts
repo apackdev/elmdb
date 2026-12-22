@@ -181,7 +181,12 @@ export interface EarsEngine {
   restore(id: string): BatchResult;
   destroy(id: string): BatchResult;
   link(sourceId: string, relKind: string, targetId: string, opts?: LinkOptions): BatchResult;
-  unlink(sourceId: string, relKind?: string, targetId?: string): BatchResult;
+  /** Removes the `relKind` relations from `sourceId` to `targetId`. A missing or undefined argument throws; `unlinkAll` is the wide form. */
+  unlink(sourceId: string, relKind: string, targetId: string): BatchResult;
+  /** Removes every relation leaving `sourceId`, of every kind. Relations that point at it stay. */
+  unlinkAll(sourceId: string): BatchResult;
+  /** Removes every `relKind` relation leaving `sourceId`. An undefined `relKind` throws. */
+  unlinkAll(sourceId: string, relKind: string): BatchResult;
   setEmbeddings(indexName: string, id: string, vectors: ReadonlyArray<ReadonlyArray<number>>): void;
 
   /** Executes a synchronous multi-operation atomic batch in a single `elmdb-wire` FFI crossing. */
@@ -1340,9 +1345,14 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         b.link(sourceId, relKind, targetId, opts);
       });
     },
-    unlink(sourceId: string, relKind?: string, targetId?: string): BatchResult {
+    unlink(sourceId: string, relKind: string, targetId: string): BatchResult {
       return batch((b) => {
         b.unlink(sourceId, relKind, targetId);
+      });
+    },
+    unlinkAll(...args: [sourceId: string, relKind?: string]): BatchResult {
+      return batch((b) => {
+        b.unlinkAll(...(args as [string, string]));
       });
     },
     setEmbeddings(indexName: string, id: string, vectors: ReadonlyArray<ReadonlyArray<number>>): void {

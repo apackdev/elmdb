@@ -1688,3 +1688,26 @@ it('the idle timer of autoMaintain does not keep Node running, and still does it
     }
   }
 });
+
+it('lists and purges the embeddings of an index that is no longer declared', () => {
+  const { database } = temps.open();
+  const { admin, ...engine } = createEarsEngine({ database });
+  const schema = (indexes: NonNullable<NonNullable<Schema['types']>[string]['indexes']>): Schema => ({
+    types: { Note: { fields: { title: { type: 'string' } }, indexes } },
+    relations: {},
+  });
+  admin.setSchema(schema({ byMeaning: { kind: 'vector', fields: ['title'], dims: 2 } }));
+  engine.create('Note', { title: 'one' }, 'n1');
+  engine.setEmbeddings('byMeaning', 'n1', [[1, 0]]);
+  expect(admin.retainedVectors()).toEqual([]);
+
+  admin.setSchema(schema({}));
+  const retained = [{ typeName: 'Note', indexName: 'byMeaning', dims: 2, embeddings: 1 }];
+  expect(admin.retainedVectors()).toEqual(retained);
+  expect(() => admin.purgeRetainedVectors('Note', 'other')).toThrow(
+    expect.objectContaining({ name: 'EarsError', code: 'UNKNOWN_INDEX' }),
+  );
+  expect(admin.retainedVectors()).toEqual(retained);
+  expect(admin.purgeRetainedVectors('Note', 'byMeaning')).toBe(1);
+  expect(admin.retainedVectors()).toEqual([]);
+});

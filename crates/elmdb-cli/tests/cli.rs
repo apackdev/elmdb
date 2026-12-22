@@ -109,3 +109,47 @@ fn cli_inspect_check_rebuild_backup_dump_load_and_missing_db() {
     assert!(out.status.success(), "purge --yes must succeed: {}", String::from_utf8_lossy(&out.stderr));
     assert!(String::from_utf8_lossy(&out.stdout).contains("Purged 1 archived 'doc' entities"));
 }
+
+#[test]
+fn cli_lists_and_purges_retained_embeddings() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("db");
+    seed_db(&dir);
+    {
+        let db = Database::open(&dir, OpenOptions::default()).unwrap();
+        let without = elmdb::protocol::compiled_to_protocol_schema(&db.schema().unwrap(), false);
+        let mut with = without.clone();
+        let vector = serde_json::json!({ "kind": "vector", "fields": ["title"], "dims": 2 });
+        with.types.get_mut("doc").unwrap().indexes.insert("v".into(), serde_json::from_value(vector).unwrap());
+        db.set_schema(&with).unwrap();
+        db.set_embeddings("v", "d1", &[vec![1.0, 0.0], vec![0.0, 1.0]]).unwrap();
+        db.set_schema(&without).unwrap();
+        db.close().unwrap();
+    }
+    let retained = || {
+        let out = cli().arg("retained").arg(&dir).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let purge = |index: &str, yes: bool| {
+        let mut command = cli();
+        command.arg("purge-retained").arg(&dir).args(["doc", index]);
+        if yes {
+            command.arg("--yes");
+        }
+        command.output().unwrap()
+    };
+    let listed = serde_json::json!([{ "typeName": "doc", "indexName": "v", "dims": 2, "embeddings": 2 }]);
+    assert_eq!(retained(), listed);
+
+    let refused = purge("v", false);
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("--yes"));
+    assert_eq!(purge("other", true).status.code(), Some(3));
+    assert_eq!(retained(), listed, "neither attempt deleted anything");
+
+    let purged = purge("v", true);
+    assert_eq!(purged.status.code(), Some(0), "{}", String::from_utf8_lossy(&purged.stderr));
+    assert!(String::from_utf8_lossy(&purged.stdout).contains("Deleted 2 embeddings"));
+    assert_eq!(retained(), serde_json::json!([]));
+}

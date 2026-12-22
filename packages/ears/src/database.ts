@@ -9,6 +9,7 @@ import type {
   QueryAnswer,
   QuerySpec,
   RelationRow,
+  RetainedVectors,
   Row,
   Schema,
   SchemaChange,
@@ -99,6 +100,8 @@ export interface EarsDatabase {
   setCounter(name: string, value: number): void;
   setEmbeddings(indexName: string, extId: string, vectors: ReadonlyArray<EmbeddingVector>): void;
   purgeArchived(typeName: string): number;
+  retainedVectors(): Array<RetainedVectors>;
+  purgeRetainedVectors(typeName: string, indexName: string): number;
   registerBeforeCommit(
     typeNames: Array<string> | undefined | null,
     callback: (delta: CommitDelta) => unknown,

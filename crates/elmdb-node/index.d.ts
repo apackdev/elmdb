@@ -4,6 +4,7 @@ import type { OpenReport } from './protocol/OpenReport.js'
 import type { BatchResult } from './protocol/BatchResult.js'
 import type { CheckReport } from './protocol/CheckReport.js'
 import type { IndexStatus } from './protocol/IndexStatus.js'
+import type { RetainedVectors } from './protocol/RetainedVectors.js'
 import type { DatabaseStats } from './protocol/DatabaseStats.js'
 import type { DumpReport } from './protocol/DumpReport.js'
 import type { WatchTick } from './protocol/WatchTick.js'
@@ -12,7 +13,7 @@ import type { RelationRow } from './protocol/RelationRow.js'
 import type { QuerySpec } from './protocol/QuerySpec.js'
 import type { QueryAnswer } from './protocol/QueryAnswer.js'
 export type { ErrorCode } from './protocol/ErrorCode.js'
-export type { Schema, SchemaChange, OpenReport, BatchResult, CheckReport, IndexStatus, DatabaseStats, DumpReport, WatchTick, Row, RelationRow, QuerySpec, QueryAnswer }
+export type { Schema, SchemaChange, OpenReport, BatchResult, CheckReport, IndexStatus, RetainedVectors, DatabaseStats, DumpReport, WatchTick, Row, RelationRow, QuerySpec, QueryAnswer }
 
 /**
  * Which binding artifact the generated loader actually loaded: `'native'` for
@@ -83,6 +84,16 @@ export declare class Database {
   setEmbeddings(indexName: string, extId: string, vectors: ReadonlyArray<ReadonlyArray<number> | Float32Array>): void
   /** Permanently destroys all entities belonging to an archived type. */
   purgeArchived(typeName: string): number
+  /**
+   * Lists the embeddings kept for vector indexes that are no longer declared. They come back when an index with the
+   * same type, name and dimensions is declared again, and take up space until then.
+   */
+  retainedVectors(): Array<RetainedVectors>
+  /**
+   * Permanently deletes the embeddings that `retainedVectors` lists for one index, and returns how many there were.
+   * The embeddings of a declared index are never touched.
+   */
+  purgeRetainedVectors(typeName: string, indexName: string): number
   /**
    * Registers a synchronous same-thread JS `beforeCommit` hook.
    *

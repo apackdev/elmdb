@@ -56,6 +56,30 @@ pub struct BatchResult {
     pub created_ids: Vec<String>,
 }
 
+/// Embeddings kept for a vector index that is no longer declared.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(TS))]
+#[cfg_attr(feature = "codegen", ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct RetainedVectors {
+    pub type_name: String,
+    pub index_name: String,
+    pub dims: u32,
+    /// An entity that was embedded in chunks counts once per chunk.
+    pub embeddings: u64,
+}
+
+impl From<elmdb_engine::RetainedVectors> for RetainedVectors {
+    fn from(retained: elmdb_engine::RetainedVectors) -> Self {
+        Self {
+            type_name: retained.type_name,
+            index_name: retained.index_name,
+            dims: retained.dims,
+            embeddings: retained.embeddings,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(TS))]
 #[cfg_attr(feature = "codegen", ts(export))]

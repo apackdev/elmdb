@@ -2076,4 +2076,42 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
     expect(errors4).toEqual([]);
     cw4.stop();
   });
+
+  it('delivers embeddings written in a transaction when it commits, and none of one that failed', () => {
+    const clock = createFakeClock();
+    const { database } = temps.open({
+      schema: {
+        types: {
+          Note: {
+            fields: { title: { type: 'string' } },
+            indexes: { byMeaning: { kind: 'vector', fields: ['title'], dims: 2 } },
+          },
+        },
+        relations: {},
+      },
+    });
+    const engine = createEarsEngine({ database, clock });
+    engine.create('Note', { title: 'one' }, 'n1');
+    engine.create('Note', { title: 'two' }, 'n2');
+    engine.setEmbeddings('byMeaning', 'n1', [[1, 0]]);
+
+    const nearest: string[][] = [];
+    engine.query.of('Note').near('byMeaning', [0, 1], 1).watchHits((hits) => nearest.push(hits.map((hit) => hit.id)));
+    expect(nearest).toEqual([['n1']]);
+
+    expect(() => engine.transact(() => {
+      engine.setEmbeddings('byMeaning', 'n2', [[0, 1]]);
+      throw new Error('no');
+    })).toThrow('no');
+    clock.advance(1_000);
+    expect(nearest).toEqual([['n1']]);
+
+    engine.transact(() => {
+      engine.setEmbeddings('byMeaning', 'n2', [[0, 1]]);
+      clock.advance(1_000);
+      expect(nearest).toHaveLength(1);
+    });
+    clock.advance(1_000);
+    expect(nearest).toEqual([['n1'], ['n2']]);
+  });
 });

@@ -1257,3 +1257,43 @@ test('async callbacks are declined before invocation and rejected results are ob
   assert.equal(db.getCounter('late'), 0);
   assert.equal(db.get('n'), null);
 });
+
+test('embeddings of an index that is no longer declared are listed, come back, and can be purged', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'elmdb-retained-'));
+  const vector = { kind: 'vector', fields: ['title'], dims: 2 };
+  const schema = (indexes) => ({ types: { Note: { fields: { title: { type: 'string' } }, indexes } }, relations: {} });
+  const db = Database.open(join(tmp, 'db'), { schema: schema({ byMeaning: vector }) });
+  try {
+    db.executeWireBatch(buildWireBatch((b) => {
+      b.create('Note', { title: 'one' }, 'n1');
+      b.create('Note', { title: 'two' }, 'n2');
+    }));
+    db.setEmbeddings('byMeaning', 'n1', [[1, 0], [0, 1]]);
+    db.setEmbeddings('byMeaning', 'n2', [[0, 1]]);
+    assert.deepEqual(db.retainedVectors(), [], 'a declared index retains nothing');
+    assert.throws(() => db.purgeRetainedVectors('Note', 'byMeaning'), { code: 'UNKNOWN_INDEX' });
+
+    db.setSchema(schema({}));
+    const retained = [{ typeName: 'Note', indexName: 'byMeaning', dims: 2, embeddings: 3 }];
+    assert.deepEqual(db.retainedVectors(), retained);
+
+    db.setSchema(schema({ byMeaning: vector }));
+    assert.deepEqual(db.retainedVectors(), []);
+    const nearest = {
+      source: { kind: 'type', typeName: 'Note' },
+      steps: [{ kind: 'score', spec: { kind: 'vectorNear', index: 'byMeaning', vector: [1, 0], topK: 1 } }],
+    };
+    assert.deepEqual(db.query(nearest).ids, ['n1'], 'the embeddings are searchable again');
+
+    db.setSchema(schema({}));
+    assert.throws(() => db.transact(() => db.purgeRetainedVectors('Note', 'byMeaning')), { code: 'INVALID_ARGUMENT' });
+    assert.throws(() => db.purgeRetainedVectors('Note'), { code: 'INVALID_ARGUMENT' });
+    assert.deepEqual(db.retainedVectors(), retained, 'a refused purge deletes nothing');
+    assert.equal(db.purgeRetainedVectors('Note', 'byMeaning'), 3);
+    assert.deepEqual(db.retainedVectors(), []);
+    assert.throws(() => db.purgeRetainedVectors('Note', 'byMeaning'), { code: 'UNKNOWN_INDEX' });
+  } finally {
+    db.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

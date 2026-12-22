@@ -184,12 +184,13 @@ impl Database {
     ///
     /// They take up space until a matching index is declared again, their entity is destroyed, one of
     /// their source fields changes, or [`Self::purge_retained_vectors`] deletes them.
-    pub fn retained_vectors(&self) -> Result<Vec<elmdb_engine::RetainedVectors>> {
+    pub fn retained_vectors(&self) -> Result<Vec<crate::protocol::RetainedVectors>> {
         let eng = self.enter_op()?;
         self.forbid_inside_txn("retainedVectors")?;
-        retry_on_snapshot_expired(|| {
+        let retained = retry_on_snapshot_expired(|| {
             eng.with_read_pinned(|ro, schema| elmdb_engine::list_retained_vectors(ro, schema, &eng.dbs()))
-        })
+        })?;
+        Ok(retained.into_iter().map(Into::into).collect())
     }
 
     /// Deletes the embeddings retained for the vector index `index_name` of `type_name`, whatever

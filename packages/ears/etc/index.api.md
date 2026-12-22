@@ -32,6 +32,7 @@ import { QueryTerminal } from 'elmdb/protocol/QueryTerminal.js';
 import { RelationDefinition } from 'elmdb/protocol/RelationDefinition.js';
 import { RelationEndpoint } from 'elmdb/protocol/RelationEndpoint.js';
 import { RelationRow } from 'elmdb';
+import { RetainedVectors } from 'elmdb';
 import { Row } from 'elmdb';
 import { Schema } from 'elmdb';
 import { SchemaChange } from 'elmdb';
@@ -305,6 +306,7 @@ export interface EarsAdmin {
     readonly path: string;
     // (undocumented)
     purgeArchived(typeName: string): number;
+    purgeRetainedVectors(typeName: string, indexName: string): number;
     // (undocumented)
     readonly readOnly: boolean;
     // (undocumented)
@@ -320,6 +322,7 @@ export interface EarsAdmin {
     replacedElsewhere(): number | undefined;
     replaceWith(sourceDir: string): void;
     resetCursor(name: string): void;
+    retainedVectors(): RetainedVectors[];
     // (undocumented)
     setSchema(schema: Schema): SchemaChange;
     // (undocumented)
@@ -414,6 +417,8 @@ export interface EarsDatabase {
     // (undocumented)
     purgeArchived(typeName: string): number;
     // (undocumented)
+    purgeRetainedVectors(typeName: string, indexName: string): number;
+    // (undocumented)
     query(spec: QuerySpec): QueryAnswer;
     // (undocumented)
     queryAsync(spec: QuerySpec, options?: AsyncQueryOptions | undefined | null): Promise<QueryAnswer>;
@@ -454,6 +459,8 @@ export interface EarsDatabase {
     reset(): void;
     // (undocumented)
     resetCursor(name: string): boolean;
+    // (undocumented)
+    retainedVectors(): Array<RetainedVectors>;
     // (undocumented)
     setCounter(name: string, value: number): void;
     // (undocumented)
@@ -1046,6 +1053,8 @@ export const RESERVED_ENTITY_TYPES: readonly string[];
 
 // @public
 export const RESERVED_FIELDS: readonly string[];
+
+export { RetainedVectors }
 
 export { Row }
 

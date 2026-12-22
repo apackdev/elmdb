@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! The `elmdb` command: inspect, check, rebuild, back up, dump, load, and purge archived types.
-//! Each opens the database itself; `inspect`, `check`, `backup` and `dump` open it read-only.
+//! The `elmdb` command: inspect, check, rebuild, back up, dump, load, and purge what the schema no longer declares.
+//! Each opens the database itself; `inspect`, `check`, `backup`, `dump` and `retained` open it read-only.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -45,6 +45,17 @@ enum Command {
         dir: PathBuf,
         type_name: String,
         /// Confirm permanent destruction of archived entities
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Lists the embeddings kept for vector indexes that are no longer declared
+    Retained { dir: PathBuf },
+    /// Permanently deletes the embeddings that `retained` lists for one index (requires --yes)
+    PurgeRetained {
+        dir: PathBuf,
+        type_name: String,
+        index_name: String,
+        /// Confirm permanent deletion of the embeddings
         #[arg(long)]
         yes: bool,
     },
@@ -132,6 +143,26 @@ fn run(command: Command) -> elmdb::Result<Outcome> {
             let count = db.purge_archived(&type_name)?;
             db.close()?;
             println!("Purged {count} archived '{type_name}' entities");
+            Ok(Outcome::Ok)
+        }
+        Command::Retained { dir } => {
+            let db = read_only(&dir)?;
+            let retained = db.retained_vectors()?;
+            db.close()?;
+            println!("{}", serde_json::to_string_pretty(&retained).expect("list serializes"));
+            Ok(Outcome::Ok)
+        }
+        Command::PurgeRetained { dir, type_name, index_name, yes } => {
+            if !yes {
+                eprintln!(
+                    "Refusing to permanently delete the embeddings kept for '{type_name}.{index_name}' without --yes confirmation."
+                );
+                return Ok(Outcome::UsageError);
+            }
+            let db = existing(&dir)?;
+            let count = db.purge_retained_vectors(&type_name, &index_name)?;
+            db.close()?;
+            println!("Deleted {count} embeddings kept for '{type_name}.{index_name}'");
             Ok(Outcome::Ok)
         }
     }

@@ -26,6 +26,7 @@ pub fn write(dir: &Path) -> Result<(), String> {
     elmdb::protocol::BatchResult::export_all(&config).map_err(|e| e.to_string())?;
     elmdb::protocol::CheckReport::export_all(&config).map_err(|e| e.to_string())?;
     elmdb::protocol::IndexStatus::export_all(&config).map_err(|e| e.to_string())?;
+    elmdb::protocol::RetainedVectors::export_all(&config).map_err(|e| e.to_string())?;
     elmdb::protocol::DatabaseStats::export_all(&config).map_err(|e| e.to_string())?;
     elmdb::protocol::DumpReport::export_all(&config).map_err(|e| e.to_string())?;
     elmdb::protocol::WatchTick::export_all(&config).map_err(|e| e.to_string())?;

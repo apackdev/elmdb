@@ -642,6 +642,34 @@ impl Database {
         })
     }
 
+    /// Lists the embeddings kept for vector indexes that are no longer declared. They come back when an index with the
+    /// same type, name and dimensions is declared again, and take up space until then.
+    #[napi(ts_return_type = "Array<RetainedVectors>")]
+    pub fn retained_vectors(&self, env: Env) -> Result<Unknown<'static>, Code> {
+        self.health.guarded("Database.retainedVectors", || {
+            self.forbid_inside_read_view("retainedVectors")?;
+            let retained = self.inner.retained_vectors().map_err(to_js)?;
+            to_js_json(&env, &retained)
+        })
+    }
+
+    /// Permanently deletes the embeddings that `retainedVectors` lists for one index, and returns how many there were.
+    /// The embeddings of a declared index are never touched.
+    #[napi]
+    pub fn purge_retained_vectors(
+        &self,
+        #[napi(ts_arg_type = "string")] type_name: napi::JsString<'_>,
+        #[napi(ts_arg_type = "string")] index_name: napi::JsString<'_>,
+    ) -> Result<f64, Code> {
+        self.health.guarded("Database.purgeRetainedVectors", || {
+            self.forbid_inside_read_view("purgeRetainedVectors")?;
+            let type_name = strict_str(type_name)?;
+            let index_name = strict_str(index_name)?;
+            let count = self.inner.purge_retained_vectors(&type_name, &index_name).map_err(to_js)?;
+            Ok(count as f64)
+        })
+    }
+
     /// Registers a synchronous same-thread JS `beforeCommit` hook.
     ///
     /// The callback receives `{ entities, edges }` inside a native nested savepoint:

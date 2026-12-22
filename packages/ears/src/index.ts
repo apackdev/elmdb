@@ -150,6 +150,7 @@ export type {
   QueryAnswer,
   QuerySpec,
   RelationRow,
+  RetainedVectors,
   Row,
   Schema,
   SchemaChange,

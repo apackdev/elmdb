@@ -7,6 +7,7 @@ import type {
   IndexStatus,
   OpenReport,
   RelationRow,
+  RetainedVectors,
   Schema,
   SchemaChange,
   TransactOptions,
@@ -126,6 +127,16 @@ export interface EarsAdmin {
   renameField(typeName: string, oldField: string, newField: string): number;
   renameRelation(oldRel: string, newRel: string): number;
   purgeArchived(typeName: string): number;
+  /**
+   * Embeddings kept for vector indexes that are no longer declared. They come back when an index with the same type,
+   * name and dimensions is declared again, and take up space until then.
+   */
+  retainedVectors(): RetainedVectors[];
+  /**
+   * Permanently deletes the embeddings that `retainedVectors()` lists for one index, and returns how many there were.
+   * The embeddings of a declared index are never touched.
+   */
+  purgeRetainedVectors(typeName: string, indexName: string): number;
   driveBackgroundWork(maxEntities?: number): boolean;
   sync(): void;
   syncAsync(): Promise<void>;
@@ -452,11 +463,10 @@ export function prepareNativeDatabase(db: EarsDatabase, wake?: CrossProcessWakeS
   db.replaceWith = standalone(db.replaceWith);
   db.setSchema = standalone(db.setSchema);
   db.declareSchema = standalone(db.declareSchema);
-  // A nonempty purge runs commit hooks, just like a standalone batch.
-  db.purgeArchived = standalone(
-    (typeName: string) => inScope(state, () => purgeArchived.call(db, typeName)),
-    removed => removed > 0,
-  );
+  // A nonempty purge runs commit hooks, just like a standalone batch. An empty one can still change the schema, since it
+  // releases the definition of the type.
+  db.purgeArchived = standalone((typeName: string) => inScope(state, () => purgeArchived.call(db, typeName)));
+  db.purgeRetainedVectors = standalone(db.purgeRetainedVectors);
   // Maintenance can dirty native watches before failing. Preserve the
   // existing finally notification, including calls through the raw handle.
   function maintenance<Args extends unknown[], Result>(
@@ -974,6 +984,22 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
           notifyStandalone();
           notifyMaintenanceWork();
         }
+      }
+    },
+    retainedVectors(): RetainedVectors[] {
+      try {
+        return db.retainedVectors();
+      } catch (error) {
+        throw toEarsError(error);
+      }
+    },
+    purgeRetainedVectors(typeName: string, indexName: string): number {
+      try {
+        return db.purgeRetainedVectors(typeName, indexName);
+      } catch (error) {
+        throw toEarsError(error);
+      } finally {
+        notifyStandalone();
       }
     },
     driveBackgroundWork(maxEntities?: number): boolean {

@@ -76,6 +76,8 @@ It prints `0 open`, `2 open`, `Write the report` and `1 open`.
   callback can't be `async`.
 - `query…watch()` runs one query again when its answer may have changed. `engine.watch(read, heard)` does so for any
   function that reads. Both also notice what other processes write.
+- Vector and rank indexes do part of their work after the commit: pass `autoMaintain: {}`, or call `flush()`. Until that
+  has happened once, `ranked()` fails with `INDEX_NOT_READY`. A vector search is right without it, only slower.
 - A watch or `autoMaintain` that fails prints the error with `console.error`, unless you pass `onWatchError` or `onError`.
 - The `Async` query methods run on Node's worker pool. They take a `signal` to stop them.
 - Every error is an `EarsError` with a `code`, such as `UNIQUE_VIOLATION`. When your own code threw, in a hook or a getter,

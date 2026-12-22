@@ -802,13 +802,20 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
 
   /** BM25F full-text search scoring step. */
   search(index: string, query: string, opts?: SearchOptions): QueryBuilder<TResult>;
-  /** HNSW approximate nearest-neighbor vector search scoring step. */
+  /**
+   * Scores by how near an embedding is to `vector`, and keeps the best `topK`. Approximate up to a `topK` of 128, or
+   * 64 for an index with `sq4`. Above that every vector is compared.
+   */
   near(index: string, vector: EmbeddingVector, topK: number): QueryBuilder<TResult>;
-  /** Vector similarity scoring seeded from an existing entity's embedding. */
+  /** As `near()`, with the embedding of the entity `seedId`. */
   like(index: string, seedId: string, topK: number): QueryBuilder<TResult>;
-  /** Materialized rank projection scoring step. */
+  /**
+   * Scores by a rank index. Fails with `INDEX_NOT_READY` until its scores have been computed once, which `flush()`,
+   * `driveBackgroundWork()` and `autoMaintain` do. Later writes count from the next such run on, until which a new
+   * entity scores 0.
+   */
   ranked(index: string): QueryBuilder<TResult>;
-  /** Trigram + Levenshtein fuzzy label scoring step. */
+  /** Scores by how few edits, at most `maxDistance`, turn `query` into the field's text. A value index on the field helps. */
   fuzzy(field: EntityFieldKey<TResult>, query: string, maxDistance: 0 | 1 | 2): QueryBuilder<TResult>;
   /** Exponential recency decay scoring step over a timestamp/numeric field. */
   recency(field: EntityFieldKey<TResult>, opts: RecencyOptions): QueryBuilder<TResult>;

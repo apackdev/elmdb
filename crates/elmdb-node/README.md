@@ -48,6 +48,9 @@ It prints `[ 'Note-1', 'Note-2' ]` and `Database backups`.
 - `executeWireBatch()` makes all writes of a batch in one commit. `transact(callback)` also lets you read in between, and a
   throw rolls it back. Its callback can't be `async`.
 - `queryAsync(spec, { signal })` and the other `Async` methods run on Node's worker pool. `signal` stops the query.
+- Vector and rank indexes do part of their work after the commit, in `flush()` or `driveBackgroundWork()`. Until that has
+  happened once, a query that uses a rank index fails with `INDEX_NOT_READY`. A vector search is right without it, only
+  slower.
 - `Date`, `Uint8Array` and `bigint` values come back as what they were. Whole numbers beyond `Number.MAX_SAFE_INTEGER` come
   back as `bigint`.
 - Every error has a `code`, such as `UNIQUE_VIOLATION`. `ErrorCode` lists them.

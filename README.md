@@ -63,6 +63,9 @@ console.log(found.hits);
 db.close();
 ```
 
+The scores of a `rank` index are computed after the commit, by `db.flush()` or `db.driveBackgroundWork()`. Until one of
+them has done so once, a query that uses the index fails with `INDEX_NOT_READY`.
+
 ## Through `@elmdb/ears`
 
 `@elmdb/ears` is the zero-dependency, strongly-typed fluent TypeScript facade over `elmdb`: immutable algebraic `QueryBuilder`, atomic `batch(...)`, engine-native `beforeCommit` savepoint hooks, clock-driven sans-I/O live watches, and compile-time typed facades via `defineEars`.

@@ -4677,3 +4677,17 @@ fn linking_from_a_source_without_incoming_edges_walks_no_graph() {
     txn.commit().unwrap();
     link("a", "b").unwrap();
 }
+
+#[test]
+fn another_format_version_is_reported_as_wrong_format_not_as_corruption() {
+    let store = SimKvStore::new(SimKvConfig::default());
+    let eng = Engine::open(store.clone(), SimClock::new(1_000)).unwrap();
+    let mut txn = store.begin_write().unwrap();
+    txn.put(eng.dbs.meta, META_FORMAT_VERSION_KEY, &(DB_FORMAT_VERSION + 1).to_le_bytes()).unwrap();
+    txn.commit().unwrap();
+    drop(eng);
+
+    let error = Engine::open(store, SimClock::new(1_000)).err().unwrap();
+    assert_eq!(error.code, ErrorCode::WrongFormat);
+    assert!(error.message.contains(&format!("format_version {}", DB_FORMAT_VERSION + 1)), "{error}");
+}

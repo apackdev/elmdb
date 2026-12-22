@@ -240,7 +240,7 @@ pub(super) fn validate_meta_format<R: KvRead>(txn: &R, meta_db: SubDbHandle) -> 
     let ver = u32::from_le_bytes(ver_arr);
     if ver != DB_FORMAT_VERSION {
         return Err(ElmdbError::new(
-            ErrorCode::Corrupted,
+            ErrorCode::WrongFormat,
             format!("unsupported elmdb database format_version {ver} (expected {DB_FORMAT_VERSION})"),
         ));
     }

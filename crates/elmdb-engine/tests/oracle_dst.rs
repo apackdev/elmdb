@@ -1597,7 +1597,7 @@ fn stack2_format_version_foreign_lmdb_auto_id_refs_patch_tag_and_linear_savepoin
         let err = Engine::open_with_options(store.clone(), SimClock::default(), Arc::new(TestNoopSink), ro)
             .err()
             .expect("unknown format_version must be refused");
-        assert_eq!(err.code, ErrorCode::Corrupted);
+        assert_eq!(err.code, ErrorCode::WrongFormat);
     }
     // Restore version and corrupt magic.
     {
@@ -1783,7 +1783,7 @@ fn stack2_review_hardening_format_catalog_loaded_validation_and_all_delta_undo_a
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     // 1. Format validation edge cases & incompatible system sub-DB -> ErrorCode::Corrupted.
-    let run_corrupt_meta = |label: &str, setup: &dyn Fn(&mut <SimKvStore as KvStore>::RwTxn)| {
+    let run_bad_meta = |code: ErrorCode, label: &str, setup: &dyn Fn(&mut <SimKvStore as KvStore>::RwTxn)| {
         let store = SimKvStore::default();
         {
             let mut w = store.begin_write().unwrap();
@@ -1791,8 +1791,11 @@ fn stack2_review_hardening_format_catalog_loaded_validation_and_all_delta_undo_a
             w.commit().unwrap();
         }
         let err = Engine::open(store, SimClock::default()).err().expect("must fail closed");
-        assert_eq!(err.code, ErrorCode::Corrupted, "case {label}: expected Corrupted, got {err:?}");
+        assert_eq!(err.code, code, "case {label}: {err:?}");
         err
+    };
+    let run_corrupt_meta = |label: &str, setup: &dyn Fn(&mut <SimKvStore as KvStore>::RwTxn)| {
+        run_bad_meta(ErrorCode::Corrupted, label, setup)
     };
     let cur_fmt_ver = elmdb_engine::DB_FORMAT_VERSION.to_le_bytes();
     run_corrupt_meta("missing_magic", &|w| {
@@ -1813,7 +1816,7 @@ fn stack2_review_hardening_format_catalog_loaded_validation_and_all_delta_undo_a
         w.put(meta, b"format_magic", b"ELMDBV2\0").unwrap();
         w.put(meta, b"format_version", &[2u8, 0u8]).unwrap();
     });
-    let legacy_err = run_corrupt_meta("legacy_v2_refused", &|w| {
+    let legacy_err = run_bad_meta(ErrorCode::WrongFormat, "legacy_v2_refused", &|w| {
         let meta = w.open_subdb("meta", DbFlags::DEFAULT).unwrap();
         w.put(meta, b"format_magic", b"ELMDBV2\0").unwrap();
         w.put(meta, b"format_version", &2u32.to_le_bytes()).unwrap();

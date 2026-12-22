@@ -368,20 +368,26 @@ pub(super) struct ActorStartupInfo {
     pub(super) known_trimmed_through: Arc<Mutex<Option<Seq>>>,
     pub(super) durability_sync_count: Arc<AtomicU64>,
     pub(super) durability_worker: Arc<Mutex<Option<crate::durability::DurabilityWorker>>>,
+    pub(super) readers: Arc<ReaderPool>,
 }
 
 /// Ensures that any exit from `run_actor_thread` (normal shutdown OR panic unwind) marks
-/// `closed = true` and `cmd_queue` closed and signals `shutdown_done`.
+/// `closed = true` and `cmd_queue` closed, stops the reader threads and signals `shutdown_done`.
 pub(super) struct ActorExitGuard {
     pub(super) cmd_queue: Arc<Queue<ActorCmd>>,
     pub(super) closed: Arc<AtomicBool>,
     pub(super) shutdown_done: Arc<(Mutex<bool>, Condvar)>,
+    pub(super) readers: Option<Arc<ReaderPool>>,
 }
 
 impl Drop for ActorExitGuard {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::Release);
         let _ = self.cmd_queue.close_and_drain();
+        // `shutdown_done` says that no thread has the database open.
+        if let Some(readers) = self.readers.take() {
+            readers.shutdown();
+        }
         let (mu, cv) = &*self.shutdown_done;
         let mut done = mu.lock().unwrap_or_else(|e| e.into_inner());
         *done = true;
@@ -402,7 +408,7 @@ pub(super) fn run_actor_thread(
     epoch_gen: Arc<AtomicU64>,
     startup_reply: ReplyTx<Result<ActorStartupInfo, StorageError>>,
 ) {
-    let exit_guard = ActorExitGuard { cmd_queue: Arc::clone(&cmd_queue), closed, shutdown_done };
+    let mut exit_guard = ActorExitGuard { cmd_queue: Arc::clone(&cmd_queue), closed, shutdown_done, readers: None };
 
     // Check `read_only` / `existing_only` empty/missing directory (following directory symlinks) before
     // opening so `NO_DATABASE` is returned without creating any files (`api-decisions.md` §4 & `apack-contract.spec.ts`).
@@ -438,13 +444,7 @@ pub(super) fn run_actor_thread(
     let store = if read_only {
         HardwoodStore::open_read_only(&dir)
     } else {
-        let mut hw_options = hardwood::Options::default();
-        if let Some(cap) = feed_cap_segments {
-            hw_options = hw_options.feed_cap_segments(cap);
-        }
-        if test_no_sync {
-            hw_options = hw_options.test_no_sync();
-        }
+        let hw_options = store_options(feed_cap_segments, test_no_sync);
         let mode = if existing_only { OpenMode::OpenExisting } else { OpenMode::OpenOrCreate };
         HardwoodStore::open_with_mode_options_and_no_sync(&dir, mode, hw_options, test_no_sync)
     };
@@ -455,6 +455,15 @@ pub(super) fn run_actor_thread(
             return;
         }
     };
+    let readers = ReaderPool::new(ReaderSource {
+        dir: store.dir().to_path_buf(),
+        feed_cap_segments,
+        test_no_sync,
+        registry: Arc::clone(store.registry()),
+        known_trimmed_through: store.known_trimmed_through_handle(),
+        epoch_gen: Arc::clone(&epoch_gen),
+    });
+    exit_guard.readers = Some(Arc::clone(&readers));
     let info = ActorStartupInfo {
         canonical_dir: store.dir().to_path_buf(),
         open_report: store.open_report(),
@@ -465,6 +474,7 @@ pub(super) fn run_actor_thread(
         known_trimmed_through: store.known_trimmed_through_handle(),
         durability_sync_count: store.durability_sync_count_handle(),
         durability_worker: store.durability_worker_handle(),
+        readers: Arc::clone(&readers),
     };
     startup_reply.send(Ok(info));
 
@@ -480,40 +490,7 @@ pub(super) fn run_actor_thread(
     while let Some(cmd) = cmd_queue.recv() {
         let mut published = false;
         match cmd {
-            ActorCmd::BeginRead { kept, ro_queue, reply } => {
-                let mut reply_slot = Some(reply);
-                let mut end_reply_slot: Option<ReplyTx<Result<(), StorageError>>> = None;
-                crate::op_counts::record_snapshot();
-                let run_body = |snap: &mut Snap<'_>| -> Result<(), HardwoodError> {
-                    let snap_seq = snap.seq()?;
-                    let txnid = seq_to_js_safe(snap_seq)?;
-                    if let Some(r) = reply_slot.take() {
-                        r.send(Ok(txnid));
-                    }
-                    end_reply_slot = run_ro_loop(snap, &store, snap_seq, &ro_queue);
-                    crate::op_counts::record_reads(snap);
-                    Ok(())
-                };
-                let res = if kept { store.read_kept(run_body) } else { store.read(run_body) };
-                match res {
-                    Ok(((), _seq)) => {
-                        if let Some(er) = end_reply_slot.take() {
-                            er.send(Ok(()));
-                        }
-                    }
-                    Err(err) => {
-                        if matches!(err, HardwoodError::SnapshotExpired(_)) {
-                            epoch_gen.fetch_add(1, Ordering::Release);
-                        }
-                        let se = StorageError::from(err);
-                        if let Some(r) = reply_slot.take() {
-                            r.send(Err(se));
-                        } else if let Some(er) = end_reply_slot.take() {
-                            er.send(Err(se));
-                        }
-                    }
-                }
-            }
+            ActorCmd::BeginRead { kept, ro_queue, reply } => serve_read(&store, kept, &ro_queue, reply, &epoch_gen),
             ActorCmd::BeginWrite { unit_queue, reply } => {
                 if read_only {
                     reply.send(Err(StorageError::ReadOnly));
@@ -634,6 +611,7 @@ pub(super) fn run_actor_thread(
                     reply.send(Err(HardwoodError::ReadOnly));
                     continue;
                 }
+                let _paused = readers.pause();
                 let res = match validate {
                     Some(v) => store.replace_with_dir_validated(&source_dir, &[], v),
                     None => store.replace_with_dir(&source_dir, &[]),
@@ -645,6 +623,7 @@ pub(super) fn run_actor_thread(
                     reply.send(Err(HardwoodError::ReadOnly));
                     continue;
                 }
+                let _paused = readers.pause();
                 let pt_refs: Vec<&[u8]> = preserve_trees.iter().map(Vec::as_slice).collect();
                 let pm_refs: Vec<&[u8]> = preserve_meta_keys.iter().map(Vec::as_slice).collect();
                 reply.send(store.clear_with_meta(&pt_refs, &pm_refs, &[]));
@@ -654,6 +633,7 @@ pub(super) fn run_actor_thread(
                     reply.send(Err(HardwoodError::ReadOnly));
                     continue;
                 }
+                let _paused = readers.pause();
                 reply.send(store.reset(&[]));
             }
             ActorCmd::BackupTo { target_dir, reply } => {
@@ -670,7 +650,8 @@ pub(super) fn run_actor_thread(
                 reply.send(result);
             }
             ActorCmd::AdoptReplacement { epoch, reply } => {
-                // The caller already invalidates readers on both sides of adoption.
+                // The caller already invalidates its cached readers on both sides of adoption.
+                let _paused = readers.pause();
                 reply.send(store.adopt_replacement(epoch));
             }
             ActorCmd::ChangedSince { type_ids, position, limit, reply } => {
@@ -762,6 +743,7 @@ pub(super) struct HardwoodActorHandle {
     pub(super) known_trimmed_through: Arc<Mutex<Option<Seq>>>,
     pub(super) durability_sync_count: Arc<AtomicU64>,
     pub(super) durability_worker: Arc<Mutex<Option<crate::durability::DurabilityWorker>>>,
+    pub(super) readers: Arc<ReaderPool>,
     pub(super) canonical_dir: PathBuf,
     pub(super) open_report: HardwoodOpenReport,
     pub(super) was_fresh: bool,

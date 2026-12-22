@@ -40,6 +40,7 @@ mod actor;
 mod channel;
 mod lazy_unit;
 mod protocol;
+mod readers;
 mod thread_reader;
 mod txns;
 
@@ -51,10 +52,15 @@ use self::actor::*;
 use self::channel::*;
 use self::lazy_unit::*;
 use self::protocol::*;
+use self::readers::*;
 use self::thread_reader::*;
 pub use self::txns::{HardwoodActorReadTxn, HardwoodActorWriteTxn, HardwoodDirectReadTxn};
 
 /// `Send + Sync` [`KvStore`] implementation backed by [`HardwoodStore`] on a dedicated owner thread.
+///
+/// That thread does every write. The thread that opened the store reads for itself, and what any other
+/// thread reads, a backup included, is served by up to `MAX_READER_THREADS` threads of the store's own,
+/// so a long read never holds up a write.
 ///
 /// Directly powers `elmdb_engine::Engine<HardwoodKvStore, OsVfs, SystemClock>` while exposing all
 /// native v3 `hardwood` operations without `synced.v2` sidecars or `unsafe` code.
@@ -193,6 +199,7 @@ impl HardwoodKvStore {
                     known_trimmed_through: info.known_trimmed_through,
                     durability_sync_count: info.durability_sync_count,
                     durability_worker: info.durability_worker,
+                    readers: info.readers,
                     canonical_dir: info.canonical_dir,
                     open_report: info.open_report,
                     was_fresh: info.was_fresh,
@@ -566,11 +573,17 @@ impl HardwoodKvStore {
 
     pub fn backup_to(&self, target_dir: impl AsRef<Path>) -> Result<BackupReceipt, HardwoodError> {
         self.ensure_not_in_actor_read()?;
+        if self.actor.closed.load(Ordering::Acquire) {
+            return Err(HardwoodError::Closed);
+        }
+        let target_dir = target_dir.as_ref().to_path_buf();
         let (tx, rx) = oneshot();
-        self.actor
-            .cmd_queue
-            .send(ActorCmd::BackupTo { target_dir: target_dir.as_ref().to_path_buf(), reply: tx })
-            .map_err(|_| HardwoodError::Closed)?;
+        if self.actor.read_only {
+            self.actor.cmd_queue.send(ActorCmd::BackupTo { target_dir, reply: tx })
+        } else {
+            self.actor.readers.submit(ReaderCmd::Backup { target_dir, reply: tx })
+        }
+        .map_err(|_| HardwoodError::Closed)?;
         rx.recv().map_err(|_| HardwoodError::Closed)?
     }
 
@@ -734,8 +747,8 @@ impl HardwoodKvStore {
                 entry.depth += 1;
                 return Ok(Some((Arc::clone(&entry.ro_queue), entry.txnid)));
             }
-            // Both actors could be inside run_ro_loop, waiting for these very
-            // callers to finish. Never synchronously acquire a second actor.
+            // Two callers could each hold the last snapshot one database serves at
+            // once and wait for the other's. Never wait for one while holding another.
             if !map.is_empty() {
                 return Err(StorageError::InvalidArgument(
                     "cannot nest reads on different database actors on a worker thread".to_owned(),
@@ -758,7 +771,14 @@ impl HardwoodKvStore {
 
         let ro_queue = Queue::new();
         let (tx, rx) = oneshot();
-        self.actor.cmd_queue.send(ActorCmd::BeginRead { kept, ro_queue: Arc::clone(&ro_queue), reply: tx })?;
+        // A read-only database has no writer to hold up, and its actor is what moves the snapshot its handle is pinned to.
+        if self.actor.read_only {
+            self.actor.cmd_queue.send(ActorCmd::BeginRead { kept, ro_queue: Arc::clone(&ro_queue), reply: tx })?;
+        } else if self.actor.closed.load(Ordering::Acquire) {
+            return Err(StorageError::Closed);
+        } else {
+            self.actor.readers.submit(ReaderCmd::Read { ro_queue: Arc::clone(&ro_queue), reply: tx })?;
+        }
         let txnid = rx.recv()??;
         let _ = try_with_actor_reads(|map| {
             if let Ok(mut map) = map.try_borrow_mut() {
@@ -817,13 +837,7 @@ impl HardwoodKvStore {
                     let ro = hardwood::ReadOnly::open(&self.actor.canonical_dir)?;
                     ThreadReaderHandle::ReadOnly(Box::new(ro))
                 } else {
-                    let mut hw_options = hardwood::Options::default();
-                    if let Some(cap) = self.actor.feed_cap_segments {
-                        hw_options = hw_options.feed_cap_segments(cap);
-                    }
-                    if self.actor.test_no_sync {
-                        hw_options = hw_options.test_no_sync();
-                    }
+                    let hw_options = store_options(self.actor.feed_cap_segments, self.actor.test_no_sync);
                     let db = hardwood::Db::open_with(&self.actor.canonical_dir, hw_options)?;
                     ThreadReaderHandle::ReadWrite(db)
                 };
@@ -860,8 +874,9 @@ impl HardwoodKvStore {
         F: for<'a> FnOnce(&HardwoodDirectReadTxn<'a>) -> Result<R, E>,
     {
         // Two-case reader policy (C2): ONLY the owner thread caches a direct `hardwood::Db`
-        // handle in TLS (0 actor hops); every other thread routes through the actor thread so
-        // foreign worker threads never leak `hardwood::Db` handles, mmaps, or `own-*` files.
+        // handle in TLS (0 actor hops); every other thread is served by this database's bounded
+        // reader threads, so threads that come and go never leak `hardwood::Db` handles, mmaps, or
+        // `own-*` files, and a read never holds the actor from a write.
         if thread_reader::try_current_thread_id() != Some(self.actor.owner_thread) {
             if self.actor.closed.load(Ordering::Acquire) {
                 return Err(E::from(StorageError::Closed));

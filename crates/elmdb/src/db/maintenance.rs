@@ -278,6 +278,9 @@ impl Database {
         })
     }
 
+    /// Compares every index with what the primary rows say it should hold.
+    ///
+    /// On a worker thread it reads through a handle of its own, so writes on the owner thread go on beside it.
     pub fn check(&self, index_name: Option<&str>) -> Result<CheckReport> {
         let eng = self.enter_op()?;
         self.forbid_inside_txn("check")?;
@@ -300,6 +303,12 @@ impl Database {
         Ok(report)
     }
 
+    /// Builds one index, or every index, again from the primary rows.
+    ///
+    /// A rebuild writes, on whatever thread it runs, and every other write to this database waits while it holds the
+    /// writer. A value, order or trigram index is built in chunks of at most 256 rows with the writer let go between
+    /// them. A text, vector or rank index is built in one transaction, which holds the writer until that index is done.
+    /// Reads do not wait.
     pub fn rebuild(&self, index_name: Option<&str>) -> Result<()> {
         let eng = self.enter_op()?;
         self.require_writable()?;

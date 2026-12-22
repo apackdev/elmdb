@@ -622,6 +622,21 @@ impl HardwoodStore {
         })
     }
 
+    /// Opens another handle of a database this process already has open, resolving sub-database handles through that
+    /// handle's catalog and adding to what it knows of the retained journal.
+    pub(crate) fn open_sharing_catalog(
+        dir: &Path,
+        options: hardwood::Options,
+        test_no_sync: bool,
+        registry: elmdb_storage::locks::sync::Arc<elmdb_storage::locks::sync::RwLock<SubDbRegistry>>,
+        known_trimmed_through: elmdb_storage::locks::sync::Arc<elmdb_storage::locks::sync::Mutex<Option<Seq>>>,
+    ) -> Result<Self, HardwoodError> {
+        let mut store = Self::open_with_mode_options_and_no_sync(dir, OpenMode::OpenExisting, options, test_no_sync)?;
+        store.registry = registry;
+        store.known_trimmed_through = known_trimmed_through;
+        Ok(store)
+    }
+
     fn require_rw(&self) -> Result<&Db, HardwoodError> {
         match &self.handle {
             HardwoodHandle::ReadWrite(db) => Ok(db),

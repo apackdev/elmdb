@@ -32,17 +32,18 @@ elmdb_storage::locks::sync::thread_local! {
     /// Owner-thread long-lived `hardwood::Db` readers keyed by `HardwoodActorHandle::lock_scope`.
     ///
     /// Two-case reader policy: ONLY the owner thread (`owner_thread == current_thread`) caches a
-    /// direct `hardwood::Db` here (0 actor hops); every other thread routes through the actor thread
-    /// so foreign worker threads never leak open `hardwood::Db` handles, mmaps, or `own-*` files.
+    /// direct `hardwood::Db` here (0 actor hops); every other thread is served by the bounded
+    /// `ReaderPool` (by the actor for a read-only database), so foreign worker threads never leak open
+    /// `hardwood::Db` handles, mmaps, or `own-*` files.
     static THREAD_READERS: std::cell::RefCell<HashMap<LockScopeId, ThreadReader>> =
         std::cell::RefCell::new(HashMap::new());
-    /// Active foreign-thread actor-backed read scopes on the current thread, keyed by
+    /// Active foreign-thread read scopes on the current thread, keyed by
     /// `HardwoodActorHandle::lock_scope`.
     ///
-    /// While an entry is present, the DB's actor thread is blocked inside `run_ro_loop` serving
-    /// `ro_queue`. Nested reads on the same thread reuse `ro_queue` (zero deadlock, shared
-    /// snapshot), and any synchronous `ActorCmd` fails fast instead of self-deadlocking on
-    /// `cmd_queue`.
+    /// While an entry is present, one of the DB's reader threads (the actor thread for a read-only
+    /// database) is blocked inside `run_ro_loop` serving `ro_queue`. Nested reads on the same thread
+    /// reuse `ro_queue` (zero deadlock, shared snapshot), and any synchronous `ActorCmd` fails fast:
+    /// the actor may be waiting in a replacement for this very read to end.
     static ACTIVE_ACTOR_READS: std::cell::RefCell<HashMap<LockScopeId, ActiveActorRead>> =
         std::cell::RefCell::new(HashMap::new());
     /// Active actor-backed write transactions on the current thread, keyed by

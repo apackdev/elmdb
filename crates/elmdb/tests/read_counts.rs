@@ -774,7 +774,7 @@ fn rank_select_and_second_thread_readers_are_zero_hop_o_log_n() {
     .expect("join worker");
     log_counts("worker_thread_get", worker_counts);
     assert_eq!(worker_counts.snapshots, 1);
-    assert!(worker_counts.actor_hops >= 1, "foreign thread must route through actor: {worker_counts:?}");
+    assert!(worker_counts.actor_hops >= 1, "foreign thread must route through a reader thread: {worker_counts:?}");
     assert_eq!(worker_counts.hw_gets, 1);
     assert!(worker_counts.pages_read <= 4);
 
@@ -802,7 +802,8 @@ fn rank_select_and_second_thread_readers_are_zero_hop_o_log_n() {
         .filter_map(|e| e.ok())
         .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("own-")))
         .count();
-    assert!(own_files <= 2, "foreign worker must not leak own-* session files (found {own_files})");
+    // The actor, the owner thread and the one reader thread that served the worker.
+    assert!(own_files <= 3, "foreign worker must not leak own-* session files (found {own_files})");
 
     store.close();
 }

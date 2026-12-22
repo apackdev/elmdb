@@ -79,7 +79,8 @@ fn no_cursors_prunes_whole_commits_after_the_write_interval() {
     assert_eq!(first.destroyed, ["old-00000"]);
     assert_eq!(first.next.sequence, filled);
     let last = insert(&db, 256);
-    // These requests queue behind maintenance on the actor, with no polling.
+    // A sync queues behind maintenance on the actor, so what follows reads after it with no polling.
+    db.sync().unwrap();
     assert!(!db.changed_since(&["Doc"], &start, 1).unwrap().complete);
     assert!(!db.changed_since(&["Doc"], &first.next, 1).unwrap().complete);
     let retained = db.changed_since(&["Doc"], &ChangedPosition::at(filled), 256).unwrap();
@@ -151,6 +152,8 @@ fn opening_inside_any_transaction_defers_maintenance_until_the_first_write() {
     let deferred = open_while_writing(&other);
     assert!(deferred.changed_since(&["Doc"], &start, 1).unwrap().complete);
     deferred.next_counter("first-write").unwrap();
+    // The maintenance runs behind that write on the actor, and the sync behind both.
+    deferred.sync().unwrap();
     assert!(!deferred.changed_since(&["Doc"], &start, 1).unwrap().complete);
     deferred.close().unwrap();
     other.close().unwrap();

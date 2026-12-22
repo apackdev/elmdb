@@ -25,6 +25,7 @@ use crate::row::{
 #[cfg(test)]
 use crate::row::{encode_row_with_reuse, extra_maps_identical_repr};
 
+mod adopt;
 mod integrity;
 mod open;
 mod ops;
@@ -39,6 +40,7 @@ mod vectors;
 #[path = "tests.rs"]
 mod projected_read_tests;
 
+use self::adopt::adopt_undeclared_values;
 pub use self::integrity::check_primary_integrity;
 pub use self::open::SYSTEM_DB_COUNT;
 use self::open::*;

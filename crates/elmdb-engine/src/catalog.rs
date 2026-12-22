@@ -523,12 +523,19 @@ impl TypeFieldLookup {
     }
 }
 
+fn yes() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TypeDef {
     pub id: TypeId,
     pub name: String,
     pub archived: bool,
     pub additional_fields: bool,
+    /// Whether `additional_fields` was ever on, so that stored entities may hold undeclared values.
+    #[serde(default = "yes")]
+    pub may_hold_extras: bool,
     pub short_code: Option<String>,
     pub change_order: bool,
     pub declared_by: Option<String>,
@@ -557,6 +564,7 @@ impl TypeDef {
             name,
             archived,
             additional_fields,
+            may_hold_extras: additional_fields,
             short_code,
             change_order,
             declared_by,
@@ -920,6 +928,7 @@ impl CompiledSchema {
             if let Some(existing) = types.iter_mut().find(|t| t.name == *name) {
                 existing.archived = false;
                 existing.additional_fields = raw_ty.additional_fields;
+                existing.may_hold_extras |= raw_ty.additional_fields;
                 existing.short_code = raw_ty.short_code.clone();
                 existing.change_order = raw_ty.change_order;
                 existing.declared_by = raw_ty.declared_by.clone();
@@ -934,6 +943,7 @@ impl CompiledSchema {
                     name: name.clone(),
                     archived: false,
                     additional_fields: raw_ty.additional_fields,
+                    may_hold_extras: raw_ty.additional_fields,
                     short_code: raw_ty.short_code.clone(),
                     change_order: raw_ty.change_order,
                     declared_by: raw_ty.declared_by.clone(),
@@ -1795,6 +1805,10 @@ impl CompiledSchema {
 
         let (mut compiled, diff) =
             Self::compile(&RawSchema { types: assembled_types, relations: assembled_relations }, None)?;
+        // A dump does not say whether a type accepted undeclared fields in the past.
+        for tdef in &mut compiled.types {
+            tdef.may_hold_extras = true;
+        }
 
         let type_name_to_id: BTreeMap<String, TypeId> = compiled.types.iter().map(|t| (t.name.clone(), t.id)).collect();
 

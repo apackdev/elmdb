@@ -765,39 +765,34 @@ fn batch_c_declared_over_extra_precedence_and_no_phantom_commit_seq() {
         .fields
         .insert("tag".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: false });
     engine.set_schema(&evolved).unwrap();
+    // `e-rename` has a value of its own in both, so neither may hide the other.
+    assert_eq!(engine.rename_field("Task", "title", "headline").unwrap_err().code, ErrorCode::ValidationFailed);
+    engine
+        .execute_batch(&[WireOp::Unset {
+            target: EntityTarget::ExternalId("e-rename".into()),
+            fields: vec!["headline".into()],
+        }])
+        .unwrap();
     engine.rename_field("Task", "title", "headline").unwrap();
 
-    // C1: Even before patching, `read_stored_row`, `read_raw_stored_row`, and `get_field` MUST enforce
-    // `Active Declared > Extra > Archived Declared`.
+    // C1: The new field `tag` adopted the values already stored under its name, on every read path.
     {
         let (ro, cur_schema) = engine.begin_read_pinned().unwrap();
         let dbs = engine.dbs();
         let k_ev = elmdb_engine::lookup_ext_id_in_txn(&ro, &dbs, "e-patch-only").unwrap().unwrap();
-        let k_rn = elmdb_engine::lookup_ext_id_in_txn(&ro, &dbs, "e-rename").unwrap().unwrap();
         for row in [
             read_stored_row(&ro, &cur_schema, &dbs, k_ev).unwrap().unwrap(),
             read_raw_stored_row(&ro, &cur_schema, &dbs, k_ev).unwrap().unwrap(),
         ] {
-            assert_eq!(row.fields.get("tag"), None, "unset declared field must not resurrect stale extra");
+            assert_eq!(row.fields.get("tag"), Some(&CanonicalValue::String("zombie_patch".into())));
             assert_eq!(row.fields.get("headline"), Some(&CanonicalValue::String("T1".into())));
             assert_eq!(row.fields.get("keep_extra"), Some(&CanonicalValue::String("legit_extra".into())));
         }
-        for row in [
-            read_stored_row(&ro, &cur_schema, &dbs, k_rn).unwrap().unwrap(),
-            read_raw_stored_row(&ro, &cur_schema, &dbs, k_rn).unwrap().unwrap(),
-        ] {
-            assert_eq!(
-                row.fields.get("headline"),
-                Some(&CanonicalValue::String("RealTitle".into())),
-                "renamed declared field must beat stale extra"
-            );
-        }
     }
-    assert_eq!(engine.get_field("e-patch-only", "tag").unwrap(), None);
+    assert_eq!(engine.get_field("e-patch-only", "tag").unwrap(), Some(CanonicalValue::String("zombie_patch".into())));
     assert_eq!(engine.get_field("e-rename", "headline").unwrap(), Some(CanonicalValue::String("RealTitle".into())));
 
-    // C1: Isolated `Patch` scrubbing on `e-patch-only` (NEVER unset) AND isolated `Unset` scrubbing on
-    // `e-unset-only` (NEVER patched) must BOTH physically remove stale `extra["tag"]`!
+    // C1: `Patch` on `e-patch-only` and `Unset` on `e-unset-only` leave no copy of the adopted value behind.
     engine
         .execute_batch(&[
             WireOp::Patch {
@@ -814,8 +809,8 @@ fn batch_c_declared_over_extra_precedence_and_no_phantom_commit_seq() {
     assert_eq!(engine.get_row("e-unset-only").unwrap().unwrap().fields.get("tag"), None);
 
     // Archive `tag` (removing it from active schema):
-    // - `e-unset-only` has neither declared `tag` nor `extra["tag"]` -> `None` (proves `Unset` scrubbed `extra`!)
-    // - `e-patch-only` retains archived declared `tag = "declared_v1"` (proves `Patch` scrubbed `zombie_patch`!)
+    // - `e-unset-only` has neither declared `tag` nor `extra["tag"]` -> `None` (the adopted value was moved, not copied)
+    // - `e-patch-only` retains archived declared `tag = "declared_v1"`
     // - Patching `e-patch-only` with live `extra["tag"] = "extra_v2"` MUST beat archived declared `"declared_v1"`
     //   across `get_field`, `read_stored_row`, and `read_raw_stored_row` (`Active Declared > Extra > Archived Declared`)!
     let mut post_archive = schema.clone();
@@ -826,12 +821,12 @@ fn batch_c_declared_over_extra_precedence_and_no_phantom_commit_seq() {
     assert_eq!(
         engine.get_row("e-unset-only").unwrap().unwrap().fields.get("tag"),
         None,
-        "Unset must scrub extra['tag'] independently of Patch"
+        "Unset must leave no copy of the adopted value"
     );
     assert_eq!(
         engine.get_row("e-patch-only").unwrap().unwrap().fields.get("tag"),
         Some(&CanonicalValue::String("declared_v1".into())),
-        "Patch must scrub zombie_patch so archived declared value is not clobbered"
+        "no copy of the adopted value may hide the archived declared one"
     );
     engine
         .execute_batch(&[WireOp::Patch {

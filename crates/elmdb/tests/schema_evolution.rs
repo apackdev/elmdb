@@ -318,3 +318,146 @@ fn a_stricter_delete_policy_still_refuses_dangling_references() {
     assert_eq!(error.code, ErrorCode::ValidationFailed);
     assert!(error.message.contains("hello"), "{error}");
 }
+
+/// `Item` accepts undeclared fields; `fields` and `indexes` are its declared ones.
+fn items(fields: Value, indexes: Value) -> Schema {
+    schema(json!({ "types": {
+        "Person": { "fields": {} },
+        "Item": { "additionalFields": true, "fields": fields, "indexes": indexes }
+    } }))
+}
+
+fn field(db: &Database, id: &str, name: &str) -> Option<CanonicalValue> {
+    db.get_row(id).unwrap().unwrap().fields.get(name).cloned()
+}
+
+fn items_where(db: &Database, name: &str, value: &str) -> Vec<String> {
+    ids(
+        db,
+        json!({
+            "source": { "kind": "type", "typeName": "Item" },
+            "steps": [{ "kind": "filter", "expr": { "op": "eq", "field": name, "value": value } }],
+            "terminal": { "kind": "ids" }
+        }),
+    )
+}
+
+#[test]
+fn declaring_a_field_adopts_the_values_already_stored_under_its_name() {
+    let dir = tempdir().unwrap();
+    let db = open(dir.path());
+    db.set_schema(&items(json!({}), json!({}))).unwrap();
+    let long = "x".repeat(20_000);
+    db.execute_batch(&[
+        create("Person", "ann", &[]),
+        create("Item", "one", &[("mood", text("happy")), ("owner", text("ann")), ("kept", text("extra"))]),
+        create("Item", "two", &[("mood", text(&long))]),
+        create("Item", "three", &[]),
+        WireOp::Trash { target: entity("two") },
+    ])
+    .unwrap();
+    let before = db.get_row("one").unwrap().unwrap();
+
+    let declared = items(
+        json!({
+            "mood": { "type": "string", "optional": true },
+            "owner": { "type": "ref", "to": ["Person"], "optional": true }
+        }),
+        json!({ "by_mood": { "kind": "value", "fields": ["mood"] } }),
+    );
+    db.set_schema(&declared).unwrap();
+
+    let after = db.get_row("one").unwrap().unwrap();
+    assert_eq!(after.fields, before.fields);
+    assert_eq!(after.updated_at_ms, before.updated_at_ms);
+    assert_eq!(field(&db, "two", "mood"), Some(text(&long)));
+    assert_eq!(field(&db, "three", "mood"), None);
+    assert_eq!(items_where(&db, "mood", "happy"), ["one"]);
+    assert_eq!(db.execute_batch(&[destroy("ann")]).unwrap_err().code, ErrorCode::Referenced);
+    assert_clean(&db);
+}
+
+#[test]
+fn a_required_field_can_be_declared_when_every_entity_already_stores_it() {
+    let dir = tempdir().unwrap();
+    let db = open(dir.path());
+    db.set_schema(&items(json!({}), json!({}))).unwrap();
+    db.execute_batch(&[create("Item", "one", &[("mood", text("happy"))])]).unwrap();
+    let required = items(json!({ "mood": { "type": "string" } }), json!({}));
+    db.declare_schema(&required).unwrap();
+    assert_eq!(field(&db, "one", "mood"), Some(text("happy")));
+
+    db.set_schema(&items(json!({}), json!({}))).unwrap();
+    db.execute_batch(&[create("Item", "two", &[])]).unwrap();
+    let error = db.set_schema(&required).unwrap_err();
+    assert!(error.message.contains("'two'"), "{error}");
+}
+
+#[test]
+fn declaring_a_field_is_refused_when_a_stored_value_does_not_fit() {
+    for (kind, stored) in [
+        (json!({ "type": "integer", "optional": true }), text("happy")),
+        (json!({ "type": "enum", "values": ["sad"], "optional": true }), text("happy")),
+        (json!({ "type": "ref", "to": ["Person"], "optional": true }), text("nobody")),
+        (json!({ "type": "string", "optional": true }), CanonicalValue::Null),
+    ] {
+        let dir = tempdir().unwrap();
+        let db = open(dir.path());
+        db.set_schema(&items(json!({}), json!({}))).unwrap();
+        db.execute_batch(&[create("Item", "one", &[("mood", stored.clone())])]).unwrap();
+        for result in [
+            db.set_schema(&items(json!({ "mood": kind }), json!({}))),
+            db.declare_schema(&items(json!({ "mood": kind }), json!({}))),
+        ] {
+            let error = result.unwrap_err();
+            assert_eq!(error.code, ErrorCode::ValidationFailed, "{error}");
+            assert!(error.message.contains("'Item.mood'") && error.message.contains("'one'"), "{error}");
+        }
+        assert_eq!(field(&db, "one", "mood"), Some(stored));
+    }
+}
+
+#[test]
+fn renaming_a_field_adopts_or_refuses_values_already_stored_under_the_new_name() {
+    let dir = tempdir().unwrap();
+    let db = open(dir.path());
+    let fields = json!({ "title": { "type": "string", "optional": true } });
+    db.set_schema(&items(fields, json!({ "by_title": { "kind": "value", "fields": ["title"] } }))).unwrap();
+    db.execute_batch(&[
+        create("Item", "one", &[("title", text("declared"))]),
+        create("Item", "two", &[("headline", text("undeclared"))]),
+        create("Item", "both", &[("title", text("declared")), ("headline", text("undeclared"))]),
+    ])
+    .unwrap();
+    let error = db.rename_field("Item", "title", "headline").unwrap_err();
+    assert!(error.message.contains("'Item.headline'") && error.message.contains("'both'"), "{error}");
+    assert_eq!(field(&db, "both", "title"), Some(text("declared")));
+
+    db.execute_batch(&[destroy("both")]).unwrap();
+    db.rename_field("Item", "title", "headline").unwrap();
+    assert_eq!(items_where(&db, "headline", "declared"), ["one"]);
+    assert_eq!(items_where(&db, "headline", "undeclared"), ["two"]);
+    assert_clean(&db);
+}
+
+#[test]
+fn an_undeclared_value_retires_the_embedding_retained_for_the_field_that_will_adopt_it() {
+    let dir = tempdir().unwrap();
+    let db = open(dir.path());
+    let with_index = items(
+        json!({ "body": { "type": "string", "optional": true } }),
+        json!({ "v": { "kind": "vector", "fields": ["body"], "dims": 2, "quantization": "sq8" } }),
+    );
+    db.set_schema(&with_index).unwrap();
+    db.execute_batch(&[create("Item", "one", &[]), create("Item", "two", &[])]).unwrap();
+    for id in ["one", "two"] {
+        db.set_embeddings("v", id, &[vec![1.0, 0.0]]).unwrap();
+    }
+    db.set_schema(&items(json!({}), json!({}))).unwrap();
+    db.execute_batch(&[patch("one", &[("body", text("new"))])]).unwrap();
+    assert_eq!(db.retained_vectors().unwrap()[0].embeddings, 1);
+
+    db.set_schema(&with_index).unwrap();
+    assert_eq!(field(&db, "one", "body"), Some(text("new")));
+    assert_clean(&db);
+}

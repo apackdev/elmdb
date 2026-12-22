@@ -171,8 +171,8 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
             key,
             TrashTransition::Create { row: &mut row, trashed: false },
         )?;
-        self.write_row_and_blobs(key, None, &row, &[])?;
-        self.update_ref_in_for_row(key, None, Some(&row))?;
+        write_row_and_blobs(&mut self.txn, &self.engine.dbs, key, None, &row, &[])?;
+        update_ref_in_for_row(&mut self.txn, &self.engine.dbs, key, None, Some(&row))?;
 
         self.record_pending_entity(key, tdef.id, None, Some(row), changed_fields, true);
         if push_slot {
@@ -223,13 +223,15 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                         format!("extra field '{fname}' cannot contain internal EntityRef/DanglingRef"),
                     ));
                 }
+                let extra_changed = !next.extra.get(fname).is_some_and(|cur| cur.identical_repr(raw_val));
                 // Scrub any archived declared field with the same name so a later Unset cannot resurrect it.
+                // The field adopts the extra when it is declared again, so a new extra changes it as well.
                 for f in tdef.fields() {
-                    if f.name == *fname && next.fields.remove(&f.id).is_some() {
+                    if f.name == *fname && (next.fields.remove(&f.id).is_some() || extra_changed) {
                         changed_fields.insert(f.id);
                     }
                 }
-                if !next.extra.get(fname).is_some_and(|cur| cur.identical_repr(raw_val)) {
+                if extra_changed {
                     changed_fields.insert(crate::row::EXTRA_BLOB_FIELD_ID);
                     next.extra.insert(fname.clone(), raw_val.clone());
                 }
@@ -244,8 +246,8 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
         next.header.updated_at_ms = self.now_ms;
         next.header.field_count = (next.fields.len() + preserved_blobs.len()) as u16;
 
-        self.write_row_and_blobs(key, Some((&old_raw, &old_row)), &next, &preserved_blobs)?;
-        self.update_ref_in_for_row(key, Some(&old_row), Some(&next))?;
+        write_row_and_blobs(&mut self.txn, &self.engine.dbs, key, Some((&old_raw, &old_row)), &next, &preserved_blobs)?;
+        update_ref_in_for_row(&mut self.txn, &self.engine.dbs, key, Some(&old_row), Some(&next))?;
         self.record_pending_entity(key, tdef.id, Some(old_row), Some(next), changed_fields, false);
         Ok(())
     }
@@ -364,8 +366,15 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                 next.header.updated_at_ms = self.now_ms;
                 next.header.field_count = (next.fields.len() + preserved_blobs.len()) as u16;
 
-                self.write_row_and_blobs(key, Some((&old_raw, &old_row)), &next, &preserved_blobs)?;
-                self.update_ref_in_for_row(key, Some(&old_row), Some(&next))?;
+                write_row_and_blobs(
+                    &mut self.txn,
+                    &self.engine.dbs,
+                    key,
+                    Some((&old_raw, &old_row)),
+                    &next,
+                    &preserved_blobs,
+                )?;
+                update_ref_in_for_row(&mut self.txn, &self.engine.dbs, key, Some(&old_row), Some(&next))?;
                 self.record_pending_entity(key, tdef.id, Some(old_row), Some(next), changed_fields, false);
                 Ok(())
             }
@@ -391,7 +400,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                     key,
                     TrashTransition::Trash { row: &mut next },
                 )?;
-                self.write_row_and_blobs(key, Some((&old_raw, &old_row)), &next, &[])?;
+                write_row_and_blobs(&mut self.txn, &self.engine.dbs, key, Some((&old_raw, &old_row)), &next, &[])?;
                 self.record_pending_entity(key, type_id, Some(old_row), Some(next), FieldMask::empty(), true);
                 Ok(())
             }
@@ -417,7 +426,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                     key,
                     TrashTransition::Restore { row: &mut next },
                 )?;
-                self.write_row_and_blobs(key, Some((&old_raw, &old_row)), &next, &[])?;
+                write_row_and_blobs(&mut self.txn, &self.engine.dbs, key, Some((&old_raw, &old_row)), &next, &[])?;
                 self.record_pending_entity(key, type_id, Some(old_row), Some(next), FieldMask::empty(), true);
                 Ok(())
             }
@@ -437,7 +446,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                 }
 
                 // 3. Remove referrer entries owned by this entity, blobs, ext_id, type_list, and row.
-                self.update_ref_in_for_row(key, Some(&old_row), None)?;
+                update_ref_in_for_row(&mut self.txn, &self.engine.dbs, key, Some(&old_row), None)?;
                 let old_blobs = blob_field_ids_of(&old_raw)?;
                 for fid in old_blobs {
                     self.txn.del(self.engine.dbs.blobs, &blob_key(key, fid))?;
@@ -705,35 +714,6 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
         )
     }
 
-    pub(super) fn write_row_and_blobs(
-        &mut self,
-        key: EntityKey,
-        old: Option<(&[u8], &PackedRow)>,
-        next: &PackedRow,
-        preserved_blobs: &[(FieldId, usize)],
-    ) -> Result<()> {
-        let prev_blobs: FxHashSet<FieldId> = match old {
-            Some((old_raw, _)) => blob_field_ids_of(old_raw)?.into_iter().collect(),
-            None => FxHashSet::default(),
-        };
-        let enc = encode_row_with_reuse_preserving_blobs(next, old, preserved_blobs)?;
-        let new_blob_set: FxHashSet<FieldId> = enc.blob_field_ids.iter().copied().collect();
-
-        // `encode_row_with_reuse_preserving_blobs` emits only newly spilled or changed blobs;
-        // unchanged already-spilled blobs remain untouched in `dbs.blobs`.
-        for (fid, blob_bytes) in enc.blobs {
-            self.txn.put(self.engine.dbs.blobs, &blob_key(key, fid), &blob_bytes)?;
-        }
-        // Delete any previously spilled blobs that are no longer spilled or were unset.
-        for old_fid in prev_blobs {
-            if !new_blob_set.contains(&old_fid) {
-                self.txn.del(self.engine.dbs.blobs, &blob_key(key, old_fid))?;
-            }
-        }
-        self.txn.put(self.engine.dbs.entities, &key.to_ne_bytes(), &enc.row_bytes)?;
-        Ok(())
-    }
-
     pub(super) fn validate_and_resolve_field(
         &self,
         fdef: &FieldDef,
@@ -823,5 +803,35 @@ pub(super) fn apply_entity_trash_state<W: KvMut>(
             txn.del(dbs.adj, &type_membership_key(type_id, key, was_trashed))?;
         }
     }
+    Ok(())
+}
+
+pub(super) fn write_row_and_blobs<W: KvMut>(
+    txn: &mut W,
+    dbs: &SystemDbs,
+    key: EntityKey,
+    old: Option<(&[u8], &PackedRow)>,
+    next: &PackedRow,
+    preserved_blobs: &[(FieldId, usize)],
+) -> Result<()> {
+    let prev_blobs: FxHashSet<FieldId> = match old {
+        Some((old_raw, _)) => blob_field_ids_of(old_raw)?.into_iter().collect(),
+        None => FxHashSet::default(),
+    };
+    let enc = encode_row_with_reuse_preserving_blobs(next, old, preserved_blobs)?;
+    let new_blob_set: FxHashSet<FieldId> = enc.blob_field_ids.iter().copied().collect();
+
+    // `encode_row_with_reuse_preserving_blobs` emits only newly spilled or changed blobs;
+    // unchanged already-spilled blobs remain untouched in `dbs.blobs`.
+    for (fid, blob_bytes) in enc.blobs {
+        txn.put(dbs.blobs, &blob_key(key, fid), &blob_bytes)?;
+    }
+    // Delete any previously spilled blobs that are no longer spilled or were unset.
+    for old_fid in prev_blobs {
+        if !new_blob_set.contains(&old_fid) {
+            txn.del(dbs.blobs, &blob_key(key, old_fid))?;
+        }
+    }
+    txn.put(dbs.entities, &key.to_ne_bytes(), &enc.row_bytes)?;
     Ok(())
 }

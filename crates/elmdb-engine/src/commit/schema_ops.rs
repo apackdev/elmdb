@@ -7,6 +7,8 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
     /// index that only changes its fields or quantization is rebuilt over them. The embeddings of an
     /// index that is dropped, or whose type is archived, stay in [`CompiledSchema::retained_vectors`]
     /// until a matching index returns, a source field changes, or the entity is destroyed.
+    ///
+    /// A field that takes over the name of undeclared values adopts them, or the change is refused.
     pub fn set_schema(&self, raw: &RawSchema) -> Result<(Arc<CompiledSchema>, SchemaDiff)> {
         self.apply_schema_evolution(false, |_| Ok(raw.clone()))
     }
@@ -47,6 +49,8 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                 compiled.retained_vectors.push(def);
             }
         }
+        // Every index on such a field is new in this change, so it is built from the adopted values.
+        adopt_undeclared_values(&mut *txn, &self.dbs, &cur_schema, &compiled, |_, _| Ok(()))?;
         validate_schema_tightening(&*txn, &self.dbs, &cur_schema, &compiled)?;
 
         // Drop any orphaned staging trees and retired index trees cleanly.
@@ -71,7 +75,10 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         Ok((arc, diff))
     }
 
-    /// O(1) metadata rename of a field (0 rows rewritten, 0 indexes rebuilt).
+    /// Renames a field in the catalog. Its values and indexes stay in place.
+    ///
+    /// On a type that accepts undeclared fields, entities may already store a value under `new_field`.
+    /// The renamed field adopts it, or the rename is refused when the entity has a value in both.
     pub fn rename_field(&self, type_name: &str, old_field: &str, new_field: &str) -> Result<Arc<CompiledSchema>> {
         self.apply_schema_rename(|schema| schema.rename_field(type_name, old_field, new_field))
     }
@@ -216,6 +223,11 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         let (mut txn, _) = self.begin_write_with_fresh_schema()?;
         let cur_schema = load_schema(&*txn, &self.dbs)?;
         let next = f(&cur_schema)?;
+        adopt_undeclared_values(&mut *txn, &self.dbs, &cur_schema, &next, |txn, delta| {
+            let delta = std::slice::from_ref(&delta);
+            self.projections.apply_deltas(txn, &next, &self.dbs, delta, &[])?;
+            retire_stale_retained_embeddings(txn, &self.dbs, &next, delta)
+        })?;
         let seq = self.next_commit_seq(&*txn)?;
         persist_schema(&mut *txn, &self.dbs, &next, seq)?;
         txn.commit()?;

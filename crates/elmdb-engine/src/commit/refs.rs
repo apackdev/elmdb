@@ -25,34 +25,35 @@ pub fn visit_referrers_with_cursor<'a>(
     Ok(())
 }
 
-impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
-    pub(super) fn update_ref_in_for_row(
-        &mut self,
-        referrer: EntityKey,
-        before: Option<&PackedRow>,
-        after: Option<&PackedRow>,
-    ) -> Result<()> {
-        let mut old_refs: FxHashSet<(EntityKey, FieldId)> = FxHashSet::default();
-        if let Some(row) = before {
-            for (&fid, val) in &row.fields {
-                collect_entity_refs(val, fid, &mut old_refs);
-            }
+pub(super) fn update_ref_in_for_row<W: KvMut>(
+    txn: &mut W,
+    dbs: &SystemDbs,
+    referrer: EntityKey,
+    before: Option<&PackedRow>,
+    after: Option<&PackedRow>,
+) -> Result<()> {
+    let mut old_refs: FxHashSet<(EntityKey, FieldId)> = FxHashSet::default();
+    if let Some(row) = before {
+        for (&fid, val) in &row.fields {
+            collect_entity_refs(val, fid, &mut old_refs);
         }
-        let mut new_refs: FxHashSet<(EntityKey, FieldId)> = FxHashSet::default();
-        if let Some(row) = after {
-            for (&fid, val) in &row.fields {
-                collect_entity_refs(val, fid, &mut new_refs);
-            }
-        }
-        for &(target, fid) in old_refs.difference(&new_refs) {
-            self.txn.del(self.engine.dbs.adj, &ref_in_key(target, referrer, fid))?;
-        }
-        for &(target, fid) in new_refs.difference(&old_refs) {
-            self.txn.put(self.engine.dbs.adj, &ref_in_key(target, referrer, fid), &[])?;
-        }
-        Ok(())
     }
+    let mut new_refs: FxHashSet<(EntityKey, FieldId)> = FxHashSet::default();
+    if let Some(row) = after {
+        for (&fid, val) in &row.fields {
+            collect_entity_refs(val, fid, &mut new_refs);
+        }
+    }
+    for &(target, fid) in old_refs.difference(&new_refs) {
+        txn.del(dbs.adj, &ref_in_key(target, referrer, fid))?;
+    }
+    for &(target, fid) in new_refs.difference(&old_refs) {
+        txn.put(dbs.adj, &ref_in_key(target, referrer, fid), &[])?;
+    }
+    Ok(())
+}
 
+impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
     pub(super) fn enforce_ref_in_on_destroy(&mut self, target: EntityKey, target_ext_id: &str) -> Result<()> {
         // Release the cursor before rewriting any of the referrer rows.
         let mut refs = Vec::new();
@@ -151,8 +152,15 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                 next.header.updated_seq = self.commit_seq();
                 next.header.updated_at_ms = self.now_ms;
                 next.header.field_count = next.fields.len() as u16;
-                self.write_row_and_blobs(referrer_key, Some((&old_raw, &old_row)), &next, &[])?;
-                self.update_ref_in_for_row(referrer_key, Some(&old_row), Some(&next))?;
+                write_row_and_blobs(
+                    &mut self.txn,
+                    &self.engine.dbs,
+                    referrer_key,
+                    Some((&old_raw, &old_row)),
+                    &next,
+                    &[],
+                )?;
+                update_ref_in_for_row(&mut self.txn, &self.engine.dbs, referrer_key, Some(&old_row), Some(&next))?;
                 self.record_pending_entity(referrer_key, type_id, Some(old_row), Some(next), changed_fields, false);
             }
         }

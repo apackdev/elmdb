@@ -5,7 +5,7 @@ use super::*;
 /// `entities <-> adj(TAG_TYPE_LIST, TAG_REF_IN)`, and `relations <-> adj(TAG_ADJ_OUT, TAG_ADJ_IN, TAG_ADJ_BY_KIND)`.
 ///
 /// It also reports stored data that the schema does not allow: values that no write of the field accepts,
-/// missing required fields, undeclared fields, references that dangle although `onDelete` forbids it, and
+/// missing required fields, undeclared fields of a type that never took any, references that dangle although `onDelete` forbids it, and
 /// edges against the endpoints, weight, cardinality or acyclicity of their relation. Those come last, so
 /// they never crowd out damage. Working memory is constant, except for the edges of acyclic relations.
 pub fn check_primary_integrity<R: KvRead>(

@@ -102,9 +102,10 @@ pub(super) fn report_entity_violations<R: KvRead>(
     for name in row.extra.keys() {
         if tdef.field_by_name(name).is_some() {
             report(format!("entity '{id}' field '{}.{name}' hides an undeclared value of the same name", tdef.name));
-        } else if !tdef.additional_fields {
+        } else if !tdef.may_hold_extras {
+            // Values stored before `additionalFields` was turned off stay readable and removable, so they are fine.
             report(format!(
-                "entity '{id}' has undeclared field '{name}', but type '{}' has no additionalFields",
+                "entity '{id}' has undeclared field '{name}', but type '{}' never had additionalFields",
                 tdef.name
             ));
         }

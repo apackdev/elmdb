@@ -4825,7 +4825,7 @@ fn check_reports_stored_data_that_the_schema_does_not_allow() {
         &|_, row| {
             row.extra.insert("mood".into(), CanonicalValue::Int(1));
         },
-        "has undeclared field 'mood', but type 'Node' has no additionalFields",
+        "has undeclared field 'mood', but type 'Node' never had additionalFields",
     );
     entity(
         &|_, row| {

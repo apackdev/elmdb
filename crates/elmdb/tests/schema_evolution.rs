@@ -569,3 +569,29 @@ fn installing_the_current_schema_again_writes_nothing() {
     db.set_schema(&other).unwrap();
     assert!(db.schema().unwrap().epoch > before.0, "another schema is still installed");
 }
+
+#[test]
+fn values_from_before_additional_fields_was_turned_off_stay_usable_and_clean() {
+    let dir = tempdir().unwrap();
+    let db = open(&dir.path().join("source"));
+    db.set_schema(&items(json!({}), json!({}))).unwrap();
+    db.execute_batch(&[create("Item", "one", &[("mood", text("happy")), ("color", text("blue"))])]).unwrap();
+    let closed = schema(json!({ "types": { "Person": { "fields": {} }, "Item": { "fields": {} } } }));
+    db.set_schema(&closed).unwrap();
+    assert_clean(&db);
+
+    let file = dir.path().join("dump.json");
+    dump::dump(&db, &file).unwrap();
+    dump::load(&file, dir.path().join("loaded")).unwrap();
+    for db in [db, open(&dir.path().join("loaded"))] {
+        assert_eq!(field(&db, "one", "mood"), Some(text("happy")));
+        assert_eq!(
+            db.execute_batch(&[patch("one", &[("mood", text("sad"))])]).unwrap_err().code,
+            ErrorCode::UnknownField
+        );
+        db.execute_batch(&[WireOp::Unset { target: entity("one"), fields: vec!["mood".into()] }]).unwrap();
+        assert_eq!(field(&db, "one", "mood"), None);
+        assert_eq!(field(&db, "one", "color"), Some(text("blue")));
+        assert_clean(&db);
+    }
+}

@@ -77,3 +77,15 @@ fn a_write_that_changes_nothing_records_nothing() {
     assert!(db.get_row("one").unwrap().unwrap().updated_at_ms > before.updated_at_ms);
     assert!(!db.watches_settled());
 }
+
+#[test]
+fn unset_removes_an_undeclared_value_after_the_type_stops_accepting_them() {
+    let (_dir, db) = open_notes();
+    db.execute_batch(&[create("Note", "one", &[("score", CanonicalValue::Int(1)), ("mood", text("calm"))])]).unwrap();
+    db.set_schema(&notes(false)).unwrap();
+    db.execute_batch(&[unset("one", "mood")]).unwrap();
+    assert!(!db.get_row("one").unwrap().unwrap().fields.contains_key("mood"));
+
+    // With nothing left to remove, the name is as unknown as on any other type.
+    assert_eq!(db.execute_batch(&[unset("one", "mood")]).unwrap_err().code, ErrorCode::UnknownField);
+}

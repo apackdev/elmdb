@@ -349,20 +349,21 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                             changed_fields.insert(fdef.id);
                         }
                     } else {
+                        // Whatever is stored can be removed, even if the type no longer accepts such a field.
+                        let had_extra = next.extra.remove(fname).is_some();
+                        if had_extra {
+                            changed_fields.insert(crate::row::EXTRA_BLOB_FIELD_ID);
+                        }
                         let mut matched_archived = false;
                         for f in tdef.fields() {
                             if f.name == *fname {
                                 matched_archived = true;
-                                if next.fields.remove(&f.id).is_some() {
+                                if next.fields.remove(&f.id).is_some() || had_extra {
                                     changed_fields.insert(f.id);
                                 }
                             }
                         }
-                        if matched_archived || tdef.additional_fields {
-                            if next.extra.remove(fname).is_some() {
-                                changed_fields.insert(crate::row::EXTRA_BLOB_FIELD_ID);
-                            }
-                        } else {
+                        if !had_extra && !matched_archived && !tdef.additional_fields {
                             return Err(ElmdbError::new(
                                 ErrorCode::UnknownField,
                                 format!("unknown field '{fname}' on type '{}'", tdef.name),

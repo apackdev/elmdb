@@ -500,23 +500,16 @@ impl HardwoodKvStore {
                 cb(Err(HardwoodError::Closed));
                 return;
             }
-            if slot.is_none() {
-                match crate::durability::DurabilityWorker::spawn(
+            let scope = self.actor.lock_scope;
+            let guarded: DurabilityCallback = Box::new(move |result| run_store_callback(scope, || cb(result)));
+            let spawn = || {
+                crate::durability::DurabilityWorker::spawn(
                     self.actor.canonical_dir.clone(),
                     self.actor.test_no_sync,
                     Arc::clone(&self.actor.durability_sync_count),
-                ) {
-                    Ok(worker) => *slot = Some(worker),
-                    Err(err) => {
-                        drop(slot);
-                        cb(Err(err));
-                        return;
-                    }
-                }
-            }
-            let scope = self.actor.lock_scope;
-            let guarded: DurabilityCallback = Box::new(move |result| run_store_callback(scope, || cb(result)));
-            slot.as_ref().expect("worker initialized").try_enqueue(seq, guarded).err()
+                )
+            };
+            crate::durability::DurabilityWorker::enqueue(&mut slot, spawn, seq, guarded).err()
         };
         if let Some((cb, err)) = rejected {
             cb(Err(err));

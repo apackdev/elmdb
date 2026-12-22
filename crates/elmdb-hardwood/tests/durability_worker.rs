@@ -260,3 +260,37 @@ fn panicking_callback_and_future_uncommitted_seq_do_not_wedge_worker_or_explode_
     }
     assert!(saw_closed);
 }
+
+// Windows moves no directory that holds an open file.
+#[cfg(unix)]
+#[test]
+fn a_wait_starts_the_worker_again_after_it_failed_to_open() {
+    let parent = tempfile::tempdir().expect("tempdir");
+    let (dir, away) = (parent.path().join("db"), parent.path().join("away"));
+    let kv = elmdb_hardwood::HardwoodKvStore::open(&dir, false).expect("open kv");
+    let direct = HardwoodStore::open(&dir).expect("open direct");
+    let seq = direct.write(|tx| tx.put(b"t", b"k", b"v").map_err(HardwoodError::from)).expect("write").1.seq;
+    let wait = |on_kv: bool| {
+        let (settle, settled) = std::sync::mpsc::channel();
+        let cb = Box::new(move |outcome| settle.send(outcome).expect("the test is listening"));
+        if on_kv {
+            kv.wait_durable_async(seq, cb)
+        } else {
+            direct.wait_durable_async(seq, cb)
+        }
+        settled.recv_timeout(std::time::Duration::from_secs(20)).expect("settled")
+    };
+
+    // The worker opens the database by its path. Nothing else here does.
+    std::fs::rename(&dir, &away).expect("move away");
+    for on_kv in [true, false] {
+        assert!(wait(on_kv).is_err(), "there is no database to open");
+        assert!(wait(on_kv).is_err(), "nor is there now");
+    }
+    std::fs::rename(&away, &dir).expect("move back");
+    for on_kv in [true, false] {
+        assert!(matches!(wait(on_kv), Ok(WaitDurableOutcome::Durable { .. })), "kv: {on_kv}");
+    }
+    direct.close();
+    kv.close();
+}

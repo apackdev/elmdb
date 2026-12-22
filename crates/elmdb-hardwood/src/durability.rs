@@ -221,6 +221,39 @@ impl DurabilityWorker {
         Ok(Self { shared, thread: Some(thread) })
     }
 
+    /// Enqueues a waiter with the worker in `slot`, starting one if there is none or the last one failed. A database
+    /// that could not be opened once, for want of a file descriptor say, may well open for the next wait.
+    ///
+    /// Answers as [`Self::try_enqueue`] does, and with what kept a worker from starting.
+    pub(crate) fn enqueue(
+        slot: &mut Option<Self>,
+        spawn: impl FnOnce() -> Result<Self, HardwoodError>,
+        seq: Seq,
+        on_settled: DurabilityCallback,
+    ) -> Result<(), (DurabilityCallback, HardwoodError)> {
+        if let Some(failed) = slot.take_if(|worker| worker.has_failed()) {
+            failed.detach();
+        }
+        if slot.is_none() {
+            match spawn() {
+                Ok(worker) => *slot = Some(worker),
+                Err(err) => return Err((on_settled, err)),
+            }
+        }
+        slot.as_ref().expect("a worker was just started").try_enqueue(seq, on_settled)
+    }
+
+    fn has_failed(&self) -> bool {
+        let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed && state.terminal_error.is_some()
+    }
+
+    /// Lets go of a worker that failed. It has closed its database and may still be telling its waiters, one of which
+    /// may be the caller, so nobody joins it.
+    fn detach(mut self) {
+        drop(self.thread.take());
+    }
+
     /// Enqueues a waiter in O(1) without blocking on I/O and without invoking `on_settled` while
     /// the caller holds any `RefCell` borrow.
     ///

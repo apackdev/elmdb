@@ -972,21 +972,14 @@ impl HardwoodStore {
         }
         let rejected = {
             let mut slot = self.durability_worker.lock().unwrap_or_else(|e| e.into_inner());
-            if slot.is_none() {
-                match DurabilityWorker::spawn(
+            let spawn = || {
+                DurabilityWorker::spawn(
                     self.dir.clone(),
                     self.test_no_sync,
                     elmdb_storage::locks::sync::Arc::clone(&self.durability_sync_count),
-                ) {
-                    Ok(worker) => *slot = Some(worker),
-                    Err(err) => {
-                        drop(slot);
-                        on_settled(Err(err));
-                        return;
-                    }
-                }
-            }
-            slot.as_ref().expect("worker initialized").try_enqueue(seq, on_settled).err()
+                )
+            };
+            DurabilityWorker::enqueue(&mut slot, spawn, seq, on_settled).err()
         };
         // Invoke synchronous rejection strictly AFTER `slot` lock is dropped.
         if let Some((cb, err)) = rejected {

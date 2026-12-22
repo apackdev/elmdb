@@ -10,6 +10,9 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
     /// until a matching index returns, a source field changes, or the entity is destroyed.
     ///
     /// A field that takes over the name of undeclared values adopts them, or the change is refused.
+    ///
+    /// [`CompiledSchema::compile`] says when a field may change its type. An archived type without
+    /// entities holds nothing, so its fields and its short code are free again.
     pub fn set_schema(&self, raw: &RawSchema) -> Result<(Arc<CompiledSchema>, SchemaDiff)> {
         self.apply_schema_evolution(false, |_| Ok(raw.clone()))
     }
@@ -18,6 +21,10 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
     /// preserving all omitted types, fields, indexes, and relations untouched while refusing
     /// incompatible re-declarations with `INVALID_SCHEMA`. Identical re-declarations are an
     /// idempotent zero-write no-op (no epoch bump, no commit, no fsync).
+    ///
+    /// Archived types and fields follow the rule of [`Self::set_schema`], and like declared ones they
+    /// are never made stricter here: values of an enum and targets of a ref are added to the old ones,
+    /// and an optional or nullable field stays so.
     pub fn declare_schema(&self, partial: &RawSchema) -> Result<(Arc<CompiledSchema>, SchemaDiff)> {
         self.apply_schema_evolution(true, |cur| crate::catalog::merge_additive_schema(cur, partial))
     }
@@ -36,12 +43,14 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         build_raw: impl Fn(&CompiledSchema) -> Result<RawSchema>,
     ) -> Result<(Arc<CompiledSchema>, SchemaDiff)> {
         let (mut txn, _) = self.begin_write_with_fresh_schema()?;
-        let cur_schema = load_schema(&*txn, &self.dbs)?;
+        let stored = load_schema(&*txn, &self.dbs)?;
+        let mut cur_schema = stored.clone();
+        release_empty_archived_types(&*txn, &self.dbs, &mut cur_schema)?;
         let raw = build_raw(&cur_schema)?;
-        if allow_noop && raw == cur_schema.to_raw_schema() {
+        if allow_noop && raw == stored.to_raw_schema() {
             drop(txn);
-            self.resolve_hook_filters(&cur_schema);
-            return Ok((Arc::new(cur_schema), SchemaDiff::default()));
+            self.resolve_hook_filters(&stored);
+            return Ok((Arc::new(stored), SchemaDiff::default()));
         }
         let (mut compiled, diff) = CompiledSchema::compile(&raw, Some(&cur_schema))?;
         let retained = std::mem::take(&mut compiled.retained_vectors);
@@ -644,6 +653,17 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         let receipt = txn.commit()?;
         Ok(Some((out, MaintReceipt { seq, schema_epoch, maint_seq, receipt })))
     }
+}
+
+/// Releases the definition of every archived type that has no entities, live or trashed. That is how
+/// `purge_archived` gives back the fields and the short code of a type.
+fn release_empty_archived_types<R: KvRead>(txn: &R, dbs: &SystemDbs, schema: &mut CompiledSchema) -> Result<()> {
+    for tdef in schema.types.iter_mut().filter(|tdef| tdef.archived) {
+        if scan_type_keys_in_range(txn, dbs, tdef.id, None, None, 1)?.is_empty() {
+            tdef.release_definition();
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn cardinality_tightened(prev: Cardinality, next: Cardinality) -> bool {

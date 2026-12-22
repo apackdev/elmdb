@@ -588,6 +588,17 @@ impl TypeDef {
         &mut self.fields
     }
 
+    /// Forgets what an archived type declared. The type keeps its ID and never hands out a field ID
+    /// twice, because relations and ref fields may still name the type.
+    pub(crate) fn release_definition(&mut self) {
+        self.fields_mut().clear();
+        self.short_code = None;
+        self.declared_by = None;
+        self.change_order = false;
+        self.additional_fields = false;
+        self.may_hold_extras = false;
+    }
+
     pub(crate) fn field_lookup(&self) -> &TypeFieldLookup {
         self.field_cache.0.get_or_init(|| std::sync::Arc::new(TypeFieldLookup::build(&self.fields)))
     }
@@ -889,6 +900,11 @@ impl CompiledSchema {
     /// Compiles `raw` against an optional previous schema, preserving monotonic IDs,
     /// archiving removed types/fields/relations, assigning named trees for new/changed indexes,
     /// and returning every diagnostic on invalid input.
+    ///
+    /// The type of a declared field never changes, also not while its whole type is archived. A field
+    /// that was dropped from its type gives up its name: when it returns with the same type it gets
+    /// its values back, and when it returns with another type it is a new field. The old values then
+    /// stay readable as `__archived_<field id>_<name>`.
     pub fn compile(raw: &RawSchema, prev: Option<&CompiledSchema>) -> Result<(CompiledSchema, SchemaDiff)> {
         let mut errors: Vec<String> = Vec::new();
         let mut next_type_id = prev.map_or(1, |p| p.next_type_id);
@@ -2092,6 +2108,13 @@ fn check_archived_field_compatibility(
 ) -> Result<RawField> {
     if let Some(pos) = td.fields().iter().rposition(|f| (td.archived || f.archived) && f.name == fname) {
         let arch_fd = &td.fields()[pos];
+        let arch_raw_kind = field_kind_to_raw_filtered(base, &arch_fd.kind, keep_target_type);
+        let merged_kind = match merge_raw_field_kind_additive(type_name, fname, &arch_raw_kind, &pfield.kind) {
+            Ok(kind) => kind,
+            // The name of a field that was dropped from its type is free, as it is in `compile`.
+            Err(_) if arch_fd.archived => return Ok(pfield.clone()),
+            Err(e) => return Err(e),
+        };
         if arch_fd.optional && !pfield.optional {
             return Err(ElmdbError::new(
                 ErrorCode::InvalidSchema,
@@ -2104,16 +2127,15 @@ fn check_archived_field_compatibility(
                 format!("cannot tighten archived nullable field '{type_name}.{fname}' to non-nullable in declare()"),
             ));
         }
-        let arch_raw_kind = field_kind_to_raw_filtered(base, &arch_fd.kind, keep_target_type);
-        let merged_kind = merge_raw_field_kind_additive(type_name, fname, &arch_raw_kind, &pfield.kind)?;
         return Ok(RawField { kind: merged_kind, optional: pfield.optional, nullable: pfield.nullable });
     }
     Ok(pfield.clone())
 }
 
 /// Monotonically merges `partial` into `base`'s active schema without archiving omitted types,
-/// fields, indexes, or relations. Incompatible re-declarations (including against previously
-/// archived types, fields, or relations) fail with `INVALID_SCHEMA`.
+/// fields, indexes, or relations. Incompatible re-declarations (including against archived types and
+/// relations) fail with `INVALID_SCHEMA`. A field that was dropped from its type may return with
+/// another type; see [`CompiledSchema::compile`].
 pub fn merge_additive_schema(base: &CompiledSchema, partial: &RawSchema) -> Result<RawSchema> {
     let is_active_after = |t: &TypeDef| !t.archived || partial.types.contains_key(&t.name);
     let mut merged = base.to_raw_schema_filtered(&is_active_after);

@@ -465,3 +465,68 @@ fn an_undeclared_value_retires_the_embedding_retained_for_the_field_that_will_ad
     assert_eq!(field(&db, "one", "body"), Some(text("new")));
     assert_clean(&db);
 }
+
+/// A `Task` with one optional field `size`, or without it, beside another type.
+fn tasks(size: Option<&str>, short_code: &str) -> Schema {
+    let fields = size.map_or(json!({}), |kind| json!({ "size": { "type": kind, "optional": true } }));
+    schema(json!({ "types": {
+        "Other": { "fields": {} },
+        "Task": { "shortCode": short_code, "fields": fields }
+    } }))
+}
+
+type Install = fn(&Database, &Schema) -> elmdb::Result<elmdb::SchemaChange>;
+const BOTH_CALLS: [Install; 2] = [Database::set_schema, Database::declare_schema];
+
+#[test]
+fn both_schema_calls_apply_the_same_rule_to_a_field_that_returns_with_another_type() {
+    for install in BOTH_CALLS {
+        let dir = tempdir().unwrap();
+        let db = open(dir.path());
+        db.set_schema(&tasks(Some("string"), "TSK")).unwrap();
+        db.execute_batch(&[create("Task", "one", &[("size", text("large"))])]).unwrap();
+
+        // Neither changes the type of a field that is declared, or that was archived with its whole type.
+        assert_eq!(install(&db, &tasks(Some("integer"), "TSK")).unwrap_err().code, ErrorCode::InvalidSchema);
+        db.set_schema(&schema(json!({ "types": { "Other": { "fields": {} } } }))).unwrap();
+        assert_eq!(install(&db, &tasks(Some("integer"), "TSK")).unwrap_err().code, ErrorCode::InvalidSchema);
+        install(&db, &tasks(Some("string"), "TSK")).unwrap();
+        assert_eq!(field(&db, "one", "size"), Some(text("large")));
+
+        // A field dropped from its type gives up the name and keeps its values under another one.
+        db.set_schema(&tasks(None, "TSK")).unwrap();
+        install(&db, &tasks(Some("integer"), "TSK")).unwrap();
+        assert_eq!(field(&db, "one", "size"), None);
+        assert_eq!(field(&db, "one", "__archived_1_size"), Some(text("large")));
+        db.execute_batch(&[patch("one", &[("size", CanonicalValue::Int(3))])]).unwrap();
+        assert_clean(&db);
+    }
+}
+
+#[test]
+fn purging_an_archived_type_releases_its_definition() {
+    for install in BOTH_CALLS {
+        let dir = tempdir().unwrap();
+        let db = open(dir.path());
+        db.set_schema(&tasks(Some("string"), "TSK")).unwrap();
+        db.execute_batch(&[create("Task", "one", &[("size", text("large"))])]).unwrap();
+        let without =
+            |other_code: &str| schema(json!({ "types": { "Other": { "shortCode": other_code, "fields": {} } } }));
+        db.set_schema(&without("OTH")).unwrap();
+        assert_eq!(install(&db, &without("TSK")).unwrap_err().code, ErrorCode::InvalidSchema);
+
+        assert_eq!(db.purge_archived("Task").unwrap(), 1);
+        db.set_schema(&without("TSK")).unwrap();
+        install(&db, &tasks_beside_other_code()).unwrap();
+        db.execute_batch(&[create("Task", "one", &[("size", CanonicalValue::Int(3))])]).unwrap();
+        assert_eq!(field(&db, "one", "size"), Some(CanonicalValue::Int(3)));
+        assert_clean(&db);
+    }
+}
+
+fn tasks_beside_other_code() -> Schema {
+    schema(json!({ "types": {
+        "Other": { "shortCode": "TSK", "fields": {} },
+        "Task": { "shortCode": "NEW", "fields": { "size": { "type": "integer", "optional": true } } }
+    } }))
+}

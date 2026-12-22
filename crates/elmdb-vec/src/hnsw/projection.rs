@@ -233,9 +233,7 @@ impl<S: KvStore> ExternalProjection<S> for VectorProjection {
         }
         for (entity, chunk, vec_gen) in stored {
             if read_row_header(txn, dbs, entity)?.is_some_and(|h| h.type_id == def.type_id && !h.is_trashed()) {
-                txn.put(db, &live_map_key(entity, chunk), &LiveMapping { node_id: None, vec_gen }.encode())?;
-                txn.put(db, &pending_key(entity, chunk), &PendingUpsert(vec_gen).encode())?;
-                meta.pending_count = meta.pending_count.saturating_add(1);
+                queue_stored_vector(txn, db, &mut meta, entity, chunk, vec_gen)?;
             }
         }
         txn.put(db, &[TAG_META], &meta.encode())?;

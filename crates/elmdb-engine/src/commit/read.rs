@@ -387,7 +387,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
     ) -> Result<R> {
         enum Step<R> {
             Done(R),
-            Reload { schema: CompiledSchema, disk_epoch: u64 },
+            Reload { schema: Arc<CompiledSchema>, disk_epoch: u64 },
         }
         let mut f = Some(f);
         loop {
@@ -418,7 +418,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                     let func = f.take().expect("with_read_pinned closure invoked once");
                     return Ok(Step::Done(func(ro, &Arc::new(historical))?));
                 }
-                let schema = load_schema(ro, &self.dbs)?;
+                let schema = Arc::new(load_schema(ro, &self.dbs)?);
                 Ok(Step::Reload { schema, disk_epoch })
             };
             let step = if kept { self.store.with_read_kept(run_step)? } else { self.store.with_read(run_step)? };
@@ -427,7 +427,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                 Step::Reload { schema, disk_epoch } => {
                     let mut state = self.schema_state.write();
                     if disk_epoch > state.schema.epoch {
-                        state.schema = Arc::new(schema);
+                        state.schema = schema;
                         state.verified_seq = Arc::new(AtomicU64::new(0));
                     }
                 }

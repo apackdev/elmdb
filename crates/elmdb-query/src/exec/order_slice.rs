@@ -774,6 +774,7 @@ pub(super) fn eval_order_slice<R: KvRead>(
             return Ok(stream.skip(ctx, skip)?.with_limit(limit));
         }
         BoundOrderPlan::ExternalIdOrder(scan) => {
+            ctx.starts_at("ExternalIds");
             if let Some(ids) = scan.types.specific_ids() {
                 if ids.is_empty() {
                     return Ok(StreamOp::empty());
@@ -787,6 +788,7 @@ pub(super) fn eval_order_slice<R: KvRead>(
             return Ok(StreamOp::ExternalId(scan));
         }
         BoundOrderPlan::TypeKeyOrder { type_id, include_trashed, after_key, reverse, offset } => {
+            ctx.starts_at("PrimaryScan");
             if offset > 0 {
                 ctx.check_cancel()?;
                 if let Some(total) = count_type_keys(ctx.txn, &ctx.dbs, type_id, false)? {
@@ -822,6 +824,7 @@ pub(super) fn eval_order_slice<R: KvRead>(
             }
         }
         BoundOrderPlan::TypesKeyOrder { mut type_ids, include_trashed, after_key, reverse } => {
+            ctx.starts_at("PrimaryScan");
             type_ids.sort_unstable();
             type_ids.dedup();
             let mut legs = Vec::with_capacity(type_ids.len());
@@ -840,6 +843,7 @@ pub(super) fn eval_order_slice<R: KvRead>(
             return Ok(stream.with_limit(limit));
         }
         BoundOrderPlan::OrderIndex { idx, db, collator, field, reverse, offset, keyset_after } => {
+            ctx.reads_index(idx);
             ctx.check_cancel()?;
             ctx.recorder.record_subdb_range(idx.id, order::RANGE_DATA.0, order::RANGE_DATA.1);
             let cursor = order::OrderIndexChunkCursor::new_with_after(
@@ -856,6 +860,7 @@ pub(super) fn eval_order_slice<R: KvRead>(
             return Ok(stream.with_limit(limit));
         }
         BoundOrderPlan::ValueIndex { idx, db, type_id, field, dir, offset, keyset_after } => {
+            ctx.reads_index(idx);
             let reverse = dir == OrderDir::Desc;
             let is_covering = index_is_covering(idx);
             let hint = ctx
@@ -989,6 +994,7 @@ pub(super) fn eval_order_slice<R: KvRead>(
             offset,
             keyset_after,
         } => {
+            ctx.reads_index_id(m.index_id);
             let Some((base_start, base_end)) = m.byte_range.clone() else {
                 ctx.recorder.record_subdb_range(m.index_id, value::RANGE_MAIN.0, value::RANGE_MAIN.1);
                 ctx.explain.pushed_filters.push(format!("CompoundOrderEmpty({})", m.index_name));
@@ -1064,6 +1070,7 @@ pub(super) fn eval_order_slice<R: KvRead>(
             return Ok(stream.with_limit(limit));
         }
         BoundOrderPlan::FilteredValueOrder { idx, db, filter, expr, reverse, first_pull, probe_limit, bounds } => {
+            ctx.reads_index(idx);
             let Some((start_inc, end_exc)) = bounds else {
                 ctx.recorder.record_subdb_range(idx.id, value::RANGE_MAIN.0, value::RANGE_MAIN.1);
                 ctx.explain.pushed_filters.push(format!("FilteredValueOrder({})", idx.name));
@@ -1078,6 +1085,8 @@ pub(super) fn eval_order_slice<R: KvRead>(
                 return Ok(stream);
             }
             ctx.explain.order_pushdown = None;
+            ctx.explain.access_path.clear();
+            ctx.reads_index(filter.idx);
             // The fallback may now touch a very broad filter. Keep IDs for
             // the K winners only, including any already found in the prefix.
             defer_ids = std::mem::take(&mut ctx.collect_ext_ids);

@@ -47,6 +47,7 @@ fn poll_cancel_every_64(seen: &mut usize, cancel: Option<&AtomicBool>) -> Result
 /// callers (e.g. `ExecCtx::recorder`) stream reads directly with zero intermediate `Vec` buffers.
 pub(crate) trait GraphReadSink {
     fn on_adj_read(&mut self, node: EntityKey, dir: EdgeDir);
+    fn on_links_read(&mut self, _links: usize) {}
     fn on_entity_read(&mut self, entity: EntityKey);
 }
 
@@ -476,6 +477,7 @@ impl CsrGraph {
                 }
                 Ok(())
             })?;
+            sink.on_links_read(examined);
             if let Some(ref mut ws) = weights {
                 edges.sort_by_key(|&(v, _)| v);
                 for (idx, weight) in edges {
@@ -1509,6 +1511,7 @@ fn fill_neighbors_set_tracked<'a, R: KvRead, C: KvCursor<'a>, S: GraphReadSink>(
             Ok(())
         })?;
     }
+    sink.on_links_read(seen);
     Ok(())
 }
 
@@ -1610,6 +1613,7 @@ pub(crate) fn jaccard_similar_with_sink<R: KvRead, S: GraphReadSink>(
         let mut seen = 0usize;
         let mut find_mid = |peer: EntityKey| -> Result<()> {
             poll_cancel_every_64(&mut seen, opts.cancel)?;
+            sink.on_links_read(1);
             if opts.include_trashed || read_entity_meta_direct(txn, dbs, peer, sink)?.is_some_and(|(live, _)| live) {
                 unique_mid = Some(peer);
             }
@@ -1627,6 +1631,7 @@ pub(crate) fn jaccard_similar_with_sink<R: KvRead, S: GraphReadSink>(
         let mut best: BinaryHeap<EntityKey> = BinaryHeap::new();
         let mut visit_other = |other: EntityKey| -> Result<()> {
             poll_cancel_every_64(&mut seen, opts.cancel)?;
+            sink.on_links_read(1);
             if other == seed {
                 return Ok(());
             }

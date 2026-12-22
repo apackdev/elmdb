@@ -3012,7 +3012,8 @@ fn pr273_review_oversized_text_rank_zero_unique_num_sum_and_inf() {
         qe.execute(&engine, &count_plan, ExecBudgets { cancel: Some(&cancel), ..Default::default() }).unwrap_err();
     assert_eq!(cancel_err.code, ErrorCode::Cancelled);
 
-    // P2-8: `OrderSlice` with `after` cursor or `Filter` over `include_trashed: true` must not claim index pushdown.
+    // P2-8: a page after a cursor seeks in the index of its order field and says so. A `Filter` over
+    // `include_trashed: true` reads no index and claims none.
     let after_plan = LogicalPlan::new(LogicalNode::Terminal {
         input: Box::new(LogicalNode::OrderSlice {
             input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: ids.note_type, include_trashed: false })),
@@ -3023,7 +3024,8 @@ fn pr273_review_oversized_text_rank_zero_unique_num_sum_and_inf() {
         terminal: TerminalSpec::Ids,
     });
     let after_out = qe.execute(&engine, &after_plan, ExecBudgets::default()).unwrap();
-    assert!(after_out.explain.chosen_indexes.is_empty(), "OrderSlice with cursor must not claim index order");
+    assert_eq!(after_out.explain.chosen_indexes.len(), 1);
+    assert_eq!(after_out.explain.order_pushdown.as_ref(), after_out.explain.chosen_indexes.first());
 
     let trashed_filter = LogicalPlan::new(LogicalNode::Terminal {
         input: Box::new(LogicalNode::Filter {

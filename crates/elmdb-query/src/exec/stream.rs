@@ -430,6 +430,10 @@ impl StreamOp {
                         Ok(())
                     })?;
 
+                    if !ctx.cache_raw_rows {
+                        // Rows kept for a later step count when it uses them.
+                        ctx.explain.rows_scanned += present_in_window.len() as u64;
+                    }
                     for &ek in window {
                         *pos += 1;
                         // Record existence dependency even when absent so creating/destroying `ek` invalidates watches!
@@ -471,6 +475,7 @@ impl StreamOp {
                         let visible = if *include_trashed {
                             true
                         } else {
+                            ctx.explain.rows_scanned += 1;
                             let (hdr, _) = decode_row_header_ref(&v)?;
                             !hdr.is_trashed()
                         };
@@ -716,6 +721,7 @@ pub(super) fn eval_source<R: KvRead>(
     if limit_hint == Some(0) {
         return Ok(StreamOp::empty());
     }
+    ctx.starts_at(if matches!(src, SourceSpec::LiteralKeys(_)) { "Ids" } else { "PrimaryScan" });
     match src {
         SourceSpec::Type { type_id, include_trashed } => {
             ctx.recorder.record_type_scan(*type_id);

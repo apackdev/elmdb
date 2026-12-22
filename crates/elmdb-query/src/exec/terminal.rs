@@ -591,6 +591,7 @@ pub(super) fn eval_terminal<R: KvRead>(
                 let total = acc
                     .try_total()
                     .ok_or_else(|| ElmdbError::new(ErrorCode::ResourceLimit, "sum overflowed finite f64"))?;
+                ctx.reads_index(idx);
                 ctx.explain.pushed_filters.push("CoveringSum".to_string());
                 ctx.explain.rows_returned = 1;
                 return Ok(QueryResult::Sum(total));
@@ -728,6 +729,7 @@ pub(super) fn eval_terminal<R: KvRead>(
                 } else {
                     None
                 };
+                ctx.reads_index(idx);
                 ctx.explain.pushed_filters.push("CoveringMinMax".to_string());
                 ctx.explain.rows_returned = 1;
                 return Ok(QueryResult::MinMax { min: min_v, max: max_v });
@@ -863,6 +865,7 @@ pub(super) fn eval_terminal<R: KvRead>(
                 ctx.heap_used -= scratch;
                 let mut counts = RefGroups::default().merge_counts(ctx, counts)?;
                 counts.sort_unstable_by(|a, b| compare_values_total(&a.0, &b.0));
+                ctx.reads_index(idx);
                 ctx.explain.pushed_filters.push("CoveringGroupBy".to_string());
                 ctx.explain.rows_returned = counts.len() as u64;
                 return Ok(QueryResult::GroupCounts(counts));
@@ -937,6 +940,7 @@ pub(super) fn eval_terminal<R: KvRead>(
                     if matches!(dir, EdgeDir::Out | EdgeDir::Both) {
                         elmdb_engine::visit_adj_out_with_cursor(&mut adj_cur, ek, rel_kinds, |dst, _, _| {
                             ctx.check_cancel()?;
+                            ctx.explain.links_scanned += 1;
                             if is_entity_visible(ctx, dst, include_trashed)? {
                                 deg += 1;
                             }
@@ -946,6 +950,7 @@ pub(super) fn eval_terminal<R: KvRead>(
                     if matches!(dir, EdgeDir::In | EdgeDir::Both) {
                         elmdb_engine::visit_adj_in_with_cursor(&mut adj_cur, ek, rel_kinds, |src, _, _| {
                             ctx.check_cancel()?;
+                            ctx.explain.links_scanned += 1;
                             if is_entity_visible(ctx, src, include_trashed)? {
                                 deg += 1;
                             }
@@ -1036,6 +1041,7 @@ fn try_eval_indexed_count<R: KvRead>(
         && m.covers_all_conjuncts_exact(conjuncts.len())
         && let Some(db) = ctx.open_index_ro(m.index_id)?
     {
+        ctx.reads_index_id(m.index_id);
         let count = match m.byte_range {
             None => {
                 ctx.recorder.record_subdb_range(m.index_id, value::RANGE_MAIN.0, value::RANGE_MAIN.1);
@@ -1179,6 +1185,7 @@ fn try_eval_indexed_count<R: KvRead>(
     let Some(db) = ctx.open_index_ro(index_id)? else {
         return Ok(None);
     };
+    ctx.reads_index_id(index_id);
     ctx.recorder.record_subdb_range(index_id, &watch_lo, &watch_hi);
     let mut sum = 0u64;
     for (lo, hi) in &intervals {

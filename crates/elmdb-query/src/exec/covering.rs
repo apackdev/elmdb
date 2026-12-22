@@ -374,6 +374,7 @@ pub(super) fn try_covering_rows<R: KvRead>(
         return Ok(None);
     };
 
+    ctx.reads_index_id(index_id);
     let Some((base_start_inc, base_end_exc)) = byte_range else {
         ctx.recorder.record_subdb_range(index_id, value::RANGE_MAIN.0, value::RANGE_MAIN.1);
         if order_field.is_some() {

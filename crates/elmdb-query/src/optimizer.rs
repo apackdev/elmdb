@@ -121,11 +121,14 @@ pub(crate) fn is_index_ready_cached<R: KvRead>(
 use crate::cache::{CachedStrategy, OrderPlan, PlanCache, PlanShapeKey, TOP_K_HEAP_THRESHOLD};
 use crate::ir::{Cursor, FilterExpr, LogicalNode, LogicalPlan, OrderDir, OrderSpec, SourceSpec, TerminalSpec};
 
-/// Structured `EXPLAIN` output showing chosen physical access paths, pushed predicates,
-/// plan-cache hit status, and execution counters.
+/// Structured `EXPLAIN` output. It describes what the query did, not what the planner expected.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExplainPlan {
+    /// Where the first rows came from: `PrimaryScan`, `TypeCount`, `ExternalIds`, `Ids` (the caller's
+    /// list), `Links` (the links of one entity), `GraphCache`, an index such as `ValueIndex(name)`,
+    /// or `Empty` when nothing had to be read.
     pub access_path: String,
+    /// The indexes that supplied rows, values or scores, in the order of first use.
     pub chosen_indexes: Vec<String>,
     pub pushed_filters: Vec<String>,
     pub residual_filters: usize,
@@ -133,7 +136,11 @@ pub struct ExplainPlan {
     pub order_pushdown: Option<String>,
     pub plan_cache_hit: bool,
     pub batches_pulled: u64,
+    /// Entity rows looked at, for their header or their fields. A row that two steps look at
+    /// counts twice. Entries of indexes do not count.
     pub rows_scanned: u64,
+    /// Links read from the adjacency lists of entities.
+    pub links_scanned: u64,
     pub rows_returned: u64,
 }
 
@@ -984,7 +991,6 @@ fn compute_strategy<R: KvRead>(
     let mut chosen_index: Option<IndexId> = None;
     let mut order_plan: Option<OrderPlan> = None;
     let mut use_trigram_index: Option<IndexId> = None;
-    let mut access_label = "PrimaryScan".to_owned();
 
     // Find source type first.
     let mut cur = root;
@@ -1017,7 +1023,6 @@ fn compute_strategy<R: KvRead>(
                     order_plan = Some(op);
                     if let Some(m) = comp_match {
                         chosen_index = Some(m.index_id);
-                        access_label = format!("ValueIndex({})", m.index_name);
                     }
                 }
                 walk = input.as_ref();
@@ -1036,7 +1041,6 @@ fn compute_strategy<R: KvRead>(
                             find_best_compound_value_index_with_meta(txn, dbs, meta, schema, tid, &conjuncts, None)?
                     {
                         chosen_index = Some(m.index_id);
-                        access_label = format!("ValueIndex({})", m.index_name);
                     }
                     for c in &conjuncts {
                         match c {
@@ -1050,7 +1054,6 @@ fn compute_strategy<R: KvRead>(
                                         find_ready_value_index_with_meta(txn, dbs, meta, schema, tid, *f)?
                                 {
                                     chosen_index = Some(idx.id);
-                                    access_label = format!("ValueIndex({})", idx.name);
                                 }
                             }
                             FilterExpr::Contains(f, _) | FilterExpr::Regex(f, _) => {
@@ -1059,9 +1062,6 @@ fn compute_strategy<R: KvRead>(
                                         find_ready_trigram_index_with_meta(txn, dbs, meta, schema, tid, *f)?
                                 {
                                     use_trigram_index = Some(idx.id);
-                                    if chosen_index.is_none() {
-                                        access_label = format!("TrigramIndex({})", idx.name);
-                                    }
                                 }
                             }
                             FilterExpr::Ne(..)
@@ -1089,7 +1089,13 @@ fn compute_strategy<R: KvRead>(
         None => false,
     };
     Ok((
-        CachedStrategy { access_label, chosen_index, use_count_pushdown: false, order_plan, use_trigram_index },
+        CachedStrategy {
+            access_label: "PrimaryScan".into(),
+            chosen_index,
+            use_count_pushdown: false,
+            order_plan,
+            use_trigram_index,
+        },
         any_not_ready,
     ))
 }

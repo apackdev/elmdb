@@ -5,12 +5,14 @@ pub(super) struct RecorderGraphSink<'a, 'r> {
     rel_kinds: &'r [RelKindId],
     empty_mask: FieldMask,
     recording: bool,
+    rows: u64,
+    links: u64,
 }
 
 impl<'a, 'r> RecorderGraphSink<'a, 'r> {
     fn new(recorder: &'a mut dyn QueryReadRecorder, rel_kinds: &'r [RelKindId]) -> Self {
         let recording = !recorder.is_noop();
-        Self { recorder, rel_kinds, empty_mask: FieldMask::empty(), recording }
+        Self { recorder, rel_kinds, empty_mask: FieldMask::empty(), recording, rows: 0, links: 0 }
     }
 }
 
@@ -23,7 +25,13 @@ impl GraphReadSink for RecorderGraphSink<'_, '_> {
     }
 
     #[inline]
+    fn on_links_read(&mut self, links: usize) {
+        self.links += links as u64;
+    }
+
+    #[inline]
     fn on_entity_read(&mut self, entity: EntityKey) {
+        self.rows += 1;
         if self.recording {
             self.recorder.record_point_entity(entity, &self.empty_mask);
         }
@@ -37,10 +45,10 @@ pub(super) fn build_tracked_csr<R: KvRead>(
     weighted: bool,
     opts: &GraphBuildOpts<'_>,
 ) -> Result<Arc<CsrGraph>> {
-    let g = {
-        let mut sink = RecorderGraphSink::new(ctx.recorder, rel_kinds);
-        CsrGraph::build_tracked_with_sink(ctx.txn, &ctx.dbs, nodes, rel_kinds, weighted, opts, &mut sink)?
-    };
+    let mut sink = RecorderGraphSink::new(ctx.recorder, rel_kinds);
+    let g = CsrGraph::build_tracked_with_sink(ctx.txn, &ctx.dbs, nodes, rel_kinds, weighted, opts, &mut sink)?;
+    ctx.explain.rows_scanned += sink.rows;
+    ctx.explain.links_scanned += sink.links;
     ctx.charge_heap(g.heap_bytes())?;
     Ok(Arc::new(g))
 }
@@ -78,6 +86,7 @@ pub(super) fn get_or_build_csr<R: KvRead>(
                     ctx.recorder.record_edge_adj(u, rel_kinds, EdgeDir::Out);
                 }
             }
+            ctx.starts_at("GraphCache");
             ctx.explain.pushed_filters.push("CsrCacheHit".to_string());
             ctx.charge_heap(cached.heap_bytes())?;
             return Ok(cached);
@@ -119,6 +128,7 @@ pub(super) fn get_or_build_csr<R: KvRead>(
                     ctx.recorder.record_edge_adj(u, rel_kinds, EdgeDir::Out);
                 }
             }
+            ctx.starts_at("GraphCache");
             ctx.explain.pushed_filters.push("CsrCacheHit".to_string());
             ctx.charge_heap(cached.heap_bytes())?;
             return Ok(cached);
@@ -285,6 +295,7 @@ pub(super) fn eval_graph_analyze<R: KvRead>(
                 ctx.charge_heap(cand.len().saturating_mul(16))?;
                 SimilarityCandidates::Set(materialized.insert(cand))
             };
+            ctx.starts_at("Links");
             // Snapshot remaining heap AFTER any candidate collection so similarity respects the post-collection budget.
             let sim_opts = GraphBuildOpts {
                 max_heap_bytes: ctx.remaining_heap(),
@@ -298,7 +309,7 @@ pub(super) fn eval_graph_analyze<R: KvRead>(
                     jaccard_cardinality_hint(ctx.schema, rel_kinds, *dir)
                 };
                 let mut sink = RecorderGraphSink::new(ctx.recorder, rel_kinds);
-                if is_adamic {
+                let hits = if is_adamic {
                     adamic_adar_similar_with_sink(
                         ctx.txn, &ctx.dbs, filter, rel_kinds, *dir, *seed, *top_k, &sim_opts, &mut sink,
                     )?
@@ -306,7 +317,10 @@ pub(super) fn eval_graph_analyze<R: KvRead>(
                     jaccard_similar_with_sink(
                         ctx.txn, &ctx.dbs, filter, rel_kinds, *dir, *seed, *top_k, hint, &sim_opts, &mut sink,
                     )?
-                }
+                };
+                ctx.explain.rows_scanned += sink.rows;
+                ctx.explain.links_scanned += sink.links;
+                hits
             };
             ctx.charge_heap(hits.len().saturating_mul(std::mem::size_of::<HitOutput>()))?;
             ctx.explain.rows_returned = hits.len() as u64;

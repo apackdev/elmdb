@@ -429,24 +429,13 @@ impl QueryEngine {
             let plan_cache = scope.map(|_| &self.plan_cache);
             let (strategy, cache_hit) =
                 optimize_plan_with_meta(scope, txn, &dbs, meta_ref, schema, &self.collators, plan, plan_cache)?;
-            let mut explain = ExplainPlan {
-                access_path: strategy.access_label.clone(),
+            // The operators fill in the access path, the indexes and the
+            // order pushdown, so a fallback never leaves a stale name.
+            let explain = ExplainPlan {
                 count_pushdown: strategy.use_count_pushdown,
                 plan_cache_hit: cache_hit,
                 ..Default::default()
             };
-            if let Some(id) = strategy.chosen_index
-                && let Some(def) = schema.index_by_id(id)
-            {
-                explain.chosen_indexes.push(def.name.clone());
-            }
-            if let Some(id) = strategy.use_trigram_index
-                && let Some(def) = schema.index_by_id(id)
-            {
-                explain.chosen_indexes.push(def.name.clone());
-            }
-            // Note: `explain.order_pushdown` is populated from the bound runtime `BoundOrderPlan`
-            // (or `try_covering_rows`) so aux-spillover / stamp fallbacks never leave a stale index name.
             (Some(strategy), explain)
         };
 
@@ -503,6 +492,8 @@ impl QueryEngine {
         {
             let h = hash_canonical_value(val);
             ctx.recorder.record_indexed_eq(idx_id, h);
+            ctx.starts_at(&strategy.access_label);
+            ctx.reads_index(def);
             let cnt = value::count_eq(ctx.txn, db, &[val])?;
             ctx.explain.rows_returned = 1;
             return Ok(QueryOutput {
@@ -525,6 +516,7 @@ impl QueryEngine {
                 LogicalNode::Source(SourceSpec::Type { type_id, include_trashed }) => {
                     if let Some(cnt) = count_type_keys(ctx.txn, &ctx.dbs, *type_id, *include_trashed)? {
                         ctx.recorder.record_type_scan(*type_id);
+                        ctx.starts_at("TypeCount");
                         ctx.explain.count_pushdown = true;
                         ctx.explain.rows_returned = 1;
                         return Ok(QueryOutput {
@@ -557,6 +549,7 @@ impl QueryEngine {
                             for &tid in &uniq_types {
                                 ctx.recorder.record_type_scan(tid);
                             }
+                            ctx.starts_at("TypeCount");
                             ctx.explain.count_pushdown = true;
                             ctx.explain.rows_returned = 1;
                             return Ok(QueryOutput {
@@ -582,6 +575,7 @@ impl QueryEngine {
 
         let result = eval_root(&mut ctx, &plan.root)?;
         let next_cursor = compute_next_cursor(&mut ctx, &plan.root)?;
+        ctx.starts_at("Empty");
         Ok(QueryOutput {
             remaining_heap_bytes: ctx.remaining_heap(),
             result,

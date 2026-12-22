@@ -3254,10 +3254,13 @@ fn read_header_meta_caches_live_rows_and_skips_caching_trashed_rows() {
     assert!(is_trashed_binned);
     assert!(!ctx.raw_row_cache.contains_key(&trashed_key), "trashed row must not be cached in raw_row_cache");
 
+    // Both header reads count.
+    assert_eq!(ctx.explain.rows_scanned, 2);
+
     // `with_field_view` hitting `raw_row_cache` must increment `explain.rows_scanned += 1`
     // (kills `+= -> -=` and `+= -> *=` at `with_field_view`).
     let title_fid = sc.type_by_name("Doc").unwrap().field_by_name("title").unwrap().id;
-    for expected_scans in 1..=2u64 {
+    for expected_scans in 3..=4u64 {
         let seen = ctx
             .with_field_view(live_key, title_fid, |v| Ok(matches!(v, Some(ValueView::Ref(ScalarRef::String("alive"))))))
             .unwrap();

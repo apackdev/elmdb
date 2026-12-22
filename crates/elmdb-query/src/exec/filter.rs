@@ -251,6 +251,7 @@ pub(super) fn eval_filter<R: KvRead>(
             if (is_exact_key_order || limit_hint == Some(1))
                 && (m.covers_all_conjuncts(conjuncts.len()) || m.bound_cols() >= 2)
             {
+                ctx.reads_index_id(m.index_id);
                 let Some((start_inc, end_exc)) = m.byte_range.clone() else {
                     ctx.recorder.record_subdb_range(m.index_id, value::RANGE_MAIN.0, value::RANGE_MAIN.1);
                     ctx.explain.pushed_filters.push(format!("CompoundEmpty({})", m.index_name));
@@ -309,6 +310,7 @@ pub(super) fn eval_filter<R: KvRead>(
             && m.bound_cols() >= 2
             && let Some(db) = ctx.open_index_ro(m.index_id)?
         {
+            ctx.reads_index_id(m.index_id);
             let keys = match m.byte_range.clone() {
                 None => {
                     ctx.recorder.record_subdb_range(m.index_id, value::RANGE_MAIN.0, value::RANGE_MAIN.1);
@@ -463,6 +465,7 @@ fn try_pushdown_eq_value<R: KvRead>(
     let Some(db) = ctx.open_index_ro(idx.id)? else {
         return Ok(None);
     };
+    ctx.reads_index(idx);
     let is_single = matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1);
     let is_covering = index_is_covering(idx);
     let enc = value::encode_compound_values(&[val]);
@@ -561,6 +564,7 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
             let Some(db) = ctx.open_index_ro(idx.id)? else {
                 return Ok(None);
             };
+            ctx.reads_index(idx);
             let is_single = matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1);
             let is_covering = index_is_covering(idx);
             let mut keys = Vec::new();
@@ -646,6 +650,7 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
             let Some(db) = ctx.open_index_ro(idx.id)? else {
                 return Ok(None);
             };
+            ctx.reads_index(idx);
             let l_arr;
             let h_arr;
             let lo = match low {
@@ -712,6 +717,7 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
             let Some(db) = ctx.open_index_ro(idx.id)? else {
                 return Ok(None);
             };
+            ctx.reads_index(idx);
             let is_covering = index_is_covering(idx);
             let (keys, needs_residual) =
                 match value::compute_compound_bounds(&[], value::TrailingBound::StartsWith(prefix)) {
@@ -759,6 +765,7 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
             let Some(db) = ctx.open_index_ro(idx.id)? else {
                 return Ok(None);
             };
+            ctx.reads_index(idx);
             ctx.recorder.record_subdb_range(idx.id, trigram::RANGE_ALL.0, trigram::RANGE_ALL.1);
             let mut tmp_charge = 0usize;
             let keys = {
@@ -778,6 +785,7 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
             let Some(db) = ctx.open_index_ro(idx.id)? else {
                 return Ok(None);
             };
+            ctx.reads_index(idx);
             ctx.recorder.record_subdb_range(idx.id, trigram::RANGE_ALL.0, trigram::RANGE_ALL.1);
             let mut tmp_charge = 0usize;
             let keys = {
@@ -787,6 +795,7 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
             Ok(Some((keys, true, format!("TrigramRegex({})", idx.name))))
         }
         FilterExpr::HasLink { rel_kinds, dir, target: Some(target_key) } => {
+            ctx.starts_at("Links");
             // Drive-from-smaller-side for `HasLink { target: X }`: verify target is live & record dependency!
             if !is_entity_visible(ctx, *target_key, false)? {
                 return Ok(Some((Vec::new(), false, "HasLinkDriveFromTarget".into())));
@@ -821,6 +830,7 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
                     })?;
                 }
             }
+            ctx.explain.links_scanned += peers.len() as u64;
             let mut linked = Vec::new();
             for peer in peers {
                 ctx.check_cancel()?;
@@ -843,6 +853,7 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
             let Some(db) = ctx.open_index_ro(idx.id)? else {
                 return Ok(None);
             };
+            ctx.reads_index(idx);
             let (lo, hi) = PRESENT_RANGE;
             let keys = read_index_range(ctx, idx.id, db, lo.to_vec(), hi.to_vec(), index_is_covering(idx))?;
             // The caller charges for the list that it keeps.
@@ -1131,6 +1142,7 @@ fn eval_prepared<'a, R: KvRead>(
             let mut cur = ctx.txn.cursor(ctx.dbs.adj)?;
             let mut matches_peer = |peer, _, _| {
                 ctx.check_cancel()?;
+                ctx.explain.links_scanned += 1;
                 if let Some(target) = target {
                     // Visibility and the point dependency were established above.
                     return Ok(*target == peer);

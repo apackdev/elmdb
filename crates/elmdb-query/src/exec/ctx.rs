@@ -62,6 +62,35 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
         self.txn.is_read_only() && !self.txn.tracks_reads()
     }
 
+    /// Names the step that finds the first rows. Steps run from the source outwards, so the first
+    /// one to say so is the start of the query.
+    pub(super) fn starts_at(&mut self, path: &str) {
+        if self.explain.access_path.is_empty() {
+            self.explain.access_path = path.to_owned();
+        }
+    }
+
+    pub(super) fn reads_index_id(&mut self, id: IndexId) {
+        if let Some(def) = self.schema.index_by_id(id) {
+            self.reads_index(def);
+        }
+    }
+
+    pub(super) fn reads_index(&mut self, def: &IndexDef) {
+        let kind = match &def.kind {
+            IndexKind::Value { .. } => "ValueIndex",
+            IndexKind::Order { .. } => "OrderIndex",
+            IndexKind::Text { .. } => "TextIndex",
+            IndexKind::Trigram { .. } => "TrigramIndex",
+            IndexKind::Vector { .. } => "VectorIndex",
+            IndexKind::Rank { .. } => "RankIndex",
+        };
+        self.starts_at(&format!("{kind}({})", def.name));
+        if !self.explain.chosen_indexes.contains(&def.name) {
+            self.explain.chosen_indexes.push(def.name.clone());
+        }
+    }
+
     #[inline]
     pub(super) fn check_cancel(&self) -> Result<()> {
         if let Some(flag) = self.budgets.cancel
@@ -218,6 +247,7 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
             let (hdr, _) = decode_row_header_ref(raw)?;
             return Ok(Some((hdr.type_id, hdr.is_trashed())));
         }
+        self.explain.rows_scanned += 1;
         if !self.cache_raw_rows {
             return self.txn.get_with(self.dbs.entities, &key.to_ne_bytes(), |raw| {
                 let (hdr, _) = decode_row_header_ref(raw)?;

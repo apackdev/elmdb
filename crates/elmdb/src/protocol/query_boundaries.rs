@@ -548,10 +548,10 @@ fn mixed_filters_find_archived_fields_even_when_the_live_slot_is_absent() {
         let hops = json!({"kind":"hops","dir":"out","minHops":0,"maxHops":1});
         assert_eq!(run_ids(&db, scoped.clone(), json!([hops, filter])).unwrap().0, ["old"]);
     }
-    // After revival two live slots are ambiguous. A scoped query remains valid.
+    // After revival the name is live in two slots, and both sources still find it.
     schema.types.insert("Old".into(), old);
     db.set_schema(&schema).unwrap();
-    assert_eq!(run_ids(&db, ids, json!([filter])).unwrap_err().code, ErrorCode::InvalidArgument);
+    assert_eq!(run_ids(&db, ids, json!([filter])).unwrap().0, ["old"]);
     assert_eq!(run_ids(&db, scoped, json!([filter])).unwrap().0, ["old"]);
 }
 

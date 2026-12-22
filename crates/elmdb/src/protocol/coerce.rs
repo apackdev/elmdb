@@ -127,6 +127,35 @@ impl TypeScope<'_> {
     }
 }
 
+/// Whether two declarations of a shared field store values that compare the same way. An enum
+/// member is a string and a reference is an ID, whichever members or targets each type allows.
+fn kinds_agree(a: &FieldKind, b: &FieldKind) -> bool {
+    match (a, b) {
+        (FieldKind::Enum(_), FieldKind::Enum(_)) | (FieldKind::Ref { .. }, FieldKind::Ref { .. }) => true,
+        (FieldKind::List(a), FieldKind::List(b)) => kinds_agree(a, b),
+        _ => a == b,
+    }
+}
+
+fn kind_name(kind: &FieldKind) -> String {
+    match kind {
+        FieldKind::String => "string".into(),
+        FieldKind::Number => "number".into(),
+        FieldKind::Integer => "integer".into(),
+        FieldKind::Int64 => "int64".into(),
+        FieldKind::Boolean => "boolean".into(),
+        FieldKind::Bytes => "bytes".into(),
+        FieldKind::Timestamp => "timestamp".into(),
+        FieldKind::Enum(members) => format!("enum ({})", members.join(", ")),
+        FieldKind::Ref { .. } => "ref".into(),
+        FieldKind::List(of) => format!("list of {}", kind_name(of)),
+        FieldKind::Object => "object".into(),
+        FieldKind::Any => "any".into(),
+    }
+}
+
+/// Resolves a field name for every type in scope. Each type numbers its fields on its own, so a
+/// shared name gets a query binding that finds the right slot per row unless all slots are equal.
 pub(super) fn resolve_field_def<'a>(
     schema: &'a CompiledSchema,
     scope: TypeScope<'_>,
@@ -141,22 +170,25 @@ pub(super) fn resolve_field_def<'a>(
         })?;
         return Ok((fdef.id, &fdef.kind));
     }
-    let mut found: Option<(FieldId, &'a FieldKind)> = None;
+    let mut found: Option<(&'a elmdb_engine::TypeDef, FieldId, &'a FieldKind)> = None;
     for include_archived in [false, true] {
         for tdef in schema.types.iter().filter(|t| scope.includes(t.id) && t.archived == include_archived) {
             if let Some(fdef) = tdef.field_by_name(field) {
                 match found {
-                    None => found = Some((fdef.id, &fdef.kind)),
-                    Some((prev_id, prev_kind)) => {
-                        if prev_id != fdef.id || prev_kind != &fdef.kind {
-                            return Err(ElmdbError::new(
-                                ErrorCode::InvalidArgument,
-                                format!(
-                                    "field '{field}' is ambiguous across types (different field IDs or kinds); scope the query to a single type"
-                                ),
-                            ));
-                        }
+                    None => found = Some((tdef, fdef.id, &fdef.kind)),
+                    Some((first, _, kind)) if !kinds_agree(kind, &fdef.kind) => {
+                        return Err(ElmdbError::new(
+                            ErrorCode::InvalidArgument,
+                            format!(
+                                "field '{field}' is {} on type '{}' but {} on type '{}'; scope the query to types that agree",
+                                kind_name(kind),
+                                first.name,
+                                kind_name(&fdef.kind),
+                                tdef.name
+                            ),
+                        ));
                     }
+                    Some(_) => {}
                 }
             }
         }
@@ -164,7 +196,7 @@ pub(super) fn resolve_field_def<'a>(
             break;
         }
     }
-    let (slot, kind) =
+    let (_, slot, kind) =
         found.ok_or_else(|| ElmdbError::new(ErrorCode::UnknownField, format!("unknown field '{field}'")))?;
     if schema
         .types

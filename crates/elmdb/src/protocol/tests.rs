@@ -1101,8 +1101,9 @@ fn protocol_coerce_comprehensive_boundaries() {
     assert_eq!((fid_unscoped, kind_unscoped), (fid_same_a, &FieldKind::String));
     // Unscoped: `b_diff_kind` has same FieldId across A & B but different FieldKind -> InvalidArgument.
     assert_eq!(resolve_field_def(&schema, TypeScope::All, "b_diff_kind").unwrap_err().code, ErrorCode::InvalidArgument);
-    // Unscoped: `z_diff_id` has different FieldId across A & B (same FieldKind) -> InvalidArgument.
-    assert_eq!(resolve_field_def(&schema, TypeScope::All, "z_diff_id").unwrap_err().code, ErrorCode::InvalidArgument);
+    // Unscoped: `z_diff_id` has a different FieldId on A and B but one kind -> a binding resolved per row.
+    let (shared, kind) = resolve_field_def(&schema, TypeScope::All, "z_diff_id").unwrap();
+    assert_eq!((Some(shared), kind), (schema.query_field("z_diff_id"), &FieldKind::String));
     // Unscoped: field only on archived type `Old` still resolves via second pass (`include_archived == true`).
     assert_eq!(resolve_field_def(&schema, TypeScope::All, "only_archived").unwrap().1, &FieldKind::Integer);
     assert_eq!(resolve_field_def(&schema, TypeScope::All, "no_such_field").unwrap_err().code, ErrorCode::UnknownField);

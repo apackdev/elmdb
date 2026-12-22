@@ -31,7 +31,10 @@ use crate::feed::{
     ChangedEntities, ChangedPosition, FeedDeltaEntry, changed_since_snap, changed_since_tx, write_feed_entries_tx,
 };
 use crate::journal::ChangeWindow;
-use crate::kv::{HardwoodAccess, HardwoodCursor, HardwoodSnapTxn, HardwoodWriteTxn, SubDbRegistry, WriteSubDbOverlay};
+use crate::kv::{
+    HardwoodAccess, HardwoodCursor, HardwoodSnapTxn, HardwoodWriteTxn, SubDbRegistry, WriteSubDbOverlay, encode_key,
+    encode_put_key,
+};
 use crate::layout::{seq_to_js_safe, seq_to_u64};
 use crate::replace::{BackupReceipt, ReplaceReceipt};
 use crate::store::{HardwoodOpenReport, HardwoodStore, OpenMode, check_tx_seq_in_js_safe_range, tx_commit_seq};
@@ -1128,6 +1131,8 @@ impl KvStore for HardwoodKvStore {
             phase: info.phase,
             savepoint_depth: 0,
             finished: false,
+            registry: Arc::clone(&self.actor.registry),
+            deferred: std::cell::RefCell::default(),
             _not_send: std::marker::PhantomData,
         })
     }
@@ -1148,6 +1153,8 @@ impl KvStore for HardwoodKvStore {
             phase: info.phase,
             savepoint_depth: 0,
             finished: false,
+            registry: Arc::clone(&self.actor.registry),
+            deferred: std::cell::RefCell::default(),
             _not_send: std::marker::PhantomData,
         })
     }

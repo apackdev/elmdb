@@ -183,6 +183,25 @@ pub(super) fn bulk_load_sorted_tx(
     Ok(())
 }
 
+/// One write a transaction made without waiting for it.
+pub(super) struct DeferredWrite {
+    pub(super) tree: Arc<Vec<u8>>,
+    /// As the tree stores it.
+    pub(super) key: Vec<u8>,
+    /// `None` removes the key.
+    pub(super) val: Option<Vec<u8>>,
+}
+
+pub(super) fn apply_deferred(tx: &mut Tx<'_>, writes: &[DeferredWrite]) -> Result<(), HardwoodError> {
+    for DeferredWrite { tree, key, val } in writes {
+        match val {
+            Some(val) => tx.put(tree, key, val)?,
+            None => tx.delete(tree, key)?,
+        };
+    }
+    Ok(())
+}
+
 pub(super) enum WriteCmd {
     StartedNonEmpty {
         reply: ReplyTx<Result<bool, HardwoodError>>,
@@ -255,11 +274,10 @@ pub(super) enum WriteCmd {
         db: SubDbHandle,
         reply: ReplyTx<Result<bool, StorageError>>,
     },
-    Put {
-        db: SubDbHandle,
-        key: Vec<u8>,
-        val: Vec<u8>,
-        reply: ReplyTx<Result<(), StorageError>>,
+    /// Puts and removals in the order they were made. A failure is kept and answers every later command.
+    Apply {
+        writes: Vec<DeferredWrite>,
+        reply: Option<ReplyTx<Result<(), StorageError>>>,
     },
     PutNoOverwrite {
         db: SubDbHandle,
@@ -347,6 +365,68 @@ pub(super) enum WriteCmd {
         seq: Seq,
         reply: ReplyTx<Result<(bool, u64, u64), HardwoodError>>,
     },
+}
+
+impl WriteCmd {
+    /// Whether the command only takes back what was written, which a write that failed does not stand in the way of.
+    pub(super) fn undoes(&self) -> bool {
+        matches!(self, Self::AbortSavepoint { .. } | Self::AbortRoot)
+    }
+
+    /// Answers the command with the failure of an earlier write.
+    pub(super) fn refuse(self, why: &UnitPoison) {
+        match self {
+            Self::Apply { reply, .. } => {
+                if let Some(reply) = reply {
+                    reply.refuse(why);
+                }
+            }
+            Self::CheckPoison { reply } => reply.send(Some(why.to_storage_error())),
+            Self::ReplaceSubDbSorted { stream, reply, .. } => {
+                let _stream_guard = StreamCloseGuard(&stream);
+                reply.refuse(why);
+            }
+            Self::AbortRoot => {}
+            Self::StartedNonEmpty { reply } => reply.refuse(why),
+            Self::Get { reply, .. } => reply.refuse(why),
+            Self::GetMany { reply, .. } => reply.refuse(why),
+            Self::HwGet { reply, .. } => reply.refuse(why),
+            Self::HwScan { reply, .. } => reply.refuse(why),
+            Self::ResolveSubDb { reply, .. } => reply.refuse(why),
+            Self::Entries { reply, .. } => reply.refuse(why),
+            Self::CountIn { reply, .. } => reply.refuse(why),
+            Self::Rank { reply, .. } => reply.refuse(why),
+            Self::Select { reply, .. } => reply.refuse(why),
+            Self::ScanRangeBounded { reply, .. } => reply.refuse(why),
+            Self::OpenSubDbExisting { reply, .. } => reply.refuse(why),
+            Self::OpenSubDb { reply, .. } => reply.refuse(why),
+            Self::IsIntegerKey { reply, .. } => reply.refuse(why),
+            Self::PutNoOverwrite { reply, .. } => reply.refuse(why),
+            Self::Del { reply, .. } => reply.refuse(why),
+            Self::Truncate { reply, .. } => reply.refuse(why),
+            Self::DropSubDb { reply, .. } => reply.refuse(why),
+            Self::DeleteRange { reply, .. } => reply.refuse(why),
+            Self::BeginSavepoint { reply } => reply.refuse(why),
+            Self::CommitSavepoint { reply } => reply.refuse(why),
+            Self::AbortSavepoint { reply } => reply.refuse(why),
+            Self::CommitRoot { reply } => reply.refuse(why),
+            Self::ChangedSince { reply, .. } => reply.refuse(why),
+            Self::ReadCursor { reply, .. } => reply.refuse(why),
+            Self::AdvanceCursor { reply, .. } => reply.refuse(why),
+            Self::ResetCursor { reply, .. } => reply.refuse(why),
+            Self::WriteFeedEntries { reply, .. } => reply.refuse(why),
+            Self::PruneFeedToActiveCursors { reply } => reply.refuse(why),
+            Self::MarkMaintains { reply } => reply.refuse(why),
+            Self::EnsureWriteUpgraded { reply } => reply.refuse(why),
+            Self::Holds { reply, .. } => reply.refuse(why),
+        }
+    }
+}
+
+impl<T, E: From<HardwoodError>> ReplyTx<Result<T, E>> {
+    fn refuse(self, why: &UnitPoison) {
+        self.send(Err(E::from(why.to_hardwood_error())));
+    }
 }
 
 pub(super) struct WriteStartInfo {

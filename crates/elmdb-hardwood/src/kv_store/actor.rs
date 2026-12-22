@@ -112,9 +112,16 @@ pub(super) fn run_write_loop(
     trimmed_through: Option<Seq>,
     depth: u32,
     issued: &mut u64,
+    failed: &mut Option<UnitPoison>,
     queue: &Queue<WriteCmd>,
 ) -> Result<WriteLoopExit, WriteLoopErr> {
     while let Some(cmd) = queue.recv() {
+        if let Some(why) = failed.as_ref()
+            && !cmd.undoes()
+        {
+            cmd.refuse(why);
+            continue;
+        }
         match cmd {
             WriteCmd::Get { db, key, reply } => {
                 let ov = std::mem::take(overlay);
@@ -208,12 +215,14 @@ pub(super) fn run_write_loop(
             WriteCmd::IsIntegerKey { db, reply } => {
                 reply.send(overlay.resolve_arc_with_registry(registry, db).map(|(_, f)| f.integer_key));
             }
-            WriteCmd::Put { db, key, val, reply } => {
-                let ov = std::mem::take(overlay);
-                let mut txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, ov, commit_seq);
-                let res = txn.put(db, &key, &val);
-                *overlay = txn.into_overlay();
-                reply.send(res);
+            WriteCmd::Apply { writes, reply } => {
+                let res = apply_deferred(tx, &writes);
+                if let Err(err) = &res {
+                    *failed = Some(UnitPoison::from_hardwood_error(err));
+                }
+                if let Some(reply) = reply {
+                    reply.send(res.map_err(StorageError::from));
+                }
             }
             WriteCmd::PutNoOverwrite { db, key, val, reply } => {
                 let ov = std::mem::take(overlay);
@@ -264,6 +273,7 @@ pub(super) fn run_write_loop(
                         trimmed_through,
                         next_depth,
                         issued,
+                        failed,
                         queue,
                     )
                 }) {
@@ -301,6 +311,8 @@ pub(super) fn run_write_loop(
                     reply.send(Err(StorageError::SavepointMismatch { expected: 1, actual: 0 }));
                     continue;
                 }
+                // No savepoint opens or closes over a failed write, so the failure is of this one.
+                *failed = None;
                 return Err(WriteLoopErr::AbortSavepoint(reply));
             }
             WriteCmd::CommitRoot { reply } => {
@@ -526,6 +538,7 @@ pub(super) fn run_actor_thread(
                         trimmed,
                         0,
                         &mut issued_cursor_rev,
+                        &mut None,
                         &unit_queue,
                     )? {
                         WriteLoopExit::CommitRoot(cr) => {

@@ -319,11 +319,19 @@ pub trait KvRead {
 /// overlays without exposing commit/abort controls.
 pub trait KvMut: KvRead {
     fn open_subdb(&mut self, name: &str, flags: DbFlags) -> Result<SubDbHandle, StorageError>;
+    /// Puts `val` under `key`. A store may hold this back and send several writes together. It refuses a key it could
+    /// never take at once. Any other failure may come from a later call instead: the next read, savepoint or commit
+    /// reports it, and so does every call after that until the savepoint it happened in is aborted.
     fn put(&mut self, db: SubDbHandle, key: &[u8], val: &[u8]) -> Result<(), StorageError>;
     /// Inserts `(key, val)` only if `key` does not already exist. Returns `true` if inserted.
     fn put_no_overwrite(&mut self, db: SubDbHandle, key: &[u8], val: &[u8]) -> Result<bool, StorageError>;
     /// Deletes `key`. Returns `true` if the key existed.
     fn del(&mut self, db: SubDbHandle, key: &[u8]) -> Result<bool, StorageError>;
+    /// Deletes `key` where it does not matter whether it existed. A store whose writes run on another thread need not
+    /// wait for the answer, as it need not for [`Self::put`].
+    fn remove(&mut self, db: SubDbHandle, key: &[u8]) -> Result<(), StorageError> {
+        self.del(db, key).map(drop)
+    }
     /// Empties all entries from `db`.
     fn truncate(&mut self, db: SubDbHandle) -> Result<(), StorageError>;
     /// Drops a named sub-DB/tree if it exists, returning `true` if removed.

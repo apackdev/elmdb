@@ -629,6 +629,26 @@ fn any_number_of_closure_watches_read_the_journal_once_for_each_commit() {
 }
 
 #[test]
+fn writes_that_need_no_answer_cross_to_the_storage_thread_in_batches() {
+    use elmdb_storage::{DbFlags, KvMut, KvRead, KvStore, KvWrite};
+    let _serial = COUNT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let store = elmdb_hardwood::HardwoodKvStore::open(dir.path(), false).unwrap();
+    let mut tx = store.begin_write().unwrap();
+    let items = tx.open_subdb("items", DbFlags::DEFAULT).unwrap();
+    let ((), counts) = measure(|| {
+        for n in 0..2000u32 {
+            tx.put(items, &n.to_be_bytes(), b"v").unwrap();
+            tx.remove(items, &n.wrapping_sub(7).to_be_bytes()).unwrap();
+        }
+        assert_eq!(tx.entries(items).unwrap(), 7);
+    });
+    assert!(counts.actor_hops <= 10, "4000 writes and a read: {counts:?}");
+    tx.commit().unwrap();
+    store.close();
+}
+
+#[test]
 fn trash_and_restore_invalidate_both_live_and_with_trashed_count_watches() {
     let _serial = COUNT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (_dir, db) = seed_fixture();

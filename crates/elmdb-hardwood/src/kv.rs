@@ -253,6 +253,18 @@ pub(crate) fn encode_key<'a>(flags: DbFlags, key: &'a [u8]) -> Result<Cow<'a, [u
     Ok(Cow::Owned(encode_int_key_be(key)?.to_vec()))
 }
 
+/// The longest key a put takes, 960 KiB. The journal holds a key, its tree's name and a value that lies in a page in
+/// one record of 1 MiB. Hardwood takes a longer key and then refuses the whole commit.
+pub const MAX_KEY_BYTES: usize = 960 << 10;
+
+/// [`encode_key`] for a key to be put.
+pub(crate) fn encode_put_key<'a>(flags: DbFlags, key: &'a [u8]) -> Result<Cow<'a, [u8]>, StorageError> {
+    if key.len() > MAX_KEY_BYTES {
+        return Err(StorageError::BadValSize { len: key.len() });
+    }
+    encode_key(flags, key)
+}
+
 fn decode_key(flags: DbFlags, key: Vec<u8>) -> Result<Vec<u8>, StorageError> {
     if !flags.integer_key {
         return Ok(key);
@@ -1384,14 +1396,14 @@ impl KvMut for HardwoodWriteTxn<'_, '_> {
 
     fn put(&mut self, db: SubDbHandle, key: &[u8], val: &[u8]) -> Result<(), StorageError> {
         let (tree, flags) = self.resolve_arc(db)?;
-        let enc = encode_key(flags, key)?;
+        let enc = encode_put_key(flags, key)?;
         self.tx.get_mut().put(&tree, &enc, val).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
         Ok(())
     }
 
     fn put_no_overwrite(&mut self, db: SubDbHandle, key: &[u8], val: &[u8]) -> Result<bool, StorageError> {
         let (tree, flags) = self.resolve_arc(db)?;
-        let enc = encode_key(flags, key)?;
+        let enc = encode_put_key(flags, key)?;
         crate::op_counts::record_hw_get(&tree);
         let tx = self.tx.get_mut();
         if tx.get(&tree, &enc).map_err(|e| StorageError::from(HardwoodError::from(e)))?.is_some() {

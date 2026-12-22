@@ -20,11 +20,17 @@ impl<T> Queue<T> {
     }
 
     pub(super) fn try_send(&self, item: T) -> Result<(), (T, StorageError)> {
+        self.try_send_after(None, item)
+    }
+
+    /// Sends `before` and `item` together, so that the other thread wakes once for both.
+    fn try_send_after(&self, before: Option<T>, item: T) -> Result<(), (T, StorageError)> {
         {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if guard.closed {
                 return Err((item, StorageError::Closed));
             }
+            guard.items.extend(before);
             guard.items.push_back(item);
         }
         crate::op_counts::record_actor_hop();
@@ -40,9 +46,18 @@ impl<T> Queue<T> {
     /// deterministically enters `cv.wait` before the actor writes the reply, eliminating both
     /// reply-mutex contention and fast-path/slow-path scheduling jitter.
     pub(super) fn call<R>(&self, build: impl FnOnce(ReplyTx<R>) -> T) -> Result<R, StorageError> {
+        self.call_after(None, build)
+    }
+
+    /// [`Self::call`] with `before` sent ahead of it.
+    pub(super) fn call_after<R>(
+        &self,
+        before: Option<T>,
+        build: impl FnOnce(ReplyTx<R>) -> T,
+    ) -> Result<R, StorageError> {
         let (tx, rx) = oneshot();
         let mut rx_guard = rx.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err((unsent, err)) = self.try_send(build(tx)) {
+        if let Err((unsent, err)) = self.try_send_after(before, build(tx)) {
             drop(rx_guard);
             drop(unsent);
             return Err(err);

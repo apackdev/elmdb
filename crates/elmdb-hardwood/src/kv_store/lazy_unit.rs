@@ -92,6 +92,8 @@ pub(super) struct LazyUnitState<'a> {
     pub(super) local_guard: Option<LocalCommitGuard>,
     pub(super) sp_marks: Vec<(usize, usize)>,
     pub(super) poison: Option<UnitPoison>,
+    /// A deferred write failed. Unlike poison, aborting the savepoint it was in clears it.
+    pub(super) failed: Option<UnitPoison>,
 }
 
 impl<'a> LazyUnitState<'a> {
@@ -287,9 +289,16 @@ pub(super) fn run_lazy_unit_loop(
         local_guard: None,
         sp_marks: Vec::new(),
         poison: None,
+        failed: None,
     };
 
     while let Some(cmd) = queue.recv() {
+        if let Some(why) = &state.failed
+            && !cmd.undoes()
+        {
+            cmd.refuse(why);
+            continue;
+        }
         match cmd {
             WriteCmd::Get { db, key, reply } => {
                 let seq = state.snap_seq;
@@ -500,15 +509,14 @@ pub(super) fn run_lazy_unit_loop(
                 });
                 reply.send(res);
             }
-            WriteCmd::Put { db, key, val, reply } => {
-                let res = state.run_write_storage(|tx, ov, cseq| {
-                    let owned_ov = std::mem::take(ov);
-                    let mut txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, owned_ov, cseq);
-                    let out = txn.put(db, &key, &val);
-                    *ov = txn.into_overlay();
-                    out
-                });
-                reply.send(res);
+            WriteCmd::Apply { writes, reply } => {
+                let res = state.run_write_hw(|tx| apply_deferred(tx, &writes));
+                if let Err(err) = &res {
+                    state.failed = Some(UnitPoison::from_hardwood_error(err));
+                }
+                if let Some(reply) = reply {
+                    reply.send(res.map_err(StorageError::from));
+                }
             }
             WriteCmd::PutNoOverwrite { db, key, val, reply } => {
                 let res = state.run_write_storage(|tx, ov, cseq| {
@@ -632,6 +640,8 @@ pub(super) fn run_lazy_unit_loop(
                     continue;
                 };
                 state.overlay.rollback_to(ov_mark);
+                // No savepoint opens or closes over a failed write, so the failure is of this one.
+                state.failed = None;
                 if state.poison.is_some() {
                     // Unit is already ended/aborted; unwind nested savepoint cleanly while keeping poison sticky.
                     let _ = state.sp_marks.pop();

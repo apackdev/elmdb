@@ -130,37 +130,18 @@ where
     }
 }
 
-fn kind_forbids_dangling_ref(kind: &FieldKind) -> bool {
-    match kind {
-        FieldKind::Ref { on_delete, .. } => *on_delete != OnDeletePolicy::AllowDangling,
-        FieldKind::List(inner) => kind_forbids_dangling_ref(inner),
-        _ => false,
-    }
-}
-
-fn value_contains_dangling_ref(val: &CanonicalValue) -> bool {
-    match val {
-        CanonicalValue::DanglingRef(_) => true,
-        CanonicalValue::Array(items) => items.iter().any(value_contains_dangling_ref),
-        _ => false,
-    }
-}
-
+/// Validates a value that is already part of a database, from a dump or from an undeclared field.
+///
+/// A dangling reference is accepted under every `onDelete` policy: a type or field can return from
+/// the archive with one, and such a database must survive a dump and load.
 pub(super) fn validate_and_resolve_loaded_field<R: KvRead>(
     txn: &R,
     dbs: &SystemDbs,
     kind: &FieldKind,
     val: &CanonicalValue,
     path: &str,
-    allow_dangling: bool,
 ) -> Result<CanonicalValue> {
-    if !allow_dangling && value_contains_dangling_ref(val) {
-        return Err(ElmdbError::new(
-            ErrorCode::ValidationFailed,
-            format!("field '{path}' does not permit dangling references"),
-        ));
-    }
-    validate_field_kind_with_resolver(kind, val, path, allow_dangling, &mut |to, ext_id| {
+    validate_field_kind_with_resolver(kind, val, path, true, &mut |to, ext_id| {
         let target_key = lookup_ext_id_in_txn(txn, dbs, ext_id)?.ok_or_else(|| {
             ElmdbError::new(ErrorCode::EntityNotFound, format!("loaded ref target '{ext_id}' not found"))
         })?;
@@ -404,7 +385,6 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                                     format!("unknown field '{fname}' on type '{}'", e.type_name),
                                 )
                             })?;
-                        let allow_dangling = tdef.archived || fdef.archived || !kind_forbids_dangling_ref(&fdef.kind);
                         let resolved = if matches!(raw_val, CanonicalValue::Null) {
                             if !fdef.nullable {
                                 return Err(ElmdbError::new(
@@ -414,7 +394,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                             }
                             CanonicalValue::Null
                         } else {
-                            validate_and_resolve_loaded_field(txn, dbs, &fdef.kind, raw_val, fname, allow_dangling)?
+                            validate_and_resolve_loaded_field(txn, dbs, &fdef.kind, raw_val, fname)?
                         };
                         let mut refs = FxHashSet::default();
                         collect_entity_refs(&resolved, fdef.id, &mut refs);
@@ -666,7 +646,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                 let resolved = if matches!(raw_val, CanonicalValue::Null) {
                     CanonicalValue::Null
                 } else {
-                    validate_and_resolve_loaded_field(&*txn, &self.dbs, &fdef.kind, raw_val, fname, true)?
+                    validate_and_resolve_loaded_field(&*txn, &self.dbs, &fdef.kind, raw_val, fname)?
                 };
                 let mut refs = FxHashSet::default();
                 collect_entity_refs(&resolved, fdef.id, &mut refs);

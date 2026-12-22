@@ -676,8 +676,11 @@ pub(super) fn validate_schema_tightening<R: KvRead>(
             let pf = pt.fields().iter().find(|f| f.id == nf.id);
             let need_present = !nf.optional && (pt.archived || pf.is_none_or(|p| p.archived || p.optional));
             let need_non_null = !nf.nullable && (pt.archived || pf.is_none_or(|p| p.archived || p.nullable));
-            let forbid_dangling = kind_forbids_dangling_ref(&nf.kind)
-                && (pt.archived || pf.is_none_or(|p| p.archived || !kind_forbids_dangling_ref(&p.kind)));
+            // A stricter `onDelete` is a tightening. A type or field that returns with the policy it had
+            // is not: its references only dangle because nothing guarded them while it was archived, and
+            // refusing would make the pack impossible to reinstall. `check()` reports those references.
+            let forbid_dangling =
+                kind_forbids_dangling_ref(&nf.kind) && pf.is_some_and(|p| !kind_forbids_dangling_ref(&p.kind));
             if need_present || need_non_null || forbid_dangling {
                 checks.push((nf, need_present, need_non_null, forbid_dangling));
             }

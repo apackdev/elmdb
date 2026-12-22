@@ -3872,47 +3872,16 @@ fn stage_c_restore_loaded_dangling_ref_and_auto_id_hwm_unit_tests() {
             .unwrap();
     eng.install_loaded_schema(compiled, &diff).unwrap();
 
-    // 1. Active `Restrict` `Ref` and `List<Ref>` MUST reject `DanglingRef`:
-    let bad_single = [LoadedEntitySpec {
-        key: EntityKey(1),
-        id: "a1".into(),
-        type_name: "Active".into(),
-        fields: vec![("restrict_ref".into(), CanonicalValue::DanglingRef("gone".into()))],
-        extra: BTreeMap::new(),
-        trashed: false,
-        created_at_ms: 10,
-        updated_at_ms: 10,
-        trashed_at_ms: 0,
-    }];
-    assert_eq!(
-        eng.restore_loaded_entities_with_options(&bad_single, 1, true).unwrap_err().code,
-        ErrorCode::ValidationFailed
-    );
-
-    let bad_list = [LoadedEntitySpec {
-        key: EntityKey(1),
-        id: "a1".into(),
-        type_name: "Active".into(),
-        fields: vec![("restrict_list".into(), CanonicalValue::Array(vec![CanonicalValue::DanglingRef("gone".into())]))],
-        extra: BTreeMap::new(),
-        trashed: false,
-        created_at_ms: 10,
-        updated_at_ms: 10,
-        trashed_at_ms: 0,
-    }];
-    assert_eq!(
-        eng.restore_loaded_entities_with_options(&bad_list, 1, true).unwrap_err().code,
-        ErrorCode::ValidationFailed
-    );
-
-    // 2. Archived type (`tdef.archived`), archived field (`fdef.archived`), and active `AllowDangling List<Ref>`
-    //    MUST permit `DanglingRef`:
+    // A loaded database may hold dangling references under every policy: a type or field can return from
+    // the archive with one.
     let valid_entities = [
         LoadedEntitySpec {
             key: EntityKey(1),
             id: "a1".into(),
             type_name: "Active".into(),
             fields: vec![
+                ("restrict_ref".into(), CanonicalValue::DanglingRef("gone-4".into())),
+                ("restrict_list".into(), CanonicalValue::Array(vec![CanonicalValue::DanglingRef("gone-5".into())])),
                 ("allow_list".into(), CanonicalValue::Array(vec![CanonicalValue::DanglingRef("gone-1".into())])),
                 ("arch_restrict_ref".into(), CanonicalValue::DanglingRef("gone-2".into())),
             ],

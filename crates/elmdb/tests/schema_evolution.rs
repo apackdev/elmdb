@@ -77,16 +77,25 @@ fn seed_notes(db: &Database) {
     }
 }
 
-/// Every note the index `v` finds, closest to the x axis first.
-fn nearest(db: &Database) -> Vec<String> {
-    let spec: QuerySpec = serde_json::from_value(json!({
-        "source": { "kind": "type", "typeName": "Note" },
-        "steps": [{ "kind": "score", "spec": { "kind": "vectorNear", "index": "v", "vector": [1.0, 0.0], "topK": 5 } }],
-        "terminal": { "kind": "ids" }
-    }))
-    .unwrap();
+fn ids(db: &Database, spec: Value) -> Vec<String> {
+    let spec: QuerySpec = serde_json::from_value(spec).unwrap();
     let answer = serde_json::to_value(db.execute_query_spec(&spec, ExecBudgets::default()).unwrap()).unwrap();
     serde_json::from_value(answer["ids"].clone()).unwrap()
+}
+
+/// Every note the index `v` finds, closest to the x axis first.
+fn nearest(db: &Database) -> Vec<String> {
+    ids(
+        db,
+        json!({
+            "source": { "kind": "type", "typeName": "Note" },
+            "steps": [{
+                "kind": "score",
+                "spec": { "kind": "vectorNear", "index": "v", "vector": [1.0, 0.0], "topK": 5 }
+            }],
+            "terminal": { "kind": "ids" }
+        }),
+    )
 }
 
 #[test]
@@ -259,4 +268,53 @@ fn a_dump_cannot_attach_an_embedding_to_an_unknown_retained_index() -> Result<()
     assert!(error.message.contains("retained vector index 7"), "{error}");
     assert!(!target.exists());
     Ok(())
+}
+
+/// `Post.author` references `Author` under `on_delete`; `with_post` and `with_author` leave parts out.
+fn blog(on_delete: &str, with_post: bool, with_author: bool) -> Schema {
+    let mut post = json!({ "fields": { "title": { "type": "string", "optional": true } } });
+    if with_author {
+        post["fields"]["author"] =
+            json!({ "type": "ref", "to": ["Author"], "onDelete": on_delete, "optional": on_delete == "setNull" });
+    }
+    let mut types = json!({ "Author": { "fields": {} } });
+    if with_post {
+        types["Post"] = post;
+    }
+    schema(json!({ "types": types }))
+}
+
+#[test]
+fn a_type_or_field_returns_unchanged_after_its_reference_target_was_destroyed() {
+    for on_delete in ["restrict", "setNull"] {
+        for uninstalled in [blog(on_delete, false, false), blog(on_delete, true, false)] {
+            let dir = tempdir().unwrap();
+            let db = open(&dir.path().join("source"));
+            db.set_schema(&blog(on_delete, true, true)).unwrap();
+            db.execute_batch(&[create("Author", "ann", &[]), create("Post", "hello", &[("author", text("ann"))])])
+                .unwrap();
+            db.set_schema(&uninstalled).unwrap();
+            db.execute_batch(&[destroy("ann")]).unwrap();
+
+            db.declare_schema(&blog(on_delete, true, true)).unwrap();
+            assert!(db.get_row("hello").unwrap().unwrap().fields.contains_key("author"));
+
+            // The reinstalled database can still be exported and imported.
+            let file = dir.path().join("dump.json");
+            dump::dump(&db, &file).unwrap();
+            dump::load(&file, dir.path().join("loaded")).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_stricter_delete_policy_still_refuses_dangling_references() {
+    let dir = tempdir().unwrap();
+    let db = open(dir.path());
+    db.set_schema(&blog("allowDangling", true, true)).unwrap();
+    db.execute_batch(&[create("Author", "ann", &[]), create("Post", "hello", &[("author", text("ann"))])]).unwrap();
+    db.execute_batch(&[destroy("ann")]).unwrap();
+    let error = db.set_schema(&blog("restrict", true, true)).unwrap_err();
+    assert_eq!(error.code, ErrorCode::ValidationFailed);
+    assert!(error.message.contains("hello"), "{error}");
 }

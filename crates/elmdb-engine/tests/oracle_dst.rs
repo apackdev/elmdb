@@ -1535,16 +1535,13 @@ fn pr273_adversarial_surface2_regressions() {
     assert_eq!(engine.set_schema(&unweighted).unwrap_err().code, ErrorCode::ValidationFailed);
 
     // 3. P1-4: Archive `Item`, destroy `t1` while `Item` is archived (creating `DanglingRef` on `i1.target`),
-    //    then try to revive `Item` with `Restrict` -> MUST fail with ValidationFailed!
+    //    then revive `Item` with the same `Restrict` policy: that tightens nothing, so it succeeds and keeps the value.
     let mut archived_item = base.clone();
     archived_item.types.remove("Item");
     engine.set_schema(&archived_item).unwrap();
     engine.execute_batch(&[WireOp::Destroy { target: EntityTarget::ExternalId("t1".into()) }]).unwrap();
-    assert_eq!(
-        engine.set_schema(&base).unwrap_err().code,
-        ErrorCode::ValidationFailed,
-        "reviving archived type with Restrict Ref containing DanglingRef must fail tightening"
-    );
+    engine.set_schema(&base).unwrap();
+    assert_eq!(engine.get_row("i1").unwrap().unwrap().fields.get("target"), Some(&CanonicalValue::String("t1".into())));
 }
 
 #[test]

@@ -129,7 +129,32 @@ pub(crate) fn js_to_query_filter_with_literals(
             return js_to_strict_json(raw_env, raw_val, depth, budget);
         }
     }
+    add_unread_keys(raw_env, raw_val, &mut map)?;
     Ok(serde_json::Value::Object(map))
+}
+
+/// Adds the keys of `raw_obj` that `map` does not have, without their values, for the protocol types to refuse by name.
+/// The parsers above read the keys they know one by one, so any other would go unnoticed.
+fn add_unread_keys(
+    raw_env: napi::sys::napi_env,
+    raw_obj: napi::sys::napi_value,
+    map: &mut serde_json::Map<String, serde_json::Value>,
+) -> Result<(), Code> {
+    let keys = own_keys(raw_env, raw_obj)?;
+    let mut count = 0u32;
+    // SAFETY: `keys` is the array `own_keys` just made, on this JavaScript thread.
+    let st = unsafe { napi::sys::napi_get_array_length(raw_env, keys, &mut count) };
+    if st == napi::sys::Status::napi_ok && count as usize == map.len() {
+        return Ok(());
+    }
+    extract_bounded_array(raw_env, keys, MAX_JS_JSON_NODES, "query keys", |env, key| {
+        let key = strict_raw_str(env, key)?;
+        if !map.contains_key(&key) && get_own_prop_raw(env, raw_obj, &key)?.is_some() {
+            map.insert(key, serde_json::Value::Null);
+        }
+        Ok(())
+    })?;
+    Ok(())
 }
 
 pub(crate) fn js_to_query_step_with_literals(
@@ -166,24 +191,11 @@ pub(crate) fn js_to_query_step_with_literals(
                 let expr_json = js_to_query_filter_with_literals(raw_env, expr_raw, literals, depth + 1, budget)?;
                 map.insert("expr".into(), expr_json);
             }
+            add_unread_keys(raw_env, raw_val, &mut map)?;
             Ok(serde_json::Value::Object(map))
         }
         "orderSlice" => {
-            let mut keys_arr = std::ptr::null_mut();
-            let st = unsafe {
-                napi::sys::napi_get_all_property_names(
-                    raw_env,
-                    raw_val,
-                    napi::sys::KeyCollectionMode::own_only,
-                    napi::sys::KeyFilter::enumerable | napi::sys::KeyFilter::skip_symbols,
-                    napi::sys::KeyConversion::numbers_to_strings,
-                    &mut keys_arr,
-                )
-            };
-            if st != napi::sys::Status::napi_ok {
-                clear_pending_exception(raw_env);
-                return Err(bad_arg("failed to enumerate orderSlice properties"));
-            }
+            let keys_arr = own_keys(raw_env, raw_val)?;
             let cap = *budget;
             let mut map = serde_json::Map::new();
             let mut deferred_after_val: Option<CanonicalValue> = None;
@@ -248,21 +260,7 @@ pub(crate) fn parse_query_spec_js(env: &Env, spec: Unknown<'_>) -> Result<Canoni
         clear_pending_exception(raw_env);
         return Err(bad_arg("invalid query spec: expected plain object"));
     }
-    let mut keys_arr = std::ptr::null_mut();
-    let st = unsafe {
-        napi::sys::napi_get_all_property_names(
-            raw_env,
-            raw_val,
-            napi::sys::KeyCollectionMode::own_only,
-            napi::sys::KeyFilter::enumerable | napi::sys::KeyFilter::skip_symbols,
-            napi::sys::KeyConversion::numbers_to_strings,
-            &mut keys_arr,
-        )
-    };
-    if st != napi::sys::Status::napi_ok {
-        clear_pending_exception(raw_env);
-        return Err(bad_arg("failed to enumerate query spec properties"));
-    }
+    let keys_arr = own_keys(raw_env, raw_val)?;
     let mut literals = Vec::new();
     let mut map = serde_json::Map::new();
     let cap = budget;
@@ -294,13 +292,12 @@ pub(crate) fn parse_query_spec_js(env: &Env, spec: Unknown<'_>) -> Result<Canoni
         }
         Ok(())
     })?;
-    let parsed: QuerySpec = serde_json::from_value(serde_json::Value::Object(map))
-        .map_err(|e| bad_arg(format!("invalid query spec: {e}")))?;
+    let parsed = elmdb::protocol::parse_query_spec(&serde_json::Value::Object(map)).map_err(to_js)?;
     Ok(CanonicalQuerySpec { spec: parsed, literals })
 }
 
 pub(crate) fn parse_schema_js(env: &Env, schema: Unknown<'_>) -> Result<Schema, Code> {
     let mut budget = MAX_JS_JSON_NODES;
     let val = js_to_strict_json(env.raw(), schema.raw(), 0, &mut budget)?;
-    serde_json::from_value(val).map_err(|e| bad_arg(format!("invalid schema JSON: {e}")))
+    elmdb::protocol::parse_schema(&val).map_err(to_js)
 }

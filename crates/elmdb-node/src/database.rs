@@ -75,7 +75,7 @@ impl Task for OpenTask {
     fn resolve(&mut self, env: Env, db: Self::Output) -> napi::Result<Self::JsValue> {
         Ok(Database {
             inner: Held::new(db),
-            health: Health::default(),
+            health: Health::new(&env),
             async_checker: AsyncChecker::new(&env)?,
             js_hooks: RefCell::new(Vec::new()),
             found_elsewhere_subs: RefCell::new(Vec::new()),
@@ -97,7 +97,7 @@ impl Database {
     pub fn open(
         env: Env,
         #[napi(ts_arg_type = "string")] dir: napi::JsString<'_>,
-        options: Option<OpenOptions<'_>>,
+        #[napi(ts_arg_type = "OpenOptions | undefined | null")] options: Option<Strict<OpenOptions<'_>>>,
     ) -> napi::Result<Database> {
         panics::guarded_raw(&env, "Database.open", || {
             process::claim().map_err(|e| code_err_to_raw(&env, e))?;
@@ -121,11 +121,11 @@ impl Database {
                 }
             }
             exit::close_at_exit(&env, &db).map_err(|e| {
-                code_err_to_raw(&env, napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason.clone()))
+                code_err_to_raw(&env, napi::Error::new(Code::from(ErrorCode::Internal), e.reason.clone()))
             })?;
             Ok(Database {
                 inner: Held::new(db),
-                health: Health::default(),
+                health: Health::new(&env),
                 async_checker: AsyncChecker::new(&env)?,
                 js_hooks: RefCell::new(Vec::new()),
                 found_elsewhere_subs: RefCell::new(Vec::new()),
@@ -138,9 +138,9 @@ impl Database {
     pub fn open_async(
         env: Env,
         #[napi(ts_arg_type = "string")] dir: napi::JsString<'_>,
-        options: Option<OpenOptions<'_>>,
+        #[napi(ts_arg_type = "OpenOptions | undefined | null")] options: Option<Strict<OpenOptions<'_>>>,
     ) -> Result<AsyncTask<OpenTask>, Code> {
-        guarded("Database.openAsync", || {
+        guarded(&env, "Database.openAsync", || {
             process::claim()?;
             let dir = strict_str(dir)?;
             let (mut opts, schema) = parse_open_options(&env, options)?;
@@ -152,7 +152,7 @@ impl Database {
             // libuv worker threads never cache leaked `ThreadReader` handles.
             opts.owner_thread = Some(std::thread::current().id());
             let exit_registrar = exit::prepare_close_at_exit(&env)
-                .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason.clone()))?;
+                .map_err(|e| napi::Error::new(Code::from(ErrorCode::Internal), e.reason.clone()))?;
             Ok(AsyncTask::new(OpenTask { dir: PathBuf::from(dir), opts, schema, exit_registrar, failed: None }))
         })
     }
@@ -164,7 +164,7 @@ impl Database {
         #[napi(ts_arg_type = "string")] dump_file: napi::JsString<'_>,
         #[napi(ts_arg_type = "string")] target_dir: napi::JsString<'_>,
     ) -> Result<Unknown<'static>, Code> {
-        guarded("Database.load", || {
+        guarded(&env, "Database.load", || {
             process::claim()?;
             let dump_file = strict_str(dump_file)?;
             let target_dir = strict_str(target_dir)?;
@@ -316,9 +316,9 @@ impl Database {
         &self,
         env: Env,
         #[napi(ts_arg_type = "() => unknown")] callback: Function<(), Unknown<'static>>,
-        options: Option<TransactOptions>,
+        #[napi(ts_arg_type = "TransactOptions | undefined | null")] options: Option<Strict<TransactOptions>>,
     ) -> napi::Result<Unknown<'static>> {
-        self.run_transact_inner(&env, callback, options, false)
+        self.run_transact_inner(&env, callback, options.map(|Strict(o)| o), false)
     }
 
     /// Executes a strictly-synchronous callback inside a write transaction (or native savepoint when nested)
@@ -330,9 +330,9 @@ impl Database {
         &self,
         env: Env,
         #[napi(ts_arg_type = "() => unknown")] callback: Function<(), Unknown<'static>>,
-        options: Option<TransactOptions>,
+        #[napi(ts_arg_type = "TransactOptions | undefined | null")] options: Option<Strict<TransactOptions>>,
     ) -> napi::Result<Unknown<'static>> {
-        self.run_transact_inner(&env, callback, options, true)
+        self.run_transact_inner(&env, callback, options.map(|Strict(o)| o), true)
     }
 
     fn invoke_sync_js_callback(
@@ -394,11 +394,11 @@ impl Database {
             "Database.transact"
         };
         self.health.guarded_raw(env, label, || {
-            let holds = whole("holds", options.as_ref().and_then(|o| o.holds), 0.0)
-                .map_err(|e| napi::Error::from(JsError::from(e).into_unknown(*env)))?;
+            let holds =
+                whole("holds", options.as_ref().and_then(|o| o.holds), 0.0).map_err(|e| code_err_to_raw(env, e))?;
             if read_only_opt && holds.is_some() {
                 let err = ElmdbError::new(ErrorCode::InvalidArgument, "holds cannot be combined with readOnly: true");
-                return Err(napi::Error::from(JsError::from(to_js(err)).into_unknown(*env)));
+                return Err(code_err_to_raw(env, to_js(err)));
             }
             let raw_env = env.raw();
             self.async_checker.check(env, callback.to_unknown())?;
@@ -461,8 +461,7 @@ impl Database {
                         let obj = raw_obj(raw_env)?;
                         set_own_prop_utf8(raw_env, obj, "value", value.raw())?;
                         set_own_prop_utf8(raw_env, obj, "seq", raw_null(raw_env)?)?;
-                        let read_seq_f = js_safe_seq_f64(read_seq)
-                            .map_err(|e| napi::Error::from(JsError::from(to_js(e)).into_unknown(*env)))?;
+                        let read_seq_f = js_safe_seq_f64(read_seq).map_err(|e| code_err_to_raw(env, to_js(e)))?;
                         set_own_prop_utf8(raw_env, obj, "readSeq", raw_f64(raw_env, read_seq_f)?)?;
                         set_own_prop_utf8(raw_env, obj, "durable", raw_bool(raw_env, durable)?)?;
                         // SAFETY: `obj` is a freshly constructed JS object in `raw_env`.
@@ -490,7 +489,7 @@ impl Database {
                     ErrorCode::ReadOnly,
                     "cannot open a writable transact() inside a read-only snapshot scope",
                 );
-                return Err(napi::Error::from(JsError::from(to_js(err)).into_unknown(*env)));
+                return Err(code_err_to_raw(env, to_js(err)));
             }
 
             let opts = EngineTransactOptions {
@@ -512,14 +511,12 @@ impl Database {
                     set_own_prop_utf8(raw_env, obj, "value", receipt.value.raw())?;
                     let seq_val = match receipt.seq {
                         Some(s) => {
-                            let f = js_safe_seq_f64(s)
-                                .map_err(|e| napi::Error::from(JsError::from(to_js(e)).into_unknown(*env)))?;
+                            let f = js_safe_seq_f64(s).map_err(|e| code_err_to_raw(env, to_js(e)))?;
                             raw_f64(raw_env, f)?
                         }
                         None => raw_null(raw_env)?,
                     };
-                    let read_seq_f = js_safe_seq_f64(receipt.read_seq)
-                        .map_err(|e| napi::Error::from(JsError::from(to_js(e)).into_unknown(*env)))?;
+                    let read_seq_f = js_safe_seq_f64(receipt.read_seq).map_err(|e| code_err_to_raw(env, to_js(e)))?;
                     set_own_prop_utf8(raw_env, obj, "seq", seq_val)?;
                     set_own_prop_utf8(raw_env, obj, "readSeq", raw_f64(raw_env, read_seq_f)?)?;
                     set_own_prop_utf8(raw_env, obj, "durable", raw_bool(raw_env, receipt.durable)?)?;
@@ -678,10 +675,10 @@ impl Database {
                 }
             };
             let async_hook = self.async_checker.is_async(&env, callback.to_unknown())
-                .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason.clone()))?;
+                .map_err(|e| napi::Error::new(Code::from(ErrorCode::Internal), e.reason.clone()))?;
             let func_ref = callback
                 .create_ref()
-                .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason.clone()))?;
+                .map_err(|e| napi::Error::new(Code::from(ErrorCode::Internal), e.reason.clone()))?;
             // JS getters can replace the catalog. Finish all JS conversion before
             // resolving IDs, then install the mask without re-entering JS.
             let wants = if let Some(names) = names {
@@ -956,7 +953,7 @@ impl Database {
         &self,
         env: Env,
         #[napi(ts_arg_type = "QuerySpec")] spec: Unknown<'_>,
-        policy: Option<WatchPolicyOptions>,
+        #[napi(ts_arg_type = "WatchPolicyOptions | undefined | null")] policy: Option<Strict<WatchPolicyOptions>>,
         now_ms: Option<f64>,
     ) -> Result<WatchRegistration, Code> {
         self.health.guarded("Database.registerWatch", || {
@@ -1029,13 +1026,13 @@ impl Database {
             let elapsed = whole("elapsedTurnMs", elapsed_turn_ms, 0.0)?.unwrap_or(0);
             let expected = whole("expectedWatchCount", expected_watch_count, 0.0)?.map(|n| n as usize);
             let raw_env = env.raw();
-            let obj = raw_obj(raw_env).map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))?;
+            let obj = raw_obj(raw_env).map_err(|e| napi::Error::new(Code::from(ErrorCode::Internal), e.reason))?;
             let set_raw = |k: &str, v: napi::sys::napi_value| -> Result<(), Code> {
                 set_own_prop_utf8(raw_env, obj, k, v)
-                    .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))
+                    .map_err(|e| napi::Error::new(Code::from(ErrorCode::Internal), e.reason))
             };
             let str_raw = |s: &str| -> Result<napi::sys::napi_value, Code> {
-                raw_utf8_str(raw_env, s).map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))
+                raw_utf8_str(raw_env, s).map_err(|e| napi::Error::new(Code::from(ErrorCode::Internal), e.reason))
             };
             match self.inner.drain_due_watch(now, elapsed, expected) {
                 elmdb::DrainDueWatch::NeedsOwnerFilter => {
@@ -1045,15 +1042,15 @@ impl Database {
                     set_raw("kind", str_raw("idle")?)?;
                     let delay_val = match next_wake_delay_ms {
                         Some(d) => raw_f64(raw_env, d as f64)
-                            .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))?,
+                            .map_err(|e| napi::Error::new(Code::from(ErrorCode::Internal), e.reason))?,
                         None => raw_null(raw_env)
-                            .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))?,
+                            .map_err(|e| napi::Error::new(Code::from(ErrorCode::Internal), e.reason))?,
                     };
                     set_raw("nextWakeDelayMs", delay_val)?;
                     set_raw(
                         "settled",
                         raw_bool(raw_env, settled)
-                            .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))?,
+                            .map_err(|e| napi::Error::new(Code::from(ErrorCode::Internal), e.reason))?,
                     )?;
                 }
                 elmdb::DrainDueWatch::Ran { watch_id, answer, changed, cost_ms } => {
@@ -1061,19 +1058,19 @@ impl Database {
                     set_raw(
                         "watchId",
                         raw_f64(raw_env, watch_id.0 as f64)
-                            .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))?,
+                            .map_err(|e| napi::Error::new(Code::from(ErrorCode::Internal), e.reason))?,
                     )?;
                     let ans_js = canonical_answer_to_js_code(&env, &answer)?;
                     set_raw("answer", ans_js.raw())?;
                     set_raw(
                         "changed",
                         raw_bool(raw_env, changed)
-                            .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))?,
+                            .map_err(|e| napi::Error::new(Code::from(ErrorCode::Internal), e.reason))?,
                     )?;
                     set_raw(
                         "costMs",
                         raw_f64(raw_env, cost_ms as f64)
-                            .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))?,
+                            .map_err(|e| napi::Error::new(Code::from(ErrorCode::Internal), e.reason))?,
                     )?;
                 }
                 elmdb::DrainDueWatch::WatchError { watch_id, error } => {
@@ -1081,27 +1078,27 @@ impl Database {
                     set_raw(
                         "watchId",
                         raw_f64(raw_env, watch_id.0 as f64)
-                            .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))?,
+                            .map_err(|e| napi::Error::new(Code::from(ErrorCode::Internal), e.reason))?,
                     )?;
                     let err_obj =
-                        raw_obj(raw_env).map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))?;
+                        raw_obj(raw_env).map_err(|e| napi::Error::new(Code::from(ErrorCode::Internal), e.reason))?;
                     set_own_prop_utf8(raw_env, err_obj, "code", str_raw(error.code.as_str())?)
-                        .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))?;
+                        .map_err(|e| napi::Error::new(Code::from(ErrorCode::Internal), e.reason))?;
                     set_own_prop_utf8(raw_env, err_obj, "message", str_raw(&error.message)?)
-                        .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))?;
+                        .map_err(|e| napi::Error::new(Code::from(ErrorCode::Internal), e.reason))?;
                     if let Some(ref p) = error.path {
                         set_own_prop_utf8(raw_env, err_obj, "path", str_raw(p)?)
-                            .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))?;
+                            .map_err(|e| napi::Error::new(Code::from(ErrorCode::Internal), e.reason))?;
                     }
                     if let Some(ref d) = error.declared_by {
                         set_own_prop_utf8(raw_env, err_obj, "declaredBy", str_raw(d)?)
-                            .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))?;
+                            .map_err(|e| napi::Error::new(Code::from(ErrorCode::Internal), e.reason))?;
                     }
                     set_raw("error", err_obj)?;
                 }
             }
             unsafe { Unknown::from_napi_value(raw_env, obj) }
-                .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))
+                .map_err(|e| napi::Error::new(Code::from(ErrorCode::Internal), e.reason))
         })
     }
 
@@ -1129,7 +1126,7 @@ impl Database {
             let now = whole("nowMs", now_ms, 0.0)?.unwrap_or_else(now_unix_ms);
             let t = self.inner.tick_watches(now);
             let raw_env = env.raw();
-            let map_e = |e: napi::Error| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason);
+            let map_e = |e: napi::Error| napi::Error::new(Code::from(ErrorCode::Internal), e.reason);
             let obj = raw_obj(raw_env).map_err(map_e)?;
             let due_arr = raw_arr(raw_env, &t.due_ids, |e, id| raw_f64(e, id.0 as f64)).map_err(map_e)?;
             set_own_prop_utf8(raw_env, obj, "dueIds", due_arr).map_err(map_e)?;
@@ -1206,9 +1203,7 @@ impl Database {
         callback: Function<'_, (), Unknown<'_>>,
     ) -> napi::Result<Unknown<'static>> {
         self.health.guarded_raw(env, "Database.readTrackedWatch", || {
-            let wid = whole("watchId", Some(watch_id), 1.0)
-                .map_err(|e| napi::Error::from(JsError::from(e).into_unknown(*env)))?
-                .expect("required");
+            let wid = whole("watchId", Some(watch_id), 1.0).map_err(|e| code_err_to_raw(env, e))?.expect("required");
             let raw_env = env.raw();
             self.async_checker.check(env, callback.to_unknown())?;
             let raw_fn = callback.raw();
@@ -1231,8 +1226,7 @@ impl Database {
                 Ok((value, read_seq)) => {
                     let obj = raw_obj(raw_env)?;
                     set_own_prop_utf8(raw_env, obj, "value", value.raw())?;
-                    let read_seq_f = js_safe_seq_f64(read_seq)
-                        .map_err(|e| napi::Error::from(JsError::from(to_js(e)).into_unknown(*env)))?;
+                    let read_seq_f = js_safe_seq_f64(read_seq).map_err(|e| code_err_to_raw(env, to_js(e)))?;
                     set_own_prop_utf8(raw_env, obj, "readSeq", raw_f64(raw_env, read_seq_f)?)?;
                     // SAFETY: `obj` is a freshly constructed JS object in `raw_env`.
                     unsafe { Unknown::from_napi_value(raw_env, obj) }
@@ -1491,7 +1485,7 @@ impl Database {
             let seq = whole("seq", Some(seq), 0.0)?.expect("present");
             let (deferred, promise) = env
                 .create_deferred::<Unknown<'static>, _>()
-                .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))?;
+                .map_err(|e| napi::Error::new(Code::from(ErrorCode::Internal), e.reason))?;
             self.inner.wait_durable_async(
                 seq,
                 Box::new(move |res| {
@@ -1506,7 +1500,7 @@ impl Database {
                             }
                             Err(hw_err) => {
                                 let err = elmdb::hardwood_error_to_elmdb(hw_err);
-                                Err(napi::Error::from(JsError::from(to_js(err)).into_unknown(env)))
+                                Err(code_err_to_raw(&env, to_js(err)))
                             }
                         },
                         Ok(WaitDurableOutcome::Lost) => {
@@ -1517,7 +1511,7 @@ impl Database {
                         }
                         Err(hw_err) => {
                             let err = elmdb::hardwood_error_to_elmdb(hw_err);
-                            Err(napi::Error::from(JsError::from(to_js(err)).into_unknown(env)))
+                            Err(code_err_to_raw(&env, to_js(err)))
                         }
                     });
                 }),
@@ -1525,7 +1519,7 @@ impl Database {
             // SAFETY: `promise` is a live N-API Promise created on `env`.
             let raw = promise.raw();
             unsafe { Unknown::from_napi_value(env.raw(), raw) }
-                .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))
+                .map_err(|e| napi::Error::new(Code::from(ErrorCode::Internal), e.reason))
         })
     }
 
@@ -1617,7 +1611,7 @@ impl Database {
                 seq_to_js_safe(page.next.sequence).map_err(|e| to_js(elmdb::hardwood_error_to_elmdb(e)))?;
             let next_seq = js_safe_seq_f64(next_seq_u).map_err(to_js)?;
             let raw_env = env.raw();
-            let map_e = |e: napi::Error| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason);
+            let map_e = |e: napi::Error| napi::Error::new(Code::from(ErrorCode::Internal), e.reason);
             let next_obj = raw_obj(raw_env).map_err(map_e)?;
             set_own_prop_utf8(raw_env, next_obj, "sequence", raw_f64(raw_env, next_seq).map_err(map_e)?)
                 .map_err(map_e)?;
@@ -1669,7 +1663,7 @@ impl Database {
                 None => self.inner.read_cursor(&name).map_err(to_js)?,
             };
             let raw_env = env.raw();
-            let map_e = |e: napi::Error| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason);
+            let map_e = |e: napi::Error| napi::Error::new(Code::from(ErrorCode::Internal), e.reason);
             let Some(cur) = cur_opt else {
                 let n = raw_null(raw_env).map_err(map_e)?;
                 return unsafe { Unknown::from_napi_value(raw_env, n) }.map_err(map_e);
@@ -1758,7 +1752,7 @@ impl Database {
             let raw_env = env.raw();
             let raw = stored_cursor_to_raw(raw_env, &stored, self.inner.pending_commit_seq())?;
             unsafe { Unknown::from_napi_value(raw_env, raw) }
-                .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))
+                .map_err(|e| napi::Error::new(Code::from(ErrorCode::Internal), e.reason))
         })
     }
 
@@ -1785,7 +1779,7 @@ impl Database {
                 .callee_handled::<false>()
                 .weak::<true>()
                 .build()
-                .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))?;
+                .map_err(|e| napi::Error::new(Code::from(ErrorCode::Internal), e.reason))?;
             let id = self
                 .inner
                 .on_found_elsewhere(Arc::new(move |_seq| {

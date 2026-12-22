@@ -39,10 +39,10 @@ test('live watches invalidate selectively, dedup unchanged results, and catch up
       rmSync(dir, { recursive: true, force: true });
     }
   });
-  db1 = Database.open(dir, { schema, durability: 'strict', buildPolicy: 'eager' });
+  db1 = Database.open(dir, { schema, buildPolicy: 'eager' });
 
   // Hardwood v3 permits multiple independent handles in the same process without LMDB fcntl hazards.
-  const db2 = Database.open(dir, { durability: 'strict' });
+  const db2 = Database.open(dir);
   db2.close();
 
   const openTasksSpec = {

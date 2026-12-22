@@ -363,24 +363,9 @@ pub(crate) fn js_to_strict_json(
             if !is_plain_js_object(raw_env, raw_val)? {
                 return Err(bad_arg("non-plain object is not valid JSON"));
             }
-            let mut keys_arr = std::ptr::null_mut();
-            // SAFETY: `raw_val` is a JS object; enumerate own enumerable string keys.
-            let st = unsafe {
-                napi::sys::napi_get_all_property_names(
-                    raw_env,
-                    raw_val,
-                    napi::sys::KeyCollectionMode::own_only,
-                    napi::sys::KeyFilter::enumerable | napi::sys::KeyFilter::skip_symbols,
-                    napi::sys::KeyConversion::numbers_to_strings,
-                    &mut keys_arr,
-                )
-            };
-            if st != napi::sys::Status::napi_ok {
-                clear_pending_exception(raw_env);
-                return Err(bad_arg("failed to enumerate JS object properties"));
-            }
+            let keys_arr = own_keys(raw_env, raw_val)?;
             let mut len = 0u32;
-            // SAFETY: `keys_arr` is a JS array returned by `napi_get_all_property_names`.
+            // SAFETY: `keys_arr` is the JS array `own_keys` made.
             let st = unsafe { napi::sys::napi_get_array_length(raw_env, keys_arr, &mut len) };
             if st != napi::sys::Status::napi_ok {
                 clear_pending_exception(raw_env);
@@ -550,8 +535,8 @@ pub(crate) fn json_value_to_js(env: &Env, val: serde_json::Value) -> napi::Resul
 
 pub(crate) fn to_js_json(env: &Env, v: &impl serde::Serialize) -> Result<Unknown<'static>, Code> {
     let val = serde_json::to_value(v)
-        .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), format!("serialize failed: {e}")))?;
-    json_value_to_js(env, val).map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason.clone()))
+        .map_err(|e| napi::Error::new(Code::from(ErrorCode::Internal), format!("serialize failed: {e}")))?;
+    json_value_to_js(env, val).map_err(|e| napi::Error::new(Code::from(ErrorCode::Internal), e.reason.clone()))
 }
 
 /// Losslessly converts a JS query literal value into a `CanonicalValue` (matching `client.js`
@@ -708,21 +693,7 @@ pub(crate) fn js_to_canonical_value(
             if !is_plain_js_object(raw_env, raw_val)? {
                 return Err(bad_arg("non-plain object is not a supported query value"));
             }
-            let mut keys_arr = std::ptr::null_mut();
-            let st = unsafe {
-                napi::sys::napi_get_all_property_names(
-                    raw_env,
-                    raw_val,
-                    napi::sys::KeyCollectionMode::own_only,
-                    napi::sys::KeyFilter::enumerable | napi::sys::KeyFilter::skip_symbols,
-                    napi::sys::KeyConversion::numbers_to_strings,
-                    &mut keys_arr,
-                )
-            };
-            if st != napi::sys::Status::napi_ok {
-                clear_pending_exception(raw_env);
-                return Err(bad_arg("failed to enumerate JS object properties"));
-            }
+            let keys_arr = own_keys(raw_env, raw_val)?;
             let cap = *budget;
             let mut entries: Vec<(String, CanonicalValue)> = Vec::new();
             let raw_keys = extract_bounded_array(raw_env, keys_arr, cap, "query object keys", |env, key_raw| {
@@ -759,6 +730,30 @@ pub(crate) fn js_to_canonical_value(
         }
         _ => Err(bad_arg("unsupported JS value type in query value")),
     }
+}
+
+/// The own enumerable string keys of a JS object, as a JS array.
+pub(crate) fn own_keys(
+    raw_env: napi::sys::napi_env,
+    raw_obj: napi::sys::napi_value,
+) -> Result<napi::sys::napi_value, Code> {
+    let mut keys = std::ptr::null_mut();
+    // SAFETY: `raw_env` and `raw_obj` are valid handles on the current JS thread, and `keys` is written before it is read.
+    let st = unsafe {
+        napi::sys::napi_get_all_property_names(
+            raw_env,
+            raw_obj,
+            napi::sys::KeyCollectionMode::own_only,
+            napi::sys::KeyFilter::enumerable | napi::sys::KeyFilter::skip_symbols,
+            napi::sys::KeyConversion::numbers_to_strings,
+            &mut keys,
+        )
+    };
+    if st != napi::sys::Status::napi_ok {
+        clear_pending_exception(raw_env);
+        return Err(bad_arg("failed to list the keys of an object"));
+    }
+    Ok(keys)
 }
 
 /// Helper to read an own enumerable property from a plain JS object by UTF-8 name, returning
@@ -1191,7 +1186,7 @@ pub(crate) fn canonical_value_opt_to_js(env: &Env, val: Option<&CanonicalValue>)
             let st = unsafe { napi::sys::napi_get_undefined(env.raw(), &mut out) };
             if st != napi::sys::Status::napi_ok {
                 return Err(napi::Error::new(
-                    Code(ErrorCode::Internal.as_str()),
+                    Code::from(ErrorCode::Internal),
                     "failed to construct JS undefined".to_owned(),
                 ));
             }
@@ -1199,10 +1194,10 @@ pub(crate) fn canonical_value_opt_to_js(env: &Env, val: Option<&CanonicalValue>)
         }
         Some(v) => canonical_value_to_raw(env.raw(), v, 0),
     }
-    .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason.clone()))?;
+    .map_err(|e| napi::Error::new(Code::from(ErrorCode::Internal), e.reason.clone()))?;
     // SAFETY: `raw` is a valid JS value handle allocated in `env.raw()`.
     unsafe { Unknown::from_napi_value(env.raw(), raw) }
-        .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason.clone()))
+        .map_err(|e| napi::Error::new(Code::from(ErrorCode::Internal), e.reason.clone()))
 }
 
 pub(crate) fn canonical_row_opt_to_js(env: &Env, row: Option<&CanonicalRow>) -> Result<Unknown<'static>, Code> {
@@ -1210,9 +1205,9 @@ pub(crate) fn canonical_row_opt_to_js(env: &Env, row: Option<&CanonicalRow>) -> 
         None => raw_null(env.raw()),
         Some(r) => canonical_row_to_raw(env.raw(), r),
     }
-    .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason.clone()))?;
+    .map_err(|e| napi::Error::new(Code::from(ErrorCode::Internal), e.reason.clone()))?;
     unsafe { Unknown::from_napi_value(env.raw(), raw) }
-        .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason.clone()))
+        .map_err(|e| napi::Error::new(Code::from(ErrorCode::Internal), e.reason.clone()))
 }
 
 pub(crate) fn canonical_edges_to_js(env: &Env, edges: &[CanonicalRelationRow]) -> Result<Unknown<'static>, Code> {
@@ -1229,9 +1224,9 @@ pub(crate) fn canonical_edges_to_js(env: &Env, edges: &[CanonicalRelationRow]) -
         set_own_prop_utf8(raw_env, obj, "info", info_val)?;
         Ok(obj)
     })
-    .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason.clone()))?;
+    .map_err(|e| napi::Error::new(Code::from(ErrorCode::Internal), e.reason.clone()))?;
     unsafe { Unknown::from_napi_value(env.raw(), raw) }
-        .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason.clone()))
+        .map_err(|e| napi::Error::new(Code::from(ErrorCode::Internal), e.reason.clone()))
 }
 
 pub(crate) fn canonical_hit_to_raw(
@@ -1429,7 +1424,7 @@ pub(crate) fn canonical_answer_to_js(env: &Env, ans: &CanonicalQueryAnswer) -> n
 }
 
 pub(crate) fn canonical_answer_to_js_code(env: &Env, ans: &CanonicalQueryAnswer) -> Result<Unknown<'static>, Code> {
-    canonical_answer_to_js(env, ans).map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason.clone()))
+    canonical_answer_to_js(env, ans).map_err(|e| napi::Error::new(Code::from(ErrorCode::Internal), e.reason.clone()))
 }
 
 pub(crate) fn stored_cursor_to_raw(
@@ -1450,7 +1445,7 @@ pub(crate) fn stored_cursor_to_raw(
         js_safe_seq_f64(cur.rev).map_err(to_js)?
     };
     let pin = if Some(pin_u) == pending_seq { rev } else { js_safe_seq_f64(pin_u).map_err(to_js)? };
-    let map_e = |e: napi::Error| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason);
+    let map_e = |e: napi::Error| napi::Error::new(Code::from(ErrorCode::Internal), e.reason);
     let pos = if Some(pos_u) == pending_seq {
         raw_utf8_str(raw_env, "thisCommit").map_err(map_e)?
     } else {

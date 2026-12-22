@@ -34,7 +34,7 @@ pub(crate) fn ensure_js_hook_env_cleanup(env: &Env) -> Result<(), Code> {
             });
         });
     })
-    .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason.clone()))?;
+    .map_err(|e| napi::Error::new(Code::from(ErrorCode::Internal), e.reason.clone()))?;
     CLEANUP_REGISTERED.with(|s| s.borrow_mut().insert(raw_key));
     Ok(())
 }

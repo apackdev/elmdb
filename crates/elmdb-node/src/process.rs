@@ -289,7 +289,7 @@ fn pin_module() -> io::Result<()> {
 /// Claims the process before this binary opens any database. Each independently loaded binary owns its own claim mutex
 /// and independently acquired OS handle, so only one wins even when first opens race across worker threads.
 pub fn claim() -> Result<(), Code> {
-    claim_process().map_err(|(code, message)| napi::Error::new(Code(code), message))
+    claim_process().map_err(|(code, message)| napi::Error::new(Code::from(code), message))
 }
 
 /// `claim`, answering a refusal as its error code and message

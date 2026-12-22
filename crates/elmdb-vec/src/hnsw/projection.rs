@@ -8,11 +8,72 @@ use super::*;
 #[derive(Debug, Default)]
 pub struct VectorProjection;
 
-/// In-memory `BTreeMap`-backed `KvRead + KvMut` buffer used during [`VectorProjection::rebuild_index`]
-/// so HNSW graph construction mutates neighbor lists directly in RAM (zero per-edge COW leaf loads
-/// or journal buffering) and streams the final strictly-sorted B-tree once via `replace_subdb_sorted`.
-pub(super) struct MemHnswTxn {
-    pub(super) map: BTreeMap<Vec<u8>, Vec<u8>>,
+/// In-memory `KvRead + KvMut` for the entries of one vector index, so that inserting vectors changes neighbor
+/// lists in RAM. Each insert touches some 30 nodes, and the next one often the same ones again.
+///
+/// A rebuild starts empty and streams the sorted result into a new tree. A drain starts [`over`](Self::over)
+/// the current entries, reads each of them from the tree only once as long as they fit in
+/// `MAX_READ_CACHE_BYTES`, and stores each changed one once.
+#[derive(Default)]
+pub(super) struct MemHnswTxn<'a> {
+    /// Changed entries. `None` stands for a deleted one.
+    pub(super) map: HnswEntries,
+    base: Option<Box<ReadEntry<'a>>>,
+}
+
+const MAX_READ_CACHE_BYTES: usize = 16 << 20;
+
+type HnswEntries = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
+type ReadEntry<'a> = dyn Fn(&[u8]) -> std::result::Result<Option<Vec<u8>>, StorageError> + 'a;
+
+impl<'a> MemHnswTxn<'a> {
+    pub(super) fn over<R: KvRead>(txn: &'a R, db: SubDbHandle) -> Self {
+        let seen = std::cell::RefCell::new((HnswEntries::new(), 0));
+        let base = move |key: &[u8]| {
+            if let Some(value) = seen.borrow().0.get(key) {
+                return Ok(value.clone());
+            }
+            let value = txn.get(db, key)?.map(std::borrow::Cow::into_owned);
+            let (entries, bytes) = &mut *seen.borrow_mut();
+            *bytes += key.len() + value.as_ref().map_or(0, Vec::len);
+            if *bytes > MAX_READ_CACHE_BYTES {
+                entries.clear();
+                *bytes = 0;
+            }
+            entries.insert(key.to_vec(), value.clone());
+            Ok(value)
+        };
+        Self { map: BTreeMap::new(), base: Some(Box::new(base)) }
+    }
+
+    /// The entries of an index that was built from nothing.
+    pub(super) fn into_entries(self) -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> {
+        self.map.into_iter().filter_map(|(key, value)| Some((key, value?)))
+    }
+
+    pub(super) fn into_changes(self) -> HnswEntries {
+        self.map
+    }
+
+    fn read(&self, key: &[u8]) -> std::result::Result<Option<elmdb_storage::KvBytes<'_>>, StorageError> {
+        use std::borrow::Cow;
+        match (self.map.get(key), &self.base) {
+            (Some(value), _) => Ok(value.as_deref().map(Cow::Borrowed)),
+            (None, Some(base)) => Ok(base(key)?.map(Cow::Owned)),
+            (None, None) => Ok(None),
+        }
+    }
+}
+
+/// Stores what [`MemHnswTxn::into_changes`] returned.
+pub(super) fn store_changes<W: KvMut>(txn: &mut W, db: SubDbHandle, changes: HnswEntries) -> Result<()> {
+    for (key, value) in changes {
+        match value {
+            Some(value) => txn.put(db, &key, &value)?,
+            None => drop(txn.del(db, &key)?),
+        }
+    }
+    Ok(())
 }
 
 /// Unsupported cursor stub for [`MemHnswTxn`] (HNSW insertion only performs point `get`/`put`/`del`).
@@ -44,15 +105,18 @@ impl<'a> KvCursor<'a> for MemHnswCursor {
     }
 }
 
-impl KvRead for MemHnswTxn {
-    type Cursor<'a> = MemHnswCursor;
+impl KvRead for MemHnswTxn<'_> {
+    type Cursor<'a>
+        = MemHnswCursor
+    where
+        Self: 'a;
 
     fn get(
         &self,
         _db: SubDbHandle,
         key: &[u8],
     ) -> std::result::Result<Option<elmdb_storage::KvBytes<'_>>, StorageError> {
-        Ok(self.map.get(key).map(|v| std::borrow::Cow::Borrowed(v.as_slice())))
+        self.read(key)
     }
 
     fn get_with<R, E>(
@@ -64,10 +128,7 @@ impl KvRead for MemHnswTxn {
     where
         E: From<StorageError>,
     {
-        match self.map.get(key) {
-            Some(v) => Ok(Some(f(v.as_slice())?)),
-            None => Ok(None),
-        }
+        self.read(key)?.map(|value| f(&value)).transpose()
     }
 
     fn get_many_with<K, E>(
@@ -81,7 +142,7 @@ impl KvRead for MemHnswTxn {
         E: From<StorageError>,
     {
         for (i, k) in keys.iter().enumerate() {
-            f(i, self.map.get(k.as_ref()).map(Vec::as_slice))?;
+            f(i, self.read(k.as_ref())?.as_deref())?;
         }
         Ok(())
     }
@@ -91,7 +152,10 @@ impl KvRead for MemHnswTxn {
     }
 
     fn entries(&self, _db: SubDbHandle) -> std::result::Result<u64, StorageError> {
-        Ok(self.map.len() as u64)
+        match self.base {
+            Some(_) => Err(StorageError::InvalidState("MemHnswTxn counts only its own entries".to_owned())),
+            None => Ok(self.map.values().flatten().count() as u64),
+        }
     }
 
     fn txnid(&self) -> u64 {
@@ -107,13 +171,13 @@ impl KvRead for MemHnswTxn {
     }
 }
 
-impl KvMut for MemHnswTxn {
+impl KvMut for MemHnswTxn<'_> {
     fn open_subdb(&mut self, _name: &str, _flags: DbFlags) -> std::result::Result<SubDbHandle, StorageError> {
         Err(StorageError::InvalidState("MemHnswTxn does not support open_subdb".to_owned()))
     }
 
     fn put(&mut self, _db: SubDbHandle, key: &[u8], val: &[u8]) -> std::result::Result<(), StorageError> {
-        self.map.insert(key.to_vec(), val.to_vec());
+        self.map.insert(key.to_vec(), Some(val.to_vec()));
         Ok(())
     }
 
@@ -123,21 +187,35 @@ impl KvMut for MemHnswTxn {
         key: &[u8],
         val: &[u8],
     ) -> std::result::Result<bool, StorageError> {
-        if self.map.contains_key(key) {
+        if self.read(key)?.is_some() {
             return Ok(false);
         }
-        self.map.insert(key.to_vec(), val.to_vec());
+        self.map.insert(key.to_vec(), Some(val.to_vec()));
         Ok(true)
     }
 
     fn del(&mut self, _db: SubDbHandle, key: &[u8]) -> std::result::Result<bool, StorageError> {
-        Ok(self.map.remove(key).is_some())
+        let existed = self.read(key)?.is_some();
+        self.map.insert(key.to_vec(), None);
+        Ok(existed)
     }
 
     fn truncate(&mut self, _db: SubDbHandle) -> std::result::Result<(), StorageError> {
+        self.base = None;
         self.map.clear();
         Ok(())
     }
+}
+
+fn count_range<R: KvRead>(txn: &R, db: SubDbHandle, range: &std::ops::Range<Vec<u8>>) -> Result<u64> {
+    use std::ops::{Bound, ControlFlow};
+    let mut count = 0;
+    let (from, to) = (Bound::Included(&range.start[..]), Bound::Excluded(&range.end[..]));
+    txn.scan_with(db, from, to, false, |_, _| {
+        count += 1;
+        Ok::<_, ElmdbError>(ControlFlow::<()>::Continue(()))
+    })?;
+    Ok(count)
 }
 
 impl<S: KvStore> ExternalProjection<S> for VectorProjection {
@@ -258,7 +336,7 @@ impl<S: KvStore> ExternalProjection<S> for VectorProjection {
         // both double-buffering `Vec<Vec<f32>>` and per-edge journal/COW-leaf amplification on
         // hardwood), then bulk-plant the strictly-sorted B-tree once via `replace_subdb_sorted`.
         let prefix = def.id.0.to_be_bytes();
-        let mut mem = MemHnswTxn { map: BTreeMap::new() };
+        let mut mem = MemHnswTxn::default();
         let mut orphans: Vec<Vec<u8>> = Vec::new();
         let mut max_gen = 0u64;
         {
@@ -281,11 +359,7 @@ impl<S: KvStore> ExternalProjection<S> for VectorProjection {
                     Some(hdr) if hdr.type_id == def.type_id => {
                         if !hdr.is_trashed() {
                             let node_id = insert_hnsw_node(&mut mem, db, &mut meta, ek, chunk, gen_id, &vec)?;
-                            mem.put(
-                                db,
-                                &live_map_key(ek, chunk),
-                                &LiveMapping { node_id: Some(node_id), vec_gen: gen_id }.encode(),
-                            )?;
+                            mem.put(db, &live_map_key(ek, chunk), &LiveMapping::new(gen_id, Some(node_id)).encode())?;
                         }
                     }
                     _ => orphans.push(k.to_vec()),
@@ -299,7 +373,7 @@ impl<S: KvStore> ExternalProjection<S> for VectorProjection {
         meta.next_vec_gen = max_gen.saturating_add(1);
         mem.put(db, &[TAG_META], &meta.encode())?;
 
-        let mut iter = mem.map.into_iter().map(Ok);
+        let mut iter = mem.into_entries().map(Ok);
         txn.replace_subdb_sorted(db, &mut iter)?;
         Ok(())
     }
@@ -394,6 +468,13 @@ impl<S: KvStore> ExternalProjection<S> for VectorProjection {
             return Ok(mismatches);
         }
         let dims = meta.dims as usize;
+        // Graphs by the half of the node IDs they use. A graph that is being deleted has none.
+        let mut graphs: [Option<Graph>; 2] = [None; 2];
+        graphs[meta.graph.half()] = Some(meta.graph);
+        if let Compaction::Copying { graph, .. } = meta.compaction {
+            graphs[graph.half()] = Some(graph);
+        }
+        let deleting = |nid: u32| meta.compaction == Compaction::Clearing && half_of(nid) != meta.graph.half();
 
         // 1. Collect all primary embeddings for LIVE entities of `def.type_id` under `def.id`.
         let prefix = def.id.0.to_be_bytes();
@@ -481,10 +562,18 @@ impl<S: KvStore> ExternalProjection<S> for VectorProjection {
                 if primary.get(&(ek, chunk)) != Some(&lm.vec_gen) {
                     push_mismatch(&mut mismatches, format!("live_map generation mismatch for ({ek:?}, {chunk})"));
                 }
-                if let Some(nid) = lm.node_id {
-                    vectors_by_node.entry(nid).or_default().push((ek, chunk, lm.vec_gen));
-                } else {
-                    expected_pending.insert((ek, chunk), lm.vec_gen);
+                match lm.nodes[meta.graph.half()] {
+                    Some(nid) => vectors_by_node.entry(nid).or_default().push((ek, chunk, lm.vec_gen)),
+                    None => drop(expected_pending.insert((ek, chunk), lm.vec_gen)),
+                }
+                if meta.is_copied((ek, chunk)) {
+                    let copy = lm.nodes[1 - meta.graph.half()];
+                    if let Some(nid) = copy {
+                        vectors_by_node.entry(nid).or_default().push((ek, chunk, lm.vec_gen));
+                    }
+                    if copy.is_some() != lm.nodes[meta.graph.half()].is_some() {
+                        push_mismatch(&mut mismatches, format!("vector ({ek:?}, {chunk}) is in one HNSW graph of two"));
+                    }
                 }
                 if mismatches.len() >= MAX_MISMATCHES {
                     return Ok(mismatches);
@@ -512,6 +601,10 @@ impl<S: KvStore> ExternalProjection<S> for VectorProjection {
                     break;
                 }
                 member_entry_count += 1;
+                if k.get(1..5).is_some_and(|id| deleting(u32::from_be_bytes(id.try_into().expect("4")))) {
+                    step = cur.next()?;
+                    continue;
+                }
                 if k.len() == 5 {
                     let nid = u32::from_be_bytes(k[1..5].try_into().expect("4"));
                     match decode_u32(&v) {
@@ -542,8 +635,8 @@ impl<S: KvStore> ExternalProjection<S> for VectorProjection {
         let mut tree_links: FxHashMap<u32, (Option<u32>, u8)> = FxHashMap::default();
         let mut shared_nodes: FxHashSet<u32> = FxHashSet::default();
         let mut node_entry_count = 0u64;
-        let mut actual_live_nodes = 0u64;
-        let mut actual_dead_nodes = 0u64;
+        let mut live_nodes = [0u64; 2];
+        let mut dead_nodes = [0u64; 2];
         let mut expected_vec_buf: Vec<u8> = Vec::new();
         let mut actual_vec_buf: Vec<u8> = Vec::new();
         {
@@ -559,10 +652,23 @@ impl<S: KvStore> ExternalProjection<S> for VectorProjection {
                 }
                 node_entry_count += 1;
                 let nid = u32::from_be_bytes(k[1..5].try_into().expect("4"));
-                if nid >= meta.next_node_id {
+                if deleting(nid) {
+                    step = cur.next()?;
+                    continue;
+                }
+                let half = half_of(nid);
+                let Some(graph) = graphs[half] else {
+                    push_mismatch(&mut mismatches, format!("HNSW node {nid} belongs to no graph"));
+                    if mismatches.len() >= MAX_MISMATCHES {
+                        return Ok(mismatches);
+                    }
+                    step = cur.next()?;
+                    continue;
+                };
+                if nid >= graph.next_node_id {
                     push_mismatch(
                         &mut mismatches,
-                        format!("HNSW node {nid} >= meta.next_node_id {}", meta.next_node_id),
+                        format!("HNSW node {nid} >= meta.next_node_id {}", graph.next_node_id),
                     );
                 }
                 let node = match PackedHnswNode::decode(&v, dims) {
@@ -592,15 +698,15 @@ impl<S: KvStore> ExternalProjection<S> for VectorProjection {
                 if !quant_matches {
                     push_mismatch(&mut mismatches, format!("HNSW node {nid} quantization mismatch"));
                 }
-                if node.level > meta.max_level {
+                if node.level > graph.max_level {
                     push_mismatch(
                         &mut mismatches,
-                        format!("HNSW node {nid} level {} > meta.max_level {}", node.level, meta.max_level),
+                        format!("HNSW node {nid} level {} > meta.max_level {}", node.level, graph.max_level),
                     );
                 }
                 actual_vec_buf.clear();
                 node.vec.encode(&mut actual_vec_buf);
-                match txn.get(db, &vec_key(&node.vec))? {
+                match txn.get(db, &vec_key(half, &node.vec))? {
                     Some(raw) if decode_u32(&raw).ok() == Some(nid) => {}
                     _ => push_mismatch(&mut mismatches, format!("HNSW node {nid} cannot be found by its vector")),
                 }
@@ -616,9 +722,9 @@ impl<S: KvStore> ExternalProjection<S> for VectorProjection {
                     push_mismatch(&mut mismatches, format!("HNSW node {nid} metadata mismatch for {vectors:?}"));
                 }
                 if vectors.is_empty() {
-                    actual_dead_nodes += 1;
+                    dead_nodes[half] += 1;
                 } else {
-                    actual_live_nodes += 1;
+                    live_nodes[half] += 1;
                 }
                 for &(ek, chunk, _) in vectors {
                     let Some(raw_emb) = txn.get(dbs.embeddings, &primary_emb_key(def.id, ek, chunk))? else {
@@ -685,31 +791,26 @@ impl<S: KvStore> ExternalProjection<S> for VectorProjection {
                 push_mismatch(&mut mismatches, format!("members recorded for HNSW node {nid}, which is not shared"));
             }
         }
-        let actual_live_vectors = vectors_by_node.values().map(Vec::len).sum::<usize>() as u64;
-        if actual_live_vectors != meta.live_vectors {
-            push_mismatch(
-                &mut mismatches,
-                format!("meta.live_vectors {} != actual live vectors {actual_live_vectors}", meta.live_vectors),
-            );
-        }
-        if actual_live_nodes != meta.live_nodes {
-            push_mismatch(
-                &mut mismatches,
-                format!("meta.live_nodes {} != actual live nodes {actual_live_nodes}", meta.live_nodes),
-            );
-        }
-        if actual_dead_nodes != meta.dead_nodes {
-            push_mismatch(
-                &mut mismatches,
-                format!("meta.dead_nodes {} != actual dead nodes {actual_dead_nodes}", meta.dead_nodes),
-            );
+        for graph in graphs.iter().flatten() {
+            let half = graph.half();
+            let of_graph = vectors_by_node.iter().filter(|&(&nid, _)| half_of(nid) == half);
+            let live_vectors = of_graph.map(|(_, vectors)| vectors.len() as u64).sum::<u64>();
+            for (name, recorded, actual) in [
+                ("live_vectors", graph.live_vectors, live_vectors),
+                ("live_nodes", graph.live_nodes, live_nodes[half]),
+                ("dead_nodes", graph.dead_nodes, dead_nodes[half]),
+            ] {
+                if recorded != actual {
+                    push_mismatch(&mut mismatches, format!("meta.{name} {recorded} != actual {actual}"));
+                }
+            }
         }
 
         // Verify all neighbor pointers resolve to existing nodes with `target_level >= layer`.
         'edges: for (&nid, layers) in &all_neighbors {
             for (l, layer) in layers.iter().enumerate() {
                 for &nb in layer {
-                    match all_node_levels.get(&nb) {
+                    match all_node_levels.get(&nb).filter(|_| half_of(nb) == half_of(nid)) {
                         None => push_mismatch(
                             &mut mismatches,
                             format!("HNSW node {nid} layer {l} has dangling neighbor {nb}"),
@@ -730,74 +831,78 @@ impl<S: KvStore> ExternalProjection<S> for VectorProjection {
         // Verify the entry point and that search can reach every node from it. `insert_hnsw_node` gives every node but
         // the first a parent on layer 0, and pruning keeps that edge in both directions, so following layer-0
         // edges the way they point must reach the whole graph.
-        match meta.entry_point {
-            None => {
-                if !all_node_levels.is_empty() {
-                    push_mismatch(
-                        &mut mismatches,
-                        format!("meta.entry_point is None but {} HNSW nodes exist", all_node_levels.len()),
-                    );
-                }
-            }
-            Some(ep) => match all_node_levels.get(&ep) {
-                None => push_mismatch(&mut mismatches, format!("meta.entry_point {ep} missing from TAG_NODES")),
-                Some(&ep_level) => {
-                    if ep_level != meta.max_level {
+        for graph in graphs.iter().flatten() {
+            let of_graph = |nid: u32| half_of(nid) == graph.half();
+            let node_count = all_node_levels.keys().filter(|&&nid| of_graph(nid)).count();
+            match graph.entry_point {
+                None => {
+                    if node_count > 0 {
                         push_mismatch(
                             &mut mismatches,
-                            format!("meta.entry_point {ep} level {ep_level} != meta.max_level {}", meta.max_level),
+                            format!("meta.entry_point is None but {node_count} HNSW nodes exist"),
                         );
                     }
-                    let layer0 = |nid: u32| all_neighbors.get(&nid).and_then(|layers| layers.first());
-                    let linked = |from: u32, to: u32| layer0(from).is_some_and(|layer| layer.contains(&to));
-                    let mut child_counts: FxHashMap<u32, usize> = FxHashMap::default();
-                    let mut roots = 0usize;
-                    for (&nid, &(parent, _)) in &tree_links {
-                        let Some(parent) = parent else {
-                            roots += 1;
-                            continue;
-                        };
-                        *child_counts.entry(parent).or_default() += 1;
-                        if !linked(nid, parent) || !linked(parent, nid) {
+                }
+                Some(ep) => match all_node_levels.get(&ep) {
+                    None => push_mismatch(&mut mismatches, format!("meta.entry_point {ep} missing from TAG_NODES")),
+                    Some(&ep_level) => {
+                        if ep_level != graph.max_level {
                             push_mismatch(
                                 &mut mismatches,
-                                format!("HNSW node {nid} and its parent {parent} are not linked both ways"),
+                                format!("meta.entry_point {ep} level {ep_level} != meta.max_level {}", graph.max_level),
                             );
                         }
-                    }
-                    if roots != 1 {
-                        push_mismatch(&mut mismatches, format!("HNSW spanning tree has {roots} roots"));
-                    }
-                    for (&nid, &(_, children)) in &tree_links {
-                        let actual = child_counts.get(&nid).copied().unwrap_or(0);
-                        if actual != children as usize {
-                            push_mismatch(
-                                &mut mismatches,
-                                format!("HNSW node {nid} records {children} children but has {actual}"),
-                            );
-                        }
-                    }
-                    let mut visited: FxHashSet<u32> = FxHashSet::default();
-                    let mut stack = vec![ep];
-                    visited.insert(ep);
-                    while let Some(u) = stack.pop() {
-                        for &v in layer0(u).into_iter().flatten() {
-                            if all_node_levels.contains_key(&v) && visited.insert(v) {
-                                stack.push(v);
+                        let layer0 = |nid: u32| all_neighbors.get(&nid).and_then(|layers| layers.first());
+                        let linked = |from: u32, to: u32| layer0(from).is_some_and(|layer| layer.contains(&to));
+                        let mut child_counts: FxHashMap<u32, usize> = FxHashMap::default();
+                        let mut roots = 0usize;
+                        for (&nid, &(parent, _)) in tree_links.iter().filter(|&(&nid, _)| of_graph(nid)) {
+                            let Some(parent) = parent else {
+                                roots += 1;
+                                continue;
+                            };
+                            *child_counts.entry(parent).or_default() += 1;
+                            if !linked(nid, parent) || !linked(parent, nid) {
+                                push_mismatch(
+                                    &mut mismatches,
+                                    format!("HNSW node {nid} and its parent {parent} are not linked both ways"),
+                                );
                             }
                         }
+                        if roots != 1 {
+                            push_mismatch(&mut mismatches, format!("HNSW spanning tree has {roots} roots"));
+                        }
+                        for (&nid, &(_, children)) in tree_links.iter().filter(|&(&nid, _)| of_graph(nid)) {
+                            let actual = child_counts.get(&nid).copied().unwrap_or(0);
+                            if actual != children as usize {
+                                push_mismatch(
+                                    &mut mismatches,
+                                    format!("HNSW node {nid} records {children} children but has {actual}"),
+                                );
+                            }
+                        }
+                        let mut visited: FxHashSet<u32> = FxHashSet::default();
+                        let mut stack = vec![ep];
+                        visited.insert(ep);
+                        while let Some(u) = stack.pop() {
+                            for &v in layer0(u).into_iter().flatten() {
+                                if all_node_levels.contains_key(&v) && visited.insert(v) {
+                                    stack.push(v);
+                                }
+                            }
+                        }
+                        if visited.len() < node_count {
+                            push_mismatch(
+                                &mut mismatches,
+                                format!(
+                                    "HNSW graph has {} node(s) unreachable from entry_point {ep}",
+                                    node_count - visited.len()
+                                ),
+                            );
+                        }
                     }
-                    if visited.len() < all_node_levels.len() {
-                        push_mismatch(
-                            &mut mismatches,
-                            format!(
-                                "HNSW graph has {} node(s) unreachable from entry_point {ep}",
-                                all_node_levels.len() - visited.len()
-                            ),
-                        );
-                    }
-                }
-            },
+                },
+            }
         }
 
         // 4. Scan ALL `TAG_PENDING` entries and verify exact parity with `meta.pending_count` and `TAG_LIVE_MAP`.
@@ -862,7 +967,12 @@ impl<S: KvStore> ExternalProjection<S> for VectorProjection {
                 push_mismatch(&mut mismatches, format!("unknown HNSW table tag 0x{:02x}", k[0]));
             }
         }
-        let vec_key_count = node_entry_count;
+        let mut vec_key_count = node_entry_count;
+        if meta.compaction == Compaction::Clearing {
+            // Nodes, members and vector keys go in this order, so the last ones can outnumber the nodes.
+            let [nodes, _, vec_keys] = graph_ranges(1 - meta.graph.half());
+            vec_key_count = vec_key_count - count_range(txn, db, &nodes)? + count_range(txn, db, &vec_keys)?;
+        }
         let expected_entries = has_meta
             + node_entry_count
             + vec_key_count

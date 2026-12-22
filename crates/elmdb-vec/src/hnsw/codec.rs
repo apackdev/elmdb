@@ -1,26 +1,115 @@
 use super::*;
 
-const HNSW_META_LEN: usize = 63;
+const HNSW_META_LEN: usize = 120;
 /// Bytes before the quantized vector: entity, chunk, vec_gen, level, shared, parent, children.
 pub(super) const NODE_HEADER_LEN: usize = 27;
-const NO_PARENT: u32 = u32::MAX;
+/// Stands for "no node" in a stored node ID.
+const NO_NODE: u32 = u32::MAX;
+/// The top bit of a node ID tells which of the two graphs an index can have at a time it belongs to.
+const GRAPH_BIT: u32 = 1 << 31;
+
+/// An embedding: its entity and chunk.
+pub type VectorKey = (EntityKey, u32);
+
+/// Metadata of one graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Graph {
+    /// Its top bit is that of every node in this graph.
+    pub next_node_id: u32,
+    pub entry_point: Option<u32>,
+    pub max_level: u8,
+    /// Nodes with at least one live vector. Equal vectors share a node.
+    pub live_nodes: u64,
+    /// Nodes whose vectors are all gone.
+    pub dead_nodes: u64,
+    /// Live vectors in the graph, which is `live_nodes` plus every further vector on a shared node.
+    pub live_vectors: u64,
+}
+
+impl Graph {
+    pub(super) fn new(half: usize) -> Self {
+        Self {
+            next_node_id: if half == 0 { 0 } else { GRAPH_BIT },
+            entry_point: None,
+            max_level: 0,
+            live_nodes: 0,
+            dead_nodes: 0,
+            live_vectors: 0,
+        }
+    }
+
+    /// 0 or 1: the half of all node IDs that this graph uses.
+    pub(super) fn half(&self) -> usize {
+        half_of(self.next_node_id)
+    }
+
+    pub(super) fn allocate_node_id(&mut self) -> Result<u32> {
+        let id = self.next_node_id;
+        if id | GRAPH_BIT == NO_NODE {
+            return Err(ElmdbError::new(ErrorCode::StorageFull, "HNSW NodeId space exhausted; compact required"));
+        }
+        self.next_node_id += 1;
+        Ok(id)
+    }
+
+    fn encode(&self, buf: &mut [u8]) {
+        buf[0..4].copy_from_slice(&self.next_node_id.to_le_bytes());
+        buf[4..8].copy_from_slice(&self.entry_point.unwrap_or(NO_NODE).to_le_bytes());
+        buf[8] = self.max_level;
+        buf[9..17].copy_from_slice(&self.live_nodes.to_le_bytes());
+        buf[17..25].copy_from_slice(&self.dead_nodes.to_le_bytes());
+        buf[25..33].copy_from_slice(&self.live_vectors.to_le_bytes());
+    }
+
+    fn decode(raw: &[u8]) -> Result<Self> {
+        let entry_point = u32::from_le_bytes(raw[4..8].try_into().expect("4"));
+        let max_level = raw[8];
+        if max_level > HNSW_MAX_LEVEL {
+            return Err(ElmdbError::new(ErrorCode::Corrupted, "hnsw meta bounds check failed"));
+        }
+        Ok(Self {
+            next_node_id: u32::from_le_bytes(raw[0..4].try_into().expect("4")),
+            entry_point: (entry_point != NO_NODE).then_some(entry_point),
+            max_level,
+            live_nodes: u64::from_le_bytes(raw[9..17].try_into().expect("8")),
+            dead_nodes: u64::from_le_bytes(raw[17..25].try_into().expect("8")),
+            live_vectors: u64::from_le_bytes(raw[25..33].try_into().expect("8")),
+        })
+    }
+}
+
+/// 0 or 1: the graph that `node_id` belongs to.
+pub(super) fn half_of(node_id: u32) -> usize {
+    usize::from(node_id & GRAPH_BIT != 0)
+}
+
+/// How far the removal of dead nodes has come. [`compact_step`] does it a few vectors at a time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Compaction {
+    Idle,
+    /// The live vectors are being copied into a second graph, in key order. Searches use the first one.
+    ///
+    /// The second graph also gets every change to a vector it has: those up to `copied_to`, and those after
+    /// `end`, the last vector there was at the start. A vector in between is still to be copied.
+    Copying {
+        graph: Graph,
+        copied_to: Option<VectorKey>,
+        end: VectorKey,
+    },
+    /// Searches use the second graph, and the first one is being deleted.
+    Clearing,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HnswMeta {
     pub dims: u32,
     pub quantization: Quantization,
     pub seed: u64,
-    pub next_node_id: u32,
     pub next_vec_gen: u64,
-    pub entry_point: Option<u32>,
-    pub max_level: u8,
-    /// Graph nodes with at least one live vector. Equal vectors share a node.
-    pub live_nodes: u64,
-    /// Graph nodes whose vectors are all gone.
-    pub dead_nodes: u64,
     pub pending_count: u64,
-    /// Live vectors in the graph, which is `live_nodes` plus every further vector on a shared node.
-    pub live_vectors: u64,
+    /// The graph that searches use.
+    pub graph: Graph,
+    pub compaction: Compaction,
 }
 
 impl HnswMeta {
@@ -29,20 +118,47 @@ impl HnswMeta {
             dims,
             quantization,
             seed,
-            next_node_id: 0,
             next_vec_gen: 1,
-            entry_point: None,
-            max_level: 0,
-            live_nodes: 0,
-            dead_nodes: 0,
             pending_count: 0,
-            live_vectors: 0,
+            graph: Graph::new(0),
+            compaction: Compaction::Idle,
         }
     }
 
+    /// Whether [`compact_step`] has work to do.
     pub fn should_compact(&self) -> bool {
-        let total = self.live_nodes.saturating_add(self.dead_nodes);
-        total > COMPACT_MIN_NODES && self.dead_nodes.saturating_mul(4) >= total
+        let total = self.graph.live_nodes.saturating_add(self.graph.dead_nodes);
+        self.compaction != Compaction::Idle
+            || (total > COMPACT_MIN_NODES && self.graph.dead_nodes.saturating_mul(4) >= total)
+    }
+
+    /// Whether changes to `vector` must also reach the graph under construction.
+    pub(super) fn is_copied(&self, vector: VectorKey) -> bool {
+        matches!(self.compaction, Compaction::Copying { copied_to, end, .. }
+            if copied_to.is_some_and(|last| vector <= last) || vector > end)
+    }
+
+    /// Exchanges `self.graph` with the graph under construction, if there is one.
+    pub(super) fn swap_graphs(&mut self) {
+        if let Compaction::Copying { graph, .. } = &mut self.compaction {
+            std::mem::swap(&mut self.graph, graph);
+        }
+    }
+
+    /// Runs `change` with `self.graph` as each graph that has `vector`, or gets it before the other vectors
+    /// are copied.
+    pub(super) fn in_each_graph(
+        &mut self,
+        vector: VectorKey,
+        mut change: impl FnMut(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        change(self)?;
+        if self.is_copied(vector) {
+            self.swap_graphs();
+            change(self)?;
+            self.swap_graphs();
+        }
+        Ok(())
     }
 
     pub(super) fn encode(self) -> [u8; HNSW_META_LEN] {
@@ -50,22 +166,22 @@ impl HnswMeta {
         buf[0..4].copy_from_slice(&self.dims.to_le_bytes());
         buf[4] = self.quantization.tag();
         buf[5..13].copy_from_slice(&self.seed.to_le_bytes());
-        buf[13..17].copy_from_slice(&self.next_node_id.to_le_bytes());
-        buf[17..25].copy_from_slice(&self.next_vec_gen.to_le_bytes());
-        match self.entry_point {
-            Some(ep) => {
-                buf[25] = 1;
-                buf[26..30].copy_from_slice(&ep.to_le_bytes());
+        buf[13..21].copy_from_slice(&self.next_vec_gen.to_le_bytes());
+        buf[21..29].copy_from_slice(&self.pending_count.to_le_bytes());
+        self.graph.encode(&mut buf[29..62]);
+        match self.compaction {
+            Compaction::Idle => {}
+            Compaction::Copying { graph, copied_to, end } => {
+                buf[62] = if copied_to.is_some() { 2 } else { 1 };
+                graph.encode(&mut buf[63..96]);
+                let (entity, chunk) = copied_to.unwrap_or((EntityKey(0), 0));
+                buf[96..104].copy_from_slice(&entity.0.to_le_bytes());
+                buf[104..108].copy_from_slice(&chunk.to_le_bytes());
+                buf[108..116].copy_from_slice(&end.0.0.to_le_bytes());
+                buf[116..120].copy_from_slice(&end.1.to_le_bytes());
             }
-            None => {
-                buf[25] = 0;
-            }
+            Compaction::Clearing => buf[62] = 3,
         }
-        buf[30] = self.max_level;
-        buf[31..39].copy_from_slice(&self.live_nodes.to_le_bytes());
-        buf[39..47].copy_from_slice(&self.dead_nodes.to_le_bytes());
-        buf[47..55].copy_from_slice(&self.pending_count.to_le_bytes());
-        buf[55..63].copy_from_slice(&self.live_vectors.to_le_bytes());
         buf
     }
 
@@ -73,36 +189,37 @@ impl HnswMeta {
         if raw.len() != HNSW_META_LEN {
             return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt hnsw meta"));
         }
-        let dims = u32::from_le_bytes(raw[0..4].try_into().expect("4"));
-        let quantization = Quantization::from_tag(raw[4])?;
-        let seed = u64::from_le_bytes(raw[5..13].try_into().expect("8"));
-        let next_node_id = u32::from_le_bytes(raw[13..17].try_into().expect("4"));
-        let next_vec_gen = u64::from_le_bytes(raw[17..25].try_into().expect("8"));
-        let entry_point = match raw[25] {
-            0 => None,
-            1 => Some(u32::from_le_bytes(raw[26..30].try_into().expect("4"))),
-            other => return Err(ElmdbError::new(ErrorCode::Corrupted, format!("corrupt ep flag {other}"))),
+        let vector_at = |at: usize| -> VectorKey {
+            let entity = u64::from_le_bytes(raw[at..at + 8].try_into().expect("8"));
+            (EntityKey(entity), u32::from_le_bytes(raw[at + 8..at + 12].try_into().expect("4")))
         };
-        let max_level = raw[30];
-        let live_nodes = u64::from_le_bytes(raw[31..39].try_into().expect("8"));
-        let dead_nodes = u64::from_le_bytes(raw[39..47].try_into().expect("8"));
-        let pending_count = u64::from_le_bytes(raw[47..55].try_into().expect("8"));
-        let live_vectors = u64::from_le_bytes(raw[55..63].try_into().expect("8"));
-        if dims == 0 || dims > 16_384 || max_level > HNSW_MAX_LEVEL || next_vec_gen == 0 {
+        let dims = u32::from_le_bytes(raw[0..4].try_into().expect("4"));
+        let next_vec_gen = u64::from_le_bytes(raw[13..21].try_into().expect("8"));
+        let graph = Graph::decode(&raw[29..62])?;
+        let compaction = match raw[62] {
+            0 => Compaction::Idle,
+            tag @ (1 | 2) => Compaction::Copying {
+                graph: Graph::decode(&raw[63..96])?,
+                copied_to: (tag == 2).then(|| vector_at(96)),
+                end: vector_at(108),
+            },
+            3 => Compaction::Clearing,
+            other => return Err(ElmdbError::new(ErrorCode::Corrupted, format!("corrupt compaction state {other}"))),
+        };
+        if dims == 0 || dims > 16_384 || next_vec_gen == 0 {
             return Err(ElmdbError::new(ErrorCode::Corrupted, "hnsw meta bounds check failed"));
+        }
+        if matches!(compaction, Compaction::Copying { graph: other, .. } if other.half() == graph.half()) {
+            return Err(ElmdbError::new(ErrorCode::Corrupted, "both hnsw graphs use the same node IDs"));
         }
         Ok(Self {
             dims,
-            quantization,
-            seed,
-            next_node_id,
+            quantization: Quantization::from_tag(raw[4])?,
+            seed: u64::from_le_bytes(raw[5..13].try_into().expect("8")),
             next_vec_gen,
-            entry_point,
-            max_level,
-            live_nodes,
-            dead_nodes,
-            pending_count,
-            live_vectors,
+            pending_count: u64::from_le_bytes(raw[21..29].try_into().expect("8")),
+            graph,
+            compaction,
         })
     }
 }
@@ -137,7 +254,7 @@ impl PackedHnswNode {
         out.extend_from_slice(&self.vec_gen.to_le_bytes());
         out.push(self.level);
         out.push(u8::from(self.shared));
-        out.extend_from_slice(&self.parent.unwrap_or(NO_PARENT).to_le_bytes());
+        out.extend_from_slice(&self.parent.unwrap_or(NO_NODE).to_le_bytes());
         out.push(self.children);
         self.vec.encode(&mut out);
         out.push(self.neighbors.len() as u8);
@@ -210,7 +327,7 @@ impl<'a> BorrowedHnswNode<'a> {
             other => return Err(ElmdbError::new(ErrorCode::Corrupted, format!("corrupt hnsw shared flag {other}"))),
         };
         let parent = u32::from_le_bytes(raw[22..26].try_into().expect("4"));
-        let parent = (parent != NO_PARENT).then_some(parent);
+        let parent = (parent != NO_NODE).then_some(parent);
         let children = raw[26];
         let mut pos = NODE_HEADER_LEN;
         let vec = QuantVecRef::decode(raw, &mut pos, expected_dims)?;
@@ -305,37 +422,43 @@ pub(super) fn peek_node_entity(raw: &[u8]) -> Result<Option<EntityKey>> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct LiveMapping {
-    pub(super) node_id: Option<u32>,
+    /// The node that holds the vector in either graph, by [`Graph::half`]. Only the entry of a graph that has
+    /// the vector counts: a graph that was deleted, or that the vector is not copied to yet, may leave a stale
+    /// one. A pending vector has none.
+    pub(super) nodes: [Option<u32>; 2],
     pub(super) vec_gen: u64,
 }
 
 impl LiveMapping {
-    pub(super) fn encode(self) -> [u8; 13] {
-        let mut buf = [0u8; 13];
-        match self.node_id {
-            Some(id) => {
-                buf[0] = 1;
-                buf[1..5].copy_from_slice(&id.to_le_bytes());
-            }
-            None => {
-                buf[0] = 0;
-            }
+    pub(super) fn new(vec_gen: u64, node_id: Option<u32>) -> Self {
+        let mut nodes = [None; 2];
+        if let Some(id) = node_id {
+            nodes[half_of(id)] = Some(id);
         }
-        buf[5..13].copy_from_slice(&self.vec_gen.to_le_bytes());
+        Self { nodes, vec_gen }
+    }
+
+    pub(super) fn encode(self) -> [u8; 16] {
+        let mut buf = [0u8; 16];
+        buf[0..4].copy_from_slice(&self.nodes[0].unwrap_or(NO_NODE).to_le_bytes());
+        buf[4..8].copy_from_slice(&self.nodes[1].unwrap_or(NO_NODE).to_le_bytes());
+        buf[8..16].copy_from_slice(&self.vec_gen.to_le_bytes());
         buf
     }
 
     pub(super) fn decode(raw: &[u8]) -> Result<Self> {
-        if raw.len() != 13 {
+        if raw.len() != 16 {
             return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt live_map entry"));
         }
-        let node_id = match raw[0] {
-            0 => None,
-            1 => Some(u32::from_le_bytes(raw[1..5].try_into().expect("4"))),
-            other => return Err(ElmdbError::new(ErrorCode::Corrupted, format!("corrupt live_map flag {other}"))),
+        let node = |at: usize| {
+            let id = u32::from_le_bytes(raw[at..at + 4].try_into().expect("4"));
+            (id != NO_NODE).then_some(id)
         };
-        let vec_gen = u64::from_le_bytes(raw[5..13].try_into().expect("8"));
-        Ok(Self { node_id, vec_gen })
+        let nodes = [node(0), node(4)];
+        if nodes.iter().enumerate().any(|(half, id)| id.is_some_and(|id| half_of(id) != half)) {
+            return Err(ElmdbError::new(ErrorCode::Corrupted, "live_map entry names a node of the wrong graph"));
+        }
+        Ok(Self { nodes, vec_gen: u64::from_le_bytes(raw[8..16].try_into().expect("8")) })
     }
 }
 
@@ -399,15 +522,33 @@ pub(super) fn live_map_key(entity: EntityKey, chunk: u32) -> [u8; 13] {
     k
 }
 
-/// `TAG_VEC_KEYS || digest`: finds the node that already holds a vector.
-pub(super) fn vec_key(vec: &QuantVec) -> [u8; 17] {
+pub(super) fn decode_live_map_key(k: &[u8]) -> Result<VectorKey> {
+    if k.len() != 13 || k[0] != TAG_LIVE_MAP {
+        return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt live_map key"));
+    }
+    Ok((EntityKey::from_be_bytes(k[1..9].try_into().expect("8")), u32::from_be_bytes(k[9..13].try_into().expect("4"))))
+}
+
+/// `TAG_VEC_KEYS || half || digest`: finds the node of a graph that already holds a vector.
+pub(super) fn vec_key(half: usize, vec: &QuantVec) -> [u8; 18] {
     let mut bytes = Vec::with_capacity(vec.encoded_len());
     vec.encode(&mut bytes);
     let digest = Sha256::digest(&bytes);
-    let mut k = [0u8; 17];
+    let mut k = [0u8; 18];
     k[0] = TAG_VEC_KEYS;
-    k[1..17].copy_from_slice(&digest[..16]);
+    k[1] = half as u8;
+    k[2..18].copy_from_slice(&digest[..16]);
     k
+}
+
+/// The key ranges that hold one graph and nothing else.
+pub(super) fn graph_ranges(half: usize) -> [std::ops::Range<Vec<u8>>; 3] {
+    let by_node = |tag: u8| match half {
+        0 => vec![tag]..vec![tag, 0x80],
+        _ => vec![tag, 0x80]..vec![tag + 1],
+    };
+    let vec_keys = vec![TAG_VEC_KEYS, half as u8]..vec![TAG_VEC_KEYS, half as u8 + 1];
+    [by_node(TAG_NODES), by_node(TAG_MEMBERS), vec_keys]
 }
 
 /// `TAG_MEMBERS || NodeId`: the number of live vectors on a shared node.

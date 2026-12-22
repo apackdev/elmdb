@@ -5,8 +5,11 @@ impl Database {
     // Maintenance, Integrity, Stats & Backup
     // -----------------------------------------------------------------------
 
-    /// Drives one cooperative bounded chunk of deferred index builds, HNSW pending drains, and PageRank pushes,
-    /// notifying `LiveQueryHub` immediately per committed maintenance transaction!
+    /// Drives one cooperative bounded chunk of deferred index builds, HNSW pending drains, HNSW compaction, and
+    /// PageRank pushes, notifying `LiveQueryHub` immediately per committed maintenance transaction!
+    ///
+    /// Returns `true` while there is more to do. No commit handles more than `max_entities` entities or vectors,
+    /// and vector commits stop at a smaller number of their own.
     pub fn drive_background_work(&self, max_entities: usize) -> Result<bool> {
         let eng = self.enter_op()?;
         self.require_writable()?;
@@ -37,7 +40,7 @@ impl Database {
                                 } else {
                                     DEFAULT_DRAIN_BATCH
                                 };
-                            Ok(Some(batch))
+                            Ok(Some(batch.min(max_entities.max(1))))
                         })
                     })?;
                     let Some(adaptive_batch) = adaptive_batch else {
@@ -64,15 +67,16 @@ impl Database {
                     if dr.processed > 0 || dr.needs_compaction {
                         more = true;
                         if dr.needs_compaction {
-                            let Some((_, cmr)) = ignore_stale_index_race(
+                            let max_vectors = DEFAULT_DRAIN_BATCH.min(max_entities.max(1));
+                            let Some((step, receipt)) = ignore_stale_index_race(
                                 &eng,
                                 snap_epoch,
-                                elmdb_vec::compact_now_with_receipt(&eng, def.id),
+                                elmdb_vec::compact_step_with_receipt(&eng, def.id, max_vectors),
                             )?
                             else {
                                 continue;
                             };
-                            self.hub.notify_schema_change_with_maint(cmr.seq, cmr.schema_epoch, cmr.maint_seq, now_ms);
+                            self.notify_compact_step(def.id, step, receipt, now_ms);
                         }
                     }
                 }
@@ -104,6 +108,19 @@ impl Database {
             }
         }
         Ok(more)
+    }
+
+    fn notify_compact_step(
+        &self,
+        index_id: IndexId,
+        step: elmdb_vec::CompactStep,
+        receipt: Option<elmdb_engine::MaintReceipt>,
+        now_ms: u64,
+    ) {
+        let Some(mr) = receipt else { return };
+        // Only a step that gives searches another graph can change what a watched query returns.
+        let key = if step.switched_graph { &[0x01][..] } else { elmdb_vec::hnsw::RANGE_ALL.1 };
+        self.hub.notify_subdb_write_with_maint(mr.seq, mr.schema_epoch, mr.maint_seq, index_id, key, now_ms);
     }
 
     /// Drains up to `max_batch` pending vector index entries for `index_name` WITHOUT triggering
@@ -196,16 +213,18 @@ impl Database {
                             break dr.needs_compaction;
                         }
                     };
-                    if needs_compact {
-                        let Some((_, cmr)) = ignore_stale_index_race(
+                    let mut needs_compact = needs_compact;
+                    while needs_compact {
+                        let Some((step, receipt)) = ignore_stale_index_race(
                             &eng,
                             snap_epoch,
-                            elmdb_vec::compact_now_with_receipt(&eng, def.id),
+                            elmdb_vec::compact_step_with_receipt(&eng, def.id, DEFAULT_DRAIN_BATCH),
                         )?
                         else {
-                            continue;
+                            break;
                         };
-                        self.hub.notify_schema_change_with_maint(cmr.seq, cmr.schema_epoch, cmr.maint_seq, now_ms);
+                        self.notify_compact_step(def.id, step, receipt, now_ms);
+                        needs_compact = step.needs_compaction;
                     }
                 }
                 IndexKind::Rank { .. } => {

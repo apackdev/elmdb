@@ -959,10 +959,10 @@ fn search_near_inner<R: KvRead>(
 
     // Fast path: tight predicate filter (`|allowed| <= 2048`) OR ultra-low selectivity against
     // `live_vectors + pending_count` (or empty HNSW graph where probing `allowed` beats scanning all `TAG_PENDING`)!
-    let total_live_vectors = meta.live_vectors.saturating_add(meta.pending_count);
+    let total_live_vectors = meta.graph.live_vectors.saturating_add(meta.pending_count);
     if let Some(allowed) = candidates
         && (should_exact_scan(allowed.len(), total_live_vectors)
-            || (meta.entry_point.is_none() && (allowed.len() as u64) < meta.pending_count))
+            || (meta.graph.entry_point.is_none() && (allowed.len() as u64) < meta.pending_count))
     {
         return scan_exact(txn, dbs, db, def.id, &q, opts, ExactScan::Allowed, budget, |_, _| {});
     }
@@ -978,22 +978,22 @@ fn search_near_inner<R: KvRead>(
     }
     // The beam walks nodes, so estimate how many of them hold an allowed vector.
     let matching_nodes = candidates.map(|allowed| {
-        let vectors_per_node = meta.live_vectors.max(1) as f64 / meta.live_nodes.max(1) as f64;
+        let vectors_per_node = meta.graph.live_vectors.max(1) as f64 / meta.graph.live_nodes.max(1) as f64;
         (allowed.len() as f64 / vectors_per_node).ceil() as usize
     });
     let (ef_eff, max_visits, enable_two_hop) =
-        compute_filtered_ann_params(meta.live_nodes, meta.dead_nodes, matching_nodes, rerank_k);
+        compute_filtered_ann_params(meta.graph.live_nodes, meta.graph.dead_nodes, matching_nodes, rerank_k);
     let mut pool: FxHashMap<(EntityKey, u32), f32> = FxHashMap::default();
 
     // 1. HNSW search with zero-copy borrowed nodes + ACORN 2-hop predicate/tombstone bridging!
-    if let Some(ep_id) = meta.entry_point {
+    if let Some(ep_id) = meta.graph.entry_point {
         let before_beam = budget.used();
         budget.charge(HNSW_M0 * (size_of::<u32>() + size_of::<[u8; 5]>()))?;
         let mut curr_id = ep_id;
         let mut curr_dist = with_borrowed_node(txn, db, ep_id, dims, |ep_node| {
             Ok(cosine_distance_prepared_vs_quant_ref(&q, ep_node.vec))
         })?;
-        for l in (1..=meta.max_level as usize).rev() {
+        for l in (1..=meta.graph.max_level as usize).rev() {
             let (nid, nd) = greedy_search_layer_budgeted(txn, db, &q, curr_id, curr_dist, l, budget)?;
             curr_id = nid;
             curr_dist = nd;

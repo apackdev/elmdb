@@ -117,7 +117,7 @@ fn borrowed_node_layers_multi_chunk_ties_and_insert_degree_caps() {
             neighbors: nbrs,
         };
         rw.put(db, &node_key(nid), &n.encode()).unwrap();
-        rw.put(db, &live_map_key(ek, ch), &LiveMapping { vec_gen: 1, node_id: Some(nid) }.encode()).unwrap();
+        rw.put(db, &live_map_key(ek, ch), &LiveMapping::new(1, Some(nid)).encode()).unwrap();
     }
     rw.commit().unwrap();
 
@@ -150,13 +150,13 @@ fn borrowed_node_layers_multi_chunk_ties_and_insert_degree_caps() {
         let angle = (i as f32) * 0.13;
         let v = [angle.cos(), angle.sin(), (angle * 0.5).cos(), (angle * 0.5).sin()];
         let nid = insert_hnsw_node(&mut rw2, db2, &mut meta, EntityKey(i), 0, 1, &v).unwrap();
-        rw2.put(db2, &live_map_key(EntityKey(i), 0), &LiveMapping { vec_gen: 1, node_id: Some(nid) }.encode()).unwrap();
+        rw2.put(db2, &live_map_key(EntityKey(i), 0), &LiveMapping::new(1, Some(nid)).encode()).unwrap();
     }
     rw2.commit().unwrap();
-    assert!(meta.max_level >= 1, "45 nodes must create at least one upper HNSW layer");
+    assert!(meta.graph.max_level >= 1, "45 nodes must create at least one upper HNSW layer");
     let ro2 = store.begin_read().unwrap();
     let mut max_l0_deg = 0usize;
-    for nid in 0..meta.next_node_id {
+    for nid in 0..meta.graph.next_node_id {
         let n = load_node(&ro2, db2, nid, 4).unwrap();
         max_l0_deg = max_l0_deg.max(n.neighbors[0].len());
         assert!(n.neighbors[0].len() <= HNSW_M0, "layer 0 degree {} exceeded HNSW_M0={HNSW_M0}", n.neighbors[0].len());
@@ -170,14 +170,14 @@ fn borrowed_node_layers_multi_chunk_ties_and_insert_degree_caps() {
     );
     // The very last inserted node receives ZERO reciprocal back-links, so its outgoing layer-0 degree
     // directly proves Phase 2 uses `HNSW_M0` (32) rather than `HNSW_M` (16) (kills `l == 0 -> !=` at line 1357!).
-    let last_node = load_node(&ro2, db2, meta.next_node_id - 1, 4).unwrap();
+    let last_node = load_node(&ro2, db2, meta.graph.next_node_id - 1, 4).unwrap();
     assert!(
         last_node.neighbors[0].len() > HNSW_M,
         "last inserted node's own layer-0 outgoing degree ({}) must exceed HNSW_M={HNSW_M}",
         last_node.neighbors[0].len()
     );
     // Greedy descent on upper layer must move to a strictly closer node!
-    let ep = meta.entry_point.unwrap();
+    let ep = meta.graph.entry_point.unwrap();
     let target_v = [0.13f32.cos(), 0.13f32.sin(), 0.065f32.cos(), 0.065f32.sin()];
     let qt = PreparedQuery::new(&target_v);
     let ep_raw = load_node_raw(&ro2, db2, ep).unwrap();
@@ -216,7 +216,7 @@ fn acorn_two_hop_bridges_through_filtered_neighbor_when_beam_is_full() {
             neighbors: nbrs,
         };
         rw.put(db, &node_key(nid), &n.encode()).unwrap();
-        rw.put(db, &live_map_key(ek, 0), &LiveMapping { vec_gen: 1, node_id: Some(nid) }.encode()).unwrap();
+        rw.put(db, &live_map_key(ek, 0), &LiveMapping::new(1, Some(nid)).encode()).unwrap();
     }
     rw.commit().unwrap();
 
@@ -476,7 +476,7 @@ fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
         check_corrupt(&|t, db, _, k1, k2| {
             let lm1 = LiveMapping::decode(&t.get(db, &live_map_key(k1, 0)).unwrap().unwrap()).unwrap();
             let mut lm2 = LiveMapping::decode(&t.get(db, &live_map_key(k2, 0)).unwrap().unwrap()).unwrap();
-            lm2.node_id = lm1.node_id;
+            lm2.nodes[0] = lm1.nodes[0];
             t.put(db, &live_map_key(k2, 0), &lm2.encode()).unwrap();
         })
         .iter()
@@ -485,7 +485,7 @@ fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
     assert!(
         check_corrupt(&|t, db, _, k1, _| {
             let mut lm1 = LiveMapping::decode(&t.get(db, &live_map_key(k1, 0)).unwrap().unwrap()).unwrap();
-            lm1.node_id = Some(999);
+            lm1.nodes[0] = Some(999);
             t.put(db, &live_map_key(k1, 0), &lm1.encode()).unwrap();
         })
         .iter()
@@ -510,7 +510,7 @@ fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
     assert!(
         check_corrupt(&|t, db, def, _, _| {
             let mut m = load_meta_or_init(t, db, def).unwrap();
-            m.next_node_id = 1;
+            m.graph.next_node_id = 1;
             t.put(db, &[TAG_META], &m.encode()).unwrap();
         })
         .iter()
@@ -576,7 +576,7 @@ fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
     assert!(
         check_corrupt(&|t, db, def, _, _| {
             let mut m = load_meta_or_init(t, db, def).unwrap();
-            m.entry_point = None;
+            m.graph.entry_point = None;
             t.put(db, &[TAG_META], &m.encode()).unwrap();
         })
         .iter()
@@ -585,7 +585,7 @@ fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
     assert!(
         check_corrupt(&|t, db, def, _, _| {
             let mut m = load_meta_or_init(t, db, def).unwrap();
-            m.entry_point = Some(999);
+            m.graph.entry_point = Some(999);
             t.put(db, &[TAG_META], &m.encode()).unwrap();
         })
         .iter()
@@ -594,7 +594,7 @@ fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
     assert!(
         check_corrupt(&|t, db, def, _, _| {
             let mut m = load_meta_or_init(t, db, def).unwrap();
-            m.max_level = 7;
+            m.graph.max_level = 7;
             t.put(db, &[TAG_META], &m.encode()).unwrap();
         })
         .iter()
@@ -619,7 +619,7 @@ fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
     assert!(
         check_corrupt(&|t, db, _, k1, _| {
             let mut lm = LiveMapping::decode(&t.get(db, &live_map_key(k1, 0)).unwrap().unwrap()).unwrap();
-            lm.node_id = None;
+            lm.nodes[0] = None;
             t.put(db, &live_map_key(k1, 0), &lm.encode()).unwrap();
         })
         .iter()
@@ -636,7 +636,7 @@ fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
     );
     // Duplicate `TAG_PENDING` for an already-drained `(ek, chunk)` with matching `vec_gen`
     // must be skipped by `drain_pending_in_txn` without allocating a duplicate HNSW node
-    // (kills `lm.vec_gen != gen_id || lm.node_id.is_some()` `|| -> &&`).
+    // (kills `lm.vec_gen != gen_id || lm.nodes[0].is_some()` `|| -> &&`).
     {
         let (eng_dup, _, _, k1, _, _) = make_vec_engine();
         eng_dup
@@ -644,7 +644,7 @@ fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
                 let def = &sc.indexes[0];
                 let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
                 let lm = LiveMapping::decode(&txn.get(db, &live_map_key(k1, 0))?.unwrap())?;
-                assert!(lm.node_id.is_some());
+                assert!(lm.nodes[0].is_some());
                 let meta_before = HnswMeta::decode(&txn.get(db, &[TAG_META])?.unwrap())?;
                 txn.put(db, &pending_key(k1, 0), &PendingUpsert(lm.vec_gen).encode())?;
                 let mut m_inc = meta_before;
@@ -655,7 +655,7 @@ fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
                 assert_eq!(dr.processed, 1);
                 let meta_after = HnswMeta::decode(&txn.get(db, &[TAG_META])?.unwrap())?;
                 assert_eq!(
-                    meta_after.next_node_id, meta_before.next_node_id,
+                    meta_after.graph.next_node_id, meta_before.graph.next_node_id,
                     "already-drained node with matching gen must not allocate a duplicate HNSW node"
                 );
                 Ok(())
@@ -733,8 +733,8 @@ fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
     assert!(
         check_corrupt(&|t, db, def, _, _| {
             let mut m = load_meta_or_init(t, db, def).unwrap();
-            m.max_level = 1;
-            m.entry_point = Some(0);
+            m.graph.max_level = 1;
+            m.graph.entry_point = Some(0);
             t.put(db, &[TAG_META], &m.encode()).unwrap();
             let mut n0 = load_node(t, db, 0, 4).unwrap();
             n0.level = 1;
@@ -778,7 +778,7 @@ fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
         check_corrupt(&|t, db, _, k1, k2| {
             for k in [k1, k2] {
                 let mut lm = LiveMapping::decode(&t.get(db, &live_map_key(k, 0)).unwrap().unwrap()).unwrap();
-                lm.node_id = None;
+                lm.nodes[0] = None;
                 t.put(db, &live_map_key(k, 0), &lm.encode()).unwrap();
             }
         })
@@ -836,8 +836,8 @@ fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
             eng.run_maintenance_write(|txn, sc, _dbs| {
                 let db = txn.open_subdb(&sc.indexes[0].tree_name(), DbFlags::DEFAULT)?;
                 let mut m = load_meta_or_init(txn, db, &sc.indexes[0])?;
-                m.entry_point = Some(0);
-                m.max_level = 0;
+                m.graph.entry_point = Some(0);
+                m.graph.max_level = 0;
                 txn.put(db, &[TAG_META], &m.encode())?;
                 // Spanning tree 0 - 1 - 2 - 3.
                 for (nid, nbs) in (0u32..).zip(edges) {
@@ -917,7 +917,7 @@ fn stack5_acorn_two_hop_caps_enforce_expansion_probe_and_visit_bounds() {
             neighbors: vec![neighbors],
         };
         w.put(db, &node_key(nid), &node.encode()).unwrap();
-        let lm = LiveMapping { vec_gen: 1, node_id: Some(nid) };
+        let lm = LiveMapping::new(1, Some(nid));
         w.put(db, &live_map_key(EntityKey(ek), 0), &lm.encode()).unwrap();
     };
     put_node(&mut w, db, 0, 100, [0.6, 0.8, 0.0, 0.0], vec![1, 3]);
@@ -987,7 +987,7 @@ fn stack5_acorn_two_hop_caps_enforce_expansion_probe_and_visit_bounds() {
 
 #[test]
 fn mem_hnsw_txn_kv_mut_contract() {
-    let mut txn = MemHnswTxn { map: BTreeMap::new() };
+    let mut txn = MemHnswTxn::default();
     let db = SubDbHandle::from_raw(0);
     assert!(txn.open_subdb("x", DbFlags::DEFAULT).is_err());
     assert!(txn.cursor(db).is_err());
@@ -1229,26 +1229,26 @@ fn hnsw_boundary_mutants_killed() {
 
     // 1. `HnswMeta::should_compact` & `HnswMeta::decode` exact boundaries (codec.rs:35, 79).
     let mut meta = HnswMeta::new(16_384, Quantization::Sq8, 0x1234);
-    meta.max_level = HNSW_MAX_LEVEL;
+    meta.graph.max_level = HNSW_MAX_LEVEL;
     let decoded_meta = HnswMeta::decode(&meta.encode()).expect("dims=16384, max_level=HNSW_MAX_LEVEL valid");
     assert_eq!(decoded_meta.dims, 16_384);
-    assert_eq!(decoded_meta.max_level, HNSW_MAX_LEVEL);
+    assert_eq!(decoded_meta.graph.max_level, HNSW_MAX_LEVEL);
     let mut bad_meta = meta;
     bad_meta.dims = 16_385;
     assert!(HnswMeta::decode(&bad_meta.encode()).is_err());
     let mut bad_level_meta = meta;
-    bad_level_meta.max_level = HNSW_MAX_LEVEL + 1;
+    bad_level_meta.graph.max_level = HNSW_MAX_LEVEL + 1;
     assert!(HnswMeta::decode(&bad_level_meta.encode()).is_err());
 
     let mut cmp_meta = HnswMeta::new(4, Quantization::Sq8, 1);
-    cmp_meta.live_nodes = 0;
-    cmp_meta.dead_nodes = COMPACT_MIN_NODES; // total == COMPACT_MIN_NODES -> false
+    cmp_meta.graph.live_nodes = 0;
+    cmp_meta.graph.dead_nodes = COMPACT_MIN_NODES; // total == COMPACT_MIN_NODES -> false
     assert!(!cmp_meta.should_compact());
-    cmp_meta.live_nodes = 3 * COMPACT_MIN_NODES + 1;
-    cmp_meta.dead_nodes = COMPACT_MIN_NODES; // total = 4*MIN + 1, dead*4 = 4*MIN < total -> false
+    cmp_meta.graph.live_nodes = 3 * COMPACT_MIN_NODES + 1;
+    cmp_meta.graph.dead_nodes = COMPACT_MIN_NODES; // total = 4*MIN + 1, dead*4 = 4*MIN < total -> false
     assert!(!cmp_meta.should_compact());
-    cmp_meta.live_nodes = 3 * COMPACT_MIN_NODES;
-    cmp_meta.dead_nodes = COMPACT_MIN_NODES + 1; // total = 4*MIN + 1, dead*4 > total -> true
+    cmp_meta.graph.live_nodes = 3 * COMPACT_MIN_NODES;
+    cmp_meta.graph.dead_nodes = COMPACT_MIN_NODES + 1; // total = 4*MIN + 1, dead*4 > total -> true
     assert!(cmp_meta.should_compact());
 
     // 2. `BorrowedHnswNode::decode` at exact `level == HNSW_MAX_LEVEL` (codec.rs:170, 225).
@@ -1293,8 +1293,8 @@ fn hnsw_boundary_mutants_killed() {
     let id1 = insert_hnsw_node(&mut txn, db, &mut m, lvl0_keys[0], 0, 1, &[1.0, 0.0, 0.0, 0.0]).unwrap();
     let id2 = insert_hnsw_node(&mut txn, db, &mut m, lvl0_keys[1], 0, 2, &[0.0, 1.0, 0.0, 0.0]).unwrap();
     assert_ne!(id1, id2);
-    assert_eq!(m.max_level, 0);
-    assert_eq!(m.entry_point, Some(id1), "equal-level insert must not overwrite entry_point");
+    assert_eq!(m.graph.max_level, 0);
+    assert_eq!(m.graph.entry_point, Some(id1), "equal-level insert must not overwrite entry_point");
 
     // Explicit 3-node layer-0 graph: 0 -> [1], 1 -> [2], 2 -> [].
     // Query = [1, 0, 0, 0]. Nodes 0 and 1 have identical vector [0, 1, 0, 0] (d == worst_now),
@@ -1595,7 +1595,7 @@ fn hnsw_comprehensive_mutant_killers() {
     w.put(db, &node_key(13), &mk_node(13, 23, [1.0, 0.0, 0.0, 0.0], vec![], None)).unwrap();
     // Live mappings for filtered beam on 10..=13 (10 is TOMBSTONED by omitting live_map!)
     for (nid, ek) in [(11u32, 21u64), (12, 22), (13, 23)] {
-        w.put(db, &live_map_key(EntityKey(ek), 0), &LiveMapping { node_id: Some(nid), vec_gen: 1 }.encode()).unwrap();
+        w.put(db, &live_map_key(EntityKey(ek), 0), &LiveMapping::new(1, Some(nid)).encode()).unwrap();
     }
     w.commit().unwrap();
 
@@ -1847,7 +1847,7 @@ fn hnsw_comprehensive_mutant_killers() {
         let db = txn.open_subdb(&d.tree_name(), DbFlags::DEFAULT)?;
         <VectorProjection as ExternalProjection<SimKvStore>>::rebuild_index(&vproj, txn, sc, dbs, d, db)?;
         let m = load_meta_or_init(txn, db, d)?;
-        assert_eq!(m.live_nodes, 1, "only live Doc ek2 rebuilt; trashed d1 skipped, wrong-type o1 deleted");
+        assert_eq!(m.graph.live_nodes, 1, "only live Doc ek2 rebuilt; trashed d1 skipped, wrong-type o1 deleted");
         assert!(txn.get(dbs.embeddings, &primary_emb_key(doc_idx.id, eko, 0))?.is_none());
         assert!(txn.get(dbs.embeddings, &primary_emb_key(other_idx.id, eko, 0))?.is_some());
         Ok(())
@@ -2380,11 +2380,11 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
     };
     let vec_db = w.open_subdb(&def.tree_name(), DbFlags::DEFAULT).unwrap();
     let mut meta = HnswMeta::new(4, Quantization::Sq8, 42);
-    meta.live_nodes = 0;
+    meta.graph.live_nodes = 0;
     meta.pending_count = 100_000;
     w.put(vec_db, &[TAG_META], &meta.encode()).unwrap();
     // Populate one real candidate `EntityKey(77)` in `TAG_LIVE_MAP` + `dbs.embeddings`, plus an unmatched pending entry.
-    w.put(vec_db, &live_map_key(EntityKey(77), 0), &LiveMapping { vec_gen: 1, node_id: None }.encode()).unwrap();
+    w.put(vec_db, &live_map_key(EntityKey(77), 0), &LiveMapping::new(1, None).encode()).unwrap();
     w.put(vec_db, &pending_key(EntityKey(77), 0), &PendingUpsert(1).encode()).unwrap();
     w.put(vec_db, &pending_key(EntityKey(999_999), 0), &PendingUpsert(1).encode()).unwrap();
     let emb_payload = encode_primary_emb(1, &[1.0f32, 0.0, 0.0, 0.0]);
@@ -2447,9 +2447,9 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
     let check_pending_scans = |ep: Option<u32>, live: u64, pend: u64, cands: Option<&FxHashSet<EntityKey>>| -> usize {
         let mut wm = store.begin_write().unwrap();
         let mut m = HnswMeta::new(4, Quantization::Sq8, 42);
-        m.entry_point = ep;
-        m.live_nodes = live;
-        m.live_vectors = live;
+        m.graph.entry_point = ep;
+        m.graph.live_nodes = live;
+        m.graph.live_vectors = live;
         m.pending_count = pend;
         wm.put(vec_db, &[TAG_META], &m.encode()).unwrap();
         wm.commit().unwrap();
@@ -2508,8 +2508,7 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
                 neighbors: vec![nbrs],
             };
             w.put(db2, &node_key(nid), &node.encode()).unwrap();
-            w.put(db2, &live_map_key(EntityKey(ek), 0), &LiveMapping { vec_gen: 1, node_id: Some(nid) }.encode())
-                .unwrap();
+            w.put(db2, &live_map_key(EntityKey(ek), 0), &LiveMapping::new(1, Some(nid)).encode()).unwrap();
         };
     // Entry `0` (dist 0.4, allowed, fills `ef = 1`) has 16 unmatched high-dist 1-hop neighbors `1..=16`.
     // Neighbors `1..=15` have no 2-hop children; neighbor `16` (evaluated 16th -> `0 / 16 < 35%`!) bridges
@@ -2555,8 +2554,7 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
                 neighbors: vec![nbrs],
             };
             w.put(db3, &node_key(nid), &node.encode()).unwrap();
-            w.put(db3, &live_map_key(EntityKey(ek), 0), &LiveMapping { vec_gen: 1, node_id: Some(nid) }.encode())
-                .unwrap();
+            w.put(db3, &live_map_key(EntityKey(ek), 0), &LiveMapping::new(1, Some(nid)).encode()).unwrap();
         };
     put_n3(&mut w3, 0, 100, [0.6, 0.8, 0.0, 0.0], vec![1, 2]);
     put_n3(&mut w3, 1, 101, [0.0, 1.0, 0.0, 0.0], vec![10, 11]);
@@ -2596,8 +2594,7 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
                 neighbors: vec![nbrs],
             };
             w.put(db4, &node_key(nid), &node.encode()).unwrap();
-            w.put(db4, &live_map_key(EntityKey(ek), 0), &LiveMapping { vec_gen: 1, node_id: Some(nid) }.encode())
-                .unwrap();
+            w.put(db4, &live_map_key(EntityKey(ek), 0), &LiveMapping::new(1, Some(nid)).encode()).unwrap();
         };
     let mut allowed_m1: FxHashSet<EntityKey> = FxHashSet::default();
     allowed_m1.insert(EntityKey(1_000_000)); // entry 0
@@ -2826,8 +2823,7 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
             .encode(),
         )
         .unwrap();
-        wh.put(db_half, &live_map_key(EntityKey(10), 0), &LiveMapping { vec_gen: 1, node_id: Some(0) }.encode())
-            .unwrap();
+        wh.put(db_half, &live_map_key(EntityKey(10), 0), &LiveMapping::new(1, Some(0)).encode()).unwrap();
         for &(nid, ek, v) in &[(8888u32, 8888u64, [0.95f32, 0.312, 0.0, 0.0]), (9999, 9999, [1.0, 0.0, 0.0, 0.0])] {
             allowed_half.insert(EntityKey(ek));
             wh.put(
@@ -2847,8 +2843,7 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
                 .encode(),
             )
             .unwrap();
-            wh.put(db_half, &live_map_key(EntityKey(ek), 0), &LiveMapping { vec_gen: 1, node_id: Some(nid) }.encode())
-                .unwrap();
+            wh.put(db_half, &live_map_key(EntityKey(ek), 0), &LiveMapping::new(1, Some(nid)).encode()).unwrap();
         }
         wh.commit().unwrap();
         let roh = store.begin_read().unwrap();
@@ -2899,7 +2894,7 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
             neighbors: vec![n2],
         };
         w35.put(db35, &node_key(i), &node.encode()).unwrap();
-        w35.put(db35, &live_map_key(EntityKey(ek), 0), &LiveMapping { vec_gen: 1, node_id: Some(i) }.encode()).unwrap();
+        w35.put(db35, &live_map_key(EntityKey(ek), 0), &LiveMapping::new(1, Some(i)).encode()).unwrap();
         nbrs35.push(i);
     }
     w35.put(
@@ -2919,7 +2914,7 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
         .encode(),
     )
     .unwrap();
-    w35.put(db35, &live_map_key(EntityKey(500), 0), &LiveMapping { vec_gen: 1, node_id: Some(0) }.encode()).unwrap();
+    w35.put(db35, &live_map_key(EntityKey(500), 0), &LiveMapping::new(1, Some(0)).encode()).unwrap();
     w35.put(
         db35,
         &node_key(7777),
@@ -2937,8 +2932,7 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
         .encode(),
     )
     .unwrap();
-    w35.put(db35, &live_map_key(EntityKey(7777), 0), &LiveMapping { vec_gen: 1, node_id: Some(7777) }.encode())
-        .unwrap();
+    w35.put(db35, &live_map_key(EntityKey(7777), 0), &LiveMapping::new(1, Some(7777)).encode()).unwrap();
     w35.commit().unwrap();
     let ro35 = store.begin_read().unwrap();
     let res35 = search_layer_beam_filtered(&ro35, db35, &q, 0, 1, 4096, Some(&allowed35), true, false, budget).unwrap();
@@ -2988,7 +2982,7 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
     );
 
     // (c) `MemHnswTxn::get_many_with` returns overlays and missing keys in exact index order.
-    let mut mem_tx = projection::MemHnswTxn { map: std::collections::BTreeMap::new() };
+    let mut mem_tx = projection::MemHnswTxn::default();
     let sub_h = elmdb_storage::SubDbHandle::from_raw(1);
     elmdb_storage::KvMut::put(&mut mem_tx, sub_h, b"a", b"va").unwrap();
     elmdb_storage::KvMut::put(&mut mem_tx, sub_h, b"c", b"vc").unwrap();
@@ -3027,10 +3021,10 @@ fn near_and_like_keep_requested_k_across_the_beam_limit() {
         let db = w.open_subdb(&def.tree_name(), DbFlags::DEFAULT).unwrap();
         let quant = Quantization::parse(mode).unwrap();
         let mut meta = HnswMeta::new(4, quant, 42);
-        meta.live_nodes = 540;
-        meta.next_node_id = 540;
+        meta.graph.live_nodes = 540;
+        meta.graph.next_node_id = 540;
         meta.pending_count = 1;
-        meta.entry_point = Some(0);
+        meta.graph.entry_point = Some(0);
         w.put(db, &[TAG_META], &meta.encode()).unwrap();
 
         // A connected chain, one pending entity and one stale primary. All
@@ -3054,7 +3048,7 @@ fn near_and_like_keep_requested_k_across_the_beam_limit() {
             } else if id == 540 {
                 w.put(db, &pending_key(entity, 0), &PendingUpsert(1).encode()).unwrap();
             }
-            w.put(db, &live_map_key(entity, 0), &LiveMapping { vec_gen: 1, node_id }.encode()).unwrap();
+            w.put(db, &live_map_key(entity, 0), &LiveMapping::new(1, node_id).encode()).unwrap();
             let generation = if id == 541 { 2 } else { 1 };
             w.put(dbs.embeddings, &primary_emb_key(def.id, entity, 0), &encode_primary_emb(generation, &q)).unwrap();
         }
@@ -3094,7 +3088,7 @@ fn improving_chunks_use_bounded_batches_and_honor_cancel_before_and_after_drain(
     w.put(db, &[TAG_META], &meta.encode()).unwrap();
     let entity = EntityKey(77);
     for chunk in 0..=512u32 {
-        w.put(db, &live_map_key(entity, chunk), &LiveMapping { vec_gen: 1, node_id: None }.encode()).unwrap();
+        w.put(db, &live_map_key(entity, chunk), &LiveMapping::new(1, None).encode()).unwrap();
         w.put(db, &pending_key(entity, chunk), &PendingUpsert(1).encode()).unwrap();
         let v = [1.0, (512 - chunk) as f32 / 512.0, 0.0, 0.0];
         w.put(dbs.embeddings, &primary_emb_key(def.id, entity, chunk), &encode_primary_emb(1, &v)).unwrap();
@@ -3169,11 +3163,11 @@ fn mixed_search_charges_beam_peak_then_only_the_combined_result_capacity() {
     let db = w.open_subdb(&def.tree_name(), DbFlags::DEFAULT).unwrap();
     let q = [1.0, 0.0, 0.0, 0.0];
     let mut meta = HnswMeta::new(4, Quantization::F32, 42);
-    meta.live_nodes = 3;
-    meta.next_node_id = 3;
+    meta.graph.live_nodes = 3;
+    meta.graph.next_node_id = 3;
     meta.pending_count = 2;
-    meta.entry_point = Some(0);
-    meta.max_level = 1;
+    meta.graph.entry_point = Some(0);
+    meta.graph.max_level = 1;
     w.put(db, &[TAG_META], &meta.encode()).unwrap();
 
     // One upper-layer descent, three distinct beam visits and two pending
@@ -3197,7 +3191,7 @@ fn mixed_search_charges_beam_peak_then_only_the_combined_result_capacity() {
         } else {
             w.put(db, &pending_key(entity, 0), &PendingUpsert(1).encode()).unwrap();
         }
-        w.put(db, &live_map_key(entity, 0), &LiveMapping { vec_gen: 1, node_id }.encode()).unwrap();
+        w.put(db, &live_map_key(entity, 0), &LiveMapping::new(1, node_id).encode()).unwrap();
         w.put(dbs.embeddings, &primary_emb_key(def.id, entity, 0), &encode_primary_emb(1, &q)).unwrap();
     }
     w.commit().unwrap();

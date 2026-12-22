@@ -43,12 +43,10 @@ pub(super) fn queue_stored_vector<W: KvMut>(
     vec_gen: u64,
 ) -> Result<()> {
     let live_key = live_map_key(entity, chunk);
-    if let Some(old) = txn.get_with(db, &live_key, LiveMapping::decode)?
-        && let Some(node_id) = old.node_id
-    {
-        detach_vector(txn, db, meta, node_id, entity, chunk)?;
+    if let Some(old) = txn.get_with(db, &live_key, LiveMapping::decode)? {
+        detach_vector(txn, db, meta, old, entity, chunk)?;
     }
-    txn.put(db, &live_key, &LiveMapping { node_id: None, vec_gen }.encode())?;
+    txn.put(db, &live_key, &LiveMapping::new(vec_gen, None).encode())?;
     let pending = pending_key(entity, chunk);
     if txn.get(db, &pending)?.is_none() {
         meta.pending_count = meta.pending_count.saturating_add(1);
@@ -371,9 +369,7 @@ pub(super) fn remove_single_chunk<W: KvMut>(
         txn.del(dbs.embeddings, &primary_emb_key(index_id, entity, chunk))?;
     }
     txn.del(db, &live_map_key(entity, chunk))?;
-    if let Some(node_id) = old_map.node_id {
-        detach_vector(txn, db, meta, node_id, entity, chunk)?;
-    }
+    detach_vector(txn, db, meta, old_map, entity, chunk)?;
     let pk = pending_key(entity, chunk);
     if txn.del(db, &pk)? {
         meta.pending_count = meta.pending_count.saturating_sub(1);
@@ -476,17 +472,32 @@ pub(super) fn restore_chunks_for_entity<W: KvMut>(
     Ok(())
 }
 
-/// Takes `(entity, chunk)` off its node. A node that loses its last vector stays in the graph as a bridge and
-/// counts as dead until compaction, or until an equal vector brings it back.
+/// Takes `(entity, chunk)` off its node in each graph that has it.
 fn detach_vector<W: KvMut>(
     txn: &mut W,
     db: SubDbHandle,
     meta: &mut HnswMeta,
+    mapping: LiveMapping,
+    entity: EntityKey,
+    chunk: u32,
+) -> Result<()> {
+    meta.in_each_graph((entity, chunk), |meta| match mapping.nodes[meta.graph.half()] {
+        Some(node_id) => detach_from_node(txn, db, &mut meta.graph, node_id, entity, chunk),
+        None => Ok(()),
+    })
+}
+
+/// A node that loses its last vector stays in the graph as a bridge and counts as dead until compaction, or
+/// until an equal vector brings it back.
+fn detach_from_node<W: KvMut>(
+    txn: &mut W,
+    db: SubDbHandle,
+    graph: &mut Graph,
     node_id: u32,
     entity: EntityKey,
     chunk: u32,
 ) -> Result<()> {
-    meta.live_vectors = meta.live_vectors.saturating_sub(1);
+    graph.live_vectors = graph.live_vectors.saturating_sub(1);
     let count_key = member_count_key(node_id);
     if let Some(count) = txn.get_with(db, &count_key, decode_u32)? {
         txn.del(db, &member_key(node_id, entity, chunk))?;
@@ -496,8 +507,8 @@ fn detach_vector<W: KvMut>(
             return Ok(());
         }
     }
-    meta.live_nodes = meta.live_nodes.saturating_sub(1);
-    meta.dead_nodes = meta.dead_nodes.saturating_add(1);
+    graph.live_nodes = graph.live_nodes.saturating_sub(1);
+    graph.dead_nodes = graph.dead_nodes.saturating_add(1);
     Ok(())
 }
 
@@ -513,13 +524,14 @@ fn attach_vector<W: KvMut>(
 ) -> Result<()> {
     let mut node = load_node(txn, db, node_id, meta.dims as usize)?;
     let revive = |meta: &mut HnswMeta| {
-        meta.dead_nodes = meta.dead_nodes.saturating_sub(1);
-        meta.live_nodes = meta.live_nodes.saturating_add(1);
+        meta.graph.dead_nodes = meta.graph.dead_nodes.saturating_sub(1);
+        meta.graph.live_nodes = meta.graph.live_nodes.saturating_add(1);
     };
-    meta.live_vectors = meta.live_vectors.saturating_add(1);
+    meta.graph.live_vectors = meta.graph.live_vectors.saturating_add(1);
     if !node.shared {
-        let only = LiveMapping { node_id: Some(node_id), vec_gen: node.vec_gen };
-        let held = txn.get_with(db, &live_map_key(node.entity, node.chunk), LiveMapping::decode)? == Some(only);
+        let held = txn
+            .get_with(db, &live_map_key(node.entity, node.chunk), LiveMapping::decode)?
+            .is_some_and(|lm| lm.vec_gen == node.vec_gen && lm.nodes[half_of(node_id)] == Some(node_id));
         if !held {
             // Its only vector is gone, so the node now belongs to this one.
             (node.entity, node.chunk, node.vec_gen) = (entity, chunk, vec_gen);
@@ -608,7 +620,7 @@ fn choose_parent<R: KvRead>(txn: &R, db: SubDbHandle, dims: usize, neighbors: &[
     Err(ElmdbError::new(ErrorCode::Corrupted, "hnsw spanning tree has no node with room for a child"))
 }
 
-/// Adds one vector to the graph and returns the node that holds it: the node of an equal vector if there is
+/// Adds one vector to `meta.graph` and returns the node that holds it: the node of an equal vector if there is
 /// one, otherwise a new node. The caller then records that node in `TAG_LIVE_MAP`.
 pub(super) fn insert_hnsw_node<W: KvMut>(
     txn: &mut W,
@@ -621,19 +633,15 @@ pub(super) fn insert_hnsw_node<W: KvMut>(
 ) -> Result<u32> {
     let dims = meta.dims as usize;
     let quant_vec = graph_vec(f32_vec, meta.quantization);
-    let vkey = vec_key(&quant_vec);
+    let vkey = vec_key(meta.graph.half(), &quant_vec);
     if let Some(node_id) = txn.get_with(db, &vkey, decode_u32)? {
         attach_vector(txn, db, meta, node_id, entity, chunk, vec_gen)?;
         return Ok(node_id);
     }
-    let new_id = meta.next_node_id;
-    meta.next_node_id = meta
-        .next_node_id
-        .checked_add(1)
-        .ok_or_else(|| ElmdbError::new(ErrorCode::StorageFull, "HNSW NodeId u32 space exhausted; compact required"))?;
+    let new_id = meta.graph.allocate_node_id()?;
     txn.put(db, &vkey, &new_id.to_le_bytes())?;
-    meta.live_vectors = meta.live_vectors.saturating_add(1);
-    meta.live_nodes = meta.live_nodes.saturating_add(1);
+    meta.graph.live_vectors = meta.graph.live_vectors.saturating_add(1);
+    meta.graph.live_nodes = meta.graph.live_nodes.saturating_add(1);
     let level = deterministic_level(meta.seed, entity, chunk);
     let mut new_node = PackedHnswNode {
         entity,
@@ -647,11 +655,11 @@ pub(super) fn insert_hnsw_node<W: KvMut>(
         neighbors: vec![Vec::new(); (level as usize) + 1],
     };
 
-    let Some(ep_id) = meta.entry_point else {
+    let Some(ep_id) = meta.graph.entry_point else {
         // First node in graph!
         txn.put(db, &node_key(new_id), &new_node.encode())?;
-        meta.entry_point = Some(new_id);
-        meta.max_level = level;
+        meta.graph.entry_point = Some(new_id);
+        meta.graph.max_level = level;
         return Ok(new_id);
     };
 
@@ -665,7 +673,7 @@ pub(super) fn insert_hnsw_node<W: KvMut>(
 
     // Phase 1: Greedy descent from `max_level` down to `level + 1`.
     // Phase 1 is an entry-point heuristic; running an extra greedy step at `l = level` still yields a valid HNSW entry point.
-    let max_l = meta.max_level as usize;
+    let max_l = meta.graph.max_level as usize;
     // mutant-skip: replace \+ with \* in insert_hnsw_node
     for l in ((level as usize) + 1..=max_l).rev() {
         let (nid, nd) = greedy_search_layer(txn, db, &q, curr_id, curr_dist, l)?;
@@ -726,9 +734,9 @@ pub(super) fn insert_hnsw_node<W: KvMut>(
         }
     }
 
-    if level > meta.max_level {
-        meta.entry_point = Some(new_id);
-        meta.max_level = level;
+    if level > meta.graph.max_level {
+        meta.graph.entry_point = Some(new_id);
+        meta.graph.max_level = level;
     }
     Ok(new_id)
 }
@@ -747,7 +755,7 @@ pub struct DrainResult {
 /// Drains up to `batch_size` (default `DEFAULT_DRAIN_BATCH = 48`) entries from `TAG_PENDING`
 /// into the HNSW graph in **one strictly bounded commit** so interactive writes are never starved.
 /// Does NOT synchronously run full-index compaction inside this commit; inspect `needs_compaction`
-/// or call `compact_now` / `flush` separately!
+/// and call `compact_step` / `compact_now` / `flush` separately!
 pub fn drain_pending_batch<S: KvStore, C: Clock>(
     engine: &Engine<S, C>,
     index_id: IndexId,
@@ -846,17 +854,18 @@ pub fn drain_pending_in_txn<W: KvMut>(
     }
 
     let dims = meta.dims as usize;
+    let mut graph = MemHnswTxn::over(&*txn, db);
     for &(ek, chunk, PendingUpsert(gen_id)) in &items {
         let pk = pending_key(ek, chunk);
-        if txn.del(db, &pk)? {
+        if graph.del(db, &pk)? {
             meta.pending_count = meta.pending_count.saturating_sub(1);
         }
         let lmk = live_map_key(ek, chunk);
-        let Some(lm_raw) = txn.get(db, &lmk)? else {
+        let Some(lm_raw) = graph.get(db, &lmk)? else {
             continue;
         };
-        let lm = LiveMapping::decode(&lm_raw)?;
-        if lm.vec_gen != gen_id || lm.node_id.is_some() {
+        let mut lm = LiveMapping::decode(&lm_raw)?;
+        if lm.vec_gen != gen_id || lm.nodes != [None; 2] {
             continue;
         }
         let Some(emb_raw) = txn.get(dbs.embeddings, &primary_emb_key(def.id, ek, chunk))? else {
@@ -866,29 +875,161 @@ pub fn drain_pending_in_txn<W: KvMut>(
         if emb_gen != gen_id {
             continue;
         }
-        let node_id = insert_hnsw_node(txn, db, &mut meta, ek, chunk, gen_id, &vec)?;
-        txn.put(db, &lmk, &LiveMapping { node_id: Some(node_id), vec_gen: gen_id }.encode())?;
+        meta.in_each_graph((ek, chunk), |meta| {
+            lm.nodes[meta.graph.half()] = Some(insert_hnsw_node(&mut graph, db, meta, ek, chunk, gen_id, &vec)?);
+            Ok(())
+        })?;
+        graph.put(db, &lmk, &lm.encode())?;
     }
+    let changes = graph.into_changes();
+    store_changes(txn, db, changes)?;
 
     txn.put(db, &[TAG_META], &meta.encode())?;
     Ok((DrainResult { processed: items.len(), needs_compaction: meta.should_compact() }, true))
 }
 
-/// Drains ALL pending vectors in bounded `DEFAULT_DRAIN_BATCH` commits and compacts via ping-pong
-/// slot swap if the tombstone ratio exceeds 25% (> 1,024 total nodes) — including delete-only workloads!
+/// Drains ALL pending vectors in bounded `DEFAULT_DRAIN_BATCH` commits and compacts in equally small steps if
+/// the tombstone ratio exceeds 25% (> 1,024 total nodes) — including delete-only workloads!
 pub fn flush<S: KvStore, C: Clock>(engine: &Engine<S, C>, index_id: IndexId) -> Result<usize> {
     let mut total = 0usize;
-    let should_compact = loop {
+    let mut needs_compaction = loop {
         let res = drain_pending_batch(engine, index_id, DEFAULT_DRAIN_BATCH)?;
         total += res.processed;
         if res.processed == 0 {
             break res.needs_compaction;
         }
     };
-    if should_compact {
-        let _ = compact_now(engine, index_id)?;
+    while needs_compaction {
+        needs_compaction = compact_step(engine, index_id, DEFAULT_DRAIN_BATCH)?.needs_compaction;
     }
     Ok(total)
+}
+
+/// Result of one [`compact_step`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactStep {
+    /// Whether this step gave searches another graph, so that they may find other neighbors.
+    pub switched_graph: bool,
+    pub needs_compaction: bool,
+}
+
+/// Removes dead nodes from a vector index in one bounded commit. Call it until `needs_compaction` is false.
+///
+/// Each step copies up to `max_vectors` vectors into a second graph. Once it has them all, searches switch to
+/// it, and further steps delete the first one. In between the index stays complete and can change, and the
+/// progress survives a restart. [`compact_now`] does the same in a single commit.
+pub fn compact_step<S: KvStore, C: Clock>(
+    engine: &Engine<S, C>,
+    index_id: IndexId,
+    max_vectors: usize,
+) -> Result<CompactStep> {
+    Ok(compact_step_with_receipt(engine, index_id, max_vectors)?.0)
+}
+
+/// Like [`compact_step`], also returning the receipt of the commit, if there was anything to do.
+pub fn compact_step_with_receipt<S: KvStore, C: Clock>(
+    engine: &Engine<S, C>,
+    index_id: IndexId,
+    max_vectors: usize,
+) -> Result<(CompactStep, Option<MaintReceipt>)> {
+    let committed = engine.run_maintenance_write_opt(|txn, schema, dbs| {
+        let def = schema
+            .index_by_id(index_id)
+            .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", index_id.0)))?;
+        let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
+        compact_step_in_txn(txn, dbs, def, db, max_vectors.max(1))
+    })?;
+    Ok(match committed {
+        Some((step, receipt)) => (step, Some(receipt)),
+        None => (CompactStep { switched_graph: false, needs_compaction: false }, None),
+    })
+}
+
+fn compact_step_in_txn<W: KvMut>(
+    txn: &mut W,
+    dbs: &SystemDbs,
+    def: &IndexDef,
+    db: SubDbHandle,
+    max_vectors: usize,
+) -> Result<Option<CompactStep>> {
+    use std::ops::{Bound, ControlFlow};
+    let mut meta = load_meta_or_init(txn, db, def)?;
+    if !meta.should_compact() {
+        return Ok(None);
+    }
+    if meta.compaction == Compaction::Idle {
+        let (first, past_last) = ([TAG_LIVE_MAP], [TAG_LIVE_MAP + 1]);
+        let last = txn.scan_with(db, Bound::Included(&first), Bound::Excluded(&past_last), true, |k, _| {
+            Ok::<_, ElmdbError>(ControlFlow::Break(decode_live_map_key(k)?))
+        })?;
+        let graph = Graph::new(1 - meta.graph.half());
+        meta.compaction = Compaction::Copying { graph, copied_to: None, end: last.unwrap_or((EntityKey(0), 0)) };
+    }
+    let mut switched_graph = false;
+    if let Compaction::Copying { copied_to, end, .. } = meta.compaction {
+        let from = copied_to.map(|(entity, chunk)| live_map_key(entity, chunk));
+        let from = from.as_ref().map_or(Bound::Included(&[TAG_LIVE_MAP][..]), |key| Bound::Excluded(&key[..]));
+        let to = live_map_key(end.0, end.1);
+        let mut batch: Vec<(VectorKey, LiveMapping)> = Vec::new();
+        txn.scan_with(db, from, Bound::Included(&to), false, |k, v| -> Result<ControlFlow<()>> {
+            batch.push((decode_live_map_key(k)?, LiveMapping::decode(v)?));
+            Ok(if batch.len() == max_vectors { ControlFlow::Break(()) } else { ControlFlow::Continue(()) })
+        })?;
+        let half = meta.graph.half();
+        let mut mem = MemHnswTxn::over(&*txn, db);
+        meta.swap_graphs();
+        for &((entity, chunk), mut lm) in &batch {
+            // A pending vector goes to both graphs when it is drained.
+            if lm.nodes[half].is_none() {
+                continue;
+            }
+            let stored = txn.get_with(dbs.embeddings, &primary_emb_key(def.id, entity, chunk), |raw| {
+                decode_primary_emb(raw, meta.dims as usize)
+            })?;
+            // Without its embedding a vector cannot be copied, and `check` reports it.
+            lm.nodes[1 - half] = match stored {
+                Some((vec_gen, vec)) if vec_gen == lm.vec_gen => {
+                    Some(insert_hnsw_node(&mut mem, db, &mut meta, entity, chunk, vec_gen, &vec)?)
+                }
+                _ => None,
+            };
+            mem.put(db, &live_map_key(entity, chunk), &lm.encode())?;
+        }
+        let changes = mem.into_changes();
+        store_changes(txn, db, changes)?;
+        if batch.len() < max_vectors {
+            // All copied, so the second graph stays where the swap put it.
+            meta.compaction = Compaction::Clearing;
+            switched_graph = true;
+        } else {
+            meta.swap_graphs();
+            if let Compaction::Copying { copied_to, .. } = &mut meta.compaction {
+                *copied_to = batch.last().map(|&(vector, _)| vector);
+            }
+        }
+    } else {
+        // Deleting an entry costs a small part of what inserting a vector does.
+        let max_entries = max_vectors.saturating_mul(16);
+        let mut keys: Vec<Vec<u8>> = Vec::new();
+        for range in graph_ranges(1 - meta.graph.half()) {
+            let (from, to) = (Bound::Included(&range.start[..]), Bound::Excluded(&range.end[..]));
+            txn.scan_with(db, from, to, false, |k, _| -> Result<ControlFlow<()>> {
+                if keys.len() == max_entries {
+                    return Ok(ControlFlow::Break(()));
+                }
+                keys.push(k.to_vec());
+                Ok(ControlFlow::Continue(()))
+            })?;
+        }
+        for key in &keys {
+            txn.del(db, key)?;
+        }
+        if keys.len() < max_entries {
+            meta.compaction = Compaction::Idle;
+        }
+    }
+    txn.put(db, &[TAG_META], &meta.encode())?;
+    Ok(Some(CompactStep { switched_graph, needs_compaction: meta.should_compact() }))
 }
 
 /// Ping-pong compacts a vector index into a fresh staging `SubDbSlot` drawn from `SubDbPool`,
@@ -920,11 +1061,7 @@ pub fn compact_now_with_receipt<S: KvStore, C: Clock>(
             std::ops::Bound::Excluded(&[TAG_LIVE_MAP + 1][..]),
             false,
             |k, v| -> Result<std::ops::ControlFlow<()>> {
-                if k.len() != 13 {
-                    return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt live_map key during compact"));
-                }
-                let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
-                let chunk = u32::from_be_bytes(k[9..13].try_into().expect("4"));
+                let (ek, chunk) = decode_live_map_key(k)?;
                 let lm = LiveMapping::decode(v)?;
                 live_entries.push((ek, chunk, lm.vec_gen));
                 Ok(std::ops::ControlFlow::Continue(()))
@@ -934,7 +1071,7 @@ pub fn compact_now_with_receipt<S: KvStore, C: Clock>(
         // Build the compacted HNSW graph inside `MemHnswTxn` and bulk-plant `staging_db` once
         // via `replace_subdb_sorted` (zero per-edge Hardwood COW leaf churn!).
         let dims = new_meta.dims as usize;
-        let mut mem = MemHnswTxn { map: BTreeMap::new() };
+        let mut mem = MemHnswTxn::default();
         for batch in live_entries.chunks(256) {
             let emb_keys: Vec<[u8; 16]> =
                 batch.iter().map(|&(ek, chunk, _)| primary_emb_key(index_id, ek, chunk)).collect();
@@ -948,23 +1085,19 @@ pub fn compact_now_with_receipt<S: KvStore, C: Clock>(
                     return Ok(());
                 }
                 let node_id = insert_hnsw_node(&mut mem, staging_db, &mut new_meta, ek, chunk, vec_gen, &vec)?;
-                mem.put(
-                    staging_db,
-                    &live_map_key(ek, chunk),
-                    &LiveMapping { node_id: Some(node_id), vec_gen }.encode(),
-                )?;
+                mem.put(staging_db, &live_map_key(ek, chunk), &LiveMapping::new(vec_gen, Some(node_id)).encode())?;
                 Ok(())
             })?;
         }
         mem.put(staging_db, &[TAG_META], &new_meta.encode())?;
-        let mut iter = mem.map.into_iter().map(Ok);
+        let mut iter = mem.into_entries().map(Ok);
         txn.replace_subdb_sorted(staging_db, &mut iter)?;
 
         Ok(VectorStats {
             dims: new_meta.dims,
             quantization: new_meta.quantization,
-            live_nodes: new_meta.live_nodes,
-            dead_nodes: new_meta.dead_nodes,
+            live_nodes: new_meta.graph.live_nodes,
+            dead_nodes: new_meta.graph.dead_nodes,
             pending_count: new_meta.pending_count,
             needs_compaction: new_meta.should_compact(),
         })
@@ -984,11 +1117,11 @@ pub struct VectorHealth {
 /// Reads O(1) health metrics for a vector index inside an existing read transaction.
 pub fn vector_health_in_txn<R: KvRead>(txn: &R, db: SubDbHandle, def: &IndexDef) -> Result<VectorHealth> {
     let meta = load_meta_or_init(txn, db, def)?;
-    let total = meta.live_nodes.saturating_add(meta.dead_nodes);
-    let tombstone_ratio = if total == 0 { 0.0 } else { (meta.dead_nodes as f64) / (total as f64) };
+    let total = meta.graph.live_nodes.saturating_add(meta.graph.dead_nodes);
+    let tombstone_ratio = if total == 0 { 0.0 } else { (meta.graph.dead_nodes as f64) / (total as f64) };
     Ok(VectorHealth {
-        live_nodes: meta.live_nodes,
-        dead_nodes: meta.dead_nodes,
+        live_nodes: meta.graph.live_nodes,
+        dead_nodes: meta.graph.dead_nodes,
         pending_count: meta.pending_count,
         tombstone_ratio,
         needs_compaction: meta.should_compact(),
@@ -1018,8 +1151,8 @@ pub fn stats<S: KvStore, C: Clock>(engine: &Engine<S, C>, index_id: IndexId) -> 
     Ok(VectorStats {
         dims: meta.dims,
         quantization: meta.quantization,
-        live_nodes: meta.live_nodes,
-        dead_nodes: meta.dead_nodes,
+        live_nodes: meta.graph.live_nodes,
+        dead_nodes: meta.graph.dead_nodes,
         pending_count: meta.pending_count,
         needs_compaction: meta.should_compact(),
     })

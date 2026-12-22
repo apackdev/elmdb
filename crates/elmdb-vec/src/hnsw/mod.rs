@@ -4,10 +4,11 @@
 //! - `0x00` -> `HnswMeta`
 //! - `0x01 || NodeId(4B BE)` -> `PackedHnswNode` (per-vector SQ8 default; Hardwood's 4 KiB leaf
 //!   inline ceiling is `page / 4 = 1,024 B`, so `<= 768`-dim SQ8 nodes fit inline while larger
-//!   nodes such as 1536-dim SQ8 `~1.7 KiB` spill cleanly to overflow pages)
+//!   nodes such as 1536-dim SQ8 `~1.7 KiB` spill cleanly to overflow pages). The top bit of a node ID tells
+//!   the two graphs apart that an index has during a compaction, see `Compaction`
 //! - `0x02 || EntityKey(8B BE) || chunk(4B BE)` -> `PendingUpsert(vec_gen: u64)` (`PENDING_UPSERT || vec_gen`)
-//! - `0x03 || EntityKey(8B BE) || chunk(4B BE)` -> `LiveMapping { node_id: Option<u32>, vec_gen: u64 }`
-//! - `0x04 || SHA-256(quantized vector)[..16]` -> `NodeId(4B LE)`, so equal vectors share one node
+//! - `0x03 || EntityKey(8B BE) || chunk(4B BE)` -> `LiveMapping`: `vec_gen` and the node in each graph
+//! - `0x04 || graph(1B) || SHA-256(quantized vector)[..16]` -> `NodeId(4B LE)`, so equal vectors share one node
 //! - `0x05 || NodeId(4B BE)` -> live vector count of a shared node (4B LE)
 //! - `0x05 || NodeId(4B BE) || EntityKey(8B BE) || chunk(4B BE)` -> `vec_gen(8B LE)` of one of its vectors
 //!

@@ -584,3 +584,9 @@ test('encoding plain values throws and catches nothing on the way, and means the
     });
   }
 });
+
+test('decodeWireValue keeps a byte order mark that a string or a key starts with', () => {
+  for (const value of ['\uFEFFtext', '\uFEFF', { '\uFEFFkey': '\uFEFF\uFEFF' }]) {
+    assert.deepEqual(decodeWireValue(encodeWireValue(value)), value);
+  }
+});

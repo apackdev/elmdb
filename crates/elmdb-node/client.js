@@ -4,7 +4,8 @@
 'use strict';
 
 const TEXT_ENCODER = new TextEncoder();
-const TEXT_DECODER = new TextDecoder('utf-8', { fatal: true });
+// Without ignoreBOM a decoder drops a U+FEFF that a string starts with.
+const TEXT_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const MAX_SAFE_I64_BIGINT = 9007199254740991n;
 const MIN_SAFE_I64_BIGINT = -9007199254740991n;
 const MAX_WIRE_UINT32 = 0xffff_ffff;

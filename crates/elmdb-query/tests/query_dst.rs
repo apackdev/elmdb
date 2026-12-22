@@ -393,6 +393,7 @@ fn predicates_match_oracle_with_value_trigram_regex_leapfrog_and_long_strings() 
         FilterExpr::Contains(ids.body, "needle-superstring".into()),
         FilterExpr::Regex(ids.body, "[aA]pple".into()),
         FilterExpr::Regex(ids.body, "BM25F.*WAND".into()),
+        FilterExpr::Regex(ids.body, "(?i)APPLE P|Storage|missing".into()),
         // Null / Present
         FilterExpr::IsNull(ids.tag),
         FilterExpr::IsPresent(ids.tag),

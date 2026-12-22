@@ -775,8 +775,8 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
             Ok(Some((keys, true, format!("TrigramContains({})", idx.name))))
         }
         FilterExpr::Regex(field, pattern) => {
-            let trigs = extract_regex_trigrams(pattern);
-            if trigs.is_empty() {
+            let alternatives = extract_regex_trigrams(pattern);
+            if alternatives.is_empty() {
                 return Ok(None);
             }
             let Some(idx) = ctx.find_ready_trigram_index_cached(type_id, *field)? else {
@@ -790,7 +790,13 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
             let mut tmp_charge = 0usize;
             let keys = {
                 let mut budget = ScanBudget::new(&mut tmp_charge, ctx.remaining_heap(), ctx.budgets.cancel);
-                trigram::intersect_trigrams_budgeted(ctx.txn, db, &trigs, &mut budget)?
+                let mut keys = Vec::new();
+                for trigrams in &alternatives {
+                    keys.extend(trigram::intersect_trigrams_budgeted(ctx.txn, db, trigrams, &mut budget)?);
+                }
+                keys.sort_unstable();
+                keys.dedup();
+                keys
             };
             Ok(Some((keys, true, format!("TrigramRegex({})", idx.name))))
         }

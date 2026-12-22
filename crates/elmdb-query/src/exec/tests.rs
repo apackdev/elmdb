@@ -998,6 +998,7 @@ fn stack3_cached_strategy_cursor_prefix_hits_and_bounds() {
         (FilterExpr::StartsWith(fk, "pre00".into()), "ValuePrefix("),
         (FilterExpr::Contains(fk, "hello".into()), "TrigramContains("),
         (FilterExpr::Regex(fk, "hello".into()), "TrigramRegex("),
+        (FilterExpr::Regex(fk, "(?i)HELLO|goodbye".into()), "TrigramRegex("),
     ] {
         let p = LogicalPlan::new(LogicalNode::Terminal {
             input: Box::new(LogicalNode::Filter {

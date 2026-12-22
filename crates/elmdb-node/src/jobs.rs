@@ -9,9 +9,11 @@
 //! leaves derived data matching primary data, since a rebuild derives from what is committed when it begins. A rebuild
 //! is refused while a unit is open (`UNIT_OPEN`), as a write is, so it never waits on a unit the calling thread holds.
 
+use elmdb::ErrorCode;
 use napi::bindgen_prelude::*;
 use napi::{Env, Task};
 
+use crate::cancel::Cancel;
 use crate::panics::{Health, Held};
 
 /// The work a job does on the database
@@ -25,6 +27,7 @@ pub struct Job<T, V> {
     work: Option<Work<T>>,
     convert: fn(&Env, T) -> napi::Result<V>,
     failed: Option<elmdb::Error>,
+    cancel: Option<Cancel>,
 }
 
 impl<T, V> Job<T, V> {
@@ -35,7 +38,13 @@ impl<T, V> Job<T, V> {
         work: impl FnOnce(&elmdb::Database) -> elmdb::Result<T> + Send + 'static,
         convert: fn(&Env, T) -> napi::Result<V>,
     ) -> Self {
-        Job { db, health, export, work: Some(Box::new(work)), convert, failed: None }
+        Job { db, health, export, work: Some(Box::new(work)), convert, failed: None, cancel: None }
+    }
+
+    /// Stops listening to `cancel` once the job has settled, and gives a `CANCELLED` job the signal's reason
+    pub fn cancelled_by(mut self, cancel: Option<Cancel>) -> Self {
+        self.cancel = cancel;
+        self
     }
 }
 
@@ -61,10 +70,17 @@ impl<T: Send + 'static, V: ToNapiValue + TypeName> Task for Job<T, V> {
     }
 
     fn reject(&mut self, env: Env, error: napi::Error) -> napi::Result<V> {
-        match self.failed.take() {
-            Some(failed) => Err(crate::to_js_error_raw(&env, failed)),
-            None => Err(error),
+        let Some(failed) = self.failed.take() else { return Err(error) };
+        let cancelled = failed.code == ErrorCode::Cancelled;
+        let mut error = crate::to_js(failed);
+        if cancelled && let Some(reason) = self.cancel.as_ref().and_then(|cancel| cancel.reason(&env)) {
+            error.set_cause(reason);
         }
+        Err(crate::code_err_to_raw(&env, error))
+    }
+
+    fn finally(self, env: Env) -> napi::Result<()> {
+        self.cancel.map_or(Ok(()), |cancel| cancel.stop_listening(&env))
     }
 }
 

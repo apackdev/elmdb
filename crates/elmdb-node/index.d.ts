@@ -107,7 +107,7 @@ export declare class Database {
   /** Executes a `QuerySpec` synchronously on a pinned lock-free MVCC read snapshot. */
   query(spec: QuerySpec): QueryAnswer
   /** Executes a `QuerySpec` off-thread on Node's libuv worker pool. */
-  queryAsync(spec: QuerySpec): Promise<QueryAnswer>
+  queryAsync(spec: QuerySpec, options?: QueryAsyncOptions | undefined | null): Promise<QueryAnswer>
   registerWatch(spec: QuerySpec, policy?: WatchPolicyOptions | undefined | null, nowMs?: number | undefined | null): WatchRegistration
   rerunWatch(watchId: number, spec: QuerySpec, nowMs?: number | undefined | null, costMs?: number | undefined | null): WatchRerun
   /** Reruns a registered watch using its stored canonical query spec (zero JS QuerySpec re-parse). */
@@ -197,6 +197,12 @@ export interface OpenOptions {
   unsafeTestFeedCapSegments?: number
   /** Test-only no-sync mode forwarded to `hardwood::Options::test_no_sync` (`api-decisions.md` §6). */
   unsafeTestNoSync?: boolean
+}
+
+/** Options for `Database.queryAsync`. */
+export interface QueryAsyncOptions {
+  /** An `AbortSignal`. Stops the query when it aborts. The promise then rejects with `CANCELLED`, with the signal's `reason` as `cause`. */
+  signal?: { readonly aborted: boolean; readonly reason?: unknown; addEventListener(type: 'abort', listener: () => void): void; removeEventListener(type: 'abort', listener: () => void): void }
 }
 
 /** Return value of `trackedWatchesChanged`. */

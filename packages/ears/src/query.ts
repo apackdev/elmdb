@@ -9,10 +9,13 @@ import type { EarsDatabase, EdgeDirection, FusionMethod, SortDirection } from '.
 import { EarsError, toEarsError } from './errors.ts';
 import type { EarsOperationObserver } from './observer.ts';
 import {
+  ASYNC_QUERY_KEYS,
   checkOptions,
+  DEGREES_ASYNC_KEYS,
   DEGREES_KEYS,
   FUSE_KEYS,
   HAS_LINK_KEYS,
+  HITS_ASYNC_KEYS,
   HITS_KEYS,
   HOPS_KEYS,
   KEYSET_CURSOR_KEYS,
@@ -244,6 +247,23 @@ export interface SearchOptions {
   readonly prefix?: boolean;
   readonly phrase?: readonly string[];
   readonly topK?: number;
+}
+
+/** What a query asks of an `AbortSignal`. Named here, so that these types need neither the DOM's nor Node's. */
+export interface AbortSignalLike {
+  readonly aborted: boolean;
+  readonly reason?: unknown;
+  addEventListener(type: 'abort', listener: () => void): void;
+  removeEventListener(type: 'abort', listener: () => void): void;
+}
+
+/** Options that every `*Async` query method takes. */
+export interface AsyncQueryOptions {
+  /**
+   * Stops the query when it aborts, as `AbortController.signal` or `AbortSignal.timeout(ms)` does. Once the query has
+   * stopped, its promise rejects with `CANCELLED`, whose `cause` is the signal's `reason`.
+   */
+  readonly signal?: AbortSignalLike | undefined;
 }
 
 /** Options for `QueryBuilder.hits(...)` and `QueryBuilder.hitsAsync(...)`. */
@@ -788,11 +808,12 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
   ): ProjectedEntityRow<TResult, TKeys>[];
   all(fields?: readonly EntityFieldKey<TResult>[]): PartialProjectedEntityRow<TResult>[];
   /** Materializes matching entity rows asynchronously on Node's worker pool. */
-  allAsync(): Promise<TResult[]>;
+  allAsync(fields?: undefined, opts?: AsyncQueryOptions): Promise<TResult[]>;
   allAsync<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
     fields: TKeys,
+    opts?: AsyncQueryOptions,
   ): Promise<ProjectedEntityRow<TResult, TKeys>[]>;
-  allAsync(fields?: readonly EntityFieldKey<TResult>[]): Promise<PartialProjectedEntityRow<TResult>[]>;
+  allAsync(fields?: readonly EntityFieldKey<TResult>[], opts?: AsyncQueryOptions): Promise<PartialProjectedEntityRow<TResult>[]>;
   /** Materializes one page of rows alongside its opaque `nextCursor` (when available) synchronously. */
   page(): QueryPage<TResult>;
   page<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
@@ -800,11 +821,12 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
   ): QueryPage<ProjectedEntityRow<TResult, TKeys>>;
   page(fields?: readonly EntityFieldKey<TResult>[]): QueryPage<PartialProjectedEntityRow<TResult>>;
   /** Materializes one page of rows alongside its opaque `nextCursor` (when available) asynchronously. */
-  pageAsync(): Promise<QueryPage<TResult>>;
+  pageAsync(fields?: undefined, opts?: AsyncQueryOptions): Promise<QueryPage<TResult>>;
   pageAsync<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
     fields: TKeys,
+    opts?: AsyncQueryOptions,
   ): Promise<QueryPage<ProjectedEntityRow<TResult, TKeys>>>;
-  pageAsync(fields?: readonly EntityFieldKey<TResult>[]): Promise<QueryPage<PartialProjectedEntityRow<TResult>>>;
+  pageAsync(fields?: readonly EntityFieldKey<TResult>[], opts?: AsyncQueryOptions): Promise<QueryPage<PartialProjectedEntityRow<TResult>>>;
   /** Materializes the first matching entity row (or `null`) synchronously. */
   first(): TResult | null;
   first<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
@@ -812,59 +834,69 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
   ): ProjectedEntityRow<TResult, TKeys> | null;
   first(fields?: readonly EntityFieldKey<TResult>[]): PartialProjectedEntityRow<TResult> | null;
   /** Materializes the first matching entity row (or `null`) asynchronously. */
-  firstAsync(): Promise<TResult | null>;
+  firstAsync(fields?: undefined, opts?: AsyncQueryOptions): Promise<TResult | null>;
   firstAsync<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
     fields: TKeys,
+    opts?: AsyncQueryOptions,
   ): Promise<ProjectedEntityRow<TResult, TKeys> | null>;
-  firstAsync(fields?: readonly EntityFieldKey<TResult>[]): Promise<PartialProjectedEntityRow<TResult> | null>;
+  firstAsync(fields?: readonly EntityFieldKey<TResult>[], opts?: AsyncQueryOptions): Promise<PartialProjectedEntityRow<TResult> | null>;
   /** Returns matching entity IDs synchronously. */
   ids(): Array<TResult['id']>;
   /** Returns matching entity IDs asynchronously. */
-  idsAsync(): Promise<Array<TResult['id']>>;
+  idsAsync(opts?: AsyncQueryOptions): Promise<Array<TResult['id']>>;
   /** Returns scored `{ id, score, row?, highlights? }` hits synchronously (also consumes `jaccard` / `adamicAdar`). */
   hits(opts?: HitsOptions): EntityHit<TResult>[];
   /** Returns scored `{ id, score, row?, highlights? }` hits asynchronously (also consumes `jaccard` / `adamicAdar`). */
-  hitsAsync(opts?: HitsOptions): Promise<EntityHit<TResult>[]>;
+  hitsAsync(opts?: HitsOptions & AsyncQueryOptions): Promise<EntityHit<TResult>[]>;
   /** Returns count of matching entities synchronously. */
   count(): number;
   /** Returns count of matching entities asynchronously. */
-  countAsync(): Promise<number>;
+  countAsync(opts?: AsyncQueryOptions): Promise<number>;
   /** Returns whether any entity matches synchronously. */
   exists(): boolean;
   /** Returns whether any entity matches asynchronously. */
-  existsAsync(): Promise<boolean>;
+  existsAsync(opts?: AsyncQueryOptions): Promise<boolean>;
   /** Computes numeric sum of `field` synchronously. */
   sum(field: EntityFieldKey<TResult>): number;
   /** Computes numeric sum of `field` asynchronously. */
-  sumAsync(field: EntityFieldKey<TResult>): Promise<number>;
+  sumAsync(field: EntityFieldKey<TResult>, opts?: AsyncQueryOptions): Promise<number>;
   /** Computes `{ min, max }` of `field` synchronously. */
   minMax<TField extends EntityFieldKey<TResult>>(field: TField): MinMaxResult<EntityFieldValue<TResult, TField>>;
   /** Computes `{ min, max }` of `field` asynchronously. */
-  minMaxAsync<TField extends EntityFieldKey<TResult>>(field: TField): Promise<MinMaxResult<EntityFieldValue<TResult, TField>>>;
+  minMaxAsync<TField extends EntityFieldKey<TResult>>(
+    field: TField,
+    opts?: AsyncQueryOptions,
+  ): Promise<MinMaxResult<EntityFieldValue<TResult, TField>>>;
   /** Groups matching entity IDs by `field` synchronously. Entities with no value are in the group `null`. */
   groupBy<TField extends EntityFieldKey<TResult>>(field: TField): Array<[EntityFieldValue<TResult, TField> | null, Array<TResult['id']>]>;
   /** Groups matching entity IDs by `field` asynchronously. */
-  groupByAsync<TField extends EntityFieldKey<TResult>>(field: TField): Promise<Array<[EntityFieldValue<TResult, TField> | null, Array<TResult['id']>]>>;
+  groupByAsync<TField extends EntityFieldKey<TResult>>(
+    field: TField,
+    opts?: AsyncQueryOptions,
+  ): Promise<Array<[EntityFieldValue<TResult, TField> | null, Array<TResult['id']>]>>;
   /** Counts matching entities grouped by `field` synchronously. Entities with no value are counted under `null`. */
   groupCounts<TField extends EntityFieldKey<TResult>>(field: TField): Array<[EntityFieldValue<TResult, TField> | null, number]>;
   /** Counts matching entities grouped by `field` asynchronously. */
-  groupCountsAsync<TField extends EntityFieldKey<TResult>>(field: TField): Promise<Array<[EntityFieldValue<TResult, TField> | null, number]>>;
+  groupCountsAsync<TField extends EntityFieldKey<TResult>>(
+    field: TField,
+    opts?: AsyncQueryOptions,
+  ): Promise<Array<[EntityFieldValue<TResult, TField> | null, number]>>;
   /** Computes per-entity edge degrees synchronously. */
   degrees(opts?: DegreesOptions): Array<[TResult['id'], number]>;
   /** Computes per-entity edge degrees asynchronously. */
-  degreesAsync(opts?: DegreesOptions): Promise<Array<[TResult['id'], number]>>;
+  degreesAsync(opts?: DegreesOptions & AsyncQueryOptions): Promise<Array<[TResult['id'], number]>>;
   /** Executes a community / component graph query (`leiden`, `scc`, `weakComponents`) synchronously. */
   graphGroups(): string[][];
   /** Executes a community / component graph query (`leiden`, `scc`, `weakComponents`) asynchronously. */
-  graphGroupsAsync(): Promise<string[][]>;
+  graphGroupsAsync(opts?: AsyncQueryOptions): Promise<string[][]>;
   /** Executes a `topoSort` graph query synchronously. */
   graphTopo(): GraphTopoResult;
   /** Executes a `topoSort` graph query asynchronously. */
-  graphTopoAsync(): Promise<GraphTopoResult>;
+  graphTopoAsync(opts?: AsyncQueryOptions): Promise<GraphTopoResult>;
   /** Executes a `ppr` graph query synchronously. */
   graphPpr(): GraphPprResult;
   /** Executes a `ppr` graph query asynchronously. */
-  graphPprAsync(): Promise<GraphPprResult>;
+  graphPprAsync(opts?: AsyncQueryOptions): Promise<GraphPprResult>;
 
   /** Subscribes to live row updates driven by the engine's sans-I/O `WatchPump`. */
   watch(
@@ -894,7 +926,14 @@ export interface QueryRoot {
   allEntities(opts?: SourceOptions): QueryBuilder<EntityRow>;
   ids(ids: readonly string[]): QueryBuilder<EntityRow>;
   raw(spec: QuerySpec): QueryAnswer;
-  rawAsync(spec: QuerySpec): Promise<QueryAnswer>;
+  rawAsync(spec: QuerySpec, opts?: AsyncQueryOptions): Promise<QueryAnswer>;
+}
+
+/** The one place that calls the binding's `queryAsync` */
+function queryAsync(db: EarsDatabase, spec: QuerySpec, opts: AsyncQueryOptions | undefined): Promise<QueryAnswer> {
+  checkOptions(opts, ASYNC_QUERY_KEYS, 'async query options');
+  const signal = opts?.signal;
+  return signal === undefined ? db.queryAsync(spec) : db.queryAsync(spec, { signal });
 }
 
 class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResult> {
@@ -1516,13 +1555,12 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     return answer;
   }
 
-  async #runAsync(terminal?: QueryTerminal, explain?: boolean): Promise<QueryAnswer> {
+  async #runAsync(terminal: QueryTerminal | undefined, opts: AsyncQueryOptions | undefined): Promise<QueryAnswer> {
     const finish = this.#observer?.start({ kind: 'read', ops: 1, watch: false, inUnit: false });
-    const wantExplain = explain ?? (this.#canTriggerUnindexedWalk() ? true : undefined);
-    const spec = this.#spec(terminal, wantExplain);
+    const spec = this.#spec(terminal, this.#canTriggerUnindexedWalk() ? true : undefined);
     let answer: QueryAnswer;
     try {
-      answer = await this.#db.queryAsync(spec);
+      answer = await queryAsync(this.#db, spec, opts);
     } catch (error) {
       const earsErr = toEarsError(error);
       finish?.({ outcome: 'error', requestBytes: 0, responseBytes: 0, errorCode: earsErr.code });
@@ -1579,14 +1617,15 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     return this.#applyLocalFilters(ans.rows, project) as TResult[];
   }
 
-  allAsync(): Promise<TResult[]>;
+  allAsync(fields?: undefined, opts?: AsyncQueryOptions): Promise<TResult[]>;
   allAsync<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
     fields: TKeys,
+    opts?: AsyncQueryOptions,
   ): Promise<ProjectedEntityRow<TResult, TKeys>[]>;
-  allAsync(fields?: readonly EntityFieldKey<TResult>[]): Promise<PartialProjectedEntityRow<TResult>[]>;
-  async allAsync(fields?: readonly string[]): Promise<TResult[] | PartialProjectedEntityRow<TResult>[]> {
+  allAsync(fields?: readonly EntityFieldKey<TResult>[], opts?: AsyncQueryOptions): Promise<PartialProjectedEntityRow<TResult>[]>;
+  async allAsync(fields?: readonly string[], opts?: AsyncQueryOptions): Promise<TResult[] | PartialProjectedEntityRow<TResult>[]> {
     const { terminal: term, project } = this.#prepareRows(this.#rowsTerminal(fields, 'allAsync()'));
-    const ans = await this.#runAsync(term);
+    const ans = await this.#runAsync(term, opts);
     if (ans.kind !== 'rows') {
       throw new EarsError('INTERNAL', `Expected 'rows' query answer, got '${ans.kind}'`);
     }
@@ -1612,17 +1651,19 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     };
   }
 
-  pageAsync(): Promise<QueryPage<TResult>>;
+  pageAsync(fields?: undefined, opts?: AsyncQueryOptions): Promise<QueryPage<TResult>>;
   pageAsync<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
     fields: TKeys,
+    opts?: AsyncQueryOptions,
   ): Promise<QueryPage<ProjectedEntityRow<TResult, TKeys>>>;
-  pageAsync(fields?: readonly EntityFieldKey<TResult>[]): Promise<QueryPage<PartialProjectedEntityRow<TResult>>>;
+  pageAsync(fields?: readonly EntityFieldKey<TResult>[], opts?: AsyncQueryOptions): Promise<QueryPage<PartialProjectedEntityRow<TResult>>>;
   async pageAsync(
     fields?: readonly string[],
+    opts?: AsyncQueryOptions,
   ): Promise<QueryPage<TResult> | QueryPage<PartialProjectedEntityRow<TResult>>> {
     this.#forbidLocalFilter('pageAsync');
     const term = this.#rowsTerminal(fields, 'pageAsync()');
-    const ans = await this.#runAsync(term);
+    const ans = await this.#runAsync(term, opts);
     if (ans.kind !== 'rows') {
       throw new EarsError('INTERNAL', `Expected 'rows' query answer, got '${ans.kind}'`);
     }
@@ -1647,17 +1688,18 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     return rows[0] ?? null;
   }
 
-  firstAsync(): Promise<TResult | null>;
+  firstAsync(fields?: undefined, opts?: AsyncQueryOptions): Promise<TResult | null>;
   firstAsync<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
     fields: TKeys,
+    opts?: AsyncQueryOptions,
   ): Promise<ProjectedEntityRow<TResult, TKeys> | null>;
-  firstAsync(fields?: readonly EntityFieldKey<TResult>[]): Promise<PartialProjectedEntityRow<TResult> | null>;
-  async firstAsync(fields?: readonly string[]): Promise<TResult | PartialProjectedEntityRow<TResult> | null> {
+  firstAsync(fields?: readonly EntityFieldKey<TResult>[], opts?: AsyncQueryOptions): Promise<PartialProjectedEntityRow<TResult> | null>;
+  async firstAsync(fields?: readonly string[], opts?: AsyncQueryOptions): Promise<TResult | PartialProjectedEntityRow<TResult> | null> {
     const typedFields = fields as readonly EntityFieldKey<TResult>[] | undefined;
     const rows =
       this.#localFilters.length === 0 && !this.#existingZeroLimit()
-        ? await this.limit(1).allAsync(typedFields)
-        : await this.allAsync(typedFields);
+        ? await this.limit(1).allAsync(typedFields, opts)
+        : await this.allAsync(typedFields, opts);
     return rows[0] ?? null;
   }
 
@@ -1670,9 +1712,9 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     return ans.ids as Array<TResult['id']>;
   }
 
-  async idsAsync(): Promise<Array<TResult['id']>> {
+  async idsAsync(opts?: AsyncQueryOptions): Promise<Array<TResult['id']>> {
     this.#forbidLocalFilter('idsAsync');
-    const ans = await this.#runAsync({ kind: 'ids' });
+    const ans = await this.#runAsync({ kind: 'ids' }, opts);
     if (ans.kind !== 'ids') {
       throw new EarsError('INTERNAL', `Expected 'ids' query answer, got '${ans.kind}'`);
     }
@@ -1689,10 +1731,10 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     return ans.hits as unknown as EntityHit<TResult>[];
   }
 
-  async hitsAsync(opts?: HitsOptions): Promise<EntityHit<TResult>[]> {
-    checkOptions(opts, HITS_KEYS, 'hitsAsync() options');
+  async hitsAsync(opts?: HitsOptions & AsyncQueryOptions): Promise<EntityHit<TResult>[]> {
+    checkOptions(opts, HITS_ASYNC_KEYS, 'hitsAsync() options');
     this.#forbidLocalFilter('hitsAsync');
-    const ans = await this.#runAsync(this.#hitsTerminal(opts));
+    const ans = await this.#runAsync(this.#hitsTerminal(opts), { signal: opts?.signal });
     if (ans.kind !== 'hits') {
       throw new EarsError('INTERNAL', `Expected 'hits' query answer, got '${ans.kind}'`);
     }
@@ -1708,9 +1750,9 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     return ans.count;
   }
 
-  async countAsync(): Promise<number> {
+  async countAsync(opts?: AsyncQueryOptions): Promise<number> {
     this.#forbidLocalFilter('countAsync');
-    const ans = await this.#runAsync({ kind: 'count' });
+    const ans = await this.#runAsync({ kind: 'count' }, opts);
     if (ans.kind !== 'count') {
       throw new EarsError('INTERNAL', `Expected 'count' query answer, got '${ans.kind}'`);
     }
@@ -1726,9 +1768,9 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     return ans.exists;
   }
 
-  async existsAsync(): Promise<boolean> {
+  async existsAsync(opts?: AsyncQueryOptions): Promise<boolean> {
     this.#forbidLocalFilter('existsAsync');
-    const ans = await this.#runAsync({ kind: 'exists' });
+    const ans = await this.#runAsync({ kind: 'exists' }, opts);
     if (ans.kind !== 'exists') {
       throw new EarsError('INTERNAL', `Expected 'exists' query answer, got '${ans.kind}'`);
     }
@@ -1744,9 +1786,9 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     return ans.sum;
   }
 
-  async sumAsync(field: string): Promise<number> {
+  async sumAsync(field: string, opts?: AsyncQueryOptions): Promise<number> {
     this.#forbidLocalFilter('sumAsync');
-    const ans = await this.#runAsync({ kind: 'sum', field });
+    const ans = await this.#runAsync({ kind: 'sum', field }, opts);
     if (ans.kind !== 'sum') {
       throw new EarsError('INTERNAL', `Expected 'sum' query answer, got '${ans.kind}'`);
     }
@@ -1762,9 +1804,12 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     return { min: ans.min, max: ans.max } as MinMaxResult<EntityFieldValue<TResult, TField>>;
   }
 
-  async minMaxAsync<TField extends EntityFieldKey<TResult>>(field: TField): Promise<MinMaxResult<EntityFieldValue<TResult, TField>>> {
+  async minMaxAsync<TField extends EntityFieldKey<TResult>>(
+    field: TField,
+    opts?: AsyncQueryOptions,
+  ): Promise<MinMaxResult<EntityFieldValue<TResult, TField>>> {
     this.#forbidLocalFilter('minMaxAsync');
-    const ans = await this.#runAsync({ kind: 'minMax', field });
+    const ans = await this.#runAsync({ kind: 'minMax', field }, opts);
     if (ans.kind !== 'minMax') {
       throw new EarsError('INTERNAL', `Expected 'minMax' query answer, got '${ans.kind}'`);
     }
@@ -1780,9 +1825,12 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     return ans.groups as Array<[EntityFieldValue<TResult, TField> | null, Array<TResult['id']>]>;
   }
 
-  async groupByAsync<TField extends EntityFieldKey<TResult>>(field: TField): Promise<Array<[EntityFieldValue<TResult, TField> | null, Array<TResult['id']>]>> {
+  async groupByAsync<TField extends EntityFieldKey<TResult>>(
+    field: TField,
+    opts?: AsyncQueryOptions,
+  ): Promise<Array<[EntityFieldValue<TResult, TField> | null, Array<TResult['id']>]>> {
     this.#forbidLocalFilter('groupByAsync');
-    const ans = await this.#runAsync({ kind: 'groupBy', field, countsOnly: false });
+    const ans = await this.#runAsync({ kind: 'groupBy', field, countsOnly: false }, opts);
     if (ans.kind !== 'groups') {
       throw new EarsError('INTERNAL', `Expected 'groups' query answer, got '${ans.kind}'`);
     }
@@ -1798,9 +1846,12 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     return ans.groups as Array<[EntityFieldValue<TResult, TField> | null, number]>;
   }
 
-  async groupCountsAsync<TField extends EntityFieldKey<TResult>>(field: TField): Promise<Array<[EntityFieldValue<TResult, TField> | null, number]>> {
+  async groupCountsAsync<TField extends EntityFieldKey<TResult>>(
+    field: TField,
+    opts?: AsyncQueryOptions,
+  ): Promise<Array<[EntityFieldValue<TResult, TField> | null, number]>> {
     this.#forbidLocalFilter('groupCountsAsync');
-    const ans = await this.#runAsync({ kind: 'groupBy', field, countsOnly: true });
+    const ans = await this.#runAsync({ kind: 'groupBy', field, countsOnly: true }, opts);
     if (ans.kind !== 'groupCounts') {
       throw new EarsError('INTERNAL', `Expected 'groupCounts' query answer, got '${ans.kind}'`);
     }
@@ -1821,14 +1872,14 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     return ans.degrees as Array<[TResult['id'], number]>;
   }
 
-  async degreesAsync(opts?: DegreesOptions): Promise<Array<[TResult['id'], number]>> {
-    checkOptions(opts, DEGREES_KEYS, 'degreesAsync() options');
+  async degreesAsync(opts?: DegreesOptions & AsyncQueryOptions): Promise<Array<[TResult['id'], number]>> {
+    checkOptions(opts, DEGREES_ASYNC_KEYS, 'degreesAsync() options');
     this.#forbidLocalFilter('degreesAsync');
     const ans = await this.#runAsync({
       kind: 'degrees',
       dir: opts?.dir ?? 'both',
       ...(opts?.relKinds !== undefined && { relKinds: copyBoundedArray(opts.relKinds, 'degreesAsync() relKinds') }),
-    });
+    }, { signal: opts?.signal });
     if (ans.kind !== 'degrees') {
       throw new EarsError('INTERNAL', `Expected 'degrees' query answer, got '${ans.kind}'`);
     }
@@ -1844,9 +1895,9 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     return ans.groups;
   }
 
-  async graphGroupsAsync(): Promise<string[][]> {
+  async graphGroupsAsync(opts?: AsyncQueryOptions): Promise<string[][]> {
     this.#forbidLocalFilter('graphGroupsAsync');
-    const ans = await this.#runAsync();
+    const ans = await this.#runAsync(undefined, opts);
     if (ans.kind !== 'graphGroups') {
       throw new EarsError('INTERNAL', `Expected 'graphGroups' query answer, got '${ans.kind}'`);
     }
@@ -1862,9 +1913,9 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     return { order: ans.order, cycles: ans.cycles };
   }
 
-  async graphTopoAsync(): Promise<GraphTopoResult> {
+  async graphTopoAsync(opts?: AsyncQueryOptions): Promise<GraphTopoResult> {
     this.#forbidLocalFilter('graphTopoAsync');
-    const ans = await this.#runAsync();
+    const ans = await this.#runAsync(undefined, opts);
     if (ans.kind !== 'graphTopo') {
       throw new EarsError('INTERNAL', `Expected 'graphTopo' query answer, got '${ans.kind}'`);
     }
@@ -1880,9 +1931,9 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     return { scores: ans.scores, converged: ans.converged, iterations: ans.iterations };
   }
 
-  async graphPprAsync(): Promise<GraphPprResult> {
+  async graphPprAsync(opts?: AsyncQueryOptions): Promise<GraphPprResult> {
     this.#forbidLocalFilter('graphPprAsync');
-    const ans = await this.#runAsync();
+    const ans = await this.#runAsync(undefined, opts);
     if (ans.kind !== 'graphPpr') {
       throw new EarsError('INTERNAL', `Expected 'graphPpr' query answer, got '${ans.kind}'`);
     }
@@ -2109,11 +2160,11 @@ export function createQueryRoot(
       finish?.({ outcome: 'ok', requestBytes: 0, responseBytes: 0 });
       return answer;
     },
-    async rawAsync(spec) {
+    async rawAsync(spec, opts) {
       const finish = observer?.start({ kind: 'read', ops: 1, watch: false, inUnit: false });
       let answer: QueryAnswer;
       try {
-        answer = await db.queryAsync(spec);
+        answer = await queryAsync(db, spec, opts);
       } catch (error) {
         const earsErr = toEarsError(error);
         finish?.({ outcome: 'error', requestBytes: 0, responseBytes: 0, errorCode: earsErr.code });

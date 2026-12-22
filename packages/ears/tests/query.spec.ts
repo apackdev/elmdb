@@ -1,6 +1,7 @@
+import { getEventListeners } from 'node:events';
 import * as vm from 'node:vm';
 import { afterEach, describe, expect, it } from 'vitest';
-import { EarsError, createEarsEngine, isEarsError, type Schema } from '../src/index.ts';
+import { EarsError, createEarsEngine, isEarsError, type AsyncQueryOptions, type Schema } from '../src/index.ts';
 import { createTemporaryDatabases } from '../src/database/index.ts';
 
 const querySchema: Schema = {
@@ -920,5 +921,53 @@ it('slices literal and traversal results in their original order across pages', 
     const first = q.limit(1).page();
     expect(first.rows.map(row => row.id)).toEqual(ids.slice(0, 1));
     expect(q.afterCursor(first.nextCursor!).ids()).toEqual(ids.slice(1));
+  }
+});
+
+it('stops any async query when its signal aborts, and leaves no listener on the signal', async () => {
+  const errorCodes: unknown[] = [];
+  const engine = createEarsEngine({
+    database: temps.open({ schema: querySchema }).database,
+    observer: { start: () => result => { errorCodes.push(result.errorCode); } },
+  });
+  engine.create('Doc', { title: 'a', body: 'a', category: 'x', score: 1 }, 'a');
+  const docs = engine.query.of('Doc');
+  const queries: Record<string, (opts?: AsyncQueryOptions) => Promise<unknown>> = {
+    all: opts => docs.allAsync(undefined, opts),
+    allFields: opts => docs.allAsync(['title'], opts),
+    allLocal: opts => docs.filterLocal(() => true).allAsync(undefined, opts),
+    page: opts => docs.limit(1).pageAsync(['title'], opts),
+    first: opts => docs.firstAsync(['title'], opts),
+    firstLocal: opts => docs.filterLocal(() => true).firstAsync(undefined, opts),
+    ids: opts => docs.idsAsync(opts),
+    hits: opts => docs.search('searchIdx', 'a').hitsAsync({ fields: ['title'], ...opts }),
+    count: opts => docs.countAsync(opts),
+    exists: opts => docs.existsAsync(opts),
+    sum: opts => docs.sumAsync('score', opts),
+    minMax: opts => docs.minMaxAsync('score', opts),
+    groupBy: opts => docs.groupByAsync('category', opts),
+    groupCounts: opts => docs.groupCountsAsync('category', opts),
+    degrees: opts => docs.degreesAsync({ dir: 'both', ...opts }),
+    graphGroups: opts => docs.leiden().graphGroupsAsync(opts),
+    graphTopo: opts => docs.topoSort().graphTopoAsync(opts),
+    graphPpr: opts => docs.ppr([['a', 1]]).graphPprAsync(opts),
+    raw: opts => engine.query.rawAsync(docs.toSpec({ kind: 'count' }), opts),
+  };
+  const reason = new Error('the user typed on');
+  for (const [name, run] of Object.entries(queries)) {
+    const { signal } = new AbortController();
+    expect([name, await run({ signal })]).toEqual([name, await run()]);
+    expect(getEventListeners(signal, 'abort')).toEqual([]);
+
+    errorCodes.length = 0;
+    const aborted = AbortSignal.abort(reason);
+    await expect(run({ signal: aborted }), name).rejects.toMatchObject({ name: 'EarsError', code: 'CANCELLED', cause: reason });
+    expect(errorCodes).toEqual(['CANCELLED']);
+    expect(getEventListeners(aborted, 'abort')).toEqual([]);
+
+    await expect(run({ singal: signal } as AsyncQueryOptions), name).rejects.toMatchObject({
+      code: 'INVALID_ARGUMENT',
+      message: expect.stringMatching(/unknown key 'singal' in .* did you mean 'signal'/) as string,
+    });
   }
 });

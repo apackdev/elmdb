@@ -27,6 +27,7 @@ use napi::bindgen_prelude::*;
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
 
+mod cancel;
 mod codec;
 mod database;
 #[cfg(feature = "diagnostics")]
@@ -40,6 +41,7 @@ mod process;
 mod query_parse;
 mod read_view;
 
+pub use cancel::QueryAsyncOptions;
 pub(crate) use codec::{canonical_answer_to_js, json_value_to_js};
 use codec::{raw_utf8_str, set_own_prop_utf8};
 pub use database::{Database, OpenTask};

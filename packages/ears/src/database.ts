@@ -18,6 +18,7 @@ import type {
   WatchRerun,
   WatchTick,
 } from 'elmdb';
+import type { AsyncQueryOptions, EmbeddingVector } from './query.ts';
 import type {
   ChangedEntities,
   ChangedPosition,
@@ -96,7 +97,7 @@ export interface EarsDatabase {
   nextCounter(name: string): number;
   getCounter(name: string): number;
   setCounter(name: string, value: number): void;
-  setEmbeddings(indexName: string, extId: string, vectors: ReadonlyArray<ReadonlyArray<number> | Float32Array>): void;
+  setEmbeddings(indexName: string, extId: string, vectors: ReadonlyArray<EmbeddingVector>): void;
   purgeArchived(typeName: string): number;
   registerBeforeCommit(
     typeNames: Array<string> | undefined | null,
@@ -112,7 +113,7 @@ export interface EarsDatabase {
     targetId?: string | undefined | null,
   ): Array<RelationRow>;
   query(spec: QuerySpec): QueryAnswer;
-  queryAsync(spec: QuerySpec): Promise<QueryAnswer>;
+  queryAsync(spec: QuerySpec, options?: AsyncQueryOptions | undefined | null): Promise<QueryAnswer>;
   registerWatch(
     spec: QuerySpec,
     policy?: WatchPolicyOptions | undefined | null,

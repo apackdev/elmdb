@@ -3,6 +3,7 @@ import type { LinkOptions } from 'elmdb/client';
 import type { AutoMaintainOptions, CreateEarsEngineOptions, GetEdgesOptions } from './engine.ts';
 import { EarsError } from './errors.ts';
 import type {
+  AsyncQueryOptions,
   DegreesOptions,
   FuseOptions,
   HasLinkOptions,
@@ -83,9 +84,12 @@ export const LEIDEN_KEYS: KeysOf<LeidenOptions> = Object.freeze({
 });
 export const SIMILARITY_KEYS: KeysOf<SimilarityOptions> = RELATIONS;
 export const DEGREES_KEYS: KeysOf<DegreesOptions> = RELATIONS;
+export const DEGREES_ASYNC_KEYS: KeysOf<DegreesOptions & AsyncQueryOptions> = Object.freeze({ ...RELATIONS, signal: true });
 export const ORDER_BY_KEYS: KeysOf<OrderByOptions> = Object.freeze({ locale: true });
 export const KEYSET_CURSOR_KEYS: KeysOf<KeysetCursor> = Object.freeze({ id: true, score: true, value: true });
 export const HITS_KEYS: KeysOf<HitsOptions> = HITS;
+export const HITS_ASYNC_KEYS: KeysOf<HitsOptions & AsyncQueryOptions> = Object.freeze({ ...HITS, signal: true });
+export const ASYNC_QUERY_KEYS: KeysOf<AsyncQueryOptions> = Object.freeze({ signal: true });
 export const WATCH_KEYS: KeysOf<WatchOptions> = WATCH;
 export const WATCH_ROWS_KEYS: KeysOf<WatchRowsOptions> = Object.freeze({ ...WATCH, fields: true });
 export const WATCH_HITS_KEYS: KeysOf<WatchHitsOptions> = Object.freeze({ ...WATCH, ...HITS });

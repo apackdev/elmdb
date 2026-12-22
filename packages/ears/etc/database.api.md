@@ -33,12 +33,29 @@ import { WatchRerun } from 'elmdb';
 import { WatchTick } from 'elmdb';
 
 // @public
+export interface AbortSignalLike {
+    // (undocumented)
+    readonly aborted: boolean;
+    // (undocumented)
+    addEventListener(type: 'abort', listener: () => void): void;
+    // (undocumented)
+    readonly reason?: unknown;
+    // (undocumented)
+    removeEventListener(type: 'abort', listener: () => void): void;
+}
+
+// @public
 export interface AfterClock {
     // (undocumented)
     after(ms: number, run: () => void): () => void;
     monotonic?(): number;
     // (undocumented)
     now(): number;
+}
+
+// @public
+export interface AsyncQueryOptions {
+    readonly signal?: AbortSignalLike | undefined;
 }
 
 // @public
@@ -352,7 +369,7 @@ export interface EarsDatabase {
     // (undocumented)
     query(spec: QuerySpec): QueryAnswer;
     // (undocumented)
-    queryAsync(spec: QuerySpec): Promise<QueryAnswer>;
+    queryAsync(spec: QuerySpec, options?: AsyncQueryOptions | undefined | null): Promise<QueryAnswer>;
     // (undocumented)
     read(callback: () => unknown): unknown;
     // (undocumented)
@@ -393,7 +410,7 @@ export interface EarsDatabase {
     // (undocumented)
     setCounter(name: string, value: number): void;
     // (undocumented)
-    setEmbeddings(indexName: string, extId: string, vectors: ReadonlyArray<ReadonlyArray<number> | Float32Array>): void;
+    setEmbeddings(indexName: string, extId: string, vectors: ReadonlyArray<EmbeddingVector>): void;
     // (undocumented)
     setSchema(schema: Schema): SchemaChange;
     // (undocumented)
@@ -809,18 +826,18 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
     all<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(fields: TKeys): ProjectedEntityRow<TResult, TKeys>[];
     // (undocumented)
     all(fields?: readonly EntityFieldKey<TResult>[]): PartialProjectedEntityRow<TResult>[];
-    allAsync(): Promise<TResult[]>;
+    allAsync(fields?: undefined, opts?: AsyncQueryOptions): Promise<TResult[]>;
     // (undocumented)
-    allAsync<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(fields: TKeys): Promise<ProjectedEntityRow<TResult, TKeys>[]>;
+    allAsync<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(fields: TKeys, opts?: AsyncQueryOptions): Promise<ProjectedEntityRow<TResult, TKeys>[]>;
     // (undocumented)
-    allAsync(fields?: readonly EntityFieldKey<TResult>[]): Promise<PartialProjectedEntityRow<TResult>[]>;
+    allAsync(fields?: readonly EntityFieldKey<TResult>[], opts?: AsyncQueryOptions): Promise<PartialProjectedEntityRow<TResult>[]>;
     count(): number;
-    countAsync(): Promise<number>;
+    countAsync(opts?: AsyncQueryOptions): Promise<number>;
     degrees(opts?: DegreesOptions): Array<[TResult['id'], number]>;
-    degreesAsync(opts?: DegreesOptions): Promise<Array<[TResult['id'], number]>>;
+    degreesAsync(opts?: DegreesOptions & AsyncQueryOptions): Promise<Array<[TResult['id'], number]>>;
     distinct(): QueryBuilder<TResult>;
     exists(): boolean;
-    existsAsync(): Promise<boolean>;
+    existsAsync(opts?: AsyncQueryOptions): Promise<boolean>;
     explain(terminal?: QueryTerminal): QueryAnswer;
     filterLocal(predicate: (row: TResult) => boolean): QueryBuilder<TResult>;
     first(): TResult | null;
@@ -828,35 +845,35 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
     first<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(fields: TKeys): ProjectedEntityRow<TResult, TKeys> | null;
     // (undocumented)
     first(fields?: readonly EntityFieldKey<TResult>[]): PartialProjectedEntityRow<TResult> | null;
-    firstAsync(): Promise<TResult | null>;
+    firstAsync(fields?: undefined, opts?: AsyncQueryOptions): Promise<TResult | null>;
     // (undocumented)
-    firstAsync<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(fields: TKeys): Promise<ProjectedEntityRow<TResult, TKeys> | null>;
+    firstAsync<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(fields: TKeys, opts?: AsyncQueryOptions): Promise<ProjectedEntityRow<TResult, TKeys> | null>;
     // (undocumented)
-    firstAsync(fields?: readonly EntityFieldKey<TResult>[]): Promise<PartialProjectedEntityRow<TResult> | null>;
+    firstAsync(fields?: readonly EntityFieldKey<TResult>[], opts?: AsyncQueryOptions): Promise<PartialProjectedEntityRow<TResult> | null>;
     fuse(inputs: ReadonlyArray<readonly [QueryScore, number]>, opts?: FuseOptions): QueryBuilder<TResult>;
     fuzzy(field: EntityFieldKey<TResult>, query: string, maxDistance: 0 | 1 | 2): QueryBuilder<TResult>;
     graphGroups(): string[][];
-    graphGroupsAsync(): Promise<string[][]>;
+    graphGroupsAsync(opts?: AsyncQueryOptions): Promise<string[][]>;
     graphPpr(): GraphPprResult;
-    graphPprAsync(): Promise<GraphPprResult>;
+    graphPprAsync(opts?: AsyncQueryOptions): Promise<GraphPprResult>;
     graphTopo(): GraphTopoResult;
-    graphTopoAsync(): Promise<GraphTopoResult>;
+    graphTopoAsync(opts?: AsyncQueryOptions): Promise<GraphTopoResult>;
     groupBy<TField extends EntityFieldKey<TResult>>(field: TField): Array<[EntityFieldValue<TResult, TField> | null, Array<TResult['id']>]>;
-    groupByAsync<TField extends EntityFieldKey<TResult>>(field: TField): Promise<Array<[EntityFieldValue<TResult, TField> | null, Array<TResult['id']>]>>;
+    groupByAsync<TField extends EntityFieldKey<TResult>>(field: TField, opts?: AsyncQueryOptions): Promise<Array<[EntityFieldValue<TResult, TField> | null, Array<TResult['id']>]>>;
     groupCounts<TField extends EntityFieldKey<TResult>>(field: TField): Array<[EntityFieldValue<TResult, TField> | null, number]>;
-    groupCountsAsync<TField extends EntityFieldKey<TResult>>(field: TField): Promise<Array<[EntityFieldValue<TResult, TField> | null, number]>>;
+    groupCountsAsync<TField extends EntityFieldKey<TResult>>(field: TField, opts?: AsyncQueryOptions): Promise<Array<[EntityFieldValue<TResult, TField> | null, number]>>;
     hasLink(opts?: HasLinkOptions): QueryBuilder<TResult>;
     hits(opts?: HitsOptions): EntityHit<TResult>[];
-    hitsAsync(opts?: HitsOptions): Promise<EntityHit<TResult>[]>;
+    hitsAsync(opts?: HitsOptions & AsyncQueryOptions): Promise<EntityHit<TResult>[]>;
     hops(opts: HopsOptions): QueryBuilder<EntityRow>;
     ids(): Array<TResult['id']>;
-    idsAsync(): Promise<Array<TResult['id']>>;
+    idsAsync(opts?: AsyncQueryOptions): Promise<Array<TResult['id']>>;
     jaccard(seedId: string, topK: number, opts?: SimilarityOptions): QueryBuilder<EntityRow>;
     leiden(opts?: LeidenOptions): QueryBuilder<EntityRow>;
     like(index: string, seedId: string, topK: number): QueryBuilder<TResult>;
     limit(n: number): QueryBuilder<TResult>;
     minMax<TField extends EntityFieldKey<TResult>>(field: TField): MinMaxResult<EntityFieldValue<TResult, TField>>;
-    minMaxAsync<TField extends EntityFieldKey<TResult>>(field: TField): Promise<MinMaxResult<EntityFieldValue<TResult, TField>>>;
+    minMaxAsync<TField extends EntityFieldKey<TResult>>(field: TField, opts?: AsyncQueryOptions): Promise<MinMaxResult<EntityFieldValue<TResult, TField>>>;
     near(index: string, vector: EmbeddingVector, topK: number): QueryBuilder<TResult>;
     offset(n: number): QueryBuilder<TResult>;
     orderBy(field: EntityFieldKey<TResult>, dir?: SortDirection, opts?: OrderByOptions): QueryBuilder<TResult>;
@@ -867,11 +884,11 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
     page<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(fields: TKeys): QueryPage<ProjectedEntityRow<TResult, TKeys>>;
     // (undocumented)
     page(fields?: readonly EntityFieldKey<TResult>[]): QueryPage<PartialProjectedEntityRow<TResult>>;
-    pageAsync(): Promise<QueryPage<TResult>>;
+    pageAsync(fields?: undefined, opts?: AsyncQueryOptions): Promise<QueryPage<TResult>>;
     // (undocumented)
-    pageAsync<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(fields: TKeys): Promise<QueryPage<ProjectedEntityRow<TResult, TKeys>>>;
+    pageAsync<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(fields: TKeys, opts?: AsyncQueryOptions): Promise<QueryPage<ProjectedEntityRow<TResult, TKeys>>>;
     // (undocumented)
-    pageAsync(fields?: readonly EntityFieldKey<TResult>[]): Promise<QueryPage<PartialProjectedEntityRow<TResult>>>;
+    pageAsync(fields?: readonly EntityFieldKey<TResult>[], opts?: AsyncQueryOptions): Promise<QueryPage<PartialProjectedEntityRow<TResult>>>;
     ppr(seeds: ReadonlyArray<readonly [string, number]>, opts?: PprOptions): QueryBuilder<EntityRow>;
     preview(field: EntityFieldKey<TResult>, maxBytes: number): QueryBuilder<TResult>;
     ranked(index: string): QueryBuilder<TResult>;
@@ -881,7 +898,7 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
     search(index: string, query: string, opts?: SearchOptions): QueryBuilder<TResult>;
     shortestPath(targetId: string, opts: ShortestPathOptions): QueryBuilder<EntityRow>;
     sum(field: EntityFieldKey<TResult>): number;
-    sumAsync(field: EntityFieldKey<TResult>): Promise<number>;
+    sumAsync(field: EntityFieldKey<TResult>, opts?: AsyncQueryOptions): Promise<number>;
     topoSort(relKinds?: readonly string[]): QueryBuilder<EntityRow>;
     toSpec(terminal?: QueryTerminal, explain?: boolean): QuerySpec;
     watch(callback: (rows: TResult[]) => void, opts?: Omit<WatchRowsOptions<EntityFieldKey<TResult>>, 'fields'> & {
@@ -928,7 +945,7 @@ export interface QueryRoot {
     // (undocumented)
     raw(spec: QuerySpec): QueryAnswer;
     // (undocumented)
-    rawAsync(spec: QuerySpec): Promise<QueryAnswer>;
+    rawAsync(spec: QuerySpec, opts?: AsyncQueryOptions): Promise<QueryAnswer>;
 }
 
 export { QueryScore }

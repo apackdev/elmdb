@@ -1,5 +1,6 @@
 use crate::*;
 
+use crate::cancel::{Cancel, QueryAsyncOptions};
 use crate::codec::*;
 use crate::hooks::*;
 use crate::options::*;
@@ -928,17 +929,30 @@ impl Database {
         &self,
         env: Env,
         #[napi(ts_arg_type = "QuerySpec")] spec: Unknown<'_>,
+        #[napi(ts_arg_type = "QueryAsyncOptions | undefined | null")] options: Option<Strict<QueryAsyncOptions<'_>>>,
     ) -> Result<AsyncTask<Job<CanonicalQueryAnswer, Unknown<'static>>>, Code> {
         self.health.guarded("Database.queryAsync", || {
             self.inner.check_async_query().map_err(to_js)?;
             let parsed = parse_query_spec_js(&env, spec)?;
-            Ok(AsyncTask::new(Job::new(
+            let signal = options
+                .and_then(|Strict(options)| options.signal)
+                .filter(|signal| !matches!(signal.get_type(), Ok(ValueType::Null | ValueType::Undefined)));
+            let cancel = signal.map(|signal| Cancel::on(&env, signal)).transpose()?;
+            let flag = cancel.as_ref().map(Cancel::flag);
+            let job = Job::new(
                 self.inner.again(),
                 self.health.clone(),
                 "Database.queryAsync",
-                move |db| db.execute_query_spec_canonical(&parsed, ExecBudgets::default()),
+                move |db| {
+                    let cancel = flag.as_deref();
+                    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                        return Err(ElmdbError::new(ErrorCode::Cancelled, "query cancelled"));
+                    }
+                    db.execute_query_spec_canonical(&parsed, ExecBudgets { cancel, ..ExecBudgets::default() })
+                },
                 jobs::canonical_answer,
-            )))
+            );
+            Ok(AsyncTask::new(job.cancelled_by(cancel)))
         })
     }
 

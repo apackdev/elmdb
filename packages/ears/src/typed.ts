@@ -2,7 +2,7 @@ import type { BatchResult, QueryAnswer, QuerySpec, RelationRow, TransactOptions 
 import { type SyncCallback, type BatchSlot, type BatchWriter, type LinkOptions } from './batch.ts';
 import type { CommitDelta, EdgeDirection, TransactReceipt } from './database.ts';
 import type { BeforeCommitHook, EarsAdmin, EarsEngine, ClosureWatchHandle } from './engine.ts';
-import type { EmbeddingVector, EntityRow, QueryBuilder, SourceOptions } from './query.ts';
+import type { AsyncQueryOptions, EmbeddingVector, EntityRow, QueryBuilder, SourceOptions } from './query.ts';
 import type { WatchController } from './watch.ts';
 
 /**
@@ -169,7 +169,7 @@ export interface TypedQueryRoot<TSchema extends EarsSchemaShape> {
     ids: ReadonlyArray<EARS.EntityId<TName>>,
   ): QueryBuilder<TypedEntityRow<TSchema, TName>>;
   raw(spec: QuerySpec): QueryAnswer;
-  rawAsync(spec: QuerySpec): Promise<QueryAnswer>;
+  rawAsync(spec: QuerySpec, opts?: AsyncQueryOptions): Promise<QueryAnswer>;
 }
 
 /** Strongly typed EARS facade returned by `defineEars<TSchema>(getEngine)`. */
@@ -275,8 +275,8 @@ export function defineEars<TSchema extends EarsSchemaShape>(
     raw(spec) {
       return getEngine().query.raw(spec);
     },
-    rawAsync(spec) {
-      return getEngine().query.rawAsync(spec);
+    rawAsync(spec, opts) {
+      return getEngine().query.rawAsync(spec, opts);
     },
   };
 

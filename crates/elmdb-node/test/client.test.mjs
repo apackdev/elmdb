@@ -515,3 +515,72 @@ test('a many-to-many relation keeps every link between two entities, and unlink 
   db.executeWireBatch(buildWireBatch((b) => { b.unlink('a', 'links', 'b'); }));
   assert.deepEqual(db.getEdges('a', 'links', 'out', 'b'), []);
 });
+
+/**
+ * Runs `use` with a fresh copy of client.js, whose Date and ArrayBuffer checks count the exceptions that they cause.
+ * @param {boolean} nodeTypes whether `process.getBuiltinModule`, which browsers and older Nodes lack, is there
+ * @param {(client: typeof import('../client.js')) => Uint8Array} use
+ */
+function countingRefusals(nodeTypes, use) {
+  const path = require.resolve('../client.js');
+  const loaded = require.cache[path];
+  let refusals = 0;
+  /** @type {Array<() => void>} */
+  const restore = [];
+  for (const [owner, key] of /** @type {const} */ ([[Date.prototype, 'getTime'], [ArrayBuffer.prototype, 'byteLength'], [SharedArrayBuffer.prototype, 'byteLength']])) {
+    const original = /** @type {PropertyDescriptor} */ (Object.getOwnPropertyDescriptor(owner, key));
+    const read = original.get ?? original.value;
+    /** @this {unknown} */
+    const counted = function counted() {
+      try {
+        return read.call(this);
+      } catch (error) {
+        refusals += 1;
+        throw error;
+      }
+    };
+    Object.defineProperty(owner, key, { ...original, ...(original.get ? { get: counted } : { value: counted }) });
+    restore.push(() => Object.defineProperty(owner, key, original));
+  }
+  const { getBuiltinModule } = process;
+  try {
+    if (!nodeTypes) Object.assign(process, { getBuiltinModule: undefined });
+    delete require.cache[path];
+    const bytes = use(require('../client.js'));
+    return { bytes, refusals };
+  } finally {
+    Object.assign(process, { getBuiltinModule });
+    require.cache[path] = loaded;
+    for (const undo of restore) undo();
+  }
+}
+
+test('encoding plain values throws and catches nothing on the way, and means the same without Node', () => {
+  const fields = {
+    title: 'a',
+    when: new Date(5),
+    raw: new Uint8Array([1]),
+    tags: ['x', 'y'],
+    meta: { nested: { at: new Date(6), list: [{ deep: 1 }] }, far: vm.runInNewContext('({ at: new Date(7) })') },
+  };
+  /** @param {typeof import('../client.js')} client */
+  const encode = (client) => client.buildWireBatch((b) => { b.create('Item', fields, 'a'); });
+  const inNode = countingRefusals(true, encode);
+  const elsewhere = countingRefusals(false, encode);
+  assert.equal(inNode.refusals, 0);
+  assert.ok(elsewhere.refusals > 0);
+  assert.deepEqual(inNode.bytes, elsewhere.bytes);
+
+  for (const nodeTypes of [true, false]) {
+    countingRefusals(nodeTypes, (client) => {
+      for (const pretender of [
+        Object.setPrototypeOf(new ArrayBuffer(8), Object.prototype),
+        Object.setPrototypeOf(new SharedArrayBuffer(8), Object.prototype),
+        Object.setPrototypeOf({}, Date.prototype),
+      ]) {
+        assert.throws(() => client.encodeWireValue(pretender), TypeError);
+      }
+      return client.encodeWireValue(Object.setPrototypeOf(new Date(5), Object.prototype));
+    });
+  }
+});

@@ -18,6 +18,13 @@ const TYPED_ARRAY_BUFFER_GETTER = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PR
 const TYPED_ARRAY_BYTE_OFFSET_GETTER = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, 'byteOffset')?.get;
 const TYPED_ARRAY_BYTE_LENGTH_GETTER = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, 'byteLength')?.get;
 const DATE_GET_TIME = Date.prototype.getTime;
+/**
+ * Node's own type checks (Node 20.16 and 22.3 and later). They answer for any value without running its code. Elsewhere
+ * the only check is to call a getter that throws for other types, and a caught exception costs more than the encoding
+ * of a small object.
+ * @type {{ isDate(v: unknown): boolean, isAnyArrayBuffer(v: unknown): boolean } | undefined}
+ */
+const NODE_TYPES = globalThis.process?.getBuiltinModule?.('node:util')?.types;
 
 /**
  * Brand-checks a genuine `Uint8Array` (including Node `Buffer` and cross-realm `Uint8Array`)
@@ -55,6 +62,7 @@ function asRealUint8Array(v) {
  */
 function asRealDateMs(v) {
   if (v === null || typeof v !== 'object') return null;
+  if (NODE_TYPES && !NODE_TYPES.isDate(v)) return null;
   try {
     return DATE_GET_TIME.call(v);
   } catch {
@@ -110,6 +118,7 @@ const SHARED_ARRAY_BUFFER_BYTE_LENGTH =
 
 /** @param {unknown} v */
 function isRealArrayBuffer(v) {
+  if (NODE_TYPES) return NODE_TYPES.isAnyArrayBuffer(v);
   if (ARRAY_BUFFER_BYTE_LENGTH) {
     try {
       ARRAY_BUFFER_BYTE_LENGTH.call(v);

@@ -36,9 +36,19 @@ const TYPED_ARRAY_BUFFER_GETTER = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PR
 const TYPED_ARRAY_BYTE_OFFSET_GETTER = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, 'byteOffset')?.get;
 const TYPED_ARRAY_BYTE_LENGTH_GETTER = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, 'byteLength')?.get;
 const DATE_GET_TIME = Date.prototype.getTime;
+/** Node's own type checks where there are any: they need no exception to say no, as the getters below do. */
+const NODE_TYPES = (globalThis as {
+  process?: { getBuiltinModule?(id: string): { types?: NodeTypeChecks } | undefined };
+}).process?.getBuiltinModule?.('node:util')?.types;
+
+interface NodeTypeChecks {
+  isDate(value: unknown): boolean;
+  isAnyArrayBuffer(value: unknown): boolean;
+}
 
 function asRealDateMs(value: unknown): number | null {
   if (value === null || typeof value !== 'object') return null;
+  if (NODE_TYPES && !NODE_TYPES.isDate(value)) return null;
   try {
     return DATE_GET_TIME.call(value);
   } catch {
@@ -386,6 +396,7 @@ const sharedArrayBufferByteLengthGetter =
 function isRealBinaryBuffer(value: unknown): boolean {
   if (typeof value !== 'object' || value === null) return false;
   if (ArrayBuffer.isView(value)) return true;
+  if (NODE_TYPES) return NODE_TYPES.isAnyArrayBuffer(value);
   if (arrayBufferByteLengthGetter !== undefined) {
     try {
       arrayBufferByteLengthGetter.call(value);

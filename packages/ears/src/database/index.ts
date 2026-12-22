@@ -57,6 +57,7 @@ export type {
 } from '../observer.ts';
 export type {
   DegreesOptions,
+  EmbeddingVector,
   EntityFieldKey,
   EntityFieldValue,
   EntityHit,

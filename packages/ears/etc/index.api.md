@@ -442,7 +442,7 @@ export interface EarsDatabase {
     // (undocumented)
     setCounter(name: string, value: number): void;
     // (undocumented)
-    setEmbeddings(indexName: string, extId: string, vectors: Array<Array<number>>): void;
+    setEmbeddings(indexName: string, extId: string, vectors: ReadonlyArray<ReadonlyArray<number> | Float32Array>): void;
     // (undocumented)
     setSchema(schema: Schema): SchemaChange;
     // (undocumented)
@@ -506,7 +506,7 @@ export interface EarsEngine {
     restore(id: string): BatchResult;
     setCounter(name: string, value: number): void;
     // (undocumented)
-    setEmbeddings(indexName: string, id: string, vectors: ReadonlyArray<ReadonlyArray<number>>): void;
+    setEmbeddings(indexName: string, id: string, vectors: ReadonlyArray<EmbeddingVector>): void;
     transact<T>(fn: SyncCallback<T>, opts?: TransactOptions): T;
     transactWithReceipt<T>(fn: SyncCallback<T>, opts?: TransactOptions): TransactReceipt<T>;
     // (undocumented)
@@ -611,6 +611,9 @@ export interface EdgeDeltaEvent {
 
 // @public
 export type EdgeDirection = 'out' | 'in' | 'both';
+
+// @public
+export type EmbeddingVector = readonly number[] | Float32Array;
 
 // @public
 export function encodeBatch(fn: (batch: BatchWriter) => void, returnFlags?: number): Uint8Array;
@@ -905,7 +908,7 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
     limit(n: number): QueryBuilder<TResult>;
     minMax<TField extends EntityFieldKey<TResult>>(field: TField): MinMaxResult<EntityFieldValue<TResult, TField>>;
     minMaxAsync<TField extends EntityFieldKey<TResult>>(field: TField): Promise<MinMaxResult<EntityFieldValue<TResult, TField>>>;
-    near(index: string, vector: readonly number[], topK: number): QueryBuilder<TResult>;
+    near(index: string, vector: EmbeddingVector, topK: number): QueryBuilder<TResult>;
     offset(n: number): QueryBuilder<TResult>;
     orderBy(field: EntityFieldKey<TResult>, dir?: SortDirection, opts?: OrderByOptions): QueryBuilder<TResult>;
     orderById(dir?: SortDirection): QueryBuilder<TResult>;
@@ -1176,7 +1179,7 @@ export interface TypedEars<TSchema extends EarsSchemaShape> {
     // (undocumented)
     setCounter(name: string, value: number): void;
     // (undocumented)
-    setEmbeddings(indexName: string, id: EARS.EntityId<EntityTypeName<TSchema>>, vectors: ReadonlyArray<ReadonlyArray<number>>): void;
+    setEmbeddings(indexName: string, id: EARS.EntityId<EntityTypeName<TSchema>>, vectors: ReadonlyArray<EmbeddingVector>): void;
     // (undocumented)
     transact<T>(fn: SyncCallback<T>, opts?: TransactOptions): T;
     // (undocumented)

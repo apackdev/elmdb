@@ -393,7 +393,7 @@ export interface EarsDatabase {
     // (undocumented)
     setCounter(name: string, value: number): void;
     // (undocumented)
-    setEmbeddings(indexName: string, extId: string, vectors: Array<Array<number>>): void;
+    setEmbeddings(indexName: string, extId: string, vectors: ReadonlyArray<ReadonlyArray<number> | Float32Array>): void;
     // (undocumented)
     setSchema(schema: Schema): SchemaChange;
     // (undocumented)
@@ -457,7 +457,7 @@ export interface EarsEngine {
     restore(id: string): BatchResult;
     setCounter(name: string, value: number): void;
     // (undocumented)
-    setEmbeddings(indexName: string, id: string, vectors: ReadonlyArray<ReadonlyArray<number>>): void;
+    setEmbeddings(indexName: string, id: string, vectors: ReadonlyArray<EmbeddingVector>): void;
     transact<T>(fn: SyncCallback<T>, opts?: TransactOptions): T;
     transactWithReceipt<T>(fn: SyncCallback<T>, opts?: TransactOptions): TransactReceipt<T>;
     // (undocumented)
@@ -554,6 +554,9 @@ export interface EdgeDeltaEvent {
 export type EdgeDirection = 'out' | 'in' | 'both';
 
 // @public
+export type EmbeddingVector = readonly number[] | Float32Array;
+
+// @public
 export interface EntityDeltaEvent {
     // (undocumented)
     readonly id: string;
@@ -565,6 +568,15 @@ export interface EntityDeltaEvent {
 
 // @public
 export type EntityFieldKey<TResult extends EntityRow> = TResult extends EntityRow ? Extract<keyof TResult['fields'], string> : never;
+
+// @public
+export type EntityFieldValue<TResult extends EntityRow, TField extends EntityFieldKey<TResult>> = TResult extends EntityRow ? TField extends keyof TResult['fields'] ? NonNullable<TResult['fields'][TField]> : never : never;
+
+// @public
+export type EntityHit<TResult extends EntityRow = EntityRow> = TResult extends EntityRow ? Omit<Hit, 'id' | 'row'> & {
+    id: TResult['id'];
+    row?: PartialProjectedEntityRow<TResult>;
+} : never;
 
 // @public
 export type EntityRow<TName extends string = string, TFields extends object = Record<string, unknown>> = {
@@ -840,7 +852,7 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
     limit(n: number): QueryBuilder<TResult>;
     minMax<TField extends EntityFieldKey<TResult>>(field: TField): MinMaxResult<EntityFieldValue<TResult, TField>>;
     minMaxAsync<TField extends EntityFieldKey<TResult>>(field: TField): Promise<MinMaxResult<EntityFieldValue<TResult, TField>>>;
-    near(index: string, vector: readonly number[], topK: number): QueryBuilder<TResult>;
+    near(index: string, vector: EmbeddingVector, topK: number): QueryBuilder<TResult>;
     offset(n: number): QueryBuilder<TResult>;
     orderBy(field: EntityFieldKey<TResult>, dir?: SortDirection, opts?: OrderByOptions): QueryBuilder<TResult>;
     orderById(dir?: SortDirection): QueryBuilder<TResult>;

@@ -79,8 +79,8 @@ export declare class Database {
    * Participates in the active `transact()` / `beforeCommit` savepoint and rolls back on abort.
    */
   setCounter(name: string, value: number): void
-  /** Sets primary vector embeddings for `extId` on `indexName`. */
-  setEmbeddings(indexName: string, extId: string, vectors: Array<Array<number>>): void
+  /** Sets primary vector embeddings for `extId` on `indexName`. Each is an array of numbers or a `Float32Array`. */
+  setEmbeddings(indexName: string, extId: string, vectors: ReadonlyArray<ReadonlyArray<number> | Float32Array>): void
   /** Permanently destroys all entities belonging to an archived type. */
   purgeArchived(typeName: string): number
   /**

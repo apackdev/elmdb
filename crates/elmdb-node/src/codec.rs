@@ -210,6 +210,99 @@ pub(crate) fn extract_bounded_array<T>(
     Ok(out)
 }
 
+/// The elements of a JS typed array, as `napi_get_typedarray_info` describes them
+struct TypedArray {
+    kind: napi::sys::napi_typedarray_type,
+    len: usize,
+    data: *const std::ffi::c_void,
+}
+
+impl TypedArray {
+    /// Copies the elements out.
+    ///
+    /// # Safety
+    /// `T` must be the element type that `self.kind` names, and no JavaScript may have run since `typed_array` made
+    /// `self`: it could have detached or resized the buffer.
+    unsafe fn copy<T: Copy>(&self) -> Vec<T> {
+        if self.len == 0 || self.data.is_null() {
+            return Vec::new();
+        }
+        // SAFETY: `data` points at `len` elements of `T`, which JS keeps aligned to their size. Only this thread can
+        // write to them, as `typed_array` refuses shared memory, and it runs no JS during the copy.
+        unsafe { std::slice::from_raw_parts(self.data.cast::<T>(), self.len) }.to_vec()
+    }
+}
+
+/// Describes `raw_val` when it is a typed array. One over a `SharedArrayBuffer` is refused, since a Worker could write to
+/// it while it is read.
+fn typed_array(raw_env: napi::sys::napi_env, raw_val: napi::sys::napi_value) -> Result<Option<TypedArray>, Code> {
+    let mut is_typed_array = false;
+    // SAFETY: `raw_env` and `raw_val` are valid on the current JS thread.
+    let st = unsafe { napi::sys::napi_is_typedarray(raw_env, raw_val, &mut is_typed_array) };
+    if st != napi::sys::Status::napi_ok {
+        return Err(read_failed(raw_env, "failed to inspect JS TypedArray"));
+    }
+    if !is_typed_array {
+        return Ok(None);
+    }
+    let mut kind = napi::sys::TypedarrayType::uint8_array;
+    let mut len = 0usize;
+    let mut data = std::ptr::null_mut();
+    let mut buffer = std::ptr::null_mut();
+    let mut byte_offset = 0usize;
+    // SAFETY: `raw_val` is a typed array, and every out-pointer is a local of the type N-API writes.
+    let st = unsafe {
+        napi::sys::napi_get_typedarray_info(
+            raw_env,
+            raw_val,
+            &mut kind,
+            &mut len,
+            &mut data,
+            &mut buffer,
+            &mut byte_offset,
+        )
+    };
+    if st != napi::sys::Status::napi_ok {
+        return Err(read_failed(raw_env, "failed to read JS TypedArray info"));
+    }
+    let mut owns_memory = false;
+    // SAFETY: `buffer` is the handle N-API just returned for the array's buffer.
+    let st = unsafe { napi::sys::napi_is_arraybuffer(raw_env, buffer, &mut owns_memory) };
+    if st != napi::sys::Status::napi_ok {
+        return Err(read_failed(raw_env, "failed to inspect the buffer of a JS TypedArray"));
+    }
+    if !owns_memory {
+        return Err(bad_arg("a typed array over a SharedArrayBuffer is not supported: pass a copy, as with slice()"));
+    }
+    Ok(Some(TypedArray { kind, len, data }))
+}
+
+/// Reads an embedding given as an `Array` of numbers or as a `Float32Array`
+pub(crate) fn parse_embedding(raw_env: napi::sys::napi_env, raw_val: napi::sys::napi_value) -> Result<Vec<f32>, Code> {
+    const EXPECTED: &str = "an embedding must be an Array of numbers or a Float32Array";
+    let Some(array) = typed_array(raw_env, raw_val)? else {
+        let mut is_array = false;
+        // SAFETY: `raw_env` and `raw_val` are valid on the current JS thread.
+        let st = unsafe { napi::sys::napi_is_array(raw_env, raw_val, &mut is_array) };
+        if st != napi::sys::Status::napi_ok || !is_array {
+            return Err(read_failed(raw_env, EXPECTED));
+        }
+        return extract_bounded_array(raw_env, raw_val, MAX_EMBEDDING_DIMS, "embedding vector", parse_finite_f32);
+    };
+    if array.kind != napi::sys::TypedarrayType::float32_array {
+        return Err(bad_arg(EXPECTED));
+    }
+    if array.len > MAX_EMBEDDING_DIMS {
+        return Err(bad_arg(format!("embedding vector length {} exceeds maximum {MAX_EMBEDDING_DIMS}", array.len)));
+    }
+    // SAFETY: the kind was just checked, and no JavaScript ran since `typed_array` read `array`.
+    let vector = unsafe { array.copy::<f32>() };
+    if vector.iter().any(|component| !component.is_finite()) {
+        return Err(bad_arg("embedding components must be finite numbers"));
+    }
+    Ok(vector)
+}
+
 pub(crate) fn parse_finite_f32(raw_env: napi::sys::napi_env, raw_val: napi::sys::napi_value) -> Result<f32, Code> {
     let mut vtype = napi::sys::ValueType::napi_undefined;
     // SAFETY: `raw_env` and `raw_val` are valid on the current JS thread.
@@ -603,48 +696,15 @@ pub(crate) fn js_to_canonical_value(
             }
 
             // 2. Genuine JS `Uint8Array` (including Node `Buffer` and cross-realm `Uint8Array`).
-            let mut is_ta = false;
-            let st = unsafe { napi::sys::napi_is_typedarray(raw_env, raw_val, &mut is_ta) };
-            if st != napi::sys::Status::napi_ok {
-                return Err(read_failed(raw_env, "failed to inspect JS TypedArray"));
-            }
-            if is_ta {
-                let mut ta_type = napi::sys::TypedarrayType::uint8_array;
-                let mut len = 0usize;
-                let mut data_ptr = std::ptr::null_mut();
-                let mut ab = std::ptr::null_mut();
-                let mut byte_offset = 0usize;
-                let st = unsafe {
-                    napi::sys::napi_get_typedarray_info(
-                        raw_env,
-                        raw_val,
-                        &mut ta_type,
-                        &mut len,
-                        &mut data_ptr,
-                        &mut ab,
-                        &mut byte_offset,
-                    )
-                };
-                if st != napi::sys::Status::napi_ok {
-                    return Err(read_failed(raw_env, "failed to read JS TypedArray info"));
-                }
-                if ta_type != napi::sys::TypedarrayType::uint8_array {
+            if let Some(array) = typed_array(raw_env, raw_val)? {
+                if array.kind != napi::sys::TypedarrayType::uint8_array {
                     return Err(bad_arg("only Uint8Array is supported for binary query values"));
                 }
-                if len > MAX_FILTER_BYTES {
+                if array.len > MAX_FILTER_BYTES {
                     return Err(bad_arg(format!("binary query value exceeds maximum {MAX_FILTER_BYTES} bytes")));
                 }
-                let bytes = if len == 0 {
-                    Vec::new()
-                } else {
-                    if data_ptr.is_null() {
-                        return Err(bad_arg("detached or invalid Uint8Array"));
-                    }
-                    // SAFETY: `napi_get_typedarray_info` succeeded for `napi_uint8_array` with `len > 0`
-                    // and `data_ptr` already points to `buffer + byte_offset` for `len` bytes.
-                    unsafe { std::slice::from_raw_parts(data_ptr.cast::<u8>(), len).to_vec() }
-                };
-                return Ok(CanonicalValue::Bytes(bytes));
+                // SAFETY: the kind was just checked, and no JavaScript ran since `typed_array` read `array`.
+                return Ok(CanonicalValue::Bytes(unsafe { array.copy::<u8>() }));
             }
 
             // 3. JS `Array`.

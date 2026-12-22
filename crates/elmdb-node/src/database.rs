@@ -601,23 +601,21 @@ impl Database {
         })
     }
 
-    /// Sets primary vector embeddings for `extId` on `indexName`.
+    /// Sets primary vector embeddings for `extId` on `indexName`. Each is an array of numbers or a `Float32Array`.
     #[napi]
     pub fn set_embeddings(
         &self,
         env: Env,
         #[napi(ts_arg_type = "string")] index_name: napi::JsString<'_>,
         #[napi(ts_arg_type = "string")] ext_id: napi::JsString<'_>,
-        #[napi(ts_arg_type = "Array<Array<number>>")] vectors: Unknown<'_>,
+        #[napi(ts_arg_type = "ReadonlyArray<ReadonlyArray<number> | Float32Array>")] vectors: Unknown<'_>,
     ) -> Result<(), Code> {
         self.health.guarded("Database.setEmbeddings", || {
             self.forbid_inside_read_view("setEmbeddings")?;
             let index_name = strict_str(index_name)?;
             let ext_id = strict_str(ext_id)?;
             let f32_vecs =
-                extract_bounded_array(env.raw(), vectors.raw(), MAX_EMBEDDING_CHUNKS, "vectors", |raw_env, inner| {
-                    extract_bounded_array(raw_env, inner, MAX_EMBEDDING_DIMS, "embedding vector", parse_finite_f32)
-                })?;
+                extract_bounded_array(env.raw(), vectors.raw(), MAX_EMBEDDING_CHUNKS, "vectors", parse_embedding)?;
             self.inner.set_embeddings(&index_name, &ext_id, &f32_vecs).map_err(to_js)
         })
     }

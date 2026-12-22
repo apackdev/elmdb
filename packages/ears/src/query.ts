@@ -46,7 +46,8 @@ function asRealDateMs(value: unknown): number | null {
   }
 }
 
-function asRealUint8Array(value: unknown): Uint8Array | null {
+/** The memory of `value` when it is a typed array of kind `tag`, whatever realm made it and whatever it pretends to be. */
+function typedArrayMemory(value: unknown, tag: string): [ArrayBufferLike, number, number] | null {
   if (
     value === null
     || typeof value !== 'object'
@@ -58,14 +59,19 @@ function asRealUint8Array(value: unknown): Uint8Array | null {
     return null;
   }
   try {
-    if (TYPED_ARRAY_TAG_GETTER.call(value) !== 'Uint8Array') return null;
+    if (TYPED_ARRAY_TAG_GETTER.call(value) !== tag) return null;
     const buffer = TYPED_ARRAY_BUFFER_GETTER.call(value) as ArrayBufferLike;
     const byteOffset = TYPED_ARRAY_BYTE_OFFSET_GETTER.call(value) as number;
     const byteLength = TYPED_ARRAY_BYTE_LENGTH_GETTER.call(value) as number;
-    return new Uint8Array(buffer, byteOffset, byteLength);
+    return [buffer, byteOffset, byteLength];
   } catch {
     return null;
   }
+}
+
+function asRealUint8Array(value: unknown): Uint8Array | null {
+  const memory = typedArrayMemory(value, 'Uint8Array');
+  return memory && new Uint8Array(...memory);
 }
 
 function hasLoneSurrogate(s: string): boolean {
@@ -177,6 +183,9 @@ export type EntityFieldValue<
 > = TResult extends EntityRow
   ? TField extends keyof TResult['fields'] ? NonNullable<TResult['fields'][TField]> : never
   : never;
+
+/** An embedding: one number for each of the vector index's `dims`. */
+export type EmbeddingVector = readonly number[] | Float32Array;
 
 /** Page result returned by `QueryBuilder.page()` and `QueryBuilder.pageAsync()`. */
 export interface QueryPage<TResult> {
@@ -411,6 +420,17 @@ function copyBoundedArray<T>(values: readonly T[], label: string): T[] {
     out[i] = values[i] as T;
   }
   return out;
+}
+
+/** A copy of an embedding as the plain numbers a `QuerySpec` holds, so its caller may reuse the array */
+function copyVector(vector: EmbeddingVector): number[] {
+  const memory = typedArrayMemory(vector, 'Float32Array');
+  if (memory === null && !Array.isArray(vector)) {
+    throw new EarsError('INVALID_ARGUMENT', 'near() vector must be an array of numbers or a Float32Array');
+  }
+  if (memory === null) return copyBoundedArray(vector as readonly number[], 'near() vector');
+  const [buffer, byteOffset, byteLength] = memory;
+  return copyBoundedArray(Array.from(new Float32Array(buffer, byteOffset, byteLength / 4)), 'near() vector');
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -678,7 +698,7 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
   /** BM25F full-text search scoring step. */
   search(index: string, query: string, opts?: SearchOptions): QueryBuilder<TResult>;
   /** HNSW approximate nearest-neighbor vector search scoring step. */
-  near(index: string, vector: readonly number[], topK: number): QueryBuilder<TResult>;
+  near(index: string, vector: EmbeddingVector, topK: number): QueryBuilder<TResult>;
   /** Vector similarity scoring seeded from an existing entity's embedding. */
   like(index: string, seedId: string, topK: number): QueryBuilder<TResult>;
   /** Materialized rank projection scoring step. */
@@ -1155,8 +1175,8 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     });
   }
 
-  near(index: string, vector: readonly number[], topK: number): QueryBuilder<TResult> {
-    return this.#withScore({ kind: 'vectorNear', index, vector: copyBoundedArray(vector, 'near() vector'), topK });
+  near(index: string, vector: EmbeddingVector, topK: number): QueryBuilder<TResult> {
+    return this.#withScore({ kind: 'vectorNear', index, vector: copyVector(vector), topK });
   }
 
   like(index: string, seedId: string, topK: number): QueryBuilder<TResult> {

@@ -2,7 +2,7 @@ import type { BatchResult, QueryAnswer, QuerySpec, RelationRow, TransactOptions 
 import { type SyncCallback, type BatchSlot, type BatchWriter, type LinkOptions } from './batch.ts';
 import type { CommitDelta, EdgeDirection, TransactReceipt } from './database.ts';
 import type { BeforeCommitHook, EarsAdmin, EarsEngine, ClosureWatchHandle } from './engine.ts';
-import type { EntityRow, QueryBuilder, SourceOptions } from './query.ts';
+import type { EmbeddingVector, EntityRow, QueryBuilder, SourceOptions } from './query.ts';
 import type { WatchController } from './watch.ts';
 
 /**
@@ -231,7 +231,7 @@ export interface TypedEars<TSchema extends EarsSchemaShape> {
   setEmbeddings(
     indexName: string,
     id: EARS.EntityId<EntityTypeName<TSchema>>,
-    vectors: ReadonlyArray<ReadonlyArray<number>>,
+    vectors: ReadonlyArray<EmbeddingVector>,
   ): void;
   batch(fn: (batch: TypedBatchWriter<TSchema>) => void): BatchResult;
   read<T>(fn: SyncCallback<T>): T;

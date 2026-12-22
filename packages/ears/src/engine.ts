@@ -33,7 +33,7 @@ import {
   TRANSACT_KEYS,
   WARN_KEYS,
 } from './options.ts';
-import { createQueryRoot, type EntityRow, type QueryRoot } from './query.ts';
+import { createQueryRoot, type EmbeddingVector, type EntityRow, type QueryRoot } from './query.ts';
 import { TimerSlot } from './timer.ts';
 import {
   createSystemClock,
@@ -200,7 +200,7 @@ export interface EarsEngine {
   unlinkAll(sourceId: string): BatchResult;
   /** Removes every `relKind` relation leaving `sourceId`. An undefined `relKind` throws. */
   unlinkAll(sourceId: string, relKind: string): BatchResult;
-  setEmbeddings(indexName: string, id: string, vectors: ReadonlyArray<ReadonlyArray<number>>): void;
+  setEmbeddings(indexName: string, id: string, vectors: ReadonlyArray<EmbeddingVector>): void;
 
   /** Executes a synchronous multi-operation atomic batch in a single `elmdb-wire` FFI crossing. */
   batch(fn: (batch: BatchWriter) => void): BatchResult;
@@ -1404,12 +1404,12 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         b.unlinkAll(...(args as [string, string]));
       });
     },
-    setEmbeddings(indexName: string, id: string, vectors: ReadonlyArray<ReadonlyArray<number>>): void {
+    setEmbeddings(indexName: string, id: string, vectors: ReadonlyArray<EmbeddingVector>): void {
       const finish = observeMutation?.('write', 1, isInWriteTxn());
       try {
         // Pass `vectors` directly into the binding's bounded array extractor without allocating
         // intermediate JS copies (defeating sparse `new Array(0xffffffff)` V8 OOM attacks).
-        db.setEmbeddings(indexName, id, vectors as Array<Array<number>>);
+        db.setEmbeddings(indexName, id, vectors);
       } catch (error) {
         const earsErr = toEarsError(error);
         finish?.({ outcome: 'error', requestBytes: 0, responseBytes: 0, errorCode: earsErr.code });

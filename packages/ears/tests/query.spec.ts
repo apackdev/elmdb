@@ -220,6 +220,18 @@ describe('@elmdb/ears algebraic QueryBuilder', () => {
     expect(likeHits).toHaveLength(2);
     expect(likeHits.map((h) => h.id)).not.toContain('d1');
 
+    // A Float32Array, as embedding models return it, finds what the same numbers find. The builder keeps its own copy.
+    const vector = new Float32Array([0, 0.99, 0.01]);
+    const nearVector = engine.query.of('Doc').near('vecIdx', vector, 2);
+    vector.fill(0);
+    expect(nearVector.hits()).toEqual(nearHits);
+    engine.setEmbeddings('vecIdx', 'd2', [new Float32Array([1, 0, 0])]);
+    expect(nearVector.hits()[0]?.score).toBeLessThan(nearHits[0]!.score);
+    engine.setEmbeddings('vecIdx', 'd2', [[0, 1, 0]]);
+    expect(() => engine.query.of('Doc').near('vecIdx', new Float64Array(3) as unknown as number[], 2)).toThrowError(
+      /near\(\) vector must be an array of numbers or a Float32Array/,
+    );
+
     // Fuzzy trigram + Levenshtein
     const fuzzyHits = engine.query.of('Doc').fuzzy('title', 'Vectro Search Guide', 2).hits();
     expect(fuzzyHits[0]?.id).toBe('d2');

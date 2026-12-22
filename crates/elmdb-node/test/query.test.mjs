@@ -121,3 +121,54 @@ test('queries cover filters, ICU order, BM25F, trigram, vector, PPR, Leiden, agg
   const bodyMarks = hlAns.hits[0].highlights.body.map(([el, s, e]) => [el, emojiBody.slice(s, e)]);
   assert.deepEqual(bodyMarks, [[0, 'authentication'], [0, 'tokenized']]);
 });
+
+test('an embedding can be a Float32Array, which reads the same as the numbers in it', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'elmdb-f32-'));
+  const schema = { types: { Doc: { fields: { text: { type: 'string', optional: true } }, indexes: { emb: { kind: 'vector', fields: ['text'], dims: 3, quantization: 'f32' } } } } };
+  const db = Database.open(dir, { schema, unsafeTestNoSync: true });
+  t.after(() => {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  db.executeWireBatch(buildWireBatch((b) => { for (const id of ['a', 'b', 'c']) b.create('Doc', {}, id); }));
+
+  const numbers = new Float32Array([9, 0.1, 0.2, 0.3, 9]);
+  const middle = numbers.subarray(1, 4);
+  db.setEmbeddings('emb', 'a', [middle]);
+  db.setEmbeddings('emb', 'b', [Array.from(middle)]);
+  db.setEmbeddings('emb', 'c', [[1, 0, 0], new Float32Array([0, 1, 0])]);
+  numbers.fill(0); // The database has its own copy.
+  db.flush();
+  const near = (vector) => {
+    const { hits } = db.query({
+      source: { kind: 'type', typeName: 'Doc' },
+      steps: [{ kind: 'score', spec: { kind: 'vectorNear', index: 'emb', vector, topK: 3 } }],
+      terminal: { kind: 'hits' },
+    });
+    return Object.fromEntries(hits.map(({ id, score }) => [id, score]));
+  };
+  const scores = near([0.1, 0.2, 0.3]);
+  assert.equal(scores.a, scores.b);
+  assert.ok(scores.a > 0.999, JSON.stringify(scores));
+  assert.ok(near([0, 1, 0]).c > 0.999);
+
+  const refused = [
+    [new Float32Array([1, NaN, 0]), /finite/],
+    [new Float32Array([1, Infinity, 0]), /finite/],
+    [new Float32Array(2), /dimension|dims|length/i],
+    [new Float32Array(20_000), /exceeds maximum 16384/],
+    [new Float64Array(3), /an embedding must be an Array of numbers or a Float32Array/],
+    [new Float32Array(new SharedArrayBuffer(12)), /SharedArrayBuffer/],
+    [{ length: 3 }, /an embedding must be an Array of numbers or a Float32Array/],
+  ];
+  const detached = new Float32Array([1, 0, 0]);
+  structuredClone(detached.buffer, { transfer: [detached.buffer] });
+  refused.push([detached, /dimension|dims|length/i]);
+  for (const [vector, message] of refused) {
+    assert.throws(() => db.setEmbeddings('emb', 'a', [vector]), (error) => {
+      assert.match(error.message, message);
+      return true;
+    });
+  }
+  assert.equal(near([0.1, 0.2, 0.3]).a, scores.a);
+});

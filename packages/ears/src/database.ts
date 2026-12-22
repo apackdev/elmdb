@@ -96,7 +96,7 @@ export interface EarsDatabase {
   nextCounter(name: string): number;
   getCounter(name: string): number;
   setCounter(name: string, value: number): void;
-  setEmbeddings(indexName: string, extId: string, vectors: Array<Array<number>>): void;
+  setEmbeddings(indexName: string, extId: string, vectors: ReadonlyArray<ReadonlyArray<number> | Float32Array>): void;
   purgeArchived(typeName: string): number;
   registerBeforeCommit(
     typeNames: Array<string> | undefined | null,

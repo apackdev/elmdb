@@ -3,13 +3,34 @@
 //! Hardwood answers `Db::changes` by reading the journal from its start, up to 64 MiB of it. Each closure watch asks
 //! after each commit, so what one reading found is kept until the head moves on.
 
+use std::cmp::Ordering;
 use std::ops::Bound;
 
 use elmdb_storage::locks::sync::{Arc, Mutex};
-use hardwood::{Ranges, Seq};
+use hardwood::{Db, Ranges, Seq};
 
 use crate::error::HardwoodError;
-use crate::store::HardwoodStore;
+
+/// What there is to say of the commits after some sequence number.
+#[derive(Debug)]
+pub(crate) enum After<T> {
+    /// Every one of them.
+    Known(T),
+    /// The journal no longer holds them all.
+    Trimmed,
+    /// A recovery lost the commit of that number, so what was read of it may have been taken back. The commits since
+    /// do not say what.
+    Lost,
+}
+
+impl<T> After<T> {
+    pub(crate) fn known(self) -> Option<T> {
+        match self {
+            Self::Known(changes) => Some(changes),
+            Self::Trimmed | Self::Lost => None,
+        }
+    }
+}
 
 /// About how much memory the ranges kept may take.
 const KEPT_BYTES: usize = 16 << 20;
@@ -86,6 +107,51 @@ fn size_of_ranges(ranges: &Ranges) -> usize {
         + ranges.of_trees().map(|(tree, held)| tree.len() + held.iter().map(range).sum::<usize>()).sum::<usize>()
 }
 
+/// Which commits of earlier epochs the history still holds.
+///
+/// Every session begins an epoch, and so does the recovery of one that failed. Only a recovery loses commits, and a
+/// number is never given twice, so any number of the newest commit's own epoch is of the history. Of an earlier epoch
+/// the history holds the commits up to one of them. What is known here is good until the next epoch begins.
+#[derive(Default)]
+struct History {
+    /// The epoch of the newest commit when the journal was read.
+    epoch: u32,
+    /// The last commit of each earlier epoch that has one after `from`.
+    ends: Vec<Seq>,
+    from: Seq,
+    from_is_held: bool,
+}
+
+impl History {
+    /// Whether the history to `head` holds `seq`, or `None` if the journal must be read to say.
+    fn holds(&self, head: Seq, seq: Seq) -> Option<bool> {
+        if seq == Seq::NONE || seq > head || seq.epoch() == head.epoch() {
+            return Some(seq <= head);
+        }
+        if self.epoch != head.epoch() {
+            return None;
+        }
+        if let Some(end) = self.ends.iter().find(|end| end.epoch() == seq.epoch()) {
+            return Some(seq <= *end);
+        }
+        match seq.cmp(&self.from) {
+            Ordering::Greater => Some(false),
+            Ordering::Equal if self.from_is_held => Some(true),
+            _ => None,
+        }
+    }
+
+    /// Learns from `commits`, which are all after `from`.
+    fn learn(&mut self, from: Seq, from_is_held: bool, commits: &[(Seq, Ranges)]) {
+        let Some((head, _)) = commits.last() else { return };
+        if self.epoch == head.epoch() && (self.from, !self.from_is_held) <= (from, !from_is_held) {
+            return;
+        }
+        let ends = commits.windows(2).filter(|pair| pair[0].0.epoch() != pair[1].0.epoch()).map(|pair| pair[0].0);
+        *self = Self { epoch: head.epoch(), ends: ends.collect(), from, from_is_held };
+    }
+}
+
 /// The last reading of one database's journal, shared by every thread that asks what changed.
 #[derive(Default)]
 pub(crate) struct LastReading(Mutex<Reading>);
@@ -93,71 +159,106 @@ pub(crate) struct LastReading(Mutex<Reading>);
 #[derive(Default)]
 struct Reading {
     window: Option<Arc<ChangeWindow>>,
+    history: History,
     /// The journal no longer holds every commit after this one. What it drops does not come back.
     trimmed_through: Option<Seq>,
 }
 
 impl Reading {
-    /// What is known of the commits after `after` with `head` the newest: outer `None` if the journal must be read,
-    /// inner `None` if it no longer holds them all.
-    fn known(&self, head: Seq, after: Seq) -> Option<Option<Arc<ChangeWindow>>> {
-        if self.trimmed_through.is_some_and(|trimmed| after <= trimmed) {
-            return Some(None);
+    /// What is known of the commits after `after` with `head` the newest, or `None` if the journal must be read.
+    fn known(&self, head: Seq, after: Seq) -> Option<After<Arc<ChangeWindow>>> {
+        let held = self.history.holds(head, after);
+        if held == Some(false) {
+            return Some(After::Lost);
         }
-        let window = self.window.as_ref()?;
-        (window.through == head && window.after <= after && after <= head).then(|| Some(Arc::clone(window)))
+        if self.trimmed_through.is_some_and(|trimmed| after <= trimmed) {
+            return Some(After::Trimmed);
+        }
+        let window = self.window.as_ref().filter(|_| held == Some(true))?;
+        (window.through == head && window.after <= after).then(|| After::Known(Arc::clone(window)))
     }
 }
 
 impl LastReading {
-    pub(crate) fn known(&self, head: Seq, after: Seq) -> Option<Option<Arc<ChangeWindow>>> {
+    pub(crate) fn known(&self, head: Seq, after: Seq) -> Option<After<Arc<ChangeWindow>>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).known(head, after)
     }
 
-    /// What the commits after `after` changed, or `None` if the journal no longer holds them all. Threads that ask
-    /// at once wait for one reading.
-    pub(crate) fn window(&self, store: &HardwoodStore, after: Seq) -> Result<Option<Arc<ChangeWindow>>, HardwoodError> {
+    /// What the commits after `after` changed. Threads that ask at once wait for one reading.
+    pub(crate) fn window(&self, db: &Db, after: Seq) -> Result<After<Arc<ChangeWindow>>, HardwoodError> {
         let mut reading = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let head = store.committed()?;
-        if let Some(known) = reading.known(head, after) {
-            return Ok(known);
+        loop {
+            let head = db.committed();
+            if let Some(known) = reading.known(head, after) {
+                return Ok(known);
+            }
+            // Read from before a commit of an earlier epoch, it is the first one found, or a recovery lost it.
+            let before = if after.epoch() == head.epoch() {
+                after
+            } else {
+                Seq::new(after.epoch(), after.place().saturating_sub(1))
+            };
+            // A second start at the same head takes all the journal holds, so that there is no third reading.
+            let mut from = before;
+            if reading.window.as_ref().is_some_and(|window| window.through == head) {
+                from = before.min(db.changes_floor()?);
+            }
+            let mut commits = read(db, from)?;
+            if commits.is_none() && from < after {
+                // The journal may begin right after `after`, or was trimmed since the floor was read.
+                from = after;
+                commits = read(db, from)?;
+            }
+            let Some(commits) = commits else {
+                reading.trimmed_through = reading.trimmed_through.max(Some(after));
+                return Ok(After::Trimmed);
+            };
+            let through = commits.last().map_or(after, |(seq, _)| *seq);
+            if through.epoch() != head.epoch() {
+                // An epoch began since the head was read, perhaps with a recovery.
+                continue;
+            }
+            // Where the journal begins is either a commit or before every commit of its epoch.
+            reading.history.learn(from, from != before || before == after, &commits);
+            if commits.is_empty() {
+                // Nothing followed `after`, which Hardwood can tell without the journal.
+                return Ok(After::Known(Arc::new(ChangeWindow::new(after, after, commits, KEPT_BYTES))));
+            }
+            let window = Arc::new(ChangeWindow::new(from, through, commits, KEPT_BYTES));
+            reading.window = Some(Arc::clone(&window));
+            return Ok(match reading.history.holds(through, after) {
+                Some(false) => After::Lost,
+                _ => After::Known(window),
+            });
         }
-        // A second start at the same head takes all the journal holds, so that there is no third reading.
-        let mut from = after;
-        if reading.window.as_ref().is_some_and(|window| window.through == head) {
-            from = after.min(store.changes_floor()?);
-        }
-        let mut commits = store.changes(from)?;
-        if commits.is_none() && from < after {
-            // Trimmed since the floor was read.
-            from = after;
-            commits = store.changes(from)?;
-        }
-        let Some(commits) = commits else {
-            reading.trimmed_through = reading.trimmed_through.max(Some(after));
-            return Ok(None);
-        };
-        let Some(through) = commits.last().map(|(seq, _)| *seq) else {
-            // Nothing followed `after`, which Hardwood can tell without the journal.
-            return Ok(Some(Arc::new(ChangeWindow::new(after, after, commits, KEPT_BYTES))));
-        };
-        let window = Arc::new(ChangeWindow::new(from, through, commits, KEPT_BYTES));
-        reading.window = Some(Arc::clone(&window));
-        Ok(Some(window))
     }
 
-    /// The ranges of each commit after `after`, key by key, or `None` if the journal no longer holds them all.
-    pub(crate) fn changes(
-        &self,
-        store: &HardwoodStore,
-        after: Seq,
-    ) -> Result<Option<Vec<(Seq, Ranges)>>, HardwoodError> {
-        match self.window(store, after)? {
-            None => Ok(None),
-            Some(window) if window.folded(after).is_none() => Ok(Some(window.kept(after).to_vec())),
-            Some(_) => store.changes(after),
+    /// The ranges of each commit after `after`, key by key.
+    pub(crate) fn changes(&self, db: &Db, after: Seq) -> Result<After<Vec<(Seq, Ranges)>>, HardwoodError> {
+        Ok(match self.window(db, after)? {
+            After::Trimmed => After::Trimmed,
+            After::Lost => After::Lost,
+            After::Known(window) if window.folded(after).is_none() => After::Known(window.kept(after).to_vec()),
+            After::Known(_) => read(db, after)?.map_or(After::Trimmed, After::Known),
+        })
+    }
+
+    /// Whether the history still holds the commit of `seq`. Also no if the journal was trimmed past it and cannot say.
+    pub(crate) fn holds(&self, db: &Db, seq: Seq) -> Result<bool, HardwoodError> {
+        let held = self.0.lock().unwrap_or_else(|e| e.into_inner()).history.holds(db.committed(), seq);
+        match held {
+            Some(held) => Ok(held),
+            None => Ok(self.window(db, seq)?.known().is_some()),
         }
     }
+}
+
+/// Every commit after `after`, oldest first, or `None` if the journal no longer holds them all.
+pub(crate) fn read(db: &Db, after: Seq) -> Result<Option<Vec<(Seq, Ranges)>>, HardwoodError> {
+    if after != db.committed() {
+        crate::op_counts::record_journal_read();
+    }
+    Ok(db.changes(after)?)
 }
 
 #[cfg(all(test, not(any(loom, shuttle))))]
@@ -223,12 +324,41 @@ mod tests {
     #[test]
     fn a_reading_serves_until_the_head_moves_and_remembers_what_was_trimmed() {
         let window = Arc::new(ChangeWindow::new(seq(2), seq(4), vec![(seq(4), key(b"a", b"4"))], KEPT_BYTES));
-        let reading = Reading { window: Some(window), trimmed_through: Some(seq(1)) };
-        assert!(matches!(reading.known(seq(4), seq(2)), Some(Some(_))));
-        assert!(matches!(reading.known(seq(4), seq(4)), Some(Some(_))));
+        let reading = Reading { window: Some(window), history: History::default(), trimmed_through: Some(seq(1)) };
+        assert!(matches!(reading.known(seq(4), seq(2)), Some(After::Known(_))));
+        assert!(matches!(reading.known(seq(4), seq(4)), Some(After::Known(_))));
         assert!(reading.known(seq(5), seq(2)).is_none(), "a newer commit is not in it");
-        assert!(reading.known(seq(4), seq(5)).is_none(), "nor is a start past the head");
-        assert!(matches!(reading.known(seq(5), seq(1)), Some(None)));
+        assert!(matches!(reading.known(seq(4), seq(5)), Some(After::Lost)), "the head never goes back otherwise");
+        assert!(matches!(reading.known(seq(5), seq(1)), Some(After::Trimmed)));
         assert!(Reading { trimmed_through: None, ..reading }.known(seq(4), seq(1)).is_none());
+    }
+
+    #[test]
+    fn an_earlier_epoch_is_held_up_to_where_it_ended() {
+        let at = Seq::new;
+        let commits = |seqs: &[Seq]| seqs.iter().map(|seq| (*seq, Ranges::new())).collect::<Vec<_>>();
+        let mut history = History::default();
+        let head = at(5, 2);
+        for (seq, held) in [(Seq::NONE, true), (at(5, 1), true), (head, true), (at(5, 3), false), (at(6, 1), false)] {
+            assert_eq!(history.holds(head, seq), Some(held), "{seq:?} needs no reading");
+        }
+        assert_eq!(history.holds(head, at(3, 8)), None);
+
+        // Read from right before (3, 8), which is not there. Epoch 4 made no commit that lasted.
+        history.learn(at(3, 7), false, &commits(&[at(5, 1), head]));
+        assert_eq!(history.holds(head, at(3, 8)), Some(false));
+        assert_eq!(history.holds(head, at(4, 1)), Some(false));
+        assert_eq!(history.holds(head, at(3, 7)), None, "nothing said that this one is");
+        history.learn(at(3, 7), true, &commits(&[at(5, 1), head]));
+        assert_eq!(history.holds(head, at(3, 7)), Some(true));
+
+        history.learn(at(2, 9), false, &commits(&[at(3, 1), at(3, 7), at(5, 1), head]));
+        for (seq, held) in [(at(3, 1), true), (at(3, 7), true), (at(3, 8), false), (at(2, 10), false)] {
+            assert_eq!(history.holds(head, seq), Some(held), "{seq:?}");
+        }
+        // A later reading that starts later knows less.
+        history.learn(at(5, 1), true, &commits(&[head]));
+        assert_eq!(history.holds(at(5, 9), at(3, 7)), Some(true));
+        assert_eq!(history.holds(at(6, 1), at(3, 7)), None, "another epoch may have begun with a recovery");
     }
 }

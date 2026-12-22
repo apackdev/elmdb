@@ -430,20 +430,22 @@ pub(super) fn run_lazy_unit_loop(
                     reply.send(Err(p.to_hardwood_error()));
                     continue;
                 }
+                // Only the read phase may borrow the journal. The writer sees any trim observed here without having to
+                // borrow it again, and knows itself which commits its history holds.
+                let unreadable = if state.upgraded_commit_seq.is_some() {
+                    state
+                        .run_write_hw(|tx| Ok(tx.holds(position.sequence)?))
+                        .map(|held| if held { store.known_trimmed_through() } else { Some(position.sequence) })
+                } else {
+                    store.feed_unreadable_through(position.sequence)
+                };
                 let Some(u) = state.unit.as_mut() else {
                     reply.send(Err(HardwoodError::Closed));
                     continue;
                 };
-                // Only the read phase may borrow the journal. The writer sees
-                // any trim observed here without having to borrow it again.
-                let trimmed = if state.upgraded_commit_seq.is_some() {
-                    Ok(store.known_trimmed_through())
-                } else {
-                    store.feed_trimmed_through(position.sequence)
-                };
                 let res = match u.read(|snap| {
-                    let trimmed = trimmed.map_err(LazyDoorErr::Inner)?;
-                    changed_since_snap(snap, &type_ids, &position, upper_seq, limit, trimmed)
+                    let unreadable = unreadable.map_err(LazyDoorErr::Inner)?;
+                    changed_since_snap(snap, &type_ids, &position, upper_seq, limit, unreadable)
                         .map_err(LazyDoorErr::Inner)
                 }) {
                     Ok(page) => Ok(page),

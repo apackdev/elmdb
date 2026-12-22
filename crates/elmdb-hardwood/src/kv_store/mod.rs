@@ -30,7 +30,7 @@ use crate::error::HardwoodError;
 use crate::feed::{
     ChangedEntities, ChangedPosition, FeedDeltaEntry, changed_since_snap, changed_since_tx, write_feed_entries_tx,
 };
-use crate::journal::ChangeWindow;
+use crate::journal::{After, ChangeWindow};
 use crate::kv::{
     HardwoodAccess, HardwoodCursor, HardwoodSnapTxn, HardwoodWriteTxn, SubDbRegistry, WriteSubDbOverlay, encode_key,
     encode_put_key,
@@ -752,7 +752,7 @@ impl HardwoodKvStore {
 
     /// What the commits after `after` changed. The owner thread answers itself from the last reading of the journal,
     /// so any number of watches checked at one head cost one reading.
-    fn change_window(&self, after: Seq) -> Result<Option<Arc<ChangeWindow>>, HardwoodError> {
+    fn change_window(&self, after: Seq) -> Result<After<Arc<ChangeWindow>>, HardwoodError> {
         self.ensure_not_in_actor_read()?;
         self.ensure_not_in_actor_write()?;
         if thread_reader::try_current_thread_id() == Some(self.actor.owner_thread)
@@ -940,9 +940,11 @@ impl HardwoodKvStore {
         let registry = &self.actor.registry;
         let reader = &guard.reader.as_ref().expect("reader present").handle;
         let journal = match reader {
-            ThreadReaderHandle::ReadWrite(db) => {
-                Some(crate::feed::FeedJournal { db, trimmed: &self.actor.known_trimmed_through })
-            }
+            ThreadReaderHandle::ReadWrite(db) => Some(crate::feed::FeedJournal {
+                db,
+                trimmed: &self.actor.known_trimmed_through,
+                last: &self.actor.wake_shared.journal,
+            }),
             ThreadReaderHandle::ReadOnly(_) => None,
         };
         let run_body = |snap: &mut Snap<'_>| -> Result<R, DirectReadErrAdapter<E>> {
@@ -1015,7 +1017,11 @@ impl HardwoodKvStore {
             let out = {
                 let mut read = HardwoodSnapTxn::new(snap, registry, snap_seq);
                 read.tracked = true;
-                read.feed_journal = Some(crate::feed::FeedJournal { db, trimmed: &self.actor.known_trimmed_through });
+                read.feed_journal = Some(crate::feed::FeedJournal {
+                    db,
+                    trimmed: &self.actor.known_trimmed_through,
+                    last: &self.actor.wake_shared.journal,
+                });
                 let txn = HardwoodDirectReadTxn::Snap(read);
                 f(&txn).map_err(DirectReadErrAdapter::Inner)
             };
@@ -1044,10 +1050,16 @@ impl HardwoodKvStore {
         if self.actor.read_only {
             return Ok((true, since));
         }
-        if let Some(window) = self.change_window(since).map_err(StorageError::from)? {
-            return Ok(if window.meets(since, ranges) { (true, since) } else { (false, window.through()) });
+        match self.change_window(since).map_err(StorageError::from)? {
+            After::Known(window) if window.meets(since, ranges) => Ok((true, since)),
+            After::Known(window) => Ok((false, window.through())),
+            After::Lost => Ok((true, since)),
+            After::Trimmed => self.with_read(|ro| {
+                let head = crate::layout::u64_to_seq(ro.txnid());
+                // The stamps of the pages say what later commits wrote, not what a recovery took back.
+                Ok((since.epoch() != head.epoch() || ro.ranges_changed_since(ranges, since)?, head))
+            }),
         }
-        self.with_read(|ro| Ok((ro.ranges_changed_since(ranges, since)?, crate::layout::u64_to_seq(ro.txnid()))))
     }
 }
 
@@ -1202,7 +1214,7 @@ impl KvStore for HardwoodKvStore {
             return Ok(None);
         }
         let after = crate::layout::u64_to_seq(after_txnid);
-        let Some(window) = self.change_window(after).map_err(StorageError::from)? else {
+        let After::Known(window) = self.change_window(after).map_err(StorageError::from)? else {
             return Ok(None);
         };
         const POINT_KEY_CAP: usize = 256;

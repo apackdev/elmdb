@@ -84,11 +84,9 @@ pub(super) fn run_ro_loop(
                 reply.send(txn.is_integer_key(db));
             }
             RoCmd::ChangedSince { type_ids, position, upper_seq, limit, reply } => {
-                reply.send(
-                    store
-                        .feed_trimmed_through(position.sequence)
-                        .and_then(|trimmed| changed_since_snap(snap, &type_ids, &position, upper_seq, limit, trimmed)),
-                );
+                reply.send(store.feed_unreadable_through(position.sequence).and_then(|unreadable| {
+                    changed_since_snap(snap, &type_ids, &position, upper_seq, limit, unreadable)
+                }));
             }
             RoCmd::ReadCursor { name, reply } => {
                 reply.send(read_cursor_snap(snap, &name));
@@ -475,6 +473,7 @@ pub(super) fn run_actor_thread(
         test_no_sync,
         registry: Arc::clone(store.registry()),
         known_trimmed_through: store.known_trimmed_through_handle(),
+        last_reading: Arc::clone(store.last_reading()),
         epoch_gen: Arc::clone(&epoch_gen),
     };
     let readers = ReaderPool::new(source.clone(), MAX_READER_THREADS);
@@ -711,10 +710,10 @@ pub(super) fn run_actor_thread(
                 reply.send(store.poll_pending());
             }
             ActorCmd::Changes { after, reply } => {
-                reply.send(store.wake_shared_handle().journal.changes(&store, after));
+                reply.send(store.journal_db().and_then(|db| Ok(store.last_reading().changes(db, after)?.known())));
             }
             ActorCmd::ChangeWindow { after, reply } => {
-                reply.send(store.wake_shared_handle().journal.window(&store, after));
+                reply.send(store.journal_db().and_then(|db| store.last_reading().window(db, after)));
             }
             ActorCmd::RefreshReadOnly { reply } => {
                 let res = store.refresh_read_only().and_then(|()| store.committed());

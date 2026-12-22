@@ -81,6 +81,8 @@ pub struct HardwoodStore {
     /// Lazily spawned cancellable cross-process wake pump; declared BEFORE `handle` so drop order
     /// always stops and joins the wake thread before the primary `Db` closes cleanly.
     wake_pump: RefCell<ExternalChangePump>,
+    /// Shared with the wake pump, and with every other handle that reads this database for one owner.
+    last_reading: elmdb_storage::locks::sync::Arc<crate::journal::LastReading>,
     handle: HardwoodHandle,
     /// Canonicalized directory path captured at open (immune to CWD changes and symlinks).
     dir: PathBuf,
@@ -480,10 +482,15 @@ impl HardwoodStore {
             opened.ok_or_else(|| HardwoodError::SnapshotExpired("read-only open expired".to_owned()))?
         };
 
+        let last_reading = elmdb_storage::locks::sync::Arc::<crate::journal::LastReading>::default();
         Ok(Self {
             durability_worker: elmdb_storage::locks::sync::Arc::new(elmdb_storage::locks::sync::Mutex::new(None)),
             durability_sync_count: elmdb_storage::locks::sync::Arc::new(elmdb_storage::locks::sync::AtomicU64::new(0)),
-            wake_pump: RefCell::new(ExternalChangePump::new(initial_head)),
+            wake_pump: RefCell::new(ExternalChangePump::new(
+                initial_head,
+                elmdb_storage::locks::sync::Arc::clone(&last_reading),
+            )),
+            last_reading,
             handle: HardwoodHandle::ReadOnly(Box::new(RefCell::new(ro))),
             dir: canonical_dir,
             test_no_sync: actual_test_no_sync,
@@ -609,10 +616,15 @@ impl HardwoodStore {
             backup.retire(&canonical_dir)?;
         }
 
+        let last_reading = elmdb_storage::locks::sync::Arc::<crate::journal::LastReading>::default();
         Ok(Self {
             durability_worker: elmdb_storage::locks::sync::Arc::new(elmdb_storage::locks::sync::Mutex::new(None)),
             durability_sync_count: elmdb_storage::locks::sync::Arc::new(elmdb_storage::locks::sync::AtomicU64::new(0)),
-            wake_pump: RefCell::new(ExternalChangePump::new(initial_head)),
+            wake_pump: RefCell::new(ExternalChangePump::new(
+                initial_head,
+                elmdb_storage::locks::sync::Arc::clone(&last_reading),
+            )),
+            last_reading,
             handle: HardwoodHandle::ReadWrite(db),
             dir: canonical_dir,
             test_no_sync,
@@ -635,10 +647,12 @@ impl HardwoodStore {
         test_no_sync: bool,
         registry: elmdb_storage::locks::sync::Arc<elmdb_storage::locks::sync::RwLock<SubDbRegistry>>,
         known_trimmed_through: elmdb_storage::locks::sync::Arc<elmdb_storage::locks::sync::Mutex<Option<Seq>>>,
+        last_reading: elmdb_storage::locks::sync::Arc<crate::journal::LastReading>,
     ) -> Result<Self, HardwoodError> {
         let mut store = Self::open_with_mode_options_and_no_sync(dir, OpenMode::OpenExisting, options, test_no_sync)?;
         store.registry = registry;
         store.known_trimmed_through = known_trimmed_through;
+        store.last_reading = last_reading;
         Ok(store)
     }
 
@@ -1057,6 +1071,10 @@ impl HardwoodStore {
         elmdb_storage::locks::sync::Arc::clone(&self.known_trimmed_through)
     }
 
+    pub(crate) fn last_reading(&self) -> &elmdb_storage::locks::sync::Arc<crate::journal::LastReading> {
+        &self.last_reading
+    }
+
     pub(crate) fn record_trimmed_through(&self, seq: Seq) {
         let mut guard = self.known_trimmed_through.lock().unwrap_or_else(|e| e.into_inner());
         let next = match *guard {
@@ -1165,25 +1183,20 @@ impl HardwoodStore {
 
     /// Returns every `(Seq, Ranges)` published after `after`, or `None` if `after` predates the journal.
     pub fn changes(&self, after: Seq) -> Result<Option<Vec<(Seq, Ranges)>>, HardwoodError> {
-        self.check_not_reentrant()?;
-        let db = self.require_rw()?;
-        if after != db.committed() {
-            crate::op_counts::record_journal_read();
-        }
-        Ok(db.changes(after)?)
+        crate::journal::read(self.journal_db()?, after)
     }
 
-    /// The least `after` that [`Self::changes`] answers now.
-    pub(crate) fn changes_floor(&self) -> Result<Seq, HardwoodError> {
+    /// The database whose journal is read, which no open write of this thread may be of.
+    pub(crate) fn journal_db(&self) -> Result<&Db, HardwoodError> {
         self.check_not_reentrant()?;
-        Ok(self.require_rw()?.changes_floor()?)
+        self.require_rw()
     }
 
     pub(crate) fn feed_journal(&self) -> Result<Option<crate::feed::FeedJournal<'_>>, HardwoodError> {
         self.check_not_reentrant()?;
         Ok(match &self.handle {
             HardwoodHandle::ReadWrite(db) => {
-                Some(crate::feed::FeedJournal { db, trimmed: &self.known_trimmed_through })
+                Some(crate::feed::FeedJournal { db, trimmed: &self.known_trimmed_through, last: &self.last_reading })
             }
             HardwoodHandle::ReadOnly(_) => None,
         })

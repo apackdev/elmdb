@@ -677,11 +677,11 @@ impl<'s> HardwoodSnapTxn<'s> {
         upper_seq: Seq,
         limit: usize,
     ) -> Result<ChangedEntities, HardwoodError> {
-        let trimmed = match self.feed_journal {
-            Some(journal) => journal.trimmed_through(position.sequence)?,
+        let unreadable = match self.feed_journal {
+            Some(journal) => journal.unreadable_through(position.sequence)?,
             None => None,
         };
-        self.snap.borrow_mut().changed_since(type_ids, position, upper_seq, limit, trimmed)
+        self.snap.borrow_mut().changed_since(type_ids, position, upper_seq, limit, unreadable)
     }
 
     pub fn read_cursor(&self, name: &str) -> Result<Option<StoredCursorValue>, HardwoodError> {

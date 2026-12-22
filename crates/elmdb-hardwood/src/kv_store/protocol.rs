@@ -522,7 +522,7 @@ pub(super) enum ActorCmd {
     },
     ChangeWindow {
         after: Seq,
-        reply: ReplyTx<Result<Option<Arc<ChangeWindow>>, HardwoodError>>,
+        reply: ReplyTx<Result<After<Arc<ChangeWindow>>, HardwoodError>>,
     },
     RefreshReadOnly {
         reply: ReplyTx<Result<Seq, HardwoodError>>,

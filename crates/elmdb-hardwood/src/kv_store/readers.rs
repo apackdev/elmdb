@@ -6,6 +6,7 @@
 //! they read.
 
 use super::*;
+use crate::journal::LastReading;
 
 /// How many worker snapshots and backups run at once. Another waits for one of them to end, and never for a writer.
 pub(super) const MAX_READER_THREADS: usize = 4;
@@ -25,6 +26,7 @@ pub(super) struct ReaderSource {
     pub(super) test_no_sync: bool,
     pub(super) registry: Arc<RwLock<SubDbRegistry>>,
     pub(super) known_trimmed_through: Arc<Mutex<Option<Seq>>>,
+    pub(super) last_reading: Arc<LastReading>,
     pub(super) epoch_gen: Arc<AtomicU64>,
 }
 
@@ -154,6 +156,7 @@ impl ReaderPool {
             self.source.test_no_sync,
             Arc::clone(&self.source.registry),
             Arc::clone(&self.source.known_trimmed_through),
+            Arc::clone(&self.source.last_reading),
         )
     }
 }

@@ -22,7 +22,7 @@ use elmdb_storage::locks::sync::{Arc, Condvar, Mutex};
 use hardwood::{Ranges, Seq};
 
 use crate::error::HardwoodError;
-use crate::journal::LastReading;
+use crate::journal::{After, LastReading};
 use crate::store::HardwoodStore;
 
 /// Maximum local commits remembered for out-of-order self-write filtering (pruned whenever
@@ -50,7 +50,7 @@ pub struct ExternalPollOutcome {
     /// Newest committed sequence observed across the database.
     pub head_seq: Seq,
     /// Journal change ranges between the previous observed sequence and `head_seq`, or `None` if
-    /// the previous sequence fell behind `hardwood`'s retained journal.
+    /// the previous sequence fell behind `hardwood`'s retained journal or a recovery lost it.
     pub changes: Option<Vec<(Seq, Ranges)>>,
 }
 
@@ -189,10 +189,24 @@ pub(crate) struct WakeShared {
     state: Mutex<WakeState>,
     cv: Condvar,
     /// Lives here because the owner, its actor and the wake thread all ask what the same commits changed.
-    pub(crate) journal: LastReading,
+    pub(crate) journal: Arc<LastReading>,
 }
 
 impl WakeShared {
+    /// What the commits after `prev` changed. The answer is that they are lost if a recovery took back any commit this
+    /// handle has seen, which may be one of its own after `prev`.
+    fn changes_since(&self, store: &HardwoodStore, prev: Seq) -> Result<After<Vec<(Seq, Ranges)>>, HardwoodError> {
+        let newest_local = self.state.lock().unwrap_or_else(|e| e.into_inner()).local_order.back().copied();
+        let db = store.journal_db()?;
+        if let Some(local) = newest_local
+            && local > prev
+            && !self.journal.holds(db, local)?
+        {
+            return Ok(After::Lost);
+        }
+        self.journal.changes(db, prev)
+    }
+
     /// Refresh outside the tracker lock. A failed refresh leaves the event available,
     /// and a later observation cannot be acknowledged by an older refresh.
     pub(crate) fn acknowledge_with<E>(&self, refresh: impl FnOnce() -> Result<(), E>) -> Result<bool, E> {
@@ -297,12 +311,12 @@ pub(crate) struct ExternalChangePump {
 }
 
 impl ExternalChangePump {
-    pub(crate) fn new(initial_head: Seq) -> Self {
+    pub(crate) fn new(initial_head: Seq, journal: Arc<LastReading>) -> Self {
         Self {
             shared: Arc::new(WakeShared {
                 state: Mutex::new(WakeState::new(initial_head)),
                 cv: Condvar::new(),
-                journal: LastReading::default(),
+                journal,
             }),
             thread: None,
         }
@@ -426,10 +440,11 @@ pub(crate) fn poll_shared(shared: &Arc<WakeShared>, store: &HardwoodStore) -> Re
                 Vec::new(),
             ));
         }
-        let changes = shared.journal.changes(store, prev)?;
-        if changes.is_none() {
+        let changes = shared.changes_since(store, prev)?;
+        if matches!(changes, After::Trimmed) {
             store.record_trimmed_through(prev);
         }
+        let changes = changes.known();
         let effective_head = match &changes {
             Some(list) => list.last().map_or(head_seq, |(last_seq, _)| head_seq.max(*last_seq)),
             None => store.committed()?.max(head_seq),
@@ -567,8 +582,8 @@ fn run_wake_loop(
         if head_seq == prev {
             continue;
         }
-        let changes = match shared.journal.changes(&worker_store, prev) {
-            Ok(c) => c,
+        let changes = match shared.changes_since(&worker_store, prev) {
+            Ok(changes) => changes.known(),
             Err(_) => {
                 if backoff(&shared) {
                     return;
@@ -606,7 +621,7 @@ mod local_commit_guard_tests {
     fn trimmed_interval_ending_in_local_commit_is_reported_once() {
         let start = Seq::new(1, 1);
         let local = Seq::new(1, 3);
-        let pump = ExternalChangePump::new(start);
+        let pump = ExternalChangePump::new(start, Arc::default());
         let shared = pump.shared_handle();
         LocalCommitGuard::new(Arc::clone(&shared)).commit(Seq::new(1, 2), local);
         let mut state = shared.state.lock().unwrap();
@@ -623,7 +638,7 @@ mod local_commit_guard_tests {
 
     #[test]
     fn local_commit_guard_clears_in_flight_on_clear_drop_and_commit() {
-        let pump = ExternalChangePump::new(Seq::new(1, 1));
+        let pump = ExternalChangePump::new(Seq::new(1, 1), Arc::default());
         let shared = pump.shared_handle();
 
         // 1. `clear_in_flight()` clears `in_flight_local` BEFORE the guard drops.

@@ -105,6 +105,10 @@ const incoming = ears.query.ids(['note-1']).hops({ relKinds: ['refs'], dir: 'in'
 ears.admin.close();
 ```
 
+### Linking the same pair twice
+
+In a `manyToMany` relation, every `link` adds a link, even between two entities that are already linked, and one `unlink` removes them all. For at most one link per pair, call `getEdges(source, { relKind, targetId })` and then `link` inside one `transact`. The other cardinalities refuse the second link with `RELATION_ALREADY_EXISTS`.
+
 ## Status & Platform Support
 
 Both `elmdb` and `@elmdb/ears` are built from source in this workspace (not yet published to npm).

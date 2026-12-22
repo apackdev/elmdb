@@ -89,3 +89,34 @@ fn unset_removes_an_undeclared_value_after_the_type_stops_accepting_them() {
     // With nothing left to remove, the name is as unknown as on any other type.
     assert_eq!(db.execute_batch(&[unset("one", "mood")]).unwrap_err().code, ErrorCode::UnknownField);
 }
+
+/// The rule that `OnDeletePolicy` and `WireOp::Link` document.
+#[test]
+fn a_ref_accepts_a_trashed_entity_and_protects_it_while_a_link_refuses_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions { unsafe_test_no_sync: true, ..Default::default() }).unwrap();
+    let schema: Schema = serde_json::from_value(json!({
+        "types": {
+            "Person": { "fields": {} },
+            "Post": { "fields": { "author": { "type": "ref", "to": ["Person"], "onDelete": "restrict" } } }
+        },
+        "relations": { "likes": { "cardinality": "manyToMany" } }
+    }))
+    .unwrap();
+    db.set_schema(&schema).unwrap();
+    let code = |op: WireOp| db.execute_batch(&[op]).unwrap_err().code;
+    let link = || WireOp::Link {
+        source: target("post"),
+        rel_kind: "likes".into(),
+        target: target("ann"),
+        weight: None,
+        info: None,
+    };
+
+    db.execute_batch(&[create("Person", "ann", &[]), WireOp::Trash { target: target("ann") }]).unwrap();
+    db.execute_batch(&[create("Post", "post", &[("author", text("ann"))])]).unwrap();
+    assert_eq!(code(link()), ErrorCode::EntityTrashed);
+
+    db.execute_batch(&[WireOp::Trash { target: target("post") }]).unwrap();
+    assert_eq!(code(WireOp::Destroy { target: target("ann") }), ErrorCode::Referenced);
+}

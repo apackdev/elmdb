@@ -46,10 +46,15 @@ fn is_valid_declared_name(name: &str) -> bool {
 }
 
 /// Referential-integrity action enforced atomically via `ref_in` when a referenced entity is destroyed.
+///
+/// Trash does not count as deletion: a ref field may point at a trashed entity, and trashing an entity
+/// never triggers this policy. A `Link` is stricter and refuses a trashed end with `ENTITY_TRASHED`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum OnDeletePolicy {
-    /// Default: refuse `destroy` with `ErrorCode::Referenced` if any live entity references it.
+    /// Default: refuse `destroy` with `ErrorCode::Referenced` while any entity references it. A trashed
+    /// entity counts, because it can be restored. One of an archived type or in an archived field does
+    /// not: its ref then dangles.
     #[default]
     Restrict,
     /// Atomically clear/null the referencing field on `destroy` (valid only on optional/nullable refs).

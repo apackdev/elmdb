@@ -1,5 +1,5 @@
 //! A path is replaced only after its previous generation has no readers.
-//! A logical export preserves the values that future schema changes can expose.
+//! A logical export preserves undeclared values.
 
 use elmdb::{BackupInto, CanonicalValue, Database, ErrorCode, OpenOptions, Schema, WireOp};
 use serde_json::json;
@@ -44,7 +44,7 @@ fn open_backup_refuses_publication_across_processes_then_reopens_fresh() {
 }
 
 #[test]
-fn dump_retains_inline_and_spilled_extras_shadowed_by_a_rename() {
+fn a_rename_never_shadows_inline_or_spilled_extras_and_a_dump_retains_them() {
     let temp = tempfile::tempdir().unwrap();
     let source = Database::open(temp.path().join("db"), OpenOptions::default()).unwrap();
     let schema: Schema = serde_json::from_value(json!({
@@ -65,15 +65,13 @@ fn dump_retains_inline_and_spilled_extras_shadowed_by_a_rename() {
             }])
             .unwrap();
     }
-    source.rename_field("Doc", "name", "title").unwrap();
+    assert_eq!(source.rename_field("Doc", "name", "title").unwrap_err().code, ErrorCode::ValidationFailed);
     let file = temp.path().join("dump.json");
     let loaded = temp.path().join("loaded");
     elmdb::dump::dump(&source, &file).unwrap();
     elmdb::dump::load(&file, &loaded).unwrap();
     let restored = Database::open_existing(&loaded, OpenOptions::default()).unwrap();
     for db in [&source, &restored] {
-        assert_eq!(db.get_row("inline").unwrap().unwrap().fields["title"], CanonicalValue::String("declared".into()));
-        db.rename_field("Doc", "title", "name").unwrap();
         for (id, extra) in &cases {
             let row = db.get_row(id).unwrap().unwrap();
             assert_eq!(row.fields["name"], CanonicalValue::String("declared".into()));

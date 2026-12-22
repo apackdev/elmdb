@@ -13,6 +13,21 @@ impl ExecBudgets<'_> {
     }
 }
 
+pub(super) fn open_index_ro<R: KvRead>(
+    txn: &R,
+    meta: Option<&SnapshotMetaCache>,
+    schema: &CompiledSchema,
+    index_id: IndexId,
+) -> Result<Option<SubDbHandle>> {
+    if let Some(meta) = meta {
+        return meta.open_index_ro(txn, schema, index_id);
+    }
+    let def = schema
+        .index_by_id(index_id)
+        .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", index_id.0)))?;
+    Ok(txn.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT)?)
+}
+
 /// Execution context carrying MVCC RO or active RW snapshot, pinned schema, budgets, read recorder, and `EXPLAIN`.
 pub(super) struct ExecCtx<'a, R: KvRead> {
     pub(super) scope: Option<LockScopeId>,
@@ -88,15 +103,7 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
     }
 
     pub(super) fn open_index_ro(&self, index_id: IndexId) -> Result<Option<SubDbHandle>> {
-        if let Some(meta) = self.meta_cache {
-            return meta.open_index_ro(self.txn, self.schema, index_id);
-        }
-        let def = self
-            .schema
-            .index_by_id(index_id)
-            .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", index_id.0)))?;
-        let handle = self.txn.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT)?;
-        Ok(handle)
+        open_index_ro(self.txn, self.meta_cache, self.schema, index_id)
     }
 
     #[inline]

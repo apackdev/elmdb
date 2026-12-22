@@ -235,6 +235,8 @@ pub(super) struct FilterField<'a> {
     kind: &'a FieldKind,
     /// Kinds of other types in scope that differ from `kind`, such as an enum with other members.
     others: Vec<&'a FieldKind>,
+    /// Whether a row in scope can keep the bare ID of a destroyed target.
+    may_dangle: bool,
 }
 
 pub(super) fn resolve_filter_field<'a>(
@@ -244,34 +246,48 @@ pub(super) fn resolve_filter_field<'a>(
 ) -> Result<FilterField<'a>> {
     let (id, kind) = resolve_field_def(schema, scope, name)?;
     let mut others: Vec<&FieldKind> = Vec::new();
+    let mut may_dangle = false;
     for tdef in schema.types.iter().filter(|t| scope.includes(t.id)) {
-        if let Some(other) = tdef.field_by_name(name).map(|f| &f.kind)
-            && other != kind
-            && !others.contains(&other)
-        {
+        let Some(other) = tdef.field_by_name(name).map(|f| &f.kind) else { continue };
+        if other != kind && !others.contains(&other) {
             others.push(other);
         }
+        // Destroying a target always leaves its ID in rows of an archived type.
+        may_dangle |= matches!(other, FieldKind::Ref { on_delete, .. }
+            if tdef.archived || *on_delete == elmdb_engine::OnDeletePolicy::AllowDangling);
     }
-    Ok(FilterField { id, name, kind, others })
+    Ok(FilterField { id, name, kind, others, may_dangle })
 }
 
 impl FilterField<'_> {
     /// Reads a value that the field is compared with for equality. A value that no type in scope can
     /// store is a mistake in the query, so it fails instead of matching nothing. Null stands for an
     /// absent value of any kind.
+    ///
+    /// The second value is another stored form of the same ID: when a new entity takes the ID of a
+    /// destroyed one, a row that referred to the old entity keeps the bare ID. Both read as that ID.
     pub(super) fn equal_to<F>(
         &self,
         json: &serde_json::Value,
         lit: &mut LiteralCursor<'_>,
         resolve_ext_id: &mut F,
-    ) -> Result<CanonicalValue>
+    ) -> Result<(CanonicalValue, Option<CanonicalValue>)>
     where
         F: FnMut(&str) -> Result<Option<EntityKey>>,
     {
         let given = lit.next_literal(json);
         let value = self.coerce(json, lit, resolve_ext_id)?;
         if matches!(value, CanonicalValue::Null) || self.kinds().any(|kind| can_store(kind, &value)) {
-            return Ok(value);
+            let bare = match (&value, given) {
+                (CanonicalValue::EntityRef(_), Literal::Json(serde_json::Value::String(id)))
+                | (CanonicalValue::EntityRef(_), Literal::Canonical(CanonicalValue::String(id)))
+                    if self.may_dangle =>
+                {
+                    Some(CanonicalValue::DanglingRef(id.clone()))
+                }
+                _ => None,
+            };
+            return Ok((value, bare));
         }
         Err(self.unexpected(ErrorCode::InvalidArgument, given, ""))
     }

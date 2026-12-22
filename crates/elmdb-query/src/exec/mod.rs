@@ -10,8 +10,8 @@ use std::sync::{Arc, OnceLock};
 use elmdb_engine::{
     Cardinality, CompiledSchema, DecodedFieldRef, EXTRA_BLOB_FIELD_ID, Engine, EntityKey, FieldDirProbe, FieldId,
     FieldKind, FieldMask, IndexDef, IndexId, IndexKind, PackedRow, PackedRowLayout, PackedRowRef, RelKindId, ScalarRef,
-    SystemDbs, TypeId, any_adj_in_with_cursor, any_adj_out_with_cursor, count_type_keys, read_commit_seq,
-    read_maint_seq,
+    SystemDbs, TypeId, any_adj_in_with_cursor, any_adj_out_with_cursor, count_type_keys, lookup_ext_id_in_txn,
+    read_commit_seq, read_maint_seq,
     row::{blob_key, decode_row_header_ref},
     scan_all_type_keys_directed, scan_live_type_keys_by_offset, scan_live_type_keys_directed, visit_adj_in_with_cursor,
     visit_adj_out_with_cursor,
@@ -57,6 +57,7 @@ mod filter;
 mod graph_eval;
 mod hydrate;
 mod order_slice;
+mod ref_forms;
 mod score;
 mod stream;
 mod terminal;
@@ -76,6 +77,7 @@ use self::filter::*;
 use self::graph_eval::*;
 use self::hydrate::HydrationBatch;
 use self::order_slice::*;
+use self::ref_forms::*;
 use self::score::*;
 use self::stream::*;
 use self::terminal::*;
@@ -418,6 +420,9 @@ impl QueryEngine {
         let meta_arc = self.snapshot_meta_for(scope, txn, &dbs, schema)?;
         let meta_ref = meta_arc.as_deref();
         let force_unoptimized = mode == ExecMode::ForceUnoptimizedScan;
+        let bound =
+            if force_unoptimized { None } else { bind_single_ref_form(txn, &dbs, meta_ref, schema, plan, recorder)? };
+        let plan = bound.as_ref().unwrap_or(plan);
         let (strategy_opt, explain) = if force_unoptimized {
             (None, ExplainPlan { access_path: "ForceUnoptimizedScan".into(), ..Default::default() })
         } else {

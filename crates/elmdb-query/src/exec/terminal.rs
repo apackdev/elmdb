@@ -861,6 +861,7 @@ pub(super) fn eval_terminal<R: KvRead>(
                     (value, n)
                 }));
                 ctx.heap_used -= scratch;
+                let mut counts = RefGroups::default().merge_counts(ctx, counts)?;
                 counts.sort_unstable_by(|a, b| compare_values_total(&a.0, &b.0));
                 ctx.explain.pushed_filters.push("CoveringGroupBy".to_string());
                 ctx.explain.rows_returned = counts.len() as u64;
@@ -871,6 +872,7 @@ pub(super) fn eval_terminal<R: KvRead>(
             let mut batch = KeyBatch::default();
             let mut fmask = FieldMask::empty();
             fmask.insert(*field);
+            let mut forms = RefGroups::default();
             if *counts_only {
                 let mut counts_map: FxHashMap<Vec<u8>, (CanonicalValue, u64)> = FxHashMap::default();
                 while stream.next_batch(ctx, BATCH_SIZE as u16, &mut batch)? {
@@ -878,9 +880,10 @@ pub(super) fn eval_terminal<R: KvRead>(
                         let ek = batch.keys[i];
                         ctx.recorder.record_point_entity(ek, &fmask);
                         let key_val = ctx.read_field(ek, *field)?.flatten().unwrap_or(CanonicalValue::Null);
-                        let gkey = canonical_group_key(&key_val);
-                        if let Some((_, c)) = counts_map.get_mut(&gkey) {
+                        let gkey = forms.key(ctx, &key_val)?;
+                        if let Some((shown, c)) = counts_map.get_mut(&gkey) {
                             *c += 1;
+                            keep_first_form(shown, key_val);
                         } else {
                             ctx.charge_heap(48 + gkey.len() + estimate_value_bytes(&key_val))?;
                             counts_map.insert(gkey, (key_val, 1));
@@ -898,10 +901,11 @@ pub(super) fn eval_terminal<R: KvRead>(
                         let ek = batch.keys[i];
                         ctx.recorder.record_point_entity(ek, &fmask);
                         let key_val = ctx.read_field(ek, *field)?.flatten().unwrap_or(CanonicalValue::Null);
-                        let gkey = canonical_group_key(&key_val);
-                        if let Some((_, members)) = groups_map.get_mut(&gkey) {
+                        let gkey = forms.key(ctx, &key_val)?;
+                        if let Some((shown, members)) = groups_map.get_mut(&gkey) {
                             ctx.charge_heap(8)?;
                             members.push(ek);
+                            keep_first_form(shown, key_val);
                         } else {
                             ctx.charge_heap(64 + gkey.len() + estimate_value_bytes(&key_val))?;
                             groups_map.insert(gkey, (key_val, vec![ek]));

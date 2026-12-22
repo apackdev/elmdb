@@ -465,17 +465,27 @@ where
     Ok(match expr {
         QueryFilter::Eq { field, value } => {
             let field = resolve_filter_field(schema, scope, field)?;
-            FilterExpr::Eq(field.id, field.equal_to(value, lit, resolve_ext_id)?)
+            match field.equal_to(value, lit, resolve_ext_id)? {
+                (value, None) => FilterExpr::Eq(field.id, value),
+                (value, Some(bare)) => FilterExpr::In(field.id, vec![value, bare]),
+            }
         }
         QueryFilter::Ne { field, value } => {
             let field = resolve_filter_field(schema, scope, field)?;
-            FilterExpr::Ne(field.id, field.equal_to(value, lit, resolve_ext_id)?)
+            match field.equal_to(value, lit, resolve_ext_id)? {
+                (value, None) => FilterExpr::Ne(field.id, value),
+                (value, Some(bare)) => {
+                    FilterExpr::And(vec![FilterExpr::Ne(field.id, value), FilterExpr::Ne(field.id, bare)])
+                }
+            }
         }
         QueryFilter::In { field, values } => {
             let field = resolve_filter_field(schema, scope, field)?;
             let mut vs = Vec::with_capacity(values.len());
             for v in values {
-                vs.push(field.equal_to(v, lit, resolve_ext_id)?);
+                let (value, bare) = field.equal_to(v, lit, resolve_ext_id)?;
+                vs.push(value);
+                vs.extend(bare);
             }
             FilterExpr::In(field.id, vs)
         }

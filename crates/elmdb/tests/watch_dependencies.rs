@@ -55,6 +55,7 @@ fn define(db: &Database, rng: &mut SimRng) {
         ("n", json!({"kind":"value","fields":["n"]})),
         ("grp_n", json!({"kind":"value","fields":["grp","n"],"include":["s","u"]})),
         ("rf", json!({"kind":"value","fields":["rf"]})),
+        ("grp_rf", json!({"kind":"value","fields":["grp","rf","n"]})),
         ("order", json!({"kind":"order","field":"s","locale":"en"})),
         ("trigram", json!({"kind":"trigram","fields":["s","lst"]})),
     ] {
@@ -139,7 +140,7 @@ fn predicate(rng: &mut SimRng, item: bool, depth: usize) -> Value {
         }
         9 => json!({"op":"eq","field":"grp","value":pick(rng, &["a", "b"])}),
         10 => json!({"op":"ne","field":"grp","value":pick(rng, &["a", "b"])}),
-        11 => json!({"op":"eq","field":"rf","value":some_id(rng)}),
+        11 => json!({"op":pick(rng, &["eq", "eq", "ne"]),"field":"rf","value":some_id(rng)}),
         12 => json!({"op":"eq","field":"u","value":word}),
         _ => json!({"op":"isPresent","field":"rf"}),
     }

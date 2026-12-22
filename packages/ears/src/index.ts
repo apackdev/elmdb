@@ -75,6 +75,8 @@ export type {
 export type {
   DegreesOptions,
   EntityFieldKey,
+  EntityFieldValue,
+  EntityHit,
   EntityRow,
   FieldPredicate,
   FuseOptions,
@@ -129,6 +131,7 @@ export {
   type TypedEntityRow,
   type TypedGetEdgesOptions,
   type TypedQueryRoot,
+  type TypedRelationRow,
 } from './typed.ts';
 
 export type {

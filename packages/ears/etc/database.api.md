@@ -709,11 +709,11 @@ export { LinkOptions }
 export function loadDump(dumpFile: string, targetDir: string): DumpReport;
 
 // @public
-export interface MinMaxResult {
+export interface MinMaxResult<TValue = unknown> {
     // (undocumented)
-    readonly max: unknown | null;
+    readonly max: TValue | null;
     // (undocumented)
-    readonly min: unknown | null;
+    readonly min: TValue | null;
 }
 
 export { NextDueWatch }
@@ -738,7 +738,6 @@ export interface OpenEngineOptions extends DatabaseOptions {
     readonly crossProcessWake?: CrossProcessWakeSource | false;
     // (undocumented)
     readonly observer?: EarsOperationObserver;
-    // (undocumented)
     readonly onWatchError?: (error: EarsError) => void;
     readonly warn?: EarsWarnOptions;
 }
@@ -800,8 +799,8 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
     allAsync(fields?: readonly EntityFieldKey<TResult>[]): Promise<PartialProjectedEntityRow<TResult>[]>;
     count(): number;
     countAsync(): Promise<number>;
-    degrees(opts?: DegreesOptions): Array<[string, number]>;
-    degreesAsync(opts?: DegreesOptions): Promise<Array<[string, number]>>;
+    degrees(opts?: DegreesOptions): Array<[TResult['id'], number]>;
+    degreesAsync(opts?: DegreesOptions): Promise<Array<[TResult['id'], number]>>;
     distinct(): QueryBuilder<TResult>;
     exists(): boolean;
     existsAsync(): Promise<boolean>;
@@ -825,22 +824,22 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
     graphPprAsync(): Promise<GraphPprResult>;
     graphTopo(): GraphTopoResult;
     graphTopoAsync(): Promise<GraphTopoResult>;
-    groupBy(field: EntityFieldKey<TResult>): Array<[unknown, string[]]>;
-    groupByAsync(field: EntityFieldKey<TResult>): Promise<Array<[unknown, string[]]>>;
-    groupCounts(field: EntityFieldKey<TResult>): Array<[unknown, number]>;
-    groupCountsAsync(field: EntityFieldKey<TResult>): Promise<Array<[unknown, number]>>;
+    groupBy<TField extends EntityFieldKey<TResult>>(field: TField): Array<[EntityFieldValue<TResult, TField> | null, Array<TResult['id']>]>;
+    groupByAsync<TField extends EntityFieldKey<TResult>>(field: TField): Promise<Array<[EntityFieldValue<TResult, TField> | null, Array<TResult['id']>]>>;
+    groupCounts<TField extends EntityFieldKey<TResult>>(field: TField): Array<[EntityFieldValue<TResult, TField> | null, number]>;
+    groupCountsAsync<TField extends EntityFieldKey<TResult>>(field: TField): Promise<Array<[EntityFieldValue<TResult, TField> | null, number]>>;
     hasLink(opts?: HasLinkOptions): QueryBuilder<TResult>;
-    hits(opts?: HitsOptions): Hit[];
-    hitsAsync(opts?: HitsOptions): Promise<Hit[]>;
+    hits(opts?: HitsOptions): EntityHit<TResult>[];
+    hitsAsync(opts?: HitsOptions): Promise<EntityHit<TResult>[]>;
     hops(opts: HopsOptions): QueryBuilder<EntityRow>;
-    ids(): string[];
-    idsAsync(): Promise<string[]>;
+    ids(): Array<TResult['id']>;
+    idsAsync(): Promise<Array<TResult['id']>>;
     jaccard(seedId: string, topK: number, opts?: SimilarityOptions): QueryBuilder<EntityRow>;
     leiden(opts?: LeidenOptions): QueryBuilder<EntityRow>;
     like(index: string, seedId: string, topK: number): QueryBuilder<TResult>;
     limit(n: number): QueryBuilder<TResult>;
-    minMax(field: EntityFieldKey<TResult>): MinMaxResult;
-    minMaxAsync(field: EntityFieldKey<TResult>): Promise<MinMaxResult>;
+    minMax<TField extends EntityFieldKey<TResult>>(field: TField): MinMaxResult<EntityFieldValue<TResult, TField>>;
+    minMaxAsync<TField extends EntityFieldKey<TResult>>(field: TField): Promise<MinMaxResult<EntityFieldValue<TResult, TField>>>;
     near(index: string, vector: readonly number[], topK: number): QueryBuilder<TResult>;
     offset(n: number): QueryBuilder<TResult>;
     orderBy(field: EntityFieldKey<TResult>, dir?: SortDirection, opts?: OrderByOptions): QueryBuilder<TResult>;
@@ -878,8 +877,8 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
     // (undocumented)
     watch(callback: (rows: PartialProjectedEntityRow<TResult>[]) => void, opts?: WatchRowsOptions<EntityFieldKey<TResult>>): WatchHandle;
     watchCount(callback: (count: number) => void, opts?: WatchOptions): WatchHandle;
-    watchHits(callback: (hits: Hit[]) => void, opts?: WatchHitsOptions): WatchHandle;
-    watchIds(callback: (ids: string[]) => void, opts?: WatchOptions): WatchHandle;
+    watchHits(callback: (hits: EntityHit<TResult>[]) => void, opts?: WatchHitsOptions): WatchHandle;
+    watchIds(callback: (ids: Array<TResult['id']>) => void, opts?: WatchOptions): WatchHandle;
     weakComponents(relKinds?: readonly string[]): QueryBuilder<EntityRow>;
     where(filter: QueryFilter): QueryBuilder<TResult>;
     // (undocumented)

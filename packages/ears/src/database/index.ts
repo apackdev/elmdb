@@ -58,6 +58,8 @@ export type {
 export type {
   DegreesOptions,
   EntityFieldKey,
+  EntityFieldValue,
+  EntityHit,
   EntityRow,
   FieldPredicate,
   FuseOptions,

@@ -162,6 +162,22 @@ export type PartialProjectedEntityRow<
     }
   : never;
 
+/** A scored entity returned by `QueryBuilder.hits()`. `row` is there when the options name `fields`. */
+export type EntityHit<TResult extends EntityRow = EntityRow> = TResult extends EntityRow
+  ? Omit<Hit, 'id' | 'row'> & {
+      id: TResult['id'];
+      row?: PartialProjectedEntityRow<TResult>;
+    }
+  : never;
+
+/** Type of the values that `field` holds in the entities of a query. */
+export type EntityFieldValue<
+  TResult extends EntityRow,
+  TField extends EntityFieldKey<TResult>,
+> = TResult extends EntityRow
+  ? TField extends keyof TResult['fields'] ? NonNullable<TResult['fields'][TField]> : never
+  : never;
+
 /** Page result returned by `QueryBuilder.page()` and `QueryBuilder.pageAsync()`. */
 export interface QueryPage<TResult> {
   readonly rows: TResult[];
@@ -302,10 +318,10 @@ export interface DegreesOptions {
   readonly dir?: EdgeDirection;
 }
 
-/** Result of `QueryBuilder.minMax(...)`. */
-export interface MinMaxResult {
-  readonly min: unknown | null;
-  readonly max: unknown | null;
+/** Result of `QueryBuilder.minMax(...)`. Both are `null` when no entity has a value. */
+export interface MinMaxResult<TValue = unknown> {
+  readonly min: TValue | null;
+  readonly max: TValue | null;
 }
 
 /** Result of `QueryBuilder.graphTopo()`. */
@@ -771,13 +787,13 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
   ): Promise<ProjectedEntityRow<TResult, TKeys> | null>;
   firstAsync(fields?: readonly EntityFieldKey<TResult>[]): Promise<PartialProjectedEntityRow<TResult> | null>;
   /** Returns matching entity IDs synchronously. */
-  ids(): string[];
+  ids(): Array<TResult['id']>;
   /** Returns matching entity IDs asynchronously. */
-  idsAsync(): Promise<string[]>;
+  idsAsync(): Promise<Array<TResult['id']>>;
   /** Returns scored `{ id, score, row?, highlights? }` hits synchronously (also consumes `jaccard` / `adamicAdar`). */
-  hits(opts?: HitsOptions): Hit[];
+  hits(opts?: HitsOptions): EntityHit<TResult>[];
   /** Returns scored `{ id, score, row?, highlights? }` hits asynchronously (also consumes `jaccard` / `adamicAdar`). */
-  hitsAsync(opts?: HitsOptions): Promise<Hit[]>;
+  hitsAsync(opts?: HitsOptions): Promise<EntityHit<TResult>[]>;
   /** Returns count of matching entities synchronously. */
   count(): number;
   /** Returns count of matching entities asynchronously. */
@@ -791,21 +807,21 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
   /** Computes numeric sum of `field` asynchronously. */
   sumAsync(field: EntityFieldKey<TResult>): Promise<number>;
   /** Computes `{ min, max }` of `field` synchronously. */
-  minMax(field: EntityFieldKey<TResult>): MinMaxResult;
+  minMax<TField extends EntityFieldKey<TResult>>(field: TField): MinMaxResult<EntityFieldValue<TResult, TField>>;
   /** Computes `{ min, max }` of `field` asynchronously. */
-  minMaxAsync(field: EntityFieldKey<TResult>): Promise<MinMaxResult>;
-  /** Groups matching entity IDs by `field` synchronously. */
-  groupBy(field: EntityFieldKey<TResult>): Array<[unknown, string[]]>;
+  minMaxAsync<TField extends EntityFieldKey<TResult>>(field: TField): Promise<MinMaxResult<EntityFieldValue<TResult, TField>>>;
+  /** Groups matching entity IDs by `field` synchronously. Entities with no value are in the group `null`. */
+  groupBy<TField extends EntityFieldKey<TResult>>(field: TField): Array<[EntityFieldValue<TResult, TField> | null, Array<TResult['id']>]>;
   /** Groups matching entity IDs by `field` asynchronously. */
-  groupByAsync(field: EntityFieldKey<TResult>): Promise<Array<[unknown, string[]]>>;
-  /** Counts matching entities grouped by `field` synchronously. */
-  groupCounts(field: EntityFieldKey<TResult>): Array<[unknown, number]>;
+  groupByAsync<TField extends EntityFieldKey<TResult>>(field: TField): Promise<Array<[EntityFieldValue<TResult, TField> | null, Array<TResult['id']>]>>;
+  /** Counts matching entities grouped by `field` synchronously. Entities with no value are counted under `null`. */
+  groupCounts<TField extends EntityFieldKey<TResult>>(field: TField): Array<[EntityFieldValue<TResult, TField> | null, number]>;
   /** Counts matching entities grouped by `field` asynchronously. */
-  groupCountsAsync(field: EntityFieldKey<TResult>): Promise<Array<[unknown, number]>>;
+  groupCountsAsync<TField extends EntityFieldKey<TResult>>(field: TField): Promise<Array<[EntityFieldValue<TResult, TField> | null, number]>>;
   /** Computes per-entity edge degrees synchronously. */
-  degrees(opts?: DegreesOptions): Array<[string, number]>;
+  degrees(opts?: DegreesOptions): Array<[TResult['id'], number]>;
   /** Computes per-entity edge degrees asynchronously. */
-  degreesAsync(opts?: DegreesOptions): Promise<Array<[string, number]>>;
+  degreesAsync(opts?: DegreesOptions): Promise<Array<[TResult['id'], number]>>;
   /** Executes a community / component graph query (`leiden`, `scc`, `weakComponents`) synchronously. */
   graphGroups(): string[][];
   /** Executes a community / component graph query (`leiden`, `scc`, `weakComponents`) asynchronously. */
@@ -833,9 +849,9 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
     opts?: WatchRowsOptions<EntityFieldKey<TResult>>,
   ): WatchHandle;
   /** Subscribes to live ID list updates. */
-  watchIds(callback: (ids: string[]) => void, opts?: WatchOptions): WatchHandle;
+  watchIds(callback: (ids: Array<TResult['id']>) => void, opts?: WatchOptions): WatchHandle;
   /** Subscribes to live scored hit updates (with optional projected fields and UTF-16 highlights). */
-  watchHits(callback: (hits: Hit[]) => void, opts?: WatchHitsOptions): WatchHandle;
+  watchHits(callback: (hits: EntityHit<TResult>[]) => void, opts?: WatchHitsOptions): WatchHandle;
   /** Subscribes to live count updates. */
   watchCount(callback: (count: number) => void, opts?: WatchOptions): WatchHandle;
 }
@@ -1614,42 +1630,42 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     return rows[0] ?? null;
   }
 
-  ids(): string[] {
+  ids(): Array<TResult['id']> {
     this.#forbidLocalFilter('ids');
     const ans = this.#run({ kind: 'ids' });
     if (ans.kind !== 'ids') {
       throw new EarsError('INTERNAL', `Expected 'ids' query answer, got '${ans.kind}'`);
     }
-    return ans.ids;
+    return ans.ids as Array<TResult['id']>;
   }
 
-  async idsAsync(): Promise<string[]> {
+  async idsAsync(): Promise<Array<TResult['id']>> {
     this.#forbidLocalFilter('idsAsync');
     const ans = await this.#runAsync({ kind: 'ids' });
     if (ans.kind !== 'ids') {
       throw new EarsError('INTERNAL', `Expected 'ids' query answer, got '${ans.kind}'`);
     }
-    return ans.ids;
+    return ans.ids as Array<TResult['id']>;
   }
 
-  hits(opts?: HitsOptions): Hit[] {
+  hits(opts?: HitsOptions): EntityHit<TResult>[] {
     checkOptions(opts, HITS_KEYS, 'hits() options');
     this.#forbidLocalFilter('hits');
     const ans = this.#run(this.#hitsTerminal(opts));
     if (ans.kind !== 'hits') {
       throw new EarsError('INTERNAL', `Expected 'hits' query answer, got '${ans.kind}'`);
     }
-    return ans.hits;
+    return ans.hits as unknown as EntityHit<TResult>[];
   }
 
-  async hitsAsync(opts?: HitsOptions): Promise<Hit[]> {
+  async hitsAsync(opts?: HitsOptions): Promise<EntityHit<TResult>[]> {
     checkOptions(opts, HITS_KEYS, 'hitsAsync() options');
     this.#forbidLocalFilter('hitsAsync');
     const ans = await this.#runAsync(this.#hitsTerminal(opts));
     if (ans.kind !== 'hits') {
       throw new EarsError('INTERNAL', `Expected 'hits' query answer, got '${ans.kind}'`);
     }
-    return ans.hits;
+    return ans.hits as unknown as EntityHit<TResult>[];
   }
 
   count(): number {
@@ -1706,61 +1722,61 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     return ans.sum;
   }
 
-  minMax(field: string): MinMaxResult {
+  minMax<TField extends EntityFieldKey<TResult>>(field: TField): MinMaxResult<EntityFieldValue<TResult, TField>> {
     this.#forbidLocalFilter('minMax');
     const ans = this.#run({ kind: 'minMax', field });
     if (ans.kind !== 'minMax') {
       throw new EarsError('INTERNAL', `Expected 'minMax' query answer, got '${ans.kind}'`);
     }
-    return { min: ans.min, max: ans.max };
+    return { min: ans.min, max: ans.max } as MinMaxResult<EntityFieldValue<TResult, TField>>;
   }
 
-  async minMaxAsync(field: string): Promise<MinMaxResult> {
+  async minMaxAsync<TField extends EntityFieldKey<TResult>>(field: TField): Promise<MinMaxResult<EntityFieldValue<TResult, TField>>> {
     this.#forbidLocalFilter('minMaxAsync');
     const ans = await this.#runAsync({ kind: 'minMax', field });
     if (ans.kind !== 'minMax') {
       throw new EarsError('INTERNAL', `Expected 'minMax' query answer, got '${ans.kind}'`);
     }
-    return { min: ans.min, max: ans.max };
+    return { min: ans.min, max: ans.max } as MinMaxResult<EntityFieldValue<TResult, TField>>;
   }
 
-  groupBy(field: string): Array<[unknown, string[]]> {
+  groupBy<TField extends EntityFieldKey<TResult>>(field: TField): Array<[EntityFieldValue<TResult, TField> | null, Array<TResult['id']>]> {
     this.#forbidLocalFilter('groupBy');
     const ans = this.#run({ kind: 'groupBy', field, countsOnly: false });
     if (ans.kind !== 'groups') {
       throw new EarsError('INTERNAL', `Expected 'groups' query answer, got '${ans.kind}'`);
     }
-    return ans.groups;
+    return ans.groups as Array<[EntityFieldValue<TResult, TField> | null, Array<TResult['id']>]>;
   }
 
-  async groupByAsync(field: string): Promise<Array<[unknown, string[]]>> {
+  async groupByAsync<TField extends EntityFieldKey<TResult>>(field: TField): Promise<Array<[EntityFieldValue<TResult, TField> | null, Array<TResult['id']>]>> {
     this.#forbidLocalFilter('groupByAsync');
     const ans = await this.#runAsync({ kind: 'groupBy', field, countsOnly: false });
     if (ans.kind !== 'groups') {
       throw new EarsError('INTERNAL', `Expected 'groups' query answer, got '${ans.kind}'`);
     }
-    return ans.groups;
+    return ans.groups as Array<[EntityFieldValue<TResult, TField> | null, Array<TResult['id']>]>;
   }
 
-  groupCounts(field: string): Array<[unknown, number]> {
+  groupCounts<TField extends EntityFieldKey<TResult>>(field: TField): Array<[EntityFieldValue<TResult, TField> | null, number]> {
     this.#forbidLocalFilter('groupCounts');
     const ans = this.#run({ kind: 'groupBy', field, countsOnly: true });
     if (ans.kind !== 'groupCounts') {
       throw new EarsError('INTERNAL', `Expected 'groupCounts' query answer, got '${ans.kind}'`);
     }
-    return ans.groups;
+    return ans.groups as Array<[EntityFieldValue<TResult, TField> | null, number]>;
   }
 
-  async groupCountsAsync(field: string): Promise<Array<[unknown, number]>> {
+  async groupCountsAsync<TField extends EntityFieldKey<TResult>>(field: TField): Promise<Array<[EntityFieldValue<TResult, TField> | null, number]>> {
     this.#forbidLocalFilter('groupCountsAsync');
     const ans = await this.#runAsync({ kind: 'groupBy', field, countsOnly: true });
     if (ans.kind !== 'groupCounts') {
       throw new EarsError('INTERNAL', `Expected 'groupCounts' query answer, got '${ans.kind}'`);
     }
-    return ans.groups;
+    return ans.groups as Array<[EntityFieldValue<TResult, TField> | null, number]>;
   }
 
-  degrees(opts?: DegreesOptions): Array<[string, number]> {
+  degrees(opts?: DegreesOptions): Array<[TResult['id'], number]> {
     checkOptions(opts, DEGREES_KEYS, 'degrees() options');
     this.#forbidLocalFilter('degrees');
     const ans = this.#run({
@@ -1771,10 +1787,10 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     if (ans.kind !== 'degrees') {
       throw new EarsError('INTERNAL', `Expected 'degrees' query answer, got '${ans.kind}'`);
     }
-    return ans.degrees;
+    return ans.degrees as Array<[TResult['id'], number]>;
   }
 
-  async degreesAsync(opts?: DegreesOptions): Promise<Array<[string, number]>> {
+  async degreesAsync(opts?: DegreesOptions): Promise<Array<[TResult['id'], number]>> {
     checkOptions(opts, DEGREES_KEYS, 'degreesAsync() options');
     this.#forbidLocalFilter('degreesAsync');
     const ans = await this.#runAsync({
@@ -1785,7 +1801,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     if (ans.kind !== 'degrees') {
       throw new EarsError('INTERNAL', `Expected 'degrees' query answer, got '${ans.kind}'`);
     }
-    return ans.degrees;
+    return ans.degrees as Array<[TResult['id'], number]>;
   }
 
   graphGroups(): string[][] {
@@ -1924,7 +1940,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     );
   }
 
-  watchIds(callback: (ids: string[]) => void, opts?: WatchOptions): WatchHandle {
+  watchIds(callback: (ids: Array<TResult['id']>) => void, opts?: WatchOptions): WatchHandle {
     checkOptions(opts, WATCH_KEYS, 'watchIds() options');
     this.#forbidLocalFilter('watchIds');
     return this.#pump.register(
@@ -1939,7 +1955,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     );
   }
 
-  watchHits(callback: (hits: Hit[]) => void, opts?: WatchHitsOptions): WatchHandle {
+  watchHits(callback: (hits: EntityHit<TResult>[]) => void, opts?: WatchHitsOptions): WatchHandle {
     checkOptions(opts, WATCH_HITS_KEYS, 'watchHits() options');
     this.#forbidLocalFilter('watchHits');
     return this.#pump.register(
@@ -1948,7 +1964,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
         if (answer.kind !== 'hits') {
           throw new EarsError('INTERNAL', `Expected 'hits' watch answer, got '${answer.kind}'`);
         }
-        return callback(answer.hits);
+        return callback(answer.hits as unknown as EntityHit<TResult>[]);
       },
       opts,
     );

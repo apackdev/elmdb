@@ -147,8 +147,19 @@ describe('@elmdb/ears defineEars typed facade', () => {
       typed.get('proj-1');
       // @ts-expect-error wrong branded entity id passed to typed.patch
       typed.patch(projId, { points: 1 });
-      // @ts-expect-error wrong branded entity id rejected by typed.upsert (prevents TYPE_MISMATCH at compile time)
-      typed.upsert('Issue', { id: projId, points: 1 });
+      // The type name alone decides which IDs fit: an ID of another type is refused even when every field would fit both.
+      // @ts-expect-error a Project ID is not an Issue ID
+      typed.upsert('Issue', { id: projId });
+      // @ts-expect-error a Project ID is not an Issue ID
+      typed.create('Issue', { title: 'x', points: 1 }, projId);
+      typed.upsert('Project', { id: projId });
+      typed.upsert('Issue', { id: 'raw' });
+      typed.batch((b) => {
+        // @ts-expect-error a Project ID is not an Issue ID
+        b.upsert('Issue', { id: projId });
+        // @ts-expect-error a Project ID is not an Issue ID
+        b.create('Issue', { title: 'x', points: 1 }, projId);
+      });
       // @ts-expect-error unknown relation kind rejected in typed.getEdges
       typed.getEdges(issueId, { relKind: 'nonexistentRel' });
       // @ts-expect-error raw unbranded string rejected as targetId in typed.getEdges
@@ -216,6 +227,50 @@ describe('@elmdb/ears defineEars typed facade', () => {
         },
       );
       typedWatch[Symbol.dispose]();
+    };
+    expect(typeof _typeChecks).toBe('function');
+  });
+
+  it('gives back IDs and values with the types that went in', async () => {
+    const { database } = temps.open({ schema: runtimeSchema });
+    const typed = defineEars<WorkspaceSchema>(() => createEarsEngine({ database }));
+    const project = typed.create('Project', { name: 'elmdb' });
+    const issue = typed.create('Issue', { title: 'Types', points: 5, projectId: project });
+    typed.link(issue, 'belongsTo', project);
+    const issues = typed.query.of('Issue');
+
+    // Each of these is used where only an ID of that type is accepted, with no cast.
+    const points: number[] = issues.ids().map((id) => typed.get(id)!.fields.points);
+    points.push(...(await issues.idsAsync()).map((id) => typed.getField(id, 'points')!));
+    const edge = typed.getEdges(issue, { relKind: 'belongsTo' })[0]!;
+    typed.unlink(edge.sourceId, edge.relKind, edge.targetId);
+    expect(typed.getEdges(issue)).toEqual([]);
+    typed.link(edge.sourceId, edge.relKind, edge.targetId);
+    for (const { id, score, row } of issues.recency('points', { nowMs: 5, halfLifeMs: 1 }).hits({ fields: ['title'] })) {
+      typed.patch(id, { points: score * 5 });
+      const title: string | undefined = row!.fields.title;
+      expect([id, title]).toEqual([issue, 'Types']);
+    }
+    for (const [name, ids] of issues.groupBy('title')) {
+      const title: string | null = name;
+      expect([title, typed.get(ids[0]!)!.fields.points]).toEqual(['Types', 5]);
+    }
+    const { min, max }: { min: number | null; max: number | null } = issues.minMax('points');
+    const counts: Array<[number | null, number]> = issues.groupCounts('points');
+    const degrees: Array<[EARS.EntityId<'Issue'>, number]> = issues.degrees({ dir: 'out' });
+    expect({ points, min, max, counts, degrees }).toEqual({ points: [5, 5], min: 5, max: 5, counts: [[5, 1]], degrees: [[issue, 1]] });
+
+    const _typeChecks = (): void => {
+      // @ts-expect-error an Issue ID is not a Project ID
+      typed.patch<'Project'>(issues.ids()[0]!, { name: 'x' });
+      // @ts-expect-error points are numbers
+      const _text: string | null = issues.minMax('points').min;
+      void _text;
+      issues.watchIds((ids) => { typed.patch(ids[0]!, { points: 1 }); });
+      issues.watchHits((hits) => { typed.patch(hits[0]!.id, { points: 1 }); });
+      // A hop can reach any type, so its IDs carry none.
+      const reached: string[] = issues.hops({ relKinds: ['belongsTo'], maxHops: 1 }).ids();
+      void reached;
     };
     expect(typeof _typeChecks).toBe('function');
   });

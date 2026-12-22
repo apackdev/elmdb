@@ -101,12 +101,19 @@ export interface TypedGetEdgesOptions<TSchema extends EarsSchemaShape> {
   readonly targetId?: EARS.EntityId<EntityTypeName<TSchema>>;
 }
 
+/** A relation returned by `TypedEars.getEdges`, with IDs that can be passed on to any typed call. */
+export type TypedRelationRow<TSchema extends EarsSchemaShape> = Omit<RelationRow, 'relKind' | 'sourceId' | 'targetId'> & {
+  readonly relKind: RelationKindName<TSchema>;
+  readonly sourceId: EARS.EntityId<EntityTypeName<TSchema>>;
+  readonly targetId: EARS.EntityId<EntityTypeName<TSchema>>;
+};
+
 /** Strongly typed `BatchWriter` scoped to `TSchema`. */
 export interface TypedBatchWriter<TSchema extends EarsSchemaShape> {
   create<TName extends EntityTypeName<TSchema>>(
     typeName: TName,
     fields: TSchema['entities'][TName],
-    externalId?: EARS.UpsertId<TName>,
+    externalId?: EARS.UpsertId<NoInfer<TName>>,
   ): EARS.TypedBatchSlot<TName>;
   patch<TName extends EntityTypeName<TSchema>>(
     target: EARS.EntityId<TName> | EARS.TypedBatchSlot<TName>,
@@ -114,7 +121,7 @@ export interface TypedBatchWriter<TSchema extends EarsSchemaShape> {
   ): this;
   upsert<TName extends EntityTypeName<TSchema>>(
     typeName: TName,
-    row: { readonly id: EARS.UpsertId<TName> } & Omit<Partial<TSchema['entities'][TName]>, 'id'>,
+    row: { readonly id: EARS.UpsertId<NoInfer<TName>> } & Omit<Partial<TSchema['entities'][TName]>, 'id'>,
   ): this;
   unset<TName extends EntityTypeName<TSchema>>(
     target: EARS.EntityId<TName> | EARS.TypedBatchSlot<TName>,
@@ -184,11 +191,11 @@ export interface TypedEars<TSchema extends EarsSchemaShape> {
   getEdges(
     id: EARS.EntityId<EntityTypeName<TSchema>>,
     opts?: TypedGetEdgesOptions<TSchema>,
-  ): RelationRow[];
+  ): TypedRelationRow<TSchema>[];
   create<TName extends EntityTypeName<TSchema>>(
     typeName: TName,
     fields: TSchema['entities'][TName],
-    externalId?: EARS.UpsertId<TName>,
+    externalId?: EARS.UpsertId<NoInfer<TName>>,
   ): EARS.EntityId<TName>;
   patch<TName extends EntityTypeName<TSchema>>(
     id: EARS.EntityId<TName>,
@@ -196,7 +203,7 @@ export interface TypedEars<TSchema extends EarsSchemaShape> {
   ): BatchResult;
   upsert<TName extends EntityTypeName<TSchema>>(
     typeName: TName,
-    row: { readonly id: EARS.UpsertId<TName> } & Omit<Partial<TSchema['entities'][TName]>, 'id'>,
+    row: { readonly id: EARS.UpsertId<NoInfer<TName>> } & Omit<Partial<TSchema['entities'][TName]>, 'id'>,
   ): BatchResult;
   unset<TName extends EntityTypeName<TSchema>>(
     id: EARS.EntityId<TName>,
@@ -288,7 +295,7 @@ export function defineEars<TSchema extends EarsSchemaShape>(
       return getEngine().getField(id, field) as DecodedValue<TSchema['entities'][TName][TField]> | undefined;
     },
     getEdges(id, opts) {
-      return getEngine().getEdges(id, opts);
+      return getEngine().getEdges(id, opts) as TypedRelationRow<TSchema>[];
     },
     create<TName extends EntityTypeName<TSchema>>(
       typeName: TName,

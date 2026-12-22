@@ -210,6 +210,7 @@ pub(crate) fn is_unscored<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<bool> {
 pub struct RankNode {
     pub x: f64,
     pub r: f64,
+    /// Sum of the weights of all edges to live nodes, at most `f64::MAX`. 0 without such edges.
     pub out_weight: f64,
 }
 
@@ -408,7 +409,7 @@ pub(super) fn save_node<W: KvMut>(
 
 /// Computes overflow- and underflow-proof normalized transition probabilities `(dst, prob)` summing to `1.0`,
 /// coalescing parallel edges to the same destination in deterministic ascending key order,
-/// plus the normalized out-weight sum (`0.0` if no edges, else in `[1.0, edges.len()]`).
+/// plus the sum of the weights (see [`RankNode::out_weight`]).
 pub(super) fn normalized_transitions<K: Copy + Ord>(edges: &[(K, f64)]) -> (Vec<(K, f64)>, f64) {
     let max_w = edges.iter().map(|(_, w)| *w).fold(0.0f64, f64::max);
     if max_w <= 0.0 || !max_w.is_finite() {
@@ -440,7 +441,12 @@ pub(super) fn normalized_transitions<K: Copy + Ord>(edges: &[(K, f64)]) -> (Vec<
     for (_, sw) in &mut scaled {
         *sw /= norm_sum;
     }
-    (scaled, norm_sum)
+    (scaled, total_weight(norm_sum, max_w))
+}
+
+/// The sum of weights whose largest is `max_w` and which add up to `norm_sum` in units of it.
+pub(super) fn total_weight(norm_sum: f64, max_w: f64) -> f64 {
+    (norm_sum * max_w).min(f64::MAX)
 }
 
 pub(super) fn live_out_edges<R: KvRead>(

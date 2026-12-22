@@ -8,8 +8,46 @@ pub struct RankSpec<'a> {
     pub weighted: bool,
 }
 
+/// How far a commit may leave a score from what the links to its node imply, relative to the score.
+const MAX_RESCALE: f64 = 1.0 / 16.0;
+
+/// A node whose live out edges change by `changes`, in weights that are negative for removed edges.
+///
+/// Its other out edges need no attention. They each carry `damping * x * w / out_weight`, which stays the same
+/// when `x` changes by the same factor as `out_weight`. The node's own residual takes up the difference in `x`.
+struct Rescale {
+    changes: Vec<(EntityKey, f64)>,
+    x: f64,
+    out_weight: f64,
+}
+
+impl Rescale {
+    /// `None` if the score would end up too far off, or the out weight would be inexact. All out edges must be
+    /// read then. As that also brings the score in line, it takes a change of a good part of them to happen again.
+    fn new(node: RankNode, mut changes: Vec<(EntityKey, f64)>, weighted: bool) -> Option<Self> {
+        changes.retain(|&(_, w)| w != 0.0);
+        if changes.is_empty() {
+            return Some(Self { changes, x: node.x, out_weight: node.out_weight });
+        }
+        let out_weight = node.out_weight + changes.iter().map(|&(_, w)| w).sum::<f64>();
+        // Counts of edges are exact. A sum of weights is not once most of it has been subtracted.
+        let exact = if weighted { out_weight >= node.out_weight * 0.5 } else { out_weight >= 0.0 };
+        if !exact || out_weight >= f64::MAX {
+            return None;
+        }
+        if node.x == 0.0 {
+            return Some(Self { changes, x: 0.0, out_weight });
+        }
+        let x = node.x * (out_weight / node.out_weight);
+        let close = (node.r + node.x - x).abs() <= x * MAX_RESCALE;
+        (x.is_finite() && close).then_some(Self { changes, x, out_weight })
+    }
+}
+
 /// Applies coalesced entity & edge deltas to a Push PageRank index while preserving the exact ZLG invariant.
-/// Scores change only in drains, so a new node scores zero until the next one.
+/// Scores change in drains, so a new node scores zero until the next one. Only the score of a node whose out
+/// edges change may move here too (see [`Rescale`]). This makes the cost of a changed edge independent of how
+/// many others its source has, on average over many changes.
 pub fn apply_deltas<W: KvMut>(
     txn: &mut W,
     dbs: &SystemDbs,
@@ -64,11 +102,18 @@ pub fn apply_deltas<W: KvMut>(
     }
 
     // Any live vertex with an edge pointing to a newly-dead or newly-live entity also changes its active out_weight!
-    for &k in newly_dead.iter().chain(newly_live.iter()) {
-        for (src, _, _) in scan_adj_in_raw(txn, dbs, k, relations)? {
-            touched_sources.insert(src);
+    let mut switched_edges: FxHashMap<EntityKey, Vec<(EntityKey, f64)>> = FxHashMap::default();
+    for (keys, sign) in [(&newly_dead, -1.0), (&newly_live, 1.0)] {
+        for &k in keys {
+            let switches = txn.get(db, &node_key(k))?.is_some() == (sign < 0.0);
+            for (src, w, _) in scan_adj_in_raw(txn, dbs, k, relations)? {
+                touched_sources.insert(src);
+                if switches {
+                    switched_edges.entry(src).or_default().push((k, sign * effective_weight(w, weighted)));
+                }
+            }
+            touched_sources.insert(k);
         }
-        touched_sources.insert(k);
     }
 
     if newly_live.is_empty() && newly_dead.is_empty() && touched_sources.is_empty() {
@@ -79,11 +124,30 @@ pub fn apply_deltas<W: KvMut>(
     let mut old_state: FxHashMap<EntityKey, (RankNode, Vec<(EntityKey, f64)>)> = FxHashMap::default();
     let dead_set: FxHashSet<EntityKey> = newly_dead.iter().copied().collect();
     let live_set: FxHashSet<EntityKey> = newly_live.iter().copied().collect();
+    let mut rescales: FxHashMap<EntityKey, Rescale> = FxHashMap::default();
 
     for &src in &touched_sources {
         let Some(node) = load_node(txn, db, src)? else {
             continue;
         };
+        if !dead_set.contains(&src) && !live_set.contains(&src) {
+            // `switched_edges` holds the edges after the commit whose target enters or leaves the index. Given
+            // those, an edge that the commit added or removed counts if its target was in the index before.
+            let mut changes = switched_edges.remove(&src).unwrap_or_default();
+            for ed in edges_by_src.get(&src).into_iter().flatten() {
+                for (edge, sign) in [(&ed.before, -1.0), (&ed.after, 1.0)] {
+                    if let Some(edge) = edge.as_ref().filter(|edge| edge.src == src)
+                        && txn.get(db, &node_key(edge.dst))?.is_some()
+                    {
+                        changes.push((edge.dst, sign * effective_weight(edge.weight, weighted)));
+                    }
+                }
+            }
+            if let Some(rescale) = Rescale::new(node.node, changes, weighted) {
+                rescales.insert(src, rescale);
+                continue;
+            }
+        }
         // Reconstruct `old_edges` from current `adj_out` minus `after` deltas plus `before` deltas,
         // filtering targets by pre-delta live membership (nodes currently in `TAG_NODES`, which has not yet
         // removed `newly_dead` or added `newly_live`!).
@@ -176,29 +240,45 @@ pub fn apply_deltas<W: KvMut>(
         let Some(node) = load_node(txn, db, src)? else {
             continue;
         };
+        if let Some(Rescale { changes, x, out_weight }) = rescales.remove(&src) {
+            if changes.is_empty() {
+                continue;
+            }
+            if node.x != 0.0 {
+                for (dst, w) in changes {
+                    *residual_adjust.entry(dst).or_insert(0.0) += alpha * node.x * (w / node.out_weight);
+                }
+            }
+            let new = RankNode { x, r: node.r + (node.x - x), out_weight };
+            budget.replace(node.x, node.r, new.x, new.r)?;
+            save_node(txn, db, src, Some(node), new, meta.epsilon, &mut budget)?;
+            continue;
+        }
         let new_edges = live_out_edges(txn, dbs, db, src, relations, weighted)?;
         let (new_probs, new_out_w) = normalized_transitions(&new_edges);
 
+        let mut new = RankNode { out_weight: new_out_w, ..node.node };
         // Only nodes that existed pre-delta with non-zero x could have pushed mass along old/new edges!
         if !live_set.contains(&src)
             && node.x != 0.0
             && let Some((_, old_edges)) = old_state.get(&src)
         {
+            // Every target is updated anyway, so the score takes up the residual, as in a drain.
+            new.x += node.r;
+            new.r = 0.0;
+            budget.replace(node.x, node.r, new.x, new.r)?;
             let (old_probs, _) = normalized_transitions(old_edges);
-            let mass = alpha * node.x;
             for (dst, prob) in old_probs {
                 if !dead_set.contains(&dst) {
-                    *residual_adjust.entry(dst).or_insert(0.0) -= mass * prob;
+                    *residual_adjust.entry(dst).or_insert(0.0) -= alpha * node.x * prob;
                 }
             }
             for (dst, prob) in &new_probs {
-                *residual_adjust.entry(*dst).or_insert(0.0) += mass * prob;
+                *residual_adjust.entry(*dst).or_insert(0.0) += alpha * new.x * prob;
             }
         }
 
-        let old = node;
-        let node = RankNode { out_weight: new_out_w, ..old.node };
-        save_node(txn, db, src, Some(old), node, meta.epsilon, &mut budget)?;
+        save_node(txn, db, src, Some(node), new, meta.epsilon, &mut budget)?;
     }
 
     for (dst, delta_r) in residual_adjust {
@@ -254,6 +334,13 @@ impl DirtyQueueItem {
     pub(super) fn higher_than(self, other: Self) -> bool {
         self.priority.total_cmp(&other.priority).then_with(|| other.key.cmp(&self.key)) == Ordering::Greater
     }
+}
+
+/// Place of a node in a cyclic sweep, whose passes are numbered 0, -1, -2 and so on. A node without out edges
+/// passes nothing on, so it can wait until all others are done and then needs only one push. Such nodes come
+/// last, largest residual first.
+fn sweep_priority(pass: f64, node: &RankNode) -> f64 {
+    if node.out_weight == 0.0 { -1e200 / node.r.abs() } else { pass }
 }
 
 /// 4-ary indexed max-heap over dense `NodeIdx` handles (`0..nodes.len()`).
@@ -509,7 +596,7 @@ impl<'a> RankWorkingSet<'a> {
         // opposing waves before pushing, instead of chasing the largest
         // residual back and forth. Sinks cannot propagate any mass, so
         // a sink-only frontier should always absorb the largest change first.
-        // Priorities are the negated sweep number, then ascending entity key.
+        // Priorities are the negated sweep number, then ascending entity key. See `sweep_priority` for sinks.
         self.sweep = None;
         if next_dirty.is_none()
             && let Some(first) = self.heap.entries.first()
@@ -521,7 +608,7 @@ impl<'a> RankWorkingSet<'a> {
             {
                 self.sweep = Some(0.0);
                 for entry in &mut self.heap.entries {
-                    entry.priority = 0.0;
+                    entry.priority = sweep_priority(0.0, &self.nodes[entry.idx.as_usize()].node);
                 }
             }
         }
@@ -585,7 +672,9 @@ impl<'a> RankWorkingSet<'a> {
             self.budget.add_residual(&mut wn.node, mass * prob)?;
             let ar = wn.node.r.abs();
             if ar > self.eps {
-                let priority = self.sweep.map_or(ar, |pass| if wn.key > src { pass } else { pass - 1.0 });
+                let priority = self
+                    .sweep
+                    .map_or(ar, |pass| sweep_priority(if wn.key > src { pass } else { pass - 1.0 }, &wn.node));
                 self.heap.upsert(v_idx, wn.key, priority);
             } else {
                 self.heap.remove(v_idx);
@@ -902,7 +991,7 @@ pub fn rebuild_in_txn<W: KvMut>(
             for &(_, w) in &filtered {
                 norm_sum += w / max_w;
             }
-            out_weights[u] = norm_sum;
+            out_weights[u] = total_weight(norm_sum, max_w);
             if converge_now {
                 for (v, w) in filtered {
                     targets.push(v);

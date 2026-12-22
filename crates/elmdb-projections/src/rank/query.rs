@@ -385,12 +385,12 @@ pub fn check_rank<R: KvRead>(
         );
     }
 
-    // 3. Recompute exact normalized `out_weight`, `TAG_DIRTY` coverage, and exact ZLG residual!
+    // 3. Recompute exact `out_weight`, `TAG_DIRTY` coverage, and exact ZLG residual!
     let mut incoming_mass: FxHashMap<EntityKey, f64> = FxHashMap::default();
     for (&u, unode) in &nodes {
         let edges = live_out_edges(txn, dbs, db, u, relations, weighted)?;
         let (probs, ow) = normalized_transitions(&edges);
-        if (ow - unode.out_weight).abs() > 1e-9 * ow.max(1.0) {
+        if (ow - unode.out_weight).abs() > 1e-9 * ow {
             mismatches.push(IndexMismatch {
                 index_id,
                 index_name: index_name.to_owned(),

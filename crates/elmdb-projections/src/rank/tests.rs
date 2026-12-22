@@ -1165,23 +1165,27 @@ fn signed_sweep_defers_self_and_back_edges_and_updates_budget_across_removal() {
     engine
         .run_maintenance_write(|txn, _, dbs| {
             let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
-            txn.truncate(db)?;
             let meta = RankMeta { damping: 0.5, epsilon: 0.1, node_count: 3 };
             let mut budget = RankBudget::new(meta);
-            for (ek, r, out_weight) in [(a, 0.0, 0.0), (b, 6.0, 3.0), (c, -0.5, 0.0)] {
-                budget.replace(0.0, 0.0, 0.0, r)?;
-                save_node(txn, db, ek, None, RankNode { x: 0.0, r, out_weight }, meta.epsilon, &mut budget)?;
-            }
-            budget.save(txn, db, meta)?;
-            // B sends one unit to A, B and C. C (0.5) is ahead in this
-            // sweep. A and B (1.0 each) must wait until the next pass.
-            let mut ws = RankWorkingSet::new(meta.epsilon, budget, relations, *weighted);
-            assert_eq!(ws.seed_from_dirty(txn, db, &[TAG_DIRTY], 2, &mut Vec::new())?, (2, None));
-            let (source, delta, _) = ws.pop_max()?.unwrap();
-            ws.push_to_neighbors(txn, dbs, db, source, delta * meta.damping)?;
-            for expected in [c, a, b] {
-                let (idx, _, _) = ws.pop_max()?.unwrap();
-                assert_eq!(ws.nodes[idx.as_usize()].key, expected);
+            // B sends one unit to A, B and C. If all of them pass mass on, C (0.5) is ahead in this
+            // sweep, and A and B (1.0 each) must wait until the next pass. If A and C are sinks,
+            // they come after B, the larger one first.
+            for (others, order) in [(1.0, [c, a, b]), (0.0, [b, a, c])] {
+                txn.truncate(db)?;
+                budget = RankBudget::new(meta);
+                for (ek, r, out_weight) in [(a, 0.0, others), (b, 6.0, 3.0), (c, -0.5, others)] {
+                    budget.replace(0.0, 0.0, 0.0, r)?;
+                    save_node(txn, db, ek, None, RankNode { x: 0.0, r, out_weight }, meta.epsilon, &mut budget)?;
+                }
+                budget.save(txn, db, meta)?;
+                let mut ws = RankWorkingSet::new(meta.epsilon, budget, relations, *weighted);
+                assert_eq!(ws.seed_from_dirty(txn, db, &[TAG_DIRTY], 2, &mut Vec::new())?, (2, None));
+                let (source, delta, _) = ws.pop_max()?.unwrap();
+                ws.push_to_neighbors(txn, dbs, db, source, delta * meta.damping)?;
+                for expected in order {
+                    let (idx, _, _) = ws.pop_max()?.unwrap();
+                    assert_eq!(ws.nodes[idx.as_usize()].key, expected);
+                }
             }
             // The same complete frontier with one sign uses maximum residual first.
             let old = load_node(txn, db, c)?.unwrap();
@@ -1523,8 +1527,8 @@ fn canceled_neighbors_share_one_refill() {
 
 #[test]
 fn sink_only_frontier_absorbs_the_dominant_change_in_either_key_order() {
-    // Adding one edge moves ~1.18e-4 to the new target and removes ~1.09e-7
-    // from each old target. Only the new target needs a push to meet the bound.
+    // Adding one edge moves ~1.18e-4 to the new target and takes ~1.39e-4 from the source.
+    // Only these two need a push to meet the bound, not the other targets of the source.
     let n = 1_080;
     for new_target in [1, n + 1] {
         let engine = open_rank_test_sim("/sim-rank-sinks");
@@ -1549,7 +1553,7 @@ fn sink_only_frontier_absorbs_the_dominant_change_in_either_key_order() {
         let def = schema.indexes.iter().find(|i| i.name == "r").unwrap();
         flush_rank(&engine, def.id).unwrap();
         engine.execute_batch(&[link(new_target)]).unwrap();
-        assert_eq!(flush_rank(&engine, def.id).unwrap(), 1);
+        assert_eq!(flush_rank(&engine, def.id).unwrap(), 2);
 
         let key = engine.get_row(&new_target.to_string()).unwrap().unwrap().key;
         let (ro, _) = engine.begin_read_pinned().unwrap();
@@ -1862,7 +1866,7 @@ fn check_rank_detects_spurious_dangling_and_corrupt_tag_dirty_entries() {
 fn parallel_edges_coalesce_and_dense_drain_bounds_indexed_heap_and_refill() {
     // Verify normalized_transitions coalesces parallel edges to the same destination.
     let (probs, ow) = normalized_transitions(&[(EntityKey(3), 1.0), (EntityKey(1), 2.0), (EntityKey(3), 3.0)]);
-    assert!((ow - 2.0).abs() < 1e-12); // max_w=3 => (1+2+3)/3 = 2.0
+    assert!((ow - 6.0).abs() < 1e-12);
     assert_eq!(probs.len(), 2);
     assert_eq!(probs[0].0, EntityKey(1));
     assert!((probs[0].1 - (2.0 / 6.0)).abs() < 1e-12);

@@ -11,9 +11,12 @@
 //! - `0x02 || inv_sortable_f64(indexed_x)(8B BE) || EntityKey(8B BE)` -> `()`
 //! - `0x03 || inv_dirty_bucket(r)(2B BE) || EntityKey(8B BE)` -> `()` (queued when `|r(v)| > epsilon`)
 //!
-//! Writes only adjust residuals, and drains turn them into scores. Until the first drain has settled an index
-//! that holds nodes, its scores mean nothing, so reads fail with `IndexNotReady`. After that the index stays
-//! readable, and its scores lag behind writes by at most the bound above.
+//! Writes adjust residuals, and drains turn them into scores. A write that adds or removes out edges of a node
+//! may also move the score of that node by up to a sixteenth, so that its other edges need no update.
+//!
+//! Until the first drain has settled an index that holds nodes, its scores mean nothing, so reads fail with
+//! `IndexNotReady`. After that the index stays readable, and its scores lag behind writes by at most the bound
+//! above.
 //!
 //! Partial drains seed the largest residual buckets first, then use exact
 //! magnitudes in the heap. An unversioned index (24-byte metadata, or 40

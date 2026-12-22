@@ -1,7 +1,9 @@
 //! What is read away from the owner thread leaves the owner free to write, and is over before anything that would pull
 //! the database out from under it: a replacement or a close.
 
-use std::path::Path;
+#[path = "support/handles.rs"]
+mod handles;
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Barrier};
@@ -10,6 +12,7 @@ use std::time::Duration;
 
 use elmdb_hardwood::HardwoodKvStore;
 use elmdb_storage::{DbFlags, KvMut, KvRead, KvStore, KvWrite, StorageError, SubDbHandle};
+use handles::open_handles;
 
 /// Long enough that only something held up reaches it.
 const HELD_UP: Duration = Duration::from_secs(5);
@@ -48,16 +51,6 @@ fn read_on_a_worker(store: &HardwoodKvStore, items: SubDbHandle) -> OpenRead {
     });
     began.recv().expect("the read began");
     OpenRead { let_go, began, thread }
-}
-
-/// How many handles have the database open. Each holds the lock of an `own-*` file, which outlives it until the next open.
-fn open_handles(dir: &Path) -> usize {
-    std::fs::read_dir(dir)
-        .expect("read dir")
-        .map(|entry| entry.expect("entry"))
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with("own-"))
-        .filter(|entry| std::fs::File::open(entry.path()).expect("own file").try_lock().is_err())
-        .count()
 }
 
 #[test]

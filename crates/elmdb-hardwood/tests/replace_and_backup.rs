@@ -1,6 +1,9 @@
 //! Integration & stress tests for atomic `replace_with`, `clear`, `reset`, online `backup_to`,
 //! `DATA_REPLACED` write fencing, and 100-tree `apack`-shaped restores (`#219`).
 
+#[path = "support/handles.rs"]
+mod handles;
+
 use elmdb_hardwood::{
     HardwoodError, HardwoodStore, META_FEED_DELETED_THROUGH, META_FORMAT_VERSION, META_REPLACEMENT_EPOCH,
     META_TREE_MANIFEST, PRIMARY_TREES, TREE_BLOBS, TREE_CATALOG, TREE_ENTITIES, TREE_FEED, TREE_META, decode_meta_u64,
@@ -454,16 +457,8 @@ fn the_owner_thread_keeps_its_reader_of_a_restored_backup_open_between_reads() {
     use elmdb_hardwood::HardwoodKvStore;
     use elmdb_hardwood::backup::BACKUP_MARKER;
     use elmdb_storage::{DbFlags, KvRead, KvStore};
+    use handles::open_handles;
 
-    // A handle that is open holds the lock of its `own-*` file. One that was closed leaves the file behind.
-    let open_handles = |dir: &std::path::Path| {
-        std::fs::read_dir(dir)
-            .expect("read dir")
-            .map(|entry| entry.expect("entry"))
-            .filter(|entry| entry.file_name().to_string_lossy().starts_with("own-"))
-            .filter(|entry| std::fs::File::open(entry.path()).expect("own file").try_lock().is_err())
-            .count()
-    };
     let temp = tempdir().expect("tempdir");
     let copy = temp.path().join("copy");
     let source = HardwoodKvStore::open(temp.path().join("source"), false).expect("open source");

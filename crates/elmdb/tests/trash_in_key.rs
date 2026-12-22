@@ -59,7 +59,7 @@ fn format_version_is_4_and_rejects_pre_trash_in_key_format_3_database() {
     )
     .err()
     .expect("format_version == 3 database must fail closed after trash-in-key cutover");
-    assert_eq!(err.code, ErrorCode::Corrupted, "unexpected error: {err:?}");
+    assert_eq!(err.code, ErrorCode::WrongFormat, "unexpected error: {err:?}");
     assert!(
         err.message.contains(&format!("format_version 3 (expected {DB_FORMAT_VERSION})")),
         "unexpected message: {}",
@@ -210,7 +210,7 @@ fn replace_with_rejects_format_3_source_without_overwriting_live_v4_database() {
 
     // 3. `replace_with(src_dir)` must fail closed with `Corrupted`.
     let err = dst.replace_with(src_dir.path()).expect_err("replace_with must reject format_version 3");
-    assert_eq!(err.code, ErrorCode::Corrupted, "unexpected error: {err:?}");
+    assert_eq!(err.code, ErrorCode::WrongFormat, "unexpected error: {err:?}");
     assert!(
         err.message.contains(&format!("format_version 3 (expected {DB_FORMAT_VERSION})")),
         "unexpected message: {}",

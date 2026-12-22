@@ -85,51 +85,51 @@ pub fn prefix_terms<R: KvRead>(
     Ok(matches)
 }
 
-/// Analyzes a sequence of phrase elements into `(term, relative_position)` pairs, preserving
-/// co-located compound code tokens (e.g. `THR-12` emits `"thr"` and `"thr-12"` at `rel_pos = 0`
-/// and `"12"` at `rel_pos = 1`, followed by the next element at `rel_pos = 2`) and preserving
-/// oversized (`> MAX_TERM_BYTES`) words so phrases containing or ending on an unindexed long
-/// word never silently truncate and falsely match shorter prefixes.
+/// Analyzes the elements of a phrase into `(term, position)` pairs, where a position counts written words.
+///
+/// - A camelCase word is one term, so `JavaScript` in a phrase matches it in any casing.
+/// - `THR-12` gives `thr` and `thr-12` at one position and `12` at the next.
+/// - A word longer than `MAX_TERM_BYTES` stays in the phrase. It has no postings, so the phrase then matches
+///   nothing instead of matching without it.
 pub fn analyze_phrase(terms: &[String]) -> Vec<(String, u32)> {
     let mut out = Vec::new();
-    let mut base_pos = 0u32;
-    for t in terms {
-        let mut words: Vec<(String, u32, usize, usize)> = Vec::new();
-        for token in t.as_str().tokenize() {
-            if !token.is_word() || token.lemma().is_empty() {
-                continue;
-            }
-            words.push((
-                crate::trigram::fold_case(token.lemma()),
-                words.len() as u32,
-                token.byte_start,
-                token.byte_end,
-            ));
-        }
+    let mut position = 0u32;
+    for element in terms {
+        let words = written_words(element);
         if words.is_empty() {
-            let lower = crate::trigram::fold_case(t);
-            if !lower.is_empty() {
-                out.push((lower, base_pos));
-                base_pos = base_pos.saturating_add(1);
+            let folded = crate::trigram::fold_case(element);
+            if !folded.is_empty() {
+                out.push((folded, position));
+                position += 1;
             }
-        } else {
-            for (idx, (lemma, pos, _byte_start, byte_end)) in words.iter().enumerate() {
-                out.push((lemma.clone(), base_pos.saturating_add(*pos)));
-                if let Some((next_lemma, _, next_start, _)) = words.get(idx + 1)
-                    && t.get(*byte_end..*next_start) == Some("-")
-                    && lemma.chars().all(char::is_alphabetic)
-                    && next_lemma.chars().all(|c| c.is_ascii_digit())
-                {
-                    let code = format!("{lemma}-{next_lemma}");
-                    if code.len() <= MAX_TERM_BYTES {
-                        out.push((code, base_pos.saturating_add(*pos)));
-                    }
-                }
-            }
-            base_pos = base_pos.saturating_add(words.len() as u32);
+        }
+        for WrittenWord { token, code, .. } in words {
+            out.push((token.term, position));
+            out.extend(code.map(|code| (code.term, position)));
+            position += 1;
         }
     }
     out
+}
+
+/// Follows a phrase through a document whose first phrase term starts at word `start`.
+///
+/// `positions` are the phrase positions of its terms, ascending, with a word before any code that starts
+/// there. `end_at(i, at)` returns where term `i` ends if the document has it at word `at`. Following the ends
+/// is what lets `use javascript daily` match `use JavaScript daily`, where `daily` is one word further on.
+fn follows_phrase(positions: &[u32], start: u32, mut end_at: impl FnMut(usize, u32) -> Option<u32>) -> bool {
+    let (mut at, mut next) = (start, start);
+    for (i, &position) in positions.iter().enumerate() {
+        let steps = if i == 0 { 0 } else { position - positions[i - 1] };
+        if steps > 0 {
+            at = next.saturating_add(steps - 1);
+        }
+        let Some(end) = end_at(i, at) else { return false };
+        if i == 0 || steps > 0 {
+            next = end;
+        }
+    }
+    true
 }
 
 /// Checks whether document `key` contains `phrase_terms` consecutively within the same field.
@@ -161,6 +161,8 @@ pub(super) struct PhraseVerifier<'a> {
 impl<'a> PhraseVerifier<'a> {
     /// Returns `Ok(None)` if any phrase term is absent from `TAG_DICT` (`doc_freq == 0`), proving zero matches!
     pub(super) fn open<R: KvRead>(txn: &'a R, db: SubDbHandle, phrase_terms: &[(String, u32)]) -> Result<Option<Self>> {
+        let mut phrase_terms: Vec<&(String, u32)> = phrase_terms.iter().collect();
+        phrase_terms.sort_by_key(|(_, position)| *position);
         let mut unique_terms: Vec<String> = Vec::new();
         let mut index_by_term: FxHashMap<&str, usize> = FxHashMap::default();
         let mut slots: Vec<(usize, u32)> = Vec::with_capacity(phrase_terms.len());
@@ -228,40 +230,20 @@ impl<'a> PhraseVerifier<'a> {
             decoded_unique.push(fpos);
         }
 
-        let (first_u, first_rel) = self.slots[0];
-        for (fi, first_positions) in &decoded_unique[first_u] {
-            let mut field_pos_lists: Vec<(u32, &[u32])> = Vec::with_capacity(self.slots.len());
-            field_pos_lists.push((first_rel, first_positions.as_slice()));
-            let mut all_in_field = true;
-            for &(u_idx, rel_pos) in &self.slots[1..] {
-                if let Some((_, ps)) = decoded_unique[u_idx].iter().find(|(f, _)| f == fi) {
-                    field_pos_lists.push((rel_pos, ps.as_slice()));
-                } else {
-                    all_in_field = false;
-                    break;
-                }
-            }
-            if !all_in_field {
+        let positions: Vec<u32> = self.slots.iter().map(|&(_, position)| position).collect();
+        for (field, starts) in &decoded_unique[self.slots[0].0] {
+            let in_field = |&(term, _): &(usize, u32)| {
+                decoded_unique[term].iter().find(|(f, _)| f == field).map(|(_, spans)| spans.as_slice())
+            };
+            let Some(spans) = self.slots.iter().map(in_field).collect::<Option<Vec<&[WordSpan]>>>() else {
                 continue;
-            }
-            for &start_pos in field_pos_lists[0].1 {
-                let Some(anchor) = start_pos.checked_sub(first_rel) else {
-                    continue;
-                };
-                let mut matched = true;
-                for &(rel_pos, ps) in &field_pos_lists[1..] {
-                    let Some(target) = anchor.checked_add(rel_pos) else {
-                        matched = false;
-                        break;
-                    };
-                    if ps.binary_search(&target).is_err() {
-                        matched = false;
-                        break;
-                    }
-                }
-                if matched {
-                    return Ok(PhraseCheck::Matched);
-                }
+            };
+            let end_at = |i: usize, at: u32| {
+                let found = spans[i].binary_search_by_key(&at, |span| span.start).ok()?;
+                Some(spans[i][found].end())
+            };
+            if starts.iter().any(|first| follows_phrase(&positions, first.start, end_at)) {
+                return Ok(PhraseCheck::Matched);
             }
         }
         Ok(PhraseCheck::NotMatched)
@@ -828,17 +810,185 @@ impl PrefixGroupCursor {
     }
 }
 
-/// Unified Block-Max WAND query term cursor (either exact single term or prefix-expanded disjunction-max group).
+/// Cursor for a camelCase query word (see `QueryWord::Compound`).
+///
+/// It stands on every document that has the whole word or, with `all_parts`, every part. A document with only
+/// some of the parts counts when `all_parts` is false. The score is at most the larger of the two bounds, so
+/// taking that maximum per term and per block keeps Block-Max WAND exact.
+pub(super) struct CompoundCursor {
+    whole: Option<Box<QueryTermCursor>>,
+    /// With `all_parts`, either empty or all on the same document.
+    parts: Vec<QueryTermCursor>,
+    all_parts: bool,
+    whole_weight: f64,
+    cur_doc: Option<EntityKey>,
+    /// Pruned blocks of cursors that are gone.
+    blocks_pruned: usize,
+}
+
+impl CompoundCursor {
+    fn best(&self, whole: f64, parts: f64) -> f64 {
+        (self.whole_weight * whole).max(parts)
+    }
+
+    fn term_ub(&self) -> f64 {
+        let whole = self.whole.as_ref().map_or(0.0, |c| c.term_ub());
+        self.best(whole, self.parts.iter().map(QueryTermCursor::term_ub).sum())
+    }
+
+    fn score_at(&self, doc: EntityKey, avgdl: f64) -> f64 {
+        let whole = self.whole.as_ref().map_or(0.0, |c| c.score_at(doc, avgdl));
+        self.best(whole, self.parts.iter().map(|c| c.score_at(doc, avgdl)).sum())
+    }
+
+    fn block_ub_at<R: KvRead>(&mut self, txn: &R, db: SubDbHandle, target: EntityKey, avgdl: f64) -> Result<f64> {
+        let mut whole = 0.0;
+        if let Some(c) = &mut self.whole {
+            whole = c.block_ub_at(txn, db, target, avgdl)?;
+        }
+        let mut parts = 0.0;
+        for c in &mut self.parts {
+            parts += c.block_ub_at(txn, db, target, avgdl)?;
+        }
+        Ok(self.best(whole, parts))
+    }
+
+    fn block_end_covering<R: KvRead>(&mut self, txn: &R, db: SubDbHandle, target: EntityKey) -> Result<u64> {
+        let mut end = u64::MAX;
+        for c in self.whole.as_deref_mut().into_iter().chain(&mut self.parts) {
+            end = end.min(c.block_end_covering(txn, db, target)?);
+        }
+        Ok(end)
+    }
+
+    fn exhaust<R: KvRead>(&mut self, txn: &R, db: SubDbHandle) -> Result<()> {
+        for mut c in self.whole.take().map(|c| *c).into_iter().chain(self.parts.drain(..)) {
+            c.exhaust(txn, db)?;
+            self.blocks_pruned += c.total_blocks_pruned();
+        }
+        self.cur_doc = None;
+        Ok(())
+    }
+
+    fn advance_to<R: KvRead>(&mut self, txn: &R, db: SubDbHandle, target: EntityKey) -> Result<()> {
+        if let Some(whole) = &mut self.whole {
+            whole.advance_to(txn, db, target)?;
+            if whole.cur_doc().is_none() {
+                self.blocks_pruned += whole.total_blocks_pruned();
+                self.whole = None;
+            }
+        }
+        if self.all_parts {
+            let mut doc = target;
+            while !self.parts.is_empty() {
+                let mut furthest = Some(doc);
+                for c in &mut self.parts {
+                    c.advance_to(txn, db, doc)?;
+                    // `None`, an exhausted part, is what no other part can make up for.
+                    furthest = furthest.and_then(|f| c.cur_doc().map(|d| f.max(d)));
+                }
+                match furthest {
+                    None => {
+                        for mut c in self.parts.drain(..) {
+                            c.exhaust(txn, db)?;
+                            self.blocks_pruned += c.total_blocks_pruned();
+                        }
+                    }
+                    Some(f) if self.parts.iter().all(|c| c.cur_doc() == Some(f)) => break,
+                    Some(f) => doc = f,
+                }
+            }
+        } else {
+            for c in &mut self.parts {
+                c.advance_to(txn, db, target)?;
+            }
+            let pruned = &mut self.blocks_pruned;
+            self.parts.retain(|c| {
+                let live = c.cur_doc().is_some();
+                if !live {
+                    *pruned += c.total_blocks_pruned();
+                }
+                live
+            });
+        }
+        let docs = self.whole.as_deref().into_iter().chain(&self.parts).filter_map(QueryTermCursor::cur_doc);
+        self.cur_doc = docs.min();
+        Ok(())
+    }
+
+    fn total_blocks_pruned(&self) -> usize {
+        let open = self.whole.as_deref().into_iter().chain(&self.parts);
+        self.blocks_pruned + open.map(QueryTermCursor::total_blocks_pruned).sum::<usize>()
+    }
+}
+
+/// Block-Max WAND cursor for one word of the query.
 pub(super) enum QueryTermCursor {
     Single(BmwTermCursor),
     Prefix(PrefixGroupCursor),
+    Compound(CompoundCursor),
 }
 
 impl QueryTermCursor {
+    /// Opens the cursor of a planned word at the first match at or after `target`. Returns `None` if there is
+    /// none, along with the number of blocks skipped.
+    fn open<R: KvRead>(
+        txn: &R,
+        db: SubDbHandle,
+        plan: PlannedTerm,
+        stats: &TextStats,
+        target: EntityKey,
+    ) -> Result<(Option<Self>, usize)> {
+        match plan {
+            PlannedTerm::Single { term, dict } => {
+                let (opened, pruned) = BmwTermCursor::open_from_dict(txn, db, &term, dict, stats, target)?;
+                Ok((opened.map(Self::Single), pruned))
+            }
+            PlannedTerm::Prefix { expanded } => {
+                let (opened, pruned) = PrefixGroupCursor::open_from_expanded(txn, db, expanded, stats, target)?;
+                let cursor = opened.map(|mut group| {
+                    if group.children.len() == 1 {
+                        let mut child = group.children.pop().expect("len 1");
+                        child.blocks_pruned += group.blocks_pruned;
+                        Self::Single(child)
+                    } else {
+                        Self::Prefix(group)
+                    }
+                });
+                Ok((cursor, pruned))
+            }
+            PlannedTerm::Compound { whole, parts, all_parts, whole_weight } => {
+                let mut blocks_pruned = 0usize;
+                let mut open = |plan| -> Result<Option<Self>> {
+                    let (opened, pruned) = Self::open(txn, db, plan, stats, target)?;
+                    blocks_pruned += pruned;
+                    Ok(opened)
+                };
+                let whole = whole.map(|plan| open(*plan)).transpose()?.flatten().map(Box::new);
+                let wanted = parts.len();
+                let mut parts =
+                    parts.into_iter().filter_map(|plan| open(plan).transpose()).collect::<Result<Vec<_>>>()?;
+                if all_parts && parts.len() < wanted {
+                    for mut c in parts.drain(..) {
+                        c.exhaust(txn, db)?;
+                        blocks_pruned += c.total_blocks_pruned();
+                    }
+                }
+                let mut cursor = CompoundCursor { whole, parts, all_parts, whole_weight, cur_doc: None, blocks_pruned };
+                cursor.advance_to(txn, db, target)?;
+                if cursor.cur_doc.is_none() {
+                    return Ok((None, cursor.total_blocks_pruned()));
+                }
+                Ok((Some(Self::Compound(cursor)), 0))
+            }
+        }
+    }
+
     pub(super) fn cur_doc(&self) -> Option<EntityKey> {
         match self {
             Self::Single(c) => c.cur_doc,
             Self::Prefix(g) => g.cur_doc,
+            Self::Compound(c) => c.cur_doc,
         }
     }
 
@@ -846,6 +996,7 @@ impl QueryTermCursor {
         match self {
             Self::Single(c) => c.term_ub,
             Self::Prefix(g) => g.term_ub,
+            Self::Compound(c) => c.term_ub(),
         }
     }
 
@@ -853,6 +1004,7 @@ impl QueryTermCursor {
         match self {
             Self::Single(c) => c.exhaust(txn, db),
             Self::Prefix(g) => g.exhaust(txn, db),
+            Self::Compound(c) => c.exhaust(txn, db),
         }
     }
 
@@ -866,6 +1018,7 @@ impl QueryTermCursor {
         match self {
             Self::Single(c) => c.block_ub_at(txn, db, target, avgdl),
             Self::Prefix(g) => g.block_ub_at(txn, db, target, avgdl),
+            Self::Compound(c) => c.block_ub_at(txn, db, target, avgdl),
         }
     }
 
@@ -873,6 +1026,7 @@ impl QueryTermCursor {
         match self {
             Self::Single(c) => c.block_end_covering(txn, db, target),
             Self::Prefix(g) => g.block_end_covering(txn, db, target),
+            Self::Compound(c) => c.block_end_covering(txn, db, target),
         }
     }
 
@@ -888,6 +1042,7 @@ impl QueryTermCursor {
                 }
             }
             Self::Prefix(g) => g.score_at(doc, avgdl),
+            Self::Compound(c) => c.score_at(doc, avgdl),
         }
     }
 
@@ -895,6 +1050,7 @@ impl QueryTermCursor {
         match self {
             Self::Single(c) => c.advance_to(txn, db, target),
             Self::Prefix(g) => g.advance_to(txn, db, target),
+            Self::Compound(c) => c.advance_to(txn, db, target),
         }
     }
 
@@ -902,7 +1058,67 @@ impl QueryTermCursor {
         match self {
             Self::Single(c) => c.blocks_pruned,
             Self::Prefix(g) => g.total_blocks_pruned(),
+            Self::Compound(c) => c.total_blocks_pruned(),
         }
+    }
+}
+
+/// A word of the query with the dictionary entries it will read.
+enum PlannedTerm {
+    Single { term: String, dict: TermDictEntry },
+    Prefix { expanded: Vec<(String, TermDictEntry)> },
+    Compound { whole: Option<Box<PlannedTerm>>, parts: Vec<PlannedTerm>, all_parts: bool, whole_weight: f64 },
+}
+
+impl PlannedTerm {
+    /// Looks up `term` in the dictionary. Returns `None` if no document can match it, and otherwise an upper
+    /// bound for how many do.
+    fn term<R: KvRead>(txn: &R, db: SubDbHandle, term: &str, prefix: bool) -> Result<Option<(Self, u64)>> {
+        if prefix {
+            let expanded = expanded_prefix_terms(txn, db, term)?;
+            let docs: u64 = expanded.iter().map(|(_, d)| u64::from(d.doc_freq)).sum();
+            return Ok((docs > 0).then_some((Self::Prefix { expanded }, docs)));
+        }
+        let Some(dict) = txn.get_with(db, &dict_key(term), TermDictEntry::decode)? else { return Ok(None) };
+        let docs = u64::from(dict.doc_freq);
+        Ok((docs > 0).then(|| (Self::Single { term: term.to_owned(), dict }, docs)))
+    }
+
+    /// As [`Self::term`], for a whole query word.
+    fn word<R: KvRead>(
+        txn: &R,
+        db: SubDbHandle,
+        word: &QueryWord,
+        require_all: bool,
+        prefix: bool,
+    ) -> Result<Option<(Self, u64)>> {
+        let (whole, parts) = match word {
+            QueryWord::Term(term) => return Self::term(txn, db, term, prefix),
+            QueryWord::Compound { whole, parts } => (whole, parts),
+        };
+        let whole_weight = parts.len() as f64;
+        let whole = Self::term(txn, db, whole, prefix)?;
+        let mut found = Vec::with_capacity(parts.len());
+        for part in parts {
+            match Self::term(txn, db, part, prefix)? {
+                Some(plan) => found.push(plan),
+                None if require_all => {
+                    found.clear();
+                    break;
+                }
+                None => {}
+            }
+        }
+        let part_docs = found.iter().map(|&(_, docs)| docs);
+        let part_docs = if require_all { part_docs.min().unwrap_or(0) } else { part_docs.sum() };
+        let docs = part_docs + whole.as_ref().map_or(0, |&(_, docs)| docs);
+        let plan = Self::Compound {
+            whole: whole.map(|(plan, _)| Box::new(plan)),
+            parts: found.into_iter().map(|(plan, _)| plan).collect(),
+            all_parts: require_all,
+            whole_weight,
+        };
+        Ok((docs > 0).then_some((plan, docs)))
     }
 }
 
@@ -1001,88 +1217,35 @@ pub fn search_bmw_full_budgeted<R: KvRead>(
         _ => None,
     };
 
-    let (analyzed, had_oversized) = analyze_query_terms(query);
-    if require_all && had_oversized {
+    let (words, had_oversized) = query_words(query);
+    if words.is_empty() || (require_all && had_oversized) {
         return Ok((Vec::new(), BmwSearchStats::default()));
-    }
-    let mut terms: Vec<String> = analyzed.into_iter().map(|tok| tok.term).collect();
-    // Canonical lexicographic order makes BM25F floating-point summation bit-identical across
-    // any permutation of the query terms (independent of input term order and cursor pivot order).
-    terms.sort();
-    terms.dedup();
-    if terms.is_empty() {
-        return Ok((Vec::new(), BmwSearchStats::default()));
-    }
-
-    enum PlannedTerm {
-        Single { term: String, dict: TermDictEntry },
-        Prefix { expanded: Vec<(String, TermDictEntry)> },
     }
 
     // Phase 1: pre-check dictionary metadata (`TAG_DICT`) BEFORE opening any `TAG_BLOCK` cursor!
-    // In `require_all` (`AND`) mode, a single 0-df term exits immediately with 0 `TAG_BLOCK` scans.
-    let mut planned: Vec<(usize, u64, PlannedTerm)> = Vec::with_capacity(terms.len());
-    for (qidx, t) in terms.iter().enumerate() {
-        if prefix {
-            let expanded = expanded_prefix_terms(txn, db, t)?;
-            let sum_df: u64 = expanded.iter().map(|(_, d)| u64::from(d.doc_freq)).sum();
-            if expanded.is_empty() || sum_df == 0 {
-                if require_all {
-                    return Ok((Vec::new(), BmwSearchStats::default()));
-                }
-                continue;
-            }
-            planned.push((qidx, sum_df, PlannedTerm::Prefix { expanded }));
-        } else {
-            let Some(dict) = txn.get_with(db, &dict_key(t), TermDictEntry::decode)? else {
-                if require_all {
-                    return Ok((Vec::new(), BmwSearchStats::default()));
-                }
-                continue;
-            };
-            if dict.doc_freq == 0 {
-                if require_all {
-                    return Ok((Vec::new(), BmwSearchStats::default()));
-                }
-                continue;
-            }
-            planned.push((qidx, u64::from(dict.doc_freq), PlannedTerm::Single { term: t.clone(), dict }));
+    // In `require_all` (`AND`) mode, a single 0-df word exits immediately with 0 `TAG_BLOCK` scans.
+    let mut planned: Vec<(usize, u64, PlannedTerm)> = Vec::with_capacity(words.len());
+    for (qidx, word) in words.iter().enumerate() {
+        match PlannedTerm::word(txn, db, word, require_all, prefix)? {
+            Some((plan, docs)) => planned.push((qidx, docs, plan)),
+            None if require_all => return Ok((Vec::new(), BmwSearchStats::default())),
+            None => {}
         }
     }
     if planned.is_empty() {
         return Ok((Vec::new(), BmwSearchStats::default()));
     }
 
-    // Sort surviving terms ascending by effective `doc_freq` so `require_all` opens the rarest
-    // term first and seeks common terms directly to `lead_doc`!
+    // Sort surviving words ascending by effective `doc_freq` so `require_all` opens the rarest
+    // word first and seeks common words directly to `lead_doc`!
     planned.sort_by_key(|&(qidx, df, _)| (df, qidx));
 
     let mut search_stats = BmwSearchStats::default();
     let mut cursors: Vec<(usize, QueryTermCursor)> = Vec::with_capacity(planned.len());
     let mut lead_doc = EntityKey(0);
-    for (qidx, _, spec) in planned {
+    for (qidx, _, plan) in planned {
         let initial_target = if require_all { lead_doc } else { EntityKey(0) };
-        let (opened, eof_pruned) = match spec {
-            PlannedTerm::Single { term, dict } => {
-                let (opt, pruned) = BmwTermCursor::open_from_dict(txn, db, &term, dict, &stats, initial_target)?;
-                (opt.map(QueryTermCursor::Single), pruned)
-            }
-            PlannedTerm::Prefix { expanded } => {
-                let (opt, pruned) = PrefixGroupCursor::open_from_expanded(txn, db, expanded, &stats, initial_target)?;
-                (
-                    opt.map(|mut g| {
-                        if g.children.len() == 1 {
-                            let mut child = g.children.pop().expect("len 1");
-                            child.blocks_pruned += g.blocks_pruned;
-                            QueryTermCursor::Single(child)
-                        } else {
-                            QueryTermCursor::Prefix(g)
-                        }
-                    }),
-                    pruned,
-                )
-            }
-        };
+        let (opened, eof_pruned) = QueryTermCursor::open(txn, db, plan, &stats, initial_target)?;
         search_stats.blocks_pruned += eof_pruned;
         match opened {
             Some(c) => {
@@ -1107,7 +1270,7 @@ pub fn search_bmw_full_budgeted<R: KvRead>(
     }
 
     let init_heap_cap = top_k.min(stats.doc_count as usize).min(64);
-    let mut term_scores: Vec<f64> = vec![0.0; terms.len()];
+    let mut term_scores: Vec<f64> = vec![0.0; words.len()];
     let mut heap: BinaryHeap<HeapHit> = BinaryHeap::with_capacity(init_heap_cap);
     let mut steps: usize = 0;
 
@@ -1378,35 +1541,21 @@ pub fn compute_highlights(
                 }
             }
 
-            // 2. Phrase matches (position-aware, supporting co-located compound code tokens like THR-12).
+            // 2. Phrase matches.
             if !phrase_terms.is_empty() {
                 let mut by_pos: BTreeMap<u32, Vec<&AnalyzedToken>> = BTreeMap::new();
                 for tok in &tokens {
                     by_pos.entry(tok.position).or_default().push(tok);
                 }
-                let (ref first_term, first_rel) = phrase_terms[0];
-                for (&start_pos, first_toks) in &by_pos {
-                    let Some(anchor) = start_pos.checked_sub(first_rel) else {
-                        continue;
-                    };
-                    let Some(first_tok) = first_toks.iter().find(|t| t.term == *first_term) else {
-                        continue;
-                    };
-                    let mut span_start = first_tok.byte_start;
-                    let mut span_end = first_tok.byte_end;
-                    let mut matched = true;
-                    for (pt, rel_pos) in &phrase_terms[1..] {
-                        let target_pos = anchor.saturating_add(*rel_pos);
-                        if let Some(toks) = by_pos.get(&target_pos)
-                            && let Some(t) = toks.iter().find(|t| t.term == *pt)
-                        {
-                            span_start = span_start.min(t.byte_start);
-                            span_end = span_end.max(t.byte_end);
-                        } else {
-                            matched = false;
-                            break;
-                        }
-                    }
+                let positions: Vec<u32> = phrase_terms.iter().map(|&(_, position)| position).collect();
+                for &start in by_pos.keys() {
+                    let (mut span_start, mut span_end) = (usize::MAX, 0);
+                    let matched = follows_phrase(&positions, start, |i, at| {
+                        let tok = by_pos.get(&at)?.iter().find(|tok| tok.term == phrase_terms[i].0)?;
+                        span_start = span_start.min(tok.byte_start);
+                        span_end = span_end.max(tok.byte_end);
+                        Some(at + tok.width)
+                    });
                     if matched && span_start < span_end {
                         byte_spans.push((span_start, span_end));
                     }
@@ -1463,30 +1612,21 @@ pub fn search_exhaustive_reference<R: KvRead>(
     }
     let avgdl = (stats.total_weighted_len as f64 / stats.doc_count as f64).max(1.0);
 
-    let (analyzed, had_oversized) = analyze_query_terms(query);
-    if require_all && had_oversized {
+    let (words, had_oversized) = query_words(query);
+    if words.is_empty() || (require_all && had_oversized) {
         return Ok(Vec::new());
     }
-    let mut terms: Vec<(String, f64)> = Vec::new();
-    let mut seen: FxHashSet<String> = FxHashSet::default();
-    for tok in analyzed {
-        if seen.insert(tok.term.clone()) {
-            let df = match txn.get(db, &dict_key(&tok.term))? {
-                Some(raw) => TermDictEntry::decode(&raw)?.doc_freq,
-                None => 0,
-            };
-            if df == 0 {
-                if require_all {
-                    return Ok(Vec::new());
-                }
-                continue;
+    let mut idfs: FxHashMap<&str, f64> = FxHashMap::default();
+    for word in &words {
+        let (whole, parts) = match word {
+            QueryWord::Term(term) => (term, [].as_slice()),
+            QueryWord::Compound { whole, parts } => (whole, parts.as_slice()),
+        };
+        for term in std::iter::once(whole).chain(parts) {
+            if let Some(dict) = txn.get_with(db, &dict_key(term), TermDictEntry::decode)? {
+                idfs.insert(term, bm25_idf(stats.doc_count, dict.doc_freq));
             }
-            terms.push((tok.term, bm25_idf(stats.doc_count, df)));
         }
-    }
-    terms.sort_by(|a, b| a.0.cmp(&b.0));
-    if terms.is_empty() {
-        return Ok(Vec::new());
     }
 
     let mut hits = Vec::new();
@@ -1499,17 +1639,23 @@ pub fn search_exhaustive_reference<R: KvRead>(
         let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
         if candidates.is_none_or(|set| set.contains(&ek)) {
             let doc = StoredDoc::decode(&v)?;
-            let mut score = 0.0;
-            let mut matched = 0usize;
-            for (term, idf) in &terms {
-                if let Ok(idx) = doc.terms.binary_search_by(|(t, _, _)| t.as_str().cmp(term.as_str())) {
-                    let wtf = doc.terms[idx].1;
-                    score += bm25_term_score(*idf, wtf, doc.weighted_doc_len, avgdl);
-                    matched += 1;
+            let term_score = |term: &String| {
+                let idx = doc.terms.binary_search_by(|(t, _, _)| t.cmp(term)).ok()?;
+                Some(bm25_term_score(*idfs.get(term.as_str())?, doc.terms[idx].1, doc.weighted_doc_len, avgdl))
+            };
+            let word_score = |word: &QueryWord| match word {
+                QueryWord::Term(term) => term_score(term),
+                QueryWord::Compound { whole, parts } => {
+                    let found: Vec<f64> = parts.iter().filter_map(term_score).collect();
+                    let enough = if require_all { found.len() == parts.len() } else { !found.is_empty() };
+                    let by_parts = enough.then(|| found.iter().sum::<f64>());
+                    let as_written = term_score(whole).map(|score| score * parts.len() as f64);
+                    by_parts.into_iter().chain(as_written).reduce(f64::max)
                 }
-            }
-            if (require_all && matched == terms.len()) || (!require_all && matched > 0) {
-                hits.push(TextHit { key: ek, score });
+            };
+            let scores: Vec<f64> = words.iter().filter_map(word_score).collect();
+            if (require_all && scores.len() == words.len()) || (!require_all && !scores.is_empty()) {
+                hits.push(TextHit { key: ek, score: scores.iter().sum() });
             }
         }
         step = cur.next()?;

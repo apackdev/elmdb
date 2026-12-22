@@ -6,8 +6,8 @@ pub(super) fn build_doc_from_row(row: &PackedRow, fields: &[(FieldId, u16)]) -> 
     }
     let mut field_lens = vec![0u64; fields.len()];
     let mut weighted_doc_len = 0u64;
-    // term -> (weighted_tf, BTreeMap<field_idx, Vec<pos>>)
-    let mut by_term: BTreeMap<String, (u32, BTreeMap<u8, Vec<u32>>)> = BTreeMap::new();
+    // term -> (weighted_tf, BTreeMap<field_idx, spans>)
+    let mut by_term: BTreeMap<String, (u32, BTreeMap<u8, Vec<WordSpan>>)> = BTreeMap::new();
 
     for (fi, &(fid, weight)) in fields.iter().enumerate() {
         let Some(val) = row.fields.get(&fid) else { continue };
@@ -33,10 +33,10 @@ pub(super) fn build_doc_from_row(row: &PackedRow, fields: &[(FieldId, u16)]) -> 
             for tok in tokens {
                 had_token = true;
                 max_pos = max_pos.max(tok.position);
-                let abs_pos = base_pos.saturating_add(tok.position);
+                let span = WordSpan { start: base_pos.saturating_add(tok.position), width: tok.width };
                 let entry = by_term.entry(tok.term).or_insert_with(|| (0, BTreeMap::new()));
                 entry.0 = entry.0.saturating_add(w as u32);
-                entry.1.entry(fi as u8).or_default().push(abs_pos);
+                entry.1.entry(fi as u8).or_default().push(span);
             }
             if had_token {
                 let words_here = (max_pos as u64) + 1;
@@ -493,8 +493,9 @@ pub(super) fn write_hit_record(w: &mut BufWriter<File>, hit: &RebuildTermHit) ->
         let plen = u32::try_from(positions.len())
             .map_err(|_| ElmdbError::new(ErrorCode::ResourceLimit, "positions overflow"))?;
         w.write_all(&plen.to_le_bytes()).map_err(io_err)?;
-        for &p in positions {
-            w.write_all(&p.to_le_bytes()).map_err(io_err)?;
+        for span in positions {
+            w.write_all(&span.start.to_le_bytes()).map_err(io_err)?;
+            w.write_all(&span.width.to_le_bytes()).map_err(io_err)?;
         }
     }
     Ok(())
@@ -526,9 +527,12 @@ pub(super) fn read_hit_record(r: &mut BufReader<File>) -> Result<Option<RebuildT
         let plen = u32::from_le_bytes(hdr[1..5].try_into().expect("4")) as usize;
         let mut positions = Vec::with_capacity(plen);
         for _ in 0..plen {
-            let mut pb = [0u8; 4];
-            r.read_exact(&mut pb).map_err(io_err)?;
-            positions.push(u32::from_le_bytes(pb));
+            let mut span = [0u8; 8];
+            r.read_exact(&mut span).map_err(io_err)?;
+            positions.push(WordSpan {
+                start: u32::from_le_bytes(span[..4].try_into().expect("4")),
+                width: u32::from_le_bytes(span[4..].try_into().expect("4")),
+            });
         }
         fpos.push((fi, positions));
     }
@@ -717,7 +721,8 @@ pub(super) fn rebuild_sorted_with_limits<W: KvWrite>(
 
             let wdl = doc.weighted_doc_len;
             for (term, wtf, fpos) in doc.terms {
-                let est = 64 + term.len() + fpos.iter().map(|(_, p)| 24 + p.len() * 4).sum::<usize>();
+                let est =
+                    64 + term.len() + fpos.iter().map(|(_, p)| 24 + p.len() * size_of::<WordSpan>()).sum::<usize>();
                 hit_buf_bytes = hit_buf_bytes.saturating_add(est);
                 hit_buf.push(RebuildTermHit { term, key: ek, wtf, weighted_doc_len: wdl, fpos });
             }

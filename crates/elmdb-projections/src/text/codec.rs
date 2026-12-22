@@ -341,12 +341,7 @@ impl PosBlock {
             write_varint(fpos.len() as u64, &mut payload);
             for (fi, positions) in fpos {
                 payload.push(*fi);
-                write_varint(positions.len() as u64, &mut payload);
-                let mut prev = 0u32;
-                for &p in positions {
-                    write_varint((p - prev) as u64, &mut payload);
-                    prev = p;
-                }
+                write_positions(positions, &mut payload);
             }
         }
         let mut out = Vec::with_capacity(1 + dir.len() + payload.len());
@@ -366,14 +361,7 @@ impl PosBlock {
             }
             let fi = slice[pos];
             pos += 1;
-            let pcount = read_varint(slice, &mut pos)? as usize;
-            let mut positions = Vec::with_capacity(pcount.min(256));
-            let mut cur = 0u32;
-            for _ in 0..pcount {
-                cur = cur.saturating_add(read_varint(slice, &mut pos)? as u32);
-                positions.push(cur);
-            }
-            fpos.push((fi, positions));
+            fpos.push((fi, read_positions(slice, &mut pos)?));
         }
         if pos != slice.len() {
             return Err(ElmdbError::new(ErrorCode::Corrupted, "trailing bytes in pos block entry"));
@@ -469,7 +457,51 @@ impl PosBlock {
     }
 }
 
-pub(super) type TermFieldPositions = Vec<(u8, Vec<u32>)>;
+/// Where a term stands in a field: `width` words from word `start`. Only `thr-12` and camelCase words
+/// kept whole cover more than one, and a term has one width at any given start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct WordSpan {
+    pub(super) start: u32,
+    pub(super) width: u32,
+}
+
+impl WordSpan {
+    /// Position of the word that follows.
+    pub(super) fn end(self) -> u32 {
+        self.start.saturating_add(self.width)
+    }
+}
+
+/// Spans per field index, in ascending order of field and start.
+pub(super) type TermFieldPositions = Vec<(u8, Vec<WordSpan>)>;
+
+/// Writes each span as `(distance from the previous start) * 2`, plus 1 if its width follows.
+fn write_positions(positions: &[WordSpan], out: &mut Vec<u8>) {
+    write_varint(positions.len() as u64, out);
+    let mut prev = 0u32;
+    for span in positions {
+        let is_wide = span.width != 1;
+        write_varint(u64::from(span.start - prev) * 2 + u64::from(is_wide), out);
+        if is_wide {
+            write_varint(u64::from(span.width), out);
+        }
+        prev = span.start;
+    }
+}
+
+fn read_positions(raw: &[u8], pos: &mut usize) -> Result<Vec<WordSpan>> {
+    let corrupt = || ElmdbError::new(ErrorCode::Corrupted, "text position out of range");
+    let count = read_varint(raw, pos)? as usize;
+    let mut positions = Vec::with_capacity(count.min(256));
+    let mut start = 0u32;
+    for _ in 0..count {
+        let head = read_varint(raw, pos)?;
+        start = u32::try_from(head / 2).ok().and_then(|delta| start.checked_add(delta)).ok_or_else(corrupt)?;
+        let width = if head % 2 == 1 { u32::try_from(read_varint(raw, pos)?).map_err(|_| corrupt())? } else { 1 };
+        positions.push(WordSpan { start, width });
+    }
+    Ok(positions)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct StoredDoc {
@@ -495,12 +527,7 @@ impl StoredDoc {
             write_varint(fpos.len() as u64, &mut raw);
             for (fi, positions) in fpos {
                 raw.push(*fi);
-                write_varint(positions.len() as u64, &mut raw);
-                let mut prev = 0u32;
-                for &p in positions {
-                    write_varint((p - prev) as u64, &mut raw);
-                    prev = p;
-                }
+                write_positions(positions, &mut raw);
             }
         }
         if raw.len() > MAX_DOC_BYTES {
@@ -587,14 +614,7 @@ impl StoredDoc {
                 }
                 let fi = raw[pos];
                 pos += 1;
-                let pcount = read_varint(raw, &mut pos)? as usize;
-                let mut positions = Vec::with_capacity(pcount.min(256));
-                let mut cur = 0u32;
-                for _ in 0..pcount {
-                    cur = cur.saturating_add(read_varint(raw, &mut pos)? as u32);
-                    positions.push(cur);
-                }
-                fpos.push((fi, positions));
+                fpos.push((fi, read_positions(raw, &mut pos)?));
             }
             if let Some((prev, _, _)) = terms.last()
                 && prev.as_str() >= term.as_str()

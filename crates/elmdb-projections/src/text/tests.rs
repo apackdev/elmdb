@@ -1,5 +1,10 @@
 use super::*;
 
+/// Spans of plain words.
+fn words_at(starts: &[u32]) -> Vec<WordSpan> {
+    starts.iter().map(|&start| WordSpan { start, width: 1 }).collect()
+}
+
 #[test]
 fn utf16_highlight_mapper_handles_ascii_bmp_and_surrogate_pairs_in_one_pass() {
     let text = "Hi 👋 café 🚀!";
@@ -91,16 +96,16 @@ fn malformed_stored_doc_and_posting_block_fail_closed_without_panic() {
     // 5. PosBlock binary-search lookup & corruption rejection!
     let pblk = PosBlock {
         entries: vec![
-            (3, vec![(0, vec![1, 5, 12]), (1, vec![0])]),
-            (47, vec![(0, vec![2, 9])]),
-            (127, vec![(2, vec![100, 101])]),
+            (3, vec![(0, words_at(&[1, 5, 12])), (1, words_at(&[0]))]),
+            (47, vec![(0, vec![WordSpan { start: 2, width: 1 }, WordSpan { start: 9, width: 3 }])]),
+            (127, vec![(2, words_at(&[100, 101]))]),
         ],
     };
     let praw = pblk.encode();
     assert_eq!(PosBlock::decode(&praw).unwrap(), pblk);
-    assert_eq!(PosBlock::find_doc_positions(&praw, 47).unwrap(), Some(vec![(0, vec![2, 9])]));
+    assert_eq!(PosBlock::find_doc_positions(&praw, 47).unwrap(), Some(pblk.entries[1].1.clone()));
     assert_eq!(PosBlock::find_doc_positions(&praw, 48).unwrap(), None);
-    assert_eq!(PosBlock::find_doc_positions(&praw, 127).unwrap(), Some(vec![(2, vec![100, 101])]));
+    assert_eq!(PosBlock::find_doc_positions(&praw, 127).unwrap(), Some(pblk.entries[2].1.clone()));
     // Empty, truncated, non-zero-start, or non-monotonic PosBlock must fail closed.
     assert_eq!(PosBlock::decode(&[]).unwrap_err().code, ErrorCode::Corrupted);
     assert_eq!(PosBlock::find_doc_positions(&praw[..3], 3).unwrap_err().code, ErrorCode::Corrupted);
@@ -347,7 +352,7 @@ fn update_stored_doc_diff_matches_remove_plus_insert_and_skips_unchanged_terms()
     let bad_unsorted = StoredDoc {
         weighted_doc_len: 2,
         field_lens: vec![2],
-        terms: vec![("zeta".into(), 1, vec![(0, vec![0])]), ("alpha".into(), 1, vec![(0, vec![1])])],
+        terms: vec![("zeta".into(), 1, vec![(0, words_at(&[0]))]), ("alpha".into(), 1, vec![(0, words_at(&[1]))])],
     };
     let raw_bad = bad_unsorted.encode().unwrap();
     assert_eq!(StoredDoc::decode(&raw_bad).unwrap_err().code, ErrorCode::Corrupted);
@@ -355,7 +360,7 @@ fn update_stored_doc_diff_matches_remove_plus_insert_and_skips_unchanged_terms()
     let bad_dup = StoredDoc {
         weighted_doc_len: 2,
         field_lens: vec![2],
-        terms: vec![("alpha".into(), 1, vec![(0, vec![0])]), ("alpha".into(), 1, vec![(0, vec![1])])],
+        terms: vec![("alpha".into(), 1, vec![(0, words_at(&[0]))]), ("alpha".into(), 1, vec![(0, words_at(&[1]))])],
     };
     let raw_dup = bad_dup.encode().unwrap();
     assert_eq!(StoredDoc::decode(&raw_dup).unwrap_err().code, ErrorCode::Corrupted);
@@ -743,7 +748,7 @@ fn bmw_uncounted_read_and_prefix_group_initial_target_pruning_account_exact_bloc
             terms: doc_terms
                 .iter()
                 .enumerate()
-                .map(|(p, t)| ((*t).to_string(), 1, vec![(0u8, vec![p as u32])]))
+                .map(|(p, t)| ((*t).to_string(), 1, vec![(0u8, words_at(&[p as u32]))]))
                 .collect(),
         };
         insert_stored_doc(&mut w, db, ek, &doc, &mut stats).unwrap();
@@ -852,7 +857,7 @@ fn bmw_uncounted_read_and_prefix_group_initial_target_pruning_account_exact_bloc
             terms: doc_terms
                 .iter()
                 .enumerate()
-                .map(|(p, t)| ((*t).to_string(), 1, vec![(0u8, vec![p as u32])]))
+                .map(|(p, t)| ((*t).to_string(), 1, vec![(0u8, words_at(&[p as u32]))]))
                 .collect(),
         };
         insert_stored_doc(&mut w2, db_adj, ek, &doc, &mut stats2).unwrap();

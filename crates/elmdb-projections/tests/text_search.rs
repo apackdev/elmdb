@@ -115,6 +115,9 @@ impl<'a> Search<'a> {
     fn all(query: &'a str) -> Self {
         Self { require_all: true, ..Self::any(query) }
     }
+    fn prefixes(self) -> Self {
+        Self { prefix: true, ..self }
+    }
 }
 
 fn set(ids: &[&str]) -> BTreeSet<String> {
@@ -279,7 +282,8 @@ fn terms(body: &str) -> (BTreeMap<String, u32>, usize) {
     (counts, words)
 }
 
-fn expected(notes: &Notes, query: &str, require_all: bool) -> BTreeMap<String, f64> {
+/// The score of every note that `search` finds, without its `top_k`.
+fn expected(notes: &Notes, search: &Search<'_>) -> BTreeMap<String, f64> {
     let docs: Vec<(&String, BTreeMap<String, u32>, f64)> = notes
         .bodies
         .iter()
@@ -289,13 +293,23 @@ fn expected(notes: &Notes, query: &str, require_all: bool) -> BTreeMap<String, f
         })
         .collect();
     let average = (docs.iter().map(|(_, _, len)| len).sum::<f64>() / docs.len() as f64).max(1.0);
+    let mut holders: BTreeMap<&str, f64> = BTreeMap::new();
+    for term in docs.iter().flat_map(|(_, counts, _)| counts.keys()) {
+        *holders.entry(term).or_default() += 1.0;
+    }
     let score = |term: &str, counts: &BTreeMap<String, u32>, len: f64| {
-        let tf = f64::from(*counts.get(term)? * BODY_WEIGHT);
-        let holders = docs.iter().filter(|(_, counts, _)| counts.contains_key(term)).count() as f64;
-        let idf = (1.0 + (docs.len() as f64 - holders + 0.5) / (holders + 0.5)).ln();
-        Some(idf * tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * len / average)))
+        let matching =
+            |(found, _): &(&String, &u32)| if search.prefix { found.starts_with(term) } else { *found == term };
+        let score_of = |(found, count): (&String, &u32)| {
+            let tf = f64::from(count * BODY_WEIGHT);
+            let holders = holders[found.as_str()];
+            let idf = (1.0 + (docs.len() as f64 - holders + 0.5) / (holders + 0.5)).ln();
+            idf * tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * len / average))
+        };
+        counts.iter().filter(matching).map(score_of).reduce(f64::max)
     };
-    let words: BTreeSet<&str> = query.split_whitespace().collect();
+    let require_all = search.require_all;
+    let words: BTreeSet<&str> = search.query.split_whitespace().collect();
     let mut out = BTreeMap::new();
     for (id, counts, len) in &docs {
         let scores: Vec<f64> = words
@@ -340,6 +354,21 @@ fn random_text(rng: &mut SimRng, words: usize) -> String {
     words.join(" ")
 }
 
+fn assert_brute_force_ranking(notes: &Notes, search: &Search<'_>, context: &str) {
+    let expected = expected(notes, search);
+    let mut best: Vec<f64> = expected.values().copied().collect();
+    best.sort_by(|a, b| b.total_cmp(a));
+    for top_k in [1, 3, 10, 1_000] {
+        let hits = notes.search(&Search { top_k, ..*search });
+        let context = format!("{context}, require_all {}, prefix {}, top_k {top_k}", search.require_all, search.prefix);
+        assert_eq!(hits.len(), top_k.min(best.len()), "{context}");
+        for ((id, score), best) in hits.iter().zip(&best) {
+            assert!((score - best).abs() < 1e-9, "{context}: got {score}, expected {best}");
+            assert!((score - expected[id]).abs() < 1e-9, "{context}: {id}");
+        }
+    }
+}
+
 #[test]
 fn ranking_equals_brute_force_through_updates_and_deletes() {
     let mut rng = SimRng::seeded(17);
@@ -377,20 +406,104 @@ fn ranking_equals_brute_force_through_updates_and_deletes() {
             "missing the",
             "readOnlyMode missing",
         ] {
-            for require_all in [false, true] {
-                let expected = expected(&notes, query, require_all);
-                let mut best: Vec<f64> = expected.values().copied().collect();
-                best.sort_by(|a, b| b.total_cmp(a));
-                for top_k in [1, 3, 10, 400] {
-                    let hits = notes.search(&Search { require_all, top_k, ..Search::any(query) });
-                    let context = format!("round {round}, {query:?}, require_all {require_all}, top_k {top_k}");
-                    assert_eq!(hits.len(), top_k.min(best.len()), "{context}");
-                    for ((id, score), best) in hits.iter().zip(&best) {
-                        assert!((score - best).abs() < 1e-9, "{context}: got {score}, expected {best}");
-                        assert!((score - expected[id]).abs() < 1e-9, "{context}: {id}");
-                    }
-                }
+            for search in [Search::any(query), Search::all(query), Search::any(query).prefixes()] {
+                assert_brute_force_ranking(&notes, &search, &format!("round {round}, {query:?}"));
             }
         }
     }
+}
+
+/// The `i`th of many different words that start with `start`.
+fn numbered_word(start: &str, mut i: usize) -> String {
+    let mut word = start.to_owned();
+    for _ in 0..3 {
+        word.push(char::from(b'a' + (i % 26) as u8));
+        i /= 26;
+    }
+    word
+}
+
+#[test]
+fn a_prefix_finds_every_word_that_starts_with_it() {
+    for words in [1, 63, 64, 65, 66, 501] {
+        let mut notes = Notes::new();
+        for i in 0..words {
+            // The first words are in many notes, so a choice of the most common ones would drop the others.
+            for copy in 0..if i < 3 { 40 } else { 1 } {
+                notes.set(&format!("note{i}-{copy}"), &format!("about {}", numbered_word("con", i)));
+            }
+        }
+        let last = numbered_word("con", words - 1);
+        notes.set("zebra", &format!("zebra {last}"));
+        let every: BTreeSet<String> = notes.bodies.keys().cloned().collect();
+        let search = |search: Search<'_>| notes.ids(&Search { top_k: 10_000, ..search });
+        assert_eq!(search(Search::any("con").prefixes()), every, "{words} words");
+        assert_eq!(search(Search::all("con").prefixes()), every, "{words} words");
+        assert_eq!(search(Search::all("zebra con").prefixes()), set(&["zebra"]), "{words} words");
+        assert_eq!(search(Search::all("con zeb").prefixes()), set(&["zebra"]), "{words} words");
+        assert_eq!(search(Search::any("con")), set(&[]), "without prefix a word stands for itself");
+    }
+}
+
+#[test]
+fn prefix_ranking_equals_brute_force_on_both_sides_of_the_cursor_limit() {
+    let mut rng = SimRng::seeded(23);
+    let mut notes = Notes::new();
+    let text = |rng: &mut SimRng| -> String {
+        // About 40 words start with "few" and 700 with "ma".
+        let words = (0..1 + rng.gen_range(12)).map(|_| match rng.gen_range(4) {
+            0 => numbered_word("few", rng.gen_range(40)),
+            1 => "common".to_owned(),
+            2 => format!("ma{}", numbered_word("N", rng.gen_range(300)).to_lowercase()),
+            _ => numbered_word("ma", rng.gen_range(400)),
+        });
+        words.collect::<Vec<_>>().join(" ")
+    };
+    for i in 0..600 {
+        // Entities of other notes in between leave gaps in the key range.
+        notes.set(&format!("n{i}"), &text(&mut rng));
+    }
+    for i in (0..600).filter(|i| i % 7 == 0 || (130..260).contains(i)) {
+        notes.destroy(&format!("n{i}"));
+    }
+    for i in 0..100 {
+        notes.set(&format!("n{}", i * 5), &text(&mut rng));
+    }
+    notes.assert_clean();
+    for query in [
+        "ma",
+        "few",
+        "m",
+        "man",
+        "maa",
+        "common ma",
+        "few ma",
+        "ma few common",
+        "fewa man",
+        "missing ma",
+        "maN",
+        "commonMa",
+    ] {
+        for search in [Search::any(query).prefixes(), Search::all(query).prefixes()] {
+            assert_brute_force_ranking(&notes, &search, &format!("{query:?}"));
+        }
+    }
+}
+
+#[test]
+fn a_prefix_too_broad_for_the_memory_budget_fails_instead_of_dropping_words() {
+    let mut notes = Notes::new();
+    for i in 0..500 {
+        notes.set(&format!("n{i}"), &numbered_word("con", i));
+    }
+    let search = |max_bytes: usize| {
+        notes.engine.with_read_pinned(|txn, schema| {
+            let db = txn.open_subdb_existing(&schema.indexes[0].tree_name(), DbFlags::DEFAULT)?.unwrap();
+            let mut used = 0;
+            let mut budget = elmdb_projections::ScanBudget::new(&mut used, max_bytes, None);
+            text::search_bmw_full_budgeted(txn, db, "con", 1_000, false, true, None, None, &mut budget)
+        })
+    };
+    assert_eq!(search(10_000).unwrap_err().code, elmdb_wire::ErrorCode::ResourceLimit);
+    assert_eq!(search(100_000).unwrap().0.len(), 500);
 }

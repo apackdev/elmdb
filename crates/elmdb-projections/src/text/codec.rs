@@ -12,6 +12,11 @@ pub struct TextStats {
 }
 
 impl TextStats {
+    /// Average weighted document length, at least 1.
+    pub(super) fn average_len(&self) -> f64 {
+        (self.total_weighted_len as f64 / self.doc_count.max(1) as f64).max(1.0)
+    }
+
     pub(super) fn empty(field_count: usize) -> Self {
         Self { doc_count: 0, total_weighted_len: 0, field_len_totals: vec![0; field_count] }
     }

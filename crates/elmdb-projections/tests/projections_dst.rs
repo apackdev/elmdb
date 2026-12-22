@@ -350,7 +350,7 @@ fn bmw_full_text_matches_exhaustive_reference_and_prunes_blocks() {
         }
 
         // Verify prefix expansion reads dict in O(matched) and phrase match respects ELEMENT_GAP!
-        let pref = text::prefix_terms(&txn, db, "com", 10).unwrap();
+        let pref = text::expanded_prefix_terms(&txn, db, "com").unwrap();
         assert_eq!(pref[0].0, "common");
         assert_eq!(pref[0].1.doc_freq, 650);
 
@@ -1607,7 +1607,7 @@ fn stack3_unique_unordered_bm25_determinism_greek_prefix_degraded_and_ping_pong(
     }
 
     // 4. [Blocker 6] BM25F bitwise determinism across `top_k` & vs `search_exhaustive_reference`,
-    //    unified Greek final sigma (`ΟΔΥΣΣΕΥΣ` == `οδυσσευς` == `οδυσσευσ`), and top-64 prefix highlight cap!
+    //    unified Greek final sigma (`ΟΔΥΣΣΕΥΣ` == `οδυσσευς` == `οδυσσευσ`), and highlights of every word a prefix finds!
     let mut bulk = Vec::new();
     for i in 0..80usize {
         let mut words = Vec::new();
@@ -1670,23 +1670,20 @@ fn stack3_unique_unordered_bm25_determinism_greek_prefix_degraded_and_ping_pong(
         let (gr_hits, _) = text::search_bmw_full(&txn, db, "οδυσσευσ", 10, false, false, None, None).unwrap();
         assert_eq!(gr_hits.len(), 2, "both ΟΔΥΣΣΕΥΣ and οδυσσευς must match query οδυσσευσ");
 
-        // Prefix highlights restricted strictly to top-64 expanded terms!
-        let expanded_entries = text::expanded_prefix_terms(&txn, db, "pre").unwrap();
-        assert_eq!(expanded_entries.len(), 64, "prefix expansion must cap at 64 terms");
-        let expanded_set: FxHashSet<String> = expanded_entries.into_iter().map(|(t, _)| t).collect();
-        let excluded_idx = (0..70usize).find(|i| !expanded_set.contains(&format!("pre{i:02}"))).unwrap();
-        let included_idx = (0..70usize).find(|i| expanded_set.contains(&format!("pre{i:02}"))).unwrap();
+        // All 70 words that start with the prefix are found and highlighted.
+        let expanded: FxHashSet<String> =
+            text::expanded_prefix_terms(&txn, db, "pre").unwrap().into_iter().map(|(term, _)| term).collect();
+        assert_eq!(expanded.len(), 70);
+        let (found, _) = text::search_bmw_full(&txn, db, "pre", 100, false, true, None, None).unwrap();
+        assert_eq!(found.len(), 70);
         let text_fid = schema.type_by_name("Rec").unwrap().field_by_name("text").unwrap().id;
-        let k_ex =
-            elmdb_engine::lookup_ext_id_in_txn(&txn, &engine.dbs(), &format!("bm{excluded_idx}")).unwrap().unwrap();
-        let k_in =
-            elmdb_engine::lookup_ext_id_in_txn(&txn, &engine.dbs(), &format!("bm{included_idx}")).unwrap().unwrap();
-        let row_ex = elmdb_engine::read_packed_row(&txn, &engine.dbs(), k_ex).unwrap().unwrap();
-        let row_in = elmdb_engine::read_packed_row(&txn, &engine.dbs(), k_in).unwrap().unwrap();
-        let hl_ex = text::compute_highlights(&row_ex, &[(text_fid, "text")], "pre", None, true, Some(&expanded_set));
-        assert!(hl_ex.is_empty(), "term 'pre{excluded_idx:02}' outside top-64 expansion must NOT be highlighted");
-        let hl_in = text::compute_highlights(&row_in, &[(text_fid, "text")], "pre", None, true, Some(&expanded_set));
-        assert!(!hl_in.is_empty(), "term 'pre{included_idx:02}' inside top-64 expansion MUST be highlighted");
+        for hit in found {
+            let row = elmdb_engine::read_packed_row(&txn, &engine.dbs(), hit.key).unwrap().unwrap();
+            for narrowed in [Some(&expanded), None] {
+                let marked = text::compute_highlights(&row, &[(text_fid, "text")], "pre", None, true, narrowed);
+                assert!(!marked.is_empty(), "{row:?}");
+            }
+        }
         let _ = FieldId(0);
     }
 

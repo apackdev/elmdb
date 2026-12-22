@@ -8,6 +8,26 @@ import type { QueryTerminal } from 'elmdb/protocol/QueryTerminal.js';
 import type { EarsDatabase, EdgeDirection, FusionMethod, SortDirection } from './database.ts';
 import { EarsError, toEarsError } from './errors.ts';
 import type { EarsOperationObserver } from './observer.ts';
+import {
+  checkOptions,
+  DEGREES_KEYS,
+  FUSE_KEYS,
+  HAS_LINK_KEYS,
+  HITS_KEYS,
+  HOPS_KEYS,
+  KEYSET_CURSOR_KEYS,
+  LEIDEN_KEYS,
+  ORDER_BY_KEYS,
+  PPR_KEYS,
+  RECENCY_KEYS,
+  SEARCH_KEYS,
+  SHORTEST_PATH_KEYS,
+  SIMILARITY_KEYS,
+  SOURCE_KEYS,
+  WATCH_HITS_KEYS,
+  WATCH_KEYS,
+  WATCH_ROWS_KEYS,
+} from './options.ts';
 import type { WatchHandle, WatchOptions, WatchPump, UnindexedWalkWarning } from './watch.ts';
 
 const TYPED_ARRAY_PROTO = Object.getPrototypeOf(Uint8Array.prototype) as object;
@@ -1079,6 +1099,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   hasLink(opts?: HasLinkOptions): QueryBuilder<TResult> {
+    checkOptions(opts, HAS_LINK_KEYS, 'hasLink() options');
     return this.#withStep({
       kind: 'filter',
       expr: {
@@ -1091,6 +1112,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   search(index: string, query: string, opts?: SearchOptions): QueryBuilder<TResult> {
+    checkOptions(opts, SEARCH_KEYS, 'search() options');
     return this.#withScore({
       kind: 'bm25f',
       index,
@@ -1119,6 +1141,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   recency(field: string, opts: RecencyOptions): QueryBuilder<TResult> {
+    checkOptions(opts, RECENCY_KEYS, 'recency() options');
     return this.#withScore({
       kind: 'recencyDecay',
       field,
@@ -1128,6 +1151,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   fuse(inputs: ReadonlyArray<readonly [QueryScore, number]>, opts?: FuseOptions): QueryBuilder<TResult> {
+    checkOptions(opts, FUSE_KEYS, 'fuse() options');
     const bounded = copyBoundedArray(inputs, 'fuse() inputs');
     return this.score({
       kind: 'fuse',
@@ -1146,6 +1170,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   hops(opts: HopsOptions): QueryBuilder<EntityRow> {
+    checkOptions(opts, HOPS_KEYS, 'hops() options');
     return this.#withUntypedStep({
       kind: 'hops',
       dir: opts.dir ?? 'out',
@@ -1156,6 +1181,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   shortestPath(targetId: string, opts: ShortestPathOptions): QueryBuilder<EntityRow> {
+    checkOptions(opts, SHORTEST_PATH_KEYS, 'shortestPath() options');
     return this.#withUntypedStep({
       kind: 'shortestPath',
       dir: opts.dir ?? 'out',
@@ -1170,6 +1196,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   ppr(seeds: ReadonlyArray<readonly [string, number]>, opts?: PprOptions): QueryBuilder<EntityRow> {
+    checkOptions(opts, PPR_KEYS, 'ppr() options');
     const bounded = copyBoundedArray(seeds, 'ppr() seeds');
     return this.#withUntypedStep({
       kind: 'graphPpr',
@@ -1204,6 +1231,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   leiden(opts?: LeidenOptions): QueryBuilder<EntityRow> {
+    checkOptions(opts, LEIDEN_KEYS, 'leiden() options');
     return this.#withUntypedStep({
       kind: 'graphLeiden',
       resolution: opts?.resolution ?? 1.0,
@@ -1215,6 +1243,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   jaccard(seedId: string, topK: number, opts?: SimilarityOptions): QueryBuilder<EntityRow> {
+    checkOptions(opts, SIMILARITY_KEYS, 'jaccard() options');
     return this.#withUntypedStep({
       kind: 'graphJaccard',
       dir: opts?.dir ?? 'both',
@@ -1225,6 +1254,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   adamicAdar(seedId: string, topK: number, opts?: SimilarityOptions): QueryBuilder<EntityRow> {
+    checkOptions(opts, SIMILARITY_KEYS, 'adamicAdar() options');
     return this.#withUntypedStep({
       kind: 'graphAdamicAdar',
       dir: opts?.dir ?? 'both',
@@ -1235,6 +1265,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   orderBy(field: string, dir: SortDirection = 'asc', opts?: OrderByOptions): QueryBuilder<TResult> {
+    checkOptions(opts, ORDER_BY_KEYS, 'orderBy() options');
     return this.#withOrderStep({
       kind: 'orderSlice',
       by: 'field',
@@ -1253,6 +1284,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   after(cursor: KeysetCursor): QueryBuilder<TResult> {
+    checkOptions(cursor, KEYSET_CURSOR_KEYS, 'after() cursor');
     if (typeof cursor.id !== 'string' || cursor.id.length === 0) {
       throw new EarsError('INVALID_ARGUMENT', 'Keyset cursor requires a non-empty string id');
     }
@@ -1460,9 +1492,9 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     }
     // Explicit terminals belong to the caller. Snapshot before observer.start
     // can change the fields that native validation and local projection share.
-    const { fields, previewFields } = effectiveTerminal;
+    const { fields, previewFields, ...rest } = effectiveTerminal;
     const { terminal: full, project } = this.#prepareRows({
-      kind: 'rows',
+      ...rest,
       ...(fields !== undefined && { fields: copyBoundedArray(fields, 'explain() fields') }),
       ...(previewFields !== undefined && { previewFields: { ...previewFields } }),
     });
@@ -1586,6 +1618,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   hits(opts?: HitsOptions): Hit[] {
+    checkOptions(opts, HITS_KEYS, 'hits() options');
     this.#forbidLocalFilter('hits');
     const ans = this.#run(this.#hitsTerminal(opts));
     if (ans.kind !== 'hits') {
@@ -1595,6 +1628,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   async hitsAsync(opts?: HitsOptions): Promise<Hit[]> {
+    checkOptions(opts, HITS_KEYS, 'hitsAsync() options');
     this.#forbidLocalFilter('hitsAsync');
     const ans = await this.#runAsync(this.#hitsTerminal(opts));
     if (ans.kind !== 'hits') {
@@ -1712,6 +1746,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   degrees(opts?: DegreesOptions): Array<[string, number]> {
+    checkOptions(opts, DEGREES_KEYS, 'degrees() options');
     this.#forbidLocalFilter('degrees');
     const ans = this.#run({
       kind: 'degrees',
@@ -1725,6 +1760,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   async degreesAsync(opts?: DegreesOptions): Promise<Array<[string, number]>> {
+    checkOptions(opts, DEGREES_KEYS, 'degreesAsync() options');
     this.#forbidLocalFilter('degreesAsync');
     const ans = await this.#runAsync({
       kind: 'degrees',
@@ -1804,6 +1840,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     opts?: WatchRowsOptions<EntityFieldKey<TResult>>,
   ): WatchHandle;
   watch(callback: (rows: never[]) => void, opts?: WatchRowsOptions): WatchHandle {
+    checkOptions(opts, WATCH_ROWS_KEYS, 'watch() options');
     const deliver = callback as unknown as (rows: TResult[]) => void;
     const { terminal: term, project } = this.#prepareRows(this.#rowsTerminal(opts?.fields, 'watch()'));
     const spec = this.toSpec(term);
@@ -1873,6 +1910,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   watchIds(callback: (ids: string[]) => void, opts?: WatchOptions): WatchHandle {
+    checkOptions(opts, WATCH_KEYS, 'watchIds() options');
     this.#forbidLocalFilter('watchIds');
     return this.#pump.register(
       this.toSpec({ kind: 'ids' }),
@@ -1887,6 +1925,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   watchHits(callback: (hits: Hit[]) => void, opts?: WatchHitsOptions): WatchHandle {
+    checkOptions(opts, WATCH_HITS_KEYS, 'watchHits() options');
     this.#forbidLocalFilter('watchHits');
     return this.#pump.register(
       this.toSpec(this.#hitsTerminal(opts)),
@@ -1901,6 +1940,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   watchCount(callback: (count: number) => void, opts?: WatchOptions): WatchHandle {
+    checkOptions(opts, WATCH_KEYS, 'watchCount() options');
     this.#forbidLocalFilter('watchCount');
     return this.#pump.register(
       this.toSpec({ kind: 'count' }),
@@ -1925,6 +1965,7 @@ export function createQueryRoot(
 ): QueryRoot {
   return {
     of(typeName, opts) {
+      checkOptions(opts, SOURCE_KEYS, 'of() options');
       return new QueryBuilderImpl(
         db,
         pump,
@@ -1943,6 +1984,7 @@ export function createQueryRoot(
       );
     },
     ofTypes(typeNames, opts) {
+      checkOptions(opts, SOURCE_KEYS, 'ofTypes() options');
       return new QueryBuilderImpl(
         db,
         pump,
@@ -1961,6 +2003,7 @@ export function createQueryRoot(
       );
     },
     allEntities(opts) {
+      checkOptions(opts, SOURCE_KEYS, 'allEntities() options');
       return new QueryBuilderImpl(
         db,
         pump,

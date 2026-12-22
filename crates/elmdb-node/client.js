@@ -555,6 +555,12 @@ class WireBatchBuilder {
       w.target(source, this);
       w.ident(relKind, 'Relation kind');
       w.target(target, this);
+      const given = /** @type {Record<string, unknown>} */ (opts ?? {});
+      for (const key of Object.keys(given)) {
+        if (key !== 'weight' && key !== 'info' && given[key] !== undefined) {
+          throw new TypeError(`unknown key '${key}' in link options (known keys: weight, info)`);
+        }
+      }
       const weight = opts?.weight;
       if (weight !== undefined && weight !== null) {
         if (typeof weight !== 'number' || !Number.isFinite(weight)) {

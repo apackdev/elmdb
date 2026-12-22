@@ -24,6 +24,15 @@ import {
 import type { CommitDelta, EarsDatabase, EdgeDirection, TransactReceipt } from './database.ts';
 import { EarsError, isEarsError, isFatalHandleError, toEarsError } from './errors.ts';
 import type { EarsOperationObserver } from './observer.ts';
+import {
+  AUTO_MAINTAIN_KEYS,
+  CAUGHT_UP_KEYS,
+  checkOptions,
+  ENGINE_KEYS,
+  GET_EDGES_KEYS,
+  TRANSACT_KEYS,
+  WARN_KEYS,
+} from './options.ts';
 import { createQueryRoot, type EntityRow, type QueryRoot } from './query.ts';
 import { TimerSlot } from './timer.ts';
 import {
@@ -330,6 +339,7 @@ function stateFor(database: object & { [databaseState]?: DatabaseState }): Datab
 // exactly once, while those accesses still belong to the caller's scope.
 function normalizeTransactOptions(opts?: TransactOptions | null): TransactOptions | undefined {
   if (opts == null) return undefined;
+  checkOptions(opts, TRANSACT_KEYS, 'transact() options');
   const { runBeforeCommit, readOnly, holds } = opts;
   const normalized: TransactOptions = {};
   if (runBeforeCommit !== undefined) normalized.runBeforeCommit = runBeforeCommit;
@@ -456,6 +466,9 @@ export function prepareNativeDatabase(db: EarsDatabase): EarsDatabase {
 
 /** Creates an instance-scoped EARS v3 engine over an open `EarsDatabase`. */
 export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
+  checkOptions(options, ENGINE_KEYS, 'createEarsEngine() options');
+  checkOptions(options.autoMaintain, AUTO_MAINTAIN_KEYS, 'autoMaintain', 'autoMaintain');
+  checkOptions(options.warn, WARN_KEYS, 'warn', 'warn');
   const db = options.database;
   const clock = options.clock ?? createSystemClock();
   const observer = options.observer;
@@ -1288,6 +1301,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       return value;
     },
     getEdges(id: string, opts?: GetEdgesOptions): RelationRow[] {
+      checkOptions(opts, GET_EDGES_KEYS, 'getEdges() options');
       const finish = observer?.start({ kind: 'read', ops: 1, watch: false, inUnit: isInWriteTxn() });
       let edges: RelationRow[];
       try {
@@ -1621,6 +1635,8 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         pump.notifyClosureSettled();
       };
       const caughtUp = (opts?: { readonly soon?: boolean }): Promise<void> => {
+        try { checkOptions(opts, CAUGHT_UP_KEYS, 'caughtUp() options'); }
+        catch (error) { return Promise.reject(error); }
         if (entry.stopped || closureWatchesClosed) {
           return Promise.resolve();
         }

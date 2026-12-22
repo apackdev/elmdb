@@ -1,5 +1,6 @@
 import { BatchSlot, WireBatchBuilder, type EntityTarget, type LinkOptions } from 'elmdb/client';
 import { EarsError, toEarsError } from './errors.ts';
+import { checkOptions, LINK_KEYS } from './options.ts';
 
 export { BatchSlot };
 export type { EntityTarget, LinkOptions };
@@ -100,6 +101,7 @@ class WireBatchWriterImpl implements BatchWriter {
   }
 
   link(source: EntityTarget, relKind: string, target: EntityTarget, opts?: LinkOptions): this {
+    checkOptions(opts, LINK_KEYS, 'link() options');
     wrapBuilderOp(() => {
       if (opts === undefined) this.#inner.link(source, relKind, target);
       else this.#inner.link(source, relKind, target, opts);

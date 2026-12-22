@@ -8,6 +8,7 @@ import type { BuildPolicy, EarsDatabase } from '../database.ts';
 import { createEarsEngine, prepareNativeDatabase, type AutoMaintainOptions, type EarsEngine } from '../engine.ts';
 import { toEarsError, type EarsError } from '../errors.ts';
 import type { EarsOperationObserver } from '../observer.ts';
+import { checkOptions, type KeysOf } from '../options.ts';
 import type { AfterClock, CrossProcessWakeSource, EarsClock, EarsWarnOptions } from '../watch.ts';
 
 /** Canonical elmdb v3 on-disk format identifier. */
@@ -113,6 +114,25 @@ export interface OpenEngineOptions extends DatabaseOptions {
   readonly warn?: EarsWarnOptions;
 }
 
+const DATABASE_KEYS: KeysOf<DatabaseOptions> = Object.freeze({
+  path: true,
+  schema: true,
+  readOnly: true,
+  buildPolicy: true,
+  watchTurnSliceMs: true,
+  unsafeTestFeedCapSegments: true,
+  unsafeTestNoSync: true,
+});
+const OPEN_ENGINE_KEYS: KeysOf<OpenEngineOptions> = Object.freeze({
+  ...DATABASE_KEYS,
+  clock: true,
+  onWatchError: true,
+  observer: true,
+  autoMaintain: true,
+  crossProcessWake: true,
+  warn: true,
+});
+
 function toNativeOpenOptions(options: DatabaseOptions): OpenOptions {
   const out: OpenOptions = {};
   if (options.readOnly !== undefined) out.readOnly = options.readOnly;
@@ -132,6 +152,11 @@ function toNativeOpenOptions(options: DatabaseOptions): OpenOptions {
  * Opens an elmdb v3 database at `options.path` and returns it as an `EarsDatabase` with zero casts.
  */
 export function openDatabase(options: DatabaseOptions): EarsDatabase {
+  checkOptions(options, DATABASE_KEYS, 'openDatabase() options');
+  return openNative(options);
+}
+
+function openNative(options: DatabaseOptions): EarsDatabase {
   try {
     return prepareNativeDatabase(Database.open(options.path, toNativeOpenOptions(options)));
   } catch (error) {
@@ -143,6 +168,11 @@ export function openDatabase(options: DatabaseOptions): EarsDatabase {
  * Opens an elmdb v3 database asynchronously on Node's worker pool.
  */
 export async function openDatabaseAsync(options: DatabaseOptions): Promise<EarsDatabase> {
+  checkOptions(options, DATABASE_KEYS, 'openDatabaseAsync() options');
+  return openNativeAsync(options);
+}
+
+async function openNativeAsync(options: DatabaseOptions): Promise<EarsDatabase> {
   try {
     return prepareNativeDatabase(await Database.openAsync(options.path, toNativeOpenOptions(options)));
   } catch (error) {
@@ -152,7 +182,8 @@ export async function openDatabaseAsync(options: DatabaseOptions): Promise<EarsD
 
 /** Opens an elmdb v3 database and wraps it in an `EarsEngine` in a single call. */
 export function openEngine(options: OpenEngineOptions): EarsEngine {
-  const database = openDatabase(options);
+  checkOptions(options, OPEN_ENGINE_KEYS, 'openEngine() options');
+  const database = openNative(options);
   try {
     const crossProcessWake =
       options.crossProcessWake === false
@@ -180,7 +211,8 @@ export function openEngine(options: OpenEngineOptions): EarsEngine {
 
 /** Opens an elmdb v3 database asynchronously and wraps it in an `EarsEngine`. */
 export async function openEngineAsync(options: OpenEngineOptions): Promise<EarsEngine> {
-  const database = await openDatabaseAsync(options);
+  checkOptions(options, OPEN_ENGINE_KEYS, 'openEngineAsync() options');
+  const database = await openNativeAsync(options);
   try {
     const crossProcessWake =
       options.crossProcessWake === false

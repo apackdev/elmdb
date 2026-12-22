@@ -147,3 +147,11 @@ test('the published JSON Schema forbids the keys the engine refuses', () => {
   assert.ok(field.unevaluatedProperties === false, JSON.stringify(field).slice(0, 300));
   assert.ok(field.oneOf.every((/** @type {any} */ kind) => kind.additionalProperties !== false));
 });
+
+test('a misspelled link option is refused when the link is added to a batch', () => {
+  assert.throws(
+    () => buildWireBatch((b) => { b.link('a', 'cites', 'b', { wieght: 2 }); }),
+    { name: 'TypeError', message: "unknown key 'wieght' in link options (known keys: weight, info)" },
+  );
+  buildWireBatch((b) => { b.link('a', 'cites', 'b', { weight: 2, wieght: undefined }); });
+});

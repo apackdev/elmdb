@@ -43,6 +43,12 @@ Decisions for every consumer-facing API where `elmdb` v2 (`feat/elmdb-v2` @ `999
   - **Identical re-declaration:** Idempotent no-op.
   - **Compatible evolution of an existing type or relation:** Additive changes (adding optional fields, adding new indexes, adding relation endpoints, widening compatible constraints) evolve the existing definition in place using the same rules as `setSchema`, building newly added indexes according to `buildPolicy`.
   - **Incompatible re-declaration of an existing type or relation:** Changing an existing field's type, tightening an optional field to required without migration, changing a relation's cardinality/keys incompatibly, or conflicting index definitions with the same name is **refused atomically** with `EarsError('INVALID_SCHEMA')`, leaving the stored schema unchanged.
+- **What a schema change keeps:**
+  - Values of a field, type or relation that is no longer declared stay stored. They show again when it is declared with the same type. A type or field can return even when references to it dangle; `check()` then reports each one.
+  - Embeddings stay stored when their vector index is dropped or changes its dimensions. They come back when an index with the same type, name and dimensions is declared. `admin.retainedVectors()` lists them and `admin.purgeRetainedVectors(type, index)` deletes them for good.
+  - `purgeArchived(type)` makes two commits. The first destroys the entities. The second releases the definition of the type, so that a later schema may use its name and fields differently.
+  - Applying the current schema again writes nothing.
+- **Unknown keys are refused.** A schema, a query specification and every options object fail for a key that they do not know, a schema with `INVALID_SCHEMA` and the others with `INVALID_ARGUMENT`. The error names the key, where it is and the closest known one. They were ignored before, so a misspelled `unique` or `readOnly` had no effect.
 - **Reason:**
   - v2's schema language is strictly more expressive (typed fields, referential integrity, multi-field/unique/collated indexes, O(1) renames), and `apack`'s manifest-to-schema translation is already centralized in one file (`apack-host/src/database/schema.ts`'s `engineSchemaOf`).
   - `apack-host/src/database/open.ts` (`openDatabaseStore`) calls `declare` incrementally as packs register (`onRegistrationChanged`), so additive merging without archiving other packs' types is required.
@@ -149,6 +155,8 @@ Decisions for every consumer-facing API where `elmdb` v2 (`feat/elmdb-v2` @ `999
 - **v1:** Chainable `engine.write(id).set(k, v).setMany(obj).append(...).merge(...).delete(k).link(...).unlink(...).trash().restore().destroy()`.
 - **v2:** Direct `engine.create` / `patch` / `unset` / `trash` / `restore` / `destroy` / `link` / `unlink` plus atomic `engine.batch((b) => ...)` compiling to a single zero-copy `EWB2` binary frame with intra-batch `BatchSlot` references.
 - **Decision:** **Keep v2's write surface (plus `upsert` from §3). Do not restore the chainable `write(id)` builder.**
+- **Removing links:** `unlink(source, relKind, target)` needs all three arguments. `unlinkAll(source, relKind)` removes every link of a kind. With a missing target, `unlink` used to remove them all.
+- **Writes that change nothing:** A patch to equal values, or an `unset` of a field without a value, makes no commit, runs no hook and adds no feed entry.
 - **Reason:** v1's chainable `write(id)` hid per-call FFI crossings and atomicity boundaries; v2's `batch(b => ...)` makes single-crossing atomic batches explicit and supports create-and-link via `BatchSlot`. Although `.write(` has `98` hits across `29` files, all pack calls funnel through `@apackdev/sdk/ears` / `#generated/ears` and translate mechanically.
 
 ### 8. Query Surface (`query(type)` + `pickOne` vs `query.of(type)` + `first(fields)`)
@@ -157,6 +165,9 @@ Decisions for every consumer-facing API where `elmdb` v2 (`feat/elmdb-v2` @ `999
 - **v2:** `engine.query.of('Note', { includeTrashed? })`, `.ofTypes(...)`, `.ids(...)`, `.allEntities(...)`, `.first(fields)` / `.all(fields)` returning `ProjectedEntityRow<TResult, TKey>`.
 - **Decision:** **Keep v2's `QueryRoot` and `QueryBuilder`.**
   - `orderById()` sorts external IDs lexicographically through the `externalId` wire order. The existing `entityKey` and `id` wire orders retain physical key order. Unfiltered queries can seek in the global `ext_id` tree and check type and trash visibility before applying the offset and limit. `EXPLAIN` reports `order_pushdown: ext_id` for this plan. A sparse type can be cheaper to scan and sort locally. Literal ID lists keep their multiplicity through the local sort.
+  - A filter value that the field can never hold, such as text for a number, fails with `INVALID_ARGUMENT` rather than finding nothing. So does an operator that holds `undefined`.
+  - `ranked()` and other uses of a rank index fail with `INDEX_NOT_READY` until its scores have been computed once. `flush()`, `rebuild()`, `driveBackgroundWork()` and `autoMaintain` compute them. A new index used to rank everything at zero.
+  - A text search with `prefix` finds every word that starts with a word of the query. One that is too broad for the heap budget fails with `RESOURCE_LIMIT`, and never leaves words out.
   - Implicit slices of literal IDs, hops and shortest paths preserve the input sequence. The wire order `input` uses an opaque positional continuation. Use `afterCursor()` with that continuation, or specify an explicit sort for manual keysets. Pin the read across pages when the underlying list can change.
   - Local predicates see the full values. Field selection and UTF-8 previews apply to accepted rows, including watch deliveries.
   - Mixed queries bind a field by name when an archived type stores it at a different slot. Live declarations determine literal coercion even if an archived kind differs. Conflicting live declarations and conflicting explicitly selected types still require a narrower scope.
@@ -178,7 +189,7 @@ Decisions for every consumer-facing API where `elmdb` v2 (`feat/elmdb-v2` @ `999
 - **v1:** `findRelations({ kind?, source?, target? })`, `getRelation(id)`, `updateRelation(id, patch)`, `removeRelation(id)`.
 - **v2:** `getEdges(id, { relKind?, dir? })`.
 - **Decision:** **Keep v2's `getEdges(id, opts)`, extended with optional `targetId?: string` in `GetEdgesOptions`.**
-- **Reason:** Only `6` files call `findRelations`. Adding optional `targetId?: string` lets callers like `apack-state/checks/store-elmdb.mts` check a specific `(source, kind, target)` edge directly in one lookup without scanning all outgoing edges or inviting unfiltered full-graph scans.
+- **Reason:** Only `6` files call `findRelations`. Adding optional `targetId?: string` lets callers like `apack-state/checks/store-elmdb.mts` check a specific `(source, kind, target)` edge without reading all outgoing edges. The lookup walks both ends at once and takes about as many steps as the shorter list has entries. It also does not invite unfiltered full-graph scans.
 
 ### 10. Catalog and Entity Counts (`catalog()` / `countEntities()` vs `stats().typeCounts`)
 

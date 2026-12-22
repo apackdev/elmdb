@@ -9,6 +9,14 @@ pub(super) struct TypeMergeLeg {
     pub(super) done: bool,
 }
 
+/// Direction and starting point of a stream that yields rows in entity-key order. The default is
+/// every row, ascending.
+#[derive(Clone, Copy, Default)]
+pub(super) struct KeyOrder {
+    pub(super) reverse: bool,
+    pub(super) after: Option<EntityKey>,
+}
+
 pub(super) enum StreamOp {
     Vec(VecStreamOp),
     TypeScan {
@@ -222,6 +230,18 @@ impl StreamOp {
             Some(remaining) => Self::Limit { input: Box::new(self), remaining },
             None => self,
         }
+    }
+
+    /// Drop the first `skip` rows, one batch at a time.
+    pub(super) fn skip<R: KvRead>(mut self, ctx: &mut ExecCtx<'_, R>, mut skip: u64) -> Result<Self> {
+        let mut batch = KeyBatch::default();
+        while skip != 0 {
+            if !self.next_batch(ctx, skip.min(BATCH_SIZE as u64) as u16, &mut batch)? {
+                return Ok(Self::empty());
+            }
+            skip -= u64::from(batch.len);
+        }
+        Ok(self)
     }
 
     pub(super) fn next_batch<R: KvRead>(
@@ -652,8 +672,8 @@ pub(super) fn eval_stream<R: KvRead>(
 ) -> Result<StreamOp> {
     ctx.check_cancel()?;
     match node {
-        LogicalNode::Source(src) => eval_source(ctx, src, limit_hint),
-        LogicalNode::Filter { input, expr } => eval_filter(ctx, input, expr, limit_hint),
+        LogicalNode::Source(src) => eval_source(ctx, src, KeyOrder::default(), limit_hint),
+        LogicalNode::Filter { input, expr } => eval_filter(ctx, input, expr, None, limit_hint),
         LogicalNode::Score { input, spec } => eval_score(ctx, input, spec, limit_hint),
         LogicalNode::Traverse { input, spec } => eval_traverse(ctx, input, spec),
         LogicalNode::Distinct { input } => {
@@ -680,6 +700,7 @@ pub(super) fn eval_stream<R: KvRead>(
 pub(super) fn eval_source<R: KvRead>(
     ctx: &mut ExecCtx<'_, R>,
     src: &SourceSpec,
+    order: KeyOrder,
     limit_hint: Option<u64>,
 ) -> Result<StreamOp> {
     if limit_hint == Some(0) {
@@ -691,8 +712,8 @@ pub(super) fn eval_source<R: KvRead>(
             let op = StreamOp::TypeScan {
                 type_id: *type_id,
                 include_trashed: *include_trashed,
-                reverse: false,
-                boundary: None,
+                reverse: order.reverse,
+                boundary: order.after,
                 pending: Vec::new(),
                 pending_pos: 0,
                 done: false,
@@ -708,19 +729,24 @@ pub(super) fn eval_source<R: KvRead>(
                 ctx.recorder.record_type_scan(tid);
                 legs.push(TypeMergeLeg {
                     type_id: tid,
-                    boundary: None,
+                    boundary: order.after,
                     pending: Vec::new(),
                     pending_pos: 0,
                     done: false,
                 });
             }
-            let op =
-                StreamOp::TypesMerge { legs, include_trashed: *include_trashed, reverse: false, last_emitted: None };
+            let op = StreamOp::TypesMerge {
+                legs,
+                include_trashed: *include_trashed,
+                reverse: order.reverse,
+                last_emitted: None,
+            };
             Ok(op.with_limit(limit_hint))
         }
         SourceSpec::AllEntities { include_trashed } => {
             ctx.recorder.record_all_entities();
-            let op = StreamOp::AllEntities { include_trashed: *include_trashed, after_key: None, done: false };
+            debug_assert!(!order.reverse, "the entity table is only read in ascending order");
+            let op = StreamOp::AllEntities { include_trashed: *include_trashed, after_key: order.after, done: false };
             Ok(op.with_limit(limit_hint))
         }
         SourceSpec::LiteralKeys(keys) => {

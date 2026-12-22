@@ -827,6 +827,15 @@ pub(crate) fn is_no_after(after: Option<&Cursor>) -> bool {
     after.is_none() || matches!(after, Some(Cursor::Offset(0)))
 }
 
+/// Whether a scan of `source` can yield its rows in entity-key order, in this direction.
+pub(crate) fn source_has_key_order(source: &SourceSpec, dir: OrderDir) -> bool {
+    match source {
+        SourceSpec::Type { .. } | SourceSpec::Types { .. } => true,
+        SourceSpec::AllEntities { .. } => dir == OrderDir::Asc,
+        SourceSpec::LiteralKeys(_) => false,
+    }
+}
+
 /// Single authoritative ordering planner shared by `compute_strategy` (`PlanCache`) and
 /// `exec::order_slice::eval_order_slice` (for nested or uncached `OrderSlice` nodes).
 #[allow(clippy::too_many_arguments)]
@@ -871,6 +880,15 @@ pub(crate) fn plan_order_slice<R: KvRead>(
         && (after.is_none() || matches!(after, Some(Cursor::EntityKey(_))))
     {
         return Ok((OrderPlan::TypeKeyOrder, None));
+    }
+
+    if let LogicalNode::Filter { input, .. } = input
+        && let LogicalNode::Source(source) = input.as_ref()
+        && let OrderSpec::EntityKey(dir) = order
+        && supports_entity_key_after
+        && source_has_key_order(source, *dir)
+    {
+        return Ok((OrderPlan::FilteredKeyOrder, None));
     }
 
     // 2. Direct Order/Value index scan or keyset seek on unfiltered live `Source(Type)`.

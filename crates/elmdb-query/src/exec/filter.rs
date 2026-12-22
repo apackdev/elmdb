@@ -143,12 +143,29 @@ pub(super) fn estimate_conjunct_cost<R: KvRead>(
     }
 }
 
+/// Narrow the entries of one encoded value to those on the far side of a page boundary. Their keys
+/// are `start` followed by the entity key, so within the range they are in entity-key order.
+fn tighten_to_key_order(start: Vec<u8>, end: Vec<u8>, order: KeyOrder) -> Option<(Vec<u8>, Vec<u8>)> {
+    let Some(after) = order.after else { return Some((start, end)) };
+    let entry = |key: EntityKey| [start.as_slice(), &key.to_be_bytes()].concat();
+    if order.reverse {
+        Some((start.clone(), entry(after)))
+    } else {
+        Some((entry(EntityKey(after.0.checked_add(1)?)), end))
+    }
+}
+
+/// With `keys`, the stream is in that entity-key order and starts after its boundary. The input
+/// must then be a source for which [`crate::optimizer::source_has_key_order`] holds, and the caller
+/// applies its limit to the result, so `limit_hint` is `None`.
 pub(super) fn eval_filter<R: KvRead>(
     ctx: &mut ExecCtx<'_, R>,
     input: &LogicalNode,
     expr: &FilterExpr,
+    keys: Option<KeyOrder>,
     limit_hint: Option<u64>,
 ) -> Result<StreamOp> {
+    debug_assert!(keys.is_none() || limit_hint.is_none());
     if !ctx.force_unoptimized
         && let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) = input
     {
@@ -188,9 +205,13 @@ pub(super) fn eval_filter<R: KvRead>(
                 }
                 ctx.explain.pushed_filters.push(format!("ValueStream({})", m.index_name));
                 let is_covering = ctx.schema.index_by_id(m.index_id).is_some_and(index_is_covering);
+                let order = keys.unwrap_or_default();
+                let Some((start, end)) = tighten_to_key_order(start_inc, end_exc, order) else {
+                    return Ok(StreamOp::empty());
+                };
                 let mut stream = StreamOp::ValueIndex {
                     db,
-                    cursor: Box::new(ValueIndexChunkCursor::new(start_inc, end_exc, false)),
+                    cursor: Box::new(ValueIndexChunkCursor::new(start, end, order.reverse)),
                     tmp: Vec::with_capacity(BATCH_SIZE),
                     is_covering,
                     order_col: None,
@@ -346,7 +367,15 @@ pub(super) fn eval_filter<R: KvRead>(
 
         if !index_lists.is_empty() {
             ctx.check_cancel()?;
-            let candidates = leapfrog_intersect(index_lists);
+            let mut candidates = leapfrog_intersect(index_lists);
+            if let Some(order) = keys {
+                if let Some(after) = order.after {
+                    candidates.retain(|&key| if order.reverse { key < after } else { key > after });
+                }
+                if order.reverse {
+                    candidates.reverse();
+                }
+            }
             ctx.explain.residual_filters += residual.len();
             if candidates.is_empty() {
                 return Ok(StreamOp::empty());
@@ -370,7 +399,14 @@ pub(super) fn eval_filter<R: KvRead>(
 
     // Pipelined fallback: pull lazily from input stream and apply predicate per batch!
     let include_trashed = source_includes_trashed(input);
-    let input_stream = eval_stream(ctx, input, None)?;
+    let input_stream = match (keys, input) {
+        (Some(order), LogicalNode::Source(source)) => {
+            let label = if matches!(source, SourceSpec::Types { .. }) { "TypesKeyOrder" } else { "TypeKeyOrder" };
+            ctx.explain.pushed_filters.push(label.to_string());
+            eval_source(ctx, source, order, None)?
+        }
+        _ => eval_stream(ctx, input, None)?,
+    };
     ctx.explain.residual_filters += 1;
     let filtered = StreamOp::Filter {
         input: Box::new(input_stream),

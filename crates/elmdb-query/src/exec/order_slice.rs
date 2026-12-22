@@ -183,6 +183,10 @@ pub(super) enum BoundOrderPlan<'a> {
         after_key: Option<EntityKey>,
         reverse: bool,
     },
+    FilteredKeyOrder {
+        order: KeyOrder,
+        skip: u64,
+    },
     TopKHeap,
     FullSort,
 }
@@ -198,6 +202,7 @@ impl BoundOrderPlan<'_> {
             Self::Input { .. }
             | Self::TypeKeyOrder { .. }
             | Self::TypesKeyOrder { .. }
+            | Self::FilteredKeyOrder { .. }
             | Self::ScoreLimit { .. }
             | Self::TopKHeap
             | Self::FullSort => None,
@@ -353,6 +358,21 @@ pub(super) fn bind_order_plan<'a, R: KvRead>(
                     after_key,
                     reverse: *dir == OrderDir::Desc,
                 });
+            }
+            Ok(fallback)
+        }
+        OrderPlan::FilteredKeyOrder => {
+            if let LogicalNode::Filter { input, .. } = input
+                && let LogicalNode::Source(source) = input.as_ref()
+                && let OrderSpec::EntityKey(dir) = order
+                && crate::optimizer::source_has_key_order(source, *dir)
+            {
+                let after = match after {
+                    Some(Cursor::EntityKey(key)) => Some(*key),
+                    _ => None,
+                };
+                let order = KeyOrder { reverse: *dir == OrderDir::Desc, after };
+                return Ok(BoundOrderPlan::FilteredKeyOrder { order, skip: offset });
             }
             Ok(fallback)
         }
@@ -738,18 +758,20 @@ pub(super) fn eval_order_slice<R: KvRead>(
 
     let mut defer_ids = false;
     let (mut stream, use_top_k_heap) = match bound {
-        BoundOrderPlan::Input { mut skip } => {
+        BoundOrderPlan::Input { skip } => {
             // An ordered input has no sort key. Consume the prefix one batch
             // at a time, without materializing or reordering the suffix.
-            let mut stream = eval_stream(ctx, input, None)?;
-            let mut batch = KeyBatch::default();
-            while skip != 0 {
-                if !stream.next_batch(ctx, skip.min(BATCH_SIZE as u64) as u16, &mut batch)? {
-                    return Ok(StreamOp::empty());
-                }
-                skip -= u64::from(batch.len);
-            }
-            return Ok(stream.with_limit(limit));
+            let stream = eval_stream(ctx, input, None)?;
+            return Ok(stream.skip(ctx, skip)?.with_limit(limit));
+        }
+        BoundOrderPlan::FilteredKeyOrder { order, skip } => {
+            let LogicalNode::Filter { input, expr } = input else {
+                unreachable!("only a filter binds this plan");
+            };
+            // The limit counts matching rows, so it goes around the filter
+            // and never into the scan below it.
+            let stream = eval_filter(ctx, input, expr, Some(order), None)?;
+            return Ok(stream.skip(ctx, skip)?.with_limit(limit));
         }
         BoundOrderPlan::ExternalIdOrder(scan) => {
             if let Some(ids) = scan.types.specific_ids() {

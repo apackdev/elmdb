@@ -324,7 +324,6 @@ impl ScoredDocs {
         target: EntityKey,
         budget: &mut crate::ScanBudget<'_>,
     ) -> Result<Option<Self>> {
-        use std::ops::{Bound, ControlFlow};
         let corrupt = |what: &str| ElmdbError::new(ErrorCode::Corrupted, format!("text index: {what}"));
         let avgdl = stats.average_len();
         let mut found: BTreeMap<u64, ScoredBucket> = BTreeMap::new();
@@ -336,9 +335,11 @@ impl ScoredDocs {
         let mut idf = 0.0;
         let mut postings: Vec<Posting> = Vec::with_capacity(1 << BLOCK_SHIFT);
         let mut blocks = 0usize;
-        let (start, end) = prefix_range(TAG_BLOCK, prefix);
-        let end = end.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
-        txn.scan_with(db, Bound::Included(&start), end, false, |key, raw| -> Result<ControlFlow<()>> {
+        let (start, _) = prefix_range(TAG_BLOCK, prefix);
+        // A cursor and not `scan_with`, whose callback must not read the transaction again.
+        let mut scan = txn.cursor(db)?;
+        let mut block = scan.seek_ge(&start)?;
+        while let Some((key, raw)) = block.filter(|(key, _)| key.starts_with(&start)) {
             blocks += 1;
             if blocks.is_multiple_of(256) {
                 budget.check_cancel()?;
@@ -361,7 +362,8 @@ impl ScoredDocs {
                 term.extend_from_slice(block_term);
             }
             if bucket < target.0 >> BLOCK_SHIFT {
-                return Ok(ControlFlow::Continue(()));
+                block = scan.next()?;
+                continue;
             }
             let docs = match found.entry(bucket) {
                 std::collections::btree_map::Entry::Occupied(known) => &mut known.into_mut().docs,
@@ -372,7 +374,7 @@ impl ScoredDocs {
                     &mut new.insert(ScoredBucket { bucket, best: 0.0, docs }).docs
                 }
             };
-            PostingBlock::decode_into(raw, &mut postings)?;
+            PostingBlock::decode_into(&raw, &mut postings)?;
             let mut idx = 0;
             for posting in &postings {
                 idx += docs[idx..].partition_point(|doc| doc.offset < posting.offset);
@@ -381,8 +383,8 @@ impl ScoredDocs {
                 let score = bm25_term_score(idf, posting.weighted_tf, doc.len, avgdl);
                 doc.score = Some(doc.score.map_or(score, |best| best.max(score)));
             }
-            Ok(ControlFlow::Continue(()))
-        })?;
+            block = scan.next()?;
+        }
 
         let mut buckets: Vec<ScoredBucket> = found.into_values().collect();
         for bucket in &mut buckets {

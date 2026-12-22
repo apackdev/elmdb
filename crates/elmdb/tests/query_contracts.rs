@@ -92,3 +92,47 @@ fn tracked_and_lazy_equality_reads_are_stable_under_permutation() {
         }
     }
 }
+
+#[test]
+fn a_prefix_of_many_words_finds_them_all_in_every_kind_of_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() };
+    let db = Database::open(dir.path(), options).unwrap();
+    let schema = json!({"types":{"Doc":{
+        "fields":{"body":{"type":"string"}}, "indexes":{"text":{"kind":"text","fields":[["body",1]]}}
+    }},"relations":{}});
+    db.set_schema(&serde_json::from_value(schema).unwrap()).unwrap();
+    let note = |i: usize| WireOp::Create {
+        type_name: "Doc".into(),
+        external_id: Some(format!("d{i}")),
+        fields: vec![("body".into(), CanonicalValue::String(format!("con{i:03} other{i}")))],
+    };
+    db.execute_batch(&(0..300).map(note).collect::<Vec<_>>()).unwrap();
+    let count = |prefix: &str| -> QuerySpec {
+        serde_json::from_value(json!({
+            "source": {"kind":"type","typeName":"Doc"},
+            "steps": [{"kind":"score","spec":{"kind":"bm25f","index":"text","query":prefix,"prefix":true}}],
+            "terminal": {"kind":"count"}
+        }))
+        .unwrap()
+    };
+    let counted = |answer: elmdb::QueryAnswer| match answer.body {
+        QueryAnswerBody::Count { count } => count,
+        other => panic!("{other:?}"),
+    };
+    for (prefix, expected) in [("con", 300), ("con1", 100), ("con29", 10), ("cons", 0)] {
+        let spec = count(prefix);
+        let budgets = ExecBudgets::default;
+        assert_eq!(counted(db.execute_query_spec(&spec, budgets()).unwrap()), expected, "ordinary read of {prefix}");
+        let tracked = db.read_tracked_watch(1, |view| view.execute_query_spec(&spec, budgets())).unwrap();
+        assert_eq!(counted(tracked.0), expected, "tracked read of {prefix}");
+        db.transact_scoped(Default::default(), || {
+            assert_eq!(counted(db.execute_query_spec(&spec, budgets())?), expected, "{prefix} before the unit writes");
+            db.execute_batch(&[note(1_000)])?;
+            let added = u64::from("con1000".starts_with(prefix));
+            assert_eq!(counted(db.execute_query_spec(&spec, budgets())?), expected + added, "{prefix} after it wrote");
+            db.execute_batch(&[WireOp::Destroy { target: elmdb::EntityTarget::ExternalId("d1000".into()) }])
+        })
+        .unwrap();
+    }
+}

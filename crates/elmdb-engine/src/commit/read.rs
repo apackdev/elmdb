@@ -892,8 +892,8 @@ pub(super) fn persist_schema<W: KvMut>(
 }
 
 /// Counts entities of `type_id` in O(log N) via `KvRead::count_in` on `TAG_TYPE_LIVE` (and
-/// `TAG_TYPE_TRASHED` when `include_trashed` is `true`). Returns `Ok(None)` on backends without
-/// counted B-trees (LMDB / SimKvStore).
+/// `TAG_TYPE_TRASHED` when `include_trashed` is `true`). Returns `Ok(None)` on a store without
+/// counted B-trees.
 pub fn count_type_keys<R: KvRead>(
     txn: &R,
     dbs: &SystemDbs,
@@ -1041,7 +1041,7 @@ pub fn scan_live_type_keys_directed<R: KvRead>(
 /// in ascending (`reverse = false`) or descending (`reverse = true`) order using O(log N)
 /// `KvRead::rank` + `KvRead::select` on `TAG_TYPE_LIVE`.
 ///
-/// Returns `Ok(None)` on backends that do not support counted B-trees (LMDB / SimKvStore).
+/// Returns `Ok(None)` on a store without counted B-trees.
 pub fn scan_live_type_keys_by_offset<R: KvRead>(
     txn: &R,
     dbs: &SystemDbs,

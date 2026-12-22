@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! Clean-room elmdb v2 engine core: integer catalog, O(1) schema evolution,
+//! elmdb engine core: integer catalog, O(1) schema evolution,
 //! hybrid packed-row + 4 KiB blob storage, referential integrity (`ref_in` + `onDelete`),
 //! coalesced `EntityDelta`/`EdgeDelta` commit pipeline, bounded `beforeCommit` cascade,
-//! and persisted 4,096-commit cross-process summary log.
+//! and commit summaries for other processes, derived from the change journals of the store.
 
 pub mod catalog;
 pub mod commit;

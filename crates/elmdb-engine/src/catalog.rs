@@ -1158,7 +1158,7 @@ impl CompiledSchema {
             }
         }
 
-        // Pass 4: Compile indexes (validate before mutating SubDbPool!).
+        // Pass 4: Compile indexes.
         let mut compiled_index_specs: Vec<(TypeId, String, IndexKind)> = Vec::new();
         for (type_name, raw_ty) in &raw.types {
             let Some(&type_id) = type_name_to_id.get(type_name) else {

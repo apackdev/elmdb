@@ -461,7 +461,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
     }
 
     /// Atomically increments named counter `name` inside this transaction iff the resulting value
-    /// is `<= max_value` (never mutating LMDB or marking dirty when the bound would be exceeded).
+    /// is `<= max_value` (writing nothing and marking nothing dirty when the bound would be exceeded).
     pub fn next_counter_bounded(&mut self, name: &str, max_value: u64) -> Result<u64> {
         self.ensure_write_ready()?;
         let next = next_counter_bounded_in_txn(&mut self.txn, &self.engine.dbs, name, max_value)?;
@@ -484,7 +484,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
 
     /// Executes a batch of wire ops inside an atomic nested savepoint, supporting intra-batch `BatchSlot` refs,
     /// and immediately flushes projections so subsequent reads/queries in the same transaction see fresh indexes.
-    /// Any mid-batch or projection error (e.g. `UniqueViolation`) rolls back both LMDB writes and delta accumulators.
+    /// Any mid-batch or projection error (e.g. `UniqueViolation`) rolls back both the stored writes and the delta accumulators.
     pub fn exec_batch_and_flush(&mut self, ops: &[WireOp]) -> Result<Vec<String>> {
         self.savepoint(|ctx| {
             let mut slots = Vec::new();
@@ -537,7 +537,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
         Ok(depth)
     }
 
-    /// Opens a panic-safe RAII [`SavepointGuard`] that automatically rolls back LMDB and delta state on drop.
+    /// Opens a panic-safe RAII [`SavepointGuard`] that automatically rolls back stored writes and delta state on drop.
     pub fn begin_savepoint_guard(&mut self) -> Result<SavepointGuard<'_, 'a, S, C>> {
         let depth = self.push_savepoint()?;
         Ok(SavepointGuard { ctx: self, depth, armed: true })
@@ -704,7 +704,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
 
     /// Executes a batch of wire ops inside an atomic nested savepoint (without eagerly flushing
     /// projections), supporting intra-batch `BatchSlot` refs. Any failing op rolls back the entire
-    /// batch (LMDB writes and delta accumulators) atomically, including on panic unwind.
+    /// batch (stored writes and delta accumulators) atomically, including on panic unwind.
     pub fn exec_batch(&mut self, ops: &[WireOp]) -> Result<Vec<String>> {
         let mut guard = self.begin_savepoint_guard()?;
         let mut slots = Vec::new();
@@ -764,7 +764,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
         })
     }
 
-    /// Executes `f` inside a native LMDB nested savepoint, rolling back BOTH LMDB state AND
+    /// Executes `f` inside a native storage savepoint, rolling back BOTH the stored writes AND
     /// in-memory delta/hook accumulators cleanly on `Err` OR panic unwind.
     pub fn savepoint<T, F>(&mut self, f: F) -> Result<T>
     where

@@ -852,25 +852,32 @@ impl<S: KvStore> ProjectionRegistry<S> {
 
     /// Streaming sub-DB key/value byte statistics across every declared index (O(1) RAM!).
     pub fn stats<C: Clock>(&self, engine: &Engine<S, C>) -> Result<Vec<ProjectionStats>> {
-        let (txn, schema) = engine.begin_read_pinned()?;
-        let mut out = Vec::with_capacity(schema.indexes.len());
-        for def in &schema.indexes {
-            let mut entry_count = 0u64;
-            let mut key_bytes = 0u64;
-            let mut value_bytes = 0u64;
-            if let Some(db) = txn.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT)? {
-                let mut cur = txn.cursor(db)?;
-                let mut step = cur.first()?;
-                while let Some((k, v)) = step {
-                    entry_count += 1;
-                    key_bytes += k.len() as u64;
-                    value_bytes += v.len() as u64;
-                    step = cur.next()?;
+        engine.with_read_pinned(|txn, schema| {
+            let mut out = Vec::with_capacity(schema.indexes.len());
+            for def in &schema.indexes {
+                let mut entry_count = 0u64;
+                let mut key_bytes = 0u64;
+                let mut value_bytes = 0u64;
+                if let Some(db) = txn.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT)? {
+                    let mut cur = txn.cursor(db)?;
+                    let mut step = cur.first()?;
+                    while let Some((k, v)) = step {
+                        entry_count += 1;
+                        key_bytes += k.len() as u64;
+                        value_bytes += v.len() as u64;
+                        step = cur.next()?;
+                    }
                 }
+                out.push(ProjectionStats {
+                    index_id: def.id,
+                    name: def.name.clone(),
+                    entry_count,
+                    key_bytes,
+                    value_bytes,
+                });
             }
-            out.push(ProjectionStats { index_id: def.id, name: def.name.clone(), entry_count, key_bytes, value_bytes });
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 }
 

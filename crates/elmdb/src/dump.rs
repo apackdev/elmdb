@@ -451,8 +451,9 @@ fn parse_dump(raw: &[u8]) -> Result<DumpPayload> {
 }
 
 /// Atomically loads a dump file of the current format version into a brand-new database at `target_dir`,
-/// rebuilding every derived index and verifying cleanliness. The database is staged beside `target_dir`,
-/// so a failure never leaves a half-populated one.
+/// rebuilding every derived index. Every value, reference and relation is validated as it is written, but
+/// the result is not run through [`Database::check`]. The database is staged beside `target_dir`, so a
+/// failure never leaves a half-populated one.
 pub fn load(dump_file: impl AsRef<Path>, target_dir: impl AsRef<Path>) -> Result<DumpReport> {
     let dump_file = dump_file.as_ref();
     let target_dir = target_dir.as_ref();

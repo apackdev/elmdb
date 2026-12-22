@@ -464,34 +464,28 @@ where
 {
     Ok(match expr {
         QueryFilter::Eq { field, value } => {
-            let (fid, fkind) = resolve_field_def(schema, scope, field)?;
-            FilterExpr::Eq(fid, lit.coerce(value, Some(fkind), resolve_ext_id)?)
+            let field = resolve_filter_field(schema, scope, field)?;
+            FilterExpr::Eq(field.id, field.equal_to(value, lit, resolve_ext_id)?)
         }
         QueryFilter::Ne { field, value } => {
-            let (fid, fkind) = resolve_field_def(schema, scope, field)?;
-            FilterExpr::Ne(fid, lit.coerce(value, Some(fkind), resolve_ext_id)?)
+            let field = resolve_filter_field(schema, scope, field)?;
+            FilterExpr::Ne(field.id, field.equal_to(value, lit, resolve_ext_id)?)
         }
         QueryFilter::In { field, values } => {
-            let (fid, fkind) = resolve_field_def(schema, scope, field)?;
+            let field = resolve_filter_field(schema, scope, field)?;
             let mut vs = Vec::with_capacity(values.len());
             for v in values {
-                vs.push(lit.coerce(v, Some(fkind), resolve_ext_id)?);
+                vs.push(field.equal_to(v, lit, resolve_ext_id)?);
             }
-            FilterExpr::In(fid, vs)
+            FilterExpr::In(field.id, vs)
         }
         QueryFilter::Range { field, low, high } => {
-            let (fid, fkind) = resolve_field_def(schema, scope, field)?;
-            FilterExpr::Range {
-                field: fid,
-                low: match low {
-                    Some((v, inc)) => Some((lit.coerce(v, Some(fkind), resolve_ext_id)?, *inc)),
-                    None => None,
-                },
-                high: match high {
-                    Some((v, inc)) => Some((lit.coerce(v, Some(fkind), resolve_ext_id)?, *inc)),
-                    None => None,
-                },
-            }
+            let field = resolve_filter_field(schema, scope, field)?;
+            let mut bound = |end: &Option<(serde_json::Value, bool)>| -> Result<Option<(CanonicalValue, bool)>> {
+                let Some((value, inclusive)) = end else { return Ok(None) };
+                Ok(Some((field.bound(value, lit, resolve_ext_id)?, *inclusive)))
+            };
+            FilterExpr::Range { field: field.id, low: bound(low)?, high: bound(high)? }
         }
         QueryFilter::StartsWith { field, prefix } => {
             FilterExpr::StartsWith(resolve_field_id(schema, scope, field)?, prefix.clone())

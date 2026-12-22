@@ -138,6 +138,7 @@ fn kinds_agree(a: &FieldKind, b: &FieldKind) -> bool {
 }
 
 fn kind_name(kind: &FieldKind) -> String {
+    const MAX_NAMED_MEMBERS: usize = 12;
     match kind {
         FieldKind::String => "string".into(),
         FieldKind::Number => "number".into(),
@@ -146,7 +147,12 @@ fn kind_name(kind: &FieldKind) -> String {
         FieldKind::Boolean => "boolean".into(),
         FieldKind::Bytes => "bytes".into(),
         FieldKind::Timestamp => "timestamp".into(),
-        FieldKind::Enum(members) => format!("enum ({})", members.join(", ")),
+        FieldKind::Enum(members) => match members.split_at_checked(MAX_NAMED_MEMBERS) {
+            Some((named, rest)) if !rest.is_empty() => {
+                format!("enum ({} and {} more)", named.join(", "), rest.len())
+            }
+            _ => format!("enum ({})", members.join(", ")),
+        },
         FieldKind::Ref { .. } => "ref".into(),
         FieldKind::List(of) => format!("list of {}", kind_name(of)),
         FieldKind::Object => "object".into(),
@@ -219,6 +225,151 @@ pub(super) fn resolve_field_def<'a>(
         return Ok((binding, kind));
     }
     Ok((slot, kind))
+}
+
+/// A field that a filter compares with values, and every kind that a type in scope declares for it.
+pub(super) struct FilterField<'a> {
+    pub(super) id: FieldId,
+    name: &'a str,
+    /// The kind that values are read as.
+    kind: &'a FieldKind,
+    /// Kinds of other types in scope that differ from `kind`, such as an enum with other members.
+    others: Vec<&'a FieldKind>,
+}
+
+pub(super) fn resolve_filter_field<'a>(
+    schema: &'a CompiledSchema,
+    scope: TypeScope<'_>,
+    name: &'a str,
+) -> Result<FilterField<'a>> {
+    let (id, kind) = resolve_field_def(schema, scope, name)?;
+    let mut others: Vec<&FieldKind> = Vec::new();
+    for tdef in schema.types.iter().filter(|t| scope.includes(t.id)) {
+        if let Some(other) = tdef.field_by_name(name).map(|f| &f.kind)
+            && other != kind
+            && !others.contains(&other)
+        {
+            others.push(other);
+        }
+    }
+    Ok(FilterField { id, name, kind, others })
+}
+
+impl FilterField<'_> {
+    /// Reads a value that the field is compared with for equality. A value that no type in scope can
+    /// store is a mistake in the query, so it fails instead of matching nothing. Null stands for an
+    /// absent value of any kind.
+    pub(super) fn equal_to<F>(
+        &self,
+        json: &serde_json::Value,
+        lit: &mut LiteralCursor<'_>,
+        resolve_ext_id: &mut F,
+    ) -> Result<CanonicalValue>
+    where
+        F: FnMut(&str) -> Result<Option<EntityKey>>,
+    {
+        let given = lit.next_literal(json);
+        let value = self.coerce(json, lit, resolve_ext_id)?;
+        if matches!(value, CanonicalValue::Null) || self.kinds().any(|kind| can_store(kind, &value)) {
+            return Ok(value);
+        }
+        Err(self.unexpected(ErrorCode::InvalidArgument, given, ""))
+    }
+
+    /// Reads one end of a range. It only has to compare with stored values, so `2.5` may bound an
+    /// integer and a string that is no member may bound an enum. A null bound matches nothing.
+    pub(super) fn bound<F>(
+        &self,
+        json: &serde_json::Value,
+        lit: &mut LiteralCursor<'_>,
+        resolve_ext_id: &mut F,
+    ) -> Result<CanonicalValue>
+    where
+        F: FnMut(&str) -> Result<Option<EntityKey>>,
+    {
+        let given = lit.next_literal(json);
+        let value = self.coerce(json, lit, resolve_ext_id)?;
+        if matches!(value, CanonicalValue::Null) || self.kinds().any(|kind| can_bound(kind, &value)) {
+            return Ok(value);
+        }
+        let has_order = |v| !matches!(v, &FieldKind::Bytes | &FieldKind::List(_) | &FieldKind::Object);
+        let note = if self.kinds().any(has_order) && !matches!(self.kind, FieldKind::Any) {
+            ""
+        } else {
+            "; a range compares only strings, numbers, booleans, timestamps and refs"
+        };
+        Err(self.unexpected(ErrorCode::InvalidArgument, given, note))
+    }
+
+    fn kinds(&self) -> impl Iterator<Item = &FieldKind> {
+        std::iter::once(self.kind).chain(self.others.iter().copied())
+    }
+
+    /// A malformed value, such as a timestamp out of range, keeps its own error code.
+    fn coerce<F>(
+        &self,
+        json: &serde_json::Value,
+        lit: &mut LiteralCursor<'_>,
+        resolve_ext_id: &mut F,
+    ) -> Result<CanonicalValue>
+    where
+        F: FnMut(&str) -> Result<Option<EntityKey>>,
+    {
+        let given = lit.next_literal(json);
+        lit.coerce(json, Some(self.kind), resolve_ext_id).map_err(|e| match e.code {
+            ErrorCode::ValidationFailed => self.unexpected(e.code, given, &format!("; {}", e.message)),
+            _ => e,
+        })
+    }
+
+    fn unexpected(&self, code: ErrorCode, given: Literal<'_>, note: &str) -> ElmdbError {
+        const MAX_SHOWN: usize = 80;
+        let expected = self.kinds().map(kind_name).collect::<Vec<_>>().join(" or ");
+        let mut shown = match given {
+            Literal::Json(v) => v.to_string(),
+            Literal::Canonical(v) => canonical_to_json(v).to_string(),
+        };
+        if shown.len() > MAX_SHOWN {
+            shown.truncate(shown.floor_char_boundary(MAX_SHOWN));
+            shown.push('…');
+        }
+        ElmdbError::new(code, format!("filter on field '{}' expects {expected}, got {shown}{note}", self.name))
+    }
+}
+
+/// Whether a field of this kind can store the value, after coercion. The engine applies the same
+/// rule to writes.
+fn can_store(kind: &FieldKind, value: &CanonicalValue) -> bool {
+    use CanonicalValue as V;
+    match (kind, value) {
+        (FieldKind::Any, _)
+        | (FieldKind::String, V::String(_))
+        | (FieldKind::Number, V::Int(_) | V::Float(_))
+        | (FieldKind::Integer | FieldKind::Int64, V::Int(_))
+        | (FieldKind::Boolean, V::Bool(_))
+        | (FieldKind::Bytes, V::Bytes(_))
+        | (FieldKind::Timestamp, V::Timestamp { .. })
+        | (FieldKind::Ref { .. }, V::EntityRef(_) | V::DanglingRef(_))
+        | (FieldKind::Object, V::Object(_)) => true,
+        (FieldKind::Enum(members), V::String(s)) => members.contains(s),
+        (FieldKind::List(of), V::Array(items)) => items.iter().all(|item| can_store(of, item)),
+        _ => false,
+    }
+}
+
+/// Whether stored values of this kind have an order relative to the value, after coercion.
+fn can_bound(kind: &FieldKind, value: &CanonicalValue) -> bool {
+    use CanonicalValue as V;
+    match value {
+        V::String(_) => matches!(kind, FieldKind::String | FieldKind::Enum(_) | FieldKind::Any),
+        V::Int(_) | V::Float(_) => {
+            matches!(kind, FieldKind::Number | FieldKind::Integer | FieldKind::Int64 | FieldKind::Any)
+        }
+        V::Bool(_) => matches!(kind, FieldKind::Boolean | FieldKind::Any),
+        V::Timestamp { .. } => matches!(kind, FieldKind::Timestamp | FieldKind::Any),
+        V::EntityRef(_) | V::DanglingRef(_) => matches!(kind, FieldKind::Ref { .. }),
+        V::Null | V::Bytes(_) | V::Array(_) | V::Object(_) => false,
+    }
 }
 
 pub(super) fn resolve_field_id(schema: &CompiledSchema, scope: TypeScope<'_>, field: &str) -> Result<FieldId> {
@@ -489,6 +640,13 @@ where
     }
 }
 
+/// A query value as the caller gave it.
+#[derive(Clone, Copy)]
+pub(super) enum Literal<'a> {
+    Json(&'a serde_json::Value),
+    Canonical(&'a CanonicalValue),
+}
+
 pub(super) struct LiteralCursor<'a> {
     literals: &'a [CanonicalValue],
     pos: usize,
@@ -501,6 +659,14 @@ impl<'a> LiteralCursor<'a> {
 
     pub(super) fn consumed(&self) -> &[CanonicalValue] {
         &self.literals[..self.pos]
+    }
+
+    /// The value that the next call to `coerce` reads.
+    fn next_literal<'v>(&self, json: &'v serde_json::Value) -> Literal<'v>
+    where
+        'a: 'v,
+    {
+        self.literals.get(self.pos).map_or(Literal::Json(json), Literal::Canonical)
     }
 
     pub(super) fn coerce<F>(

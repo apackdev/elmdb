@@ -129,25 +129,6 @@ pub(super) fn materialize_hits<R: KvRead>(
         return Ok(hits);
     }
 
-    // Precompute exact top-64 expanded prefix term sets once per prefix BM25F spec so highlights
-    // ONLY highlight terms actually matched by `PrefixGroupCursor`!
-    let mut expanded_prefix_sets: Vec<Option<FxHashSet<String>>> = Vec::with_capacity(bm25_specs.len());
-    if highlights {
-        for &(index_id, query, _, prefix) in bm25_specs {
-            if prefix && let Some(db) = ctx.open_index_ro(index_id)? {
-                let mut set = FxHashSet::default();
-                for tok in text::analyze_text(query) {
-                    for (term, _) in text::expanded_prefix_terms(ctx.txn, db, &tok.term)? {
-                        set.insert(term);
-                    }
-                }
-                expanded_prefix_sets.push(Some(set));
-            } else {
-                expanded_prefix_sets.push(None);
-            }
-        }
-    }
-
     // Build minimal projected FieldMask (requested row fields U highlight text fields) and fetch
     // unique primary rows in ascending `EntityKey` order for B-tree locality & zero unused blob reads!
     let mut needed_mask = fields.cloned().unwrap_or_else(FieldMask::empty);
@@ -238,7 +219,7 @@ pub(super) fn materialize_hits<R: KvRead>(
 
             let hit_highlights = if highlights {
                 let mut hl_map: BTreeMap<String, Vec<(u32, usize, usize)>> = BTreeMap::new();
-                for (spec_idx, &(index_id, query, phrase, prefix)) in bm25_specs.iter().enumerate() {
+                for &(index_id, query, phrase, prefix) in bm25_specs {
                     let Some(def) = ctx.schema.index_by_id(index_id) else { continue };
                     let IndexKind::Text { fields: idx_fields } = &def.kind else { continue };
                     let Some(tdef) = ctx.schema.type_by_id(def.type_id) else { continue };
@@ -257,8 +238,7 @@ pub(super) fn materialize_hits<R: KvRead>(
                             .iter()
                             .filter_map(|&(fid, _)| tdef.field_by_id(fid).map(|f| (fid, f.name.as_str())))
                             .collect();
-                        let expanded = expanded_prefix_sets.get(spec_idx).and_then(Option::as_ref);
-                        let computed = text::compute_highlights(row, &field_defs, query, phrase, prefix, expanded);
+                        let computed = text::compute_highlights(row, &field_defs, query, phrase, prefix);
                         for (fname, spans) in computed {
                             let entry = hl_map.entry(fname).or_default();
                             if entry.is_empty() {

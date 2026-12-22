@@ -813,17 +813,7 @@ pub(super) struct PrefixGroupCursor {
     pub(super) blocks_pruned: usize,
 }
 
-/// Every term of the dictionary that starts with `prefix`, in order. A search with `prefix` finds all of them.
-pub fn expanded_prefix_terms<R: KvRead>(
-    txn: &R,
-    db: SubDbHandle,
-    prefix: &str,
-) -> Result<Vec<(String, TermDictEntry)>> {
-    let mut terms = Vec::new();
-    scan_prefix_terms(txn, db, prefix, |term, entry| terms.push((term.to_owned(), entry)))?;
-    Ok(terms)
-}
-
+/// Visits every term of the dictionary that starts with `prefix`, in order. A search with `prefix` finds all of them.
 fn scan_prefix_terms<R: KvRead>(
     txn: &R,
     db: SubDbHandle,
@@ -1684,15 +1674,13 @@ pub fn search_bmw_full_budgeted<R: KvRead>(
 ///
 /// Called ONLY on the final top-K hits — zero index storage overhead!
 ///
-/// With `prefix`, every word that starts with a query word is marked. `expanded_prefix_terms` can narrow
-/// that down to the given terms.
+/// With `prefix`, every word that starts with a query word is marked, as the search finds all of them.
 pub fn compute_highlights(
     row: &PackedRow,
     field_defs: &[(FieldId, &str)],
     query: &str,
     phrase: Option<&[String]>,
     prefix: bool,
-    expanded_prefix_terms: Option<&FxHashSet<String>>,
 ) -> BTreeMap<String, Vec<(u32, usize, usize)>> {
     let mut query_terms: Vec<String> = Vec::new();
     let mut seen: FxHashSet<String> = FxHashSet::default();
@@ -1736,10 +1724,7 @@ pub fn compute_highlights(
             // 1. Term matches.
             for tok in &tokens {
                 let matched = if prefix {
-                    match expanded_prefix_terms {
-                        Some(expanded) => expanded.contains(&tok.term),
-                        None => query_terms.iter().any(|qt| tok.term.starts_with(qt.as_str())),
-                    }
+                    query_terms.iter().any(|qt| tok.term.starts_with(qt.as_str()))
                 } else {
                     query_terms.contains(&tok.term)
                 };

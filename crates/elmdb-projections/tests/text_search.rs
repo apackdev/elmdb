@@ -252,7 +252,7 @@ fn a_joined_word_too_long_to_index_is_still_found_by_its_parts() {
 #[test]
 fn highlights_cover_a_camel_case_word_whatever_the_casing_of_the_query() {
     let notes = Notes::with(&[("camel", "né: JavaScript, javascript and scripts")]);
-    let marked = |query: &str, phrase: Option<&[&str]>| -> Vec<String> {
+    let marked = |query: &str, phrase: Option<&[&str]>, prefix: bool| -> Vec<String> {
         notes
             .engine
             .with_read_pinned(|txn, schema| {
@@ -261,17 +261,22 @@ fn highlights_cover_a_camel_case_word_whatever_the_casing_of_the_query() {
                 let row = elmdb_engine::read_packed_row(txn, &dbs, key)?.unwrap();
                 let field = schema.type_by_name("Note").unwrap().field_by_name("body").unwrap().id;
                 let phrase: Option<Vec<String>> = phrase.map(|p| p.iter().map(|s| (*s).to_owned()).collect());
-                let spans = text::compute_highlights(&row, &[(field, "body")], query, phrase.as_deref(), false, None);
+                let spans = text::compute_highlights(&row, &[(field, "body")], query, phrase.as_deref(), prefix);
                 let utf16: Vec<u16> = notes.bodies["camel"].encode_utf16().collect();
                 let spans = spans.get("body").cloned().unwrap_or_default();
                 Ok(spans.into_iter().map(|(_, s, e)| String::from_utf16(&utf16[s..e]).unwrap()).collect())
             })
             .unwrap()
     };
-    assert_eq!(marked("javascript", None), ["JavaScript", "javascript"]);
-    assert_eq!(marked("JavaScript", None), ["JavaScript", "javascript"]);
-    assert_eq!(marked("script", None), ["Script"]);
-    assert_eq!(marked("", Some(&["javascript", "javascript", "and"])), ["JavaScript, javascript and"]);
+    for prefix in [false, true] {
+        assert_eq!(marked("javascript", None, prefix), ["JavaScript", "javascript"]);
+        assert_eq!(marked("JavaScript", None, false), ["JavaScript", "javascript"]);
+        assert_eq!(marked("", Some(&["javascript", "javascript", "and"]), prefix), ["JavaScript, javascript and"]);
+    }
+    assert_eq!(marked("script", None, false), ["Script"]);
+    assert_eq!(marked("scr", None, false), [""; 0]);
+    assert_eq!(marked("scr", None, true), ["Script", "scripts"]);
+    assert_eq!(marked("jav an", None, true), ["JavaScript", "javascript", "and"]);
 }
 
 // ---------------------------------------------------------------------------

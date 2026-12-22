@@ -349,10 +349,9 @@ fn bmw_full_text_matches_exhaustive_reference_and_prunes_blocks() {
             assert!((a.score - b.score).abs() < 1e-11);
         }
 
-        // Verify prefix expansion reads dict in O(matched) and phrase match respects ELEMENT_GAP!
-        let pref = text::expanded_prefix_terms(&txn, db, "com").unwrap();
-        assert_eq!(pref[0].0, "common");
-        assert_eq!(pref[0].1.doc_freq, 650);
+        // A prefix finds every document of the words it starts, and a phrase match respects ELEMENT_GAP!
+        let (pref, _) = text::search_bmw_full(&txn, db, "com", 1_000, false, true, None, None).unwrap();
+        assert_eq!(pref.len(), 650);
 
         assert!(text::matches_phrase(&txn, db, k17, &["rust".into(), "lmdb".into()]).unwrap());
         // "tag" + "second" spans two separate list elements separated by ELEMENT_GAP -> must NOT match!
@@ -1317,7 +1316,6 @@ fn stack3_unique_unordered_bm25_determinism_greek_prefix_degraded_and_ping_pong(
     use elmdb_engine::{CompiledSchema, EdgeDelta, EntityDelta, EntityKey, FieldId, IndexDef, SystemDbs};
     use elmdb_projections::ExternalProjection;
     use elmdb_storage::KvRead;
-    use rustc_hash::FxHashSet;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrd};
 
     // 1. Compile-time FieldCapabilities enforcement: reject Text/Trigram/Order on Int64 & Bytes!
@@ -1671,18 +1669,13 @@ fn stack3_unique_unordered_bm25_determinism_greek_prefix_degraded_and_ping_pong(
         assert_eq!(gr_hits.len(), 2, "both ΟΔΥΣΣΕΥΣ and οδυσσευς must match query οδυσσευσ");
 
         // All 70 words that start with the prefix are found and highlighted.
-        let expanded: FxHashSet<String> =
-            text::expanded_prefix_terms(&txn, db, "pre").unwrap().into_iter().map(|(term, _)| term).collect();
-        assert_eq!(expanded.len(), 70);
         let (found, _) = text::search_bmw_full(&txn, db, "pre", 100, false, true, None, None).unwrap();
         assert_eq!(found.len(), 70);
         let text_fid = schema.type_by_name("Rec").unwrap().field_by_name("text").unwrap().id;
         for hit in found {
             let row = elmdb_engine::read_packed_row(&txn, &engine.dbs(), hit.key).unwrap().unwrap();
-            for narrowed in [Some(&expanded), None] {
-                let marked = text::compute_highlights(&row, &[(text_fid, "text")], "pre", None, true, narrowed);
-                assert!(!marked.is_empty(), "{row:?}");
-            }
+            let marked = text::compute_highlights(&row, &[(text_fid, "text")], "pre", None, true);
+            assert!(!marked.is_empty(), "{row:?}");
         }
         let _ = FieldId(0);
     }

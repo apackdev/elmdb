@@ -41,52 +41,39 @@ fn malformed_stored_doc_and_posting_block_fail_closed_without_panic() {
     // 2. BP128 PostingBlock with max_doc_offset >= 128 must fail closed!
     let mut bad_blk = Vec::new();
     bad_blk.extend_from_slice(&1u32.to_le_bytes()); // max_tf
-    bad_blk.extend_from_slice(&1u64.to_le_bytes()); // min_len
     bad_blk.push(128u8); // out-of-bounds max_doc_offset (>= 1 << BLOCK_SHIFT)
     bad_blk.push(1u8); // count = 1
     bad_blk.push(0u8); // first_offset
     bad_blk.push(0u8); // bw_delta
     bad_blk.push(1u8); // bw_tf
-    bad_blk.push(1u8); // bw_len
     bad_blk.push(1u8); // tf = 1
-    bad_blk.push(1u8); // len = 1
     assert_eq!(PostingBlock::decode(&bad_blk).unwrap_err().code, ErrorCode::Corrupted);
 
     // 3. BP128 PostingBlock with duplicate offset (delta == 0 on i > 0) must fail closed!
     let mut dup_blk = Vec::new();
     dup_blk.extend_from_slice(&1u32.to_le_bytes());
-    dup_blk.extend_from_slice(&1u64.to_le_bytes());
     dup_blk.push(5u8); // max_doc_offset
     dup_blk.push(2u8); // count = 2
     dup_blk.push(5u8); // first_offset = 5
     dup_blk.push(0u8); // bw_delta = 0 => delta[0] == 0 (duplicate!)
     dup_blk.push(1u8); // bw_tf = 1
-    dup_blk.push(1u8); // bw_len = 1
     dup_blk.push(0b11u8); // tfs = [1, 1]
-    dup_blk.push(0b11u8); // lens = [1, 1]
     assert_eq!(PostingBlock::decode(&dup_blk).unwrap_err().code, ErrorCode::Corrupted);
 
     // 4. BP128 round-trip, compression density, and trailing padding rejection!
     let mut dense = PostingBlock {
         max_weighted_tf: 0,
-        min_weighted_doc_len: u64::MAX,
-        postings: (0u8..128)
-            .map(|i| Posting { offset: i, weighted_tf: (i as u32 % 15) + 1, weighted_doc_len: 40 + (i as u64) })
-            .collect(),
+        postings: (0u8..128).map(|i| Posting { offset: i, weighted_tf: (i as u32 % 15) + 1 }).collect(),
     };
     dense.recompute_bounds();
     let encoded = dense.encode();
-    assert!(encoded.len() <= 240, "BP128 128-doc block should be <= 240 B, got {}", encoded.len());
+    assert!(encoded.len() <= 90, "BP128 128-doc block should be <= 90 B, got {}", encoded.len());
     assert_eq!(PostingBlock::decode(&encoded).unwrap(), dense);
     // Flip unused high padding bit in a non-byte-aligned block -> must fail closed!
-    // `lens = [10, 17]` uses `bw_len = 5` -> 10 bits in 2 bytes (6 unused trailing padding bits).
+    // `tfs = [3, 2]` uses `bw_tf = 2` -> 4 bits in 1 byte (4 unused trailing padding bits).
     let mut padded = PostingBlock {
         max_weighted_tf: 3,
-        min_weighted_doc_len: 10,
-        postings: vec![
-            Posting { offset: 2, weighted_tf: 3, weighted_doc_len: 10 },
-            Posting { offset: 5, weighted_tf: 2, weighted_doc_len: 17 },
-        ],
+        postings: vec![Posting { offset: 2, weighted_tf: 3 }, Posting { offset: 5, weighted_tf: 2 }],
     };
     padded.recompute_bounds();
     let mut bad_pad = padded.encode();
@@ -140,22 +127,40 @@ fn malformed_stored_doc_and_posting_block_fail_closed_without_panic() {
         unpack_bits_slice(&packed, &mut dec, w).unwrap();
         assert_eq!(dec, vals, "width={w}");
     }
-    // Invalid BP128 headers: count=0, bw_delta>7, bw_tf>32, bw_len>64, max_doc_offset mismatch.
+    // Invalid BP128 headers: count=0, bw_delta>7, bw_tf>32, max_doc_offset mismatch.
     let mut h_bad = padded.encode();
-    h_bad[13] = 0;
+    h_bad[5] = 0;
     assert_eq!(PostingBlock::decode(&h_bad).unwrap_err().code, ErrorCode::Corrupted);
     let mut h_bwd = padded.encode();
-    h_bwd[15] = 8;
+    h_bwd[7] = 8;
     assert_eq!(PostingBlock::decode(&h_bwd).unwrap_err().code, ErrorCode::Corrupted);
     let mut h_bwt = padded.encode();
-    h_bwt[16] = 33;
+    h_bwt[8] = 33;
     assert_eq!(PostingBlock::decode(&h_bwt).unwrap_err().code, ErrorCode::Corrupted);
-    let mut h_bwl = padded.encode();
-    h_bwl[17] = 65;
-    assert_eq!(PostingBlock::decode(&h_bwl).unwrap_err().code, ErrorCode::Corrupted);
     let mut h_max = padded.encode();
-    h_max[12] = 6; // actual last offset is 5
+    h_max[4] = 6; // actual last offset is 5
     assert_eq!(PostingBlock::decode(&h_max).unwrap_err().code, ErrorCode::Corrupted);
+
+    // 7. Length tables: round trip up to a full bucket and the widest length, then every way to be malformed.
+    let full: Vec<(u8, u64)> = (0u8..128).map(|i| (i, u64::from(i) * 3 + 1)).collect();
+    for lens in [vec![(0u8, 1u64)], vec![(7, 0), (9, 0)], vec![(3, 5), (127, u64::MAX)], full] {
+        assert_eq!(decode_length_block(&encode_length_block(&lens)).unwrap(), lens);
+    }
+    let good = encode_length_block(&[(3, 5), (9, 6)]);
+    assert_eq!(good, [2, 3, 3, 9, 0b11_0101]);
+    for bad in [
+        vec![],
+        vec![2],
+        vec![0, 0],                    // no documents
+        good[..3].to_vec(),            // offsets cut off
+        good[..4].to_vec(),            // lengths missing
+        [&good[..], &[0]].concat(),    // trailing byte
+        vec![2, 65, 3, 9, 0b11_0101],  // impossible width
+        vec![2, 3, 9, 3, 0b11_0101],   // offsets out of order
+        vec![2, 3, 3, 128, 0b11_0101], // offset outside the bucket
+    ] {
+        assert_eq!(decode_length_block(&bad).unwrap_err().code, ErrorCode::Corrupted, "{bad:?}");
+    }
 }
 
 #[test]
@@ -557,29 +562,29 @@ fn update_stored_doc_diff_matches_remove_plus_insert_and_skips_unchanged_terms()
     assert_eq!(cur, 0, "non-max tf decrease must not rescan blocks");
     assert_eq!(dp, 1, "only added term b1 writes dict; kept common must not write dict");
 
-    // 4b. Non-min doc grows (`d3` len 5->6 > min 4 for common/x1/y1; remove b1 -> add y1 & a4): 0 cursors!
+    // 4b. A doc grows (`d3` len 5->6; remove b1 -> add y1 & a4): 0 cursors!
     let (_, _, dp, cur) = run_counted(&mut rw_c, EntityKey(3), Some(&make_row("d3", "common x1 x1 y1 y1 a4")));
-    assert_eq!(cur, 0, "non-min len increase must not rescan blocks");
+    assert_eq!(cur, 0, "a length change must not rescan blocks");
     assert_eq!(dp, 2, "only new term a4 and new-max y1 write dict; common & x1 must not rewrite dict");
 
-    // 4c. Equal-max kept update (`d2` has max tf=5, grows len 7->8 > min 4 keeping common tf=5): 0 cursors!
+    // 4c. Equal-max kept update (`d2` has max tf=5, grows len 7->8 keeping common tf=5): 0 cursors!
     let (_, _, dp, cur) =
         run_counted(&mut rw_c, EntityKey(2), Some(&make_row("d2", "common common common common common x1 y1 z3")));
     assert_eq!(cur, 0, "kept max_tf without tf drop must not rescan blocks");
     assert_eq!(dp, 1, "only new term z3 writes dict");
 
-    // 4d. Equal-min kept update (`d1` has min len=4, keeps len=4 while raising common tf 1->2 < max 5 and dropping unique u1): 0 cursors, 0 dict_puts!
+    // 4d. Kept update below the max (`d1` raises common tf 1->2 < max 5 and drops unique u1): 0 cursors, 0 dict_puts!
     let (_, _, dp, cur) = run_counted(&mut rw_c, EntityKey(1), Some(&make_row("d1", "common common x1 y1")));
-    assert_eq!(cur, 0, "kept min_len without len increase must not rescan blocks");
+    assert_eq!(cur, 0, "a raised tf must not rescan blocks");
     assert_eq!(dp, 0, "kept common below max_tf must not write dict");
 
-    // 4e. Removing non-max, non-min doc (`d3` has common=1 < max 5, len=5 > min 4, plus unique p1..p4): 0 cursors!
+    // 4e. Removing a non-max doc (`d3` has common=1 < max 5, plus unique p1..p4): 0 cursors!
     apply_delta(&mut rw_c, db_c, &fields, EntityKey(3), None, Some(&make_row("d3", "common p1 p2 p3 p4"))).unwrap();
     let (_, _, _, cur) = run_counted(&mut rw_c, EntityKey(3), None);
     assert_eq!(cur, 0, "removing non-extreme doc must not rescan blocks");
 
-    // 4f. Defensive `>=` / `<=` healing when a dict entry has stale under-estimated max_tf / over-estimated min_len
-    //     (kills `>= -> ==` and `<= -> ==` in both `update_stored_doc_diff` and `remove_term_posting`).
+    // 4f. Defensive `>=` healing when a dict entry has a stale under-estimated max_tf
+    //     (kills `>= -> ==` in both `update_stored_doc_diff` and `remove_term_posting`).
     let dk = dict_key("common");
     let mut stale = TermDictEntry::decode(&rw_c.get(db_c, &dk).unwrap().unwrap()).unwrap();
     stale.max_weighted_tf = 4; // lower than d2's actual tf=5!
@@ -589,15 +594,8 @@ fn update_stored_doc_diff_matches_remove_plus_insert_and_skips_unchanged_terms()
         run_counted(&mut rw_c, EntityKey(2), Some(&make_row("d2", "common common common common x1 y1 z3 z4")));
     assert!(cur >= 1, "stale max_tf < old_wtf must trigger recompute");
 
-    let mut stale2 = TermDictEntry::decode(&rw_c.get(db_c, &dk).unwrap().unwrap()).unwrap();
-    stale2.min_weighted_doc_len = 5; // higher than d1's actual len=4!
-    rw_c.put(db_c, &dk, &stale2.encode()).unwrap();
-    // Grow d1 len 4->5 (old_len=4 < stale 5): `old_len <= entry.min_weighted_doc_len` triggers recompute!
-    let (_, _, _, cur) = run_counted(&mut rw_c, EntityKey(1), Some(&make_row("d1", "common common x1 y1 x2")));
-    assert!(cur >= 1, "stale min_len > old_len must trigger recompute");
-
-    // Also exercise `remove_term_posting` exact-equality (`>= -> >`, `<= -> <`) and defensive stale (`>= -> ==`, `<= -> ==`).
-    // Exact `weighted_tf == max_weighted_tf` with `weighted_doc_len > min_weighted_doc_len` (kills `>= -> >`):
+    // Also exercise `remove_term_posting` exact-equality (`>= -> >`) and defensive stale (`>= -> ==`).
+    // Exact `weighted_tf == max_weighted_tf` (kills `>= -> >`):
     apply_delta(
         &mut rw_c,
         db_c,
@@ -610,29 +608,13 @@ fn update_stored_doc_diff_matches_remove_plus_insert_and_skips_unchanged_terms()
     let (_, _, _, cur) = run_counted(&mut rw_c, EntityKey(5), None);
     assert!(cur >= 1, "remove_term_posting exact max_tf match must trigger recompute");
 
-    // Exact `weighted_doc_len == min_weighted_doc_len` with `weighted_tf < max_weighted_tf` (kills `<= -> <`):
-    apply_delta(&mut rw_c, db_c, &fields, EntityKey(6), None, Some(&make_row("d6", "common r1 r2 r3 r4"))).unwrap();
-    let (_, _, _, cur) = run_counted(&mut rw_c, EntityKey(6), None);
-    assert!(cur >= 1, "remove_term_posting exact min_len match must trigger recompute");
-
     // Stale `max_weighted_tf < posting.weighted_tf` (kills `>= -> ==`):
     let mut stale3 = TermDictEntry::decode(&rw_c.get(db_c, &dk).unwrap().unwrap()).unwrap();
     stale3.max_weighted_tf = 1; // lower than d2's tf=4!
-    stale3.min_weighted_doc_len = 1; // strictly lower than d2's len=8 so RHS is false!
     rw_c.put(db_c, &dk, &stale3.encode()).unwrap();
     let (_, _, _, cur) = run_counted(&mut rw_c, EntityKey(2), None);
     assert!(cur >= 1, "remove_term_posting stale max_tf < old_wtf must trigger recompute");
     assert_eq!(TermDictEntry::decode(&rw_c.get(db_c, &dk).unwrap().unwrap()).unwrap().max_weighted_tf, 2);
-
-    // Stale `min_weighted_doc_len > posting.weighted_doc_len` (kills `<= -> ==`):
-    apply_delta(&mut rw_c, db_c, &fields, EntityKey(4), None, Some(&make_row("d4", "common q1 q2 q3 q4 q5"))).unwrap();
-    let mut stale4 = TermDictEntry::decode(&rw_c.get(db_c, &dk).unwrap().unwrap()).unwrap();
-    stale4.max_weighted_tf = 10; // strictly higher than d1's tf=2 so LHS is false!
-    stale4.min_weighted_doc_len = 6; // strictly higher than d1's actual len=5!
-    rw_c.put(db_c, &dk, &stale4.encode()).unwrap();
-    let (_, _, _, cur) = run_counted(&mut rw_c, EntityKey(1), None);
-    assert!(cur >= 1, "remove_term_posting stale min_len > old_len must trigger recompute");
-    assert_eq!(TermDictEntry::decode(&rw_c.get(db_c, &dk).unwrap().unwrap()).unwrap().min_weighted_doc_len, 6);
     rw_c.commit().unwrap();
 }
 
@@ -643,7 +625,6 @@ fn stage3b_compact_run_levels_and_reduce_run_fanin_bound_open_files() {
             term: term.to_owned(),
             key: EntityKey(ek),
             wtf: 1,
-            weighted_doc_len: 1,
             fpos: TermFieldPositions::default(),
         }];
         spill_hit_run(&mut buf).unwrap()
@@ -890,13 +871,13 @@ fn bmw_uncounted_read_and_prefix_group_initial_target_pruning_account_exact_bloc
     };
     assert_eq!(spy.scans.get(), 1, "open_from_dict does 1 scan");
     // `cb.bucket == 0 == target_bucket`: `block_ub_at` and `block_end_covering` hit `cur_block` with 0 scans!
-    assert!(cur_w2.block_ub_at(&spy, db_adj, EntityKey(1), 2.0).unwrap() > 0.0);
+    assert!(cur_w2.block_ub_at(&spy, db_adj, EntityKey(1), 1, 2.0).unwrap() > 0.0);
     assert_eq!(cur_w2.block_end_covering(&spy, db_adj, EntityKey(1)).unwrap(), 1);
     assert_eq!(cur_w2.block_end_covering(&spy, db_adj, EntityKey(0)).unwrap(), 1);
     assert_eq!(spy.scans.get(), 1, "cb.bucket == target_bucket must do 0 extra scans");
     // `target_bucket == 2 > cb.bucket == 0`: first `block_ub_at` calls `probe_ge` (1 scan), second `block_end_covering`
     // at the same `target_bucket == 2` hits `self.probe` (`qb == target_bucket`) with 0 extra scans!
-    assert_eq!(cur_w2.block_ub_at(&spy, db_adj, EntityKey(260), 2.0).unwrap(), 0.0);
+    assert_eq!(cur_w2.block_ub_at(&spy, db_adj, EntityKey(260), 1, 2.0).unwrap(), 0.0);
     assert_eq!(spy.scans.get(), 2);
     assert_eq!(cur_w2.block_end_covering(&spy, db_adj, EntityKey(260)).unwrap(), (3u64 << BLOCK_SHIFT) - 1);
     assert_eq!(spy.scans.get(), 2, "probe_ge cache hit must do 0 extra scans");

@@ -56,25 +56,43 @@ pub(super) fn build_doc_from_row(row: &PackedRow, fields: &[(FieldId, u16)]) -> 
     Ok(Some(StoredDoc { weighted_doc_len: weighted_doc_len.max(1), field_lens, terms }))
 }
 
-pub(super) fn recompute_dict_bounds_from_blocks<R: KvRead>(txn: &R, db: SubDbHandle, term: &str) -> Result<(u32, u64)> {
+/// Largest weighted term frequency in any block of `term`.
+pub(super) fn max_tf_from_blocks<R: KvRead>(txn: &R, db: SubDbHandle, term: &str) -> Result<u32> {
     let mut prefix = Vec::with_capacity(2 + term.len());
     prefix.push(TAG_BLOCK);
     prefix.extend_from_slice(term.as_bytes());
     prefix.push(0x00);
     let mut cur = txn.cursor(db)?;
     let mut max_tf = 0u32;
-    let mut min_len = u64::MAX;
     let mut step = cur.seek_ge(&prefix)?;
     while let Some((k, v)) = step {
         if k.len() != prefix.len() + 8 || !k.starts_with(&prefix) {
             break;
         }
-        let (btf, blen, _, _) = PostingBlock::decode_header(&v)?;
-        max_tf = max_tf.max(btf);
-        min_len = min_len.min(blen);
+        max_tf = max_tf.max(PostingBlock::decode_header(&v)?.0);
         step = cur.next()?;
     }
-    Ok((max_tf, min_len))
+    Ok(max_tf)
+}
+
+/// Records the length of the document at `offset` of `bucket`, or removes it.
+fn set_doc_length<W: KvMut>(txn: &mut W, db: SubDbHandle, bucket: u64, offset: u8, len: Option<u64>) -> Result<()> {
+    let key = length_key(bucket);
+    let mut entries = txn.get_with(db, &key, decode_length_block)?.unwrap_or_default();
+    match (entries.binary_search_by_key(&offset, |&(o, _)| o), len) {
+        (Ok(idx), Some(len)) => entries[idx].1 = len,
+        (Err(idx), Some(len)) => entries.insert(idx, (offset, len)),
+        (Ok(idx), None) => {
+            entries.remove(idx);
+        }
+        (Err(_), None) => {}
+    }
+    if entries.is_empty() {
+        txn.del(db, &key)?;
+    } else {
+        txn.put(db, &key, &encode_length_block(&entries))?;
+    }
+    Ok(())
 }
 
 pub(super) fn remove_term_posting<W: KvMut>(
@@ -117,10 +135,8 @@ pub(super) fn remove_term_posting<W: KvMut>(
         if entry.doc_freq == 0 {
             txn.del(db, &dk)?;
         } else {
-            if posting.weighted_tf >= entry.max_weighted_tf || posting.weighted_doc_len <= entry.min_weighted_doc_len {
-                let (mtf, mlen) = recompute_dict_bounds_from_blocks(txn, db, term)?;
-                entry.max_weighted_tf = mtf;
-                entry.min_weighted_doc_len = mlen;
+            if posting.weighted_tf >= entry.max_weighted_tf {
+                entry.max_weighted_tf = max_tf_from_blocks(txn, db, term)?;
             }
             txn.put(db, &dk, &entry.encode())?;
         }
@@ -140,7 +156,7 @@ pub(super) fn insert_term_posting<W: KvMut>(
     let bk = block_key(term, bucket);
     let mut blk = match txn.get(db, &bk)?.map(std::borrow::Cow::into_owned) {
         Some(raw) => PostingBlock::decode(&raw)?,
-        None => PostingBlock { max_weighted_tf: 0, min_weighted_doc_len: u64::MAX, postings: Vec::new() },
+        None => PostingBlock { max_weighted_tf: 0, postings: Vec::new() },
     };
     match blk.postings.binary_search_by_key(&offset, |p| p.offset) {
         Ok(idx) => blk.postings[idx] = posting,
@@ -163,11 +179,10 @@ pub(super) fn insert_term_posting<W: KvMut>(
     let dk = dict_key(term);
     let mut entry = match txn.get(db, &dk)?.map(std::borrow::Cow::into_owned) {
         Some(raw) => TermDictEntry::decode(&raw)?,
-        None => TermDictEntry { doc_freq: 0, max_weighted_tf: 0, min_weighted_doc_len: u64::MAX },
+        None => TermDictEntry { doc_freq: 0, max_weighted_tf: 0 },
     };
     entry.doc_freq = entry.doc_freq.saturating_add(1);
     entry.max_weighted_tf = entry.max_weighted_tf.max(posting.weighted_tf);
-    entry.min_weighted_doc_len = entry.min_weighted_doc_len.min(posting.weighted_doc_len);
     txn.put(db, &dk, &entry.encode())?;
     Ok(())
 }
@@ -188,23 +203,11 @@ pub(super) fn remove_stored_doc<W: KvMut>(
         *s = s.saturating_sub(fl);
     }
 
-    // Remove length entry.
-    let lk = length_key(bucket);
-    if let Some(raw) = txn.get(db, &lk)?.map(std::borrow::Cow::into_owned) {
-        let mut entries = decode_length_block(&raw)?;
-        if let Ok(idx) = entries.binary_search_by_key(&offset, |&(o, _)| o) {
-            entries.remove(idx);
-            if entries.is_empty() {
-                txn.del(db, &lk)?;
-            } else {
-                txn.put(db, &lk, &encode_length_block(&entries))?;
-            }
-        }
-    }
+    set_doc_length(txn, db, bucket, offset, None)?;
 
     // Remove postings, positional skip entries & update dict.
     for (term, old_wtf, _) in &old_doc.terms {
-        let posting = Posting { offset, weighted_tf: *old_wtf, weighted_doc_len: old_doc.weighted_doc_len };
+        let posting = Posting { offset, weighted_tf: *old_wtf };
         remove_term_posting(txn, db, bucket, term, posting)?;
     }
 
@@ -228,21 +231,11 @@ pub(super) fn insert_stored_doc<W: KvMut>(
         *s = s.saturating_add(fl);
     }
 
-    // Insert length entry.
-    let lk = length_key(bucket);
-    let mut entries = match txn.get(db, &lk)?.map(std::borrow::Cow::into_owned) {
-        Some(raw) => decode_length_block(&raw)?,
-        None => Vec::new(),
-    };
-    match entries.binary_search_by_key(&offset, |&(o, _)| o) {
-        Ok(idx) => entries[idx].1 = doc.weighted_doc_len,
-        Err(idx) => entries.insert(idx, (offset, doc.weighted_doc_len)),
-    }
-    txn.put(db, &lk, &encode_length_block(&entries))?;
+    set_doc_length(txn, db, bucket, offset, Some(doc.weighted_doc_len))?;
 
     // Insert postings, positional skip entries & update dict.
     for (term, wtf, fpos) in &doc.terms {
-        let posting = Posting { offset, weighted_tf: *wtf, weighted_doc_len: doc.weighted_doc_len };
+        let posting = Posting { offset, weighted_tf: *wtf };
         insert_term_posting(txn, db, bucket, term, posting, fpos)?;
     }
 
@@ -252,10 +245,9 @@ pub(super) fn insert_stored_doc<W: KvMut>(
 
 /// Applies an in-place two-pointer diff between two sorted `StoredDoc`s for the same `key`.
 ///
-/// Unchanged terms (`old_wtf == new_wtf`, same `weighted_doc_len`, and identical `fpos`) perform
-/// zero KV reads and zero KV writes. Kept terms whose posting changed never trigger a full
-/// `recompute_dict_bounds_from_blocks` scan unless their `weighted_tf` actually fell from
-/// `>= max_weighted_tf` or their `weighted_doc_len` rose from `<= min_weighted_doc_len`.
+/// Unchanged terms (`old_wtf == new_wtf` and identical `fpos`) perform zero KV reads and zero KV writes,
+/// also when the document's length changed. Kept terms whose posting changed never trigger a full
+/// `max_tf_from_blocks` scan unless their `weighted_tf` actually fell from `>= max_weighted_tf`.
 pub(super) fn update_stored_doc_diff<W: KvMut>(
     txn: &mut W,
     db: SubDbHandle,
@@ -276,18 +268,8 @@ pub(super) fn update_stored_doc_diff<W: KvMut>(
         *s = s.saturating_add(fl);
     }
 
-    let doc_len_changed = old_doc.weighted_doc_len != new_doc.weighted_doc_len;
-    if doc_len_changed {
-        let lk = length_key(bucket);
-        let mut entries = match txn.get(db, &lk)?.map(std::borrow::Cow::into_owned) {
-            Some(raw) => decode_length_block(&raw)?,
-            None => Vec::new(),
-        };
-        match entries.binary_search_by_key(&offset, |&(o, _)| o) {
-            Ok(idx) => entries[idx].1 = new_doc.weighted_doc_len,
-            Err(idx) => entries.insert(idx, (offset, new_doc.weighted_doc_len)),
-        }
-        txn.put(db, &lk, &encode_length_block(&entries))?;
+    if old_doc.weighted_doc_len != new_doc.weighted_doc_len {
+        set_doc_length(txn, db, bucket, offset, Some(new_doc.weighted_doc_len))?;
     }
 
     let mut i = 0usize;
@@ -302,31 +284,29 @@ pub(super) fn update_stored_doc_diff<W: KvMut>(
         match cmp {
             Ordering::Less => {
                 let (term, old_wtf, _) = &old_doc.terms[i];
-                let posting = Posting { offset, weighted_tf: *old_wtf, weighted_doc_len: old_doc.weighted_doc_len };
+                let posting = Posting { offset, weighted_tf: *old_wtf };
                 remove_term_posting(txn, db, bucket, term, posting)?;
                 i += 1;
             }
             Ordering::Greater => {
                 let (term, new_wtf, new_fpos) = &new_doc.terms[j];
-                let posting = Posting { offset, weighted_tf: *new_wtf, weighted_doc_len: new_doc.weighted_doc_len };
+                let posting = Posting { offset, weighted_tf: *new_wtf };
                 insert_term_posting(txn, db, bucket, term, posting, new_fpos)?;
                 j += 1;
             }
             Ordering::Equal => {
                 let (term, old_wtf, old_fpos) = &old_doc.terms[i];
                 let (_, new_wtf, new_fpos) = &new_doc.terms[j];
-                let posting_changed = *old_wtf != *new_wtf || doc_len_changed;
+                let posting_changed = *old_wtf != *new_wtf;
                 let pos_changed = old_fpos != new_fpos;
 
                 if posting_changed {
                     let bk = block_key(term, bucket);
                     let mut blk = match txn.get(db, &bk)?.map(std::borrow::Cow::into_owned) {
                         Some(raw) => PostingBlock::decode(&raw)?,
-                        None => {
-                            PostingBlock { max_weighted_tf: 0, min_weighted_doc_len: u64::MAX, postings: Vec::new() }
-                        }
+                        None => PostingBlock { max_weighted_tf: 0, postings: Vec::new() },
                     };
-                    let posting = Posting { offset, weighted_tf: *new_wtf, weighted_doc_len: new_doc.weighted_doc_len };
+                    let posting = Posting { offset, weighted_tf: *new_wtf };
                     match blk.postings.binary_search_by_key(&offset, |p| p.offset) {
                         Ok(idx) => blk.postings[idx] = posting,
                         Err(idx) => blk.postings.insert(idx, posting),
@@ -337,28 +317,13 @@ pub(super) fn update_stored_doc_diff<W: KvMut>(
                     let dk = dict_key(term);
                     if let Some(raw) = txn.get(db, &dk)?.map(std::borrow::Cow::into_owned) {
                         let mut entry = TermDictEntry::decode(&raw)?;
-                        let needs_recompute = (*new_wtf < *old_wtf && *old_wtf >= entry.max_weighted_tf)
-                            || (new_doc.weighted_doc_len > old_doc.weighted_doc_len
-                                && old_doc.weighted_doc_len <= entry.min_weighted_doc_len);
-                        let mut dict_dirty = false;
-                        if needs_recompute {
-                            let (mtf, mlen) = recompute_dict_bounds_from_blocks(txn, db, term)?;
-                            if entry.max_weighted_tf != mtf || entry.min_weighted_doc_len != mlen {
-                                entry.max_weighted_tf = mtf;
-                                entry.min_weighted_doc_len = mlen;
-                                dict_dirty = true;
-                            }
+                        let max_tf = if *new_wtf < *old_wtf && *old_wtf >= entry.max_weighted_tf {
+                            max_tf_from_blocks(txn, db, term)?
                         } else {
-                            if *new_wtf > entry.max_weighted_tf {
-                                entry.max_weighted_tf = *new_wtf;
-                                dict_dirty = true;
-                            }
-                            if new_doc.weighted_doc_len < entry.min_weighted_doc_len {
-                                entry.min_weighted_doc_len = new_doc.weighted_doc_len;
-                                dict_dirty = true;
-                            }
-                        }
-                        if dict_dirty {
+                            entry.max_weighted_tf.max(*new_wtf)
+                        };
+                        if max_tf != entry.max_weighted_tf {
+                            entry.max_weighted_tf = max_tf;
                             txn.put(db, &dk, &entry.encode())?;
                         }
                     }
@@ -447,7 +412,6 @@ pub(super) struct RebuildTermHit {
     pub(super) term: String,
     pub(super) key: EntityKey,
     pub(super) wtf: u32,
-    pub(super) weighted_doc_len: u64,
     pub(super) fpos: TermFieldPositions,
 }
 
@@ -484,7 +448,6 @@ pub(super) fn write_hit_record(w: &mut BufWriter<File>, hit: &RebuildTermHit) ->
     w.write_all(hit.term.as_bytes()).map_err(io_err)?;
     w.write_all(&hit.key.0.to_le_bytes()).map_err(io_err)?;
     w.write_all(&hit.wtf.to_le_bytes()).map_err(io_err)?;
-    w.write_all(&hit.weighted_doc_len.to_le_bytes()).map_err(io_err)?;
     let fcount = u32::try_from(hit.fpos.len())
         .map_err(|_| ElmdbError::new(ErrorCode::ResourceLimit, "field positions overflow"))?;
     w.write_all(&fcount.to_le_bytes()).map_err(io_err)?;
@@ -513,12 +476,11 @@ pub(super) fn read_hit_record(r: &mut BufReader<File>) -> Result<Option<RebuildT
     r.read_exact(&mut term_bytes).map_err(io_err)?;
     let term = String::from_utf8(term_bytes)
         .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid utf8 term in rebuild run"))?;
-    let mut fixed = [0u8; 24];
+    let mut fixed = [0u8; 16];
     r.read_exact(&mut fixed).map_err(io_err)?;
     let key = EntityKey(u64::from_le_bytes(fixed[0..8].try_into().expect("8")));
     let wtf = u32::from_le_bytes(fixed[8..12].try_into().expect("4"));
-    let weighted_doc_len = u64::from_le_bytes(fixed[12..20].try_into().expect("8"));
-    let fcount = u32::from_le_bytes(fixed[20..24].try_into().expect("4")) as usize;
+    let fcount = u32::from_le_bytes(fixed[12..16].try_into().expect("4")) as usize;
     let mut fpos = Vec::with_capacity(fcount);
     for _ in 0..fcount {
         let mut hdr = [0u8; 5];
@@ -536,7 +498,7 @@ pub(super) fn read_hit_record(r: &mut BufReader<File>) -> Result<Option<RebuildT
         }
         fpos.push((fi, positions));
     }
-    Ok(Some(RebuildTermHit { term, key, wtf, weighted_doc_len, fpos }))
+    Ok(Some(RebuildTermHit { term, key, wtf, fpos }))
 }
 
 pub(super) fn spill_hit_run(hits: &mut Vec<RebuildTermHit>) -> Result<File> {
@@ -719,12 +681,11 @@ pub(super) fn rebuild_sorted_with_limits<W: KvWrite>(
 
             write_kv_record(&mut docs_w, &doc_key(ek), &doc.encode()?)?;
 
-            let wdl = doc.weighted_doc_len;
             for (term, wtf, fpos) in doc.terms {
                 let est =
                     64 + term.len() + fpos.iter().map(|(_, p)| 24 + p.len() * size_of::<WordSpan>()).sum::<usize>();
                 hit_buf_bytes = hit_buf_bytes.saturating_add(est);
-                hit_buf.push(RebuildTermHit { term, key: ek, wtf, weighted_doc_len: wdl, fpos });
+                hit_buf.push(RebuildTermHit { term, key: ek, wtf, fpos });
             }
             if hit_buf_bytes >= spill_bytes {
                 run_levels[0].push(spill_hit_run(&mut hit_buf)?);
@@ -744,9 +705,9 @@ pub(super) fn rebuild_sorted_with_limits<W: KvWrite>(
     let mut pos_w = BufWriter::with_capacity(REBUILD_IO_BUF_BYTES, tempfile::tempfile().map_err(io_err)?);
 
     let mut cur_term: Option<String> = None;
-    let mut cur_dict = TermDictEntry { doc_freq: 0, max_weighted_tf: 0, min_weighted_doc_len: u64::MAX };
+    let mut cur_dict = TermDictEntry { doc_freq: 0, max_weighted_tf: 0 };
     let mut cur_bucket: Option<u64> = None;
-    let mut cur_block = PostingBlock { max_weighted_tf: 0, min_weighted_doc_len: u64::MAX, postings: Vec::new() };
+    let mut cur_block = PostingBlock { max_weighted_tf: 0, postings: Vec::new() };
     let mut cur_pos = PosBlock { entries: Vec::new() };
 
     let flush_bucket = |term: &str,
@@ -764,7 +725,6 @@ pub(super) fn rebuild_sorted_with_limits<W: KvWrite>(
         write_kv_record(pw, &pos_key(term, bucket), &pblk.encode())?;
         blk.postings.clear();
         blk.max_weighted_tf = 0;
-        blk.min_weighted_doc_len = u64::MAX;
         pblk.entries.clear();
         Ok(())
     };
@@ -780,7 +740,7 @@ pub(super) fn rebuild_sorted_with_limits<W: KvWrite>(
                 write_kv_record(&mut dict_w, &dict_key(&prev_term), &cur_dict.encode())?;
             }
             cur_term = Some(hit.term);
-            cur_dict = TermDictEntry { doc_freq: 0, max_weighted_tf: 0, min_weighted_doc_len: u64::MAX };
+            cur_dict = TermDictEntry { doc_freq: 0, max_weighted_tf: 0 };
             cur_bucket = Some(bucket);
         } else if cur_bucket != Some(bucket) {
             if let Some(prev_b) = cur_bucket.take() {
@@ -791,8 +751,7 @@ pub(super) fn rebuild_sorted_with_limits<W: KvWrite>(
         }
         cur_dict.doc_freq = cur_dict.doc_freq.saturating_add(1);
         cur_dict.max_weighted_tf = cur_dict.max_weighted_tf.max(hit.wtf);
-        cur_dict.min_weighted_doc_len = cur_dict.min_weighted_doc_len.min(hit.weighted_doc_len);
-        cur_block.postings.push(Posting { offset, weighted_tf: hit.wtf, weighted_doc_len: hit.weighted_doc_len });
+        cur_block.postings.push(Posting { offset, weighted_tf: hit.wtf });
         cur_pos.entries.push((offset, hit.fpos));
         Ok(())
     };

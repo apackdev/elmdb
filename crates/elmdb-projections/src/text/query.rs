@@ -308,8 +308,43 @@ pub const MAX_PREFIX_EXPANSIONS: usize = 64;
 pub(super) struct BlockMeta {
     pub(super) bucket: u64,
     pub(super) max_tf: u32,
-    pub(super) min_len: u64,
     pub(super) max_off: u8,
+}
+
+/// Document lengths, read a bucket at a time. Every term of a bucket shares them, so one record serves both
+/// the bounds of all its posting blocks and the scores of its documents.
+#[derive(Default)]
+pub(super) struct DocLengths {
+    bucket: Option<u64>,
+    lens: Vec<(u8, u64)>,
+    shortest: u64,
+}
+
+impl DocLengths {
+    fn load<R: KvRead>(&mut self, txn: &R, db: SubDbHandle, bucket: u64) -> Result<()> {
+        if self.bucket != Some(bucket) {
+            self.lens = txn.get_with(db, &length_key(bucket), decode_length_block)?.unwrap_or_default();
+            self.shortest = self.lens.iter().map(|&(_, len)| len).min().unwrap_or(0);
+            self.bucket = Some(bucket);
+        }
+        Ok(())
+    }
+
+    /// Length of the shortest document in the bucket of `key`. No document there scores higher for a term
+    /// than one of this length would.
+    pub(super) fn shortest_near<R: KvRead>(&mut self, txn: &R, db: SubDbHandle, key: EntityKey) -> Result<u64> {
+        self.load(txn, db, key.0 >> BLOCK_SHIFT)?;
+        Ok(self.shortest)
+    }
+
+    pub(super) fn of<R: KvRead>(&mut self, txn: &R, db: SubDbHandle, key: EntityKey) -> Result<u64> {
+        self.load(txn, db, key.0 >> BLOCK_SHIFT)?;
+        let offset = (key.0 & ((1u64 << BLOCK_SHIFT) - 1)) as u8;
+        let idx = self.lens.binary_search_by_key(&offset, |&(o, _)| o).map_err(|_| {
+            ElmdbError::new(ErrorCode::Corrupted, format!("text index has no length for entity {}", key.0))
+        })?;
+        Ok(self.lens[idx].1)
+    }
 }
 
 /// Lazy Block-Max WAND cursor over a single term's BP128 posting blocks:
@@ -350,7 +385,8 @@ impl BmwTermCursor {
         }
         let avgdl = (stats.total_weighted_len as f64 / stats.doc_count.max(1) as f64).max(1.0);
         let idf = bm25_idf(stats.doc_count, dict.doc_freq);
-        let term_ub = bm25_term_score(idf, dict.max_weighted_tf, dict.min_weighted_doc_len, avgdl);
+        // No document is shorter than one word. Tighter bounds come from each bucket's lengths.
+        let term_ub = bm25_term_score(idf, dict.max_weighted_tf, 1, avgdl);
 
         let prefix_len = 2 + term.len();
         let mut key_buf = Vec::with_capacity(prefix_len + 8);
@@ -398,8 +434,8 @@ impl BmwTermCursor {
         if bucket >= MAX_VALID_BUCKET {
             return Err(ElmdbError::new(ErrorCode::Corrupted, "posting block bucket out of u64 key range"));
         }
-        let (max_tf, min_len, max_off, _) = PostingBlock::decode_header(v)?;
-        Ok(BlockMeta { bucket, max_tf, min_len, max_off })
+        let (max_tf, max_off, _) = PostingBlock::decode_header(v)?;
+        Ok(BlockMeta { bucket, max_tf, max_off })
     }
 
     /// Counts posting blocks in the half-open bucket interval `[lo_inc, hi_exc)`.
@@ -482,6 +518,7 @@ impl BmwTermCursor {
         txn: &R,
         db: SubDbHandle,
         target: EntityKey,
+        shortest: u64,
         avgdl: f64,
     ) -> Result<f64> {
         if self.eof {
@@ -490,14 +527,14 @@ impl BmwTermCursor {
         let target_bucket = target.0 >> BLOCK_SHIFT;
         if let Some(cb) = self.cur_block {
             match cb.bucket.cmp(&target_bucket) {
-                Ordering::Equal => return Ok(bm25_term_score(self.idf, cb.max_tf, cb.min_len, avgdl)),
+                Ordering::Equal => return Ok(bm25_term_score(self.idf, cb.max_tf, shortest, avgdl)),
                 Ordering::Greater => return Ok(0.0),
                 Ordering::Less => {}
             }
         }
         let (first, _) = self.probe_ge(txn, db, target_bucket)?;
         match first {
-            Some(b) if b.bucket == target_bucket => Ok(bm25_term_score(self.idf, b.max_tf, b.min_len, avgdl)),
+            Some(b) if b.bucket == target_bucket => Ok(bm25_term_score(self.idf, b.max_tf, shortest, avgdl)),
             _ => Ok(0.0),
         }
     }
@@ -623,7 +660,7 @@ impl BmwTermCursor {
                 if bucket >= MAX_VALID_BUCKET {
                     return Err(ElmdbError::new(ErrorCode::Corrupted, "posting block bucket out of u64 key range"));
                 }
-                let (max_tf, min_len, max_off, _) = PostingBlock::decode_header(v)?;
+                let (max_tf, max_off, _) = PostingBlock::decode_header(v)?;
                 // mutant-skip: replace \| with \^ in BmwTermCursor::advance_to (as above)
                 if bucket == target_bucket && ((bucket << BLOCK_SHIFT) | (max_off as u64)) < target.0 {
                     extra_pruned += 1;
@@ -638,7 +675,7 @@ impl BmwTermCursor {
                 };
                 if pidx < self.decoded.len() {
                     let p = self.decoded[pidx];
-                    next_block = Some(BlockMeta { bucket, max_tf, min_len, max_off });
+                    next_block = Some(BlockMeta { bucket, max_tf, max_off });
                     // mutant-skip: replace \| with \^ in BmwTermCursor::advance_to (as above)
                     next_doc = Some(EntityKey((bucket << BLOCK_SHIFT) | (p.offset as u64)));
                     next_posting = Some(p);
@@ -744,11 +781,12 @@ impl PrefixGroupCursor {
         txn: &R,
         db: SubDbHandle,
         target: EntityKey,
+        shortest: u64,
         avgdl: f64,
     ) -> Result<f64> {
         let mut best = 0.0f64;
         for c in &mut self.children {
-            best = best.max(c.block_ub_at(txn, db, target, avgdl)?);
+            best = best.max(c.block_ub_at(txn, db, target, shortest, avgdl)?);
         }
         Ok(best)
     }
@@ -761,13 +799,13 @@ impl PrefixGroupCursor {
         Ok(min_end)
     }
 
-    pub(super) fn score_at(&self, doc: EntityKey, avgdl: f64) -> f64 {
+    pub(super) fn score_at(&self, doc: EntityKey, doc_len: u64, avgdl: f64) -> f64 {
         let mut best = 0.0f64;
         for c in &self.children {
             if c.cur_doc == Some(doc)
                 && let Some(p) = c.cur_posting
             {
-                best = best.max(bm25_term_score(c.idf, p.weighted_tf, p.weighted_doc_len, avgdl));
+                best = best.max(bm25_term_score(c.idf, p.weighted_tf, doc_len, avgdl));
             }
         }
         best
@@ -836,19 +874,26 @@ impl CompoundCursor {
         self.best(whole, self.parts.iter().map(QueryTermCursor::term_ub).sum())
     }
 
-    fn score_at(&self, doc: EntityKey, avgdl: f64) -> f64 {
-        let whole = self.whole.as_ref().map_or(0.0, |c| c.score_at(doc, avgdl));
-        self.best(whole, self.parts.iter().map(|c| c.score_at(doc, avgdl)).sum())
+    fn score_at(&self, doc: EntityKey, doc_len: u64, avgdl: f64) -> f64 {
+        let whole = self.whole.as_ref().map_or(0.0, |c| c.score_at(doc, doc_len, avgdl));
+        self.best(whole, self.parts.iter().map(|c| c.score_at(doc, doc_len, avgdl)).sum())
     }
 
-    fn block_ub_at<R: KvRead>(&mut self, txn: &R, db: SubDbHandle, target: EntityKey, avgdl: f64) -> Result<f64> {
+    fn block_ub_at<R: KvRead>(
+        &mut self,
+        txn: &R,
+        db: SubDbHandle,
+        target: EntityKey,
+        shortest: u64,
+        avgdl: f64,
+    ) -> Result<f64> {
         let mut whole = 0.0;
         if let Some(c) = &mut self.whole {
-            whole = c.block_ub_at(txn, db, target, avgdl)?;
+            whole = c.block_ub_at(txn, db, target, shortest, avgdl)?;
         }
         let mut parts = 0.0;
         for c in &mut self.parts {
-            parts += c.block_ub_at(txn, db, target, avgdl)?;
+            parts += c.block_ub_at(txn, db, target, shortest, avgdl)?;
         }
         Ok(self.best(whole, parts))
     }
@@ -1013,12 +1058,13 @@ impl QueryTermCursor {
         txn: &R,
         db: SubDbHandle,
         target: EntityKey,
+        shortest: u64,
         avgdl: f64,
     ) -> Result<f64> {
         match self {
-            Self::Single(c) => c.block_ub_at(txn, db, target, avgdl),
-            Self::Prefix(g) => g.block_ub_at(txn, db, target, avgdl),
-            Self::Compound(c) => c.block_ub_at(txn, db, target, avgdl),
+            Self::Single(c) => c.block_ub_at(txn, db, target, shortest, avgdl),
+            Self::Prefix(g) => g.block_ub_at(txn, db, target, shortest, avgdl),
+            Self::Compound(c) => c.block_ub_at(txn, db, target, shortest, avgdl),
         }
     }
 
@@ -1030,19 +1076,19 @@ impl QueryTermCursor {
         }
     }
 
-    pub(super) fn score_at(&self, doc: EntityKey, avgdl: f64) -> f64 {
+    pub(super) fn score_at(&self, doc: EntityKey, doc_len: u64, avgdl: f64) -> f64 {
         match self {
             Self::Single(c) => {
                 if c.cur_doc == Some(doc)
                     && let Some(p) = c.cur_posting
                 {
-                    bm25_term_score(c.idf, p.weighted_tf, p.weighted_doc_len, avgdl)
+                    bm25_term_score(c.idf, p.weighted_tf, doc_len, avgdl)
                 } else {
                     0.0
                 }
             }
-            Self::Prefix(g) => g.score_at(doc, avgdl),
-            Self::Compound(c) => c.score_at(doc, avgdl),
+            Self::Prefix(g) => g.score_at(doc, doc_len, avgdl),
+            Self::Compound(c) => c.score_at(doc, doc_len, avgdl),
         }
     }
 
@@ -1272,6 +1318,7 @@ pub fn search_bmw_full_budgeted<R: KvRead>(
     let init_heap_cap = top_k.min(stats.doc_count as usize).min(64);
     let mut term_scores: Vec<f64> = vec![0.0; words.len()];
     let mut heap: BinaryHeap<HeapHit> = BinaryHeap::with_capacity(init_heap_cap);
+    let mut lengths = DocLengths::default();
     let mut steps: usize = 0;
 
     loop {
@@ -1334,9 +1381,17 @@ pub fn search_bmw_full_budgeted<R: KvRead>(
 
         // Block-Max upper-bound check before scoring or aligning!
         if heap.len() == top_k {
-            let mut block_sum = 0.0;
-            for (_, c) in &mut cursors[..=pivot_idx] {
-                block_sum += c.block_ub_at(txn, db, pivot_doc, avgdl)?;
+            let mut bound_for = |shortest: u64| -> Result<f64> {
+                let mut sum = 0.0;
+                for (_, c) in &mut cursors[..=pivot_idx] {
+                    sum += c.block_ub_at(txn, db, pivot_doc, shortest, avgdl)?;
+                }
+                Ok(sum)
+            };
+            // Term frequencies alone often rule a block out, which saves reading the bucket's lengths.
+            let mut block_sum = bound_for(1)?;
+            if block_sum + eps >= threshold {
+                block_sum = bound_for(lengths.shortest_near(txn, db, pivot_doc)?)?;
             }
             if block_sum + eps < threshold {
                 // Skip safely past the shallowest block boundary covering `pivot_doc`, clamped by the
@@ -1409,8 +1464,9 @@ pub fn search_bmw_full_budgeted<R: KvRead>(
                     // Sum term contributions in fixed ascending query-term order (never cursor-pivot
                     // order!) so BM25F scores are 100% bit-identical across every `top_k`, cursor
                     // page, and platform!
+                    let doc_len = lengths.of(txn, db, pivot_doc)?;
                     for (qidx, c) in &cursors[..=pivot_idx] {
-                        term_scores[*qidx] = c.score_at(pivot_doc, avgdl);
+                        term_scores[*qidx] = c.score_at(pivot_doc, doc_len, avgdl);
                     }
                     let mut score = 0.0;
                     for s in &mut term_scores {

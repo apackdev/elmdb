@@ -2,10 +2,11 @@
 //!
 //! Table tags inside the index's pooled `SubDbSlot`:
 //! - `0x00` -> `TextStats { doc_count: u64, total_weighted_len: u64, field_len_totals: Vec<u64> }`
-//! - `0x01 || term_utf8` -> `TermDictEntry { doc_freq: u32, max_weighted_tf: u32, min_weighted_doc_len: u64 }`
-//! - `0x02 || term_utf8 || 0x00 || bucket(u64 BE)` -> BP128 fixed-128-doc bitpacked frame (`BlockMaxHeader(18B)` + bitpacked deltas, weighted TFs, weighted doc lengths)
+//! - `0x01 || term_utf8` -> `TermDictEntry { doc_freq: u32, max_weighted_tf: u32 }`
+//! - `0x02 || term_utf8 || 0x00 || bucket(u64 BE)` -> BP128 fixed-128-doc bitpacked frame (`BlockMaxHeader(9B)` + bitpacked deltas and weighted TFs)
 //! - `0x03 || EntityKey(8B BE)` -> bounded-zstd binary `StoredDoc` (exact incremental delta & exhaustive reference)
-//! - `0x04 || bucket(u64 BE)` -> compact `(offset: u8, weighted_doc_len: u64)` table for O(1) length lookup
+//! - `0x04 || bucket(u64 BE)` -> weighted length of every document in the bucket. Postings do not repeat it, so a
+//!   change of one word rewrites this record instead of a block for each word of the document
 //! - `0x05 || term_utf8 || 0x00 || bucket(u64 BE)` -> `PosBlock` with O(log count) binary-searchable offset directory for zero-zstd phrase verification.
 //!   A position carries the number of words the term covers there, when that is more than one
 

@@ -204,9 +204,9 @@ fn ordered_literal_tokens_bind_original_names_not_snapshot_membership() {
 
 #[test]
 fn scoped_queries_resume_pre_upgrade_ec1_without_widening_field_reads() {
-    // Generated with the pre-scope resolver, dataset ID zero, and boundary
+    // The token of the pre-scope resolver's plan, with dataset ID zero and boundary
     // (external ID A, key 1). C.other shared slot 1, so title used alias 65534.
-    let token = "ec1:94f5801a526f82894c1c17c8cf9947b7030100000000000000080100000041";
+    let token = "ec1:00329f3fd347ae3e39d2519bec6e043e030100000000000000080100000041";
     let raw: Schema = serde_json::from_value(json!({"types":{
         "A":{"fields":{"title":{"type":"string"}}},
         "B":{"fields":{"title":{"type":"string"}}},

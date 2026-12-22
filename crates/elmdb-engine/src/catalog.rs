@@ -641,29 +641,35 @@ pub struct SchemaDiff {
     pub retired_trees: Vec<String>,
 }
 
-#[derive(Default)]
-struct CompiledSchemaCache(std::sync::OnceLock<std::sync::Arc<CompiledSchemaLookup>>);
+/// A value derived from a [`CompiledSchema`], filled on first use.
+struct CompiledSchemaCache<T>(std::sync::OnceLock<T>);
 
-impl std::fmt::Debug for CompiledSchemaCache {
+impl<T> Default for CompiledSchemaCache<T> {
+    fn default() -> Self {
+        Self(std::sync::OnceLock::new())
+    }
+}
+
+impl<T> std::fmt::Debug for CompiledSchemaCache<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("CompiledSchemaCache(..)")
     }
 }
 
-impl Clone for CompiledSchemaCache {
+impl<T> Clone for CompiledSchemaCache<T> {
     fn clone(&self) -> Self {
-        // Fresh empty cache on clone so mutating `pub` fields on a cloned schema can never serve stale lookups.
+        // Fresh empty cache on clone so mutating `pub` fields on a cloned schema can never serve stale values.
         Self::default()
     }
 }
 
-impl PartialEq for CompiledSchemaCache {
+impl<T> PartialEq for CompiledSchemaCache<T> {
     fn eq(&self, _other: &Self) -> bool {
         true
     }
 }
 
-impl Eq for CompiledSchemaCache {}
+impl<T> Eq for CompiledSchemaCache<T> {}
 
 #[derive(Debug)]
 struct CompiledSchemaLookup {
@@ -781,7 +787,12 @@ pub struct CompiledSchema {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retained_vectors: Vec<IndexDef>,
     #[serde(skip)]
-    lookup: CompiledSchemaCache,
+    lookup: CompiledSchemaCache<std::sync::Arc<CompiledSchemaLookup>>,
+    /// Digest of the logical definitions, see [`CompiledSchema::logical_digest`]. It must depend only
+    /// on what cannot change in place: index maintenance edits `epoch` and an index's `tree_gen` on a
+    /// live schema, so neither may be hashed.
+    #[serde(skip)]
+    digest: CompiledSchemaCache<[u8; 32]>,
 }
 
 impl CompiledSchema {
@@ -812,11 +823,19 @@ impl CompiledSchema {
             dataset_id: [0; 16],
             hook_catalog: None,
             lookup: CompiledSchemaCache::default(),
+            digest: CompiledSchemaCache::default(),
         }
     }
 
     pub fn invalidate_lookup(&mut self) {
         self.lookup = CompiledSchemaCache::default();
+        self.digest = CompiledSchemaCache::default();
+    }
+
+    /// Digest of the logical definitions. The first call runs `compute`; later calls return its value.
+    /// `compute` must leave out `epoch` and every `tree_gen`, which change without a new schema.
+    pub fn logical_digest(&self, compute: impl FnOnce(&Self) -> [u8; 32]) -> &[u8; 32] {
+        self.digest.0.get_or_init(|| compute(self))
     }
 
     #[inline]
@@ -2425,6 +2444,19 @@ pub fn merge_additive_schema(base: &CompiledSchema, partial: &RawSchema) -> Resu
 #[cfg(test)]
 mod capability_tests {
     use super::*;
+
+    #[test]
+    fn logical_digest_is_computed_once_per_compiled_schema() {
+        let schema = CompiledSchema::empty();
+        assert_eq!(schema.logical_digest(|_| [1; 32]), &[1; 32]);
+        assert_eq!(schema.logical_digest(|_| [2; 32]), &[1; 32]);
+        // A copy may be edited before use, so it starts without a digest.
+        let mut copy = schema.clone();
+        assert_eq!(copy.logical_digest(|_| [3; 32]), &[3; 32]);
+        assert_eq!(copy, schema);
+        copy.invalidate_lookup();
+        assert_eq!(copy.logical_digest(|_| [4; 32]), &[4; 32]);
+    }
 
     #[test]
     fn field_capabilities_cover_all_field_kinds() {

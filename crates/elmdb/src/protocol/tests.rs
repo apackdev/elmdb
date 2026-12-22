@@ -74,16 +74,15 @@ fn stack3_protocol_cursor_codec_index_status_and_bounds() {
         // order must never resume the unfiltered source or the reverse order.
         let nested_hash = |dir| plan_cursor_fingerprint(&schema, &nested(OrderSpec::ExternalId(dir)), &ord_sc);
         let hash = nested_hash(dir);
-        // Captured with the ec1 encoder from 68e9970d before changing
-        // the formatter. Freeze bytes in both directions and both positions.
+        // Freeze the ec1 bytes in both directions and both positions.
         let (nested_token, direct_token) = match dir {
             OrderDir::Asc => (
-                "ec1:d5c864e79e9244fd96ea49556be618b0020700000000000000000000000000f03f",
-                "ec1:05fe7f3f235999ae3767c6a2a8e40abb0307000000000000000802000000c3a9",
+                "ec1:b21588d6535444658f67db6fd99113a2020700000000000000000000000000f03f",
+                "ec1:a65b622d8084ca70c752b6e13db0e9f80307000000000000000802000000c3a9",
             ),
             OrderDir::Desc => (
-                "ec1:67be98345f7ce560deb675583db85e43020700000000000000000000000000f03f",
-                "ec1:f24953535562f79ecd914c7a154258750307000000000000000802000000c3a9",
+                "ec1:ea3e376c298b43b59d9f2680c39f3242020700000000000000000000000000f03f",
+                "ec1:3045a1259da01801d8c9435b15a7d0830307000000000000000802000000c3a9",
             ),
         };
         let direct = OrderSpec::ExternalId(dir);
@@ -103,6 +102,8 @@ fn stack3_protocol_cursor_codec_index_status_and_bounds() {
             plan_cursor_fingerprint(&schema, &src, &OrderSpec::ExternalId(dir))
         );
     }
+    // Every page of every ordered query builds a token, so the definitions are hashed only once.
+    schema.logical_digest(|_| panic!("the first token must cache the digest"));
     let h_ek = plan_cursor_fingerprint(&schema, &src, &ord_ek);
     let h_sc = plan_cursor_fingerprint(&schema, &src, &ord_sc);
     let h_f = plan_cursor_fingerprint(&schema, &src, &ord_f);

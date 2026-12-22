@@ -200,6 +200,7 @@ impl HardwoodKvStore {
                     durability_sync_count: info.durability_sync_count,
                     durability_worker: info.durability_worker,
                     readers: info.readers,
+                    questions: info.questions,
                     canonical_dir: info.canonical_dir,
                     open_report: info.open_report,
                     was_fresh: info.was_fresh,
@@ -401,6 +402,10 @@ impl HardwoodKvStore {
         rx.recv().map_err(|_| HardwoodError::Closed)?
     }
 
+    /// Whether the commit of `seq` is durable, lost or not known to be either yet.
+    ///
+    /// Answered at once for a commit of this session. For one of an earlier epoch Hardwood needs the writer lock: while
+    /// a write anywhere keeps it, the answer is `NotYet` until it is known. Once `Durable` or `Lost`, it stays so.
     pub fn durable(&self, seq: Seq) -> Result<Durability, HardwoodError> {
         self.ensure_not_in_actor_read()?;
         if self.actor.closed.load(Ordering::Acquire) {
@@ -411,6 +416,12 @@ impl HardwoodKvStore {
         }
         if self.actor.read_only {
             return Ok(Durability::NotYet);
+        }
+        if let Some(settled) = self.actor.questions.settled(seq) {
+            return Ok(settled);
+        }
+        if !self.actor.wake_shared.is_of_session_epoch(seq, self.committed()?) {
+            return Ok(self.actor.questions.durable(seq)?.unwrap_or(Durability::NotYet));
         }
         if thread_reader::try_current_thread_id() == Some(self.actor.owner_thread)
             && let Ok(guard) = self.acquire_owner_reader_hw()
@@ -439,12 +450,22 @@ impl HardwoodKvStore {
             cb(Err(HardwoodError::ReadOnly));
             return;
         }
+        // A commit of an earlier epoch may need the writer lock. The worker is the one to wait for that.
+        if self.actor.questions.settled(seq) == Some(Durability::Lost) {
+            cb(Ok(crate::durability::WaitDurableOutcome::Lost));
+            return;
+        }
+        if self.actor.questions.settled(seq) == Some(Durability::Durable) {
+            cb(Ok(crate::durability::WaitDurableOutcome::Durable { durable_seq: seq }));
+            return;
+        }
         // Owner-thread 0-wakeup fast path when `seq` is already settled (`Durable` or `Lost`).
         if thread_reader::try_current_thread_id() == Some(self.actor.owner_thread)
             && !self.is_in_actor_read()
             && !self.is_in_actor_write()
             && let Ok(guard) = self.acquire_owner_reader_hw()
             && let ThreadReaderHandle::ReadWrite(db) = &guard.reader.as_ref().expect("reader present").handle
+            && self.actor.wake_shared.is_of_session_epoch(seq, db.committed())
         {
             match db.durable(seq) {
                 Ok(Durability::Durable) => {
@@ -587,21 +608,18 @@ impl HardwoodKvStore {
         rx.recv().map_err(|_| HardwoodError::Closed)?
     }
 
-    /// Reusable pages at the latest commit. Only a writable attachment has access
-    /// to the allocator. A read-only caller gets no estimate.
+    /// Reusable pages at the latest commit. Only a writable attachment has access to the allocator, and only while no
+    /// write anywhere holds the writer lock: a read-only caller, or one that would have to wait, gets no estimate.
     pub fn free_pages(&self) -> Result<Option<u64>, StorageError> {
         self.ensure_not_in_actor_read().map_err(StorageError::from)?;
         self.ensure_not_in_actor_write().map_err(StorageError::from)?;
-        if thread_reader::try_current_thread_id() == Some(self.actor.owner_thread) {
-            let guard = self.acquire_owner_reader()?;
-            return match &guard.reader.as_ref().expect("reader present").handle {
-                ThreadReaderHandle::ReadWrite(db) => Ok(Some(db.stat().map_err(HardwoodError::from)?.free)),
-                ThreadReaderHandle::ReadOnly(_) => Ok(None),
-            };
+        if self.actor.closed.load(Ordering::Acquire) {
+            return Err(StorageError::Closed);
         }
-        let (tx, rx) = oneshot();
-        self.actor.cmd_queue.send(ActorCmd::FreePages { reply: tx })?;
-        rx.recv()?.map_err(StorageError::from)
+        if self.actor.read_only {
+            return Ok(None);
+        }
+        self.actor.questions.free_pages().map_err(StorageError::from)
     }
 
     pub fn replaced_elsewhere(&self) -> Result<Option<u64>, HardwoodError> {
@@ -1035,10 +1053,11 @@ impl<E: From<StorageError>> From<hardwood::Error> for DirectReadErrAdapter<E> {
 impl HardwoodKvStore {
     /// Returns `true` if the database currently has committed writes not yet proven durable on disk.
     pub fn has_unsynced_commits(&self) -> Result<bool, StorageError> {
-        self.ensure_not_in_actor_read().map_err(StorageError::from)?;
-        let (tx, rx) = oneshot();
-        self.actor.cmd_queue.send(ActorCmd::HasUnsynced { reply: tx })?;
-        rx.recv()?
+        if self.actor.read_only {
+            return Ok(false);
+        }
+        let head = self.committed().map_err(StorageError::from)?;
+        Ok(self.durable(head).map_err(StorageError::from)? == Durability::NotYet)
     }
 }
 

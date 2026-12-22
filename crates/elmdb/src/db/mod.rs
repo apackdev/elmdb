@@ -289,7 +289,7 @@ impl Database {
     }
 
     /// Enqueues an off-thread durability wait on this database's lazy coalescing durability worker
-    /// (`apack-state#187` §4). Never blocks the calling thread on a sync.
+    /// (`apack-state#187` §4). Never blocks the calling thread on a sync, nor on a write in another process.
     pub fn wait_durable_async(&self, seq: u64, on_settled: DurabilityCallback) {
         if self.lifecycle.closed.load(Ordering::SeqCst) {
             on_settled(Err(HardwoodError::Closed));

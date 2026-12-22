@@ -1,4 +1,5 @@
-//! A query, a check and a backup on worker threads run beside the owner thread's writes, and each sees one commit whole.
+//! Reads do not wait for writes, nor writes for reads: a query, a check and a backup on worker threads run beside the
+//! owner thread's writes and each sees one commit whole, and `stats` answers beside a write in another process.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -118,6 +119,37 @@ fn worker_queries_checks_and_backups_each_see_one_commit_while_the_owner_writes(
         assert_eq!(count(&copy, &above) % 2, 0, "a backup holds half of a pair");
         copy.close().unwrap();
     }
+    db.close().unwrap();
+}
+
+#[test]
+fn stats_answers_while_a_write_elsewhere_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    db.set_schema(&schema(false)).unwrap();
+    assert!(db.stats().unwrap().freelist_pages.is_some());
+    let (say_began, began) = std::sync::mpsc::channel();
+    let (end, ended) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let path = dir.path();
+        scope.spawn(move || {
+            let other = elmdb_hardwood::HardwoodStore::open_existing(path).unwrap();
+            let written = other.write(|tx| {
+                tx.maintains()?;
+                say_began.send(()).unwrap();
+                let _ = ended.recv_timeout(Duration::from_secs(6));
+                Ok::<_, elmdb_hardwood::HardwoodError>(())
+            });
+            written.unwrap();
+        });
+        began.recv().unwrap();
+        let started = Instant::now();
+        let stats = db.stats().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(3), "stats waited {:?}", started.elapsed());
+        assert_eq!(stats.freelist_pages, None);
+        assert_eq!(stats.type_counts["Half"], 0);
+        end.send(()).unwrap();
+    });
     db.close().unwrap();
 }
 

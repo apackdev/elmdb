@@ -13,9 +13,12 @@ pub(super) const MAX_READER_THREADS: usize = 4;
 pub(super) enum ReaderCmd {
     Read { ro_queue: Arc<Queue<RoCmd>>, reply: ReplyTx<Result<u64, StorageError>> },
     Backup { target_dir: PathBuf, reply: ReplyTx<Result<BackupReceipt, HardwoodError>> },
+    Durable { seq: Seq, settled: Arc<SettledEpochs>, reply: ReplyTx<Result<Durability, HardwoodError>> },
+    FreePages { reply: ReplyTx<Result<Option<u64>, HardwoodError>> },
 }
 
 /// What each reader thread opens, and the state it shares with the actor.
+#[derive(Clone)]
 pub(super) struct ReaderSource {
     pub(super) dir: PathBuf,
     pub(super) feed_cap_segments: Option<u64>,
@@ -34,6 +37,7 @@ struct ReaderThreads {
 
 pub(super) struct ReaderPool {
     source: ReaderSource,
+    max_threads: usize,
     queue: Arc<Queue<ReaderCmd>>,
     threads: Mutex<ReaderThreads>,
     /// Shared by each command as it runs and exclusive to a replacement, which retires the sub-database handles that a
@@ -42,9 +46,10 @@ pub(super) struct ReaderPool {
 }
 
 impl ReaderPool {
-    pub(super) fn new(source: ReaderSource) -> Arc<Self> {
+    pub(super) fn new(source: ReaderSource, max_threads: usize) -> Arc<Self> {
         Arc::new(Self {
             source,
+            max_threads,
             queue: Queue::new(),
             threads: Mutex::new(ReaderThreads { joins: Vec::new(), unfinished: 0, closed: false }),
             replacement: RwLock::new(()),
@@ -57,7 +62,7 @@ impl ReaderPool {
         if threads.closed {
             return Err(StorageError::Closed);
         }
-        if threads.unfinished >= threads.joins.len() && threads.joins.len() < MAX_READER_THREADS {
+        if threads.unfinished >= threads.joins.len() && threads.joins.len() < self.max_threads {
             let pool = Arc::clone(self);
             match std::thread::Builder::new().name("elmdb-hw-reader".to_owned()).spawn(move || pool.run()) {
                 Ok(join) => threads.joins.push(join),
@@ -71,6 +76,10 @@ impl ReaderPool {
         Ok(())
     }
 
+    fn is_idle(&self) -> bool {
+        self.threads.lock().unwrap_or_else(|e| e.into_inner()).unfinished == 0
+    }
+
     /// Waits for every command in progress to end and holds back those behind it until the guard is dropped.
     pub(super) fn pause(&self) -> elmdb_storage::locks::sync::RwLockWriteGuard<'_, ()> {
         self.replacement.write().unwrap_or_else(|e| e.into_inner())
@@ -78,15 +87,17 @@ impl ReaderPool {
 
     /// Finishes what was queued, stops the threads and closes what they opened. Refuses everything after.
     pub(super) fn shutdown(&self) {
-        let joins = {
-            let mut threads = self.threads.lock().unwrap_or_else(|e| e.into_inner());
-            threads.closed = true;
-            self.queue.close();
-            std::mem::take(&mut threads.joins)
-        };
-        for join in joins {
+        for join in self.close() {
             let _ = join.join();
         }
+    }
+
+    /// Refuses everything after what was queued. Each thread ends once that is done.
+    fn close(&self) -> Vec<JoinHandle<()>> {
+        let mut threads = self.threads.lock().unwrap_or_else(|e| e.into_inner());
+        threads.closed = true;
+        self.queue.close();
+        std::mem::take(&mut threads.joins)
     }
 
     fn run(&self) {
@@ -113,6 +124,8 @@ impl ReaderPool {
                     match cmd {
                         ReaderCmd::Read { reply, .. } => reply.send(Err(StorageError::from(err))),
                         ReaderCmd::Backup { reply, .. } => reply.send(Err(err)),
+                        ReaderCmd::Durable { reply, .. } => reply.send(Err(err)),
+                        ReaderCmd::FreePages { reply } => reply.send(Err(err)),
                     }
                     return;
                 }
@@ -123,6 +136,14 @@ impl ReaderPool {
             // Kept, so a write that commits while this reads never takes its snapshot away.
             ReaderCmd::Read { ro_queue, reply } => serve_read(store, true, &ro_queue, reply, &self.source.epoch_gen),
             ReaderCmd::Backup { target_dir, reply } => reply.send(store.backup_to(&target_dir, &[])),
+            ReaderCmd::Durable { seq, settled, reply } => {
+                let answer = store.durable(seq);
+                if let Ok(answer) = answer {
+                    settled.record(seq, answer);
+                }
+                reply.send(answer);
+            }
+            ReaderCmd::FreePages { reply } => reply.send(store.free_pages()),
         }
     }
 
@@ -134,6 +155,115 @@ impl ReaderPool {
             Arc::clone(&self.source.registry),
             Arc::clone(&self.source.known_trimmed_through),
         )
+    }
+}
+
+/// How long a caller waits for an answer that needs the writer lock. Nobody else holding it, the answer takes far less.
+const ANSWER_WITHIN: Duration = Duration::from_millis(250);
+
+/// Questions hardwood answers with the writer lock held: how many pages are free, and whether a commit of an earlier
+/// epoch is durable. A write in another process may keep that lock for as long as it runs, so they are asked on a
+/// thread of their own and a caller who gets no answer in time is told so.
+pub(super) struct LockedQuestions {
+    thread: Arc<ReaderPool>,
+    settled: Arc<SettledEpochs>,
+    /// The last caller gave up, and the thread may still be waiting for the lock.
+    gave_up: AtomicBool,
+}
+
+impl LockedQuestions {
+    pub(super) fn new(source: ReaderSource) -> Self {
+        Self {
+            thread: ReaderPool::new(source, 1),
+            settled: Arc::new(SettledEpochs::default()),
+            gave_up: AtomicBool::new(false),
+        }
+    }
+
+    /// Stops the thread, unless it is waiting for a writer. Closing a database never waits for one, so that thread is
+    /// left to close its own handle once it has the lock.
+    pub(super) fn shutdown(&self) {
+        let joins = self.thread.close();
+        if self.gave_up.load(Ordering::Acquire) && !self.thread.is_idle() {
+            return;
+        }
+        for join in joins {
+            let _ = join.join();
+        }
+    }
+
+    /// What is already known of a commit of an earlier epoch, with nothing asked.
+    pub(super) fn settled(&self, seq: Seq) -> Option<Durability> {
+        self.settled.answer(seq)
+    }
+
+    /// Whether a commit of an earlier epoch is durable, or `None` while the writer lock is not to be had.
+    pub(super) fn durable(&self, seq: Seq) -> Result<Option<Durability>, HardwoodError> {
+        let settled = Arc::clone(&self.settled);
+        self.ask(|reply| ReaderCmd::Durable { seq, settled, reply })
+    }
+
+    /// How many pages are free, or `None` while the writer lock is not to be had.
+    pub(super) fn free_pages(&self) -> Result<Option<u64>, HardwoodError> {
+        Ok(self.ask(|reply| ReaderCmd::FreePages { reply })?.flatten())
+    }
+
+    fn ask<T>(
+        &self,
+        question: impl FnOnce(ReplyTx<Result<T, HardwoodError>>) -> ReaderCmd,
+    ) -> Result<Option<T>, HardwoodError> {
+        // One caller waits its time out for a lock that is held. Those after it do not until the thread is past it.
+        if self.gave_up.load(Ordering::Acquire) {
+            if !self.thread.is_idle() {
+                return Ok(None);
+            }
+            self.gave_up.store(false, Ordering::Release);
+        }
+        let (tx, rx) = oneshot();
+        self.thread.submit(question(tx)).map_err(|_| HardwoodError::Closed)?;
+        let answer = rx.recv_within(ANSWER_WITHIN).map_err(|_| HardwoodError::Closed)?;
+        if answer.is_none() {
+            self.gave_up.store(true, Ordering::Release);
+        }
+        answer.transpose()
+    }
+}
+
+/// What is known for good of commits of earlier epochs. Within an epoch the durable commits come before the lost ones.
+#[derive(Default)]
+pub(super) struct SettledEpochs(Mutex<HashMap<u32, SettledEpoch>>);
+
+#[derive(Clone, Copy, Default)]
+struct SettledEpoch {
+    durable_through: Option<u32>,
+    lost_from: Option<u32>,
+}
+
+impl SettledEpochs {
+    fn answer(&self, seq: Seq) -> Option<Durability> {
+        let epoch = *self.0.lock().unwrap_or_else(|e| e.into_inner()).get(&seq.epoch())?;
+        if epoch.durable_through.is_some_and(|place| seq.place() <= place) {
+            Some(Durability::Durable)
+        } else if epoch.lost_from.is_some_and(|place| seq.place() >= place) {
+            Some(Durability::Lost)
+        } else {
+            None
+        }
+    }
+
+    fn record(&self, seq: Seq, answer: Durability) {
+        if answer == Durability::NotYet {
+            return;
+        }
+        let mut epochs = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let epoch = epochs.entry(seq.epoch()).or_default();
+        match answer {
+            Durability::Durable => epoch.durable_through = epoch.durable_through.max(Some(seq.place())),
+            Durability::Lost => {
+                epoch.lost_from = Some(epoch.lost_from.map_or(seq.place(), |place| place.min(seq.place())));
+            }
+            Durability::NotYet => unreachable!("returned above"),
+        }
     }
 }
 

@@ -383,9 +383,6 @@ pub(super) enum ActorCmd {
         seq: Seq,
         reply: ReplyTx<Result<(), StorageError>>,
     },
-    HasUnsynced {
-        reply: ReplyTx<Result<bool, StorageError>>,
-    },
     ReplaceWithDir {
         source_dir: PathBuf,
         validate: Option<ReplaceSourceValidator>,
@@ -402,9 +399,6 @@ pub(super) enum ActorCmd {
     BackupTo {
         target_dir: PathBuf,
         reply: ReplyTx<Result<BackupReceipt, HardwoodError>>,
-    },
-    FreePages {
-        reply: ReplyTx<Result<Option<u64>, HardwoodError>>,
     },
     ReplacedElsewhere {
         reply: ReplyTx<Result<Option<u64>, HardwoodError>>,

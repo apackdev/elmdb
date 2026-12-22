@@ -667,7 +667,7 @@ mod tests {
             let deleted_through = || {
                 // The actor replies to a commit before it runs maintenance. Queue
                 // a command behind it so the watermark check cannot race the pass.
-                store.has_unsynced_commits().unwrap();
+                store.replaced_elsewhere().unwrap();
                 raw.read(read_feed_deleted_through_snap).unwrap().0
             };
             let empty = begin(&store).unwrap().commit().unwrap();

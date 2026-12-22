@@ -575,7 +575,8 @@ fn v3_read_and_watch_operation_counts_hold_invariants() {
     );
 
     assert_eq!(c_stats.snapshots, 1, "stats snapshots: {c_stats:?}");
-    assert_eq!(c_stats.actor_hops, 0, "stats actor_hops: {c_stats:?}");
+    // The free page count needs the writer lock, so one hop asks for it off the calling thread.
+    assert_eq!(c_stats.actor_hops, 1, "stats actor_hops: {c_stats:?}");
     assert_eq!(c_stats.meta_gets, 0, "stats meta_gets: {c_stats:?}");
     assert_eq!(c_stats.hw_scans, 0, "stats must count types via O(log n) count_in, not full scans: {c_stats:?}");
     assert_eq!(

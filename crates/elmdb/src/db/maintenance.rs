@@ -372,6 +372,10 @@ impl Database {
         Ok(count)
     }
 
+    /// Samples counts and sizes of the newest commit.
+    ///
+    /// `freelist_pages` takes the writer lock to count. It is `None` when a write elsewhere holds that lock, rather
+    /// than hold up the caller, and always on a read-only database.
     pub fn stats(&self) -> Result<DatabaseStats> {
         let eng = self.enter_op()?;
         self.forbid_inside_txn("stats")?;

@@ -369,6 +369,7 @@ pub(super) struct ActorStartupInfo {
     pub(super) durability_sync_count: Arc<AtomicU64>,
     pub(super) durability_worker: Arc<Mutex<Option<crate::durability::DurabilityWorker>>>,
     pub(super) readers: Arc<ReaderPool>,
+    pub(super) questions: Arc<LockedQuestions>,
 }
 
 /// Ensures that any exit from `run_actor_thread` (normal shutdown OR panic unwind) marks
@@ -377,7 +378,7 @@ pub(super) struct ActorExitGuard {
     pub(super) cmd_queue: Arc<Queue<ActorCmd>>,
     pub(super) closed: Arc<AtomicBool>,
     pub(super) shutdown_done: Arc<(Mutex<bool>, Condvar)>,
-    pub(super) readers: Option<Arc<ReaderPool>>,
+    pub(super) readers: Option<(Arc<ReaderPool>, Arc<LockedQuestions>)>,
 }
 
 impl Drop for ActorExitGuard {
@@ -385,8 +386,9 @@ impl Drop for ActorExitGuard {
         self.closed.store(true, Ordering::Release);
         let _ = self.cmd_queue.close_and_drain();
         // `shutdown_done` says that no thread has the database open.
-        if let Some(readers) = self.readers.take() {
+        if let Some((readers, questions)) = self.readers.take() {
             readers.shutdown();
+            questions.shutdown();
         }
         let (mu, cv) = &*self.shutdown_done;
         let mut done = mu.lock().unwrap_or_else(|e| e.into_inner());
@@ -455,15 +457,17 @@ pub(super) fn run_actor_thread(
             return;
         }
     };
-    let readers = ReaderPool::new(ReaderSource {
+    let source = ReaderSource {
         dir: store.dir().to_path_buf(),
         feed_cap_segments,
         test_no_sync,
         registry: Arc::clone(store.registry()),
         known_trimmed_through: store.known_trimmed_through_handle(),
         epoch_gen: Arc::clone(&epoch_gen),
-    });
-    exit_guard.readers = Some(Arc::clone(&readers));
+    };
+    let readers = ReaderPool::new(source.clone(), MAX_READER_THREADS);
+    let questions = Arc::new(LockedQuestions::new(source));
+    exit_guard.readers = Some((Arc::clone(&readers), Arc::clone(&questions)));
     let info = ActorStartupInfo {
         canonical_dir: store.dir().to_path_buf(),
         open_report: store.open_report(),
@@ -475,6 +479,7 @@ pub(super) fn run_actor_thread(
         durability_sync_count: store.durability_sync_count_handle(),
         durability_worker: store.durability_worker_handle(),
         readers: Arc::clone(&readers),
+        questions,
     };
     startup_reply.send(Ok(info));
 
@@ -594,18 +599,6 @@ pub(super) fn run_actor_thread(
                 let res = store.wait_durable_strict(seq).map_err(StorageError::from);
                 reply.send(res);
             }
-            ActorCmd::HasUnsynced { reply } => {
-                if read_only {
-                    reply.send(Ok(false));
-                    continue;
-                }
-                let res = store
-                    .committed()
-                    .and_then(|seq| store.durable(seq))
-                    .map(|d| d == Durability::NotYet)
-                    .map_err(StorageError::from);
-                reply.send(res);
-            }
             ActorCmd::ReplaceWithDir { source_dir, validate, reply } => {
                 if read_only {
                     reply.send(Err(HardwoodError::ReadOnly));
@@ -639,7 +632,6 @@ pub(super) fn run_actor_thread(
             ActorCmd::BackupTo { target_dir, reply } => {
                 reply.send(store.backup_to(&target_dir, &[]));
             }
-            ActorCmd::FreePages { reply } => reply.send(store.free_pages()),
             ActorCmd::ReplacedElsewhere { reply } => {
                 let result = store.replaced_elsewhere();
                 // A read-only probe reopens the snapshot before sampling the epoch.
@@ -744,6 +736,7 @@ pub(super) struct HardwoodActorHandle {
     pub(super) durability_sync_count: Arc<AtomicU64>,
     pub(super) durability_worker: Arc<Mutex<Option<crate::durability::DurabilityWorker>>>,
     pub(super) readers: Arc<ReaderPool>,
+    pub(super) questions: Arc<LockedQuestions>,
     pub(super) canonical_dir: PathBuf,
     pub(super) open_report: HardwoodOpenReport,
     pub(super) was_fresh: bool,

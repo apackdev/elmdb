@@ -84,6 +84,11 @@ enum AdvanceOutcome {
 
 struct WakeState {
     last_observed: Seq,
+    /// The head's epoch when this handle opened. A session begins its own epoch with its first write, so what the
+    /// head says then may be of the session before.
+    epoch_at_open: u32,
+    /// The newest epoch this session is known to have written in, or 0 before anything shows one.
+    session_epoch: u32,
     /// Sequence of an in-flight local write on this handle (set inside the write closure under the
     /// writer lock right before commit, cleared BEFORE releasing the writer lock on abort, and
     /// moved into `local_set` on commit) so neither false positives nor swallowed external commits
@@ -102,6 +107,8 @@ impl WakeState {
     fn new(initial_head: Seq) -> Self {
         Self {
             last_observed: initial_head,
+            epoch_at_open: initial_head.epoch(),
+            session_epoch: 0,
             in_flight_local: None,
             local_set: HashSet::new(),
             local_order: VecDeque::new(),
@@ -200,6 +207,19 @@ impl WakeShared {
         Ok(true)
     }
 
+    /// Whether `seq` is of the epoch the session now writes in, with `head` the newest commit.
+    ///
+    /// Hardwood answers for such a commit from shared memory. For one of an earlier epoch it takes the writer lock,
+    /// which a write in any process may hold for as long as it runs. When nothing yet shows which epoch is the
+    /// session's, the answer is no.
+    pub(crate) fn is_of_session_epoch(&self, seq: Seq, head: Seq) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if head.epoch() > state.epoch_at_open {
+            state.session_epoch = state.session_epoch.max(head.epoch());
+        }
+        seq.epoch() == head.epoch() && seq.epoch() == state.session_epoch
+    }
+
     pub(crate) fn unsubscribe(&self, id: u64) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let before = state.listeners.len();
@@ -244,6 +264,7 @@ impl LocalCommitGuard {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         state.in_flight_local = None;
         if seq > reads_from {
+            state.session_epoch = state.session_epoch.max(seq.epoch());
             if state.last_observed == reads_from {
                 state.last_observed = seq;
                 state.prune_local_through(seq);

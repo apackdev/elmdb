@@ -889,6 +889,9 @@ impl HardwoodStore {
 
     /// Returns durability state of `seq` (`Durability::{Durable, NotYet, Lost}`) strictly read-only
     /// without syncing or recovering a poisoned session (`hardwood#233`, `apack-state#187` §4).
+    ///
+    /// For a commit of an earlier epoch this takes the writer lock, and so waits for a write in progress in any process.
+    /// `HardwoodKvStore::durable` asks that on a thread of its own.
     pub fn durable(&self, seq: Seq) -> Result<Durability, HardwoodError> {
         self.check_not_reentrant()?;
         match &self.handle {
@@ -932,8 +935,9 @@ impl HardwoodStore {
     /// an error (`Closed` / `Poisoned` / `DurabilityUnknown` — never reporting refusal as `Lost`).
     ///
     /// Never blocks the calling thread on a sync and never holds internal `RefCell` borrows while
-    /// invoking `on_settled`. If `seq` is already `Durable` or `Lost`, invokes `on_settled`
-    /// synchronously without spawning the worker thread.
+    /// invoking `on_settled`. If `seq` is of the epoch this session writes in and already `Durable`, invokes
+    /// `on_settled` synchronously without spawning the worker thread. For an earlier epoch the answer may need the
+    /// writer lock, and only the worker waits for that.
     pub fn wait_durable_async(&self, seq: Seq, on_settled: DurabilityCallback) {
         if self.closed.get() {
             on_settled(Err(HardwoodError::Closed));
@@ -947,7 +951,8 @@ impl HardwoodStore {
             on_settled(Err(HardwoodError::ReadOnly));
             return;
         }
-        if self.check_not_reentrant().is_ok() {
+        let of_session = |head| self.wake_pump.borrow().shared_handle().is_of_session_epoch(seq, head);
+        if self.committed().is_ok_and(of_session) {
             match self.durable(seq) {
                 Ok(Durability::Durable) => {
                     let durable_seq = fast_path_watermark(self, seq);

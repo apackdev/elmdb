@@ -40,6 +40,24 @@ afterEach(() => {
 });
 
 describe('@elmdb/ears algebraic QueryBuilder', () => {
+  it('refuses a filter operator that holds undefined, which would leave its condition out and match more', () => {
+    const { database } = temps.open({ schema: querySchema });
+    const docs = createEarsEngine({ database }).query.of('Doc');
+    const operators = ['eq', 'ne', 'in', 'gt', 'gte', 'lt', 'lte', 'startsWith', 'contains', 'regex', 'isNull', 'isPresent'];
+    for (const operator of operators) {
+      const beside = operator === 'lte' ? { gte: 1 } : { lte: 5 };
+      expect(() => docs.where('score', { [operator]: undefined, ...beside })).toThrowError(
+        expect.objectContaining({
+          code: 'INVALID_ARGUMENT',
+          message: `Filter '${operator}' for field 'score' is undefined; leave the key out to filter without it`,
+        }),
+      );
+    }
+    let reads = 0;
+    docs.where('score', { get lte() { reads++; return 5; } });
+    expect(reads).toBe(1);
+  });
+
   it('reads the in shorthand once and gives both spellings one aggregate node budget', () => {
     const { database } = temps.open({ schema: querySchema });
     const docs = createEarsEngine({ database }).query.of('Doc');

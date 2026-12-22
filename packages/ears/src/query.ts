@@ -173,7 +173,10 @@ export interface SourceOptions {
   readonly includeTrashed?: boolean;
 }
 
-/** Ergonomic field filter operator shorthand accepted by `QueryBuilder.where(field, predicate)`. */
+/**
+ * Ergonomic field filter operator shorthand accepted by `QueryBuilder.where(field, predicate)`. The operators given are
+ * all required to match, and one that holds `undefined` throws.
+ */
 export interface FieldPredicate {
   readonly eq?: unknown;
   readonly ne?: unknown;
@@ -539,7 +542,19 @@ function compileFieldPredicate(field: string, valueOrPredicate: WhereInput): Que
     );
   }
 
-  const pred = valueOrPredicate as FieldPredicate;
+  // Each operator is read once, so that what is checked here is what is compiled below.
+  const given: Record<string, unknown> = {};
+  for (const key of keys) {
+    const operand = valueOrPredicate[key];
+    if (operand === undefined) {
+      throw new EarsError(
+        'INVALID_ARGUMENT',
+        `Filter '${key}' for field '${field}' is undefined; leave the key out to filter without it`,
+      );
+    }
+    given[key] = operand;
+  }
+  const pred = given as FieldPredicate;
   if (pred.gt !== undefined && pred.gte !== undefined) {
     throw new EarsError(
       'INVALID_ARGUMENT',

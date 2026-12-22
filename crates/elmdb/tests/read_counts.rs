@@ -3468,13 +3468,17 @@ fn stage_d2_zerocopy_counts_bmw_and_budgets() {
         ],
         "terminal": { "kind": "ids" }
     }));
+    // The rank index refuses to answer until its scores have been computed.
+    db.flush().unwrap();
     let (ans_fuse, c_fuse) = measure(|| db.execute_query_spec(&q_fuse, ExecBudgets::default()).expect("fuse rrf"));
     log_counts("stage_d2_fuse_rrf_limit5", c_fuse);
     let QueryAnswerBody::Ids { ids: fuse_ids } = ans_fuse.body else { panic!("expected Ids") };
     assert_eq!(fuse_ids.len(), 5);
     assert!(c_fuse.entity_gets <= 5, "Fuse(Bm25f, RankIndex) limit 5 must resolve <= 5 entity headers: {c_fuse:?}");
+    // The first 256 ranks do not settle the top 5, so the rank index is read once more, to its end at 320. Reading the
+    // type's 320 live IDs as well would come to about 900 rows.
     assert!(
-        c_fuse.hw_scan_rows < 300,
+        c_fuse.hw_scan_rows < 600,
         "Fuse over index-ID-backed legs must skip 320-row TAG_TYPE_LIVE cand_set scan: {c_fuse:?}"
     );
 

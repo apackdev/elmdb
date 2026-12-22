@@ -603,7 +603,7 @@ impl HardwoodKvStore {
         if self.actor.read_only {
             self.actor.cmd_queue.send(ActorCmd::BackupTo { target_dir, reply: tx })
         } else {
-            self.actor.readers.submit(ReaderCmd::Backup { target_dir, reply: tx })
+            ReaderPool::submit(&self.actor.readers, ReaderCmd::Backup { target_dir, reply: tx })
         }
         .map_err(|_| HardwoodError::Closed)?;
         rx.recv().map_err(|_| HardwoodError::Closed)?
@@ -821,7 +821,7 @@ impl HardwoodKvStore {
         } else if self.actor.closed.load(Ordering::Acquire) {
             return Err(StorageError::Closed);
         } else {
-            self.actor.readers.submit(ReaderCmd::Read { ro_queue: Arc::clone(&ro_queue), reply: tx })?;
+            ReaderPool::submit(&self.actor.readers, ReaderCmd::Read { ro_queue: Arc::clone(&ro_queue), reply: tx })?;
         }
         let txnid = rx.recv()??;
         let _ = try_with_actor_reads(|map| {

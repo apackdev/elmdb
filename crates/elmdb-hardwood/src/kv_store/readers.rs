@@ -59,13 +59,15 @@ impl ReaderPool {
     }
 
     /// Queues `cmd`, starting another thread if every one there is has work and the bound allows it.
-    pub(super) fn submit(self: &Arc<Self>, cmd: ReaderCmd) -> Result<(), StorageError> {
-        let mut threads = self.threads.lock().unwrap_or_else(|e| e.into_inner());
+    ///
+    /// Not a method, as `self` cannot be a model checker's `Arc`.
+    pub(super) fn submit(pool: &Arc<Self>, cmd: ReaderCmd) -> Result<(), StorageError> {
+        let mut threads = pool.threads.lock().unwrap_or_else(|e| e.into_inner());
         if threads.closed {
             return Err(StorageError::Closed);
         }
-        if threads.unfinished >= threads.joins.len() && threads.joins.len() < self.max_threads {
-            let pool = Arc::clone(self);
+        if threads.unfinished >= threads.joins.len() && threads.joins.len() < pool.max_threads {
+            let pool = Arc::clone(pool);
             match std::thread::Builder::new().name("elmdb-hw-reader".to_owned()).spawn(move || pool.run()) {
                 Ok(join) => threads.joins.push(join),
                 // The threads already there will get to it.
@@ -73,7 +75,7 @@ impl ReaderPool {
                 Err(err) => return Err(StorageError::Io(err)),
             }
         }
-        self.queue.send(cmd)?;
+        pool.queue.send(cmd)?;
         threads.unfinished += 1;
         Ok(())
     }
@@ -223,7 +225,7 @@ impl LockedQuestions {
             self.gave_up.store(false, Ordering::Release);
         }
         let (tx, rx) = oneshot();
-        self.thread.submit(question(tx)).map_err(|_| HardwoodError::Closed)?;
+        ReaderPool::submit(&self.thread, question(tx)).map_err(|_| HardwoodError::Closed)?;
         let answer = rx.recv_within(ANSWER_WITHIN).map_err(|_| HardwoodError::Closed)?;
         if answer.is_none() {
             self.gave_up.store(true, Ordering::Release);

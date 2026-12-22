@@ -496,7 +496,7 @@ fn review_regression_rank_duplicate_rel_and_extreme_weights_and_wrong_index_kind
 }
 
 #[test]
-fn review_regression_vec_tombstone_dominance_trash_restore_and_drop_purge() {
+fn review_regression_vec_tombstone_dominance_trash_restore_and_drop_retention() {
     use elmdb_storage::KvRead;
 
     let (engine, reg) = open_sim(BuildPolicy::EagerInSchemaChange);
@@ -580,14 +580,20 @@ fn review_regression_vec_tombstone_dominance_trash_restore_and_drop_purge() {
         assert_eq!(hits.len(), 1, "restored entity must recover its primary embeddings!");
     }
 
-    // P0 #5: Dropping the vector index in set_schema must purge all entries from `dbs.embeddings`!
+    // Dropping the vector index keeps the 20 embeddings that callers supplied, and destroying their
+    // entities releases them.
     let mut dropped = vec_and_rank_schema("sq8", 8);
     dropped.types.get_mut("Doc").unwrap().indexes.remove("emb");
     engine.set_schema(&dropped).unwrap();
-    {
+    let stored = || {
         let (txn, _) = engine.begin_read_pinned().unwrap();
-        assert_eq!(txn.entries(engine.dbs().embeddings).unwrap(), 0, "dropped vector index leaked primary embeddings!");
-    }
+        txn.entries(engine.dbs().embeddings).unwrap()
+    };
+    assert_eq!(stored(), 20, "dropping a vector index must not delete caller data");
+    let dels: Vec<WireOp> =
+        (160..180).map(|i| WireOp::Destroy { target: EntityTarget::ExternalId(format!("v-{i}")) }).collect();
+    engine.execute_batch(&dels).unwrap();
+    assert_eq!(stored(), 0, "destroyed entities leaked retained embeddings");
 }
 
 #[test]

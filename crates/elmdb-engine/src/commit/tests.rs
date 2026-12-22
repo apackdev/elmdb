@@ -4592,7 +4592,7 @@ fn dangling_rewrite_keeps_unrelated_refs_and_rewrites_every_occurrence() {
 }
 
 #[test]
-fn retiring_one_vector_index_removes_only_its_embeddings() {
+fn dropping_a_vector_index_keeps_its_embeddings_until_the_entity_is_destroyed() {
     use crate::{RawIndex, RawIndexKind};
 
     let eng = Engine::open(SimKvStore::default(), SimClock::new(1)).unwrap();
@@ -4630,6 +4630,12 @@ fn retiring_one_vector_index_removes_only_its_embeddings() {
     eng.set_schema(&raw).unwrap();
     let (ro, _) = eng.begin_read_pinned().unwrap();
     let db = eng.dbs().embeddings;
-    assert!(ro.get(db, &key("first")).unwrap().is_none());
-    assert_eq!(ro.get(db, &key("second")).unwrap().as_deref(), Some(payload.as_slice()));
+    for name in ["first", "second"] {
+        assert_eq!(ro.get(db, &key(name)).unwrap().as_deref(), Some(payload.as_slice()));
+    }
+    assert!(check_primary_integrity(&ro, &eng.schema(), &eng.dbs(), 16).unwrap().is_empty());
+    drop(ro);
+    eng.execute_batch(&[WireOp::Destroy { target: EntityTarget::ExternalId("d".into()) }]).unwrap();
+    let (ro, _) = eng.begin_read_pinned().unwrap();
+    assert_eq!(ro.entries(db).unwrap(), 0);
 }

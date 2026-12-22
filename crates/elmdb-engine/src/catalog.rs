@@ -99,6 +99,7 @@ pub struct RawField {
 pub const MAX_COVERING_INCLUDE_FIELDS: usize = 64;
 /// Maximum UTF-8 byte length allowed for a covering `Value` index `preview_field` prefix.
 pub const MAX_COVERING_PREVIEW_BYTES: u16 = 512;
+const MAX_VECTOR_DIMS: u32 = 16_384;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -352,6 +353,16 @@ pub enum IndexKind {
     },
 }
 
+impl IndexKind {
+    /// Embedding length of a vector index, `None` for every other kind.
+    pub fn vector_dims(&self) -> Option<u32> {
+        match self {
+            Self::Vector { dims, .. } => Some(*dims),
+            _ => None,
+        }
+    }
+}
+
 /// Formats the canonical named tree path for logical index `id` at generation `tree_gen`.
 pub fn index_tree_name(id: IndexId, tree_gen: u64) -> String {
     format!("idx/{}/{tree_gen}", id.0)
@@ -370,6 +381,16 @@ pub struct IndexDef {
 impl IndexDef {
     pub fn tree_name(&self) -> String {
         index_tree_name(self.id, self.tree_gen)
+    }
+
+    /// Whether embeddings stored for this index can serve a vector index declared as
+    /// `(type_id, name, kind)`. The source fields and the quantization only shape the
+    /// derived graph, so neither of them matters here.
+    fn holds_vectors_for(&self, type_id: TypeId, name: &str, kind: &IndexKind) -> bool {
+        self.type_id == type_id
+            && self.name == name
+            && kind.vector_dims().is_some()
+            && self.kind.vector_dims() == kind.vector_dims()
     }
 
     pub fn field_mask(&self) -> FieldMask {
@@ -586,6 +607,9 @@ pub struct RelKindDef {
 
 /// Index trees added or retired during a schema transition so the commit pipeline can drop
 /// retired trees and schedule builds for new indexes.
+///
+/// A vector index whose graph must be rebuilt over the embeddings it already has keeps its
+/// `IndexId`, so the same ID is then listed as both removed and added.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SchemaDiff {
     pub added_indexes: Vec<IndexId>,
@@ -725,6 +749,13 @@ pub struct CompiledSchema {
     pub types: Vec<TypeDef>,
     pub relations: Vec<RelKindDef>,
     pub indexes: Vec<IndexDef>,
+    /// Vector indexes that are no longer declared but whose embeddings are still stored.
+    ///
+    /// Embeddings are caller data that elmdb cannot recompute. When an index is dropped, changes
+    /// its dimensions, or loses its type, its definition moves here and its graph is deleted. A
+    /// later index with the same type, name and dimensions takes the ID and the embeddings back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retained_vectors: Vec<IndexDef>,
     #[serde(skip)]
     lookup: CompiledSchemaCache,
 }
@@ -751,6 +782,7 @@ impl CompiledSchema {
             types,
             relations,
             indexes,
+            retained_vectors: Vec::new(),
             replacement_epoch: 0,
             cursor_epoch: 0,
             dataset_id: [0; 16],
@@ -833,6 +865,13 @@ impl CompiledSchema {
     pub fn indexes_for_type(&self, type_id: TypeId) -> impl Iterator<Item = &IndexDef> {
         let indices: &[usize] = self.lookup().indexes_by_type.get(&type_id).map_or(&[], Vec::as_slice);
         indices.iter().filter_map(|&i| self.indexes.get(i))
+    }
+
+    /// Definition that owns the embeddings stored under `id`, whether the index is declared or retained.
+    pub fn vector_owner(&self, id: IndexId) -> Option<&IndexDef> {
+        self.index_by_id(id)
+            .filter(|def| def.kind.vector_dims().is_some())
+            .or_else(|| self.retained_vectors.iter().find(|def| def.id == id))
     }
 
     pub fn index_by_id(&self, id: IndexId) -> Option<&IndexDef> {
@@ -925,6 +964,8 @@ impl CompiledSchema {
         }
 
         let active_type_ids: BTreeSet<TypeId> = type_name_to_id.values().copied().collect();
+        // (type, retired field, field that took over its name)
+        let mut replaced_fields: Vec<(TypeId, FieldId, FieldId)> = Vec::new();
 
         // Pass 2: Compile fields per type (validating ref targets & onDelete rules).
         for (type_name, raw_ty) in &raw.types {
@@ -979,6 +1020,7 @@ impl CompiledSchema {
                         }
                         tdef.fields[idx].name = retired;
                         let fid = FieldId(tdef.next_field_id);
+                        replaced_fields.push((type_id, tdef.fields[idx].id, fid));
                         tdef.next_field_id = tdef
                             .next_field_id
                             .checked_add(1)
@@ -1279,8 +1321,8 @@ impl CompiledSchema {
                             errors.push(format!("{path}: vector index requires at least one field"));
                             continue;
                         }
-                        if *dims == 0 || *dims > 16_384 {
-                            errors.push(format!("{path}: dims must be 1..=16384"));
+                        if *dims == 0 || *dims > MAX_VECTOR_DIMS {
+                            errors.push(format!("{path}: dims must be 1..={MAX_VECTOR_DIMS}"));
                             continue;
                         }
                         if !matches!(quantization.as_str(), "sq8" | "sq4" | "f16" | "f32") {
@@ -1333,40 +1375,61 @@ impl CompiledSchema {
         // Reconcile indexes against `prev`.
         let mut diff = SchemaDiff::default();
         let mut kept_prev_ids: BTreeSet<IndexId> = BTreeSet::new();
-        let mut matched_specs: Vec<Option<IndexDef>> = Vec::with_capacity(compiled_index_specs.len());
-
-        for (type_id, name, kind) in &compiled_index_specs {
-            let matching_prev = prev.and_then(|p| {
-                p.indexes.iter().find(|old| old.type_id == *type_id && old.name == *name && old.kind == *kind)
-            });
-            if let Some(old) = matching_prev {
-                kept_prev_ids.insert(old.id);
-                matched_specs.push(Some(old.clone()));
-            } else {
-                matched_specs.push(None);
-            }
-        }
-
-        if let Some(p) = prev {
-            for old in &p.indexes {
-                if !kept_prev_ids.contains(&old.id) {
-                    diff.removed_indexes.push(old.id);
-                    diff.retired_trees.push(old.tree_name());
-                }
-            }
-        }
-
+        let mut reused_vector_ids: BTreeSet<IndexId> = BTreeSet::new();
         let mut indexes = Vec::with_capacity(compiled_index_specs.len());
-        for ((type_id, name, kind), kept) in compiled_index_specs.into_iter().zip(matched_specs) {
-            if let Some(old) = kept {
-                indexes.push(old);
+
+        for (type_id, name, kind) in compiled_index_specs {
+            if let Some(same) = prev.and_then(|p| {
+                p.indexes.iter().find(|old| old.type_id == type_id && old.name == name && old.kind == kind)
+            }) {
+                kept_prev_ids.insert(same.id);
+                indexes.push(same.clone());
+                continue;
+            }
+            // The stored embeddings stay valid, so keep their ID and build a new graph beside the old one.
+            let vectors = prev.and_then(|p| {
+                p.indexes.iter().chain(&p.retained_vectors).find(|old| old.holds_vectors_for(type_id, &name, &kind))
+            });
+            let (id, tree_gen) = if let Some(old) = vectors {
+                reused_vector_ids.insert(old.id);
+                let tree_gen = old
+                    .tree_gen
+                    .checked_add(1)
+                    .ok_or_else(|| ElmdbError::new(ErrorCode::ResourceLimit, "index tree generation overflow"))?;
+                (old.id, tree_gen)
             } else {
                 let id = IndexId(next_index_id);
                 next_index_id = next_index_id
                     .checked_add(1)
                     .ok_or_else(|| ElmdbError::new(ErrorCode::InvalidSchema, "IndexId u32 space exhausted"))?;
-                indexes.push(IndexDef { id, name, type_id, tree_gen: 0, kind });
-                diff.added_indexes.push(id);
+                (id, 0)
+            };
+            indexes.push(IndexDef { id, name, type_id, tree_gen, kind });
+            diff.added_indexes.push(id);
+        }
+
+        let mut retained_vectors = Vec::new();
+        if let Some(p) = prev {
+            for old in &p.indexes {
+                if !kept_prev_ids.contains(&old.id) {
+                    diff.removed_indexes.push(old.id);
+                    diff.retired_trees.push(old.tree_name());
+                    if old.kind.vector_dims().is_some() {
+                        retained_vectors.push(old.clone());
+                    }
+                }
+            }
+            retained_vectors.extend(p.retained_vectors.iter().cloned());
+            retained_vectors.retain(|def| !reused_vector_ids.contains(&def.id));
+        }
+        // A write to the field that now has the name still changes what the embedding describes.
+        for def in &mut retained_vectors {
+            if let IndexKind::Vector { fields, .. } = &mut def.kind {
+                for &(type_id, retired, replacement) in &replaced_fields {
+                    if def.type_id == type_id && fields.contains(&retired) {
+                        fields.push(replacement);
+                    }
+                }
             }
         }
 
@@ -1374,6 +1437,7 @@ impl CompiledSchema {
 
         let mut next =
             CompiledSchema::from_parts(epoch, next_type_id, next_rel_kind_id, next_index_id, types, relations, indexes);
+        next.retained_vectors = retained_vectors;
         next.replacement_epoch = prev.map_or(0, |p| p.replacement_epoch);
         next.cursor_epoch = prev.map_or(0, |p| p.cursor_epoch);
         next.dataset_id = prev.map_or([0; 16], |p| p.dataset_id);
@@ -1452,6 +1516,51 @@ impl CompiledSchema {
         next.invalidate_lookup();
         Ok(next)
     }
+}
+
+impl CompiledSchema {
+    /// Adds a retained vector index to a schema that `dump::load` is about to install.
+    ///
+    /// The fields are looked up among archived ones too: a source field can be archived after its index.
+    pub fn retain_loaded_vectors(
+        &mut self,
+        type_name: &str,
+        name: &str,
+        dims: u32,
+        quantization: &str,
+        field_names: &[String],
+    ) -> Result<IndexId> {
+        let invalid = |why: String| {
+            ElmdbError::new(ErrorCode::InvalidSchema, format!("retainedVectors.{type_name}.{name}: {why}"))
+        };
+        if !is_valid_declared_name(name) || !is_valid_vector_shape(dims, quantization) {
+            return Err(invalid("invalid name, dims or quantization".into()));
+        }
+        let tdef = self.type_by_name_any(type_name).ok_or_else(|| invalid("unknown type".into()))?;
+        let type_id = tdef.id;
+        let fields = field_names
+            .iter()
+            .map(|field| {
+                let found = tdef.fields().iter().find(|f| f.name == *field);
+                found.map(|f| f.id).ok_or_else(|| invalid(format!("unknown field '{field}'")))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let kind = IndexKind::Vector { fields, dims, quantization: quantization.to_owned() };
+        if self.indexes.iter().chain(&self.retained_vectors).any(|def| def.holds_vectors_for(type_id, name, &kind)) {
+            return Err(invalid("another index already holds these embeddings".into()));
+        }
+        let id = IndexId(self.next_index_id);
+        self.next_index_id = self
+            .next_index_id
+            .checked_add(1)
+            .ok_or_else(|| ElmdbError::new(ErrorCode::InvalidSchema, "IndexId u32 space exhausted"))?;
+        self.retained_vectors.push(IndexDef { id, name: name.to_owned(), type_id, tree_gen: 0, kind });
+        Ok(id)
+    }
+}
+
+fn is_valid_vector_shape(dims: u32, quantization: &str) -> bool {
+    (1..=MAX_VECTOR_DIMS).contains(&dims) && matches!(quantization, "sq8" | "sq4" | "f16" | "f32")
 }
 
 /// Compiles a standalone `RawFieldKind` against an existing `type_name -> TypeId` map (used by `dump::load`

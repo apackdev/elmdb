@@ -1,0 +1,206 @@
+//! What a schema change does to data that is already stored.
+
+use elmdb::{
+    BackupInto, BuildPolicy, CanonicalValue, Database, EntityTarget, Error, ExecBudgets, OpenOptions, QuerySpec,
+    Schema, WireOp, dump,
+};
+use serde_json::{Value, json};
+use tempfile::tempdir;
+
+fn open(dir: &std::path::Path) -> Database {
+    let opts = OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() };
+    Database::open(dir, opts).unwrap()
+}
+
+fn schema(value: Value) -> Schema {
+    serde_json::from_value(value).unwrap()
+}
+
+fn text(value: &str) -> CanonicalValue {
+    CanonicalValue::String(value.into())
+}
+
+fn entity(id: &str) -> EntityTarget {
+    EntityTarget::ExternalId(id.into())
+}
+
+fn named(fields: &[(&str, CanonicalValue)]) -> Vec<(String, CanonicalValue)> {
+    fields.iter().map(|(name, value)| ((*name).to_owned(), value.clone())).collect()
+}
+
+fn create(type_name: &str, id: &str, fields: &[(&str, CanonicalValue)]) -> WireOp {
+    WireOp::Create { type_name: type_name.into(), external_id: Some(id.into()), fields: named(fields) }
+}
+
+fn patch(id: &str, fields: &[(&str, CanonicalValue)]) -> WireOp {
+    WireOp::Patch { target: entity(id), fields: named(fields) }
+}
+
+fn destroy(id: &str) -> WireOp {
+    WireOp::Destroy { target: entity(id) }
+}
+
+fn assert_clean(db: &Database) {
+    let report = db.check(None).unwrap();
+    assert!(report.clean, "{:?}", report.mismatches);
+}
+
+/// `Note` with a vector index `v`, or with `index` in its place, beside an unrelated type.
+fn notes(index: Option<Value>) -> Schema {
+    let indexes = index.map_or(json!({}), |index| json!({ "v": index }));
+    schema(json!({ "types": {
+        "Other": { "fields": {} },
+        "Note": {
+            "fields": {
+                "body": { "type": "string", "optional": true },
+                "title": { "type": "string", "optional": true }
+            },
+            "indexes": indexes
+        }
+    } }))
+}
+
+fn vector(fields: &[&str], dims: u32, quantization: &str) -> Option<Value> {
+    Some(json!({ "kind": "vector", "fields": fields, "dims": dims, "quantization": quantization }))
+}
+
+fn without_notes() -> Schema {
+    schema(json!({ "types": { "Other": { "fields": {} } } }))
+}
+
+/// Three notes at different angles from the x axis: `near`, `mid`, `far`.
+fn seed_notes(db: &Database) {
+    db.set_schema(&notes(vector(&["body"], 2, "sq8"))).unwrap();
+    for (id, vector) in [("near", [1.0, 0.0]), ("mid", [1.0, 1.0]), ("far", [0.0, 1.0])] {
+        db.execute_batch(&[create("Note", id, &[("body", text(id))])]).unwrap();
+        db.set_embeddings("v", id, &[vector.to_vec()]).unwrap();
+    }
+}
+
+/// Every note the index `v` finds, closest to the x axis first.
+fn nearest(db: &Database) -> Vec<String> {
+    let spec: QuerySpec = serde_json::from_value(json!({
+        "source": { "kind": "type", "typeName": "Note" },
+        "steps": [{ "kind": "score", "spec": { "kind": "vectorNear", "index": "v", "vector": [1.0, 0.0], "topK": 5 } }],
+        "terminal": { "kind": "ids" }
+    }))
+    .unwrap();
+    let answer = serde_json::to_value(db.execute_query_spec(&spec, ExecBudgets::default()).unwrap()).unwrap();
+    serde_json::from_value(answer["ids"].clone()).unwrap()
+}
+
+#[test]
+fn changing_quantization_or_source_fields_keeps_embeddings_searchable() {
+    for index in [vector(&["body"], 2, "f32"), vector(&["body", "title"], 2, "sq8"), vector(&["title"], 2, "f16")] {
+        let dir = tempdir().unwrap();
+        let db = open(dir.path());
+        seed_notes(&db);
+        db.set_schema(&notes(index)).unwrap();
+        assert_eq!(nearest(&db), ["near", "mid", "far"]);
+        assert_clean(&db);
+        db.drain_vector_pending("v", 100).unwrap();
+        assert_eq!(nearest(&db), ["near", "mid", "far"]);
+        assert_clean(&db);
+    }
+}
+
+#[test]
+fn a_vector_index_that_returns_gets_its_embeddings_back() {
+    for without in [without_notes(), notes(None), notes(vector(&["body"], 3, "sq8"))] {
+        let dir = tempdir().unwrap();
+        let db = open(dir.path());
+        seed_notes(&db);
+        db.execute_batch(&[WireOp::Trash { target: entity("mid") }]).unwrap();
+        db.set_schema(&without).unwrap();
+        assert_clean(&db);
+        db.set_schema(&notes(vector(&["body"], 2, "f32"))).unwrap();
+        assert_eq!(nearest(&db), ["near", "far"]);
+        db.execute_batch(&[WireOp::Restore { target: entity("mid") }]).unwrap();
+        assert_eq!(nearest(&db), ["near", "mid", "far"]);
+        assert_clean(&db);
+    }
+}
+
+#[test]
+fn a_retained_embedding_ends_with_its_entity_or_its_source_text() {
+    let dir = tempdir().unwrap();
+    let db = open(dir.path());
+    seed_notes(&db);
+    db.set_schema(&notes(None)).unwrap();
+    db.execute_batch(&[
+        patch("near", &[("title", text("not a source field"))]),
+        patch("mid", &[("body", text("new text"))]),
+        destroy("far"),
+    ])
+    .unwrap();
+    assert_clean(&db);
+    db.set_schema(&notes(vector(&["body"], 2, "sq8"))).unwrap();
+    assert_eq!(nearest(&db), ["near"]);
+    assert_clean(&db);
+}
+
+#[test]
+fn purging_an_archived_type_deletes_its_retained_embeddings() {
+    let dir = tempdir().unwrap();
+    let db = open(dir.path());
+    seed_notes(&db);
+    db.set_schema(&without_notes()).unwrap();
+    assert_eq!(db.purge_archived("Note").unwrap(), 3);
+    assert_clean(&db);
+    let stored = db.transact(|tx| {
+        use elmdb_storage::KvRead;
+        let tree = tx.dbs().embeddings;
+        Ok(tx.txn_mut().entries(tree)?)
+    });
+    assert_eq!(stored.unwrap(), 0);
+}
+
+#[test]
+fn copies_of_a_database_carry_its_retained_embeddings() {
+    let dir = tempdir().unwrap();
+    let db = open(&dir.path().join("source"));
+    seed_notes(&db);
+    // Two generations of `v` are retained at once, and the declared one has the same name.
+    db.set_schema(&notes(vector(&["title"], 3, "sq8"))).unwrap();
+    db.set_embeddings("v", "near", &[vec![1.0, 0.0, 0.0]]).unwrap();
+    db.set_schema(&notes(vector(&["body"], 4, "sq8"))).unwrap();
+    db.set_embeddings("v", "far", &[vec![0.0, 0.0, 0.0, 1.0]]).unwrap();
+
+    let file = dir.path().join("dump.json");
+    let written = dump::dump(&db, &file).unwrap();
+    assert_eq!(written.embeddings, 5);
+    let loaded = dir.path().join("loaded");
+    assert_eq!(dump::load(&file, &loaded).unwrap().embeddings, 5);
+    let backup = dir.path().join("backup");
+    db.backup_into(&backup, BackupInto::New).unwrap();
+    let replaced = open(&dir.path().join("replaced"));
+    replaced.replace_with(&backup).unwrap();
+
+    for copy in [open(&loaded), open(&backup), replaced] {
+        assert_clean(&copy);
+        copy.set_schema(&notes(vector(&["title"], 3, "sq8"))).unwrap();
+        copy.set_schema(&notes(vector(&["body"], 2, "sq8"))).unwrap();
+        assert_eq!(nearest(&copy), ["near", "mid", "far"]);
+        assert_clean(&copy);
+    }
+    db.clear().unwrap();
+    assert_clean(&db);
+}
+
+#[test]
+fn a_dump_cannot_attach_an_embedding_to_an_unknown_retained_index() -> Result<(), Error> {
+    let dir = tempdir().unwrap();
+    let db = open(&dir.path().join("source"));
+    seed_notes(&db);
+    db.set_schema(&notes(None))?;
+    let file = dir.path().join("dump.json");
+    dump::dump(&db, &file)?;
+    let mut payload: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    payload["embeddings"][0]["retained"] = json!(7);
+    std::fs::write(&file, payload.to_string()).unwrap();
+    let target = dir.path().join("loaded");
+    let error = dump::load(&file, &target).unwrap_err();
+    assert!(error.message.contains("retained vector index 7"), "{error}");
+    assert!(!target.exists());
+    Ok(())
+}

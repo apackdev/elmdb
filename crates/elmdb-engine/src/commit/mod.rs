@@ -33,6 +33,7 @@ mod refs;
 mod restore;
 mod schema_ops;
 mod txn;
+mod vectors;
 
 #[cfg(test)]
 #[path = "tests.rs"]
@@ -59,6 +60,7 @@ use self::refs::*;
 use self::restore::*;
 pub use self::restore::{LoadedEntitySpec, LoadedRelationSpec, read_auto_id_hwms_in_txn, read_sequence_hwms_in_txn};
 use self::txn::*;
+use self::vectors::*;
 
 /// Maximum cascade rounds for `beforeCommit` hooks before aborting with `HookCycleLimit`.
 pub const MAX_HOOK_ROUNDS: usize = 8;

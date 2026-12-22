@@ -791,6 +791,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
             edges: self.pending_deltas.edges.values().cloned().collect(),
         };
         self.txn.with_savepoint(|txn| {
+            retire_stale_retained_embeddings(txn, &self.engine.dbs, &self.schema, &applied.entities)?;
             self.engine.projections.apply_deltas(txn, &self.schema, &self.engine.dbs, &applied.entities, &applied.edges)
         })?;
         Ok(applied)

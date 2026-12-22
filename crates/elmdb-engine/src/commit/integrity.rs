@@ -172,7 +172,7 @@ pub fn check_primary_integrity<R: KvRead>(
         }
     }
 
-    // 3b. `embeddings` -> `schema.indexes` (`IndexKind::Vector`), payload layout/finiteness, & `entities`
+    // 3b. `embeddings` -> declared or retained vector index, payload layout/finiteness, & `entities`
     {
         let mut cur = ro.cursor(dbs.embeddings)?;
         let mut step = cur.first()?;
@@ -188,7 +188,8 @@ pub fn check_primary_integrity<R: KvRead>(
             let idx_id = IndexId(u32::from_be_bytes(k[0..4].try_into().expect("4")));
             let ek = EntityKey::from_be_bytes(k[4..12].try_into().expect("8"));
             let chunk = u32::from_be_bytes(k[12..16].try_into().expect("4"));
-            let Some(def) = schema.index_by_id(idx_id) else {
+            let Some((def, dims)) = schema.vector_owner(idx_id).and_then(|def| Some((def, def.kind.vector_dims()?)))
+            else {
                 push(
                     &mut mismatches,
                     format!(
@@ -198,19 +199,9 @@ pub fn check_primary_integrity<R: KvRead>(
                 step = cur.next()?;
                 continue;
             };
-            let IndexKind::Vector { dims, .. } = &def.kind else {
-                push(
-                    &mut mismatches,
-                    format!(
-                        "primary(embeddings): orphan embedding ({idx_id:?}, {ek:?}, {chunk}) for unknown/non-vector index"
-                    ),
-                );
-                step = cur.next()?;
-                continue;
-            };
-            let expected_len = 12usize + (*dims as usize) * 4;
+            let expected_len = 12usize + (dims as usize) * 4;
             let payload_ok = v.len() == expected_len
-                && u32::from_le_bytes(v[8..12].try_into().expect("4")) == *dims
+                && u32::from_le_bytes(v[8..12].try_into().expect("4")) == dims
                 && v[12..].as_chunks::<4>().0.iter().all(|&b| f32::from_le_bytes(b).is_finite());
             if !payload_ok {
                 push(

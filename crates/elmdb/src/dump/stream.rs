@@ -1,4 +1,4 @@
-//! Stream the primary arrays without changing the v3 JSON format.
+//! Stream the primary arrays without changing the JSON format.
 use std::cell::Cell;
 use std::fmt;
 use std::io::{self, BufReader, BufWriter, Read, Seek, Write};

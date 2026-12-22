@@ -1,8 +1,12 @@
 use super::*;
 
 impl<S: KvStore, C: Clock> Engine<S, C> {
-    /// Compiles and installs a new schema, retiring dropped index slots via O(1) `truncate`
-    /// without calling `mdb_dbi_close()` and without holding `SchemaEpochLock` (L1) across I/O or builds.
+    /// Compiles and installs a new schema and drops the trees of retired indexes.
+    ///
+    /// Embeddings are never deleted here: they are caller data that elmdb cannot recompute. A vector
+    /// index that only changes its fields or quantization is rebuilt over them. The embeddings of an
+    /// index that is dropped, or whose type is archived, stay in [`CompiledSchema::retained_vectors`]
+    /// until a matching index returns, a source field changes, or the entity is destroyed.
     pub fn set_schema(&self, raw: &RawSchema) -> Result<(Arc<CompiledSchema>, SchemaDiff)> {
         self.apply_schema_evolution(false, |_| Ok(raw.clone()))
     }
@@ -36,32 +40,19 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
             self.resolve_hook_filters(&cur_schema);
             return Ok((Arc::new(cur_schema), SchemaDiff::default()));
         }
-        let (compiled, diff) = CompiledSchema::compile(&raw, Some(&cur_schema))?;
+        let (mut compiled, diff) = CompiledSchema::compile(&raw, Some(&cur_schema))?;
+        let retained = std::mem::take(&mut compiled.retained_vectors);
+        for def in retained {
+            if has_embeddings(&*txn, &self.dbs, &def)? {
+                compiled.retained_vectors.push(def);
+            }
+        }
         validate_schema_tightening(&*txn, &self.dbs, &cur_schema, &compiled)?;
 
         // Drop any orphaned staging trees and retired index trees cleanly.
         reclaim_staging_trees(&mut *txn, &self.dbs, &compiled)?;
         for tree in &diff.retired_trees {
             let _ = txn.drop_subdb(tree)?;
-        }
-        // Purge any primary embeddings owned by removed/recreated indexes so `dbs.embeddings` never leaks!
-        for &old_idx_id in &diff.removed_indexes {
-            let prefix = old_idx_id.0.to_be_bytes();
-            let mut to_del = Vec::new();
-            {
-                let mut cur = txn.cursor(self.dbs.embeddings)?;
-                let mut entry = cur.seek_ge(&prefix)?;
-                while let Some((k, _)) = entry {
-                    if !k.starts_with(&prefix) {
-                        break;
-                    }
-                    to_del.push(k.to_vec());
-                    entry = cur.next()?;
-                }
-            }
-            for k in to_del {
-                txn.del(self.dbs.embeddings, &k)?;
-            }
         }
         // Pre-open all active index trees at root write txn so readers see their handles immediately.
         for def in &compiled.indexes {

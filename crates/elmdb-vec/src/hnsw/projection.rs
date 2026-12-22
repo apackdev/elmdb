@@ -197,15 +197,47 @@ impl<S: KvStore> ExternalProjection<S> for VectorProjection {
         Ok(())
     }
 
+    /// Starts an empty graph and queues every embedding the index already owns, which it does
+    /// after a change of its fields or quantization and when a dropped index returns.
+    ///
+    /// Queued vectors are searched exactly until a drain moves them into the graph, so the index
+    /// is complete as soon as the schema change commits. Embeddings of trashed entities stay
+    /// unqueued until the entity is restored.
     fn on_index_added(
         &self,
         txn: &mut S::RwTxn,
         _schema: &CompiledSchema,
-        _dbs: &SystemDbs,
+        dbs: &SystemDbs,
         def: &IndexDef,
         db: SubDbHandle,
     ) -> Result<BuildState> {
-        let meta = load_meta_or_init(txn, db, def)?;
+        let mut meta = load_meta_or_init(txn, db, def)?;
+        let prefix = def.id.0.to_be_bytes();
+        let mut stored: Vec<(EntityKey, u32, u64)> = Vec::new();
+        {
+            let mut cur = txn.cursor(dbs.embeddings)?;
+            let mut step = cur.seek_ge(&prefix)?;
+            while let Some((k, v)) = step {
+                if !k.starts_with(&prefix) {
+                    break;
+                }
+                if k.len() == 16 {
+                    let entity = EntityKey::from_be_bytes(k[4..12].try_into().expect("8"));
+                    let chunk = u32::from_be_bytes(k[12..16].try_into().expect("4"));
+                    let (vec_gen, _) = decode_primary_emb_ref(&v, meta.dims as usize)?;
+                    meta.next_vec_gen = meta.next_vec_gen.max(vec_gen.saturating_add(1));
+                    stored.push((entity, chunk, vec_gen));
+                }
+                step = cur.next()?;
+            }
+        }
+        for (entity, chunk, vec_gen) in stored {
+            if read_row_header(txn, dbs, entity)?.is_some_and(|h| h.type_id == def.type_id && !h.is_trashed()) {
+                txn.put(db, &live_map_key(entity, chunk), &LiveMapping { node_id: None, vec_gen }.encode())?;
+                txn.put(db, &pending_key(entity, chunk), &PendingUpsert(vec_gen).encode())?;
+                meta.pending_count = meta.pending_count.saturating_add(1);
+            }
+        }
         txn.put(db, &[TAG_META], &meta.encode())?;
         Ok(BuildState::Ready)
     }

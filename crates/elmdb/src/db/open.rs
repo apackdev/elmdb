@@ -166,6 +166,20 @@ impl Database {
         Ok(SchemaChange::from_diff(&compiled, &diff))
     }
 
+    /// Restores the embeddings of vector indexes that are no longer declared during `dump::load`.
+    pub(crate) fn restore_retained_embeddings(
+        &self,
+        entries: &[(elmdb_engine::IndexId, &str, &[Vec<f32>])],
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let eng = self.enter_op()?;
+        self.require_writable()?;
+        self.forbid_inside_txn("restore_retained_embeddings")?;
+        eng.restore_retained_embeddings(entries)
+    }
+
     pub fn rename_type(&self, old_type: &str, new_type: &str, rewrite_ids: bool) -> Result<u64> {
         let eng = self.enter_op()?;
         self.require_writable()?;

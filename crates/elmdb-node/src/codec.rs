@@ -277,6 +277,17 @@ fn typed_array(raw_env: napi::sys::napi_env, raw_val: napi::sys::napi_value) -> 
     Ok(Some(TypedArray { kind, len, data }))
 }
 
+/// Copies a wire batch out of the `Uint8Array` that holds it
+pub(crate) fn wire_bytes(raw_env: napi::sys::napi_env, raw_val: napi::sys::napi_value) -> Result<Vec<u8>, Code> {
+    match typed_array(raw_env, raw_val)? {
+        Some(array) if array.kind == napi::sys::TypedarrayType::uint8_array => {
+            // SAFETY: the kind was just checked, and no JavaScript ran since `typed_array` read `array`.
+            Ok(unsafe { array.copy::<u8>() })
+        }
+        _ => Err(bad_arg("a wire batch must be a Uint8Array")),
+    }
+}
+
 /// Reads an embedding given as an `Array` of numbers or as a `Float32Array`
 pub(crate) fn parse_embedding(raw_env: napi::sys::napi_env, raw_val: napi::sys::napi_value) -> Result<Vec<f32>, Code> {
     const EXPECTED: &str = "an embedding must be an Array of numbers or a Float32Array";

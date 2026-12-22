@@ -280,10 +280,15 @@ impl Database {
 
     /// Executes an atomic `elmdb-wire` binary batch directly (single FFI crossing, zero MsgPack/JSON).
     #[napi(ts_return_type = "BatchResult")]
-    pub fn execute_wire_batch(&self, env: Env, payload: Uint8Array) -> Result<Unknown<'static>, Code> {
+    pub fn execute_wire_batch(
+        &self,
+        env: Env,
+        #[napi(ts_arg_type = "Uint8Array")] payload: Unknown<'_>,
+    ) -> Result<Unknown<'static>, Code> {
         self.health.guarded("Database.executeWireBatch", || {
             self.forbid_inside_read_view("executeWireBatch")?;
-            let res = self.inner.execute_wire_batch(payload.as_ref()).map_err(to_js)?;
+            let payload = wire_bytes(env.raw(), payload.raw())?;
+            let res = self.inner.execute_wire_batch(&payload).map_err(to_js)?;
             to_js_json(&env, &res)
         })
     }
@@ -791,16 +796,15 @@ impl Database {
                                     if matches!(vtype, ValueType::Undefined | ValueType::Null) {
                                         Ok(None)
                                     } else {
-                                        let bytes = Uint8Array::from_unknown(ret).map_err(|e| {
-                                            clear_pending_exception(js_env.raw());
+                                        wire_bytes(js_env.raw(), ret.raw()).map(Some).map_err(|e| {
                                             ElmdbError::new(
                                                 ErrorCode::InvalidArgument,
                                                 format!(
-                                                    "beforeCommit hook must return void/null or Uint8Array wire batch: {e}"
+                                                    "beforeCommit hook must return void/null or Uint8Array wire batch: {}",
+                                                    e.reason
                                                 ),
                                             )
-                                        })?;
-                                        Ok(Some(bytes.as_ref().to_vec()))
+                                        })
                                     }
                                 }
                             }

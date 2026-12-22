@@ -224,6 +224,35 @@ test('sparse arrays, deep nesting, oversized node graphs, BigInt, Symbol, TypedA
   assert.equal(db.get('n1')?.fields.title, 'ok');
 });
 
+test('a wire batch is only read from memory that no Worker can write to', (t) => {
+  const { db } = makeTempDb(t);
+  const batch = (id) => buildWireBatch((b) => { b.create('Note', { title: 'x' }, id); });
+  const shared = (bytes) => {
+    const copy = new Uint8Array(new SharedArrayBuffer(bytes.length));
+    copy.set(bytes);
+    return copy;
+  };
+  assert.throws(() => db.executeWireBatch(shared(batch('s1'))), { code: 'INVALID_ARGUMENT', message: /SharedArrayBuffer/ });
+  for (const other of [new Uint8ClampedArray(batch('s1')), new DataView(new ArrayBuffer(8)), [...batch('s1')], 'text', null]) {
+    // @ts-expect-error: not a Uint8Array
+    assert.throws(() => db.executeWireBatch(other), { code: 'INVALID_ARGUMENT', message: /must be a Uint8Array/ });
+  }
+  /** @type {Uint8Array | undefined} */
+  let derived = shared(batch('s2'));
+  // The hook runs again for the writes it derived.
+  const hook = db.registerBeforeCommit(null, () => {
+    const once = derived;
+    derived = undefined;
+    return once;
+  });
+  assert.throws(() => db.executeWireBatch(batch('n1')), { code: 'INVALID_ARGUMENT', message: /beforeCommit hook must return .*SharedArrayBuffer/ });
+  assert.equal(db.query({ source: { kind: 'type', typeName: 'Note' }, terminal: { kind: 'count' } }).count, 0);
+  derived = Buffer.from(batch('s2'));
+  db.executeWireBatch(Buffer.from(batch('n1')));
+  assert.deepEqual([db.get('n1')?.id, db.get('s2')?.id], ['n1', 's2']);
+  db.unregisterBeforeCommit(hook);
+});
+
 test('fast-check property: arbitrary JSON-like payloads never crash N-API boundary', (t) => {
   const { db } = makeTempDb(t);
   db.executeWireBatch(buildWireBatch((b) => {

@@ -95,8 +95,7 @@ test('buildWireBatch rejects async/thenable callbacks, __proto__, non-plain obje
     /synchronous/,
   );
   const b = new WireBatchBuilder();
-  b.create('Item', { title: 'bad', score: Number.NaN });
-  assert.throws(() => b.encode(), /Non-finite/);
+  assert.throws(() => b.create('Item', { title: 'bad', score: Number.NaN }), /Non-finite/);
 
   // __proto__ rejected in both top-level fields and nested objects
   const protoField = Object.create(null);
@@ -152,13 +151,11 @@ test('buildWireBatch rejects async/thenable callbacks, __proto__, non-plain obje
   const slotFromA = ownerA.create('Item', { title: 'a' });
   const ownerB = new WireBatchBuilder();
   ownerB.create('Item', { title: 'b' });
-  ownerB.patch(slotFromA, { title: 'hijack' });
-  assert.throws(() => ownerB.encode(), /does not belong to this WireBatchBuilder/);
+  assert.throws(() => ownerB.patch(slotFromA, { title: 'hijack' }), /does not belong to this WireBatchBuilder/);
 
   const ownerC = new WireBatchBuilder();
   ownerC.create('Item', { title: 'c' });
-  ownerC.link(new BatchSlot(0), 'links', 'other');
-  assert.throws(() => ownerC.encode(), /does not belong to this WireBatchBuilder/);
+  assert.throws(() => ownerC.link(new BatchSlot(0), 'links', 'other'), /does not belong to this WireBatchBuilder/);
 
   // Invalid BatchSlot index and invalid returnFlags rejected
   assert.throws(() => new BatchSlot(-1), RangeError);
@@ -361,4 +358,100 @@ test('Stage E (C5 + M4): WireWriter u32/frame/DAG bounds and WireReader canonica
         err.code === 'VALIDATION_FAILED' || err.code === 'INVALID_ARGUMENT',
     );
   }
+});
+
+test('a batch keeps the values each call was given, whatever the caller does to them afterwards', () => {
+  const nested = { tags: ['first'], at: new Date(1_000), raw: new Uint8Array([1, 2]) };
+  const fields = { title: 'one', meta: nested };
+  const names = ['score'];
+  const row = { id: 'item-3', title: 'three', meta: { deep: { n: 1 } } };
+  const info = { note: 'kept' };
+
+  const expected = buildWireBatch((b) => {
+    b.create('Item', structuredClone(fields), 'item-1');
+    b.patch('item-1', structuredClone(fields));
+    b.unset('item-1', ['score']);
+    b.upsert('Item', structuredClone(row));
+    b.link('item-1', 'links', 'item-3', { weight: 1, info: structuredClone(info) });
+  });
+
+  const b = new WireBatchBuilder();
+  b.create('Item', fields, 'item-1');
+  b.patch('item-1', fields);
+  b.unset('item-1', names);
+  b.upsert('Item', row);
+  b.link('item-1', 'links', 'item-3', { weight: 1, info });
+
+  fields.title = 'changed';
+  nested.tags.push('later');
+  nested.at.setTime(2_000);
+  nested.raw[0] = 99;
+  names.push('title');
+  names[0] = 'count';
+  row.meta.deep.n = 2;
+  info.note = 'changed';
+
+  assert.deepEqual(b.encode(), expected);
+});
+
+test('one object reused across a loop writes each iteration its own values', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'elmdb-batch-reuse-'));
+  const db = Database.open(dir, { schema, unsafeTestNoSync: true });
+  t.after(() => {
+    try { db.close(); } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  const b = new WireBatchBuilder();
+  const fields = { title: '' };
+  for (const title of ['a', 'b', 'c']) {
+    fields.title = title;
+    b.create('Item', fields, `item-${title}`);
+  }
+  db.executeWireBatch(b.encode());
+  assert.deepEqual(['a', 'b', 'c'].map((id) => db.get(`item-${id}`)?.fields.title), ['a', 'b', 'c']);
+});
+
+test('a batch call that throws adds nothing, and the batch stays usable', () => {
+  const expected = buildWireBatch((b) => {
+    const kept = b.create('Item', { title: 'kept' });
+    b.link(kept, 'links', b.create('Item', { title: 'second' }));
+  });
+
+  const b = new WireBatchBuilder();
+  const kept = b.create('Item', { title: 'kept' });
+  const boom = new Error('getter failed');
+  assert.throws(() => b.create('Item', { title: 'half written', score: Number.NaN }), /Non-finite/);
+  assert.throws(() => b.create('Item', { title: 'x', get meta() { throw boom; } }), (err) => err === boom);
+  assert.throws(() => b.patch(kept, { title: 'x', meta: new Map() }), /Unsupported/);
+  assert.throws(() => b.link(kept, 'links', /** @type {any} */ (7)), TypeError);
+  assert.equal(b.length, 1);
+  b.link(kept, 'links', b.create('Item', { title: 'second' }));
+  assert.equal(b.length, 3);
+  assert.deepEqual(b.encode(), expected);
+});
+
+test('a getter cannot write to the batch that is reading it', () => {
+  const b = new WireBatchBuilder();
+  assert.throws(
+    () => b.create('Item', { get title() { b.create('Item', { title: 'inner' }); return 'outer'; } }),
+    /while it is reading/,
+  );
+  assert.throws(
+    () => b.create('Item', { get title() { b.encode(); return 'outer'; } }),
+    /while it is reading/,
+  );
+  assert.equal(b.length, 0);
+  assert.equal(b.create('Item', { title: 'after' }).slot, 0);
+});
+
+test('encode() can be repeated, and an earlier frame does not change as the batch grows', () => {
+  const b = new WireBatchBuilder();
+  b.create('Item', { title: 'one' }, 'item-1');
+  const first = b.encode();
+  const copy = Uint8Array.from(first);
+  assert.deepEqual(b.encode(), first);
+  b.create('Item', { title: 'two' }, 'item-2');
+  const flagged = b.encode(3);
+  assert.deepEqual(first, copy);
+  assert.equal(flagged[4], 3);
+  assert.equal(new DataView(flagged.buffer, flagged.byteOffset).getUint32(5, true), 2);
 });

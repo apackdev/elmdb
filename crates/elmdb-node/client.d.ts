@@ -15,6 +15,9 @@ export interface LinkOptions {
 
 /**
  * Fluent builder encoding atomic `elmdb-wire` (`EWB2`) binary batch frames for `Database.executeWireBatch`.
+ *
+ * Each call encodes its values before it returns, so changing an object afterwards does not change the batch. A call
+ * that throws adds nothing.
  */
 export declare class WireBatchBuilder {
   constructor()

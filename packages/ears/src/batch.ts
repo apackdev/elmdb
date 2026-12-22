@@ -10,6 +10,9 @@ export type { EntityTarget, LinkOptions };
  * Every mutation inside a batch executes in a single Hardwood write transaction and a single FFI crossing.
  * Entities created in the batch return a `BatchSlot` that subsequent `patch`/`link`/`unlink` operations
  * in the same batch can target without waiting for a commit.
+ *
+ * Each call encodes its values before it returns, so changing an object afterwards does not change the batch. A call
+ * that throws adds nothing.
  */
 export interface BatchWriter {
   create(typeName: string, fields: Record<string, unknown>, externalId?: string): BatchSlot;

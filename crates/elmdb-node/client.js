@@ -424,15 +424,54 @@ function compareBytes(a, b) {
   return a.length - b.length;
 }
 
+/** Bytes before the first op: the magic `EWB2`, the return flags and the op count. */
+const FRAME_HEADER_LEN = 9;
+
 /**
  * Builder for constructing an atomic `elmdb-wire` EWB2 binary write batch.
  * Supports intra-batch references via `BatchSlot` handles returned by `create(...)`.
+ *
+ * Each call encodes its values before it returns, so changing an object afterwards does not change the batch. A call
+ * that throws adds nothing.
  */
 class WireBatchBuilder {
   constructor() {
-    /** @type {Array<any>} */
-    this._ops = [];
+    this._w = new WireWriter();
+    this._w.raw(new Uint8Array(FRAME_HEADER_LEN));
+    this._length = 0;
     this._nextSlot = 0;
+    this._writing = false;
+  }
+
+  /** Values can have getters, and a getter that wrote to this batch would land in the middle of the op being encoded. */
+  _requireIdle() {
+    if (this._writing) throw new TypeError('A batch cannot be used while it is reading the values of one of its calls');
+  }
+
+  /**
+   * Appends one op, or leaves the frame as it was if `write` throws.
+   * @param {number} tag
+   * @param {(w: WireWriter) => void} write
+   */
+  _op(tag, write) {
+    this._requireIdle();
+    const w = this._w;
+    const { len, nodes } = w;
+    this._writing = true;
+    let written = false;
+    try {
+      w.u8(tag);
+      write(w);
+      written = true;
+    } finally {
+      this._writing = false;
+      if (!written) {
+        w.len = len;
+        w.nodes = nodes;
+      }
+    }
+    this._length += 1;
+    return this;
   }
 
   /**
@@ -442,9 +481,18 @@ class WireBatchBuilder {
    * @returns {BatchSlot}
    */
   create(typeName, fields, externalId) {
+    this._op(1, (w) => {
+      w.ident(typeName, 'Type name');
+      if (externalId !== undefined && externalId !== null) {
+        w.u8(1);
+        w.ident(externalId, 'Entity ID');
+      } else {
+        w.u8(0);
+      }
+      w.fieldPairs(fields === undefined ? {} : fields);
+    });
     const slot = new BatchSlot(this._nextSlot++);
     SLOT_OWNERS.set(slot, this);
-    this._ops.push({ tag: 1, typeName, externalId, fields: fields === undefined ? {} : fields });
     return slot;
   }
 
@@ -453,8 +501,10 @@ class WireBatchBuilder {
    * @param {Record<string, unknown>} fields
    */
   patch(target, fields) {
-    this._ops.push({ tag: 2, target, fields: fields === undefined ? {} : fields });
-    return this;
+    return this._op(2, (w) => {
+      w.target(target, this);
+      w.fieldPairs(fields === undefined ? {} : fields);
+    });
   }
 
   /**
@@ -465,26 +515,27 @@ class WireBatchBuilder {
     if (!Array.isArray(fields)) {
       throw new TypeError('unset fields must be an array of field names');
     }
-    this._ops.push({ tag: 3, target, fields });
-    return this;
+    return this._op(3, (w) => {
+      w.target(target, this);
+      const count = fields.length;
+      w.u32(count);
+      for (let i = 0; i < count; i++) w.ident(fields[i], 'Field name');
+    });
   }
 
   /** @param {string | BatchSlot} target */
   trash(target) {
-    this._ops.push({ tag: 4, target });
-    return this;
+    return this._op(4, (w) => w.target(target, this));
   }
 
   /** @param {string | BatchSlot} target */
   restore(target) {
-    this._ops.push({ tag: 5, target });
-    return this;
+    return this._op(5, (w) => w.target(target, this));
   }
 
   /** @param {string | BatchSlot} target */
   destroy(target) {
-    this._ops.push({ tag: 6, target });
-    return this;
+    return this._op(6, (w) => w.target(target, this));
   }
 
   /**
@@ -494,8 +545,28 @@ class WireBatchBuilder {
    * @param {{ weight?: number, info?: unknown }} [opts]
    */
   link(source, relKind, target, opts) {
-    this._ops.push({ tag: 7, source, relKind, target, weight: opts?.weight, info: opts?.info });
-    return this;
+    return this._op(7, (w) => {
+      w.target(source, this);
+      w.ident(relKind, 'Relation kind');
+      w.target(target, this);
+      const weight = opts?.weight;
+      if (weight !== undefined && weight !== null) {
+        if (typeof weight !== 'number' || !Number.isFinite(weight)) {
+          throw new RangeError('Link weight must be a finite number');
+        }
+        w.u8(1);
+        w.f64(weight);
+      } else {
+        w.u8(0);
+      }
+      const info = opts?.info;
+      if (info !== undefined) {
+        w.u8(1);
+        w.value(info, 0);
+      } else {
+        w.u8(0);
+      }
+    });
   }
 
   /**
@@ -504,8 +575,21 @@ class WireBatchBuilder {
    * @param {string | BatchSlot} [target]
    */
   unlink(source, relKind, target) {
-    this._ops.push({ tag: 8, source, relKind, target });
-    return this;
+    return this._op(8, (w) => {
+      w.target(source, this);
+      if (relKind !== undefined && relKind !== null) {
+        w.u8(1);
+        w.ident(relKind, 'Relation kind');
+      } else {
+        w.u8(0);
+      }
+      if (target !== undefined && target !== null) {
+        w.u8(1);
+        w.target(target, this);
+      } else {
+        w.u8(0);
+      }
+    });
   }
 
   /**
@@ -521,120 +605,37 @@ class WireBatchBuilder {
     if (!Object.prototype.hasOwnProperty.call(row, 'id')) {
       throw new TypeError('upsert row.id must be a non-empty string');
     }
-    const id = /** @type {Record<string, unknown>} */ (row).id;
-    if (typeof id !== 'string' || id.length === 0) {
-      throw new TypeError('upsert row.id must be a non-empty string');
-    }
-    /** @type {Record<string, unknown>} */
-    const fields = Object.create(null);
-    for (const key of Object.keys(row)) {
-      if (key === 'id') continue;
-      if (key === '__proto__') {
-        throw new TypeError("Reserved field name '__proto__' is not permitted");
+    return this._op(9, (w) => {
+      const { id, ...fields } = row;
+      if (typeof id !== 'string' || id.length === 0) {
+        throw new TypeError('upsert row.id must be a non-empty string');
       }
-      const val = /** @type {Record<string, unknown>} */ (row)[key];
-      if (val !== undefined) {
-        fields[key] = val;
-      }
-    }
-    this._ops.push({ tag: 9, typeName, externalId: id, fields });
-    return this;
+      w.ident(typeName, 'Type name');
+      w.ident(id, 'Entity ID');
+      w.fieldPairs(fields);
+    });
   }
 
   /** @returns {number} */
   get length() {
-    return this._ops.length;
+    return this._length;
   }
 
   /**
-   * Encodes all queued ops into a contiguous `elmdb-wire` (`EWB2`) `Uint8Array`.
+   * Returns the calls made so far as one contiguous `elmdb-wire` (`EWB2`) frame. The frame is a copy: it does not change
+   * if the batch is added to afterwards.
    * @param {number} [returnFlags]
    * @returns {Uint8Array}
    */
   encode(returnFlags = 0) {
+    this._requireIdle();
     if (typeof returnFlags !== 'number' || !Number.isInteger(returnFlags) || returnFlags < 0 || returnFlags > 0x07) {
       throw new RangeError(`returnFlags must be an integer in [0, 7], got ${String(returnFlags)}`);
     }
-    const w = new WireWriter(64 + this._ops.length * 32);
-    // Magic "EWB2"
-    w.u8(0x45);
-    w.u8(0x57);
-    w.u8(0x42);
-    w.u8(0x32);
-    w.u8(returnFlags);
-    w.u32(this._ops.length);
-
-    for (let i = 0; i < this._ops.length; i++) {
-      const op = this._ops[i];
-      w.u8(op.tag);
-      switch (op.tag) {
-        case 1:
-          w.ident(op.typeName, 'Type name');
-          if (op.externalId !== undefined && op.externalId !== null) {
-            w.u8(1);
-            w.ident(op.externalId, 'Entity ID');
-          } else {
-            w.u8(0);
-          }
-          w.fieldPairs(op.fields);
-          break;
-        case 2:
-          w.target(op.target, this);
-          w.fieldPairs(op.fields);
-          break;
-        case 3:
-          w.target(op.target, this);
-          w.u32(op.fields.length);
-          for (const f of op.fields) w.ident(f, 'Field name');
-          break;
-        case 4:
-        case 5:
-        case 6:
-          w.target(op.target, this);
-          break;
-        case 7:
-          w.target(op.source, this);
-          w.ident(op.relKind, 'Relation kind');
-          w.target(op.target, this);
-          if (op.weight !== undefined && op.weight !== null) {
-            if (typeof op.weight !== 'number' || !Number.isFinite(op.weight)) {
-              throw new RangeError('Link weight must be a finite number');
-            }
-            w.u8(1);
-            w.f64(op.weight);
-          } else {
-            w.u8(0);
-          }
-          if (op.info !== undefined) {
-            w.u8(1);
-            w.value(op.info, 0);
-          } else {
-            w.u8(0);
-          }
-          break;
-        case 8:
-          w.target(op.source, this);
-          if (op.relKind !== undefined && op.relKind !== null) {
-            w.u8(1);
-            w.ident(op.relKind, 'Relation kind');
-          } else {
-            w.u8(0);
-          }
-          if (op.target !== undefined && op.target !== null) {
-            w.u8(1);
-            w.target(op.target, this);
-          } else {
-            w.u8(0);
-          }
-          break;
-        case 9:
-          w.ident(op.typeName, 'Type name');
-          w.ident(op.externalId, 'Entity ID');
-          w.fieldPairs(op.fields);
-          break;
-      }
-    }
-    return w.finish();
+    const frame = this._w.finish().slice();
+    frame.set([0x45, 0x57, 0x42, 0x32, returnFlags]); // Magic "EWB2", then the flags
+    new DataView(frame.buffer).setUint32(5, this._length, true);
+    return frame;
   }
 }
 

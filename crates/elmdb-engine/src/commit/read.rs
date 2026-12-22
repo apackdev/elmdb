@@ -746,7 +746,8 @@ pub fn read_relations_out_in_txn<R: KvRead>(
     read_relations_for_ext_id(txn, schema, dbs, TAG_ADJ_OUT, ext_id, rel_kind, None)
 }
 
-/// Lists outgoing relations for `ext_id` filtered in-scan by optional far endpoint `far_filter`.
+/// Lists outgoing relations for `ext_id`. With `far_filter`, only those to that entity: the cost then
+/// follows the shorter of the two edge lists, not the out-degree of `ext_id`.
 pub fn read_relations_out_filtered_in_txn<R: KvRead>(
     txn: &R,
     schema: &CompiledSchema,
@@ -769,7 +770,8 @@ pub fn read_relations_in_in_txn<R: KvRead>(
     read_relations_for_ext_id(txn, schema, dbs, TAG_ADJ_IN, ext_id, rel_kind, None)
 }
 
-/// Lists incoming relations for `ext_id` filtered in-scan by optional far endpoint `far_filter`.
+/// Lists incoming relations for `ext_id`. With `far_filter`, only those from that entity: the cost then
+/// follows the shorter of the two edge lists, not the in-degree of `ext_id`.
 pub fn read_relations_in_filtered_in_txn<R: KvRead>(
     txn: &R,
     schema: &CompiledSchema,
@@ -1819,29 +1821,8 @@ pub(super) fn read_adj_edges<R: KvRead>(
     kind_filter: Option<RelKindId>,
     far_filter: Option<EntityKey>,
 ) -> Result<Vec<StoredEdge>> {
-    let mut prefix = Vec::with_capacity(11);
-    prefix.push(tag);
-    prefix.extend_from_slice(&node.to_be_bytes());
-    if let Some(k) = kind_filter {
-        prefix.extend_from_slice(&k.0.to_be_bytes());
-    }
-    let far_bytes = far_filter.map(|fk| fk.to_be_bytes());
-    let mut cur = txn.cursor(dbs.adj)?;
     let mut out = Vec::new();
-    let mut entry = cur.seek_ge(&prefix)?;
-    while let Some((k, v)) = entry {
-        if !k.starts_with(&prefix) || k.len() != 19 {
-            break;
-        }
-        // Push `far_filter` directly onto the inline 8-byte far endpoint key in `dbs.adj`
-        // (`dst` for TAG_ADJ_OUT, `src` for TAG_ADJ_IN) before touching `dbs.relations` or decoding.
-        if let Some(ref fb) = far_bytes
-            && (v.len() < 8 || &v[0..8] != fb.as_slice())
-        {
-            entry = cur.next()?;
-            continue;
-        }
-        let rel_key = RelKey::from_be_bytes(k[11..19].try_into().expect("8"));
+    let mut read_edge = |rel_key: RelKey| -> Result<()> {
         if let Some(raw) = txn.get(dbs.relations, &rel_key.to_ne_bytes())? {
             let edge = PackedEdge::decode(rel_key, &raw)?;
             let kind_name =
@@ -1857,7 +1838,76 @@ pub(super) fn read_adj_edges<R: KvRead>(
                 info: edge.info,
             });
         }
+        Ok(())
+    };
+    if let Some(far) = far_filter {
+        visit_edge_keys_between(txn, dbs, tag, node, far, kind_filter, &mut read_edge)?;
+        return Ok(out);
+    }
+
+    let mut prefix = Vec::with_capacity(11);
+    prefix.push(tag);
+    prefix.extend_from_slice(&node.to_be_bytes());
+    if let Some(k) = kind_filter {
+        prefix.extend_from_slice(&k.0.to_be_bytes());
+    }
+    let mut cur = txn.cursor(dbs.adj)?;
+    let mut entry = cur.seek_ge(&prefix)?;
+    while let Some((k, _)) = entry {
+        if !k.starts_with(&prefix) || k.len() != 19 {
+            break;
+        }
+        read_edge(RelKey::from_be_bytes(k[11..19].try_into().expect("8")))?;
         entry = cur.next()?;
     }
     Ok(out)
+}
+
+/// Visits the edges that connect `node` and `far`, in the order of `node`'s own list. `tag` says
+/// which end `node` is.
+///
+/// An edge has the same `(kind, key)` in the outgoing list of its source and in the incoming list of
+/// its target. So this intersects the two lists, seeking in turn to the position that the other list
+/// has reached. It takes about as many steps as the shorter list has entries, however long the other is.
+fn visit_edge_keys_between<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    tag: u8,
+    node: EntityKey,
+    far: EntityKey,
+    kind_filter: Option<RelKindId>,
+    visit: &mut impl FnMut(RelKey) -> Result<()>,
+) -> Result<()> {
+    let far_tag = if tag == TAG_ADJ_OUT { TAG_ADJ_IN } else { TAG_ADJ_OUT };
+    let mut lists = [(tag, node, txn.cursor(dbs.adj)?), (far_tag, far, txn.cursor(dbs.adj)?)];
+    let mut wanted = (kind_filter.unwrap_or(RelKindId(0)), RelKey(0));
+    let mut lists_at_wanted = 0;
+    for turn in [0, 1].into_iter().cycle() {
+        let (list_tag, end, cur) = &mut lists[turn];
+        let start = adj_key(*list_tag, *end, wanted.0, wanted.1);
+        let Some((k, _)) = cur.seek_ge(&start)? else {
+            break;
+        };
+        if k.len() != 19 || k[..9] != start[..9] {
+            break;
+        }
+        let reached = (
+            RelKindId(u16::from_be_bytes(k[9..11].try_into().expect("2"))),
+            RelKey::from_be_bytes(k[11..19].try_into().expect("8")),
+        );
+        if kind_filter.is_some_and(|kind| kind != reached.0) {
+            break;
+        }
+        lists_at_wanted = if reached == wanted { lists_at_wanted + 1 } else { 1 };
+        wanted = reached;
+        if lists_at_wanted == 2 {
+            visit(reached.1)?;
+            let Some(next) = reached.1.0.checked_add(1) else {
+                break;
+            };
+            wanted.1 = RelKey(next);
+            lists_at_wanted = 0;
+        }
+    }
+    Ok(())
 }

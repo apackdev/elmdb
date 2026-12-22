@@ -1305,7 +1305,7 @@ impl Database {
     }
 
     /// Returns `true` iff any range observed by tracked watch `watch_id` may have changed since
-    /// its last tracked snapshot (0 disk reads on hardwood's in-memory commit journal).
+    /// its last tracked snapshot. Reads the journal only after a commit that another process or handle made.
     #[napi]
     pub fn tracked_watch_changed(&self, watch_id: f64) -> Result<bool, Code> {
         self.health.guarded("Database.trackedWatchChanged", || {
@@ -1456,6 +1456,7 @@ impl Database {
         })
     }
 
+    /// As `rebuild`, on a worker thread. It writes, so other writes wait for it.
     #[napi(ts_return_type = "Promise<void>")]
     pub fn rebuild_async(
         &self,

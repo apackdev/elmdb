@@ -144,7 +144,7 @@ export declare class Database {
   readTrackedWatch(watchId: number, callback: () => unknown): { value: unknown; readSeq: number }
   /**
    * Returns `true` iff any range observed by tracked watch `watch_id` may have changed since
-   * its last tracked snapshot (0 disk reads on hardwood's in-memory commit journal).
+   * its last tracked snapshot. Reads the journal only after a commit that another process or handle made.
    */
   trackedWatchChanged(watchId: number): boolean
   /**
@@ -162,6 +162,7 @@ export declare class Database {
   check(indexName?: string | null | undefined): CheckReport
   checkAsync(indexName?: string | null | undefined): Promise<CheckReport>
   rebuild(indexName?: string | null | undefined): void
+  /** As `rebuild`, on a worker thread. It writes, so other writes wait for it. */
   rebuildAsync(indexName?: string | null | undefined): Promise<void>
   stats(): DatabaseStats
   indexStatus(): Array<IndexStatus>

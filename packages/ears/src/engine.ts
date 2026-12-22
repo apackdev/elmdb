@@ -177,7 +177,7 @@ export interface EarsAdmin {
   checkAsync(indexName?: string): Promise<CheckReport>;
   /** Builds an index, or every one, again from the entities. */
   rebuild(indexName?: string): void;
-  /** As `rebuild()`, on Node's worker pool. */
+  /** As `rebuild()`, on Node's worker pool. It writes, so other writes wait for it. */
   rebuildAsync(indexName?: string): Promise<void>;
   /** Counts and sizes of the database, and in `backgroundFailures` what its background work keeps failing with. */
   stats(): DatabaseStats;

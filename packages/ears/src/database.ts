@@ -238,7 +238,7 @@ export interface EarsDatabase {
   checkAsync(indexName?: string | undefined | null): Promise<CheckReport>;
   /** Builds an index, or every one, again from the entities. */
   rebuild(indexName?: string | undefined | null): void;
-  /** As `rebuild()`, on Node's worker pool. */
+  /** As `rebuild()`, on Node's worker pool. It writes, so other writes wait for it. */
   rebuildAsync(indexName?: string | undefined | null): Promise<void>;
   /** Counts and sizes of the database. */
   stats(): DatabaseStats;

@@ -407,7 +407,7 @@ pub(super) fn charge_plan_cursors(mut node: &LogicalNode, budget: &mut ScanBudge
 
 /// Heap owned by a value beyond its slot. Nested vectors own full
 /// CanonicalValue slots even when the wire payload is a single boolean.
-pub(super) fn value_payload_bytes(v: &CanonicalValue) -> usize {
+pub fn value_payload_bytes(v: &CanonicalValue) -> usize {
     match v {
         CanonicalValue::String(s) | CanonicalValue::DanglingRef(s) => s.len(),
         CanonicalValue::Bytes(b) => b.len(),

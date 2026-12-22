@@ -70,6 +70,7 @@ pub(crate) use self::terminal::value_has_only_finite_floats;
 mod budget_tests;
 
 use self::covering::*;
+pub use self::ctx::value_payload_bytes;
 use self::ctx::*;
 use self::filter::*;
 use self::graph_eval::*;

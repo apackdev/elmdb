@@ -1914,16 +1914,15 @@ fn pr268_batch2_cross_proc_schema_epoch_self_advances_and_dirties_sibling_watche
         .unwrap();
     assert_eq!(pw_idx.notify_commit(&engine.schema(), &sum_extra_patch), vec![WatchId(501)]);
 
-    // No-op extra-field Patch with identical value does NOT invalidate either watch!
+    // No-op extra-field Patch with identical value commits nothing, so it invalidates no watch!
     let sum_extra_noop = engine
         .execute_batch(&[WireOp::Patch {
             target: EntityTarget::ExternalId("pw-note".into()),
             fields: vec![("dyn_k".into(), CanonicalValue::String("v1".into()))],
         }])
         .unwrap()
-        .summary
-        .unwrap();
-    assert!(pw_idx.notify_commit(&engine.schema(), &sum_extra_noop).is_empty());
+        .summary;
+    assert!(sum_extra_noop.is_none());
 
     // Extra-field-only Unset invalidates all_fields watch (501) ONLY!
     let sum_extra_unset = engine

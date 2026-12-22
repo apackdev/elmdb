@@ -389,7 +389,8 @@ pub fn check_rank<R: KvRead>(
     let mut incoming_mass: FxHashMap<EntityKey, f64> = FxHashMap::default();
     for (&u, unode) in &nodes {
         let edges = live_out_edges(txn, dbs, db, u, relations, weighted)?;
-        let (probs, ow) = normalized_transitions(&edges);
+        let probs = normalized_transitions(&edges);
+        let (ow, _) = WeightSum::of(edges.iter().map(|&(_, w)| w));
         if (ow - unode.out_weight).abs() > 1e-9 * ow {
             mismatches.push(IndexMismatch {
                 index_id,

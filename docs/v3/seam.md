@@ -175,6 +175,8 @@ The 24-byte `TAG_META` prefix holds damping, local threshold and node count. Ind
 
 Reads, updates and drains preserve the stored layout. A rebuild replaces the whole index. Every layout uses 17-byte order keys containing the indexed score and entity key. The three earlier supported layouts store an exact score and a 24-byte node.
 
+The out weight of a node is kept by adding and subtracting, so that a changed link does not cost a read of all the others. Sums of whole weights are exact. Where a sum had to be rounded, in any layout, the node takes 40 bytes and ends with its indexed score and a bound on that error. Once the bound passes `1e-10` of the out weight, the next change of a link reads all of them again.
+
 | Rank metadata | Dirty key (including tag) | When written | Reader compatibility |
 | --- | --- | --- | --- |
 | 24 bytes, per-node threshold | 9 bytes, entity key | Existing threshold indexes | All supported readers |

@@ -11,36 +11,40 @@ pub struct RankSpec<'a> {
 /// How far a commit may leave a score from what the links to its node imply, relative to the score.
 const MAX_RESCALE: f64 = 1.0 / 16.0;
 
+/// How far an out weight that is kept by adding and subtracting may be off, relative to it. `check_rank` allows ten
+/// times as much.
+pub(super) const MAX_WEIGHT_ERROR: f64 = 1e-10;
+
 /// A node whose live out edges change by `changes`, in weights that are negative for removed edges.
 ///
 /// Its other out edges need no attention. They each carry `damping * x * w / out_weight`, which stays the same
 /// when `x` changes by the same factor as `out_weight`. The node's own residual takes up the difference in `x`.
-struct Rescale {
-    changes: Vec<(EntityKey, f64)>,
-    x: f64,
-    out_weight: f64,
+pub(super) struct Rescale {
+    pub(super) changes: Vec<(EntityKey, f64)>,
+    pub(super) x: f64,
+    pub(super) out_weight: f64,
+    pub(super) weight_error: f64,
 }
 
 impl Rescale {
-    /// `None` if the score would end up too far off, or the out weight would be inexact. All out edges must be
-    /// read then. As that also brings the score in line, it takes a change of a good part of them to happen again.
-    fn new(node: RankNode, mut changes: Vec<(EntityKey, f64)>, weighted: bool) -> Option<Self> {
+    /// `None` if the score or the out weight could end up too far off. All out edges must be read then. As that
+    /// brings both in line, it takes a change of a good part of them, or a great many changes, to happen again.
+    pub(super) fn new(node: RankNode, mut changes: Vec<(EntityKey, f64)>) -> Option<Self> {
         changes.retain(|&(_, w)| w != 0.0);
-        if changes.is_empty() {
-            return Some(Self { changes, x: node.x, out_weight: node.out_weight });
-        }
-        let out_weight = node.out_weight + changes.iter().map(|&(_, w)| w).sum::<f64>();
-        // Counts of edges are exact. A sum of weights is not once most of it has been subtracted.
-        let exact = if weighted { out_weight >= node.out_weight * 0.5 } else { out_weight >= 0.0 };
-        if !exact || out_weight >= f64::MAX {
+        let mut sum = WeightSum::after(&node);
+        changes.iter().for_each(|&(_, w)| sum.add(w));
+        let (out_weight, weight_error) = sum.total();
+        // Subtracting leaves the error of a sum that was once large. Of a negative one nothing is right.
+        if !changes.is_empty() && weight_error > out_weight * MAX_WEIGHT_ERROR {
             return None;
         }
-        if node.x == 0.0 {
-            return Some(Self { changes, x: 0.0, out_weight });
+        let mut new = Self { changes, x: node.x, out_weight, weight_error };
+        if new.changes.is_empty() || node.x == 0.0 {
+            return Some(new);
         }
-        let x = node.x * (out_weight / node.out_weight);
-        let close = (node.r + node.x - x).abs() <= x * MAX_RESCALE;
-        (x.is_finite() && close).then_some(Self { changes, x, out_weight })
+        new.x *= out_weight / node.out_weight;
+        let close = (node.r + node.x - new.x).abs() <= new.x * MAX_RESCALE;
+        (new.x.is_finite() && close).then_some(new)
     }
 }
 
@@ -143,7 +147,7 @@ pub fn apply_deltas<W: KvMut>(
                     }
                 }
             }
-            if let Some(rescale) = Rescale::new(node.node, changes, weighted) {
+            if let Some(rescale) = Rescale::new(node.node, changes) {
                 rescales.insert(src, rescale);
                 continue;
             }
@@ -194,7 +198,7 @@ pub fn apply_deltas<W: KvMut>(
     // Step 1: Add newly-live nodes (initially x = 0, r = teleport) and remove newly-dead nodes.
     for &k in &newly_live {
         if load_node(txn, db, k)?.is_none() {
-            let n = RankNode { x: 0.0, r: teleport, out_weight: 0.0 };
+            let n = RankNode { x: 0.0, r: teleport, out_weight: 0.0, weight_error: 0.0 };
             budget.replace(0.0, 0.0, n.x, n.r)?;
             save_node(txn, db, k, None, n, meta.epsilon, &mut budget)?;
             meta.node_count = meta.node_count.saturating_add(1);
@@ -206,7 +210,7 @@ pub fn apply_deltas<W: KvMut>(
             if old_node.x != 0.0
                 && let Some((_, old_edges)) = old_state.get(&k)
             {
-                let (old_probs, _) = normalized_transitions(old_edges);
+                let old_probs = normalized_transitions(old_edges);
                 let mass = alpha * old_node.x;
                 for (dst, prob) in old_probs {
                     if dst == k || dead_set.contains(&dst) {
@@ -240,7 +244,7 @@ pub fn apply_deltas<W: KvMut>(
         let Some(node) = load_node(txn, db, src)? else {
             continue;
         };
-        if let Some(Rescale { changes, x, out_weight }) = rescales.remove(&src) {
+        if let Some(Rescale { changes, x, out_weight, weight_error }) = rescales.remove(&src) {
             if changes.is_empty() {
                 continue;
             }
@@ -249,15 +253,16 @@ pub fn apply_deltas<W: KvMut>(
                     *residual_adjust.entry(dst).or_insert(0.0) += alpha * node.x * (w / node.out_weight);
                 }
             }
-            let new = RankNode { x, r: node.r + (node.x - x), out_weight };
+            let new = RankNode { x, r: node.r + (node.x - x), out_weight, weight_error };
             budget.replace(node.x, node.r, new.x, new.r)?;
             save_node(txn, db, src, Some(node), new, meta.epsilon, &mut budget)?;
             continue;
         }
         let new_edges = live_out_edges(txn, dbs, db, src, relations, weighted)?;
-        let (new_probs, new_out_w) = normalized_transitions(&new_edges);
+        let new_probs = normalized_transitions(&new_edges);
+        let (out_weight, weight_error) = WeightSum::of(new_edges.iter().map(|&(_, w)| w));
 
-        let mut new = RankNode { out_weight: new_out_w, ..node.node };
+        let mut new = RankNode { out_weight, weight_error, ..node.node };
         // Only nodes that existed pre-delta with non-zero x could have pushed mass along old/new edges!
         if !live_set.contains(&src)
             && node.x != 0.0
@@ -267,7 +272,7 @@ pub fn apply_deltas<W: KvMut>(
             new.x += node.r;
             new.r = 0.0;
             budget.replace(node.x, node.r, new.x, new.r)?;
-            let (old_probs, _) = normalized_transitions(old_edges);
+            let old_probs = normalized_transitions(old_edges);
             for (dst, prob) in old_probs {
                 if !dead_set.contains(&dst) {
                     *residual_adjust.entry(dst).or_insert(0.0) -= alpha * node.x * prob;
@@ -662,7 +667,7 @@ impl<'a> RankWorkingSet<'a> {
                     }
                 }
             }
-            let (probs, _) = normalized_transitions(&edges);
+            let probs = normalized_transitions(&edges);
             self.adj_cache[u_idx.as_usize()] = Some(probs);
         }
         let probs = self.adj_cache[u_idx.as_usize()].as_deref().expect("populated adj_cache entry");
@@ -969,7 +974,7 @@ pub fn rebuild_in_txn<W: KvMut>(
     let mut offsets: Vec<usize> = Vec::new();
     let mut targets: Vec<usize> = Vec::new();
     let mut probs: Vec<f64> = Vec::new();
-    let mut out_weights: Vec<f64> = vec![0.0; n];
+    let mut out_weights = vec![(0.0, 0.0); n];
     if converge_now {
         offsets.push(0);
     }
@@ -991,7 +996,7 @@ pub fn rebuild_in_txn<W: KvMut>(
             for &(_, w) in &filtered {
                 norm_sum += w / max_w;
             }
-            out_weights[u] = total_weight(norm_sum, max_w);
+            out_weights[u] = WeightSum::of(filtered.iter().map(|&(_, w)| w));
             if converge_now {
                 for (v, w) in filtered {
                     targets.push(v);
@@ -1015,7 +1020,8 @@ pub fn rebuild_in_txn<W: KvMut>(
     meta.node_count = n as u64;
     let mut budget = RankBudget::new(meta);
     for (u, &ek) in live_keys.iter().enumerate() {
-        let node = RankNode { x: x[u], r: r[u], out_weight: out_weights[u] };
+        let (out_weight, weight_error) = out_weights[u];
+        let node = RankNode { x: x[u], r: r[u], out_weight, weight_error };
         budget.replace(0.0, 0.0, node.x, node.r)?;
         save_node(txn, db, ek, None, node, meta.epsilon, &mut budget)?;
     }

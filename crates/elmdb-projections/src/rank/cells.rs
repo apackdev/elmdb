@@ -80,11 +80,7 @@ pub(super) fn write<W: KvMut>(
             track(budget, indexed, shifted)?;
         }
         if shifted {
-            let mut raw = [0; 32];
-            raw[..24].copy_from_slice(&node.encode());
-            raw[24..].copy_from_slice(&indexed.to_le_bytes());
-            txn.put(db, &node_key(key), &raw)?;
-            return Ok(());
+            return StoredNode { node, indexed_x: indexed }.save(txn, db, key);
         }
         if indexed != node.x {
             txn.remove(db, &order_key(indexed, key))?;
@@ -93,8 +89,7 @@ pub(super) fn write<W: KvMut>(
     if old.is_none_or(|(indexed, _)| indexed != node.x) {
         txn.put(db, &order_key(node.x, key), &[])?;
     }
-    txn.put(db, &node_key(key), &node.encode())?;
-    Ok(())
+    StoredNode { node, indexed_x: node.x }.save(txn, db, key)
 }
 
 fn corrupt() -> ElmdbError {

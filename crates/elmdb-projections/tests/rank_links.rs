@@ -168,6 +168,46 @@ fn links_added_without_maintenance_do_not_inflate_the_score_of_their_source() {
 }
 
 #[test]
+fn an_out_weight_stays_right_after_most_of_it_is_gone() {
+    // Each link weighs about half of the one before it, so that taking them away halves the sum again and again.
+    let weight = |i: i32| 2f64.powi(40 - i) / 3.0 + 0.1;
+    let unlink =
+        |i| WireOp::Unlink { source: id("hub"), rel_kind: Some("refs".into()), target: Some(id(&format!("d{i}"))) };
+    for scored in [false, true] {
+        let index = Ranked::new(true);
+        let mut ops = vec![create("hub"), create("huge")];
+        ops.extend((0..40).map(|i| create(&format!("d{i}"))));
+        ops.extend((0..40).map(|i| link("hub", "refs", &format!("d{i}"), weight(i))));
+        index.engine.execute_batch(&ops).unwrap();
+        if scored {
+            index.scores();
+        }
+        for i in 0..40 {
+            index.engine.execute_batch(&[unlink(i)]).unwrap();
+            index.assert_clean(&format!("scored {scored}, without link {i}"));
+            if scored && i % 3 == 0 {
+                index.scores();
+                index.assert_clean(&format!("scored {scored}, drained without link {i}"));
+            }
+        }
+        // One link so large that nothing is left of the others in the sum, and a sum too large for a number.
+        for huge in [1e300, f64::MAX] {
+            index.engine.execute_batch(&[link("hub", "refs", "d1", 0.3), link("hub", "refs", "d2", huge)]).unwrap();
+            index.assert_clean(&format!("scored {scored}, with {huge}"));
+            index.engine.execute_batch(&[link("hub", "refs", "huge", huge / 4.0)]).unwrap();
+            index.assert_clean(&format!("scored {scored}, with {huge} and a quarter"));
+            for gone in ["huge", "d2"] {
+                let op = WireOp::Unlink { source: id("hub"), rel_kind: Some("refs".into()), target: Some(id(gone)) };
+                index.engine.execute_batch(&[op]).unwrap();
+                index.assert_clean(&format!("scored {scored}, with {huge} and without {gone}"));
+            }
+            index.engine.execute_batch(&[unlink(1)]).unwrap();
+            index.assert_clean(&format!("scored {scored}, without any link"));
+        }
+    }
+}
+
+#[test]
 fn scores_stay_right_through_random_changes_around_a_hub() {
     for weighted in [false, true] {
         let mut rng = SimRng::seeded(31);

@@ -211,7 +211,9 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
             if let Some(fdef) = tdef.field_by_name(fname) {
                 let resolved = self.validate_and_resolve_field(fdef, raw_val, slots)?;
                 // Scrub any stale extra entry shadowed by a schema-evolved/renamed declared field.
-                next.extra.remove(fname);
+                if next.extra.remove(fname).is_some() {
+                    changed_fields.insert(crate::row::EXTRA_BLOB_FIELD_ID);
+                }
                 if !next.fields.get(&fdef.id).is_some_and(|cur| cur.identical_repr(&resolved)) {
                     changed_fields.insert(fdef.id);
                     next.fields.insert(fdef.id, resolved);
@@ -241,6 +243,10 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                     format!("unknown field '{fname}' on type '{}'", tdef.name),
                 ));
             }
+        }
+        // Writing the values an entity already has is no change: no new timestamp, hook, watch or feed entry.
+        if changed_fields.is_empty() {
+            return Ok(());
         }
         next.header.updated_seq = self.commit_seq();
         next.header.updated_at_ms = self.now_ms;
@@ -336,7 +342,9 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                             ));
                         }
                         // Scrub any stale extra entry shadowed by a schema-evolved/renamed declared field.
-                        next.extra.remove(fname);
+                        if next.extra.remove(fname).is_some() {
+                            changed_fields.insert(crate::row::EXTRA_BLOB_FIELD_ID);
+                        }
                         if next.fields.remove(&fdef.id).is_some() {
                             changed_fields.insert(fdef.id);
                         }
@@ -361,6 +369,9 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                             ));
                         }
                     }
+                }
+                if changed_fields.is_empty() {
+                    return Ok(());
                 }
                 next.header.updated_seq = self.commit_seq();
                 next.header.updated_at_ms = self.now_ms;

@@ -1781,8 +1781,8 @@ fn stage1c2_commit_log_prev_seq_chain_trash_flags_preservation_and_unlink_archiv
     assert!(after_trash.header.has_blobs(), "Trash delta must preserve FLAG_HAS_BLOBS");
     assert!(after_trash.header.has_extra(), "Trash delta must preserve FLAG_HAS_EXTRA");
 
-    // 2. H10: Unlink validates in the same order as Link: missing target returns `EntityNotFound`
-    // even when `src` is trashed (matching `oracle_state_machine.rs`), and trashed src/dst return `EntityTrashed`.
+    // 2. H10: Unlink resolves both ends first: a missing target returns `EntityNotFound` even when `src` is
+    // trashed (matching `oracle_state_machine.rs`). A trashed source returns `EntityTrashed`.
     let unlink_missing_dst_err = eng
         .execute_batch(&[WireOp::Unlink {
             source: EntityTarget::ExternalId("d1".into()),
@@ -1801,8 +1801,7 @@ fn stage1c2_commit_log_prev_seq_chain_trash_flags_preservation_and_unlink_archiv
         .unwrap_err();
     assert_eq!(unlink_src_err.code, ErrorCode::EntityTrashed);
 
-    // Restore d1 (also verifying non-trash flags survive Restore), add a live edge d1 -> d3 to
-    // verify wildcard Unlink atomicity & live-edge deletion, and trash d2 to test trashed target.
+    // Restore d1 (also verifying non-trash flags survive Restore), and trash d2 to test a trashed target.
     let restore_out = eng.execute_batch(&[WireOp::Restore { target: EntityTarget::ExternalId("d1".into()) }]).unwrap();
     let after_restore = restore_out.summary.as_ref().unwrap().entity_deltas[0].after.as_ref().unwrap();
     assert!(!after_restore.header.is_trashed());
@@ -1831,64 +1830,45 @@ fn stage1c2_commit_log_prev_seq_chain_trash_flags_preservation_and_unlink_archiv
     .unwrap();
     assert!(eng.relations_out("d3", None).unwrap().is_empty());
 
-    let unlink_dst_err = eng
-        .execute_batch(&[WireOp::Unlink {
+    // Only the source must be writable: an edge to a trashed target, to a target of an archived type, or of an
+    // archived relation can be removed, by name and by wildcard.
+    let unlink = |rel_kind: Option<&str>, target: Option<&str>| {
+        eng.execute_batch(&[WireOp::Unlink {
             source: EntityTarget::ExternalId("d1".into()),
-            rel_kind: Some("REL".into()),
-            target: Some(EntityTarget::ExternalId("d2".into())),
+            rel_kind: rel_kind.map(Into::into),
+            target: target.map(|id| EntityTarget::ExternalId(id.into())),
         }])
-        .unwrap_err();
-    assert_eq!(unlink_dst_err.code, ErrorCode::EntityTrashed);
-    // Wildcard Unlink (`target: None`) against trashed d2 must also reject atomically without deleting d1 -> o1.
-    let unlink_wildcard_trashed = eng
-        .execute_batch(&[WireOp::Unlink {
+        .unwrap();
+        eng.relations_out("d1", None).unwrap().len()
+    };
+    let link = |target: &str| {
+        eng.execute_batch(&[WireOp::Link {
             source: EntityTarget::ExternalId("d1".into()),
-            rel_kind: Some("REL".into()),
-            target: None,
+            rel_kind: "REL".into(),
+            target: EntityTarget::ExternalId(target.into()),
+            weight: None,
+            info: None,
         }])
-        .unwrap_err();
-    assert_eq!(unlink_wildcard_trashed.code, ErrorCode::EntityTrashed);
-    assert_eq!(eng.relations_out("d1", None).unwrap().len(), 2);
-
-    // Restore d2 so d1's remaining invalid edge is archived `Other` (`o1`), testing wildcard TypeArchived too.
+        .unwrap();
+    };
+    assert_eq!(unlink(Some("REL"), Some("d2")), 1);
     eng.execute_batch(&[WireOp::Restore { target: EntityTarget::ExternalId("d2".into()) }]).unwrap();
+    link("d2");
+    link("d3");
+
     let mut raw_arch_other = raw.clone();
     raw_arch_other.types.remove("Other");
     eng.set_schema(&raw_arch_other).unwrap();
-    let unlink_arch_dst = eng
-        .execute_batch(&[WireOp::Unlink {
-            source: EntityTarget::ExternalId("d1".into()),
-            rel_kind: Some("REL".into()),
-            target: Some(EntityTarget::ExternalId("o1".into())),
-        }])
-        .unwrap_err();
-    assert_eq!(unlink_arch_dst.code, ErrorCode::TypeArchived);
-    let unlink_wildcard_arch_dst = eng
-        .execute_batch(&[WireOp::Unlink {
-            source: EntityTarget::ExternalId("d1".into()),
-            rel_kind: Some("REL".into()),
-            target: None,
-        }])
-        .unwrap_err();
-    assert_eq!(unlink_wildcard_arch_dst.code, ErrorCode::TypeArchived);
-    assert_eq!(eng.relations_out("d1", None).unwrap().len(), 2);
+    assert_eq!(unlink(Some("REL"), Some("o1")), 2);
 
-    // Archive `REL`: `relations_out("d1", Some("REL"))` must agree with `relations_out("d1", None)`
-    // and wildcard Unlink (`rel_kind: None`) must reject archived relations atomically!
+    // `relations_out` agrees with and without the name of an archived relation, and so does Unlink.
     let mut raw_arch_rel = raw_arch_other.clone();
     raw_arch_rel.relations.remove("REL");
     eng.set_schema(&raw_arch_rel).unwrap();
     assert_eq!(eng.relations_out("d1", None).unwrap().len(), 2);
     assert_eq!(eng.relations_out("d1", Some("REL")).unwrap().len(), 2);
-    let unlink_wildcard_arch_rel = eng
-        .execute_batch(&[WireOp::Unlink {
-            source: EntityTarget::ExternalId("d1".into()),
-            rel_kind: None,
-            target: None,
-        }])
-        .unwrap_err();
-    assert_eq!(unlink_wildcard_arch_rel.code, ErrorCode::UnknownRelation);
-    assert_eq!(eng.relations_out("d1", None).unwrap().len(), 2);
+    assert_eq!(unlink(Some("REL"), Some("d2")), 1);
+    assert_eq!(unlink(None, None), 0);
 
     // 3. Journal-derived `read_cross_proc_catchup_snapshot` & `read_commit_summaries_since`:
     //    - Schema change in window fails strictly safe (`None`)

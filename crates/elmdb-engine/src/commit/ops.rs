@@ -556,8 +556,8 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                 Ok(())
             }
             WireOp::Unlink { source, rel_kind, target } => {
-                // Validate in the exact same order as `WireOp::Link`: resolve targets and relation
-                // name first, then load headers, check active types, and reject trashed entities.
+                // Removing an edge asks less than adding one: only the source must be writable. A trashed
+                // target, a target of an archived type or an archived relation must not pin the edge.
                 let src = self.resolve_target(source, slots)?;
                 let dst_filter = match target {
                     Some(t) => Some(self.resolve_target(t, slots)?),
@@ -566,7 +566,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                 let kind_filter = match rel_kind {
                     Some(name) => Some(
                         self.schema
-                            .relation_by_name(name)
+                            .relation_by_name_any(name)
                             .ok_or_else(|| {
                                 ElmdbError::new(ErrorCode::UnknownRelation, format!("unknown relation '{name}'"))
                             })?
@@ -575,45 +575,14 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                     None => None,
                 };
                 let src_hdr = self.load_row_header(src)?;
-                let dst_hdr = match dst_filter {
-                    Some(d) => Some(self.load_row_header(d)?),
-                    None => None,
-                };
                 let _ = require_active_type(&self.schema, src_hdr.type_id)?;
-                if let Some(ref dh) = dst_hdr {
-                    let _ = require_active_type(&self.schema, dh.type_id)?;
-                }
-                if src_hdr.is_trashed() || dst_hdr.as_ref().is_some_and(RowHeader::is_trashed) {
-                    return Err(ElmdbError::new(ErrorCode::EntityTrashed, "cannot unlink a trashed entity"));
+                if src_hdr.is_trashed() {
+                    return Err(ElmdbError::new(
+                        ErrorCode::EntityTrashed,
+                        format!("cannot unlink from trashed entity '{}'", src_hdr.ext_id),
+                    ));
                 }
                 let to_delete = self.find_outgoing_edges(src, kind_filter, dst_filter)?;
-                // Wildcard `Unlink` (`rel_kind: None` or `target: None`) must enforce the same
-                // active-relation, active-target-type, and non-trashed-target invariants on every
-                // matched edge atomically before deleting any edge.
-                if kind_filter.is_none() || dst_filter.is_none() {
-                    for &rel_key in &to_delete {
-                        let Some(raw) = self.txn.get(self.engine.dbs.relations, &rel_key.to_ne_bytes())? else {
-                            continue;
-                        };
-                        let edge = PackedEdge::decode(rel_key, &raw)?;
-                        if kind_filter.is_none() && self.schema.relation_by_id(edge.kind).is_none_or(|r| r.archived) {
-                            return Err(ElmdbError::new(
-                                ErrorCode::UnknownRelation,
-                                format!("cannot unlink archived relation kind {}", edge.kind.0),
-                            ));
-                        }
-                        if dst_filter.is_none() {
-                            let dh = self.load_row_header(edge.dst)?;
-                            let _ = require_active_type(&self.schema, dh.type_id)?;
-                            if dh.is_trashed() {
-                                return Err(ElmdbError::new(
-                                    ErrorCode::EntityTrashed,
-                                    "cannot unlink a trashed entity",
-                                ));
-                            }
-                        }
-                    }
-                }
                 for rel_key in to_delete {
                     self.delete_edge_by_key(rel_key)?;
                 }

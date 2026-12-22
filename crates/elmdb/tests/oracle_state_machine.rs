@@ -381,9 +381,8 @@ impl ReferenceStateMachine for OracleRefMachine {
             Transition::Unlink { src_idx, dst_idx } => {
                 let src = ID_POOL[*src_idx];
                 let dst = ID_POOL[*dst_idx];
-                let ok_src = state.rows.get(src).is_some_and(|r| !r.trashed);
-                let ok_dst = state.rows.get(dst).is_some_and(|r| !r.trashed);
-                if ok_src && ok_dst {
+                // Only the source must be live: a trashed target does not pin the edge.
+                if state.rows.get(src).is_some_and(|r| !r.trashed) {
                     state.edges.remove(&(src.to_owned(), dst.to_owned()));
                 }
             }
@@ -922,7 +921,7 @@ impl StateMachineTest for OracleSut {
                     target: Some(EntityTarget::ExternalId(dst.into())),
                 }]);
                 match (pre.rows.get(src), pre.rows.get(dst)) {
-                    (Some(sr), Some(dr)) if !sr.trashed && !dr.trashed => {
+                    (Some(sr), Some(_)) if !sr.trashed => {
                         res.unwrap();
                     }
                     (None, _) | (_, None) => {

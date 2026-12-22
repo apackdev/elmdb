@@ -163,3 +163,21 @@ test('readTrackedWatch / trackedWatchChanged / unregisterTrackedWatch enforce re
   assert.equal(db.unregisterTrackedWatch(1), true);
   assert.equal(db.unregisterTrackedWatch(1), false);
 });
+
+test('changedSince refuses a type name that is no type, a former name included, inside and outside a read', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'elmdb-feed-names-'));
+  const db = Database.open(dir, { schema: { types: { Doc: { fields: {} } } }, unsafeTestNoSync: true });
+  t.after(() => {
+    try { db.close(); } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  db.executeWireBatch(buildWireBatch((b) => { b.create('Doc', {}, 'd'); }));
+  db.renameType('Doc', 'Page');
+  const start = { sequence: 0 };
+  const scopes = [(run) => run(), (run) => db.read(run), (run) => db.transact(run)];
+  for (const within of scopes) {
+    for (const types of [['Doc'], ['Page', 'Doc']]) {
+      assert.throws(() => within(() => db.changedSince(types, start, 8)), { code: 'UNKNOWN_TYPE', message: "unknown type 'Doc'" });
+    }
+    assert.deepEqual(within(() => db.changedSince(['Page'], start, 8)).ids, ['d']);
+  }
+});

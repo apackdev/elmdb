@@ -129,6 +129,9 @@ impl Database {
     /// `Db::changes()`. Outside a unit this queues behind feed pruning.
     /// If another database's transaction owns the thread, the actor read
     /// returns `InvalidArgument` to avoid a circular wait.
+    ///
+    /// A name that is no type's is `UnknownType`, a type's former name included: leaving it out would answer "nothing
+    /// changed" to a consumer that would then move its cursor past the changes it asked about.
     pub fn changed_since(&self, types: &[&str], position: &ChangedPosition, limit: usize) -> Result<ChangedEntities> {
         if self.has_active_txn() {
             return self.read_scoped(|view| view.changed_since(types, position, limit));
@@ -139,8 +142,7 @@ impl Database {
         // scan through the watermark on the very same snapshot.
         retry_on_snapshot_expired(|| {
             let (ro, schema) = eng.begin_read_pinned()?;
-            let type_ids: Vec<u16> =
-                types.iter().filter_map(|name| schema.type_by_name_any(name).map(|td| td.id.0)).collect();
+            let type_ids = feed_type_ids(&schema, types)?;
             let result = ro.changed_since(&type_ids, position, u64_to_seq(ro.txnid()), limit);
             ro.finish()?;
             result.map_err(|e| ElmdbError::from(StorageError::from(e)))

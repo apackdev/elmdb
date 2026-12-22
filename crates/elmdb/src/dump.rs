@@ -11,7 +11,7 @@
 use elmdb_storage::{KvCursor, KvRead, StorageError};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Seek, Write};
 use std::path::Path;
 mod stream;
 use stream::{Spool, dump_io};
@@ -410,7 +410,29 @@ fn check_dump_depth(raw: &[u8]) -> Result<()> {
 
 type StagedDump = DumpPayload<Spool<DumpEntity>, Spool<DumpRelation>, Spool<DumpEmbedding>>;
 
-fn stage_dump(file: fs::File) -> Result<StagedDump> {
+fn check_dump_version(version: u32) -> Result<()> {
+    if version == DUMP_FORMAT_VERSION {
+        return Ok(());
+    }
+    Err(ElmdbError::new(
+        ErrorCode::InvalidArgument,
+        format!("unsupported dump format version {version} (expected {DUMP_FORMAT_VERSION})"),
+    ))
+}
+
+/// Reads `file` again for its version alone, and returns the error when that is not the current one.
+fn unsupported_version(mut file: &fs::File) -> Option<ElmdbError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Version {
+        format_version: u32,
+    }
+    file.rewind().ok()?;
+    let dump: Version = serde_json::from_reader(std::io::BufReader::new(file)).ok()?;
+    check_dump_version(dump.format_version).err()
+}
+
+fn stage_dump(file: &fs::File) -> Result<StagedDump> {
     let checked = stream::CheckedReader(file, stream::Depth::default());
     let mut decoder = serde_json::Deserializer::from_reader(std::io::BufReader::new(checked));
     decoder.disable_recursion_limit();
@@ -453,13 +475,10 @@ pub fn load(dump_file: impl AsRef<Path>, target_dir: impl AsRef<Path>) -> Result
         }
     }
 
-    let mut payload = stage_dump(fs::File::open(dump_file).map_err(dump_io)?)?;
-    if payload.format_version != DUMP_FORMAT_VERSION {
-        return Err(ElmdbError::new(
-            ErrorCode::InvalidArgument,
-            format!("unsupported dump format version {} (expected {DUMP_FORMAT_VERSION})", payload.format_version),
-        ));
-    }
+    let file = fs::File::open(dump_file).map_err(dump_io)?;
+    // A dump of another version can have another shape, so its version explains why it does not parse.
+    let mut payload = stage_dump(&file).map_err(|err| unsupported_version(&file).unwrap_or(err))?;
+    check_dump_version(payload.format_version)?;
     {
         let mut seen_cursors = std::collections::HashSet::with_capacity(payload.cursors.len());
         for c in &payload.cursors {
@@ -670,7 +689,7 @@ pub fn fuzz_parse_dump_payload(data: &[u8]) -> bool {
     let Ok(payload) = parse_dump(data) else {
         return false;
     };
-    if payload.format_version != DUMP_FORMAT_VERSION {
+    if check_dump_version(payload.format_version).is_err() {
         return false;
     }
     for ent in &payload.entities {
@@ -694,6 +713,28 @@ pub fn fuzz_parse_dump_payload(data: &[u8]) -> bool {
 mod stage1c2b_dump_tests {
     use super::*;
     use crate::protocol::{RelationDefinition, TypeDefinition};
+
+    #[test]
+    fn a_dump_of_another_version_is_refused_for_its_version_whatever_its_shape() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("dump.json");
+        let refusal = |json: &str| {
+            fs::write(&file, json).unwrap();
+            let err = load(&file, dir.path().join("loaded")).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidArgument);
+            err.message
+        };
+        let unsupported = format!("unsupported dump format version 99 (expected {DUMP_FORMAT_VERSION})");
+        assert_eq!(refusal(r#"{"formatVersion":99,"entities":{"Doc":[]}}"#), unsupported);
+        assert_eq!(refusal(r#"{"entities":{"Doc":[]},"formatVersion":99}"#), unsupported);
+        let too_deep = "[".repeat(2 * MAX_DUMP_DEPTH) + &"]".repeat(2 * MAX_DUMP_DEPTH);
+        assert_eq!(refusal(&format!(r#"{{"entities":{too_deep},"formatVersion":99}}"#)), unsupported);
+
+        let current = refusal(&format!(r#"{{"formatVersion":{DUMP_FORMAT_VERSION},"entities":{{"Doc":[]}}}}"#));
+        assert!(current.contains("expected an array of dump records"), "{current}");
+        assert!(refusal(r#"{"entities":[]}"#).contains("invalid dump file"));
+        assert!(refusal(r#"{"formatVersion":99,"#).contains("invalid dump file"));
+    }
 
     #[test]
     fn dump_round_trips_the_full_wire_depth() {
@@ -767,7 +808,7 @@ mod stage1c2b_dump_tests {
         // Prove these references really cross the boundary before doing
         // any database work. A per-row restore would also round-trip.
         let mut windows = Vec::new();
-        stage_dump(fs::File::open(&file).unwrap())
+        stage_dump(&fs::File::open(&file).unwrap())
             .unwrap()
             .entities
             .batches(

@@ -229,7 +229,14 @@ fn hnsw_generation_filter_prevents_stale_hits_on_update_trash_destroy() {
 fn live_lmdb_vec_pending_survives_reopen_and_ping_pong_compaction_reclaims_tombstones() {
     let dir = tempfile::tempdir().unwrap();
     let idx_id;
-    let query = vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    // Distinct directions, because equal vectors would share one graph node.
+    let vector = |i: usize, sign: f32| {
+        let mut v = vec![0.0f32; 8];
+        v[i % 8] = sign;
+        v[(i + 1) % 8] = sign * 0.25 * (i / 8) as f32;
+        v
+    };
+    let query = vector(16, 1.0);
 
     // Open #1: create entities and write embeddings WITHOUT flushing!
     {
@@ -250,9 +257,7 @@ fn live_lmdb_vec_pending_survives_reopen_and_ping_pong_compaction_reclaims_tombs
                 }])
                 .unwrap();
             let k = engine.get_row(&format!("p-{i}")).unwrap().unwrap().key;
-            let mut v = vec![0.0f32; 8];
-            v[i % 8] = 1.0;
-            set_entity_embeddings(&engine, idx_id, k, std::slice::from_ref(&v)).unwrap();
+            set_entity_embeddings(&engine, idx_id, k, &[vector(i, 1.0)]).unwrap();
         }
         assert_eq!(stats(&engine, idx_id).unwrap().pending_count, 20);
     }
@@ -277,9 +282,7 @@ fn live_lmdb_vec_pending_survives_reopen_and_ping_pong_compaction_reclaims_tombs
         // Overwrite 10 entities to generate 10 dead HNSW nodes.
         for i in 0..10 {
             let k = engine.get_row(&format!("p-{i}")).unwrap().unwrap().key;
-            let mut v = vec![0.0f32; 8];
-            v[(i + 1) % 8] = 1.0;
-            set_entity_embeddings(&engine, idx_id, k, std::slice::from_ref(&v)).unwrap();
+            set_entity_embeddings(&engine, idx_id, k, &[vector(i, -1.0)]).unwrap();
         }
         flush(&engine, idx_id).unwrap();
         assert_eq!(stats(&engine, idx_id).unwrap().dead_nodes, 10);

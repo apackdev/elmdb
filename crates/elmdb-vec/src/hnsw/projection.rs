@@ -455,7 +455,7 @@ impl<S: KvStore> ExternalProjection<S> for VectorProjection {
 
         // 2. Verify `TAG_LIVE_MAP` matches `primary` 1-to-1 and track drained vs pending mappings.
         let mut live_map_count = 0usize;
-        let mut live_nodes_by_id: FxHashMap<u32, (EntityKey, u32, u64)> = FxHashMap::default();
+        let mut vectors_by_node: FxHashMap<u32, Vec<(EntityKey, u32, u64)>> = FxHashMap::default();
         let mut expected_pending: FxHashMap<(EntityKey, u32), u64> = FxHashMap::default();
         {
             let mut cur = txn.cursor(db)?;
@@ -484,12 +484,7 @@ impl<S: KvStore> ExternalProjection<S> for VectorProjection {
                     push_mismatch(&mut mismatches, format!("live_map generation mismatch for ({ek:?}, {chunk})"));
                 }
                 if let Some(nid) = lm.node_id {
-                    if let Some(prev) = live_nodes_by_id.insert(nid, (ek, chunk, lm.vec_gen)) {
-                        push_mismatch(
-                            &mut mismatches,
-                            format!("duplicate live_map reference to HNSW node {nid} ({prev:?} vs ({ek:?}, {chunk}))"),
-                        );
-                    }
+                    vectors_by_node.entry(nid).or_default().push((ek, chunk, lm.vec_gen));
                 } else {
                     expected_pending.insert((ek, chunk), lm.vec_gen);
                 }
@@ -507,10 +502,47 @@ impl<S: KvStore> ExternalProjection<S> for VectorProjection {
             );
         }
 
+        // Vectors listed on shared nodes, and the live count each of those nodes records.
+        let mut member_entry_count = 0u64;
+        let mut members_by_node: FxHashMap<u32, Vec<(EntityKey, u32, u64)>> = FxHashMap::default();
+        let mut member_counts: FxHashMap<u32, u32> = FxHashMap::default();
+        {
+            let mut cur = txn.cursor(db)?;
+            let mut step = cur.seek_ge(&[TAG_MEMBERS])?;
+            while let Some((k, v)) = step {
+                if k.first() != Some(&TAG_MEMBERS) {
+                    break;
+                }
+                member_entry_count += 1;
+                if k.len() == 5 {
+                    let nid = u32::from_be_bytes(k[1..5].try_into().expect("4"));
+                    match decode_u32(&v) {
+                        Ok(count) => {
+                            member_counts.insert(nid, count);
+                        }
+                        Err(e) => push_mismatch(&mut mismatches, format!("HNSW node {nid}: {}", e.message)),
+                    }
+                } else {
+                    match (decode_member_key(&k), <[u8; 8]>::try_from(v.as_ref())) {
+                        (Ok((nid, ek, chunk)), Ok(vec_gen)) => {
+                            members_by_node.entry(nid).or_default().push((ek, chunk, u64::from_le_bytes(vec_gen)));
+                        }
+                        _ => push_mismatch(&mut mismatches, "corrupt hnsw member entry".into()),
+                    }
+                }
+                if mismatches.len() >= MAX_MISMATCHES {
+                    return Ok(mismatches);
+                }
+                step = cur.next()?;
+            }
+        }
+
         // 3. Scan every `TAG_NODES` entry: validate payload/quantization/level/degree/self-loops,
         //    live/dead counts, neighbor target existence & layer bounds, and entry-point reachability.
         let mut all_node_levels: FxHashMap<u32, u8> = FxHashMap::default();
         let mut all_neighbors: FxHashMap<u32, Vec<Vec<u32>>> = FxHashMap::default();
+        let mut tree_links: FxHashMap<u32, (Option<u32>, u8)> = FxHashMap::default();
+        let mut shared_nodes: FxHashSet<u32> = FxHashSet::default();
         let mut node_entry_count = 0u64;
         let mut actual_live_nodes = 0u64;
         let mut actual_dead_nodes = 0u64;
@@ -568,39 +600,50 @@ impl<S: KvStore> ExternalProjection<S> for VectorProjection {
                         format!("HNSW node {nid} level {} > meta.max_level {}", node.level, meta.max_level),
                     );
                 }
-                if let Some(&(ek, chunk, vec_gen)) = live_nodes_by_id.get(&nid) {
-                    if node.entity != ek || node.chunk != chunk || node.vec_gen != vec_gen {
-                        push_mismatch(
-                            &mut mismatches,
-                            format!("HNSW node {nid} metadata mismatch for ({ek:?}, {chunk})"),
-                        );
-                    } else {
-                        actual_live_nodes += 1;
-                        if let Some(raw_emb) = txn.get(dbs.embeddings, &primary_emb_key(def.id, ek, chunk))? {
-                            match decode_primary_emb(&raw_emb, dims) {
-                                Ok((_, primary_vec)) => {
-                                    expected_vec_buf.clear();
-                                    actual_vec_buf.clear();
-                                    QuantVec::from_f32(&primary_vec, meta.quantization).encode(&mut expected_vec_buf);
-                                    node.vec.encode(&mut actual_vec_buf);
-                                    if actual_vec_buf != expected_vec_buf {
-                                        push_mismatch(
-                                            &mut mismatches,
-                                            format!("HNSW node {nid} stored vector mismatch for ({ek:?}, {chunk})"),
-                                        );
-                                    }
-                                }
-                                Err(e) => {
-                                    push_mismatch(
-                                        &mut mismatches,
-                                        format!("corrupt primary embedding ({ek:?}, {chunk}): {}", e.message),
-                                    );
-                                }
+                actual_vec_buf.clear();
+                node.vec.encode(&mut actual_vec_buf);
+                match txn.get(db, &vec_key(&node.vec))? {
+                    Some(raw) if decode_u32(&raw).ok() == Some(nid) => {}
+                    _ => push_mismatch(&mut mismatches, format!("HNSW node {nid} cannot be found by its vector")),
+                }
+                let vectors = vectors_by_node.get(&nid).map_or(&[][..], Vec::as_slice);
+                let lists_its_vectors = if node.shared {
+                    shared_nodes.insert(nid);
+                    let members = members_by_node.get(&nid).map_or(&[][..], Vec::as_slice);
+                    members == vectors && member_counts.get(&nid).is_some_and(|&n| n as usize == vectors.len())
+                } else {
+                    vectors.is_empty() || *vectors == [(node.entity, node.chunk, node.vec_gen)]
+                };
+                if !lists_its_vectors {
+                    push_mismatch(&mut mismatches, format!("HNSW node {nid} metadata mismatch for {vectors:?}"));
+                }
+                if vectors.is_empty() {
+                    actual_dead_nodes += 1;
+                } else {
+                    actual_live_nodes += 1;
+                }
+                for &(ek, chunk, _) in vectors {
+                    let Some(raw_emb) = txn.get(dbs.embeddings, &primary_emb_key(def.id, ek, chunk))? else {
+                        continue;
+                    };
+                    match decode_primary_emb(&raw_emb, dims) {
+                        Ok((_, primary_vec)) => {
+                            expected_vec_buf.clear();
+                            graph_vec(&primary_vec, meta.quantization).encode(&mut expected_vec_buf);
+                            if actual_vec_buf != expected_vec_buf {
+                                push_mismatch(
+                                    &mut mismatches,
+                                    format!("HNSW node {nid} stored vector mismatch for ({ek:?}, {chunk})"),
+                                );
                             }
                         }
+                        Err(e) => {
+                            push_mismatch(
+                                &mut mismatches,
+                                format!("corrupt primary embedding ({ek:?}, {chunk}): {}", e.message),
+                            );
+                        }
                     }
-                } else {
-                    actual_dead_nodes += 1;
                 }
                 for (l, layer) in node.neighbors.iter().enumerate() {
                     let max_deg = if l == 0 { HNSW_M0 } else { HNSW_M };
@@ -624,6 +667,7 @@ impl<S: KvStore> ExternalProjection<S> for VectorProjection {
                     }
                 }
                 all_node_levels.insert(nid, node.level);
+                tree_links.insert(nid, (node.parent, node.children));
                 all_neighbors.insert(nid, node.neighbors);
                 if mismatches.len() >= MAX_MISMATCHES {
                     return Ok(mismatches);
@@ -632,11 +676,23 @@ impl<S: KvStore> ExternalProjection<S> for VectorProjection {
             }
         }
 
-        // Verify every live_map node_id actually existed in TAG_NODES.
-        for (&nid, &(ek, chunk, _)) in &live_nodes_by_id {
+        // Verify every live_map node_id actually existed in TAG_NODES, and that only shared nodes have members.
+        for (&nid, vectors) in &vectors_by_node {
             if !all_node_levels.contains_key(&nid) {
-                push_mismatch(&mut mismatches, format!("live_map ({ek:?}, {chunk}) points to missing HNSW node {nid}"));
+                push_mismatch(&mut mismatches, format!("live_map {vectors:?} points to missing HNSW node {nid}"));
             }
+        }
+        for nid in members_by_node.keys().chain(member_counts.keys()) {
+            if !shared_nodes.contains(nid) {
+                push_mismatch(&mut mismatches, format!("members recorded for HNSW node {nid}, which is not shared"));
+            }
+        }
+        let actual_live_vectors = vectors_by_node.values().map(Vec::len).sum::<usize>() as u64;
+        if actual_live_vectors != meta.live_vectors {
+            push_mismatch(
+                &mut mismatches,
+                format!("meta.live_vectors {} != actual live vectors {actual_live_vectors}", meta.live_vectors),
+            );
         }
         if actual_live_nodes != meta.live_nodes {
             push_mismatch(
@@ -673,10 +729,9 @@ impl<S: KvStore> ExternalProjection<S> for VectorProjection {
             }
         }
 
-        // Verify entry point & Layer-0 structural connectivity invariant:
-        // `insert_hnsw_node` connects every newly inserted node to at least one existing Layer-0 neighbor,
-        // so in any graph with >1 node every node has out-degree >= 1 on Layer 0 (while asymmetric
-        // diversity pruning can legitimately drop a node's incoming edges).
+        // Verify the entry point and that search can reach every node from it. `insert_hnsw_node` gives every node but
+        // the first a parent on layer 0, and pruning keeps that edge in both directions, so following layer-0
+        // edges the way they point must reach the whole graph.
         match meta.entry_point {
             None => {
                 if !all_node_levels.is_empty() {
@@ -695,54 +750,53 @@ impl<S: KvStore> ExternalProjection<S> for VectorProjection {
                             format!("meta.entry_point {ep} level {ep_level} != meta.max_level {}", meta.max_level),
                         );
                     }
-                    if all_node_levels.len() > 1 {
-                        for (&nid, layers) in &all_neighbors {
-                            if layers.first().is_none_or(Vec::is_empty) {
-                                push_mismatch(
-                                    &mut mismatches,
-                                    format!("HNSW node {nid} is isolated (empty layer 0) in multi-node graph"),
-                                );
-                                if mismatches.len() >= MAX_MISMATCHES {
-                                    break;
-                                }
-                            }
-                        }
-                        // Weak (undirected) reachability from `ep` across all layers: every valid HNSW
-                        // insertion links into the existing connected component (while asymmetric M0
-                        // diversity pruning may drop incoming edges), so disconnected components are
-                        // always corrupt.
-                        let mut undirected: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
-                        for (&nid, layers) in &all_neighbors {
-                            for layer in layers {
-                                for &nb in layer {
-                                    if all_node_levels.contains_key(&nb) {
-                                        undirected.entry(nid).or_default().push(nb);
-                                        undirected.entry(nb).or_default().push(nid);
-                                    }
-                                }
-                            }
-                        }
-                        let mut visited: FxHashSet<u32> = FxHashSet::default();
-                        let mut stack = vec![ep];
-                        visited.insert(ep);
-                        while let Some(u) = stack.pop() {
-                            if let Some(adj) = undirected.get(&u) {
-                                for &v in adj {
-                                    if visited.insert(v) {
-                                        stack.push(v);
-                                    }
-                                }
-                            }
-                        }
-                        if visited.len() < all_node_levels.len() {
+                    let layer0 = |nid: u32| all_neighbors.get(&nid).and_then(|layers| layers.first());
+                    let linked = |from: u32, to: u32| layer0(from).is_some_and(|layer| layer.contains(&to));
+                    let mut child_counts: FxHashMap<u32, usize> = FxHashMap::default();
+                    let mut roots = 0usize;
+                    for (&nid, &(parent, _)) in &tree_links {
+                        let Some(parent) = parent else {
+                            roots += 1;
+                            continue;
+                        };
+                        *child_counts.entry(parent).or_default() += 1;
+                        if !linked(nid, parent) || !linked(parent, nid) {
                             push_mismatch(
                                 &mut mismatches,
-                                format!(
-                                    "HNSW graph has {} node(s) unreachable from entry_point {ep}",
-                                    all_node_levels.len() - visited.len()
-                                ),
+                                format!("HNSW node {nid} and its parent {parent} are not linked both ways"),
                             );
                         }
+                    }
+                    if roots != 1 {
+                        push_mismatch(&mut mismatches, format!("HNSW spanning tree has {roots} roots"));
+                    }
+                    for (&nid, &(_, children)) in &tree_links {
+                        let actual = child_counts.get(&nid).copied().unwrap_or(0);
+                        if actual != children as usize {
+                            push_mismatch(
+                                &mut mismatches,
+                                format!("HNSW node {nid} records {children} children but has {actual}"),
+                            );
+                        }
+                    }
+                    let mut visited: FxHashSet<u32> = FxHashSet::default();
+                    let mut stack = vec![ep];
+                    visited.insert(ep);
+                    while let Some(u) = stack.pop() {
+                        for &v in layer0(u).into_iter().flatten() {
+                            if all_node_levels.contains_key(&v) && visited.insert(v) {
+                                stack.push(v);
+                            }
+                        }
+                    }
+                    if visited.len() < all_node_levels.len() {
+                        push_mismatch(
+                            &mut mismatches,
+                            format!(
+                                "HNSW graph has {} node(s) unreachable from entry_point {ep}",
+                                all_node_levels.len() - visited.len()
+                            ),
+                        );
                     }
                 }
             },
@@ -802,15 +856,21 @@ impl<S: KvStore> ExternalProjection<S> for VectorProjection {
             );
         }
 
-        // 5. Reject any unknown table tags (> TAG_LIVE_MAP) and verify total sub-DB entry count
-        //    matches `meta + nodes + pending + live_map` (catching stray keys under valid tags too).
+        // 5. Reject any unknown table tags (> TAG_MEMBERS) and verify total sub-DB entry count matches the entries
+        //    accounted for above plus one vector key per node (catching stray keys under valid tags too).
         {
             let mut cur = txn.cursor(db)?;
-            if let Some((k, _)) = cur.seek_ge(&[TAG_LIVE_MAP + 1])? {
+            if let Some((k, _)) = cur.seek_ge(&[TAG_MEMBERS + 1])? {
                 push_mismatch(&mut mismatches, format!("unknown HNSW table tag 0x{:02x}", k[0]));
             }
         }
-        let expected_entries = has_meta + node_entry_count + actual_pending_count + live_map_count as u64;
+        let vec_key_count = node_entry_count;
+        let expected_entries = has_meta
+            + node_entry_count
+            + vec_key_count
+            + member_entry_count
+            + actual_pending_count
+            + live_map_count as u64;
         let actual_entries = txn.entries(db)?;
         if actual_entries != expected_entries {
             push_mismatch(

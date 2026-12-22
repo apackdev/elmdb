@@ -5,11 +5,13 @@ use std::{cell::Cell, sync::atomic::AtomicBool};
 
 #[test]
 fn peek_node_entity_and_should_exact_scan_boundaries() {
-    assert_eq!(RANGE_ALL, (&[0x00u8][..], &[0x04u8][..]));
-    assert_eq!(peek_node_entity(&[0u8; 20]).unwrap_err().code, ErrorCode::Corrupted);
-    let mut raw = vec![0u8; 21];
+    assert_eq!(RANGE_ALL, (&[0x00u8][..], &[0x06u8][..]));
+    assert_eq!(peek_node_entity(&[0u8; NODE_HEADER_LEN - 1]).unwrap_err().code, ErrorCode::Corrupted);
+    let mut raw = vec![0u8; NODE_HEADER_LEN];
     raw[0..8].copy_from_slice(&0x1234_5678u64.to_le_bytes());
-    assert_eq!(peek_node_entity(&raw).unwrap(), EntityKey(0x1234_5678));
+    assert_eq!(peek_node_entity(&raw).unwrap(), Some(EntityKey(0x1234_5678)));
+    raw[21] = 1;
+    assert_eq!(peek_node_entity(&raw).unwrap(), None, "a shared node has no single entity");
 
     assert!(should_exact_scan(EXACT_SCAN_THRESHOLD, 100_000));
     assert!(should_exact_scan(4096, 100_000)); // 4.096% < 5%
@@ -53,6 +55,9 @@ fn short_vectors_round_trip_inside_a_packed_node() {
             chunk: 3,
             vec_gen: 7,
             level: 0,
+            shared: false,
+            parent: None,
+            children: 0,
             vec: QuantVec::from_f32(&values, mode),
             neighbors: vec![vec![4, 9]],
         };
@@ -72,6 +77,9 @@ fn borrowed_node_layers_multi_chunk_ties_and_insert_degree_caps() {
         chunk: 0,
         vec_gen: 1,
         level: 2,
+        shared: false,
+        parent: None,
+        children: 0,
         vec: QuantVec::from_f32(&[1.0, 0.0, 0.0, 0.0], Quantization::Sq8),
         neighbors: vec![vec![1, 2, 3], vec![4, 5], vec![6]],
     };
@@ -102,6 +110,9 @@ fn borrowed_node_layers_multi_chunk_ties_and_insert_degree_caps() {
             chunk: ch,
             vec_gen: 1,
             level: 0,
+            shared: false,
+            parent: None,
+            children: 0,
             vec: QuantVec::from_f32(&v, Quantization::F32),
             neighbors: nbrs,
         };
@@ -198,6 +209,9 @@ fn acorn_two_hop_bridges_through_filtered_neighbor_when_beam_is_full() {
             chunk: 0,
             vec_gen: 1,
             level: 0,
+            shared: false,
+            parent: None,
+            children: 0,
             vec: QuantVec::from_f32(&v, Quantization::Sq4),
             neighbors: nbrs,
         };
@@ -466,7 +480,7 @@ fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
             t.put(db, &live_map_key(k2, 0), &lm2.encode()).unwrap();
         })
         .iter()
-        .any(|m| m.detail.contains("duplicate live_map"))
+        .any(|m| m.detail.contains("metadata mismatch"))
     );
     assert!(
         check_corrupt(&|t, db, _, k1, _| {
@@ -531,7 +545,7 @@ fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
         .any(|m| m.detail.contains("metadata mismatch"))
     );
 
-    // Degree cap exceeded, self-loop, duplicate neighbor, dangling neighbor, isolated node, entry_point corruptions
+    // Degree cap exceeded, self-loop, duplicate neighbor, dangling neighbor, node without edges, entry_point corruptions
     assert!(
         check_corrupt(&|t, db, _, _, _| {
             let mut n = load_node(t, db, 0, 4).unwrap();
@@ -557,7 +571,7 @@ fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
             t.put(db, &node_key(0), &n.encode()).unwrap();
         })
         .iter()
-        .any(|m| m.detail.contains("isolated"))
+        .any(|m| m.detail.contains("not linked both ways"))
     );
     assert!(
         check_corrupt(&|t, db, def, _, _| {
@@ -734,7 +748,7 @@ fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
         .iter()
         .any(|m| m.detail.contains("with level 0"))
     );
-    // e) 2 isolated nodes (empty layer 0) return >= 2 mismatches (kills `>= -> <` at line 2338).
+    // e) Emptying the layer-0 lists of 2 nodes breaks each node's own tree edge: >= 2 mismatches.
     assert!(
         check_corrupt(&|t, db, _, _, _| {
             for nid in [0u32, 1u32] {
@@ -744,7 +758,7 @@ fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
             }
         })
         .iter()
-        .filter(|m| m.detail.contains("isolated"))
+        .filter(|m| m.detail.contains("not linked both ways"))
         .count()
             >= 2
     );
@@ -795,17 +809,16 @@ fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
         .iter()
         .any(|m| m.detail.contains("meta.next_vec_gen"))
     );
-    // j) Unknown table tag (> TAG_LIVE_MAP) MUST be caught.
+    // j) Unknown table tag (> TAG_MEMBERS) MUST be caught.
     assert!(
         check_corrupt(&|t, db, _, _, _| {
-            t.put(db, &[TAG_LIVE_MAP + 1, 0xAA], b"stray").unwrap();
+            t.put(db, &[TAG_MEMBERS + 1, 0xAA], b"stray").unwrap();
         })
         .iter()
-        .any(|m| m.detail.contains("unknown HNSW table tag 0x04"))
+        .any(|m| m.detail.contains("unknown HNSW table tag 0x06"))
     );
-    // k) Disconnected component (`{0 <-> 1}` with `entry_point = 0` and `{2 <-> 3}` unreachable) MUST be
-    //    caught with exact unreachable count, while valid asymmetric M0 pruning (`2 -> [1]`, `1 -> [0]`)
-    //    passes cleanly with 0 mismatches.
+    // k) Reachability follows edges the way search walks them: a node that only points into the graph is as lost to
+    //    a search as a disconnected one, and both MUST be caught with the exact unreachable count.
     {
         let (eng, _, idx_id, _, _, _) = make_vec_engine();
         // Add one more entity (node 3) and drain so we have a 4-node graph.
@@ -819,26 +832,28 @@ fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
         set_entity_embeddings(&eng, idx_id, k4, &[vec![0.0, 0.0, 0.0, 1.0]]).unwrap();
         crate::flush(&eng, idx_id).unwrap();
 
-        // Rewrite neighbor lists into a valid asymmetric graph: 0<->1, 2->[1], 3->[2] (weakly connected).
-        eng.run_maintenance_write(|txn, sc, _dbs| {
-            let db = txn.open_subdb(&sc.indexes[0].tree_name(), DbFlags::DEFAULT)?;
-            let mut m = load_meta_or_init(txn, db, &sc.indexes[0])?;
-            m.entry_point = Some(0);
-            m.max_level = 0;
-            txn.put(db, &[TAG_META], &m.encode())?;
-            for (nid, nb) in [(0u32, vec![1u32]), (1, vec![0]), (2, vec![1]), (3, vec![2])] {
-                let mut n = load_node(txn, db, nid, 4)?;
-                n.level = 0;
-                n.neighbors = vec![nb];
-                txn.put(db, &node_key(nid), &n.encode())?;
-            }
-            Ok(())
-        })
-        .unwrap();
-        {
+        let mismatches_with = |edges: [&[u32]; 4]| -> Vec<String> {
+            eng.run_maintenance_write(|txn, sc, _dbs| {
+                let db = txn.open_subdb(&sc.indexes[0].tree_name(), DbFlags::DEFAULT)?;
+                let mut m = load_meta_or_init(txn, db, &sc.indexes[0])?;
+                m.entry_point = Some(0);
+                m.max_level = 0;
+                txn.put(db, &[TAG_META], &m.encode())?;
+                // Spanning tree 0 - 1 - 2 - 3.
+                for (nid, nbs) in (0u32..).zip(edges) {
+                    let mut n = load_node(txn, db, nid, 4)?;
+                    n.level = 0;
+                    n.parent = nid.checked_sub(1);
+                    n.children = u8::from(nid < 3);
+                    n.neighbors = vec![nbs.to_vec()];
+                    txn.put(db, &node_key(nid), &n.encode())?;
+                }
+                Ok(())
+            })
+            .unwrap();
             let (ro, sc) = eng.begin_read_pinned().unwrap();
             let db = ro.open_subdb_existing(&sc.indexes[0].tree_name(), DbFlags::DEFAULT).unwrap();
-            let ok_mismatches = <VectorProjection as ExternalProjection<SimKvStore>>::check_index(
+            <VectorProjection as ExternalProjection<SimKvStore>>::check_index(
                 &VectorProjection,
                 &ro,
                 &sc,
@@ -846,37 +861,25 @@ fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
                 &sc.indexes[0],
                 db,
             )
-            .unwrap();
-            assert!(ok_mismatches.is_empty(), "valid asymmetric graph must pass check(): {ok_mismatches:?}");
-        }
-
-        // Split into two disconnected components: `{0 <-> 1}` and `{2 <-> 3}` (every node has degree >= 1!).
-        eng.run_maintenance_write(|txn, sc, _dbs| {
-            let db = txn.open_subdb(&sc.indexes[0].tree_name(), DbFlags::DEFAULT)?;
-            for (nid, nb) in [(0u32, vec![1u32]), (1, vec![0]), (2, vec![3]), (3, vec![2])] {
-                let mut n = load_node(txn, db, nid, 4)?;
-                n.level = 0;
-                n.neighbors = vec![nb];
-                txn.put(db, &node_key(nid), &n.encode())?;
-            }
-            Ok(())
-        })
-        .unwrap();
-        {
-            let (ro, sc) = eng.begin_read_pinned().unwrap();
-            let db = ro.open_subdb_existing(&sc.indexes[0].tree_name(), DbFlags::DEFAULT).unwrap();
-            let bad_mismatches = <VectorProjection as ExternalProjection<SimKvStore>>::check_index(
-                &VectorProjection,
-                &ro,
-                &sc,
-                &eng.dbs(),
-                &sc.indexes[0],
-                db,
-            )
-            .unwrap();
+            .unwrap()
+            .into_iter()
+            .map(|m| m.detail)
+            .collect()
+        };
+        assert_eq!(mismatches_with([&[1], &[0, 2], &[1, 3], &[2]]), Vec::<String>::new());
+        for (edges, unreachable, unlinked) in [
+            ([&[1][..], &[0], &[1, 3], &[2]], 2, 2), // 2 points at 1, nothing points at 2
+            ([&[1][..], &[0], &[3], &[2]], 2, 2),    // {0, 1} and {2, 3} apart
+            ([&[1][..], &[0, 2], &[1], &[2]], 1, 3), // 3 points at 2, nothing points at 3
+        ] {
+            let details = mismatches_with(edges);
             assert!(
-                bad_mismatches.iter().any(|m| m.detail.contains("2 node(s) unreachable from entry_point 0")),
-                "disconnected components must be flagged with exact count: {bad_mismatches:?}"
+                details.iter().any(|d| d.contains(&format!("{unreachable} node(s) unreachable from entry_point 0"))),
+                "{edges:?}: {details:?}"
+            );
+            assert!(
+                details.iter().any(|d| d.contains(&format!("node {unlinked} and its parent"))),
+                "{edges:?}: {details:?}"
             );
         }
     }
@@ -907,6 +910,9 @@ fn stack5_acorn_two_hop_caps_enforce_expansion_probe_and_visit_bounds() {
             chunk: 0,
             vec_gen: 1,
             level: 0,
+            shared: false,
+            parent: None,
+            children: 0,
             vec: QuantVec::F32(v.to_vec()),
             neighbors: vec![neighbors],
         };
@@ -1253,6 +1259,9 @@ fn hnsw_boundary_mutants_killed() {
         chunk: 0,
         vec_gen: 1,
         level: HNSW_MAX_LEVEL,
+        shared: false,
+        parent: None,
+        children: 0,
         vec: QuantVec::from_f32(&[1.0, 0.0, 0.0, 0.0], Quantization::Sq8),
         neighbors: max_neighbors,
     };
@@ -1298,6 +1307,9 @@ fn hnsw_boundary_mutants_killed() {
         chunk: 0,
         vec_gen: 1,
         level: 0,
+        shared: false,
+        parent: None,
+        children: 0,
         vec: QuantVec::from_f32(&[0.0, 1.0, 0.0, 0.0], Quantization::Sq8),
         neighbors: vec![vec![1]],
     };
@@ -1306,6 +1318,9 @@ fn hnsw_boundary_mutants_killed() {
         chunk: 0,
         vec_gen: 2,
         level: 0,
+        shared: false,
+        parent: None,
+        children: 0,
         vec: QuantVec::from_f32(&[0.0, 1.0, 0.0, 0.0], Quantization::Sq8),
         neighbors: vec![vec![2]],
     };
@@ -1314,6 +1329,9 @@ fn hnsw_boundary_mutants_killed() {
         chunk: 0,
         vec_gen: 3,
         level: 0,
+        shared: false,
+        parent: None,
+        children: 0,
         vec: QuantVec::from_f32(&[1.0, 0.0, 0.0, 0.0], Quantization::Sq8),
         neighbors: vec![vec![]],
     };
@@ -1478,15 +1496,30 @@ fn hnsw_comprehensive_mutant_killers() {
     use std::collections::BTreeMap;
 
     // --- A. codec.rs boundaries (163, 186, 213, 326, 328, 377, 386, 408, 427) ---
-    assert!(BorrowedHnswNode::decode(&[0u8; 20], 4).unwrap_err().message.contains("truncated hnsw node"));
-    assert!(!BorrowedHnswNode::decode(&[0u8; 21], 4).unwrap_err().message.contains("truncated hnsw node"));
-    assert!(BorrowedHnswNode::decode_vec_ref(&[0u8; 20], 4).unwrap_err().message.contains("truncated hnsw node"));
-    assert!(!BorrowedHnswNode::decode_vec_ref(&[0u8; 21], 4).unwrap_err().message.contains("truncated hnsw node"));
+    assert!(
+        BorrowedHnswNode::decode(&[0u8; NODE_HEADER_LEN - 1], 4).unwrap_err().message.contains("truncated hnsw node")
+    );
+    assert!(!BorrowedHnswNode::decode(&[0u8; NODE_HEADER_LEN], 4).unwrap_err().message.contains("truncated hnsw node"));
+    assert!(
+        BorrowedHnswNode::decode_vec_ref(&[0u8; NODE_HEADER_LEN - 1], 4)
+            .unwrap_err()
+            .message
+            .contains("truncated hnsw node")
+    );
+    assert!(
+        !BorrowedHnswNode::decode_vec_ref(&[0u8; NODE_HEADER_LEN], 4)
+            .unwrap_err()
+            .message
+            .contains("truncated hnsw node")
+    );
     let base_node = PackedHnswNode {
         entity: EntityKey(1),
         chunk: 0,
         vec_gen: 1,
         level: 0,
+        shared: false,
+        parent: None,
+        children: 0,
         vec: QuantVec::from_f32(&[1.0, 0.0, 0.0, 0.0], Quantization::Sq8),
         neighbors: vec![vec![]],
     };
@@ -1532,6 +1565,9 @@ fn hnsw_comprehensive_mutant_killers() {
             chunk: 0,
             vec_gen: 1,
             level,
+            shared: false,
+            parent: None,
+            children: 0,
             vec: QuantVec::from_f32(&v, Quantization::Sq8),
             neighbors,
         }
@@ -1597,6 +1633,7 @@ fn hnsw_comprehensive_mutant_killers() {
         4,
         &[DistNode { dist: 0.1, id: 1 }, DistNode { dist: 0.3, id: 2 }, DistNode { dist: 0.5, id: 3 }],
         2,
+        &[],
     )
     .unwrap();
     assert_eq!(sel, vec![1, 3], "diversity heuristic must prune clustered node 2 in favor of orthogonal node 3");
@@ -1615,6 +1652,7 @@ fn hnsw_comprehensive_mutant_killers() {
         4,
         &[DistNode { dist: 0.0, id: 1 }, DistNode { dist: d12, id: 2 }, DistNode { dist: 0.5, id: 3 }],
         2,
+        &[],
     )
     .unwrap();
     assert_eq!(sel_eq, vec![1, 2], "exact dist(c,s) == cand.dist must NOT prune (strict <)");
@@ -2392,6 +2430,9 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
                 chunk: 0,
                 vec_gen: 1,
                 level: 0,
+                shared: false,
+                parent: None,
+                children: 0,
                 vec: QuantVec::Sq8 { min: 0.0, scale: 1.0, data: vec![255, 0, 0, 0] },
                 neighbors: vec![vec![]],
             }
@@ -2408,6 +2449,7 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
         let mut m = HnswMeta::new(4, Quantization::Sq8, 42);
         m.entry_point = ep;
         m.live_nodes = live;
+        m.live_vectors = live;
         m.pending_count = pend;
         wm.put(vec_db, &[TAG_META], &m.encode()).unwrap();
         wm.commit().unwrap();
@@ -2459,6 +2501,9 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
                 chunk: 0,
                 vec_gen: 1,
                 level: 0,
+                shared: false,
+                parent: None,
+                children: 0,
                 vec: QuantVec::F32(v.to_vec()),
                 neighbors: vec![nbrs],
             };
@@ -2503,6 +2548,9 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
                 chunk: 0,
                 vec_gen: 1,
                 level: 0,
+                shared: false,
+                parent: None,
+                children: 0,
                 vec: QuantVec::F32(v.to_vec()),
                 neighbors: vec![nbrs],
             };
@@ -2541,6 +2589,9 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
                 chunk: 0,
                 vec_gen: 1,
                 level: 0,
+                shared: false,
+                parent: None,
+                children: 0,
                 vec: QuantVec::F32(v.to_vec()),
                 neighbors: vec![nbrs],
             };
@@ -2747,6 +2798,9 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
                     chunk: 0,
                     vec_gen: 1,
                     level: 0,
+                    shared: false,
+                    parent: None,
+                    children: 0,
                     vec: QuantVec::F32(vec![0.0, 1.0, 0.0, 0.0]),
                     neighbors: vec![n2],
                 }
@@ -2763,6 +2817,9 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
                 chunk: 0,
                 vec_gen: 1,
                 level: 0,
+                shared: false,
+                parent: None,
+                children: 0,
                 vec: QuantVec::F32(vec![0.6, 0.8, 0.0, 0.0]),
                 neighbors: vec![root_nbrs],
             }
@@ -2781,6 +2838,9 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
                     chunk: 0,
                     vec_gen: 1,
                     level: 0,
+                    shared: false,
+                    parent: None,
+                    children: 0,
                     vec: QuantVec::F32(v.to_vec()),
                     neighbors: vec![vec![]],
                 }
@@ -2832,6 +2892,9 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
             chunk: 0,
             vec_gen: 1,
             level: 0,
+            shared: false,
+            parent: None,
+            children: 0,
             vec: QuantVec::F32(vec![0.0, 1.0, 0.0, 0.0]),
             neighbors: vec![n2],
         };
@@ -2847,6 +2910,9 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
             chunk: 0,
             vec_gen: 1,
             level: 0,
+            shared: false,
+            parent: None,
+            children: 0,
             vec: QuantVec::F32(vec![0.0, 1.0, 0.0, 0.0]),
             neighbors: vec![nbrs35],
         }
@@ -2862,6 +2928,9 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
             chunk: 0,
             vec_gen: 1,
             level: 0,
+            shared: false,
+            parent: None,
+            children: 0,
             vec: QuantVec::F32(vec![1.0, 0.0, 0.0, 0.0]),
             neighbors: vec![vec![]],
         }
@@ -2975,6 +3044,9 @@ fn near_and_like_keep_requested_k_across_the_beam_limit() {
                     chunk: 0,
                     vec_gen: 1,
                     level: 0,
+                    shared: false,
+                    parent: None,
+                    children: 0,
                     vec: QuantVec::from_f32(&q, quant),
                     neighbors: vec![if id < 539 { vec![id + 1] } else { vec![] }],
                 };
@@ -3115,6 +3187,9 @@ fn mixed_search_charges_beam_peak_then_only_the_combined_result_capacity() {
                 chunk: 0,
                 vec_gen: 1,
                 level: u8::from(id == 0),
+                shared: false,
+                parent: None,
+                children: 0,
                 vec: QuantVec::from_f32(&q, Quantization::F32),
                 neighbors: if id == 0 { vec![vec![1, 2], vec![]] } else { vec![vec![0]] },
             };

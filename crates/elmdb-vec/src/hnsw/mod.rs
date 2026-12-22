@@ -7,6 +7,9 @@
 //!   nodes such as 1536-dim SQ8 `~1.7 KiB` spill cleanly to overflow pages)
 //! - `0x02 || EntityKey(8B BE) || chunk(4B BE)` -> `PendingUpsert(vec_gen: u64)` (`PENDING_UPSERT || vec_gen`)
 //! - `0x03 || EntityKey(8B BE) || chunk(4B BE)` -> `LiveMapping { node_id: Option<u32>, vec_gen: u64 }`
+//! - `0x04 || SHA-256(quantized vector)[..16]` -> `NodeId(4B LE)`, so equal vectors share one node
+//! - `0x05 || NodeId(4B BE)` -> live vector count of a shared node (4B LE)
+//! - `0x05 || NodeId(4B BE) || EntityKey(8B BE) || chunk(4B BE)` -> `vec_gen(8B LE)` of one of its vectors
 //!
 //! Primary exact F32 vectors live in `dbs.embeddings`:
 //! - `IndexId(4B BE) || EntityKey(8B BE) || chunk(4B BE)` -> `vec_gen(8B LE) || dims(4B LE) || f32_le * dims`
@@ -22,6 +25,7 @@ use elmdb_projections::{BuildState, ExternalProjection, IndexMismatch};
 use elmdb_storage::{Clock, DbFlags, KvBytes, KvCursor, KvMut, KvRead, KvStore, KvWrite, StorageError, SubDbHandle};
 use elmdb_wire::{ElmdbError, ErrorCode, Result};
 use rustc_hash::{FxHashMap, FxHashSet};
+use sha2::{Digest, Sha256};
 
 use crate::quant::{
     PreparedQuery, QuantVec, QuantVecRef, Quantization, cosine_distance_owned_vs_ref,
@@ -46,9 +50,11 @@ pub const TAG_META: u8 = 0x00;
 pub const TAG_NODES: u8 = 0x01;
 pub const TAG_PENDING: u8 = 0x02;
 pub const TAG_LIVE_MAP: u8 = 0x03;
+pub const TAG_VEC_KEYS: u8 = 0x04;
+pub const TAG_MEMBERS: u8 = 0x05;
 
-/// Single-sourced sub-DB half-open byte range covering all HNSW vector index entries (`TAG_META..=TAG_LIVE_MAP`).
-pub const RANGE_ALL: (&[u8], &[u8]) = (&[TAG_META], &[TAG_LIVE_MAP + 1]);
+/// Single-sourced sub-DB half-open byte range covering all HNSW vector index entries (`TAG_META..=TAG_MEMBERS`).
+pub const RANGE_ALL: (&[u8], &[u8]) = (&[TAG_META], &[TAG_MEMBERS + 1]);
 
 const PENDING_UPSERT: u8 = 0x01;
 
@@ -57,6 +63,12 @@ pub const HNSW_M: usize = 16;
 pub const HNSW_M0: usize = 32;
 pub const HNSW_EF_CONSTRUCTION: usize = 64;
 pub const HNSW_MAX_LEVEL: u8 = 16;
+/// Layer-0 spanning-tree children a node accepts. With its parent they can never fill more than about half of
+/// `HNSW_M0`, which leaves the rest of the list to the diversity heuristic.
+pub(super) const MAX_TREE_CHILDREN: u8 = 15;
+/// Cosine distance at or below which two neighbors count as the same direction (float noise between
+/// embeddings of the same text), so one of them is enough in a neighbor list.
+pub(super) const SAME_DIRECTION: f32 = 1e-6;
 
 /// Bounded per-commit pending drain batch size (spec budget: 32–64 vectors/commit).
 pub const DEFAULT_DRAIN_BATCH: usize = 48;
@@ -89,7 +101,8 @@ pub struct VectorHit {
     pub score: f32,
 }
 
-/// Diagnostic stats for a vector index.
+/// Diagnostic stats for a vector index. Equal vectors share a graph node, so `live_nodes` counts distinct
+/// vectors; `dead_nodes` are the ones compaction removes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VectorStats {
     pub dims: u32,

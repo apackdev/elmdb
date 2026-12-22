@@ -390,6 +390,10 @@ pub fn apply_delta<W: KvMut>(
         (None, None) => return Ok(()),
     }
 
+    #[cfg(test)]
+    if crate::state::MISCOUNT_WRITES.get() {
+        stats.doc_count += 1;
+    }
     if stats.doc_count == 0 {
         txn.del(db, &[TAG_STATS])?;
     } else {
@@ -524,7 +528,7 @@ pub(super) struct KvFileIter<R: std::io::Read = BufReader<File>> {
 }
 
 impl<R: std::io::Read> Iterator for KvFileIter<R> {
-    type Item = std::result::Result<(Vec<u8>, Vec<u8>), StorageError>;
+    type Item = StoredEntry;
 
     fn next(&mut self) -> Option<Self::Item> {
         let mut klen_buf = [0u8; 4];
@@ -632,6 +636,30 @@ pub(super) fn rebuild_sorted_with_limits<W: KvWrite>(
     spill_bytes: usize,
     max_merge_fanin: usize,
 ) -> Result<()> {
+    let mut entries = sorted_entries_with_limits(&*txn, dbs, type_id, fields, spill_bytes, max_merge_fanin)?;
+    txn.replace_subdb_sorted(db, &mut entries)?;
+    Ok(())
+}
+
+/// All entries that an index over the live rows of `type_id` must hold, in key order. Computed from the rows
+/// alone, with bounded memory and temporary files.
+pub(crate) fn sorted_entries<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    type_id: TypeId,
+    fields: &[(FieldId, u16)],
+) -> Result<impl Iterator<Item = StoredEntry> + use<R>> {
+    sorted_entries_with_limits(txn, dbs, type_id, fields, REBUILD_HIT_SPILL_BYTES, REBUILD_MAX_MERGE_FANIN)
+}
+
+fn sorted_entries_with_limits<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    type_id: TypeId,
+    fields: &[(FieldId, u16)],
+    spill_bytes: usize,
+    max_merge_fanin: usize,
+) -> Result<impl Iterator<Item = StoredEntry> + use<R>> {
     let max_fanin = max_merge_fanin.max(2);
     let mut stats = TextStats::empty(fields.len());
     let mut docs_w = BufWriter::with_capacity(REBUILD_IO_BUF_BYTES, tempfile::tempfile().map_err(io_err)?);
@@ -789,7 +817,7 @@ pub(super) fn rebuild_sorted_with_limits<W: KvWrite>(
         write_kv_record(&mut dict_w, &dict_key(&prev_term), &cur_dict.encode())?;
     }
 
-    // Pass 3: stream the 6 sorted prefix buckets (`0x00`..=`0x05`) directly into `replace_subdb_sorted`.
+    // Pass 3: stream the 6 sorted prefix buckets (`0x00`..=`0x05`).
     let stats_iter = (stats.doc_count > 0).then(|| Ok((vec![TAG_STATS], stats.encode()))).into_iter();
     let dict_iter = KvFileIter { reader: finish_kv_file(dict_w)? };
     let block_iter = KvFileIter { reader: finish_kv_file(block_w)? };
@@ -797,7 +825,5 @@ pub(super) fn rebuild_sorted_with_limits<W: KvWrite>(
     let lengths_iter = KvFileIter { reader: finish_kv_file(lengths_w)? };
     let pos_iter = KvFileIter { reader: finish_kv_file(pos_w)? };
 
-    let mut all = stats_iter.chain(dict_iter).chain(block_iter).chain(docs_iter).chain(lengths_iter).chain(pos_iter);
-    txn.replace_subdb_sorted(db, &mut all)?;
-    Ok(())
+    Ok(stats_iter.chain(dict_iter).chain(block_iter).chain(docs_iter).chain(lengths_iter).chain(pos_iter))
 }

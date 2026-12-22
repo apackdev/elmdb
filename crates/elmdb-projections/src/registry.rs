@@ -607,6 +607,10 @@ impl<S: KvStore> ProjectionRegistry<S> {
     }
 
     /// Differential verifier proving `derived == rebuild(primary)` byte-for-byte for every Ready index!
+    ///
+    /// Text, trigram, rank and vector entries depend on many rows. They are not compared with a replay of the code
+    /// that maintains them, which would repeat its mistakes, but with a computation over all rows. For a text index
+    /// it uses temporary files, as a rebuild does.
     pub fn check<C: Clock>(&self, engine: &Engine<S, C>, target: Option<IndexId>) -> Result<CheckReport> {
         let dbs = engine.dbs();
         engine.with_read_pinned_kept(|txn, schema| {
@@ -646,16 +650,6 @@ impl<S: KvStore> ProjectionRegistry<S> {
                     report.checked_indexes += 1;
                     continue;
                 }
-                if matches!(def.kind, IndexKind::Vector { .. }) {
-                    report.mismatches.push(IndexMismatch {
-                        index_id: def.id,
-                        index_name: def.name.clone(),
-                        detail: "vector index cannot be verified: no ExternalProjection registered for Vector".into(),
-                    });
-                    report.checked_indexes += 1;
-                    continue;
-                }
-
                 if matches!(def.kind, IndexKind::Value { .. } | IndexKind::Order { .. }) {
                     let mut m = self.check_per_entity_streaming(txn, &dbs, def, actual_db, 16)?;
                     if let IndexKind::Value { fields, unique: true, .. } = &def.kind
@@ -671,17 +665,21 @@ impl<S: KvStore> ProjectionRegistry<S> {
                     continue;
                 }
 
-                // Rebuild into an isolated in-memory overlay using the exact same projection apply code.
-                let synth_handle = SubDbHandle::from_raw(u32::MAX);
-                let mut overlay = MemCheckTxn::new(txn, synth_handle);
-                let keys = scan_type_keys(txn, &dbs, def.type_id)?;
-                for ek in keys {
-                    if let Some(row) = read_packed_row(txn, &dbs, ek)? {
-                        self.apply_builtin_delta(&mut overlay, &dbs, def, synth_handle, ek, (None, Some(&row)))?;
+                let mut m = match &def.kind {
+                    IndexKind::Text { fields } => {
+                        let expected = text::sorted_entries(txn, &dbs, def.type_id, fields)?;
+                        diff_subdb_against_expected(txn, actual_db, expected, def.id, &def.name, 16)?
                     }
-                }
-                let expected = overlay.into_map();
-                let mut m = diff_subdb_against_expected(txn, actual_db, &expected, def.id, &def.name, 16)?;
+                    IndexKind::Trigram { fields } => {
+                        let expected = trigram::expected_entries(txn, &dbs, def.type_id, fields)?.into_iter().map(Ok);
+                        diff_subdb_against_expected(txn, actual_db, expected, def.id, &def.name, 16)?
+                    }
+                    _ => vec![IndexMismatch {
+                        index_id: def.id,
+                        index_name: def.name.clone(),
+                        detail: "vector index cannot be verified: no ExternalProjection registered for Vector".into(),
+                    }],
+                };
                 report.mismatches.append(&mut m);
                 report.checked_indexes += 1;
             }
@@ -1501,6 +1499,44 @@ mod streaming_check_tests {
         .unwrap();
         let rep_capped = reg.check(&eng, Some(idx_def.id)).unwrap();
         assert_eq!(rep_capped.mismatches.len(), 16, "total mismatches must cap at 16: {:?}", rep_capped.mismatches);
+    }
+
+    #[test]
+    fn check_finds_a_miscount_that_the_write_code_makes_on_every_insert() {
+        use elmdb_engine::{Engine, RawSchema};
+        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
+        use elmdb_wire::{CanonicalValue, WireOp};
+
+        let registry = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+        let store = SimKvStore::new(SimKvConfig::default());
+        let engine = Engine::open_with_projections(store, SimClock::new(1), Arc::clone(&registry) as _).unwrap();
+        let schema: RawSchema = serde_json::from_value(serde_json::json!({
+            "types": {"Note": {"fields": {"text": {"type": "string"}}, "indexes": {
+                "words": {"kind": "text", "fields": [["text", 100]]},
+                "parts": {"kind": "trigram", "fields": ["text"]},
+            }}},
+            "relations": {},
+        }))
+        .unwrap();
+        engine.set_schema(&schema).unwrap();
+        let create = |name: &str| WireOp::Create {
+            type_name: "Note".into(),
+            external_id: Some(name.into()),
+            fields: vec![("text".into(), CanonicalValue::String("some words".into()))],
+        };
+        let mismatches = |index: &str| {
+            let id = engine.schema().indexes.iter().find(|def| def.name == index).unwrap().id;
+            registry.check(&engine, Some(id)).unwrap().mismatches
+        };
+        crate::state::MISCOUNT_WRITES.set(true);
+        engine.execute_batch(&[create("a"), create("b")]).unwrap();
+        let (words, parts) = (mismatches("words"), mismatches("parts"));
+        crate::state::MISCOUNT_WRITES.set(false);
+        assert!(!words.is_empty(), "the text index counts more documents than there are");
+        assert!(!parts.is_empty(), "the trigram index counts more documents than there are");
+
+        registry.rebuild(&engine, None).unwrap();
+        assert_eq!((mismatches("words"), mismatches("parts")), (vec![], vec![]));
     }
 
     #[test]

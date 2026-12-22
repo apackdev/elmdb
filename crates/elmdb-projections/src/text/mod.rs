@@ -21,7 +21,7 @@ use elmdb_storage::{KvCursor, KvRead, KvWrite, StorageError, SubDbHandle};
 use elmdb_wire::{CanonicalValue, ElmdbError, ErrorCode, Result};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::state::KvMut;
+use crate::state::{KvMut, StoredEntry};
 
 mod codec;
 mod maintain;

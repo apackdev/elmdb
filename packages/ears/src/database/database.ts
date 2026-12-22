@@ -72,6 +72,7 @@ export interface DatabaseOptions {
 /** Options for opening an `EarsEngine` directly in one call. */
 export interface OpenEngineOptions extends DatabaseOptions {
   readonly clock?: EarsClock | AfterClock;
+  /** Called with the error of a watch that has no `onError` of its own. Defaults to `console.error`. */
   readonly onWatchError?: (error: EarsError) => void;
   readonly observer?: EarsOperationObserver;
   /** Optional cooperative background maintenance scheduler configuration. */

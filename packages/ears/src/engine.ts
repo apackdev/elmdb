@@ -22,7 +22,7 @@ import {
   type SettledDurability,
 } from './cursors.ts';
 import type { CommitDelta, EarsDatabase, EdgeDirection, TransactReceipt } from './database.ts';
-import { EarsError, isEarsError, isFatalHandleError, toEarsError } from './errors.ts';
+import { EarsError, isEarsError, isFatalHandleError, reportUnhandled, toEarsError } from './errors.ts';
 import type { EarsOperationObserver } from './observer.ts';
 import {
   AUTO_MAINTAIN_KEYS,
@@ -73,7 +73,7 @@ export interface AutoMaintainOptions {
   readonly idleIntervalMs?: number;
   /** Maximum entities / items processed per `driveBackgroundWork` slice (default `64`). */
   readonly maxEntities?: number;
-  /** Optional callback invoked if a background maintenance tick fails. */
+  /** Called when a background maintenance tick fails. Defaults to `console.error`. */
   readonly onError?: (error: EarsError) => void;
 }
 
@@ -81,7 +81,7 @@ export interface AutoMaintainOptions {
 export interface CreateEarsEngineOptions {
   readonly database: EarsDatabase;
   readonly clock?: EarsClock | AfterClock;
-  /** Optional fallback handler for errors thrown inside watch callbacks or reruns. */
+  /** Called with the error of a watch that has no `onError` of its own. Defaults to `console.error`. */
   readonly onWatchError?: (error: EarsError) => void;
   /** Optional synchronous operation observer (zero overhead when omitted). */
   readonly observer?: EarsOperationObserver;
@@ -739,7 +739,8 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       if (err.code === 'CLOSED' || err.code === 'READ_ONLY') return;
     }
     try {
-      autoCfg?.onError?.(err);
+      if (autoCfg?.onError === undefined) reportUnhandled('autoMaintain failed (its onError would get this instead):', err);
+      else autoCfg.onError(err);
     } catch {
       // Isolate the optional error sink from committed writes and future slices.
     }

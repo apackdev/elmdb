@@ -1,4 +1,4 @@
-import { expect, test, type TestContext } from 'vitest';
+import { expect, test, vi, type TestContext } from 'vitest';
 import { EarsError, createEarsEngine, encodeBatch, type EarsDatabase, type WatchHandle } from '../src/index.ts';
 import { createTemporaryDatabases, openDatabase } from '../src/database/index.ts';
 import { createFakeClock } from './_support/clock.ts';
@@ -909,4 +909,50 @@ test('promise rejections from listeners reach their watch error handler', async 
   expect(errors.sort()).toEqual(['closure', 'query']);
   w.stop();
   q.stop();
+});
+
+test('a watch or maintenance error that nothing handles is printed, and a handled one or a close is not', async t => {
+  const { db, clock, read, a } = fixture(t);
+  const printed = vi.spyOn(console, 'error').mockImplementation(() => {});
+  t.onTestFinished(() => printed.mockRestore());
+  const messages = (): unknown[] => printed.mock.calls.splice(0).map(([, error]) => (error as EarsError).message);
+  const bare = createEarsEngine({ database: db, clock });
+
+  const immediate = bare.query.of('Doc').watchCount(
+    (count) => { throw new Error(`delivery ${count}`); },
+    { minGapMs: 0, adaptiveMultiplier: 0 },
+  );
+  expect(messages()).toEqual(['delivery 1']);
+  a.create('Doc', { n: 1 }, 'e');
+  clock.advance(5);
+  expect(messages()).toEqual(['delivery 2']);
+  immediate.stop();
+
+  const late = bare.query.of('Doc').watchCount(async () => { throw new Error('rejected'); });
+  await Promise.resolve();
+  expect(messages()).toEqual(['rejected']);
+  late.stop();
+
+  const reading = bare.watch(() => { throw new Error('read'); }, () => {});
+  const hearing = bare.watch(read, () => { throw new Error('heard'); });
+  clock.advance(1);
+  expect(messages().sort()).toEqual(['heard', 'read']);
+  reading.stop();
+  hearing.stop();
+
+  const maintained = createEarsEngine({ database: db, clock, autoMaintain: { activeDelayMs: 1 } });
+  const drive = vi.spyOn(db, 'driveBackgroundWork').mockImplementationOnce(() => { throw new EarsError('INTERNAL', 'maintenance'); });
+  maintained.patch('d', { n: 2 });
+  clock.advance(5);
+  expect(messages()).toEqual(['maintenance']);
+  drive.mockRestore();
+
+  const own: string[] = [];
+  const handled = bare.query.of('Doc').watchCount(() => { throw new Error('own'); }, { onError: (error) => own.push(error.message) });
+  handled.stop();
+  expect(own).toEqual(['own']);
+  bare.watch(read, () => {});
+  db.close();
+  clock.advance(100);
+  expect(messages()).toEqual([]);
 });

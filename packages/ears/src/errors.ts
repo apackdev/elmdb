@@ -152,6 +152,17 @@ export function isEarsError(error: unknown): error is EarsError {
   }
 }
 
+/**
+ * Prints an error of background work that the program gave no handler for, so that a broken watch or maintainer is not a
+ * silent one. It is not thrown: most such errors are retried, and an uncaught one would end a Node process. `CLOSED` is
+ * left out, since background work that meets a closed database has only been stopped.
+ */
+export function reportUnhandled(what: string, error: EarsError): void {
+  if (error.code === 'CLOSED') return;
+  const { console } = globalThis as { readonly console?: { readonly error?: (...data: unknown[]) => void } };
+  console?.error?.(`@elmdb/ears: ${what}`, error);
+}
+
 function safeReadProperty(obj: object, prop: string): unknown {
   try {
     return (obj as Record<string, unknown>)[prop];

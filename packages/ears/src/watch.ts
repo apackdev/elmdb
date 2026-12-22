@@ -2,7 +2,7 @@
 import type { QueryAnswer, QuerySpec, WatchPolicyOptions } from 'elmdb';
 import type { EarsDatabase } from './database.ts';
 import { observeRejection } from './batch.ts';
-import { EarsError, isFatalHandleError, toEarsError, type EarsErrorCode } from './errors.ts';
+import { EarsError, isFatalHandleError, reportUnhandled, toEarsError, type EarsErrorCode } from './errors.ts';
 import type { EarsOperationObserver } from './observer.ts';
 import { TimerSlot } from './timer.ts';
 
@@ -74,7 +74,10 @@ export interface WatchOptions {
   readonly adaptiveMultiplier?: number;
   /** Deliver the initial query snapshot immediately upon registration (default `true`). */
   readonly immediate?: boolean;
-  /** Optional error sink invoked if a watch rerun or callback throws. */
+  /**
+   * Called when a rerun of this watch or its callback throws, or its callback's promise rejects. Defaults to the engine's
+   * `onWatchError`, and without that to `console.error`.
+   */
   readonly onError?: (error: EarsError) => void;
 }
 
@@ -210,6 +213,7 @@ const WATCH_ERROR_POLICY: Readonly<Record<EarsErrorCode, WatchErrorPolicy>> = Ob
 const INITIAL_TRANSIENT_BACKOFF_MS = 50;
 const MAX_TRANSIENT_BACKOFF_MS = 30_000;
 const DEFAULT_TURN_SLICE_MS = 8;
+const UNHANDLED_WATCH_ERROR = 'a watch failed (its onError or the engine\'s onWatchError would get this instead):';
 
 type DeliverAnswer = (answer: QueryAnswer, watch: Pick<WatchHandle, 'active'>) => void;
 
@@ -632,7 +636,9 @@ export class WatchPump implements WatchController {
 
   reportWatchError(error: unknown): void {
     try {
-      this.#onWatchError?.(toEarsError(error));
+      const reported = toEarsError(error);
+      if (this.#onWatchError === undefined) reportUnhandled(UNHANDLED_WATCH_ERROR, reported);
+      else this.#onWatchError(reported);
     } catch {
       // An owner's error sink cannot change the writer's result or block other owners.
     }
@@ -1459,7 +1465,10 @@ export class WatchPump implements WatchController {
 
   #reportError(entry: WatchEntry, error: EarsError, isolateHandler: boolean): void {
     const handler = entry.onError ?? this.#onWatchError;
-    if (!handler) return;
+    if (!handler) {
+      reportUnhandled(UNHANDLED_WATCH_ERROR, error);
+      return;
+    }
     if (!isolateHandler) {
       handler(error);
       return;

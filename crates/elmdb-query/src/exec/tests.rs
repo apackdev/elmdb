@@ -352,7 +352,7 @@ fn estimate_conjunct_cost_covers_all_filter_variants() {
     use elmdb_engine::{Engine, RawField, RawFieldKind, RawIndex, RawIndexKind, RawSchema, RawType};
     use elmdb_projections::{BuildPolicy, ProjectionRegistry};
     use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
-    use elmdb_wire::WireOp;
+    use elmdb_wire::{EntityTarget, WireOp};
 
     let store = SimKvStore::new(SimKvConfig::default());
     let clock = SimClock::new(1_000);
@@ -376,21 +376,30 @@ fn estimate_conjunct_cost_covers_all_filter_variants() {
     );
     let mut types = BTreeMap::new();
     types.insert("Item".into(), RawType { fields, indexes, ..Default::default() });
-    eng.set_schema(&RawSchema { types, relations: BTreeMap::new() }).unwrap();
+    eng.set_schema(&RawSchema { types, relations: [("LINK".into(), Default::default())].into() }).unwrap();
 
     let schema = eng.schema();
     let tid = schema.type_by_name("Item").unwrap().id;
     let fk = schema.type_by_id(tid).unwrap().field_by_name("k").unwrap().id;
     let fu = schema.type_by_id(tid).unwrap().field_by_name("u").unwrap().id;
 
-    let ops: Vec<WireOp> = (0..5)
+    let mut ops: Vec<WireOp> = (0..5)
         .map(|i| WireOp::Create {
             type_name: "Item".into(),
             external_id: Some(format!("i{i}")),
             fields: vec![("k".into(), CanonicalValue::String("hit".into()))],
         })
         .collect();
+    let id = |i: usize| EntityTarget::ExternalId(format!("i{i}"));
+    ops.extend([(1, 0), (2, 0), (0, 3)].map(|(from, to)| WireOp::Link {
+        source: id(from),
+        target: id(to),
+        rel_kind: "LINK".into(),
+        weight: None,
+        info: None,
+    }));
     eng.execute_batch(&ops).unwrap();
+    let hub = eng.get_row("i0").unwrap().unwrap().key;
 
     let (txn, snap_schema) = eng.begin_read_pinned().unwrap();
     let mut noop = NoopReadRecorder;
@@ -496,15 +505,10 @@ fn estimate_conjunct_cost_covers_all_filter_variants() {
     assert_eq!(estimate_conjunct_cost(&ctx, tid, &FilterExpr::StartsWith(fu, "hi".into())).unwrap(), u64::MAX / 3);
 
     // HasLink(Some), Contains, Regex, and wildcard.
-    assert_eq!(
-        estimate_conjunct_cost(
-            &ctx,
-            tid,
-            &FilterExpr::HasLink { rel_kinds: vec![], dir: EdgeDir::Out, target: Some(EntityKey(1)) },
-        )
-        .unwrap(),
-        64
-    );
+    for (dir, links) in [(EdgeDir::Out, 2), (EdgeDir::In, 1), (EdgeDir::Both, 3)] {
+        let linked = FilterExpr::HasLink { rel_kinds: vec![], dir, target: Some(hub) };
+        assert_eq!(estimate_conjunct_cost(&ctx, tid, &linked).unwrap(), links, "{dir:?}");
+    }
     assert_eq!(estimate_conjunct_cost(&ctx, tid, &FilterExpr::Contains(fk, "hi".into())).unwrap(), 512);
     assert_eq!(estimate_conjunct_cost(&ctx, tid, &FilterExpr::Regex(fk, "hi".into())).unwrap(), 512);
     assert_eq!(estimate_conjunct_cost(&ctx, tid, &FilterExpr::IsPresent(fk)).unwrap(), 5);

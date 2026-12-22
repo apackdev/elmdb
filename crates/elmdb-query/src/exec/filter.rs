@@ -1,5 +1,9 @@
 use super::*;
 
+/// A conjunct estimated above this many rows is checked row by row once another conjunct has left
+/// at most 64 candidates.
+const RESIDUAL_COST: u64 = 512;
+
 /// Estimates selectivity/cardinality for a single pushdown conjunct in O(log N) / O(1) using
 /// `count_eq` and `probe_range_cardinality`, enabling rarest-first `AND` execution.
 pub(super) fn estimate_conjunct_cost<R: KvRead>(
@@ -133,8 +137,22 @@ pub(super) fn estimate_conjunct_cost<R: KvRead>(
             }
             Ok(u64::MAX / 2)
         }
-        FilterExpr::HasLink { target: Some(_), .. } => Ok(64),
-        FilterExpr::Contains(_, _) | FilterExpr::Regex(_, _) => Ok(512),
+        FilterExpr::HasLink { rel_kinds, dir, target: Some(target) } => {
+            // Count the links that driving from the target would visit, up to
+            // the point where a small candidate list no longer wants them.
+            let mut seen = 0;
+            let mut cur = ctx.txn.cursor(ctx.dbs.adj)?;
+            let mut enough = |_, _, _| {
+                seen += 1;
+                Ok(seen > RESIDUAL_COST)
+            };
+            let exact = !(matches!(dir, EdgeDir::Out | EdgeDir::Both)
+                && any_adj_in_with_cursor(&mut cur, *target, rel_kinds, &mut enough)?
+                || matches!(dir, EdgeDir::In | EdgeDir::Both)
+                    && any_adj_out_with_cursor(&mut cur, *target, rel_kinds, &mut enough)?);
+            Ok(if exact { seen } else { seen * 8 })
+        }
+        FilterExpr::Contains(_, _) | FilterExpr::Regex(_, _) => Ok(RESIDUAL_COST),
         FilterExpr::Range { .. }
         | FilterExpr::HasLink { target: None, .. }
         | FilterExpr::And(..)
@@ -306,7 +324,8 @@ pub(super) fn eval_filter<R: KvRead>(
         // Cost probes in a tracked read become dependencies themselves.
         // Use schema-only hints there, with a stable field tie-break so that
         // permuting AND terms does not silently widen the read set.
-        let estimate = ctx.may_estimate();
+        // A lone conjunct has nothing to be ordered against.
+        let estimate = conjuncts.len() > 1 && ctx.may_estimate();
         let mut remaining_indices = Vec::new();
         for (ci, c) in conjuncts.iter().enumerate() {
             if !consumed[ci] {
@@ -339,13 +358,13 @@ pub(super) fn eval_filter<R: KvRead>(
             ctx.check_cancel()?;
             let c = &conjuncts[ci];
             // If we already have a small candidate list (<= 64 keys) and the next conjunct's
-            // estimated posting size is much larger (> 512), skip the secondary index scan and
+            // estimated posting size is much larger, skip the secondary index scan and
             // evaluate it as a fast residual predicate on the tiny candidate set!
             if let Some(min_existing) = index_lists.iter().map(Vec::len).min()
                 && min_existing <= 64
                 // mutant-skip: replace > with >= in eval_filter
                 // Heuristic threshold (`512` vs `513`) choosing residual evaluation over secondary index scan; output is identical.
-                && est > 512
+                && est > RESIDUAL_COST
             {
                 residual.push(c.clone());
                 continue;

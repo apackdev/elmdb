@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::{Bound, ControlFlow};
@@ -7,7 +8,7 @@ use std::sync::Arc;
 use elmdb_storage::locks::sync::{AtomicU32, Ordering as AtomicOrdering, PlainMutex as Mutex};
 use elmdb_storage::{
     CommitReceipt, DbFlags, JournalCommitChanges, KvBytes, KvCursor, KvEntry, KvMut, KvRead, KvStore, KvWrite,
-    LockScopeId, OwnedKvEntry, StorageError, SubDbHandle,
+    LockScopeId, OwnedKvEntry, StorageError, SubDbHandle, USED_IN_ITS_OWN_CALLBACK,
 };
 
 /// Maximum key size matching `hardwood`'s 64 KiB key ceiling (`H12`).
@@ -402,15 +403,42 @@ impl Default for SimKvStore {
     }
 }
 
+/// Whether a callback of a transaction is running, during which nothing may use that transaction ([`KvRead`]).
+///
+/// Nothing in the simulator would mind, but Hardwood refuses it. Here it is a panic, so that no test can miss it.
+#[derive(Debug, Default)]
+struct InCallback(Cell<bool>);
+
+impl InCallback {
+    fn check(&self) {
+        assert!(!self.0.get(), "{USED_IN_ITS_OWN_CALLBACK}");
+    }
+
+    /// A callback runs until the answer is dropped.
+    fn enter(&self) -> impl Drop + '_ {
+        struct Left<'a>(&'a Cell<bool>);
+        impl Drop for Left<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        self.check();
+        self.0.set(true);
+        Left(&self.0)
+    }
+}
+
 pub struct SimRoTxn {
     inner: Arc<Mutex<StoreInner>>,
     inject_snapshot_expired_fails: Arc<AtomicU32>,
     snap_gen: u64,
     snapshot: Arc<KvSnapshot>,
+    in_callback: InCallback,
 }
 
 impl SimRoTxn {
     fn check_live(&self) -> Result<(), StorageError> {
+        self.in_callback.check();
         if SimKvStore::take_fault(&self.inject_snapshot_expired_fails)
             || self.snap_gen < self.inner.lock().min_live_snap_gen
         {
@@ -435,6 +463,7 @@ pub struct SimRwTxn {
     poison: Option<SimUnitPoison>,
     /// Stack of CoW working snapshots; index 0 is the root write txn, indices 1.. are nested savepoints.
     stack: Vec<KvSnapshot>,
+    in_callback: InCallback,
     finished: bool,
 }
 
@@ -449,10 +478,12 @@ enum CursorPos<'txn> {
 pub struct SimCursor<'txn> {
     db: &'txn SimSubDb,
     pos: CursorPos<'txn>,
+    in_callback: &'txn InCallback,
 }
 
 impl<'txn> KvCursor<'txn> for SimCursor<'txn> {
     fn first(&mut self) -> Result<Option<KvEntry<'txn>>, StorageError> {
+        self.in_callback.check();
         match self.db.entries.first_key_value() {
             Some((k, v)) => {
                 self.pos = CursorPos::At(k);
@@ -466,6 +497,7 @@ impl<'txn> KvCursor<'txn> for SimCursor<'txn> {
     }
 
     fn last(&mut self) -> Result<Option<KvEntry<'txn>>, StorageError> {
+        self.in_callback.check();
         match self.db.entries.last_key_value() {
             Some((k, v)) => {
                 self.pos = CursorPos::At(k);
@@ -479,6 +511,7 @@ impl<'txn> KvCursor<'txn> for SimCursor<'txn> {
     }
 
     fn seek_ge(&mut self, key: &[u8]) -> Result<Option<KvEntry<'txn>>, StorageError> {
+        self.in_callback.check();
         let parsed = SimKey::from_slice(self.db.flags, key)?;
         match self.db.entries.range((Bound::Included(parsed), Bound::Unbounded)).next() {
             Some((k, v)) => {
@@ -493,6 +526,7 @@ impl<'txn> KvCursor<'txn> for SimCursor<'txn> {
     }
 
     fn seek_exact(&mut self, key: &[u8]) -> Result<Option<KvBytes<'txn>>, StorageError> {
+        self.in_callback.check();
         let parsed = SimKey::from_slice(self.db.flags, key)?;
         match self.db.entries.get_key_value(&parsed) {
             Some((k, v)) => {
@@ -507,6 +541,7 @@ impl<'txn> KvCursor<'txn> for SimCursor<'txn> {
     }
 
     fn next(&mut self) -> Result<Option<KvEntry<'txn>>, StorageError> {
+        self.in_callback.check();
         match self.pos {
             CursorPos::Unpositioned | CursorPos::Bof => self.first(),
             CursorPos::Eof => Ok(None),
@@ -524,6 +559,7 @@ impl<'txn> KvCursor<'txn> for SimCursor<'txn> {
     }
 
     fn prev(&mut self) -> Result<Option<KvEntry<'txn>>, StorageError> {
+        self.in_callback.check();
         match self.pos {
             CursorPos::Unpositioned | CursorPos::Eof => self.last(),
             CursorPos::Bof => Ok(None),
@@ -777,13 +813,14 @@ fn read_scan_range_bounded(
 fn read_cursor<'a>(
     snap: &'a KvSnapshot,
     db: SubDbHandle,
+    in_callback: &'a InCallback,
     track: Option<&mut SimReadSet>,
 ) -> Result<SimCursor<'a>, StorageError> {
     let sub = snap.dbs.get(&db).ok_or(StorageError::InvalidSubDb { handle: db.raw() })?;
     if let Some(rs) = track {
         rs.record_full_tree(&sub.name);
     }
-    Ok(SimCursor { db: sub, pos: CursorPos::Unpositioned })
+    Ok(SimCursor { db: sub, pos: CursorPos::Unpositioned, in_callback })
 }
 
 fn read_entries(snap: &KvSnapshot, db: SubDbHandle, track: Option<&mut SimReadSet>) -> Result<u64, StorageError> {
@@ -835,6 +872,7 @@ impl KvRead for SimRoTxn {
         E: From<StorageError>,
     {
         self.check_live().map_err(E::from)?;
+        let _in_callback = self.in_callback.enter();
         read_get_with(&self.snapshot, db, key, None, f)
     }
 
@@ -849,6 +887,7 @@ impl KvRead for SimRoTxn {
         E: From<StorageError>,
     {
         self.check_live().map_err(E::from)?;
+        let _in_callback = self.in_callback.enter();
         read_get_many_with(&self.snapshot, db, keys, None, each)
     }
 
@@ -864,12 +903,13 @@ impl KvRead for SimRoTxn {
         E: From<StorageError>,
     {
         self.check_live().map_err(E::from)?;
+        let _in_callback = self.in_callback.enter();
         read_scan_with(&self.snapshot, db, start, end, reverse, None, each)
     }
 
     fn cursor(&self, db: SubDbHandle) -> Result<Self::Cursor<'_>, StorageError> {
         self.check_live()?;
-        read_cursor(&self.snapshot, db, None)
+        read_cursor(&self.snapshot, db, &self.in_callback, None)
     }
 
     fn entries(&self, db: SubDbHandle) -> Result<u64, StorageError> {
@@ -932,6 +972,7 @@ impl SimRwTxn {
     }
 
     fn check_read_live(&self) -> Result<(), StorageError> {
+        self.in_callback.check();
         if let Some(ref p) = self.poison {
             return Err(p.to_storage_error());
         }
@@ -1038,6 +1079,7 @@ impl KvRead for SimRwTxn {
         E: From<StorageError>,
     {
         self.check_read_live().map_err(E::from)?;
+        let _in_callback = self.in_callback.enter();
         let mut guard = self.read_set.lock();
         read_get_with(self.top(), db, key, guard.as_mut(), f)
     }
@@ -1053,6 +1095,7 @@ impl KvRead for SimRwTxn {
         E: From<StorageError>,
     {
         self.check_read_live().map_err(E::from)?;
+        let _in_callback = self.in_callback.enter();
         let mut guard = self.read_set.lock();
         read_get_many_with(self.top(), db, keys, guard.as_mut(), each)
     }
@@ -1069,6 +1112,7 @@ impl KvRead for SimRwTxn {
         E: From<StorageError>,
     {
         self.check_read_live().map_err(E::from)?;
+        let _in_callback = self.in_callback.enter();
         let mut guard = self.read_set.lock();
         read_scan_with(self.top(), db, start, end, reverse, guard.as_mut(), each)
     }
@@ -1076,7 +1120,7 @@ impl KvRead for SimRwTxn {
     fn cursor(&self, db: SubDbHandle) -> Result<Self::Cursor<'_>, StorageError> {
         self.check_read_live()?;
         let mut guard = self.read_set.lock();
-        read_cursor(self.top(), db, guard.as_mut())
+        read_cursor(self.top(), db, &self.in_callback, guard.as_mut())
     }
 
     fn entries(&self, db: SubDbHandle) -> Result<u64, StorageError> {
@@ -1422,6 +1466,7 @@ impl KvStore for SimKvStore {
             inject_snapshot_expired_fails: Arc::clone(&self.inject_snapshot_expired_fails),
             snap_gen: inner.min_live_snap_gen,
             snapshot: Arc::clone(&inner.mem_snap),
+            in_callback: InCallback::default(),
         })
     }
 
@@ -1469,6 +1514,7 @@ impl KvStore for SimKvStore {
             read_set: Mutex::new(None),
             poison: None,
             stack: vec![snap],
+            in_callback: InCallback::default(),
             finished: false,
         })
     }
@@ -1496,6 +1542,7 @@ impl KvStore for SimKvStore {
             read_set: Mutex::new(Some(SimReadSet::default())),
             poison: None,
             stack: vec![snap],
+            in_callback: InCallback::default(),
             finished: false,
         })
     }
@@ -2551,5 +2598,53 @@ mod tests {
             assert_eq!(pc.seek_exact(b"c").unwrap().map(|v| v.into_owned()), Some(b"3".to_vec()));
             assert_eq!(pc.seek_exact(b"b").unwrap(), None);
         }
+    }
+
+    #[test]
+    fn a_callback_may_not_use_the_transaction_that_runs_it() {
+        type Nested<'a, T> = (&'a str, &'a dyn Fn(&T, SubDbHandle) -> Result<(), StorageError>);
+        fn refused(what: &str, run: impl FnOnce()) {
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).expect_err(what);
+            assert_eq!(panic.downcast_ref::<String>().map(String::as_str), Some(USED_IN_ITS_OWN_CALLBACK), "{what}");
+        }
+        fn check<T: KvRead>(txn: &T, db: SubDbHandle) {
+            let all = (Bound::Unbounded, Bound::Unbounded);
+            let uses: [Nested<'_, T>; 5] = [
+                ("get", &|txn, db| txn.get(db, b"a").map(drop)),
+                ("get_with", &|txn, db| txn.get_with(db, b"a", |_| Ok(())).map(drop)),
+                ("entries", &|txn, db| txn.entries(db).map(drop)),
+                ("cursor", &|txn, db| txn.cursor(db).map(drop)),
+                ("open_subdb_existing", &|txn, _| txn.open_subdb_existing("kv", DbFlags::DEFAULT).map(drop)),
+            ];
+            for (what, using) in uses {
+                let row = |_: &[u8], _: &[u8]| using(txn, db).map(ControlFlow::<()>::Continue);
+                refused(what, || drop(txn.get_with(db, b"a", |_| using(txn, db))));
+                refused(what, || drop(txn.get_many_with(db, &[b"a"], |_, _| using(txn, db))));
+                refused(what, || drop(txn.scan_with(db, all.0, all.1, false, row)));
+                refused(what, || drop(txn.scan_bounded_with(db, all.0, all.1, true, 5, row)));
+            }
+            let mut cursor = txn.cursor(db).unwrap();
+            refused("moving a cursor", || drop(txn.get_with(db, b"a", |_| cursor.next().map(drop))));
+            // The refusals end with their callbacks.
+            assert_eq!(cursor.next().unwrap().unwrap().0.as_ref(), b"a");
+            assert_eq!(txn.entries(db).unwrap(), 2);
+        }
+
+        let store = SimKvStore::default();
+        let mut write = store.begin_write().unwrap();
+        let db = write.open_subdb("kv", DbFlags::DEFAULT).unwrap();
+        write.put(db, b"a", b"1").unwrap();
+        write.put(db, b"b", b"2").unwrap();
+        check(&write, db);
+        write.commit().unwrap();
+        check(&store.begin_lazy_write().unwrap(), db);
+        let read = store.begin_read().unwrap();
+        check(&read, db);
+
+        // Another transaction is not in the way.
+        let other = store.begin_read().unwrap();
+        let both =
+            read.get_with(db, b"a", |a| Ok::<_, StorageError>((a.to_vec(), other.get(db, b"b")?.unwrap().to_vec())));
+        assert_eq!(both.unwrap(), Some((b"1".to_vec(), b"2".to_vec())));
     }
 }

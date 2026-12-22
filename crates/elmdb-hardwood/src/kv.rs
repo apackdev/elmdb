@@ -7,12 +7,14 @@
 //! bidirectional cursors.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{RefCell, RefMut};
 use std::collections::{HashMap, VecDeque};
 use std::ops::{Bound, ControlFlow};
 
 use elmdb_storage::locks::sync::{Arc, RwLock};
-use elmdb_storage::{DbFlags, KvBytes, KvCursor, KvEntry, KvMut, KvRead, StorageError, SubDbHandle};
+use elmdb_storage::{
+    DbFlags, KvBytes, KvCursor, KvEntry, KvMut, KvRead, StorageError, SubDbHandle, USED_IN_ITS_OWN_CALLBACK,
+};
 use hardwood::{Commit, Row, Seq, Snap, Tx};
 
 use crate::cursors::{DumpCursorEntry, StoredCursorValue, list_cursors_for_dump_snap, read_cursor_snap};
@@ -662,6 +664,11 @@ impl<'s> HardwoodSnapTxn<'s> {
         Self { overlay: Some(overlay), ..Self::new(snap, registry, seq) }
     }
 
+    /// The snapshot, unless a callback it runs is what asks for it.
+    fn snap(&self) -> Result<RefMut<'_, &'s mut (dyn SnapBridge + 's)>, HardwoodError> {
+        self.snap.try_borrow_mut().map_err(|_| HardwoodError::InvalidArgument(USED_IN_ITS_OWN_CALLBACK.to_owned()))
+    }
+
     pub(crate) fn resolve_arc(&self, db: SubDbHandle) -> Result<(Arc<Vec<u8>>, DbFlags), StorageError> {
         if let Some(ov) = self.overlay {
             ov.resolve_arc_with_registry(self.registry, db)
@@ -681,35 +688,32 @@ impl<'s> HardwoodSnapTxn<'s> {
             Some(journal) => journal.unreadable_through(position.sequence)?,
             None => None,
         };
-        self.snap.borrow_mut().changed_since(type_ids, position, upper_seq, limit, unreadable)
+        self.snap()?.changed_since(type_ids, position, upper_seq, limit, unreadable)
     }
 
     pub fn read_cursor(&self, name: &str) -> Result<Option<StoredCursorValue>, HardwoodError> {
-        self.snap.borrow_mut().read_cursor(name)
+        self.snap()?.read_cursor(name)
     }
 
     pub fn list_cursors_for_dump(&self) -> Result<Vec<DumpCursorEntry>, HardwoodError> {
-        self.snap.borrow_mut().list_cursors_for_dump()
+        self.snap()?.list_cursors_for_dump()
     }
 
     pub(crate) fn has_catalog(&self) -> Result<bool, StorageError> {
-        self.snap.borrow_mut().has_catalog().map_err(|e| StorageError::from(HardwoodError::from(e)))
+        self.snap()?.has_catalog().map_err(|e| StorageError::from(HardwoodError::from(e)))
     }
 
     /// Keep tracked dependencies opaque. They include native cursor pins whose tree cannot be
     /// queried through the public user-tree interface.
     pub(crate) fn ranges_changed_since(&self, ranges: &hardwood::Ranges, since: Seq) -> Result<bool, StorageError> {
-        self.snap
-            .borrow_mut()
-            .ranges_changed_since(ranges, since)
-            .map_err(|e| StorageError::from(HardwoodError::from(e)))
+        self.snap()?.ranges_changed_since(ranges, since).map_err(|e| StorageError::from(HardwoodError::from(e)))
     }
 }
 
 impl HardwoodAccess for HardwoodSnapTxn<'_> {
     fn hw_get(&self, tree: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
         crate::op_counts::record_hw_get(tree);
-        self.snap.borrow_mut().get(tree, key).map_err(|e| StorageError::from(HardwoodError::from(e)))
+        self.snap()?.get(tree, key).map_err(|e| StorageError::from(HardwoodError::from(e)))
     }
 
     fn hw_scan(
@@ -719,11 +723,8 @@ impl HardwoodAccess for HardwoodSnapTxn<'_> {
         reverse: bool,
         limit: usize,
     ) -> Result<Vec<Row>, StorageError> {
-        let rows = self
-            .snap
-            .borrow_mut()
-            .scan(tree, range, reverse, limit)
-            .map_err(|e| StorageError::from(HardwoodError::from(e)))?;
+        let rows =
+            self.snap()?.scan(tree, range, reverse, limit).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
         crate::op_counts::record_hw_scan(rows.len());
         Ok(rows)
     }
@@ -765,8 +766,8 @@ impl KvRead for HardwoodSnapTxn<'_> {
         // Check `hardwood::Error` (`Expired` -> `SnapshotExpired`) strictly BEFORE inspecting `out`,
         // because an optimistic `Snap` that expires mid-read may have shown stale recycled-page bytes.
         let found = self
-            .snap
-            .borrow_mut()
+            .snap()
+            .map_err(|e| E::from(StorageError::from(e)))?
             .get_with(&tree, enc, &mut |val| {
                 if let Some(cb) = f_slot.take() {
                     out = Some(cb(val));
@@ -817,8 +818,8 @@ impl KvRead for HardwoodSnapTxn<'_> {
                 &heap_keys
             };
             crate::op_counts::record_hw_get_many(&tree, keys.len());
-            self.snap
-                .borrow_mut()
+            self.snap()
+                .map_err(|e| E::from(StorageError::from(e)))?
                 .get_many_fixed8(&tree, enc_slice, &mut on_item)
                 .map_err(|e| E::from(StorageError::from(HardwoodError::from(e))))?;
         } else {
@@ -834,8 +835,8 @@ impl KvRead for HardwoodSnapTxn<'_> {
                 &heap_slices
             };
             crate::op_counts::record_hw_get_many(&tree, keys.len());
-            self.snap
-                .borrow_mut()
+            self.snap()
+                .map_err(|e| E::from(StorageError::from(e)))?
                 .get_many_slices(&tree, slices, &mut on_item)
                 .map_err(|e| E::from(StorageError::from(HardwoodError::from(e))))?;
         }
@@ -861,8 +862,8 @@ impl KvRead for HardwoodSnapTxn<'_> {
         let mut rows_visited = crate::op_counts::ScanRowCounter::new();
         let mut broke: Option<B> = None;
         let mut closure_err: Option<E> = None;
-        self.snap
-            .borrow_mut()
+        self.snap()
+            .map_err(|e| E::from(StorageError::from(e)))?
             .scan_with(&tree, &range, reverse, &mut |raw_k, raw_v| {
                 rows_visited.tick();
                 let step = if flags.integer_key {
@@ -907,15 +908,14 @@ impl KvRead for HardwoodSnapTxn<'_> {
     fn entries(&self, db: SubDbHandle) -> Result<u64, StorageError> {
         let (tree, _) = self.resolve_arc(db)?;
         crate::op_counts::record_hw_count();
-        self.snap.borrow_mut().count(&tree).map_err(|e| StorageError::from(HardwoodError::from(e)))
+        self.snap()?.count(&tree).map_err(|e| StorageError::from(HardwoodError::from(e)))
     }
 
     fn count_in(&self, db: SubDbHandle, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Option<u64>, StorageError> {
         let (tree, flags) = self.resolve_arc(db)?;
         let range = (encode_bound(flags, start)?, encode_bound(flags, end)?);
         crate::op_counts::record_hw_count();
-        let n =
-            self.snap.borrow_mut().count_in(&tree, &range).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
+        let n = self.snap()?.count_in(&tree, &range).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
         Ok(Some(n))
     }
 
@@ -923,14 +923,14 @@ impl KvRead for HardwoodSnapTxn<'_> {
         let (tree, flags) = self.resolve_arc(db)?;
         let enc = encode_key(flags, key)?;
         crate::op_counts::record_hw_count();
-        let r = self.snap.borrow_mut().rank(&tree, &enc).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
+        let r = self.snap()?.rank(&tree, &enc).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
         Ok(Some(r))
     }
 
     fn select(&self, db: SubDbHandle, n: u64) -> Result<Option<Option<KvEntry<'_>>>, StorageError> {
         let (tree, flags) = self.resolve_arc(db)?;
         crate::op_counts::record_hw_count();
-        let row = self.snap.borrow_mut().select(&tree, n).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
+        let row = self.snap()?.select(&tree, n).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
         match row {
             Some((k, v)) => {
                 let user_k = decode_key(flags, k)?;
@@ -980,7 +980,7 @@ impl KvRead for HardwoodSnapTxn<'_> {
         validate_tree_name(name.as_bytes()).map_err(StorageError::from)?;
         // Always check live existence in `hardwood` first — SubDbRegistry never fabricates existence.
         let exists = {
-            let mut snap = self.snap.borrow_mut();
+            let mut snap = self.snap()?;
             let made = snap.made(name.as_bytes()).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
             if made.is_some() {
                 true
@@ -1003,8 +1003,7 @@ impl KvRead for HardwoodSnapTxn<'_> {
                     && crate::layout::PRIMARY_TREES.contains(&name.as_bytes()) =>
             {
                 let has_meta = self
-                    .snap
-                    .borrow_mut()
+                    .snap()?
                     .made(crate::layout::TREE_META)
                     .map_err(|e| StorageError::from(HardwoodError::from(e)))?
                     .is_some();
@@ -1100,6 +1099,11 @@ impl<'t, 'w> HardwoodWriteTxn<'t, 'w> {
         Ok(())
     }
 
+    /// The transaction, unless a callback it runs is what asks for it.
+    fn tx(&self) -> Result<RefMut<'_, &'t mut Tx<'w>>, HardwoodError> {
+        self.tx.try_borrow_mut().map_err(|_| HardwoodError::InvalidArgument(USED_IN_ITS_OWN_CALLBACK.to_owned()))
+    }
+
     pub(crate) fn resolve_arc(&self, db: SubDbHandle) -> Result<(Arc<Vec<u8>>, DbFlags), StorageError> {
         self.overlay.borrow().resolve_arc_with_registry(self.registry, db)
     }
@@ -1116,7 +1120,7 @@ impl<E: From<HardwoodError>> From<hardwood::Error> for UnitErrAdapter<E> {
 impl HardwoodAccess for HardwoodWriteTxn<'_, '_> {
     fn hw_get(&self, tree: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
         crate::op_counts::record_hw_get(tree);
-        self.tx.borrow_mut().get(tree, key).map_err(|e| StorageError::from(HardwoodError::from(e)))
+        self.tx()?.get(tree, key).map_err(|e| StorageError::from(HardwoodError::from(e)))
     }
 
     fn hw_scan(
@@ -1126,11 +1130,8 @@ impl HardwoodAccess for HardwoodWriteTxn<'_, '_> {
         reverse: bool,
         limit: usize,
     ) -> Result<Vec<Row>, StorageError> {
-        let rows = self
-            .tx
-            .borrow_mut()
-            .scan(tree, range, reverse, limit)
-            .map_err(|e| StorageError::from(HardwoodError::from(e)))?;
+        let rows =
+            self.tx()?.scan(tree, range, reverse, limit).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
         crate::op_counts::record_hw_scan(rows.len());
         Ok(rows)
     }
@@ -1168,8 +1169,8 @@ impl KvRead for HardwoodWriteTxn<'_, '_> {
         };
         crate::op_counts::record_hw_get(&tree);
         let out = self
-            .tx
-            .borrow_mut()
+            .tx()
+            .map_err(|e| E::from(StorageError::from(e)))?
             .get_with(&tree, enc, f)
             .map_err(|e| E::from(StorageError::from(HardwoodError::from(e))))?;
         match out {
@@ -1213,14 +1214,14 @@ impl KvRead for HardwoodWriteTxn<'_, '_> {
                 &heap_keys
             };
             crate::op_counts::record_hw_get_many(&tree, keys.len());
-            self.tx
-                .borrow_mut()
+            self.tx()
+                .map_err(|e| E::from(StorageError::from(e)))?
                 .get_many_with(&tree, enc_slice, &mut on_item)
                 .map_err(|e| E::from(StorageError::from(HardwoodError::from(e))))?;
         } else {
             crate::op_counts::record_hw_get_many(&tree, keys.len());
-            self.tx
-                .borrow_mut()
+            self.tx()
+                .map_err(|e| E::from(StorageError::from(e)))?
                 .get_many_with(&tree, keys, &mut on_item)
                 .map_err(|e| E::from(StorageError::from(HardwoodError::from(e))))?;
         }
@@ -1246,8 +1247,8 @@ impl KvRead for HardwoodWriteTxn<'_, '_> {
         let mut rows_visited = crate::op_counts::ScanRowCounter::new();
         let mut closure_err: Option<E> = None;
         let broke = self
-            .tx
-            .borrow_mut()
+            .tx()
+            .map_err(|e| E::from(StorageError::from(e)))?
             .scan_with(&tree, &range, reverse, |raw_k, raw_v| {
                 rows_visited.tick();
                 let step = if flags.integer_key {
@@ -1290,14 +1291,14 @@ impl KvRead for HardwoodWriteTxn<'_, '_> {
     fn entries(&self, db: SubDbHandle) -> Result<u64, StorageError> {
         let (tree, _) = self.resolve_arc(db)?;
         crate::op_counts::record_hw_count();
-        self.tx.borrow_mut().count(&tree).map_err(|e| StorageError::from(HardwoodError::from(e)))
+        self.tx()?.count(&tree).map_err(|e| StorageError::from(HardwoodError::from(e)))
     }
 
     fn count_in(&self, db: SubDbHandle, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Option<u64>, StorageError> {
         let (tree, flags) = self.resolve_arc(db)?;
         let range = (encode_bound(flags, start)?, encode_bound(flags, end)?);
         crate::op_counts::record_hw_count();
-        let n = self.tx.borrow_mut().count_in(&tree, &range).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
+        let n = self.tx()?.count_in(&tree, &range).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
         Ok(Some(n))
     }
 
@@ -1305,14 +1306,14 @@ impl KvRead for HardwoodWriteTxn<'_, '_> {
         let (tree, flags) = self.resolve_arc(db)?;
         let enc = encode_key(flags, key)?;
         crate::op_counts::record_hw_count();
-        let r = self.tx.borrow_mut().rank(&tree, &enc).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
+        let r = self.tx()?.rank(&tree, &enc).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
         Ok(Some(r))
     }
 
     fn select(&self, db: SubDbHandle, n: u64) -> Result<Option<Option<KvEntry<'_>>>, StorageError> {
         let (tree, flags) = self.resolve_arc(db)?;
         crate::op_counts::record_hw_count();
-        let row = self.tx.borrow_mut().select(&tree, n).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
+        let row = self.tx()?.select(&tree, n).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
         match row {
             Some((k, v)) => {
                 let user_k = decode_key(flags, k)?;
@@ -1355,7 +1356,7 @@ impl KvRead for HardwoodWriteTxn<'_, '_> {
         validate_tree_name(name.as_bytes()).map_err(StorageError::from)?;
         // Always check live existence in `hardwood` first — never return a dropped or rolled-back tree.
         let exists = {
-            let mut tx = self.tx.borrow_mut();
+            let mut tx = self.tx()?;
             let made = tx.made(name.as_bytes()).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
             if made.is_some() {
                 true

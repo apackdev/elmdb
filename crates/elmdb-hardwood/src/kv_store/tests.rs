@@ -2186,3 +2186,51 @@ fn a_write_no_tree_could_take_is_refused_at_once_and_spoils_nothing() {
         assert_eq!(keys(store, numbers), [7u64.to_ne_bytes().to_vec()]);
     });
 }
+
+#[test]
+fn a_callback_that_uses_its_own_transaction_gets_an_error_and_no_panic() {
+    use elmdb_storage::{KvCursor, USED_IN_ITS_OWN_CALLBACK};
+
+    fn check<T: KvRead>(txn: &T, db: SubDbHandle) {
+        let refused = |answer: Result<(), StorageError>| {
+            let err = answer.expect_err("the page is held");
+            assert!(matches!(&err, StorageError::InvalidArgument(msg) if msg == USED_IN_ITS_OWN_CALLBACK), "{err}");
+        };
+        let mut cursor = txn.cursor(db).unwrap();
+        refused(txn.get_with(db, b"a", |_| txn.get(db, b"b").map(drop)).map(drop));
+        refused(txn.get_with(db, b"a", |_| cursor.next().map(drop)).map(drop));
+        refused(txn.get_many_with(db, &[b"a"], |_, _| txn.entries(db).map(drop)));
+        refused(
+            txn.scan_with(db, Bound::Unbounded, Bound::Unbounded, false, |_, _| {
+                txn.get_with(db, b"b", |_| Ok::<_, StorageError>(()))?;
+                Ok::<_, StorageError>(ControlFlow::<()>::Continue(()))
+            })
+            .map(drop),
+        );
+        assert_eq!(txn.entries(db).unwrap(), 2, "the transaction goes on");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = HardwoodKvStore::open(dir.path(), false).unwrap();
+    let mut write = store.begin_write().unwrap();
+    let db = write.open_subdb("kv", DbFlags::DEFAULT).unwrap();
+    write.put(db, b"a", b"1").unwrap();
+    write.put(db, b"b", b"2").unwrap();
+    write.commit().unwrap();
+    store
+        .with_read(|txn| {
+            check(txn, db);
+            Ok::<_, StorageError>(())
+        })
+        .unwrap();
+    let direct = crate::store::HardwoodStore::open(dir.path()).unwrap();
+    direct
+        .write_kv(|txn| {
+            let db = txn.open_subdb("kv", DbFlags::DEFAULT)?;
+            check(txn, db);
+            Ok::<_, StorageError>(())
+        })
+        .unwrap();
+    direct.close();
+    store.close();
+}

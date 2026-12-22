@@ -128,7 +128,18 @@ pub enum BoundedScanStop<B> {
     Break(B),
 }
 
+/// What a store says when a transaction is used from inside a callback of its own (see [`KvRead`]).
+pub const USED_IN_ITS_OWN_CALLBACK: &str = "a transaction cannot be read or written, nor a cursor of it moved, from \
+     inside a callback of its own get_with, get_many_with, scan_with or scan_bounded_with; collect what the callback \
+     needs and read it after the scan";
+
 /// Read interface shared by read-only and read-write transactions across Hardwood and Sim.
+///
+/// A callback given to [`Self::get_with`], [`Self::get_many_with`], [`Self::scan_with`] or
+/// [`Self::scan_bounded_with`] borrows bytes of a page the transaction is holding. It must not read or write that
+/// same transaction, nor move a cursor of it: collect the keys, then read them after the scan. A Hardwood snapshot
+/// refuses it with [`StorageError::InvalidArgument`], and the simulator panics. A Hardwood transaction that runs on
+/// another thread happens to allow it, so code tested on one of those alone is not known to follow the rule.
 pub trait KvRead {
     type Cursor<'a>: KvCursor<'a>
     where
@@ -137,7 +148,7 @@ pub trait KvRead {
     fn get(&self, db: SubDbHandle, key: &[u8]) -> Result<Option<KvBytes<'_>>, StorageError>;
     /// Invokes `f` on the borrowed bytes of `key` in `db` without allocating an intermediate
     /// `Vec<u8>` when natively supported by the backend (`HardwoodSnapTxn`, `HardwoodWriteTxn`,
-    /// `SimRoTxn`, `SimRwTxn`).
+    /// `SimRoTxn`, `SimRwTxn`). `f` must not use this transaction (see [`KvRead`]).
     fn get_with<R, E>(&self, db: SubDbHandle, key: &[u8], f: impl FnOnce(&[u8]) -> Result<R, E>) -> Result<Option<R>, E>
     where
         E: From<StorageError>,
@@ -153,7 +164,8 @@ pub trait KvRead {
     ///
     /// Duplicate adjacent keys are allowed and answered in order. Returns
     /// [`StorageError::InvalidArgument`] (without invoking `each`) if `keys` are out of order, and
-    /// [`StorageError::BadValSize`] if any key in an `INTEGER_KEY` tree is not 8 bytes.
+    /// [`StorageError::BadValSize`] if any key in an `INTEGER_KEY` tree is not 8 bytes. `each` must not use this
+    /// transaction (see [`KvRead`]).
     fn get_many_with<K, E>(
         &self,
         db: SubDbHandle,
@@ -200,7 +212,8 @@ pub trait KvRead {
     /// Stops immediately when `each` returns `Ok(ControlFlow::Break(b))` (returning `Ok(Some(b))`)
     /// or `Err(e)`. Returns `Ok(None)` when the range is exhausted. Callers scanning a prefix
     /// should pass an explicit upper/lower bound rather than `Bound::Unbounded` + manual `Break` so
-    /// tracked lazy write units record tight conflict intervals.
+    /// tracked lazy write units record tight conflict intervals. `each` must not use this transaction (see
+    /// [`KvRead`]).
     fn scan_with<B, E>(
         &self,
         db: SubDbHandle,
@@ -239,6 +252,8 @@ pub trait KvRead {
     /// Zero-copy bounded range scan visiting at most `limit` `(key, value)` entries in `(start, end)`:
     /// - Zero-copy in-place B-tree leaf traversal on direct readers/writers (`0` `Vec<u8>` allocations),
     /// - Single `ScanRangeBounded(..., limit)` message on actor readers/writers (`1` actor hop, `0` overshoot).
+    ///
+    /// `each` must not use this transaction (see [`KvRead`]).
     fn scan_bounded_with<B, E>(
         &self,
         db: SubDbHandle,

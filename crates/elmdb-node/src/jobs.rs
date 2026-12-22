@@ -13,7 +13,6 @@ use napi::bindgen_prelude::*;
 use napi::{Env, Task};
 
 use crate::panics::{Health, Held};
-use crate::to_js;
 
 /// The work a job does on the database
 type Work<T> = Box<dyn FnOnce(&elmdb::Database) -> elmdb::Result<T> + Send>;
@@ -63,15 +62,21 @@ impl<T: Send + 'static, V: ToNapiValue + TypeName> Task for Job<T, V> {
 
     fn reject(&mut self, env: Env, error: napi::Error) -> napi::Result<V> {
         match self.failed.take() {
-            Some(failed) => Err(napi::Error::from(JsError::from(to_js(failed)).into_unknown(env))),
+            Some(failed) => Err(crate::to_js_error_raw(&env, failed)),
             None => Err(error),
         }
     }
 }
 
-/// A job's answer of JSON, made JavaScript's value by serde
+/// A job's answer of JSON, made JavaScript's value via the unified JSON-to-JS converter
+#[allow(dead_code)]
 pub fn value(env: &Env, answer: serde_json::Value) -> napi::Result<Unknown<'static>> {
-    env.to_js_value(&answer)
+    crate::json_value_to_js(env, answer)
+}
+
+/// A job's lossless canonical query answer, converted directly to native JS `Date` / `Uint8Array` / objects
+pub fn canonical_answer(env: &Env, answer: elmdb::protocol::CanonicalQueryAnswer) -> napi::Result<Unknown<'static>> {
+    crate::canonical_answer_to_js(env, &answer)
 }
 
 /// A job that answers nothing

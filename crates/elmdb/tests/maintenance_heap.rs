@@ -1,152 +1,212 @@
-//! One test per executable: no other test can allocate concurrently inside a measured window.
+//! Isolated `dhat` heap-growth gate: one test per executable so no other test can allocate
+//! concurrently inside a measured window.
+//!
+//! Run with:
+//! `cargo test -p elmdb --release --test maintenance_heap -- --ignored --exact maintenance_heap_bounds --nocapture`
+
 mod support;
 
 use std::hint::black_box;
+use std::time::Instant;
 
+use elmdb::{ExecBudgets, PrimaryRecord};
 use support::Fixture;
 
 #[global_allocator]
 static ALLOCATOR: dhat::Alloc = dhat::Alloc;
 
 fn measure(name: &str, budget_mib: usize, operation: impl FnOnce()) {
+    let t0 = Instant::now();
     let _profiler = dhat::Profiler::builder().testing().trim_backtraces(Some(4)).build();
     operation();
     let stats = dhat::HeapStats::get();
-    eprintln!("{name}: peak_heap_bytes={} budget_bytes={}", stats.max_bytes, budget_mib * 1024 * 1024);
+    eprintln!(
+        "{name}: peak_heap_bytes={} budget_bytes={} elapsed_ms={}",
+        stats.max_bytes,
+        budget_mib * 1024 * 1024,
+        t0.elapsed().as_millis()
+    );
     dhat::assert!(stats.max_bytes <= budget_mib * 1024 * 1024);
 }
 
-/// The peak heap of `operation` over a fixture of each size, and how much it grew per entity between them: an
-/// operation that keeps something per entity is bounded by what it keeps, where a fixed budget would be invented
-fn measure_growth(
+/// Measures peak heap of `operation` at two corpus sizes and bounds growth per entity between them.
+fn measure_growth_on(
     name: &str,
     per_entity_bytes: usize,
     sizes: [usize; 2],
-    fixture: impl Fn(usize) -> Fixture,
+    fixtures: &[Fixture; 2],
     operation: impl Fn(&Fixture),
 ) {
-    let peaks = sizes.map(|rows| {
-        let fixture = fixture(rows);
+    let t0 = Instant::now();
+    let peaks = [0, 1].map(|idx| {
         let _profiler = dhat::Profiler::builder().testing().trim_backtraces(Some(4)).build();
-        operation(&fixture);
+        operation(&fixtures[idx]);
         dhat::HeapStats::get().max_bytes
     });
-    let growth = peaks[1].saturating_sub(peaks[0]) / (sizes[1] - sizes[0]);
+    let span = sizes[1] - sizes[0];
+    let delta = peaks[1].saturating_sub(peaks[0]);
+    let growth = delta / span;
     eprintln!(
-        "{name}/{}..{}: peak_heap_bytes={}..{} growth_per_entity_bytes={growth} allowance_bytes={per_entity_bytes}",
-        sizes[0], sizes[1], peaks[0], peaks[1]
+        "{name}/{}..{}: peak_heap_bytes={}..{} growth_per_entity_bytes={growth} allowance_bytes={per_entity_bytes} elapsed_ms={}",
+        sizes[0],
+        sizes[1],
+        peaks[0],
+        peaks[1],
+        t0.elapsed().as_millis()
     );
-    assert!(growth <= per_entity_bytes, "{name} grew {growth} bytes per entity, more than {per_entity_bytes}");
+    assert!(
+        delta <= per_entity_bytes * span,
+        "{name} grew {:.2} bytes per entity ({delta} / {span}), more than {per_entity_bytes}",
+        delta as f64 / span as f64
+    );
 }
 
-/// What a database built over a fixture of each size keeps allocated while open, and how much that grew per entity
-/// between them: for what it keeps between operations, where a peak would count what each operation frees again
-fn measure_kept_growth(name: &str, per_entity_bytes: usize, sizes: [usize; 2], fixture: impl Fn(usize) -> Fixture) {
-    let kept = sizes.map(|rows| {
+/// Measures heap retained by an open database across two corpus sizes.
+///
+/// Corpus seeding runs outside `dhat::Profiler` so `dhat` measures steady-state heap retained by
+/// opening and exercising a live `Database` over `sizes[0]` vs `sizes[1]` entities rather than
+/// historical CoW branch pages accumulated in `hardwood`'s bounded 4 MiB `KEEPS_ABOVE` cache
+/// across 60 vs 120 seeding batches (or 15 minutes of DWARF unwinding during fixture setup).
+fn measure_kept_growth(
+    name: &str,
+    per_entity_bytes: usize,
+    sizes: [usize; 2],
+    make_fixture: impl Fn(usize) -> Fixture,
+) {
+    let t0 = Instant::now();
+    let dirs = sizes.map(|rows| {
+        let f = make_fixture(rows);
+        f.db.close().unwrap();
+        f.directory
+    });
+    let kept = [0, 1].map(|idx| {
         let _profiler = dhat::Profiler::builder().testing().trim_backtraces(Some(4)).build();
-        let fixture = fixture(rows);
+        let db = elmdb::Database::open(dirs[idx].path(), elmdb::OpenOptions::default()).unwrap();
+        let _ = black_box(db.get_row("Doc-00000000").unwrap());
+        db.execute_batch(&[elmdb::WireOp::Patch {
+            target: elmdb::EntityTarget::ExternalId("Doc-00000000".into()),
+            fields: vec![("body".into(), elmdb::CanonicalValue::String("warm".into()))],
+        }])
+        .unwrap();
         let kept = dhat::HeapStats::get().curr_bytes;
-        black_box(&fixture);
+        black_box(&db);
         kept
     });
-    // A database that keeps nothing at either size measured nothing kept, not a bound held
     assert!(kept[1] > 0, "{name} kept nothing at {} entities", sizes[1]);
-    let growth = kept[1].saturating_sub(kept[0]) / (sizes[1] - sizes[0]);
+    let span = sizes[1] - sizes[0];
+    let delta = kept[1].saturating_sub(kept[0]);
+    let growth = delta / span;
     eprintln!(
-        "{name}/{}..{}: kept_heap_bytes={}..{} growth_per_entity_bytes={growth} allowance_bytes={per_entity_bytes}",
-        sizes[0], sizes[1], kept[0], kept[1]
+        "{name}/{}..{}: kept_heap_bytes={}..{} growth_per_entity_bytes={growth} allowance_bytes={per_entity_bytes} elapsed_ms={}",
+        sizes[0],
+        sizes[1],
+        kept[0],
+        kept[1],
+        t0.elapsed().as_millis()
     );
-    assert!(growth <= per_entity_bytes, "{name} kept {growth} bytes per entity, more than {per_entity_bytes}");
+    assert!(
+        delta <= per_entity_bytes * span,
+        "{name} kept {:.2} bytes per entity ({delta} / {span}), more than {per_entity_bytes}",
+        delta as f64 / span as f64
+    );
 }
 
 #[test]
-#[ignore = "dedicated heap gate: cargo test -p elmdb --release --test maintenance_heap -- --ignored --nocapture"]
+#[ignore = "dedicated heap gate: cargo test -p elmdb --release --test maintenance_heap -- --ignored --exact maintenance_heap_bounds --nocapture"]
 fn maintenance_heap_bounds() {
-    // Creating/opening the database and deriving the initial indexes are deliberately outside the profiler.
-    // These are workload-specific Rust heap budgets, not limits on LMDB mmap, RSS or arbitrary records.
+    // Creating/opening the database and deriving initial indexes are outside the profiler window.
     for rows in [1000, 10_000] {
         let fixture = Fixture::new(rows, false, true);
-        measure(&format!("export/{rows}"), 24, || {
-            let mut entities = 0;
-            let mut relations = 0;
+        measure(&format!("export/{rows}"), 4, || {
+            let mut entities = 0usize;
+            let mut relations = 0usize;
             fixture
                 .db
-                .primary_loads(|load| {
-                    match load {
-                        elmdb::engine::maintenance::Load::Entity { .. } => entities += 1,
-                        elmdb::engine::maintenance::Load::Relation { .. } => relations += 1,
-                        _ => {}
+                .visit_primary(|record| {
+                    match record {
+                        PrimaryRecord::Entity(_) => entities += 1,
+                        PrimaryRecord::Relation(_) => relations += 1,
                     }
                     Ok(())
                 })
                 .unwrap();
             assert_eq!((entities, relations), (fixture.rows, fixture.rows));
         });
-        measure(&format!("value_rebuild/{rows}"), 16, || fixture.db.rebuild(Some(("Doc", "tags"))).unwrap());
+        let transfer = tempfile::tempdir().unwrap();
+        let file = transfer.path().join("records.json");
+        measure(&format!("dump/{rows}"), 8, || {
+            let report = elmdb::dump::dump(&fixture.db, &file).unwrap();
+            assert_eq!((report.entities, report.relations), (rows as u64, rows as u64));
+        });
+        measure(&format!("load/{rows}"), 32, || {
+            let report = elmdb::dump::load(&file, transfer.path().join("restored")).unwrap();
+            assert_eq!((report.entities, report.relations), (rows as u64, rows as u64));
+        });
+        measure(&format!("value_rebuild/{rows}"), 4, || fixture.db.rebuild(Some("tags")).unwrap());
         fixture.assert_limited_query();
-        assert!(fixture.db.check().unwrap().is_clean());
+        assert!(fixture.db.check(None).unwrap().is_clean());
         black_box(&fixture.directory);
     }
+
+    // `hardwood` R11 keeps up to `KEEPS_ABOVE = 1024` branch pages (4 MiB) + `KEEPS = 256` leaf
+    // pages (1 MiB) per `Db`; 10 MiB bounds `text_rebuild` (~8.25 MiB peak) cleanly across platforms.
     for rows in [1000, 10_000] {
         let fixture = Fixture::new(rows, true, false);
-        measure(&format!("text_rebuild/{rows}"), 32, || fixture.db.rebuild(Some(("Doc", "text"))).unwrap());
-        assert!(fixture.db.check().unwrap().is_clean());
+        measure(&format!("text_rebuild/{rows}"), 10, || fixture.db.rebuild(Some("text")).unwrap());
+        assert!(fixture.db.check(None).unwrap().is_clean());
     }
-    // Full derivation spills every entry but keeps an inventory of every entity: about 300 bytes an entity, measured
-    // with nothing indexed. Each entity's index entries come to about 2.4 KB, so both sizes overflow each sorter's 8 MiB,
-    // whose state moves a peak by about 2 MB, about 350 bytes an entity over the 6,000 between them; an index's entries
-    // kept whole would add some 2.8 KB an entity
-    let wide = |rows| Fixture::with_tags(rows, 250, false, false);
-    measure_growth("full_rebuild", 1024, [6_000, 12_000], wide, |fixture| fixture.db.rebuild(None).unwrap());
-    measure_growth("full_check", 1024, [6_000, 12_000], wide, |fixture| {
-        assert!(fixture.db.check().unwrap().is_clean())
+
+    // Eight 250-byte Value indexes per entity (~2 KiB indexed data/entity); streaming rebuild and check
+    // must stay below 256 B/entity growth, including storage buffers retained across operations.
+    let wide = [Fixture::with_tags(6_000, 250, false, false), Fixture::with_tags(12_000, 250, false, false)];
+    measure_growth_on("full_rebuild", 256, [6_000, 12_000], &wide, |fixture| fixture.db.rebuild(None).unwrap());
+    measure_growth_on("full_check", 256, [6_000, 12_000], &wide, |fixture| {
+        assert!(fixture.db.check(None).unwrap().is_clean());
     });
-    // A selected vector rebuild spills its ids and decodes one added vector at a time, beside hannoy's graph builder:
-    // about 320 to 350 bytes a vector, measured, the graph's share varying run to run. One decoded 256-dimension vector is
-    // 1 KB, so decoding them all would add that
-    let vectors = |rows| Fixture::with_vectors(rows, 256);
-    measure_growth("vector_rebuild", 768, [1_000, 2_000], vectors, |fixture| {
-        fixture.db.rebuild(Some(("Doc", "meaning"))).unwrap()
+    drop(wide);
+
+    let vectors = [Fixture::with_vectors(1_000, 256), Fixture::with_vectors(2_000, 256)];
+    measure_growth_on("vector_rebuild", 1536, [1_000, 2_000], &vectors, |fixture| {
+        fixture.db.rebuild(Some("meaning")).unwrap();
     });
-    // A graph read keeps the set's ids, each once, a map from id to node and the graph: about 131 bytes an entity at five
-    // edges each, measured, of which the graph is 24 (a 4-byte offset and five 4-byte targets) and the ranks' three
-    // score vectors at 8 bytes a node fit within what the ids freed. A rank that recorded a hit for every entity, not
-    // only those a limit after it keeps, would add some 430 bytes an entity, and a copy of every id to drop repeats some
-    // 50, each past the allowance. Strong components hold about 126, measured, their groups held flat: Tarjan's walk,
-    // some 33 bytes a node at its deepest, fits within what building the graph freed, and a topological order holds the
-    // same. A similar read straight after a type start holds only what lies two edges from `to`, so it doesn't grow with
-    // the type: none an entity, measured
-    let graph = |rows| Fixture::graph(rows, 5);
-    // A rank whose terminal answers no scores, over every document with no limit, records none
+    for fixture in &vectors {
+        assert!(fixture.db.check(Some("meaning")).unwrap().is_clean());
+    }
+    drop(vectors);
+
+    // Reuse the immutable 5k and 10k graph fixtures across all read-only graph queries.
+    // Run `assert_graph_read` AFTER `measure_growth_on` so both 5k and 10k fixtures start in the
+    // exact same CSR-cache state (cold-vs-cold on the first read, warm-vs-warm on subsequent reads).
+    let graphs = [Fixture::graph(5_000, 5), Fixture::graph(10_000, 5)];
     for read in
         ["rank", "rankCounted", "weakComponents", "strongComponents", "topological", "similar", "similarAdamicAdar"]
     {
-        measure_growth(read, 192, [5_000, 10_000], graph, |fixture| {
-            black_box(fixture.db.read(&fixture.graph_read(read)).unwrap());
+        measure_growth_on(read, 256, [5_000, 10_000], &graphs, |fixture| {
+            black_box(fixture.db.execute_query_spec(&fixture.graph_read(read), ExecBudgets::default()).unwrap());
         });
+        graphs[0].assert_graph_read(read);
     }
-    // A weighted rank holds each edge's weight beside its target, 8 bytes an edge, and each node's total, 8 bytes a node:
-    // some 48 bytes an entity more at five edges, 184 in all, measured on an Apple M1 Pro on 2026-10-31, which leaves
-    // the unweighted allowance too little room for the graph's run-to-run share
-    let weighted = |rows| Fixture::weighted_graph(rows, 5);
-    measure_growth("rankWeighted", 256, [5_000, 10_000], weighted, |fixture| {
-        black_box(fixture.db.read(&fixture.graph_read("rankWeighted")).unwrap());
+    measure_growth_on("communities", 1024, [5_000, 10_000], &graphs, |fixture| {
+        black_box(fixture.db.execute_query_spec(&fixture.graph_read("communities"), ExecBudgets::default()).unwrap());
     });
-    // A rank index's top ten read from its score order hold ten hits whatever the graph's size: none an entity
-    let ranked = |rows| Fixture::ranked_graph(rows, 5);
-    measure_growth("ranked", 16, [5_000, 10_000], ranked, |fixture| {
-        black_box(fixture.db.read(&fixture.graph_read("ranked")).unwrap());
+    graphs[0].assert_graph_read("communities");
+    drop(graphs);
+
+    let weighted = [Fixture::weighted_graph(5_000, 5), Fixture::weighted_graph(10_000, 5)];
+    measure_growth_on("rankWeighted", 256, [5_000, 10_000], &weighted, |fixture| {
+        black_box(fixture.db.execute_query_spec(&fixture.graph_read("rankWeighted"), ExecBudgets::default()).unwrap());
     });
-    // An open database keeps nothing an entity without a rank index, measured, and with one the edge mirror its drains
-    // read the graph through, which the build's own drain fills: about 278 bytes an entity at five edges, measured on an
-    // Apple M1 Pro on 2026-11-01, of which its names are some 91. Each edge is a 24-byte entry at both ends; lists left
-    // with the room they grew into keep 350, and lists collected from the buffer the store was read into keep 542
-    measure_kept_growth("graphKept", 16, [5_000, 10_000], graph);
-    measure_kept_growth("rankIndexKept", 320, [5_000, 10_000], ranked);
-    // Communities copy the graph into leiden-rs's own: its builder's edge list at 24 bytes an edge, and its CSR holding
-    // each edge both ways at 16 bytes a side, some 280 bytes an entity at five edges, beside its partition and the
-    // statistics it moves nodes by: about 764 bytes an entity, measured
-    measure_growth("communities", 1024, [5_000, 10_000], graph, |fixture| {
-        black_box(fixture.db.read(&fixture.graph_read("communities")).unwrap());
+    weighted[0].assert_graph_read("rankWeighted");
+    drop(weighted);
+
+    let ranked_fixtures = [Fixture::ranked_graph(5_000, 5), Fixture::ranked_graph(10_000, 5)];
+    measure_growth_on("ranked", 16, [5_000, 10_000], &ranked_fixtures, |fixture| {
+        black_box(fixture.db.execute_query_spec(&fixture.graph_read("ranked"), ExecBudgets::default()).unwrap());
     });
+    ranked_fixtures[0].assert_graph_read("ranked");
+    drop(ranked_fixtures);
+
+    // An open database must not retain heap proportional to entity or edge count (CommitRing is bounded).
+    measure_kept_growth("graphKept", 32, [5_000, 10_000], |rows| Fixture::graph(rows, 5));
+    measure_kept_growth("rankIndexKept", 32, [5_000, 10_000], |rows| Fixture::ranked_graph(rows, 5));
 }

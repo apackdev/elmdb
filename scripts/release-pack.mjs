@@ -47,8 +47,8 @@ export const TARGETS = {
   'x86_64-pc-windows-msvc': { platform: 'win32-x64-msvc', os: 'win32', cpu: 'x64' },
 };
 
-/** The notices each binary goes with: the crates', LMDB's, the Rust standard library's and elmdb's own licenses */
-export const NOTICES = ['LICENSE-MIT', 'LICENSE-APACHE', 'LICENSE-OPENLDAP', 'THIRD-PARTY-NOTICES', 'COPYRIGHT-rust-library.html'];
+/** The notices each binary goes with: the crates', the Rust standard library's and elmdb's own licenses */
+export const NOTICES = ['LICENSE-MIT', 'LICENSE-APACHE', 'THIRD-PARTY-NOTICES', 'COPYRIGHT-rust-library.html'];
 
 /** The scope every platform package is published under, which only elmdb's owner can publish in */
 export const SCOPE = '@elmdb/';

@@ -1,28 +1,25 @@
-// The text index as a chat log grows: a message write's commit and a fuzzy search, at 1,000, 10,000 and 50,000
-// messages, each on a database of its own, against which docs/roadmap/text-index-at-scale.md decides what to
-// build: a write's growth beside the store's own (a message with no text), and a fuzzy search's beside a common word's
-// ranking. Run with `npm run bench -w @elmdb/ears`, in the built engine, synced as the app's is; the readings are in
-// docs/evidence/next-phase-6.md.
+// Text index scaling benchmark as a chat log grows (1,000, 10,000, and 50,000 messages):
+// measures rare, common, and prefix BM25F queries on an immutable corpus of exact size `count`
+// (verifying non-empty hits before timing), followed by text-indexed vs text-free message writes.
+// Run with `npm run bench -w @elmdb/ears`.
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterAll, bench, describe } from 'vitest';
+import { bench, describe } from 'vitest';
+import type { EarsEngine } from '../src/index.ts';
 
-// Specifiers held in variables, so the typecheck (which runs before any build) reads the types from source
 const DIST = '../dist/index.js';
-const DIST_LMDB = '../dist/lmdb/index.js';
+const DIST_DATABASE = '../dist/database/index.js';
 const { createEarsEngine } = await import(/* @vite-ignore */ DIST) as typeof import('../src/index.ts');
-const { openDatabase } = await import(/* @vite-ignore */ DIST_LMDB) as typeof import('../src/lmdb/index.ts');
+const { openDatabase } = await import(/* @vite-ignore */ DIST_DATABASE) as typeof import('../src/database/index.ts');
 
 const SIZES = [1_000, 10_000, 50_000] as const;
 const WORDS_PER_MESSAGE = 30;
 const VOCABULARY = 5_000;
 
-/** A word of the vocabulary: the commonest few are a chat's own (`the`, `and`, …), the rest made up and five or more letters */
 const COMMON = ['the', 'and', 'to', 'a', 'of', 'is', 'it', 'that', 'in', 'you', 'this', 'for', 'with', 'on', 'we', 'can', 'be', 'not', 'but', 'have'];
 const word = (n: number) => COMMON[n] ?? `w${n.toString(36).padStart(4, 'q')}x`;
 
-/** A deterministic generator, so every size draws the same messages up to its count */
 function random(seed: number) {
   let state = seed >>> 0;
   return () => {
@@ -31,10 +28,6 @@ function random(seed: number) {
   };
 }
 
-/**
- * A message of chat-like text: words drawn by a Zipf-like rank, so a few are in nearly every message and most are rare,
- * and two names of its own — an id, a path, a symbol, as a chat about code holds — so the dictionary grows with the log
- */
 let named = 0;
 function messageText(next: () => number): string {
   const words: string[] = [];
@@ -43,58 +36,151 @@ function messageText(next: () => number): string {
   return words.join(' ');
 }
 
-const dirs: string[] = [];
-const databases: Array<{ close(): void }> = [];
-afterAll(() => {
-  for (const database of databases) database.close();
-  for (const dir of dirs) fs.rmSync(dir, { recursive: true, force: true });
-});
-
-/** A database of `count` messages with a text index on their text, loaded in units of a thousand: one unit of them all
- * would outgrow the map, which a transaction can't grow while it is open */
 function chatLog(count: number) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), `ears-text-bench-${count}-`));
-  dirs.push(dir);
-  const database = openDatabase({
-    path: path.join(dir, 'ears-db'),
-    schema: { types: { Message: { required: [], search: { fields: { text: 1 } } } }, relations: {}, roles: [] },
-  });
-  databases.push(database);
-  const engine = createEarsEngine({ database });
-  const next = random(1);
-  for (let done = 0; done < count; done += 1_000) {
-    engine.transact(() => {
-      for (let i = done; i < Math.min(count, done + 1_000); i++) engine.create('Message', { text: messageText(next) });
+  let database: ReturnType<typeof openDatabase> | undefined;
+  try {
+    database = openDatabase({
+      path: path.join(dir, 'ears-db'),
+      buildPolicy: 'eager',
+      schema: {
+        types: {
+          Message: {
+            fields: {
+              text: { type: 'string', optional: true },
+            },
+            indexes: {
+              byText: { kind: 'text', fields: [['text', 100]] },
+            },
+          },
+        },
+        relations: {},
+      },
     });
+    const engine = createEarsEngine({ database });
+    const next = random(1);
+    // Seed a guaranteed deterministic rare term on the middle message so search oracles always hit.
+    const rare = word(3_000);
+    const middle = Math.floor(count / 2);
+    for (let done = 0; done < count; done += 1_000) {
+      engine.batch((b) => {
+        for (let i = done; i < Math.min(count, done + 1_000); i++) {
+          const text = i === middle ? `${messageText(next)} ${rare}` : messageText(next);
+          b.create('Message', { text });
+        }
+      });
+    }
+    database.flush();
+    return { dir, database, engine, next, rare };
+  } catch (err) {
+    try {
+      database?.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+    throw err;
   }
-  return { engine, next };
+}
+
+interface ActiveCorpus {
+  count: number;
+  dir: string;
+  database: { close(): void };
+  engine: EarsEngine;
+  next: () => number;
+}
+
+let active: ActiveCorpus | undefined;
+
+function disposeActive(): void {
+  if (!active) return;
+  const current = active;
+  active = undefined;
+  try {
+    current.database.close();
+  } finally {
+    if (current.dir) fs.rmSync(current.dir, { recursive: true, force: true });
+  }
+}
+
+process.once('exit', disposeActive);
+
+function ensureCorpus(count: number, rare: string, common: string, prefix: string): ActiveCorpus {
+  if (active && active.count === count) return active;
+  disposeActive();
+  const ctx = chatLog(count);
+  active = { count, dir: ctx.dir, database: ctx.database, engine: ctx.engine, next: ctx.next };
+  try {
+    // Verify every read workload returns non-empty results on the exact corpus before timing.
+    if (ctx.engine.query.of('Message').search('byText', rare, { topK: 20 }).ids().length === 0) {
+      throw new Error(`rare search '${rare}' returned no matches at ${count}`);
+    }
+    if (ctx.engine.query.of('Message').search('byText', common, { topK: 20 }).ids().length === 0) {
+      throw new Error(`common search '${common}' returned no matches at ${count}`);
+    }
+    if (ctx.engine.query.of('Message').search('byText', prefix, { prefix: true, topK: 20 }).ids().length === 0) {
+      throw new Error(`prefix search '${prefix}' returned no matches at ${count}`);
+    }
+  } catch (err) {
+    disposeActive();
+    throw err;
+  }
+  return active;
 }
 
 for (const count of SIZES) {
   describe(`text, ${count.toLocaleString('en')} messages`, () => {
-    const { engine, next } = chatLog(count);
-    // The common words are in nearly every message, so each write extends their posting lists. A message with no text
-    // is the store's own share: what a write's time grows by as the database does, the text index aside
-    bench(`a message write at ${count.toLocaleString('en')}`, () => {
-      engine.create('Message', { text: messageText(next) });
-    });
-    bench(`a message with no text at ${count.toLocaleString('en')}`, () => {
-      engine.create('Message', {});
-    });
-    // A fuzzy search walks every term of the dictionary, which grows with the log: a rare word misspelled matches its
-    // neighbours an edit away and ranks few, so its time is the walk's — the gate's reading. A common word, in
-    // thousands of messages, ranks each before keeping twenty: exactly or misspelled, its time is ranking's, which
-    // the gate leaves to block-max scores (text-index-at-scale.md, When)
-    const rare = word(3_000).replace(/x$/, 'y');
-    bench(`a fuzzy search at ${count.toLocaleString('en')}`, () => {
-      engine.query('Message').search(rare).limit(20).ids();
-    });
+    let engine!: EarsEngine;
+    let next!: () => number;
+    const rare = word(3_000);
     const common = word(40);
-    bench(`a common word misspelled at ${count.toLocaleString('en')}`, () => {
-      engine.query('Message').search(common.replace(/x$/, 'y')).limit(20).ids();
-    });
-    bench(`a common word searched exactly at ${count.toLocaleString('en')}`, () => {
-      engine.query('Message').search(common, { fuzzy: false }).limit(20).ids();
-    });
+    const prefix = common.slice(0, 3);
+    const setup = () => {
+      const ctx = ensureCorpus(count, rare, common, prefix);
+      engine = ctx.engine;
+      next = ctx.next;
+    };
+
+    // Run read-only searches before mutating write benches so the corpus stays at exact size `count`.
+    bench(
+      `a rare term search at ${count.toLocaleString('en')}`,
+      () => {
+        engine.query.of('Message').search('byText', rare, { topK: 20 }).ids();
+      },
+      { setup },
+    );
+    bench(
+      `a common word search at ${count.toLocaleString('en')}`,
+      () => {
+        engine.query.of('Message').search('byText', common, { topK: 20 }).ids();
+      },
+      { setup },
+    );
+    bench(
+      `a common word prefix search at ${count.toLocaleString('en')}`,
+      () => {
+        engine.query.of('Message').search('byText', prefix, { prefix: true, topK: 20 }).ids();
+      },
+      { setup },
+    );
+    bench(
+      `a message write at ${count.toLocaleString('en')}`,
+      () => {
+        engine.create('Message', { text: messageText(next) });
+      },
+      { setup },
+    );
+    bench(
+      `a message with no text at ${count.toLocaleString('en')}`,
+      () => {
+        engine.create('Message', {});
+      },
+      {
+        setup,
+        teardown(_task, mode) {
+          if (mode === 'run') disposeActive();
+        },
+      },
+    );
   });
 }

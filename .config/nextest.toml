@@ -4,73 +4,13 @@
 nextest-version = "0.9.148"
 
 [profile.default]
-# Every test but the model harness ends within a minute or two on CI's slowest runner, Intel macOS
+# Every v2 test finishes well within a few minutes even on CI's slowest runner (Intel macOS)
 slow-timeout = { period = "60s", terminate-after = 4 }
-
-# The model harness: about a minute on an Apple-silicon laptop, and four to five on CI's Intel macOS runner
-[[profile.default.overrides]]
-filter = "test(=engine::tests::model::machine::the_engine_holds_what_the_model_holds_after_every_step)"
-slow-timeout = { period = "60s", terminate-after = 15 }
-
-# A watch callback that closes, unwatches or delivers again from inside a delivery deadlocks when it regresses: ended
-# at 20 s, above the 8 s a test of these gives each wait for what must happen (`waits::ARRIVES`)
-[[profile.default.overrides]]
-filter = "test(/^engine::tests::tracked::/)"
-slow-timeout = { period = "10s", terminate-after = 2 }
-
-# An open that asks again and again for a meta page no commit will bring never ends: the test takes under a second
-[[profile.default.overrides]]
-filter = "test(=store::tests::an_open_refuses_a_file_that_lost_its_commit_s_meta_page_to_no_commit)"
-slow-timeout = { period = "10s", terminate-after = 1 }
-
-# An open that never takes a map another process outgrew begins its transaction again without end: the test runs
-# another process four times, and takes a few seconds
-[[profile.default.overrides]]
-filter = "test(=store::tests::an_open_takes_the_map_another_process_grows_the_file_past_while_it_opens)"
-slow-timeout = { period = "30s", terminate-after = 2 }
-
-# Reader saturation children must reach their barrier or fail promptly, never hang a job.
-[[profile.default.overrides]]
-filter = "test(/^store::tests::(a_read_refuses_live_reader|a_read_only_open_recovers|reader_recovery_)/)"
-slow-timeout = { period = "10s", terminate-after = 2 }
-
-# A graph walk that stops expanding or revisits entities never ends: each of these tests takes under a second
-[[profile.default.overrides]]
-filter = "test(/^engine::tests::graph::/)"
-slow-timeout = { period = "10s", terminate-after = 2 }
-
-# The rank index's random histories: 48 histories of up to 30 steps, each step checked against PageRank and by
-# `check()`, which took 4.1 to 4.5 s on an Apple M1 Pro at a load of 13 to 16 (2026-11-16) and passed the 20 s the
-# rank tests below had then at a load of 30. A drain that hangs still ends here at 40 s. Before the rank tests' own,
-# since the first override that names a test sets its deadline
-[[profile.default.overrides]]
-filter = "test(=engine::tests::rank_index::any_history_keeps_the_index_within_its_bound_of_rank)"
-slow-timeout = { period = "20s", terminate-after = 2 }
-
-# A rank index's drain that never reaches its bound never ends, and a test waiting for the index's build waits with it:
-# each of these tests takes about 2 s on an Apple-silicon laptop (2026-11-01), so a hang ends at 40 s rather than at
-# the run's whole deadline, which a mutation run's timeout sets at about three times the clean suite. It was 20 s,
-# which the slowest of them passed on a slow day: `a_drain_reading_nodes_one_at_a_time_makes_the_pushes_the_commits_would`
-# takes 5.5 to 6.8 s on CI's Intel Mac and met 20 s there on 2026-11-18, in a run whose whole suite took 892 s
-# against 487 s the run before, on the same code
-[[profile.default.overrides]]
-filter = "test(/^engine::tests::rank_index::/)"
-slow-timeout = { period = "20s", terminate-after = 2 }
-
-# Idle-reader child barriers and expiry must fail promptly if the cache worker stops releasing snapshots.
-[[profile.default.overrides]]
-filter = "test(/^store::(retention_tests|idle_reads)::/)"
-slow-timeout = { period = "10s", terminate-after = 2 }
-
-# Each of these holds several copies of a value of the 64 MiB a field holds at once, its text, its msgpack, its frame
-# and what a read makes of it (`engine::values`' tests and `engine::tests::compression`'s), so they run one at a time
-# rather than beside each other
-[test-groups]
-field-sized-values = { max-threads = 1 }
-
-[[profile.default.overrides]]
-filter = "test(/most_a_field_holds/) | test(=engine::values::tests::streaming_decompression_enforces_byte_limit_without_unbounded_growth)"
-test-group = "field-sized-values"
 
 [profile.ci]
 fail-fast = false
+
+[profile.model-mutants]
+# Shuttle 2M-schedule re-test passes can legitimately run for several minutes; let cargo-mutants'
+# `--timeout-multiplier 3` bound mutants relative to baseline instead of nextest's 240s hard kill.
+slow-timeout = { period = "120s", terminate-after = 15 }

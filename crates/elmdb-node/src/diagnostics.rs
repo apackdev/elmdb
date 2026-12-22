@@ -6,7 +6,7 @@
 //! kept since the last call. JavaScript asks rather than being called, since spans close on the threads elmdb runs on,
 //! which are not JavaScript's. Both need Node, so `examples/diagnostics.mjs` runs them rather than a Rust test.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use elmdb::diagnostics::Collector;
 use napi_derive::napi;
@@ -15,19 +15,21 @@ use napi_derive::napi;
 const KEPT: usize = 10_000;
 
 static COLLECTOR: OnceLock<Arc<Collector>> = OnceLock::new();
+static COLLECTOR_INIT: Mutex<()> = Mutex::new(());
 
 /// Starts keeping elmdb's spans for `takeDiagnostics`, for the rest of the process. Refused when the process already
 /// has a collector of another kind
 #[napi(js_name = "collectDiagnostics")]
 pub fn collect_diagnostics() -> napi::Result<(), crate::Code> {
     crate::panics::guarded("collectDiagnostics", || {
+        let _init_guard = COLLECTOR_INIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if COLLECTOR.get().is_some() {
             return Ok(());
         }
         let collector = Arc::new(Collector::new(KEPT));
         tracing::subscriber::set_global_default(Arc::clone(&collector)).map_err(|e| {
             let reason = format!("This process already collects diagnostics: {e}");
-            napi::Error::new(crate::Code("GenericFailure"), reason)
+            napi::Error::new(crate::Code(elmdb_wire::ErrorCode::Internal.as_str()), reason)
         })?;
         let _ = COLLECTOR.set(collector);
         Ok(())

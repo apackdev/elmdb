@@ -1,0 +1,625 @@
+//! Cross-process change awareness and cancellable wake pump (`api-decisions.md` §15).
+//!
+//! Powers `admin.changedElsewhere()` and `admin.onFoundElsewhere(listener)` (even when zero live
+//! watches are registered):
+//! - Ignores commits made by this handle itself (including advancing `last_observed` directly on
+//!   uncontested local commits so long-lived handles never evict local commit IDs into false positives).
+//! - Ignores purely maintenance commits (`Ranges::maintains() == true`) and hardwood's internal
+//!   epoch-begin bookkeeping commits (`\0epochs`-only with empty catalog ranges).
+//! - Uses a concurrency-safe `prev == last_observed` CAS and `in_flight_local` deferral so concurrent
+//!   `poll()` / wake-thread scans and aborted local writes never rewind `last_observed`, duplicate
+//!   notifications, or swallow concurrent external commits.
+//! - Stops cleanly and immediately on `close()` / `Drop` without leaking threads or hanging on
+//!   `hardwood`'s currently non-cancellable `Db::wait_for_commit` (`docs/v3/seam.md` §4.1 Ask 2).
+
+use std::collections::{HashSet, VecDeque};
+use std::ops::Bound;
+use std::path::PathBuf;
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use elmdb_storage::locks::sync::{Arc, Condvar, Mutex};
+use hardwood::{Ranges, Seq};
+
+use crate::error::HardwoodError;
+use crate::store::HardwoodStore;
+
+/// Maximum local commits remembered for out-of-order self-write filtering (pruned whenever
+/// `last_observed` advances, and avoided completely when uncontested local writes advance
+/// `last_observed` directly).
+const MAX_TRACKED_LOCAL_COMMITS: usize = 4096;
+
+/// Bounded timeout passed to hardwood's native `Db::wait_for_commit(after, within)` so external
+/// commits wake immediately while `close()` joins promptly without blocking indefinitely.
+const DEFAULT_WAKE_WAIT_TIMEOUT: Duration = Duration::from_millis(25);
+
+/// Hardwood's internal kernel epoch-tracking tree name (`crates/kernel/src/tree.rs`, `EPOCHS`).
+const HARDWOOD_EPOCHS_TREE: &[u8] = b"\0epochs";
+
+type StartupSignal = Arc<(Mutex<Option<Result<(), HardwoodError>>>, Condvar)>;
+
+/// Listener invoked on an external data change or a gap in retained history.
+pub type ExternalChangeListener = std::sync::Arc<dyn Fn(Seq) + Send + Sync + 'static>;
+
+/// Result of polling for external commits since the handle's last observed sequence.
+#[derive(Debug)]
+pub struct ExternalPollOutcome {
+    /// True for a non-local data commit or when lost history leaves that possibility open.
+    pub found_elsewhere: bool,
+    /// Newest committed sequence observed across the database.
+    pub head_seq: Seq,
+    /// Journal change ranges between the previous observed sequence and `head_seq`, or `None` if
+    /// the previous sequence fell behind `hardwood`'s retained journal.
+    pub changes: Option<Vec<(Seq, Ranges)>>,
+}
+
+/// Returns `true` if a catalog range touches only a single `0x00`-prefixed hardwood kernel tree
+/// (e.g. `Done::Create { tree: b"\0epochs" }` on the first epoch transition).
+fn is_kernel_catalog_range((lo, hi): &(Bound<Vec<u8>>, Bound<Vec<u8>>)) -> bool {
+    matches!(
+        (lo, hi),
+        (Bound::Included(a), Bound::Included(b)) if a == b && a.first() == Some(&0)
+    )
+}
+
+/// Returns `true` for commits that carry no user data changes (maintenance-only commits or
+/// hardwood's internal epoch-begin `Done::Create(\0epochs)` / `Done::Ended` bookkeeping commits).
+fn is_ignored_commit_ranges(ranges: &Ranges) -> bool {
+    if ranges.maintains() {
+        return true;
+    }
+    let only_kernel_catalog = ranges.of_catalog().iter().all(is_kernel_catalog_range);
+    let only_epochs_trees = ranges.of_trees().all(|(tree, _)| tree == HARDWOOD_EPOCHS_TREE);
+    only_kernel_catalog && only_epochs_trees
+}
+
+enum AdvanceOutcome {
+    /// State was concurrently advanced by another poller; caller should retry or skip.
+    StalePrev,
+    /// An in-flight local write overlaps `(prev, head_seq]`; defer until it settles.
+    DeferredInFlight,
+    /// Advanced `last_observed` cleanly.
+    Advanced { found_elsewhere: bool, listeners: Vec<ExternalChangeListener> },
+}
+
+struct WakeState {
+    last_observed: Seq,
+    /// Sequence of an in-flight local write on this handle (set inside the write closure under the
+    /// writer lock right before commit, cleared BEFORE releasing the writer lock on abort, and
+    /// moved into `local_set` on commit) so neither false positives nor swallowed external commits
+    /// can happen.
+    in_flight_local: Option<Seq>,
+    local_set: HashSet<Seq>,
+    local_order: VecDeque<Seq>,
+    pending_changed_elsewhere: Option<Seq>,
+    next_listener_id: u64,
+    listeners: Vec<(u64, ExternalChangeListener)>,
+    closing: bool,
+    worker_dead: bool,
+}
+
+impl WakeState {
+    fn new(initial_head: Seq) -> Self {
+        Self {
+            last_observed: initial_head,
+            in_flight_local: None,
+            local_set: HashSet::new(),
+            local_order: VecDeque::new(),
+            pending_changed_elsewhere: None,
+            next_listener_id: 1,
+            listeners: Vec::new(),
+            closing: false,
+            worker_dead: false,
+        }
+    }
+
+    fn record_local(&mut self, seq: Seq) {
+        if self.local_set.insert(seq) {
+            self.local_order.push_back(seq);
+            while self.local_order.len() > MAX_TRACKED_LOCAL_COMMITS {
+                if let Some(evicted) = self.local_order.pop_front() {
+                    self.local_set.remove(&evicted);
+                }
+            }
+        }
+    }
+
+    fn prune_local_through(&mut self, cutoff: Seq) {
+        while let Some(&front) = self.local_order.front() {
+            if front <= cutoff {
+                self.local_order.pop_front();
+                self.local_set.remove(&front);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn classify_and_advance(
+        &mut self,
+        expected_prev: Seq,
+        head_seq: Seq,
+        changes: Option<&[(Seq, Ranges)]>,
+    ) -> AdvanceOutcome {
+        // CAS guard against concurrent `poll()` vs wake-thread scans: never rewind `last_observed`
+        // or re-classify commits already processed by another poller.
+        if self.last_observed != expected_prev {
+            return AdvanceOutcome::StalePrev;
+        }
+        if head_seq == self.last_observed {
+            return AdvanceOutcome::Advanced { found_elsewhere: false, listeners: Vec::new() };
+        }
+        // Defer advancing past ANY range overlapping an in-flight local write so we never falsely
+        // report our own commit AND never advance past an aborted-slot external commit.
+        if let Some(in_flight) = self.in_flight_local
+            && in_flight > self.last_observed
+            && in_flight <= head_seq
+        {
+            return AdvanceOutcome::DeferredInFlight;
+        }
+        let external = match changes {
+            Some(list) if head_seq > self.last_observed => list.iter().any(|(seq, ranges)| {
+                *seq > self.last_observed && !is_ignored_commit_ranges(ranges) && !self.local_set.contains(seq)
+            }),
+            // A known local tip says nothing about the gap before it. Uncontested
+            // local commits already advanced last_observed in LocalCommitGuard.
+            _ => true,
+        };
+        self.last_observed = head_seq;
+        self.prune_local_through(head_seq);
+        if external {
+            self.pending_changed_elsewhere = Some(head_seq);
+            let cbs = self.listeners.iter().map(|(_, cb)| std::sync::Arc::clone(cb)).collect();
+            AdvanceOutcome::Advanced { found_elsewhere: true, listeners: cbs }
+        } else {
+            AdvanceOutcome::Advanced { found_elsewhere: false, listeners: Vec::new() }
+        }
+    }
+}
+
+pub(crate) struct WakeShared {
+    state: Mutex<WakeState>,
+    cv: Condvar,
+}
+
+impl WakeShared {
+    /// Refresh outside the tracker lock. A failed refresh leaves the event available,
+    /// and a later observation cannot be acknowledged by an older refresh.
+    pub(crate) fn acknowledge_with<E>(&self, refresh: impl FnOnce() -> Result<(), E>) -> Result<bool, E> {
+        let observed = self.state.lock().unwrap_or_else(|e| e.into_inner()).pending_changed_elsewhere;
+        let Some(observed) = observed else { return Ok(false) };
+        refresh()?;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(current) = state.pending_changed_elsewhere else {
+            // Another poll completed the refresh first.
+            return Ok(false);
+        };
+        if current == observed {
+            state.pending_changed_elsewhere = None;
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn unsubscribe(&self, id: u64) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let before = state.listeners.len();
+        state.listeners.retain(|(existing, _)| *existing != id);
+        state.listeners.len() != before
+    }
+}
+
+/// RAII guard bracketing a local write so the wake pump never misclassifies an in-flight local
+/// commit AND never swallows an external commit on abort.
+pub(crate) struct LocalCommitGuard {
+    shared: Arc<WakeShared>,
+    committed: bool,
+}
+
+impl LocalCommitGuard {
+    pub(crate) fn new(shared: Arc<WakeShared>) -> Self {
+        Self { shared, committed: false }
+    }
+
+    pub(crate) fn mark_in_flight(&self, seq: Seq) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.in_flight_local = Some(seq);
+    }
+
+    /// Clears `in_flight_local` immediately while `Lock::Writer` is still held on an aborted write.
+    pub(crate) fn clear_in_flight(&self) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.in_flight_local = None;
+        self.shared.cv.notify_one();
+    }
+
+    /// Settles a committed local write: clears `in_flight_local`, advances `last_observed`
+    /// directly when uncontested (`last_observed == reads_from`) to prevent `local_set` eviction on
+    /// long-lived handles, and otherwise records `seq` in `local_set`.
+    ///
+    /// When an upgraded lazy `Unit` rolls back its savepoint (or writes 0 mutations),
+    /// `Unit::commit()` publishes no commit and returns `seq == reads_from`; in that case we must
+    /// clear `in_flight_local` without marking `reads_from` as local (since `reads_from` may have
+    /// been authored by an external writer).
+    pub(crate) fn commit(mut self, reads_from: Seq, seq: Seq) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.in_flight_local = None;
+        if seq > reads_from {
+            if state.last_observed == reads_from {
+                state.last_observed = seq;
+                state.prune_local_through(seq);
+            } else {
+                state.record_local(seq);
+            }
+        }
+        self.committed = true;
+        self.shared.cv.notify_one();
+    }
+}
+
+impl Drop for LocalCommitGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.in_flight_local = None;
+            self.shared.cv.notify_one();
+        }
+    }
+}
+
+/// Per-store cross-process change tracker with an optional lazily-spawned cancellable wake thread.
+pub(crate) struct ExternalChangePump {
+    shared: Arc<WakeShared>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ExternalChangePump {
+    pub(crate) fn new(initial_head: Seq) -> Self {
+        Self {
+            shared: Arc::new(WakeShared { state: Mutex::new(WakeState::new(initial_head)), cv: Condvar::new() }),
+            thread: None,
+        }
+    }
+
+    /// Clones the shared wake state handle so callers can guard commits or poll without holding a
+    /// `RefCell` borrow across `Db::write` or listener callbacks.
+    pub(crate) fn shared_handle(&self) -> Arc<WakeShared> {
+        Arc::clone(&self.shared)
+    }
+
+    /// Subscribes an `onFoundElsewhere` listener, lazily spawning the cancellable wake thread (and
+    /// verifying its `open_existing` startup handshake before registering the listener).
+    pub(crate) fn subscribe(
+        &mut self,
+        dir: PathBuf,
+        test_no_sync: bool,
+        listener: ExternalChangeListener,
+    ) -> Result<u64, HardwoodError> {
+        {
+            let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.closing {
+                return Err(HardwoodError::Closed);
+            }
+            if state.worker_dead {
+                // Clear dead handle so we can attempt a clean respawn below.
+                drop(state);
+                if let Some(old) = self.thread.take() {
+                    let _ = old.join();
+                }
+                let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.worker_dead = false;
+            }
+        }
+
+        if self.thread.is_none() {
+            let worker_shared = Arc::clone(&self.shared);
+            let startup: StartupSignal = Arc::new((Mutex::new(None), Condvar::new()));
+            let startup_worker = Arc::clone(&startup);
+            let handle = std::thread::Builder::new().name("elmdb-hw-wake".to_owned()).spawn(move || {
+                run_wake_loop(dir, test_no_sync, worker_shared, DEFAULT_WAKE_WAIT_TIMEOUT, startup_worker)
+            })?;
+
+            let (lock, cv) = &*startup;
+            let mut res_slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while res_slot.is_none() {
+                res_slot = cv.wait(res_slot).unwrap_or_else(|e| e.into_inner());
+            }
+            match res_slot.take().expect("signaled") {
+                Ok(()) => {
+                    self.thread = Some(handle);
+                }
+                Err(err) => {
+                    let _ = handle.join();
+                    return Err(err);
+                }
+            }
+        }
+
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closing {
+            return Err(HardwoodError::Closed);
+        }
+        let id = state.next_listener_id;
+        state.next_listener_id += 1;
+        state.listeners.push((id, listener));
+        self.shared.cv.notify_one();
+        Ok(id)
+    }
+
+    /// Removes a previously registered `onFoundElsewhere` listener.
+    pub(crate) fn unsubscribe(&self, id: u64) -> bool {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let before = state.listeners.len();
+        state.listeners.retain(|(existing, _)| *existing != id);
+        state.listeners.len() != before
+    }
+
+    /// Stops the background wake thread cleanly and joins it before the primary store closes.
+    pub(crate) fn shutdown(&mut self) {
+        {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.closing = true;
+            state.listeners.clear();
+            self.shared.cv.notify_all();
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for ExternalChangePump {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// The actor returns the listener snapshot to the polling thread. User code
+/// may itself need that actor for a read.
+pub(crate) struct PendingPoll(pub(crate) ExternalPollOutcome, pub(crate) Vec<ExternalChangeListener>);
+
+impl PendingPoll {
+    pub(crate) fn deliver(self) -> ExternalPollOutcome {
+        invoke_listeners(&self.1, self.0.head_seq);
+        self.0
+    }
+}
+
+pub(crate) fn poll_shared(shared: &Arc<WakeShared>, store: &HardwoodStore) -> Result<PendingPoll, HardwoodError> {
+    const MAX_CAS_RETRIES: usize = 4;
+    for _ in 0..MAX_CAS_RETRIES {
+        let prev = {
+            let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.last_observed
+        };
+        let head_seq = store.committed()?;
+        if head_seq == prev {
+            return Ok(PendingPoll(
+                ExternalPollOutcome { found_elsewhere: false, head_seq, changes: Some(Vec::new()) },
+                Vec::new(),
+            ));
+        }
+        let changes = store.changes(prev)?;
+        if changes.is_none() {
+            store.record_trimmed_through(prev);
+        }
+        let effective_head = match &changes {
+            Some(list) => list.last().map_or(head_seq, |(last_seq, _)| head_seq.max(*last_seq)),
+            None => store.committed()?.max(head_seq),
+        };
+        let outcome = {
+            let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.classify_and_advance(prev, effective_head, changes.as_deref())
+        };
+        match outcome {
+            AdvanceOutcome::StalePrev => continue,
+            AdvanceOutcome::DeferredInFlight => {
+                return Ok(PendingPoll(
+                    ExternalPollOutcome { found_elsewhere: false, head_seq: effective_head, changes },
+                    Vec::new(),
+                ));
+            }
+            AdvanceOutcome::Advanced { found_elsewhere, listeners } => {
+                return Ok(PendingPoll(
+                    ExternalPollOutcome { found_elsewhere, head_seq: effective_head, changes },
+                    listeners,
+                ));
+            }
+        }
+    }
+    let head_seq = store.committed()?;
+    Ok(PendingPoll(ExternalPollOutcome { found_elsewhere: false, head_seq, changes: None }, Vec::new()))
+}
+
+fn invoke_listeners(listeners: &[ExternalChangeListener], head_seq: Seq) {
+    for listener in listeners {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            listener(head_seq);
+        }));
+    }
+}
+
+struct WorkerDeathGuard(Arc<WakeShared>);
+
+impl Drop for WorkerDeathGuard {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.worker_dead = true;
+    }
+}
+
+struct StartupGuard {
+    signal: StartupSignal,
+    sent: bool,
+}
+
+impl StartupGuard {
+    fn new(signal: StartupSignal) -> Self {
+        Self { signal, sent: false }
+    }
+
+    fn finish(mut self, result: Result<(), HardwoodError>) {
+        let (lock, cv) = &*self.signal;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+        cv.notify_one();
+        self.sent = true;
+    }
+}
+
+impl Drop for StartupGuard {
+    fn drop(&mut self) {
+        if !self.sent {
+            let (lock, cv) = &*self.signal;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(Err(HardwoodError::Io(std::io::Error::other("wake worker thread panicked during startup"))));
+            cv.notify_one();
+        }
+    }
+}
+
+fn run_wake_loop(
+    dir: PathBuf,
+    test_no_sync: bool,
+    shared: Arc<WakeShared>,
+    poll_interval: Duration,
+    startup: StartupSignal,
+) {
+    let startup_guard = StartupGuard::new(startup);
+    let worker_store = match HardwoodStore::open_existing_with_test_no_sync(&dir, test_no_sync) {
+        Ok(store) => {
+            startup_guard.finish(Ok(()));
+            store
+        }
+        Err(err) => {
+            startup_guard.finish(Err(err));
+            return;
+        }
+    };
+    let _death_guard = WorkerDeathGuard(Arc::clone(&shared));
+
+    loop {
+        let (should_stop, has_listeners, prev) = {
+            let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.closing {
+                return;
+            }
+            if state.listeners.is_empty() {
+                state = shared.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                if state.closing {
+                    return;
+                }
+            }
+            (state.closing, !state.listeners.is_empty(), state.last_observed)
+        };
+        if should_stop {
+            return;
+        }
+        if !has_listeners {
+            continue;
+        }
+        // Native bounded `Db::wait_for_commit`: wakes immediately when another process commits
+        // while still returning within `poll_interval` so `close()` joins promptly.
+        let backoff = |shared: &WakeShared| -> bool {
+            let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.closing {
+                return true;
+            }
+            let _ = shared.cv.wait_timeout(state, poll_interval);
+            false
+        };
+        let head_seq = match worker_store.wait_for_commit(prev, poll_interval) {
+            Ok(Some(seq)) => seq,
+            Ok(None) => continue,
+            Err(_) => {
+                if backoff(&shared) {
+                    return;
+                }
+                continue;
+            }
+        };
+        if head_seq == prev {
+            continue;
+        }
+        let changes = match worker_store.changes(prev) {
+            Ok(c) => c,
+            Err(_) => {
+                if backoff(&shared) {
+                    return;
+                }
+                continue;
+            }
+        };
+        let effective_head = match &changes {
+            Some(list) => list.last().map_or(head_seq, |(last_seq, _)| head_seq.max(*last_seq)),
+            None => worker_store.committed().unwrap_or(head_seq).max(head_seq),
+        };
+        let listeners = {
+            let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.closing {
+                return;
+            }
+            match state.classify_and_advance(prev, effective_head, changes.as_deref()) {
+                AdvanceOutcome::Advanced { listeners, .. } => listeners,
+                AdvanceOutcome::StalePrev => continue,
+                AdvanceOutcome::DeferredInFlight => {
+                    let _ = shared.cv.wait_timeout(state, poll_interval);
+                    continue;
+                }
+            }
+        };
+        invoke_listeners(&listeners, effective_head);
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod local_commit_guard_tests {
+    use super::*;
+
+    #[test]
+    fn trimmed_interval_ending_in_local_commit_is_reported_once() {
+        let start = Seq::new(1, 1);
+        let local = Seq::new(1, 3);
+        let pump = ExternalChangePump::new(start);
+        let shared = pump.shared_handle();
+        LocalCommitGuard::new(Arc::clone(&shared)).commit(Seq::new(1, 2), local);
+        let mut state = shared.state.lock().unwrap();
+        assert!(state.local_set.contains(&local));
+        assert!(matches!(
+            state.classify_and_advance(start, local, None),
+            AdvanceOutcome::Advanced { found_elsewhere: true, .. }
+        ));
+        assert!(matches!(
+            state.classify_and_advance(local, local, None),
+            AdvanceOutcome::Advanced { found_elsewhere: false, .. }
+        ));
+    }
+
+    #[test]
+    fn local_commit_guard_clears_in_flight_on_clear_drop_and_commit() {
+        let pump = ExternalChangePump::new(Seq::new(1, 1));
+        let shared = pump.shared_handle();
+
+        // 1. `clear_in_flight()` clears `in_flight_local` BEFORE the guard drops.
+        let g1 = LocalCommitGuard::new(Arc::clone(&shared));
+        g1.mark_in_flight(Seq::new(1, 2));
+        assert_eq!(shared.state.lock().unwrap().in_flight_local, Some(Seq::new(1, 2)));
+        g1.clear_in_flight();
+        assert_eq!(shared.state.lock().unwrap().in_flight_local, None);
+        drop(g1);
+
+        // 2. Dropping an uncommitted guard without calling `clear_in_flight()` clears `in_flight_local`.
+        {
+            let g2 = LocalCommitGuard::new(Arc::clone(&shared));
+            g2.mark_in_flight(Seq::new(1, 3));
+            assert_eq!(shared.state.lock().unwrap().in_flight_local, Some(Seq::new(1, 3)));
+        }
+        assert_eq!(shared.state.lock().unwrap().in_flight_local, None);
+
+        // 3. `commit()` clears `in_flight_local` and advances `last_observed`.
+        let g3 = LocalCommitGuard::new(Arc::clone(&shared));
+        g3.mark_in_flight(Seq::new(1, 4));
+        g3.commit(Seq::new(1, 1), Seq::new(1, 4));
+        let st = shared.state.lock().unwrap();
+        assert_eq!(st.in_flight_local, None);
+        assert_eq!(st.last_observed, Seq::new(1, 4));
+    }
+}

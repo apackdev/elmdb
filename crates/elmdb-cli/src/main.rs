@@ -1,5 +1,7 @@
-//! The `elmdb` command: inspect, check, rebuild, back up, dump and load databases. Each opens the database itself, so the app
-//! that holds one open must close it first, except for `inspect`, `check`, `backup` and `dump`, which open it read-only.
+#![forbid(unsafe_code)]
+
+//! The `elmdb` command: inspect, check, rebuild, back up, dump, load, and purge archived types.
+//! Each opens the database itself; `inspect`, `check`, `backup` and `dump` open it read-only.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -8,7 +10,7 @@ use clap::{Parser, Subcommand};
 use elmdb::{Database, OpenOptions};
 
 #[derive(Parser)]
-#[command(name = "elmdb", version, about = "Inspect, check, rebuild, back up, dump and load elmdb databases")]
+#[command(name = "elmdb", version, about = "Inspect, check, rebuild, back up, dump, load and purge elmdb databases")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -16,111 +18,167 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// What a database holds: entities per type and field, relations per kind, entries per index and the bytes of
-    /// each value index, its sizes
+    /// Prints database stats: schema epoch, commit sequence, entity counts per type, index count, sizes
     Inspect { dir: PathBuf },
-    /// Compares derived data with primary data and every row with the schema's rules; exits 1 when it finds anything
-    Check { dir: PathBuf },
-    /// Deletes every index's derived data and writes what primary data derives, in one durable unit: what a database
-    /// an older elmdb built needs once its format changed derived data in place. Opens the database to write
-    Rebuild { dir: PathBuf },
-    /// A compacted copy of a database into a new directory, an empty one, or an earlier backup, which it replaces
+    /// Compares every derived index projection against primary state; exits 1 if any mismatch is found
+    Check {
+        dir: PathBuf,
+        /// Optional single index name to check
+        #[arg(long)]
+        index: Option<String>,
+    },
+    /// Rebuilds every derived index (or one named index) cleanly from primary state
+    Rebuild {
+        dir: PathBuf,
+        /// Optional single index name to rebuild
+        #[arg(long)]
+        index: Option<String>,
+    },
+    /// Creates a live compacted copy into a new, empty, or previously backed-up directory
     Backup { dir: PathBuf, target: PathBuf },
-    /// A database's schema and primary data into a new file, which `load` makes a database of again
+    /// Exports schema and primary data (entities, relations, embeddings) to a new JSON file
     Dump { dir: PathBuf, target: PathBuf },
-    /// A dump into a new database, held to the dump's schema, its derived data built
+    /// Loads a dump file into a new database and rebuilds all derived indexes
     Load { dump: PathBuf, target: PathBuf },
-    /// Says the restore an open reported was read, so that no open reports it after. Opens the database to write
-    AcknowledgeRestore { dir: PathBuf },
+    /// Permanently destroys all entities of an archived type (requires --yes)
+    Purge {
+        dir: PathBuf,
+        type_name: String,
+        /// Confirm permanent destruction of archived entities
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Ok,
+    CheckFailed,
+    UsageError,
 }
 
 fn read_only(dir: &PathBuf) -> elmdb::Result<Database> {
     told(Database::open(dir, OpenOptions { read_only: true, ..Default::default() })?)
 }
 
-/// An existing database, opened to write. A writable open makes a database where there is none, which a command given a
-/// mistyped directory must not do, so a read-only open goes first: it refuses a directory that holds none
-/// (`NO_DATABASE`), and closes before the writable one opens
 fn existing(dir: &PathBuf) -> elmdb::Result<Database> {
-    Database::open(dir, OpenOptions { read_only: true, ..Default::default() })?.close()?;
-    told(Database::open(dir, OpenOptions::default())?)
+    told(Database::open_existing(dir, OpenOptions::default())?)
 }
 
-/// The database, its open having said on the error stream what its caller is to hear: a restore no caller has said it
-/// read, which every open reports until one does, and a record that named another file
+fn rollback_notice(report: &elmdb::OpenReport) -> Option<String> {
+    report.restored.as_ref().map(|restored| match restored.sequence {
+        Some(seq) => format!("Notice: database automatically rolled back unsynced commits to sequence {seq}."),
+        None => "Notice: database automatically rolled back unsynced commits to empty state.".to_owned(),
+    })
+}
+
 fn told(db: Database) -> elmdb::Result<Database> {
-    let report = db.open_report();
-    if let Some(restored) = report.restored {
-        let at =
-            restored.sequence.map_or_else(|| "at a sequence not yet read".to_owned(), |n| format!("at sequence {n}"));
-        eprintln!(
-            "Restored: a power loss or a failed sync took the database back to its last synced commit, which it opened \
-             {at}; the commits after it are gone. `elmdb acknowledge-restore DIR` says this was read"
-        );
-    }
-    if report.not_borne_out {
-        eprintln!("The record beside the data file named another file than this one, which was opened as it is");
+    if let Some(msg) = rollback_notice(db.open_report()) {
+        eprintln!("{msg}");
     }
     Ok(db)
 }
 
-fn run(command: Command) -> elmdb::Result<bool> {
+fn run(command: Command) -> elmdb::Result<Outcome> {
     match command {
         Command::Inspect { dir } => {
-            let stats = read_only(&dir)?.stats()?;
-            println!("{}", serde_json::to_string_pretty(&stats).expect("stats serialize"));
-            Ok(true)
-        }
-        Command::Check { dir } => {
-            let report = read_only(&dir)?.check()?;
-            println!("{}", serde_json::to_string_pretty(&report).expect("a report serializes"));
-            Ok(report.is_clean())
-        }
-        Command::Rebuild { dir } => {
-            let db = existing(&dir)?;
-            db.rebuild(None)?;
+            let db = read_only(&dir)?;
+            let stats = db.stats()?;
             db.close()?;
-            println!("Rebuilt every index of {}", dir.display());
-            Ok(true)
+            println!("{}", serde_json::to_string_pretty(&stats).expect("stats serialize"));
+            Ok(Outcome::Ok)
+        }
+        Command::Check { dir, index } => {
+            let db = read_only(&dir)?;
+            let report = db.check(index.as_deref())?;
+            db.close()?;
+            println!("{}", serde_json::to_string_pretty(&report).expect("report serializes"));
+            Ok(if report.is_clean() { Outcome::Ok } else { Outcome::CheckFailed })
+        }
+        Command::Rebuild { dir, index } => {
+            let db = existing(&dir)?;
+            db.rebuild(index.as_deref())?;
+            db.close()?;
+            println!("Rebuilt indexes of {}", dir.display());
+            Ok(Outcome::Ok)
         }
         Command::Backup { dir, target } => {
-            // Into a new directory, an empty one or an earlier backup, never over what a target named in the wrong place
-            // holds: the engine looks at it under the lock that keeps any open there from beginning meanwhile
-            read_only(&dir)?.backup_into(&target, elmdb::BackupInto::Backups)?;
+            let db = read_only(&dir)?;
+            db.backup_into(&target, elmdb::BackupInto::Backups)?;
+            db.close()?;
             println!("{} copied to {}", dir.display(), target.display());
-            Ok(true)
+            Ok(Outcome::Ok)
         }
         Command::Dump { dir, target } => {
-            let report = elmdb::dump::dump(&read_only(&dir)?, &target)?;
-            println!("{}", serde_json::to_string_pretty(&report).expect("a report serializes"));
-            Ok(true)
+            let db = read_only(&dir)?;
+            let report = elmdb::dump::dump(&db, &target)?;
+            db.close()?;
+            println!("{}", serde_json::to_string_pretty(&report).expect("report serializes"));
+            Ok(Outcome::Ok)
         }
         Command::Load { dump, target } => {
             let report = elmdb::dump::load(&dump, &target)?;
-            println!("{}", serde_json::to_string_pretty(&report).expect("a report serializes"));
-            Ok(true)
+            println!("{}", serde_json::to_string_pretty(&report).expect("report serializes"));
+            Ok(Outcome::Ok)
         }
-        Command::AcknowledgeRestore { dir } => {
+        Command::Purge { dir, type_name, yes } => {
+            if !yes {
+                eprintln!(
+                    "Refusing to permanently destroy archived '{type_name}' entities without --yes confirmation."
+                );
+                return Ok(Outcome::UsageError);
+            }
             let db = existing(&dir)?;
-            let had = db.open_report().restored.is_some();
-            db.acknowledge_restore()?;
+            let count = db.purge_archived(&type_name)?;
             db.close()?;
-            println!(
-                "{}",
-                if had { "Acknowledged: no open reports the restore now" } else { "No restore to acknowledge" }
-            );
-            Ok(true)
+            println!("Purged {count} archived '{type_name}' entities");
+            Ok(Outcome::Ok)
+        }
+    }
+}
+
+/// Exit codes:
+/// - `0`: success
+/// - `1`: integrity check found mismatches
+/// - `2`: CLI usage / argument error (matches clap's default) or missing `--yes` confirmation
+/// - `3`: runtime / database / I/O error
+fn outcome_exit_code(res: elmdb::Result<Outcome>) -> ExitCode {
+    match res {
+        Ok(Outcome::Ok) => ExitCode::SUCCESS,
+        Ok(Outcome::CheckFailed) => ExitCode::from(1),
+        Ok(Outcome::UsageError) => ExitCode::from(2),
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::from(3)
         }
     }
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse().command) {
-        Ok(true) => ExitCode::SUCCESS,
-        Ok(false) => ExitCode::from(1),
-        Err(error) => {
-            eprintln!("{error}");
-            ExitCode::from(2)
-        }
+    outcome_exit_code(run(Cli::parse().command))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::ExitCode;
+
+    use super::{Outcome, outcome_exit_code, rollback_notice};
+
+    #[test]
+    fn rollback_notice_fires_only_when_restored_is_present() {
+        let rb = elmdb::OpenReport { restored: Some(elmdb::protocol::RestoredReport { sequence: Some(7) }) };
+        assert!(rollback_notice(&rb).is_some_and(|s| s.contains("7")));
+        let rb_empty = elmdb::OpenReport { restored: Some(elmdb::protocol::RestoredReport { sequence: None }) };
+        assert!(rollback_notice(&rb_empty).is_some_and(|s| s.contains("empty")));
+        let clean = elmdb::OpenReport { restored: None };
+        assert!(rollback_notice(&clean).is_none());
+    }
+
+    #[test]
+    fn exit_codes_distinguish_ok_check_failed_usage_and_runtime_errors() {
+        assert_eq!(outcome_exit_code(Ok(Outcome::Ok)), ExitCode::SUCCESS);
+        assert_eq!(outcome_exit_code(Ok(Outcome::CheckFailed)), ExitCode::from(1));
+        assert_eq!(outcome_exit_code(Ok(Outcome::UsageError)), ExitCode::from(2));
+        assert_eq!(outcome_exit_code(Err(elmdb::Error::new(elmdb::ErrorCode::Io, "boom"))), ExitCode::from(3));
     }
 }

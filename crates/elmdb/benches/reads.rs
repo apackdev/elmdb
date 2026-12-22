@@ -1,5 +1,5 @@
-//! Read benchmarks over a fixed message store (`docs/archive/roadmap/read-allocation-codec.md`): each read as the binding makes
-//! it, from the request's msgpack bytes to the answer's, its answer checked before it is timed.
+//! Read benchmarks over the canonical 10,000-row message store: each workload verifies its exact
+//! answer against the deterministic oracle before timing begins.
 
 #[path = "../tests/support/reads.rs"]
 mod reads;
@@ -15,9 +15,8 @@ fn read_bytes(c: &mut Criterion) {
     let mut group = c.benchmark_group("read_bytes");
     for workload in messages.workloads() {
         workload.assert_answer(&messages.db, messages.rows);
-        let request = rmp_serde::to_vec_named(&workload.reads).unwrap();
         group.bench_function(BenchmarkId::from_parameter(workload.name), |b| {
-            b.iter(|| black_box(messages.db.read_bytes(black_box(&request)).unwrap()))
+            b.iter(|| black_box(workload.execute_raw(black_box(&messages.db))))
         });
     }
     group.finish();
@@ -26,7 +25,9 @@ fn read_bytes(c: &mut Criterion) {
 
 criterion_group! {
     name = benches;
-    config = Criterion::default().sample_size(30).warm_up_time(Duration::from_secs(1))
+    config = Criterion::default()
+        .sample_size(30)
+        .warm_up_time(Duration::from_secs(1))
         .measurement_time(Duration::from_secs(4));
     targets = read_bytes
 }

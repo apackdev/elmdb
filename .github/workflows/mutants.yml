@@ -1,22 +1,11 @@
 name: mutants
 
-# Mutants of what a pull request changes, each crate against its own suite: a survivor fails the job, reported on its line
-# and in the job's summary (docs/architecture/testing.md, Mutation testing). Linux splits the change's mutants
-# over four runners, leaving out code compiled only on another platform; Windows mutates only the code that compiles on
-# Windows alone, and does nothing when the change has none.
+# Fast, bounded mutation testing for every pull request (`docs/architecture/testing.md`, Mutation testing).
 #
-# `mutants-pass` is the check a merge waits on: every job passed, which a change with nothing to mutate does at once.
-#
-# A job can't be run again while the run it is in goes on, so one share whose runner was lost waits for the other three.
-# Dispatched by hand on a branch, with the ref the branch merges into and a share, the workflow runs that share alone:
-#   gh workflow run mutants.yml --ref BRANCH -f base=origin/main -f shard=2
-# A dispatch is a reading and reports no `mutants-pass`: the pull request's own run does, once its failed jobs are run
-# again and pass.
-#
-# A job's time grows with the change: a Linux share of 154 mutants took 115 minutes and the Windows job's 63 took 107
-# (runs 42873741269 and 42193421810, 2026-11-10 and 2026-11-06). A limit of twice that would refuse a change of twice
-# the mutants, which a share cut off part way starts again from none. So the two jobs that run mutants end ten minutes
-# short of GitHub's six hours, and what ends a mutant that hangs its test is cargo-mutants' own timeout for each.
+# The plan freezes a per-PR sample, adds all previous in-scope misses and assigns contiguous
+# groups of crates by measured time. Each runner checks its assignments against that plan.
+# The owning crate runs first, then integration and downstream suites on its survivors.
+# Exhaustive qualification is available by dispatch and on main in mutants-main.yml.
 on:
   pull_request:
   workflow_dispatch:
@@ -26,8 +15,20 @@ on:
         required: true
         default: origin/main
       shard:
-        description: The one share of four to run (0 to 3), or none for all four
+        description: Optional single shard index (0..N-1) to run alone
         required: false
+      files:
+        description: Optional space-separated Rust file paths or globs forwarded as --file filters
+        required: false
+      sample_pr:
+        description: Optional PR number whose deterministic sample to reproduce on this ref
+        required: false
+        type: string
+      exhaustive:
+        description: Run every mutant without the 150-mutant PR cap (slower on large diffs)
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -38,99 +39,335 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  MUTANT_HISTORY_FILE: ${{ github.event_name == 'pull_request' && 'prior.json' || '' }}
+  MUTANT_SITES_FILE: ${{ github.event_name == 'pull_request' && 'prior-sites.json' || '' }}
+  MUTANT_RECENT_FILE: ${{ github.event_name == 'pull_request' && 'recent.json' || '' }}
+  PREWARM_FEATURES: elmdb/diagnostics,elmdb/failpoints,elmdb-storage/failpoints,elmdb-sim/failpoints,elmdb-node/diagnostics
 
 jobs:
-  linux:
-    name: mutants in the change (Linux, shard ${{ matrix.shard }} of 4)
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1, 2, 3]
+  plan:
+    name: plan mutants in the change
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-24.04
-    timeout-minutes: 350
+    timeout-minutes: 10
     env:
-      # A pull request's merge commit has the base it merges into as its first parent; a dispatch names its base
       BASE: ${{ inputs.base || 'HEAD^1' }}
+      MAX_MUTANTS: ${{ (github.event_name == 'workflow_dispatch' && inputs.exhaustive == true) && '0' || '150' }}
+      MAX_SHARDS: 40
+      MUTANT_FILES: ${{ inputs.files }}
+      ONLY_SHARD: ${{ inputs.shard }}
+      SEED: ${{ (github.event_name == 'pull_request' || inputs.sample_pr) && format('pr-{0}', github.event.number || inputs.sample_pr) || github.sha }}
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+      shard_count: ${{ steps.plan.outputs.shard_count }}
+      total: ${{ steps.plan.outputs.total }}
+      effective: ${{ steps.plan.outputs.effective }}
+      sampled: ${{ steps.plan.outputs.sampled }}
+      has_windows: ${{ steps.plan.outputs.has_windows }}
+      max_mutants: ${{ steps.plan.outputs.max_mutants }}
+      seed: ${{ steps.plan.outputs.seed }}
+      linux_digest: ${{ steps.plan.outputs.linux_digest }}
+      windows_digest: ${{ steps.plan.outputs.windows_digest }}
     steps:
-      # The merge commit and its first parent; for a dispatch the whole history, where the branch left its base
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: ${{ github.event_name == 'workflow_dispatch' && '0' || '2' }}
-      # Nothing to do for a change of documentation alone, or for a share a dispatch didn't ask for
       - id: scope
-        if: inputs.shard == '' || inputs.shard == matrix.shard
         run: |
-          # A document is a file under docs/ or one ending in .md, but for EARS' API reports (ci.yml's changes job)
-          if git diff --name-only "$BASE...HEAD" | sed -E 's#^(packages/ears/etc/[^/]*\.api)\.md$#\1#' | grep -qvE '^docs/|\.md$'; then
-            echo "code=true" >> "$GITHUB_OUTPUT"
+          if git diff --name-only "$BASE...HEAD" -- '*.rs' | grep -q .; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
           fi
-      - if: steps.scope.outputs.code == 'true'
+      - if: steps.scope.outputs.rust == 'true'
         run: rustup show active-toolchain
-      - if: steps.scope.outputs.code == 'true'
+      - if: steps.scope.outputs.rust == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - if: steps.scope.outputs.code == 'true'
+      - if: steps.scope.outputs.rust == 'true'
         uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
         with:
+          tool: cargo-mutants@27.1.0
+      - if: steps.scope.outputs.rust == 'true' && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/mutant_history.py --recent recent.json --sites prior-sites.json > prior.json
+      - id: plan
+        run: |
+          set -euo pipefail
+          if [[ "$SEED" != "$GITHUB_SHA" && ! "$SEED" =~ ^pr-[1-9][0-9]*$ ]]; then
+            echo "::error::sample_pr must be a positive PR number"
+            exit 1
+          fi
+          if [ "${{ steps.scope.outputs.rust }}" != "true" ]; then
+            {
+              echo "shards=[0]"
+              echo "shard_count=0"
+              echo "total=0"
+              echo "effective=0"
+              echo "sampled=false"
+              echo "has_windows=false"
+              echo "max_mutants=$MAX_MUTANTS"
+              echo "seed=$SEED"
+            } >> "$GITHUB_OUTPUT"
+            echo "No Rust files changed; skipping mutation runners." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          file_flags=()
+          if [ -n "$MUTANT_FILES" ]; then
+            read -ra file_globs <<< "$MUTANT_FILES"
+            for glob in "${file_globs[@]}"; do
+              file_flags+=(--file "$glob")
+            done
+          fi
+          plan_json=$(python3 scripts/mutants-in-diff.py "$BASE" --plan --max-mutants "$MAX_MUTANTS" --per-shard 20 --max-shards "$MAX_SHARDS" --seed "$SEED" "${file_flags[@]}")
+          win_plan_json=$(python3 scripts/mutants-in-diff.py "$BASE" --windows-only --plan --max-shards 1 --max-mutants "$MAX_MUTANTS" --seed "$SEED" "${file_flags[@]}")
+          echo "Linux plan: $plan_json"
+          echo "Windows plan: $win_plan_json"
+
+          PLAN_JSON="$plan_json" WIN_PLAN_JSON="$win_plan_json" python3 - <<'PY'
+          import json, os
+
+          plan = json.loads(os.environ["PLAN_JSON"])
+          win_plan = json.loads(os.environ["WIN_PLAN_JSON"])
+          only_shard = os.environ.get("ONLY_SHARD", "").strip()
+          shards = plan["shards"]
+          if only_shard:
+              s = int(only_shard)
+              if s not in shards:
+                  raise SystemExit(f"requested shard {s} not in planned shards {shards}")
+              matrix_shards = [s]
+          else:
+              # GitHub Actions rejects empty matrix vectors even when job `if:` skips the job.
+              matrix_shards = shards if shards else [0]
+
+          has_win = win_plan["total"] > 0
+          with open("plan.json", "w", encoding="utf-8") as f:
+              json.dump({"attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+                         "linux": plan["shard_count"], "windows": has_win}, f)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"linux_digest={plan['digest']}\nwindows_digest={win_plan['digest']}\n")
+              out.write(f"shards={json.dumps(matrix_shards)}\n")
+              out.write(f"shard_count={plan['shard_count']}\n")
+              out.write(f"total={plan['total']}\n")
+              out.write(f"effective={plan['effective']}\n")
+              out.write(f"sampled={'true' if plan['sampled'] else 'false'}\n")
+              out.write(f"has_windows={'true' if has_win else 'false'}\n")
+              out.write(f"max_mutants={os.environ['MAX_MUTANTS']}\n")
+              out.write(f"seed={os.environ['SEED']}\n")
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              mode = f"sampled {plan['effective']}/{plan['total']}" if plan["sampled"] else f"exhaustive ({plan['total']})"
+              win_note = f" + Windows ({win_plan['effective']}/{win_plan['total']})" if has_win else ""
+              summary.write(
+                  f"Required replays: {plan['required']} Linux, {win_plan['required']} Windows.\n\n"
+                  f"Estimated Linux shard seconds before pre-warm: {plan['seconds']}.\n\n"
+                  f"## Mutation plan: {mode} Linux mutants across {plan['shard_count']} shard(s){win_note}\n"
+              )
+              if plan["sampled"] or win_plan["sampled"]:
+                  summary.write(
+                      f"\n> Oversized PR uses {os.environ['MAX_MUTANTS']} stratified mutants plus prior misses (seed `{os.environ['SEED']}`) "
+                      "for this change. The full sweep runs after merge on `main` and gates `v*` releases.\n"
+                  )
+          PY
+      - if: steps.scope.outputs.rust == 'true' && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mutant-cases-base
+          path: |
+            prior.json
+            recent.json
+            prior-sites.json
+            plan.json
+          if-no-files-found: error
+          overwrite: true
+
+  linux:
+    name: mutants in the change (Linux, shard ${{ matrix.shard }} of ${{ needs.plan.outputs.shard_count }})
+    needs: [plan]
+    if: needs.plan.outputs.shard_count != '0'
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ (github.event_name == 'workflow_dispatch' && inputs.exhaustive == true) && 12 || 8 }}
+      matrix:
+        shard: ${{ fromJson(needs.plan.outputs.shards) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' && inputs.exhaustive == true) && 350 || 25 }}
+    env:
+      BASE: ${{ inputs.base || 'HEAD^1' }}
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: ${{ github.event_name == 'workflow_dispatch' && '0' || '2' }}
+      - name: install mold linker
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mold
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        with:
           tool: cargo-mutants@27.1.0,cargo-nextest@0.9.148
-      - if: steps.scope.outputs.code == 'true'
-        run: python3 scripts/mutants-in-diff.py "$BASE" 2 --shard ${{ matrix.shard }}/4
+      - name: pre-warm mutants target directory with matching features for --copy-target
+        run: |
+          rm -rf target/debug target/mutants-in-diff
+          cargo nextest run --cargo-profile mutants --no-run --workspace --lib --features "$PREWARM_FEATURES"
+      - if: github.event_name == 'pull_request'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: mutant-cases-base
+      - env:
+          MUTANT_FILES: ${{ inputs.files }}
+          SAMPLE_SEED: ${{ needs.plan.outputs.seed }}
+        run: |
+          args=(
+            "$BASE" 2
+            --copy-target
+            --shard "${{ matrix.shard }}/${{ needs.plan.outputs.shard_count }}"
+            --expect-plan "${{ needs.plan.outputs.linux_digest }}"
+            --max-mutants "${{ needs.plan.outputs.max_mutants }}"
+            --seed "$SAMPLE_SEED"
+          )
+          if [ -n "$MUTANT_FILES" ]; then
+            read -ra file_globs <<< "$MUTANT_FILES"
+            for glob in "${file_globs[@]}"; do
+              args+=(--file "$glob")
+            done
+          fi
+          python3 scripts/mutants-in-diff.py "${args[@]}"
+      - if: always()
+        run: python3 scripts/mutants-in-diff.py --recover
+      - if: always() && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mutant-cases-${{ github.event.number }}-${{ github.run_attempt }}-linux-${{ matrix.shard }}
+          path: |
+            target/mutants-in-diff/failures.json
+            target/mutants-in-diff/sites.json
+          if-no-files-found: error
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: always() && steps.scope.outputs.code == 'true'
+        if: always()
         with:
           name: mutants-in-diff-linux-${{ matrix.shard }}
           path: target/mutants-in-diff
           if-no-files-found: ignore
+          overwrite: true
 
   windows:
     name: mutants in the change (Windows-only code)
-    # A dispatch is for one of Linux's shares
-    if: github.event_name == 'pull_request'
+    needs: [plan]
+    if: (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && (inputs.exhaustive == true || inputs.sample_pr))) && needs.plan.outputs.has_windows == 'true'
     runs-on: windows-latest
-    timeout-minutes: 350
+    timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' && inputs.exhaustive == true) && 350 || 30 }}
+    env:
+      BASE: ${{ inputs.base || 'HEAD^1' }}
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          fetch-depth: 2
-      # The same test mutants-in-diff.py applies, so a change with no Windows-only code installs nothing
-      - id: scope
+          fetch-depth: ${{ github.event_name == 'workflow_dispatch' && '0' || '2' }}
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: ensure unzip is on PATH for taiki-e/install-action
         run: |
-          mapfile -t files < <(git diff --name-only --diff-filter=d HEAD^1 HEAD -- '*.rs')
-          if [ ${#files[@]} -gt 0 ] && grep -lE 'cfg\([^)]*\bwindows\b|cfg\([^)]*not\([^)]*(unix|target_os[[:space:]]*=[[:space:]]*"linux")|target_(os|family)[[:space:]]*=[[:space:]]*"windows"' "${files[@]}"; then
-            echo "code=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "The change holds no Windows-only code to mutate" >> "$GITHUB_STEP_SUMMARY"
+          if ! command -v unzip >/dev/null 2>&1; then
+            if [ -x "/c/Program Files/Git/usr/bin/unzip.exe" ]; then
+              printf '%s\n' 'C:\Program Files\Git\usr\bin' >> "$GITHUB_PATH"
+            else
+              choco install unzip --no-progress -y
+            fi
           fi
-      - if: steps.scope.outputs.code == 'true'
-        run: rustup show active-toolchain
-      - if: steps.scope.outputs.code == 'true'
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - if: steps.scope.outputs.code == 'true'
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
         with:
           tool: cargo-mutants@27.1.0,cargo-nextest@0.9.148
-      - if: steps.scope.outputs.code == 'true'
-        run: python scripts/mutants-in-diff.py HEAD^1 2 --windows-only
+      - name: pre-warm mutants target directory with matching features for --copy-target
+        run: |
+          rm -rf target/debug target/mutants-in-diff
+          cargo nextest run --cargo-profile mutants --no-run --workspace --lib --features "$PREWARM_FEATURES"
+      - if: github.event_name == 'pull_request'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: mutant-cases-base
+      - env:
+          MUTANT_FILES: ${{ inputs.files }}
+          SAMPLE_SEED: ${{ needs.plan.outputs.seed }}
+        run: |
+          args=(
+            "$BASE" 2
+            --windows-only
+            --copy-target
+            --expect-plan "${{ needs.plan.outputs.windows_digest }}"
+            --max-mutants "${{ needs.plan.outputs.max_mutants }}"
+            --seed "$SAMPLE_SEED"
+          )
+          if [ -n "$MUTANT_FILES" ]; then
+            read -ra file_globs <<< "$MUTANT_FILES"
+            for glob in "${file_globs[@]}"; do
+              args+=(--file "$glob")
+            done
+          fi
+          python scripts/mutants-in-diff.py "${args[@]}"
+      - if: always()
+        run: python scripts/mutants-in-diff.py --recover
+      - if: always() && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mutant-cases-${{ github.event.number }}-${{ github.run_attempt }}-windows
+          path: |
+            target/mutants-in-diff/failures.json
+            target/mutants-in-diff/sites.json
+          if-no-files-found: error
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: always() && steps.scope.outputs.code == 'true'
+        if: always()
         with:
           name: mutants-in-diff-windows
           path: target/mutants-in-diff
           if-no-files-found: ignore
+          overwrite: true
 
-  # The check a merge waits on: every job above passed, or was skipped. A change of documentation alone, or one with no
-  # Windows-only code, passes its jobs without mutating anything, so every pull request reports this. A dispatch
-  # reports under another name: it runs on the same commit as the pull request's run, and one share passing there
-  # would otherwise stand for all five jobs until that run reported its own
+  # The check a merge waits on: every job above passed, or was skipped cleanly (`0` mutants).
   mutants-pass:
     name: ${{ github.event_name == 'pull_request' && 'mutants-pass' || 'mutants (dispatched, not a merge gate)' }}
     if: always()
-    needs: [linux, windows]
+    needs: [plan, linux, windows]
+    permissions:
+      contents: read
+      actions: read
+    env:
+      ARCHIVE: ${{ github.event_name == 'pull_request' && needs.plan.result == 'success' && (needs.plan.outputs.shard_count != '0' || needs.plan.outputs.has_windows == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      # Keep the previous list and each shard's final misses together, including on a red run.
+      - if: env.ARCHIVE == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: mutant-cases-*
+          path: history
+      - if: env.ARCHIVE == 'true'
+        run: test -f history/mutant-cases-base/prior.json && test -f history/mutant-cases-base/plan.json
+      # Also fold in workers whose publisher never completed, including an overlapping cancelled run.
+      - if: env.ARCHIVE == 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: source
+          persist-credentials: false
+      - if: env.ARCHIVE == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 source/scripts/mutant_history.py --publish history
+      - if: env.ARCHIVE == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mutant-replay-${{ github.event.number }}
+          path: history
+          if-no-files-found: error
+          overwrite: true
+      # Publish first so even a stale retry carries every failure into the next plan.
+      - if: env.ARCHIVE == 'true'
+        run: python3 source/scripts/mutant_history.py --check-retry history
       - env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |

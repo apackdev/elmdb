@@ -4,190 +4,1111 @@
 
 ```ts
 
-import type { OpenReport } from 'elmdb/protocol/OpenReport.js';
-import type { Schema } from 'elmdb/protocol/Schema.js';
-import type { SchemaChange } from 'elmdb/protocol/SchemaChange.js';
-import type { Stats } from 'elmdb/protocol/Stats.js';
+import { BatchResult } from 'elmdb';
+import { BatchSlot } from 'elmdb/client';
+import { CheckReport } from 'elmdb';
+import { DatabaseStats } from 'elmdb';
+import { DumpReport } from 'elmdb';
+import { EntityTarget } from 'elmdb/client';
+import { ErrorCode } from 'elmdb';
+import { Hit } from 'elmdb/protocol/Hit.js';
+import { IndexStatus } from 'elmdb';
+import { LinkOptions } from 'elmdb/client';
+import { NextDueWatch } from 'elmdb';
+import { OpenReport } from 'elmdb';
+import { QueryAnswer } from 'elmdb';
+import { QueryFilter } from 'elmdb/protocol/QueryFilter.js';
+import { QueryScore } from 'elmdb/protocol/QueryScore.js';
+import { QuerySpec } from 'elmdb';
+import { QueryStep } from 'elmdb/protocol/QueryStep.js';
+import { QueryTerminal } from 'elmdb/protocol/QueryTerminal.js';
+import { RelationRow } from 'elmdb';
+import { Row } from 'elmdb';
+import { Schema } from 'elmdb';
+import { SchemaChange } from 'elmdb';
+import { TransactOptions } from 'elmdb';
+import { WatchPolicyOptions } from 'elmdb';
+import { WatchRegistration } from 'elmdb';
+import { WatchRerun } from 'elmdb';
+import { WatchTick } from 'elmdb';
+
+// @public
+export interface AfterClock {
+    // (undocumented)
+    after(ms: number, run: () => void): () => void;
+    monotonic?(): number;
+    // (undocumented)
+    now(): number;
+}
+
+// @public
+export interface AutoMaintainOptions {
+    readonly activeDelayMs?: number;
+    readonly idleIntervalMs?: number;
+    readonly maxEntities?: number;
+    readonly onError?: (error: EarsError) => void;
+}
+
+export { BatchResult }
+
+export { BatchSlot }
+
+// @public
+export interface BatchWriter {
+    // (undocumented)
+    create(typeName: string, fields: Record<string, unknown>, externalId?: string): BatchSlot;
+    // (undocumented)
+    destroy(target: EntityTarget): this;
+    // (undocumented)
+    encode(returnFlags?: number): Uint8Array;
+    // (undocumented)
+    readonly length: number;
+    // (undocumented)
+    link(source: EntityTarget, relKind: string, target: EntityTarget, opts?: LinkOptions): this;
+    // (undocumented)
+    patch(target: EntityTarget, fields: Record<string, unknown>): this;
+    // (undocumented)
+    restore(target: EntityTarget): this;
+    // (undocumented)
+    trash(target: EntityTarget): this;
+    // (undocumented)
+    unlink(source: EntityTarget, relKind?: string, target?: EntityTarget): this;
+    // (undocumented)
+    unset(target: EntityTarget, fields: readonly string[]): this;
+    // (undocumented)
+    upsert(typeName: string, row: {
+        readonly id: string;
+    } & Record<string, unknown>): this;
+}
+
+// @public
+export type BeforeCommitHook = (delta: CommitDelta) => void | Uint8Array | ((batch: BatchWriter) => void);
+
+// @public
+export type BuildPolicy = 'deferred' | 'eager';
+
+// @public
+export interface ChangedEntities {
+    // (undocumented)
+    complete: boolean;
+    // (undocumented)
+    destroyed: string[];
+    // (undocumented)
+    done: boolean;
+    // (undocumented)
+    ids: string[];
+    // (undocumented)
+    next: ChangedPosition;
+    // (undocumented)
+    sequences: number[];
+}
+
+// @public
+export interface ChangedPosition {
+    // (undocumented)
+    key?: string;
+    // (undocumented)
+    sequence: number;
+}
+
+export { CheckReport }
+
+// @public
+export interface ClosureWatchHandle {
+    // (undocumented)
+    [Symbol.dispose](): void;
+    caughtUp(options?: {
+        readonly soon?: boolean;
+    }): Promise<void>;
+    stop(): void;
+}
+
+// @public
+export interface CommitDelta {
+    // (undocumented)
+    readonly edges: readonly EdgeDeltaEvent[];
+    // (undocumented)
+    readonly entities: readonly EntityDeltaEvent[];
+}
 
 // @public
 export function createTemporaryDatabases(): TemporaryDatabases;
 
 // @public
-export const DATABASE_FORMAT = "elmdb/1";
-
-// @public (undocumented)
-export interface DatabaseOptions {
-    mapSizeBytes?: number;
-    path: string;
-    readOnly?: boolean;
-    schema?: EngineSchema;
-    syncEachCommit?: boolean;
-    syncIdleMs?: number;
-    syncIntervalMs?: number;
-    syncs?: boolean;
+export interface CrossProcessWakeSource {
+    // (undocumented)
+    subscribe(onWake: () => void): () => void;
 }
 
 // @public
-export interface EarsDatabase {
-    acknowledgeRestore(): void;
+export interface CursorAdvanceInput {
+    // (undocumented)
+    readonly pass?: number | 'thisCommit' | 'readsFrom';
+    // (undocumented)
+    readonly position: ChangedPosition | 'thisCommit' | 'readsFrom';
+    // (undocumented)
+    readonly version: number;
+}
+
+// @public
+export abstract class CursorToken {
+    protected constructor(name: string, value: CursorValue | undefined);
+    // (undocumented)
+    readonly name: string;
+    // (undocumented)
+    readonly value: CursorValue | undefined;
+}
+
+// @public
+export interface CursorValue {
+    // (undocumented)
+    readonly pass?: number | 'thisCommit';
+    // (undocumented)
+    readonly position: ChangedPosition | 'thisCommit';
+    // (undocumented)
+    readonly version: number;
+}
+
+// @public
+export const DATABASE_FORMAT = "elmdb/3";
+
+// @public
+export interface DatabaseOptions {
+    readonly buildPolicy?: BuildPolicy;
+    readonly path: string;
+    readonly readOnly?: boolean;
+    readonly schema?: Schema;
+    readonly unsafeTestFeedCapSegments?: number;
+    readonly unsafeTestNoSync?: boolean;
+    // (undocumented)
+    readonly watchTurnSliceMs?: number;
+}
+
+export { DatabaseStats }
+
+// @public
+export interface DegreesOptions {
+    // (undocumented)
+    readonly dir?: EdgeDirection;
+    // (undocumented)
+    readonly relKinds?: readonly string[];
+}
+
+export { DumpReport }
+
+// @public
+export type DurabilityState = 'durable' | 'not_yet' | 'lost';
+
+// @public
+export interface EarsAdmin {
     adoptReplacement(epoch: number): boolean;
-    backup(target: string): void;
+    advanceCursor(token: CursorToken, value: CursorAdvanceInput): void;
     // (undocumented)
-    begin(): EarsUnit;
+    backup(targetDir: string, overwriteBackup?: boolean): void;
     // (undocumented)
-    bulkLoad(loads: Uint8Array): void;
-    changedSince(types: string[], from: Uint8Array, limit: number): Uint8Array;
-    checkpoint(name: string): Uint8Array | null;
+    backupAsync(targetDir: string, overwriteBackup?: boolean): Promise<void>;
+    changedElsewhere(): boolean;
+    changedSince(types: readonly string[], position: ChangedPosition, limit: number): ChangedEntities;
+    // (undocumented)
+    check(indexName?: string): CheckReport;
+    // (undocumented)
+    checkAsync(indexName?: string): Promise<CheckReport>;
+    clear(): void;
     // (undocumented)
     close(): void;
-    committedElsewhere(): boolean;
+    cursor(name: string): CursorToken;
     // (undocumented)
-    durable(): Promise<void>;
-    hearBuilderCommits(listener: (commit: {
-        sequence: number;
-        touched: number[];
-    }) => void): void;
-    hearCommitsElsewhere(listener: () => void): void;
+    declare(partial: Schema): SchemaChange;
     // (undocumented)
-    readonly isOpen: boolean;
+    driveBackgroundWork(maxEntities?: number): boolean;
+    // (undocumented)
+    dump(targetFile: string): DumpReport;
+    durable(seq: number): DurabilityState;
+    // (undocumented)
+    flush(): void;
+    // (undocumented)
+    flushAsync(): Promise<void>;
+    // (undocumented)
+    getSchema(): Schema;
+    // (undocumented)
+    indexStatus(): IndexStatus[];
+    onFoundElsewhere(listener: () => void): () => void;
+    // (undocumented)
     readonly openReport: OpenReport;
     // (undocumented)
     readonly path: string;
     // (undocumented)
-    read(reads: Uint8Array): Uint8Array;
+    purgeArchived(typeName: string): number;
     // (undocumented)
     readonly readOnly: boolean;
-    rebuild(type?: string | null, index?: string | null): void;
-    replacedElsewhere(): number | null;
-    replaceWith(source: string): void;
-    reset(): void;
-    readonly schema: Schema | null;
-    readonly sequence: number;
     // (undocumented)
-    setSchema(schema: Schema): SchemaChange[];
+    rebuild(indexName?: string): void;
     // (undocumented)
-    stats(): Stats;
-    trackStats(): {
-        owners: number;
-        keys: number;
-        ranges: number;
-    };
-    untrack(token: number): void;
-    waitForIndexBuilds(): void;
+    rebuildAsync(indexName?: string): Promise<void>;
     // (undocumented)
-    write(batch: Uint8Array, durable?: boolean | null): Uint8Array;
+    renameField(typeName: string, oldField: string, newField: string): number;
+    // (undocumented)
+    renameRelation(oldRel: string, newRel: string): number;
+    // (undocumented)
+    renameType(oldType: string, newType: string, rewriteIds?: boolean): number;
+    replacedElsewhere(): number | undefined;
+    replaceWith(sourceDir: string): void;
+    resetCursor(name: string): void;
+    // (undocumented)
+    setSchema(schema: Schema): SchemaChange;
+    // (undocumented)
+    stats(): DatabaseStats;
+    stopWatches(): void;
+    // (undocumented)
+    sync(): void;
+    // (undocumented)
+    syncAsync(): Promise<void>;
+    waitDurable(seq: number): Promise<SettledDurability>;
 }
 
 // @public
-export interface EarsUnit {
+export interface EarsClock {
     // (undocumented)
-    abort(): void;
-    changedSince(types: string[], from: Uint8Array, limit: number): Uint8Array;
-    checkpoint(name: string): Uint8Array | null;
+    clearTimeout(handle: unknown): void;
+    monotonic?(): number;
     // (undocumented)
-    commit(durable?: boolean | null): Uint8Array;
+    now(): number;
     // (undocumented)
-    readonly isOpen: boolean;
-    nextSequence(): number;
-    pendingChanges(): Uint8Array;
+    setTimeout(callback: () => void, delayMs: number): unknown;
+}
+
+// @public
+export interface EarsDatabase {
     // (undocumented)
-    read(reads: Uint8Array): Uint8Array;
+    abortWatchRun(watchId: number, requeueDirty: boolean, nowMs?: number | undefined | null): boolean;
     // (undocumented)
-    release(depth: number): void;
+    adoptReplacement(epoch: number): boolean;
     // (undocumented)
-    rollbackTo(depth: number): void;
+    advanceCursorRaw(name: string, expectedNativePin: number | undefined | null, expectedRev: number | undefined | null, spec: CursorAdvanceInput, readReceipt?: number | undefined | null): RawStoredCursor;
     // (undocumented)
-    savepoint(): number;
-    setCheckpoint(name: string, value: Uint8Array): void;
+    backup(targetDir: string, overwriteBackup?: boolean | undefined | null): void;
     // (undocumented)
-    write(batch: Uint8Array): Uint8Array;
+    backupAsync(targetDir: string, overwriteBackup?: boolean | undefined | null): Promise<void>;
+    // (undocumented)
+    beginWatchRun(watchId: number): boolean;
+    // (undocumented)
+    catchUpCrossProcess(nowMs?: number | undefined | null): Array<number>;
+    // (undocumented)
+    caughtUp(nowMs?: number | undefined | null, soon?: boolean | undefined | null): boolean;
+    // (undocumented)
+    changedElsewhere(): boolean;
+    // (undocumented)
+    changedSince(types: readonly string[], position: ChangedPosition, limit: number): ChangedEntities;
+    // (undocumented)
+    check(indexName?: string | undefined | null): CheckReport;
+    // (undocumented)
+    checkAsync(indexName?: string | undefined | null): Promise<CheckReport>;
+    // (undocumented)
+    clear(): void;
+    // (undocumented)
+    close(): void;
+    cursorReadReceipt?(name: string): number | null;
+    // (undocumented)
+    declareSchema(partial: Schema): SchemaChange;
+    // (undocumented)
+    driveBackgroundWork(maxEntities?: number | undefined | null): boolean;
+    // (undocumented)
+    dump(targetFile: string): DumpReport;
+    // (undocumented)
+    durable(seq: number): DurabilityState;
+    // (undocumented)
+    executeWireBatch(payload: Uint8Array): BatchResult;
+    // (undocumented)
+    flush(): void;
+    // (undocumented)
+    flushAsync(): Promise<void>;
+    // (undocumented)
+    get(extId: string): Row | null;
+    // (undocumented)
+    getCounter(name: string): number;
+    // (undocumented)
+    getEdges(extId: string, relKind?: string | undefined | null, dir?: string | undefined | null, targetId?: string | undefined | null): Array<RelationRow>;
+    // (undocumented)
+    getField(extId: string, fieldName: string): unknown;
+    // (undocumented)
+    getSchema(): Schema;
+    // (undocumented)
+    indexStatus(): Array<IndexStatus>;
+    // (undocumented)
+    inUnit(): boolean;
+    // (undocumented)
+    lastCommit(): number;
+    // (undocumented)
+    nextCounter(name: string): number;
+    // (undocumented)
+    nextDueWatch(nowMs?: number | undefined | null, elapsedTurnMs?: number | undefined | null): NextDueWatch;
+    // (undocumented)
+    readonly openReport: OpenReport;
+    // (undocumented)
+    readonly path: string;
+    // (undocumented)
+    purgeArchived(typeName: string): number;
+    // (undocumented)
+    query(spec: QuerySpec): QueryAnswer;
+    // (undocumented)
+    queryAsync(spec: QuerySpec): Promise<QueryAnswer>;
+    // (undocumented)
+    read(callback: () => unknown): unknown;
+    // (undocumented)
+    readCursorRaw(name: string): RawStoredCursor | null;
+    // (undocumented)
+    readonly readOnly: boolean;
+    // (undocumented)
+    readTrackedWatch(watchId: number, callback: () => unknown): {
+        value: unknown;
+        readSeq: number;
+    };
+    // (undocumented)
+    rebuild(indexName?: string | undefined | null): void;
+    // (undocumented)
+    rebuildAsync(indexName?: string | undefined | null): Promise<void>;
+    // (undocumented)
+    registerBeforeCommit(typeNames: Array<string> | undefined | null, callback: (delta: CommitDelta) => unknown): number;
+    // (undocumented)
+    registerFoundElsewhere(callback: () => void): number;
+    // (undocumented)
+    registerWatch(spec: QuerySpec, policy?: WatchPolicyOptions | undefined | null, nowMs?: number | undefined | null): WatchRegistration;
+    // (undocumented)
+    renameField(typeName: string, oldField: string, newField: string): number;
+    // (undocumented)
+    renameRelation(oldRel: string, newRel: string): number;
+    // (undocumented)
+    renameType(oldType: string, newType: string, rewriteIds?: boolean | undefined | null): number;
+    // (undocumented)
+    replacedElsewhere(): number | null;
+    // (undocumented)
+    replaceWith(sourceDir: string): void;
+    // (undocumented)
+    rerunWatch(watchId: number, spec: QuerySpec, nowMs?: number | undefined | null, costMs?: number | undefined | null): WatchRerun;
+    // (undocumented)
+    reset(): void;
+    // (undocumented)
+    resetCursor(name: string): boolean;
+    // (undocumented)
+    setCounter(name: string, value: number): void;
+    // (undocumented)
+    setEmbeddings(indexName: string, extId: string, vectors: Array<Array<number>>): void;
+    // (undocumented)
+    setSchema(schema: Schema): SchemaChange;
+    // (undocumented)
+    stats(): DatabaseStats;
+    // (undocumented)
+    stopWatches(): void;
+    // (undocumented)
+    sync(): void;
+    // (undocumented)
+    syncAsync(): Promise<void>;
+    // (undocumented)
+    tickWatches(nowMs?: number | undefined | null): WatchTick;
+    // (undocumented)
+    trackedWatchChanged(watchId: number): boolean;
+    // (undocumented)
+    transact(callback: () => unknown, options?: TransactOptions | undefined | null): unknown;
+    // (undocumented)
+    transactWithReceipt(callback: () => unknown, options?: TransactOptions | undefined | null): TransactReceipt<unknown>;
+    // (undocumented)
+    unregisterBeforeCommit(hookId: number): boolean;
+    // (undocumented)
+    unregisterFoundElsewhere(subId: number): boolean;
+    // (undocumented)
+    unregisterTrackedWatch(watchId: number): boolean;
+    // (undocumented)
+    unregisterWatch(watchId: number): boolean;
+    // (undocumented)
+    waitDurable(seq: number): Promise<SettledDurability>;
+    // (undocumented)
+    watchesSettled(): boolean;
+}
+
+// @public
+export interface EarsEngine {
+    // (undocumented)
+    readonly admin: EarsAdmin;
+    batch(fn: (batch: BatchWriter) => void): BatchResult;
+    beforeCommit(typeNames: readonly string[] | null, callback: BeforeCommitHook): () => void;
+    // (undocumented)
+    create(typeName: string, fields: Record<string, unknown>, externalId?: string): string;
+    // (undocumented)
+    destroy(id: string): BatchResult;
+    executeWireBatch(payload: Uint8Array): BatchResult;
+    // (undocumented)
+    get(id: string): EntityRow | null;
+    getCounter(name: string): number;
+    // (undocumented)
+    getEdges(id: string, opts?: GetEdgesOptions): RelationRow[];
+    // (undocumented)
+    getField(id: string, field: string): unknown;
+    lastCommit(): number;
+    // (undocumented)
+    link(sourceId: string, relKind: string, targetId: string, opts?: LinkOptions): BatchResult;
+    nextCounter(name: string): number;
+    // (undocumented)
+    patch(id: string, fields: Record<string, unknown>): BatchResult;
+    // (undocumented)
+    readonly query: QueryRoot;
+    read<T>(fn: SyncCallback<T>): T;
+    // (undocumented)
+    restore(id: string): BatchResult;
+    setCounter(name: string, value: number): void;
+    // (undocumented)
+    setEmbeddings(indexName: string, id: string, vectors: ReadonlyArray<ReadonlyArray<number>>): void;
+    transact<T>(fn: SyncCallback<T>, opts?: TransactOptions): T;
+    transactWithReceipt<T>(fn: SyncCallback<T>, opts?: TransactOptions): TransactReceipt<T>;
+    // (undocumented)
+    trash(id: string): BatchResult;
+    // (undocumented)
+    unlink(sourceId: string, relKind?: string, targetId?: string): BatchResult;
+    // (undocumented)
+    unset(id: string, fields: readonly string[]): BatchResult;
+    // (undocumented)
+    upsert(typeName: string, row: {
+        readonly id: string;
+    } & Record<string, unknown>): BatchResult;
+    watch<T>(read: SyncCallback<T>, heard: (value: T, commit: number) => void): ClosureWatchHandle;
+    // (undocumented)
+    readonly watches: WatchController;
+}
+
+// @public
+export class EarsError extends Error {
+    constructor(code: EarsErrorCode, message: string, options?: {
+        readonly cause?: unknown;
+        readonly path?: string;
+        readonly declaredBy?: string;
+    });
+    // (undocumented)
+    readonly code: EarsErrorCode;
+    // (undocumented)
+    readonly declaredBy?: string;
+    // (undocumented)
+    readonly path?: string;
+}
+
+// @public
+export type EarsErrorCode = ErrorCode;
+
+// @public
+export interface EarsOperation {
+    // (undocumented)
+    readonly inUnit: boolean;
+    // (undocumented)
+    readonly kind: EarsOperationKind;
+    // (undocumented)
+    readonly ops: number;
+    // (undocumented)
+    readonly sequence?: number;
+    // (undocumented)
+    readonly watch: boolean;
+}
+
+// @public
+export type EarsOperationKind = 'read' | 'write' | 'unit' | 'load';
+
+// @public
+export interface EarsOperationObserver {
+    // (undocumented)
+    start(operation: EarsOperation): (result: EarsOperationResult) => void;
+}
+
+// @public
+export interface EarsOperationResult {
+    // (undocumented)
+    readonly errorCode?: EarsErrorCode;
+    // (undocumented)
+    readonly outcome: 'ok' | 'error' | 'aborted';
+    // (undocumented)
+    readonly requestBytes: number;
+    // (undocumented)
+    readonly responseBytes: number;
+    // (undocumented)
+    readonly sequence?: number;
+}
+
+// @public
+export interface EarsWarnOptions {
+    readonly slowWatch?: (info: SlowWatchWarning) => void;
+    readonly slowWatchThresholdMs?: number;
+    readonly unindexedWalk?: (info: UnindexedWalkWarning) => void;
+}
+
+// @public
+export interface EdgeDeltaEvent {
+    // (undocumented)
+    readonly op: 'link' | 'unlink' | 'update';
+    // (undocumented)
+    readonly relKind: string;
+    // (undocumented)
+    readonly sourceId: string;
+    // (undocumented)
+    readonly targetId: string;
 }
 
 // @public
 export type EdgeDirection = 'out' | 'in' | 'both';
 
 // @public
-export interface EmbedDeclaration {
-    readonly chunk?: 'whole' | 'paragraph' | 'heading';
-    readonly dims: number;
-    readonly from: readonly string[];
-    readonly model: string;
-}
-
-// @public
-export interface EngineSchema {
-    ranks?: Readonly<Record<string, RankDeclaration>>;
-    relations: Readonly<Record<string, RelationRules>>;
+export interface EntityDeltaEvent {
     // (undocumented)
-    roles: readonly string[];
-    types: Readonly<Record<string, RowRules>>;
+    readonly id: string;
+    // (undocumented)
+    readonly op: 'create' | 'update' | 'trash' | 'restore' | 'destroy';
+    // (undocumented)
+    readonly typeName: string;
 }
 
 // @public
-export type FieldRule = FieldType & {
-    readonly optional?: boolean;
-    readonly nullable?: boolean;
+export type EntityFieldKey<TResult extends EntityRow> = TResult extends EntityRow ? Extract<keyof TResult['fields'], string> : never;
+
+// @public
+export type EntityRow<TName extends string = string, TFields extends object = Record<string, unknown>> = {
+    readonly id: string;
+    readonly typeName: TName;
+    readonly trashed: boolean;
+    readonly fields: Readonly<TFields>;
+};
+
+export { EntityTarget }
+
+export { ErrorCode }
+
+// @public
+export interface FieldPredicate {
+    // (undocumented)
+    readonly contains?: string;
+    // (undocumented)
+    readonly eq?: unknown;
+    // (undocumented)
+    readonly gt?: unknown;
+    // (undocumented)
+    readonly gte?: unknown;
+    // (undocumented)
+    readonly in?: readonly unknown[];
+    // (undocumented)
+    readonly isNull?: boolean;
+    // (undocumented)
+    readonly isPresent?: boolean;
+    // (undocumented)
+    readonly lt?: unknown;
+    // (undocumented)
+    readonly lte?: unknown;
+    // (undocumented)
+    readonly ne?: unknown;
+    // (undocumented)
+    readonly regex?: string;
+    // (undocumented)
+    readonly startsWith?: string;
+}
+
+// @public
+export interface FuseOptions {
+    // (undocumented)
+    readonly method?: FusionMethod;
+    // (undocumented)
+    readonly rrfK?: number;
+}
+
+// @public
+export type FusionMethod = 'rrf' | 'linear';
+
+// @public
+export interface GetEdgesOptions {
+    // (undocumented)
+    readonly dir?: EdgeDirection;
+    // (undocumented)
+    readonly relKind?: string;
+    // (undocumented)
+    readonly targetId?: string;
+}
+
+// @public
+export interface GraphPprResult {
+    // (undocumented)
+    readonly converged: boolean;
+    // (undocumented)
+    readonly iterations: number;
+    // (undocumented)
+    readonly scores: Hit[];
+}
+
+// @public
+export interface GraphTopoResult {
+    // (undocumented)
+    readonly cycles: number;
+    // (undocumented)
+    readonly order: string[];
+}
+
+// @public
+export interface HasLinkOptions {
+    // (undocumented)
+    readonly dir?: EdgeDirection;
+    // (undocumented)
+    readonly relKinds?: readonly string[];
+    // (undocumented)
+    readonly targetId?: string;
+}
+
+export { Hit }
+
+// @public
+export interface HitsOptions {
+    // (undocumented)
+    readonly fields?: readonly string[];
+    // (undocumented)
+    readonly highlights?: boolean;
+}
+
+// @public
+export interface HopsOptions {
+    // (undocumented)
+    readonly dir?: EdgeDirection;
+    // (undocumented)
+    readonly maxHops: number;
+    // (undocumented)
+    readonly minHops?: number;
+    // (undocumented)
+    readonly relKinds?: readonly string[];
+}
+
+export { IndexStatus }
+
+// @public
+export interface KeysetCursor {
+    // (undocumented)
+    readonly id: string;
+    // (undocumented)
+    readonly score?: number;
+    // (undocumented)
+    readonly value?: unknown;
+}
+
+// @public
+export interface LeidenOptions {
+    // (undocumented)
+    readonly iterations?: number;
+    // (undocumented)
+    readonly relKinds?: readonly string[];
+    // (undocumented)
+    readonly resolution?: number;
+    // (undocumented)
+    readonly seed?: number;
+    // (undocumented)
+    readonly weighted?: boolean;
+}
+
+export { LinkOptions }
+
+// @public
+export function loadDump(dumpFile: string, targetDir: string): DumpReport;
+
+// @public
+export interface MinMaxResult {
+    // (undocumented)
+    readonly max: unknown | null;
+    // (undocumented)
+    readonly min: unknown | null;
+}
+
+export { NextDueWatch }
+
+// @public
+export function openDatabase(options: DatabaseOptions): EarsDatabase;
+
+// @public
+export function openDatabaseAsync(options: DatabaseOptions): Promise<EarsDatabase>;
+
+// @public
+export function openEngine(options: OpenEngineOptions): EarsEngine;
+
+// @public
+export function openEngineAsync(options: OpenEngineOptions): Promise<EarsEngine>;
+
+// @public
+export interface OpenEngineOptions extends DatabaseOptions {
+    readonly autoMaintain?: AutoMaintainOptions;
+    // (undocumented)
+    readonly clock?: EarsClock | AfterClock;
+    readonly crossProcessWake?: CrossProcessWakeSource | false;
+    // (undocumented)
+    readonly observer?: EarsOperationObserver;
+    // (undocumented)
+    readonly onWatchError?: (error: EarsError) => void;
+    readonly warn?: EarsWarnOptions;
+}
+
+export { OpenReport }
+
+// @public
+export interface OrderByOptions {
+    // (undocumented)
+    readonly locale?: string;
+}
+
+// @public
+export type PartialProjectedEntityRow<TResult extends EntityRow, TKey extends string = string> = TResult extends EntityRow ? Omit<TResult, 'fields'> & {
+    readonly fields: Readonly<Partial<Pick<TResult['fields'], string extends TKey ? keyof TResult['fields'] : Extract<TKey, keyof TResult['fields']>>>>;
+} : never;
+
+// @public
+export interface PprOptions {
+    // (undocumented)
+    readonly damping?: number;
+    // (undocumented)
+    readonly iterations?: number;
+    // (undocumented)
+    readonly relKinds?: readonly string[];
+    // (undocumented)
+    readonly tolerance?: number;
+    // (undocumented)
+    readonly weighted?: boolean;
+}
+
+// @public
+export type ProjectedEntityRow<TResult extends EntityRow, TKey extends string | readonly string[] = string> = TKey extends readonly string[] ? number extends TKey['length'] ? PartialProjectedEntityRow<TResult, TKey[number]> : true extends {
+    [I in Extract<keyof TKey, `${number}`>]: [TKey[I]] extends [infer Elem extends string] ? string extends Elem ? true : {
+        [K in Elem]: [Elem] extends [K] ? false : true;
+    }[Elem] : false;
+}[Extract<keyof TKey, `${number}`>] ? PartialProjectedEntityRow<TResult, TKey[number]> : TResult extends EntityRow ? Omit<TResult, 'fields'> & {
+    readonly fields: Readonly<Pick<TResult['fields'], string extends TKey[number] ? keyof TResult['fields'] : Extract<TKey[number], keyof TResult['fields']>>>;
+} : never : TResult extends EntityRow ? Omit<TResult, 'fields'> & {
+    readonly fields: Readonly<Pick<TResult['fields'], string extends TKey ? keyof TResult['fields'] : Extract<TKey, keyof TResult['fields']>>>;
+} : never;
+
+export { QueryAnswer }
+
+// @public
+export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
+    adamicAdar(seedId: string, topK: number, opts?: SimilarityOptions): QueryBuilder<EntityRow>;
+    after(cursor: KeysetCursor): QueryBuilder<TResult>;
+    afterCursor(cursor: string): QueryBuilder<TResult>;
+    all(): TResult[];
+    // (undocumented)
+    all<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(fields: TKeys): ProjectedEntityRow<TResult, TKeys>[];
+    // (undocumented)
+    all(fields?: readonly EntityFieldKey<TResult>[]): PartialProjectedEntityRow<TResult>[];
+    allAsync(): Promise<TResult[]>;
+    // (undocumented)
+    allAsync<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(fields: TKeys): Promise<ProjectedEntityRow<TResult, TKeys>[]>;
+    // (undocumented)
+    allAsync(fields?: readonly EntityFieldKey<TResult>[]): Promise<PartialProjectedEntityRow<TResult>[]>;
+    count(): number;
+    countAsync(): Promise<number>;
+    degrees(opts?: DegreesOptions): Array<[string, number]>;
+    degreesAsync(opts?: DegreesOptions): Promise<Array<[string, number]>>;
+    distinct(): QueryBuilder<TResult>;
+    exists(): boolean;
+    existsAsync(): Promise<boolean>;
+    explain(terminal?: QueryTerminal): QueryAnswer;
+    filterLocal(predicate: (row: TResult) => boolean): QueryBuilder<TResult>;
+    first(): TResult | null;
+    // (undocumented)
+    first<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(fields: TKeys): ProjectedEntityRow<TResult, TKeys> | null;
+    // (undocumented)
+    first(fields?: readonly EntityFieldKey<TResult>[]): PartialProjectedEntityRow<TResult> | null;
+    firstAsync(): Promise<TResult | null>;
+    // (undocumented)
+    firstAsync<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(fields: TKeys): Promise<ProjectedEntityRow<TResult, TKeys> | null>;
+    // (undocumented)
+    firstAsync(fields?: readonly EntityFieldKey<TResult>[]): Promise<PartialProjectedEntityRow<TResult> | null>;
+    fuse(inputs: ReadonlyArray<readonly [QueryScore, number]>, opts?: FuseOptions): QueryBuilder<TResult>;
+    fuzzy(field: EntityFieldKey<TResult>, query: string, maxDistance: 0 | 1 | 2): QueryBuilder<TResult>;
+    graphGroups(): string[][];
+    graphGroupsAsync(): Promise<string[][]>;
+    graphPpr(): GraphPprResult;
+    graphPprAsync(): Promise<GraphPprResult>;
+    graphTopo(): GraphTopoResult;
+    graphTopoAsync(): Promise<GraphTopoResult>;
+    groupBy(field: EntityFieldKey<TResult>): Array<[unknown, string[]]>;
+    groupByAsync(field: EntityFieldKey<TResult>): Promise<Array<[unknown, string[]]>>;
+    groupCounts(field: EntityFieldKey<TResult>): Array<[unknown, number]>;
+    groupCountsAsync(field: EntityFieldKey<TResult>): Promise<Array<[unknown, number]>>;
+    hasLink(opts?: HasLinkOptions): QueryBuilder<TResult>;
+    hits(opts?: HitsOptions): Hit[];
+    hitsAsync(opts?: HitsOptions): Promise<Hit[]>;
+    hops(opts: HopsOptions): QueryBuilder<EntityRow>;
+    ids(): string[];
+    idsAsync(): Promise<string[]>;
+    jaccard(seedId: string, topK: number, opts?: SimilarityOptions): QueryBuilder<EntityRow>;
+    leiden(opts?: LeidenOptions): QueryBuilder<EntityRow>;
+    like(index: string, seedId: string, topK: number): QueryBuilder<TResult>;
+    limit(n: number): QueryBuilder<TResult>;
+    minMax(field: EntityFieldKey<TResult>): MinMaxResult;
+    minMaxAsync(field: EntityFieldKey<TResult>): Promise<MinMaxResult>;
+    near(index: string, vector: readonly number[], topK: number): QueryBuilder<TResult>;
+    offset(n: number): QueryBuilder<TResult>;
+    orderBy(field: EntityFieldKey<TResult>, dir?: SortDirection, opts?: OrderByOptions): QueryBuilder<TResult>;
+    orderById(dir?: SortDirection): QueryBuilder<TResult>;
+    orderByScore(dir?: SortDirection): QueryBuilder<TResult>;
+    page(): QueryPage<TResult>;
+    // (undocumented)
+    page<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(fields: TKeys): QueryPage<ProjectedEntityRow<TResult, TKeys>>;
+    // (undocumented)
+    page(fields?: readonly EntityFieldKey<TResult>[]): QueryPage<PartialProjectedEntityRow<TResult>>;
+    pageAsync(): Promise<QueryPage<TResult>>;
+    // (undocumented)
+    pageAsync<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(fields: TKeys): Promise<QueryPage<ProjectedEntityRow<TResult, TKeys>>>;
+    // (undocumented)
+    pageAsync(fields?: readonly EntityFieldKey<TResult>[]): Promise<QueryPage<PartialProjectedEntityRow<TResult>>>;
+    ppr(seeds: ReadonlyArray<readonly [string, number]>, opts?: PprOptions): QueryBuilder<EntityRow>;
+    preview(field: EntityFieldKey<TResult>, maxBytes: number): QueryBuilder<TResult>;
+    ranked(index: string): QueryBuilder<TResult>;
+    recency(field: EntityFieldKey<TResult>, opts: RecencyOptions): QueryBuilder<TResult>;
+    scc(relKinds?: readonly string[]): QueryBuilder<EntityRow>;
+    score(spec: QueryScore): QueryBuilder<TResult>;
+    search(index: string, query: string, opts?: SearchOptions): QueryBuilder<TResult>;
+    shortestPath(targetId: string, opts: ShortestPathOptions): QueryBuilder<EntityRow>;
+    sum(field: EntityFieldKey<TResult>): number;
+    sumAsync(field: EntityFieldKey<TResult>): Promise<number>;
+    topoSort(relKinds?: readonly string[]): QueryBuilder<EntityRow>;
+    toSpec(terminal?: QueryTerminal, explain?: boolean): QuerySpec;
+    watch(callback: (rows: TResult[]) => void, opts?: Omit<WatchRowsOptions<EntityFieldKey<TResult>>, 'fields'> & {
+        readonly fields?: undefined;
+    }): WatchHandle;
+    // (undocumented)
+    watch<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(callback: (rows: ProjectedEntityRow<TResult, TKeys>[]) => void, opts: Omit<WatchRowsOptions<EntityFieldKey<TResult>>, 'fields'> & {
+        readonly fields: TKeys;
+    }): WatchHandle;
+    // (undocumented)
+    watch(callback: (rows: PartialProjectedEntityRow<TResult>[]) => void, opts?: WatchRowsOptions<EntityFieldKey<TResult>>): WatchHandle;
+    watchCount(callback: (count: number) => void, opts?: WatchOptions): WatchHandle;
+    watchHits(callback: (hits: Hit[]) => void, opts?: WatchHitsOptions): WatchHandle;
+    watchIds(callback: (ids: string[]) => void, opts?: WatchOptions): WatchHandle;
+    weakComponents(relKinds?: readonly string[]): QueryBuilder<EntityRow>;
+    where(filter: QueryFilter): QueryBuilder<TResult>;
+    // (undocumented)
+    where(field: EntityFieldKey<TResult>, valueOrPredicate: WhereInput): QueryBuilder<TResult>;
+    whereAll(filters: readonly QueryFilter[]): QueryBuilder<TResult>;
+    whereAny(filters: readonly QueryFilter[]): QueryBuilder<TResult>;
+    whereNot(filter: QueryFilter): QueryBuilder<TResult>;
+}
+
+export { QueryFilter }
+
+// @public
+export interface QueryPage<TResult> {
+    // (undocumented)
+    readonly nextCursor?: string;
+    // (undocumented)
+    readonly rows: TResult[];
+}
+
+// @public
+export interface QueryRoot {
+    // (undocumented)
+    allEntities(opts?: SourceOptions): QueryBuilder<EntityRow>;
+    // (undocumented)
+    ids(ids: readonly string[]): QueryBuilder<EntityRow>;
+    // (undocumented)
+    of(typeName: string, opts?: SourceOptions): QueryBuilder<EntityRow>;
+    // (undocumented)
+    ofTypes(typeNames: readonly string[], opts?: SourceOptions): QueryBuilder<EntityRow>;
+    // (undocumented)
+    raw(spec: QuerySpec): QueryAnswer;
+    // (undocumented)
+    rawAsync(spec: QuerySpec): Promise<QueryAnswer>;
+}
+
+export { QueryScore }
+
+export { QuerySpec }
+
+export { QueryStep }
+
+export { QueryTerminal }
+
+// @public
+export interface RawStoredCursor {
+    nativePin: number;
+    // (undocumented)
+    pass?: number | 'thisCommit';
+    // (undocumented)
+    position: ChangedPosition | 'thisCommit';
+    rev: number;
+    // (undocumented)
+    version: number;
+}
+
+// @public
+export interface RecencyOptions {
+    // (undocumented)
+    readonly halfLifeMs: number;
+    // (undocumented)
+    readonly nowMs: number;
+}
+
+export { RelationRow }
+
+export { Row }
+
+export { Schema }
+
+export { SchemaChange }
+
+// @public
+export interface SearchOptions {
+    // (undocumented)
+    readonly phrase?: readonly string[];
+    // (undocumented)
+    readonly prefix?: boolean;
+    // (undocumented)
+    readonly requireAll?: boolean;
+    // (undocumented)
+    readonly topK?: number;
+}
+
+// @public
+export type SettledDurability = {
+    readonly state: 'durable';
+    readonly durableSeq: number;
+} | {
+    readonly state: 'lost';
 };
 
 // @public
-export type FieldType = {
-    readonly type: 'string' | 'number' | 'boolean' | 'any';
-} | {
-    readonly type: 'enum';
-    readonly values: readonly string[];
-} | {
-    readonly type: 'ref';
-    readonly to: readonly string[];
-} | {
-    readonly type: 'list';
-    readonly of: FieldType;
-};
-
-// @public
-export function openDatabase(input: DatabaseOptions): EarsDatabase;
-
-// @public
-export interface RankDeclaration {
-    damping?: number;
-    direction?: EdgeDirection;
-    relations: readonly string[];
-    tolerance?: number;
-    types: readonly string[];
-    weights?: boolean;
+export interface ShortestPathOptions {
+    // (undocumented)
+    readonly dir?: EdgeDirection;
+    // (undocumented)
+    readonly maxHops: number;
+    // (undocumented)
+    readonly relKinds?: readonly string[];
 }
 
 // @public
-export interface RelationRules {
-    acyclic?: boolean;
-    key?: readonly string[];
-    weighted?: boolean;
+export interface SimilarityOptions {
+    // (undocumented)
+    readonly dir?: EdgeDirection;
+    // (undocumented)
+    readonly relKinds?: readonly string[];
 }
 
 // @public
-export interface RowRules {
-    changeOrder?: boolean;
-    embed?: EmbedDeclaration;
-    fields?: Readonly<Record<string, FieldRule>>;
-    indexes?: readonly string[];
-    required: readonly string[];
-    search?: SearchDeclaration;
-    shortCode?: string;
-    substrings?: readonly string[];
+export interface SlowWatchWarning {
+    // (undocumented)
+    readonly costMs: number;
+    // (undocumented)
+    readonly spec?: QuerySpec;
+    // (undocumented)
+    readonly watchId: number;
 }
 
 // @public
-export interface SearchDeclaration {
-    readonly fields: Readonly<Record<string, number>>;
-    readonly stem?: string;
+export type SortDirection = 'asc' | 'desc';
+
+// @public
+export interface SourceOptions {
+    // (undocumented)
+    readonly includeTrashed?: boolean;
+}
+
+// @public
+export type SyncCallback<T> = () => T & (T extends Promise<unknown> ? never : unknown);
+
+// @public
+export interface TemporaryDatabaseHandle {
+    // (undocumented)
+    [Symbol.dispose](): void;
+    // (undocumented)
+    readonly database: EarsDatabase;
+    // (undocumented)
+    dispose(): void;
+    // (undocumented)
+    readonly path: string;
 }
 
 // @public
 export interface TemporaryDatabases {
+    // (undocumented)
     disposeAll(): void;
-    open(schema: EngineSchema): {
-        database: EarsDatabase;
-        dispose(): void;
-    };
+    // (undocumented)
+    open(options?: Omit<DatabaseOptions, 'path'>): TemporaryDatabaseHandle;
 }
+
+export { TransactOptions }
+
+// @public
+export interface TransactReceipt<T = unknown> {
+    // (undocumented)
+    readonly durable: boolean;
+    // (undocumented)
+    readonly readSeq: number;
+    // (undocumented)
+    readonly seq: number | null;
+    // (undocumented)
+    readonly value: T;
+}
+
+// @public
+export interface UnindexedWalkWarning {
+    // (undocumented)
+    readonly accessPath: string;
+    // (undocumented)
+    readonly rowsReturned: number;
+    // (undocumented)
+    readonly rowsScanned: number;
+    // (undocumented)
+    readonly spec: QuerySpec;
+}
+
+// @public
+export interface WatchController {
+    readonly activeCount: number;
+    catchUpCrossProcess(): number[];
+    caughtUp(soon?: boolean): boolean;
+    flushSync(nowMs?: number): number;
+    onSettled(listener: () => void): () => void;
+    settled(): boolean;
+    settledAsync(): Promise<void>;
+    stopAll(): void;
+}
+
+// @public
+export interface WatchHandle {
+    // (undocumented)
+    [Symbol.dispose](): void;
+    // (undocumented)
+    readonly active: boolean;
+    // (undocumented)
+    readonly id: number;
+    // (undocumented)
+    stop(): void;
+}
+
+// @public
+export interface WatchHitsOptions extends WatchOptions, HitsOptions {
+}
+
+// @public
+export type WatchMode = 'declarative' | 'imperative';
+
+// @public
+export interface WatchOptions {
+    readonly adaptiveMultiplier?: number;
+    readonly immediate?: boolean;
+    readonly minGapMs?: number;
+    readonly mode?: WatchMode;
+    readonly onError?: (error: EarsError) => void;
+}
+
+export { WatchPolicyOptions }
+
+export { WatchRegistration }
+
+export { WatchRerun }
+
+// @public
+export interface WatchRowsOptions<TField extends string = string> extends WatchOptions {
+    readonly fields?: readonly TField[];
+}
+
+export { WatchTick }
+
+// @public
+export type WhereInput = string | number | bigint | boolean | null | Uint8Array | Date | FieldPredicate;
 
 ```

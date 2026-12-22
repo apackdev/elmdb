@@ -1,13 +1,11 @@
-# The code the Shuttle models hold, mutated and tested against those models, which the pull request's mutation gate
-# (mutants.yml) doesn't run: weekly, and on a dispatch. It gates nothing. Where a model lets a mutant through, the run
-# fails and the issue labelled `mutants-model` lists it, opened or brought up to date; a run that catches them all
-# closes that issue (scripts/mutants-models.py, docs/architecture/testing.md, Mutation testing).
+# The code the Shuttle models hold, mutated and tested against those models, which the pull request's
+# mutation gate (mutants.yml) doesn't run: runs on a weekly schedule and via `workflow_dispatch`.
+# It gates nothing. Where a model lets a mutant through, the run fails and the issue labelled
+# `mutants-model` lists it, opened or brought up to date; a run that catches them all closes that
+# issue (`scripts/mutants-models.py`, `docs/architecture/testing.md`).
 #
 #   gh workflow run model-mutants.yml                 # every model
-#   gh workflow run model-mutants.yml -f model=builder
-#
-# A model's mutants take a release build each, a minute or two on a runner, and its cases a few seconds each at the
-# schedules asked for: about a hundred mutants in the builder's file, so each model has a job of its own
+#   gh workflow run model-mutants.yml -f model=durability
 name: model mutants
 
 on:
@@ -16,9 +14,11 @@ on:
   workflow_dispatch:
     inputs:
       model:
-        description: "One model (builder, call_reads, unit_slot, watch), or all where empty"
+        description: "One model (locks, durability, lifecycle, invalidation), or all"
+        type: choice
+        options: [all, locks, durability, lifecycle, invalidation]
         required: false
-        default: ""
+        default: all
 
 permissions:
   contents: read
@@ -36,36 +36,35 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        model: [builder, call_reads, unit_slot, watch]
+        model: [locks, durability, lifecycle, invalidation]
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        if: inputs.model == '' || inputs.model == matrix.model
-      - if: inputs.model == '' || inputs.model == matrix.model
+        if: inputs.model == '' || inputs.model == 'all' || inputs.model == matrix.model
+      - if: inputs.model == '' || inputs.model == 'all' || inputs.model == matrix.model
         run: rustup show active-toolchain
-      - if: inputs.model == '' || inputs.model == matrix.model
+      - if: inputs.model == '' || inputs.model == 'all' || inputs.model == matrix.model
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - if: inputs.model == '' || inputs.model == matrix.model
+      - if: inputs.model == '' || inputs.model == 'all' || inputs.model == matrix.model
         uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
         with:
           tool: cargo-mutants@27.1.0,cargo-nextest@0.9.148
-      - if: inputs.model == '' || inputs.model == matrix.model
+      - if: inputs.model == '' || inputs.model == 'all' || inputs.model == matrix.model
         run: python3 scripts/mutants-models.py ${{ matrix.model }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: always() && (inputs.model == '' || inputs.model == matrix.model)
+        if: always() && (inputs.model == '' || inputs.model == 'all' || inputs.model == matrix.model)
         with:
           name: model-mutants-${{ matrix.model }}
           path: target/mutants-models
           if-no-files-found: ignore
 
-  # One issue for every model's survivors: opened or brought up to date where any survived, closed where none did. A
-  # dispatch for one model reports on that model alone, and leaves the issue as it is
   report:
     name: model mutants' issue
     needs: mutants
-    if: always() && !cancelled() && inputs.model == ''
+    if: always() && !cancelled() && (inputs.model == '' || inputs.model == 'all')
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       issues: write
     steps:

@@ -1,5 +1,9 @@
 # Search
 
+> [!WARNING]
+> **Historical v1 reference — superseded by [`v2-design.md`](v2-design.md).**
+> Retained at this path to preserve historical cross-links from `docs/archive/` and `docs/roadmap/`. Consult [`v2-design.md`](v2-design.md) for the current elmdb v2 BM25F, trigram, and HNSW search architecture.
+
 Text and vector indexes, and search as plan steps. Status: text search and fuzzy labels are built
 (`crates/elmdb/src/engine/text/`), vector and hybrid search (`crates/elmdb/src/engine/vector/`), and substring and
 regex search (`crates/elmdb/src/engine/trigram.rs`).

@@ -1,7 +1,6 @@
 # Whether an instruction count depends on the machine: benches/instructions.rs on several runners, compared. Dispatched
 # after a change of the benchmark's allocator, the toolchain, Valgrind or the runner image, since which CPUs a run gets is
-# luck and so can't gate a pull request (docs/architecture/testing.md, Instruction counts). Each job has a time limit,
-# about twice its slowest successful run among the four runs of 2026-11-03, rounded up to five minutes.
+# luck and so can't gate a pull request (docs/architecture/testing.md, Instruction counts).
 name: instruction determinism
 on:
   workflow_dispatch:

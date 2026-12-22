@@ -1,5 +1,9 @@
 # Design
 
+> [!WARNING]
+> **Historical v1 reference — superseded by [`v2-design.md`](v2-design.md).**
+> Retained at this path to preserve historical cross-links from `docs/archive/` and `docs/roadmap/`. Consult [`v2-design.md`](v2-design.md) for the current elmdb v2 architecture and contracts.
+
 elmdb is an embedded database for Node.js and Electron, written in Rust on LMDB. It holds typed entities, their attributes
 and the relations between them, keeps value, text, trigram, vector and rank indexes in the same transaction as the data, runs a read
 as one plan and a write as one batch, and reports what every commit changed.

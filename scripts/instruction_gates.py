@@ -1,14 +1,13 @@
 """What the instruction-count checks hold each operation to, for `diagnostics-overhead.py` and `instruction-determinism.py`."""
 
-# Each case's allowed difference: this share of its count, or this many instructions if more. The floor is what one
-# operation's spans cost with nothing collecting, which `small_write` shows at 172, a span and no more; what the gate is
-# for grows with the rows, past it
+# Each case's allowed difference: this share of its count, or this many instructions if more. The floor covers one
+# operation's disabled-span cached callsite check with nothing collecting; per-row work grows with the corpus past it.
 SHARE = 0.0005
 FLOOR = 300
 GATED = {"key_encode", "value_rebuild", "export", "indexed_limit", "read_bytes", "small_write", "graph", "rank_drain",
          "rank_build"}
-# The tokenizer seeds its hash map per process, which moves a text rebuild's count by a fraction of a percent between
-# runs of one build (`docs/evidence/instruction-counts.md`)
+# The tokenizer (`charabia`) seeds its internal hash maps per process, moving `text_rebuild` by a fraction of a percent
+# between runs of one build (`docs/architecture/testing.md`).
 REPORTED = {"text_rebuild"}
 
 

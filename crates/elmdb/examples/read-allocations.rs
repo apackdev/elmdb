@@ -1,6 +1,7 @@
-//! How many heap allocations, and how many bytes, one of each of the read benchmark's reads makes, counted by dhat
-//! over a hundred of them (three of the read of every row, which dhat slows most) after one warm-up read. Its own
-//! executable, since dhat's allocator is the global one.
+//! Counts heap allocations and bytes allocated per read across the four canonical read workloads
+//! (`field`, `page`, `page_projected`, `all_rows`) using `dhat`, and emits the SHA-256 digest of
+//! each verified answer so `scripts/check-read-profile.py` proves byte-identical answers with Node.
+
 #[path = "../tests/support/reads.rs"]
 mod reads;
 
@@ -19,16 +20,13 @@ fn main() {
     let messages = reads::Messages::new(10_000);
     let mut measurements = Vec::new();
     for workload in messages.workloads() {
-        workload.assert_answer(&messages.db, messages.rows);
-        let request = rmp_serde::to_vec_named(&workload.reads).unwrap();
-        let (answer, answer_sha256) = {
-            let bytes = messages.db.read_bytes(&request).unwrap();
-            (bytes.len(), Sha256::digest(&bytes).iter().map(|byte| format!("{byte:02x}")).collect::<String>())
-        };
+        let canonical = workload.assert_answer(&messages.db, messages.rows);
+        let answer = canonical.len();
+        let answer_sha256: String = Sha256::digest(&canonical).iter().map(|byte| format!("{byte:02x}")).collect();
         let reads: u64 = if workload.name == "all_rows" { 3 } else { 100 };
         let _profiler = dhat::Profiler::builder().testing().build();
         for _ in 0..reads {
-            std::hint::black_box(messages.db.read_bytes(std::hint::black_box(&request)).unwrap());
+            std::hint::black_box(workload.execute_raw(std::hint::black_box(&messages.db)));
         }
         let stats = dhat::HeapStats::get();
         measurements.push(serde_json::json!({

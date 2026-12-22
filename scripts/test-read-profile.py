@@ -23,7 +23,7 @@ def reports():
     for row in allocations["workloads"]:
         row.update(iterations=2, totalAllocations=4, totalAllocatedBytes=80, peakHeapBytes=40)
     for row in codecs["workloads"]:
-        row.update(readSyncNs=[1, 2], decodeNs=[1, 2])
+        row.update(readSyncNs=[1, 2], decodeNs=[0, 0])
     return allocations, codecs
 
 
@@ -44,7 +44,7 @@ class Reports(unittest.TestCase):
             ("negative time", lambda a, c: c["workloads"][0].update(readSyncNs=[-1, 2])),
             ("noninteger time", lambda a, c: c["workloads"][0].update(readSyncNs=[1.5, 2])),
             ("empty samples", lambda a, c: c["workloads"][0].update(readSyncNs=[], decodeNs=[])),
-            ("missing decode sample", lambda a, c: c["workloads"][0].update(decodeNs=[1])),
+            ("missing decode sample", lambda a, c: c["workloads"][0].update(decodeNs=[0])),
         ]
         for name, alter in cases:
             with self.subTest(name=name):

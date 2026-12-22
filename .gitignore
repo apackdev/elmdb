@@ -6,5 +6,7 @@ target-scratch/
 __pycache__/
 # EARS' build (`packages/ears/scripts/build.mjs`)
 packages/ears/dist/
+# ts-rs default export directory (canonical bindings live in crates/elmdb-node/protocol/)
+crates/elmdb/bindings/
 .DS_Store
 .claude/

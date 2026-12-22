@@ -1,10 +1,10 @@
 # The engine over a filesystem that loses what wasn't synced (docs/roadmap/synced-commit.md, phase 5): LazyFS keeps what
 # a process writes in a cache of its own until it is synced, and drops it on a command, as a power loss would. A writer
 # dies part way through its syncs, what it didn't sync is dropped, and the database opened after must hold what its last
-# finished sync held (engine/tests/power_loss.rs, a_filesystem_that_drops_what_was_not_synced_...). Run again with the
-# writer's pin turned off, the test must fail: so each run shows it can. Then LazyFS tears a write in the middle, part of
+# finished sync held (`crates/elmdb/tests/power_loss.rs`, a_filesystem_that_drops_what_was_not_synced_...). Run again with the
+# writer's durability turned off, the test must fail: so each run shows it can. Then LazyFS tears a write in the middle, part of
 # it persisted, and crashes, and the same holds (a_filesystem_that_tears_a_write_...). Each night, on a dispatch, and on
-# a pull request that changes this job or the test it runs.
+# a pull request that changes this job, the test, or durability/LMDB storage code.
 name: lossy filesystem
 
 on:
@@ -12,9 +12,6 @@ on:
     - cron: "41 4 * * *"
   workflow_dispatch:
   pull_request:
-    paths:
-      - .github/workflows/lossy-filesystem.yml
-      - crates/elmdb/src/engine/tests/power_loss.rs
 
 permissions:
   contents: read
@@ -27,7 +24,7 @@ jobs:
     env:
       # LazyFS at a commit read before it was pinned (2026-11-12)
       LAZYFS_COMMIT: 3edad01aa936b81fed9bd64e47e725fc5ef6c977
-      TEST: engine::tests::power_loss::a_filesystem_that_drops_what_was_not_synced_leaves_each_database_at_its_last_sync
+      TEST: a_filesystem_that_drops_what_was_not_synced_leaves_each_database_at_its_last_sync
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: rustup show active-toolchain
@@ -45,7 +42,7 @@ jobs:
           (cd "$RUNNER_TEMP/lazyfs/lazyfs" && ./build.sh)
 
       - name: The tests, built before the filesystem is mounted
-        run: cargo test -p elmdb --lib --no-run
+        run: cargo test -p elmdb --features failpoints --test power_loss --no-run
 
       - name: LazyFS mounted, and the scripts that drop what wasn't synced, tear a write, and mount it again
         run: |
@@ -67,6 +64,9 @@ jobs:
           log_all_operations=false
           logfile=""
           EOF
+          # torn-seq commands do not read faults-done.fifo; omitting fifo_path_completed stops LazyFS's fault worker
+          # from blocking on open(faults-done.fifo, O_WRONLY) after a fresh remount.
+          sed 's|^fifo_path_completed=.*|fifo_path_completed=""|' "$RUNNER_TEMP/lazyfs.toml" > "$RUNNER_TEMP/lazyfs-seq.toml"
           # Mounts LazyFS with the config it is given, once whatever was mounted is gone: one that crashed as it tore a
           # write leaves its mount behind it
           cat > "$RUNNER_TEMP/mount.sh" <<EOF
@@ -81,6 +81,7 @@ jobs:
           # Drops what wasn't synced, waits for LazyFS to say it has, and drops the kernel's copy of what it read, so
           # the next read is LazyFS's
           cat > "$RUNNER_TEMP/lose.sh" <<EOF
+          set -eu
           echo "lazyfs::clear-cache" > "$fifo"
           read -r said < "$done_fifo"
           sudo sh -c 'echo 1 > /proc/sys/vm/drop_caches'
@@ -88,14 +89,36 @@ jobs:
           # Mounts LazyFS again told to tear the given write to the given file, named on the mount: split in three, the
           # first part and the last persisted, and LazyFS crashed, as a loss of power in the middle of a write leaves it
           cat > "$RUNNER_TEMP/arm.sh" <<EOF
+          set -eu
           file="$root\${1#$mnt}"
           cp "$RUNNER_TEMP/lazyfs.toml" "$RUNNER_TEMP/torn.toml"
           printf '[[injection]]\ntype="torn-op"\nfile="%s"\noccurrence=%s\nparts=3\npersist=[1,3]\n' "\$file" "\$2" >> "$RUNNER_TEMP/torn.toml"
           sh "$RUNNER_TEMP/mount.sh" "$RUNNER_TEMP/torn.toml"
           EOF
+          # Arms a LazyFS torn-seq fault on the given file on the mount via the control FIFO, persisting
+          # only the listed data-page writes before crashing LazyFS (dropping later writes & meta pages)
+          cat > "$RUNNER_TEMP/arm-seq.sh" <<EOF
+          set -eu
+          file="$root\${1#$mnt}"
+          cmd="lazyfs::torn-seq::op=write::file=\$file::persist=\$2::occurrence=1"
+          before=\$(wc -l < "$RUNNER_TEMP/lazyfs.log" 2>/dev/null || echo 0)
+          echo "\$cmd" > "$fifo"
+          for _ in \$(seq 1 50); do
+            tail -n +\$((before + 1)) "$RUNNER_TEMP/lazyfs.log" 2>/dev/null | grep -Fq "configured successfully '\$cmd'" && exit 0
+            sleep 0.05
+          done
+          echo "failed to arm torn-seq: \$cmd" >&2
+          exit 1
+          EOF
           # Mounts LazyFS again as it was, after the tear, the kernel's copy of the files dropped
           cat > "$RUNNER_TEMP/heal.sh" <<EOF
+          set -eu
           sh "$RUNNER_TEMP/mount.sh" "$RUNNER_TEMP/lazyfs.toml"
+          sudo sh -c 'echo 1 > /proc/sys/vm/drop_caches'
+          EOF
+          cat > "$RUNNER_TEMP/heal-seq.sh" <<EOF
+          set -eu
+          sh "$RUNNER_TEMP/mount.sh" "$RUNNER_TEMP/lazyfs-seq.toml"
           sudo sh -c 'echo 1 > /proc/sys/vm/drop_caches'
           EOF
 
@@ -105,25 +128,40 @@ jobs:
           ELMDB_LOSSY_LOSE: ${{ runner.temp }}/lose.sh
         run: |
           mkdir -p "$ELMDB_LOSSY_DIR"
-          cargo test -p elmdb --lib -- --ignored --exact "$TEST" --nocapture --test-threads=1
+          log=$(mktemp)
+          cargo test -p elmdb --features failpoints --test power_loss -- --ignored --exact "$TEST" --nocapture --test-threads=1 --color never 2>&1 | tee "$log"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed;' "$log"
+          rm -f "$log"
 
-      - name: Without the pin it doesn't, so the test above can fail
+      - name: Each database opens at its writer's last waitDurable barrier
         env:
-          ELMDB_LOSSY_DIR: ${{ runner.temp }}/lazyfs.mnt/unpinned
+          ELMDB_LOSSY_DIR: ${{ runner.temp }}/lazyfs.mnt/wait-durable
           ELMDB_LOSSY_LOSE: ${{ runner.temp }}/lose.sh
-          ELMDB_LOSSY_UNPINNED: "1"
+          WAIT_DURABLE_TEST: a_filesystem_that_drops_what_was_not_synced_honors_wait_durable_barrier
+        run: |
+          mkdir -p "$ELMDB_LOSSY_DIR"
+          log=$(mktemp)
+          cargo test -p elmdb --features failpoints --test power_loss -- --ignored --exact "$WAIT_DURABLE_TEST" --nocapture --test-threads=1 --color never 2>&1 | tee "$log"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed;' "$log"
+          rm -f "$log"
+
+      - name: Without fsync it doesn't, so the clear-cache test above can fail
+        env:
+          ELMDB_LOSSY_DIR: ${{ runner.temp }}/lazyfs.mnt/unsynced
+          ELMDB_LOSSY_LOSE: ${{ runner.temp }}/lose.sh
+          ELMDB_LOSSY_UNSYNCED: "1"
         run: |
           mkdir -p "$ELMDB_LOSSY_DIR"
           # Only the failure of the database's check counts: what it held against what its last sync held. Another
           # failure, a writer that never synced or a script that broke, says nothing of the test
-          if cargo test -p elmdb --lib -- --ignored --exact "$TEST" --nocapture --test-threads=1 > unpinned.log 2>&1; then
-            cat unpinned.log
-            echo "::error::the test passed with the writer's pin turned off: it can't tell a torn database from a whole one"
+          if cargo test -p elmdb --features failpoints --test power_loss -- --ignored --exact "$TEST" --nocapture --test-threads=1 > unsynced.log 2>&1; then
+            cat unsynced.log
+            echo "::error::the clear-cache test passed without fsync: it can't tell a lost write from a synced one"
             exit 1
           fi
-          cat unpinned.log
-          if ! grep -Eq "round [0-9]+, synced at [0-9]+" unpinned.log; then
-            echo "::error::the test failed with the pin off, but not at the database's check"
+          cat unsynced.log
+          if ! grep -Eq "round [0-9]+, synced at [0-9]+" unsynced.log; then
+            echo "::error::the clear-cache negative control failed, but not at the database's check"
             exit 1
           fi
 
@@ -132,10 +170,13 @@ jobs:
           ELMDB_TORN_DIR: ${{ runner.temp }}/lazyfs.mnt/torn
           ELMDB_TORN_ARM: ${{ runner.temp }}/arm.sh
           ELMDB_TORN_HEAL: ${{ runner.temp }}/heal.sh
-          TORN: engine::tests::power_loss::a_filesystem_that_tears_a_write_leaves_each_database_at_its_last_sync
+          TORN: a_filesystem_that_tears_a_write_leaves_each_database_at_its_last_sync
         run: |
           mkdir -p "$ELMDB_TORN_DIR"
-          cargo test -p elmdb --lib -- --ignored --exact "$TORN" --nocapture --test-threads=1
+          log=$(mktemp)
+          cargo test -p elmdb --features failpoints --test power_loss -- --ignored --exact "$TORN" --nocapture --test-threads=1 --color never 2>&1 | tee "$log"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed;' "$log"
+          rm -f "$log"
 
       - name: LazyFS's log
         if: always()

@@ -3,6 +3,7 @@ from pathlib import Path
 import tempfile
 
 from callgrind import allocator_instructions, grew_most, linked_for_valgrind, nothing_counted
+from instruction_gates import GATED, REPORTED, allowed_growth, undeclared_or_missing
 
 FILE = """# callgrind format
 events: Ir Dr Dw
@@ -42,7 +43,6 @@ with tempfile.TemporaryDirectory() as scratch:
     # What the scripts refuse: nothing found reads as 0, and a report says there was nothing to read
     assert allocator_instructions(scratch) == 0
     assert "no Callgrind files" in grew_most(scratch, "off")
-print("ok")
 
 # The link Valgrind reads follows whatever flags the environment holds, and leaves the rest of it as it is
 assert linked_for_valgrind({"A": "b"}) == {"A": "b", "RUSTFLAGS": "-C link-arg=-Wl,-z,norelro"}
@@ -52,3 +52,12 @@ assert linked_for_valgrind({"RUSTFLAGS": "--cfg x"})["RUSTFLAGS"] == "--cfg x -C
 assert nothing_counted([0, 0, 0])
 assert not nothing_counted([0, 783, 0])
 assert not nothing_counted([])
+
+# Instruction gates enforce complete coverage of GATED and refuse undeclared cases
+assert undeclared_or_missing(GATED | REPORTED) == []
+assert undeclared_or_missing(GATED) == []
+assert any("undeclared" in msg or "neither gated" in msg for msg in undeclared_or_missing(GATED | {"mystery"}))
+assert any("didn't run" in msg for msg in undeclared_or_missing(GATED - {"small_write"}))
+assert allowed_growth(100) == 300
+assert allowed_growth(1_000_000) == 500
+print("ok")

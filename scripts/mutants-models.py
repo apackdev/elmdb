@@ -1,36 +1,64 @@
 """Mutate the code the Shuttle models hold, and test each mutant against those models, which no other run does.
 
-`python3 scripts/mutants-models.py [MODEL ...] [--iterations N] [--jobs J] [--list]`: for each model named (all by default),
-cargo-mutants over the one file the model holds, built with `--cfg shuttle` in release, each mutant tested by that
-model's cases alone, at `N` schedules (`ELMDB_SHUTTLE_ITERATIONS`). A mutant that survives is tested once more at ten
-times the schedules, since Shuttle's are random and a weak mutant can pass one run by chance. Exits nonzero when one
-survives both, and writes `target/mutants-models/report.md`, which the weekly workflow (`.github/workflows/
-model-mutants.yml`) files as an issue.
+`python3 scripts/mutants-models.py [MODEL ...] [--iterations N] [--jobs J] [--list]`: for each model named (all by
+default), cargo-mutants over the modelled source scope, built with `--cfg shuttle` on `--profile model-mutants`
+(optimized without LTO), each mutant tested by that model's `--lib` cases alone at `N` schedules
+(`ELMDB_SHUTTLE_ITERATIONS`). A mutant that survives is tested once more at ten times the schedules, since Shuttle's
+schedules are randomized. Exits nonzero when one survives both, and writes `target/mutants-models/report.md`, which
+`.github/workflows/model-mutants.yml` files as an issue.
 
 The per-pull-request gate (`scripts/mutants-in-diff.py`) tests mutants against the suite a plain build runs, which
-holds none of the models: so `.cargo/mutants.toml` excludes from it what only a model tells apart, saying so. This run
-is what checks those exclusions. It reads the source's `// mutant-skip:` comments, each naming a mutant no input tells
-from the code, and none of `.cargo/mutants.toml`'s: a mutant that file excludes because "the model holds it" is tested
-here, and reported where the model doesn't.
+holds none of the models. This script excludes lines compiled out under `--cfg shuttle` (`shuttle-linux`), reads
+inline `// mutant-skip:` comments (not `.cargo/mutants.toml`'s), and checks each model's concurrency scope.
 
 A timeout is caught: a mutant that hangs a model's schedule is one the model tells apart. A mutant whose test allocates
-without end would take the machine, so on Linux each test runs under a limit of its address space.
+without end would take the machine, so on Linux each test runs under an 8 GiB virtual-memory cap.
 """
 import argparse
+import importlib.util
+import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+import time
 import tomllib
 
-# Each model, the one file it holds, and the filter that runs its cases alone
+# Load `compiled_out` from `scripts/mutants-in-diff.py` so compiled-out `#[cfg(not(any(loom, shuttle)))]`
+# and `#[cfg(loom)]` blocks are never mutated under `--cfg shuttle`.
+_MID_SPEC = importlib.util.spec_from_file_location("mutants_in_diff", Path(__file__).with_name("mutants-in-diff.py"))
+assert _MID_SPEC and _MID_SPEC.loader
+_mid = importlib.util.module_from_spec(_MID_SPEC)
+_MID_SPEC.loader.exec_module(_mid)
+
+# Each model: (source file, test package, nextest regex prefix, optional --re scope regex for modelled methods)
 MODELS = {
-    "builder": ("crates/elmdb/src/engine/builder.rs", "engine::builder::model"),
-    "call_reads": ("crates/elmdb/src/store/call_reads.rs", "store::call_reads::model"),
-    "unit_slot": ("crates/elmdb/src/store/unit_slot.rs", "store::unit_slot::model"),
-    "watch": ("crates/elmdb/src/engine/watch.rs", "engine::watch::model"),
+    "locks": (
+        "crates/elmdb-storage/src/locks.rs",
+        "elmdb-storage",
+        "locks::model",
+        r"(tracker::|DomainToken|SchemaEpochLock|WriterLock|MetaLock(?:<[^>]+>)?::(new_in_scope|lock)|MetaRwLock)",
+    ),
+    "durability": (
+        "crates/elmdb-hardwood/src/durability.rs",
+        "elmdb-hardwood",
+        "durability::model",
+        r"(?:DurabilityWorker::(spawn_with_backend|try_enqueue|shutdown)|Drop for (?:DurabilityWorker|WaitSender|WorkerExitGuard)|WaitSender::send|DurabilityWaitHandle::(pair|wait)|durable_watermark_for|settle_waiter|fail_all_with)",
+    ),
+    "lifecycle": (
+        "crates/elmdb/src/lifecycle.rs",
+        "elmdb",
+        "lifecycle::model",
+        None,
+    ),
+    "invalidation": (
+        "crates/elmdb-invalidation/src/lib.rs",
+        "elmdb-invalidation",
+        "model",
+        r"LiveQueryHub::(register_query_watch\b|rerun_query_watch\b|unregister_watch|notify_commit|notify_schema_change_with_maint|stop_watches)",
+    ),
 }
 
 parser = argparse.ArgumentParser()
@@ -65,25 +93,93 @@ if sys.platform == "linux":
     env["CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER"] = str(guard)
 
 
-def run(name, path, filter, iterations, only=None):
+def compiled_out_excludes(path):
+    """Regexes excluding lines compiled out under `--cfg shuttle` on Linux."""
+    lines = sorted(_mid.compiled_out(root, path, "shuttle-linux"))
+    if not lines:
+        return []
+    line_alts = "|".join(str(n) for n in lines)
+    return [f"^{re.escape(path)}:({line_alts}):"]
+
+
+def source_package(path):
+    """Return the Cargo package name that owns `path`."""
+    manifest = Path(path).resolve()
+    for parent in manifest.parents:
+        toml_path = parent / "Cargo.toml"
+        if toml_path.exists():
+            pkg = tomllib.loads(toml_path.read_text()).get("package", {}).get("name")
+            if pkg:
+                return pkg
+    sys.exit(f"could not determine Cargo package for {path}")
+
+
+def run(name, path, package, test_filter, scope_re, iterations, only=None):
     """cargo-mutants over `path`, `only` the mutants named if given: the names of those that survived"""
     output = out / name
+    run_env = {**env, "ELMDB_SHUTTLE_ITERATIONS": str(iterations)}
+    nextest_filter = f"test(/^{re.escape(test_filter)}::/)"
+    cross_package = source_package(path) != package
+
     command = [
-        "cargo", "mutants", "--no-config", "--file", path, "--test-package", "elmdb", "--test-tool", "nextest",
-        "--profile", "release", "--timeout-multiplier", "3", "--jobs", args.jobs, "--output", str(output),
+        "cargo", "mutants", "--no-config", "--file", path, "--test-package", package, "--test-tool", "nextest",
+        "--profile", "model-mutants", "--jobs", args.jobs, "--output", str(output),
     ]
-    for pattern in skips:
+    if cross_package and not args.list:
+        # cargo-mutants runs its own baseline against the mutated crate before `--test-package`,
+        # which has 0 tests matching `test_filter` when the model lives in a separate test crate
+        # (e.g. `elmdb-storage` mutated, tested by `elmdb-sim::durability_model`). Measure and
+        # verify the real baseline in `package` directly and pass an explicit timeout.
+        baseline_cmd = [
+            "cargo", "nextest", "run", "--cargo-profile", "model-mutants",
+            "--package", package, "--profile", "model-mutants", "--lib", "-E", nextest_filter,
+        ]
+        t0 = time.monotonic()
+        base = subprocess.run(baseline_cmd, env=run_env)
+        base_secs = time.monotonic() - t0
+        if base.returncode != 0:
+            sys.exit(f"unmutated baseline failed in {package} ({test_filter}) with exit code {base.returncode}")
+        timeout_secs = max(60, int(base_secs * 3) + 30)
+        command += ["--baseline", "skip", "--timeout", str(timeout_secs)]
+    else:
+        command += ["--timeout-multiplier", "3"]
+    for pattern in skips + compiled_out_excludes(path):
         command += ["--exclude-re", pattern]
-    for mutant in only or []:
-        command += ["--re", f"^{re.escape(mutant)}$"]
+    if only is not None:
+        for mutant in only:
+            command += ["--re", f"^{re.escape(mutant)}$"]
+    elif scope_re:
+        command += ["--re", scope_re]
     if args.list:
         command.append("--list")
-    command += ["--", "-E", f"test(/^{re.escape(filter)}::/)"]
-    run_env = {**env, "ELMDB_SHUTTLE_ITERATIONS": str(iterations)}
+    command += ["--", "--profile", "model-mutants", "--lib", "-E", nextest_filter]
+    if args.list:
+        finished = subprocess.run(command, env=run_env, capture_output=True, text=True)
+        sys.stdout.write(finished.stdout)
+        sys.stderr.write(finished.stderr)
+        if finished.returncode != 0:
+            sys.exit(f"cargo-mutants --list failed on {path} with exit code {finished.returncode}")
+        listed = [line.strip() for line in finished.stdout.splitlines() if line.strip()]
+        if not listed:
+            sys.exit(f"cargo-mutants --list matched zero mutants for {name} ({path}); check scope_re")
+        return []
     finished = subprocess.run(command, env=run_env)
     # 0: all caught; 2: a mutant missed; 3: a timeout, which is caught here
     if finished.returncode not in (0, 2, 3):
         sys.exit(f"cargo-mutants failed on {path} with exit code {finished.returncode}: its log is in {output}")
+    outcomes_path = output / "mutants.out/outcomes.json"
+    if not outcomes_path.exists():
+        sys.exit(f"cargo-mutants produced no outcomes.json for {name} ({path}): its log is in {output}")
+    outcomes = json.loads(outcomes_path.read_text()).get("outcomes", [])
+    mutant_outcomes = [o for o in outcomes if o.get("scenario") != "Baseline"]
+    if not mutant_outcomes:
+        sys.exit(f"cargo-mutants tested zero mutants for {name} ({path}); check scope_re")
+    for outcome in mutant_outcomes:
+        log_path = outcome.get("log_path")
+        if log_path:
+            full_log = output / "mutants.out" / log_path
+            if full_log.exists() and _mid.DAMAGED.search(full_log.read_text(errors="replace")):
+                sys.exit(f"damaged build copy detected in {full_log} while testing {name}")
     missed = output / "mutants.out/missed.txt"
     return [line.strip() for line in missed.read_text().splitlines() if line.strip()] if missed.exists() else []
 
@@ -91,15 +187,15 @@ def run(name, path, filter, iterations, only=None):
 report = ["# Mutants the Shuttle models don't catch", ""]
 survived = 0
 for name in models:
-    path, filter = MODELS[name]
-    missed = run(name, path, filter, args.iterations)
+    path, package, test_filter, scope_re = MODELS[name]
+    missed = run(name, path, package, test_filter, scope_re, args.iterations)
     if args.list:
         continue
     # Each again, alone, at ten times the schedules: one that survives that is reported. A name in `missed.txt` is
     # the whole of what `--re` matches: its file, line and column, and what it replaces
-    again = run(f"{name}-again", path, filter, args.iterations * 10, only=missed) if missed else []
+    again = run(f"{name}-again", path, package, test_filter, scope_re, args.iterations * 10, only=missed) if missed else []
     survived += len(again)
-    report.append(f"## `{name}`: `{path}`, held by `{filter}`")
+    report.append(f"## `{name}`: `{path}`, held by `{package}` (`{test_filter}`)")
     report.append("")
     if again:
         report += [f"- `{mutant}`" for mutant in again]

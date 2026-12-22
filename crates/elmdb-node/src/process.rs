@@ -1,6 +1,9 @@
-//! One elmdb binary per process. Claims are kernel-owned and disappear at process exit: an abstract Unix socket
-//! on Linux, a receive right at a reserved task-local Mach name on macOS, and a named event on Windows. No account
-//! database, home directory, temporary file, cleanup thread or /proc mount participates in claim acquisition.
+//! One elmdb binary per process. Claims are kernel-owned and disappear at process exit or `SIGKILL`:
+//! - Linux: an abstract Unix socket derived from `AT_RANDOM` + PID (zero filesystem dependencies).
+//! - macOS / other Unix: a per-open-file-description `flock(LOCK_EX | LOCK_NB)` lock on a
+//!   process-identity-scoped claim file derived from kernel process start time (`proc_pidinfo`),
+//!   with zero Mach port collisions and zero binary-loader symbol hacks.
+//! - Windows: a per-process named event (`CreateEventW`) scoped by PID + kernel process creation time.
 
 use std::io;
 use std::sync::Mutex;
@@ -11,17 +14,18 @@ use crate::Code;
 
 #[cfg(target_os = "linux")]
 type Claim = std::os::unix::net::UnixDatagram;
-#[cfg(target_os = "macos")]
-type Claim = MachClaim;
+#[cfg(all(unix, not(target_os = "linux")))]
+type Claim = UnixFlockClaim;
 #[cfg(windows)]
 type Claim = std::os::windows::io::OwnedHandle;
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+#[cfg(not(any(unix, windows)))]
 type Claim = ();
 
 #[cfg(target_os = "linux")]
 fn claim_address() -> io::Result<std::os::unix::net::SocketAddr> {
-    use sha2::{Digest, Sha256};
     use std::os::linux::net::SocketAddrExt;
+
+    use sha2::{Digest, Sha256};
     // AT_RANDOM is installed by the ELF loader and shared by every binary in this process. Hash its 16 bytes:
     // publishing them directly would expose random material also used by libc's stack protector. Including the PID
     // distinguishes forked children; fresh exec randomness distinguishes equal PIDs in containers sharing a netns.
@@ -52,45 +56,168 @@ fn acquire_claim() -> io::Result<Claim> {
     })
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(unix, not(target_os = "linux")))]
 #[derive(Debug)]
-struct MachClaim(u32);
-
-#[cfg(target_os = "macos")]
-unsafe extern "C" {
-    static mach_task_self_: u32;
-    fn mach_port_allocate_name(task: u32, right: u32, name: u32) -> i32;
-    fn mach_port_mod_refs(task: u32, name: u32, right: u32, delta: i32) -> i32;
+struct UnixFlockClaim {
+    file: std::fs::File,
+    path: std::path::PathBuf,
 }
 
-#[cfg(target_os = "macos")]
-impl Drop for MachClaim {
+#[cfg(all(unix, not(target_os = "linux")))]
+fn same_file_inode(file: &std::fs::File, path: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (file.metadata(), std::fs::metadata(path)) {
+        (Ok(fm), Ok(pm)) => fm.dev() == pm.dev() && fm.ino() == pm.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+impl Drop for UnixFlockClaim {
     fn drop(&mut self) {
-        // SAFETY: this claim uniquely owns one receive right in the current task. Reducing its reference count
-        // destroys that right. Static successful claims are never dropped; this also permits isolated unit tests.
-        unsafe { mach_port_mod_refs(mach_task_self_, self.0, 1, -1) };
+        // Unlink strictly BEFORE releasing `flock` / closing `fd` (and only if the path still points
+        // to our inode) so a concurrent claimer never unlinks a fresh claimer's file.
+        if same_file_inode(&self.file, &self.path) {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn unix_claim_dir() -> std::path::PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        // `_CS_DARWIN_USER_TEMP_DIR` returns the kernel/App-Sandbox writable user temp directory
+        // independent of mutable JS `process.env.TMPDIR`.
+        let mut buf = [0u8; 1024];
+        // SAFETY: `confstr` writes at most `buf.len()` bytes including NUL into `buf`.
+        let len = unsafe { libc::confstr(libc::_CS_DARWIN_USER_TEMP_DIR, buf.as_mut_ptr().cast(), buf.len()) };
+        if len > 1 && len <= buf.len() {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let raw = &buf[..len - 1];
+            let p = std::path::PathBuf::from(OsStr::from_bytes(raw));
+            if p.is_dir() {
+                return p;
+            }
+        }
+    }
+    std::env::temp_dir()
 }
 
 #[cfg(target_os = "macos")]
-fn acquire_claim() -> io::Result<Claim> {
-    // Reserve one name in this task's IPC table, not launchd's service namespace. The nonzero generation is a legal
-    // Mach name. All copies must use exactly this name, even if occupied by an unrelated component: fail closed
-    // rather than selecting another name and admitting two LMDB implementations. No filesystem or entitlement to
-    // register a launchd service is needed. The slot and receive right are reclaimed with the task, including SIGKILL.
-    const NAME: u32 = 0x000e_1d03;
-    const RECEIVE: u32 = 1;
-    // SAFETY: mach_task_self names our live task; RECEIVE and NAME describe a new task-owned receive right.
-    match unsafe { mach_port_allocate_name(mach_task_self_, RECEIVE, NAME) } {
-        0 => Ok(MachClaim(NAME)),
-        libc::KERN_NAME_EXISTS => Err(io::Error::new(io::ErrorKind::WouldBlock, "the process claim name is occupied")),
-        status => Err(io::Error::other(format!("cannot reserve the Mach process claim (status {status})"))),
+fn process_identity_bytes() -> io::Result<Vec<u8>> {
+    let pid = std::process::id() as libc::c_int;
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `info` is a valid `proc_bsdinfo` out-buffer of `size` bytes for the current PID.
+    let rc = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, info.as_mut_ptr().cast(), size) };
+    if rc == size {
+        // SAFETY: `proc_pidinfo` returned `size`, populating all fields of `proc_bsdinfo`.
+        let info = unsafe { info.assume_init() };
+        let mut out = Vec::with_capacity(20);
+        out.extend_from_slice(&pid.to_ne_bytes());
+        out.extend_from_slice(&info.pbi_start_tvsec.to_ne_bytes());
+        out.extend_from_slice(&info.pbi_start_tvusec.to_ne_bytes());
+        return Ok(out);
+    }
+    Ok(pid.to_ne_bytes().to_vec())
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn process_identity_bytes() -> io::Result<Vec<u8>> {
+    Ok(std::process::id().to_ne_bytes().to_vec())
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn claim_file_path() -> io::Result<std::path::PathBuf> {
+    use sha2::{Digest, Sha256};
+
+    let identity = process_identity_bytes()?;
+    let mut digest = Sha256::new();
+    digest.update(b"elmdb-binding-process-claim-flock-v2");
+    digest.update(&identity);
+    let hash = digest.finalize();
+    let mut hex = String::with_capacity(16);
+    for byte in &hash[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    let dir = unix_claim_dir();
+    Ok(dir.join(format!("elmdb-claim-{}-{hex}.lock", std::process::id())))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn sweep_dead_pid_claim_files(dir: &std::path::Path, my_pid: u32) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut checked = 0usize;
+    for entry in entries.flatten() {
+        if checked >= 64 {
+            break;
+        }
+        let Some(name) = entry.file_name().into_string().ok() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix("elmdb-claim-") else {
+            continue;
+        };
+        let Some(pid_str) = rest.split('-').next() else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<libc::pid_t>() else {
+            continue;
+        };
+        if pid <= 0 || pid == my_pid as libc::pid_t {
+            continue;
+        }
+        checked += 1;
+        // SAFETY: `pid > 0`; `kill(pid, 0)` only checks process existence and sends no signal.
+        let rc = unsafe { libc::kill(pid, 0) };
+        if rc == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn acquire_claim() -> io::Result<Claim> {
-    Err(io::Error::new(io::ErrorKind::Unsupported, "process claims require Linux, macOS or Windows"))
+    use std::os::fd::AsRawFd;
+
+    let path = claim_file_path()?;
+    if let Some(dir) = path.parent() {
+        sweep_dead_pid_claim_files(dir, std::process::id());
+    }
+    // Retry briefly if an expiring claimer unlinked `path` between our `open` and `flock`.
+    for _ in 0..8 {
+        let file = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&path)?;
+        // SAFETY: `file.as_raw_fd()` is a live open file descriptor owned by `file`.
+        // mutant-skip: replace \| with \^ in acquire_claim
+        // `LOCK_EX` and `LOCK_NB` are distinct single-bit flock flags; `|` and `^` join them identically.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EWOULDBLOCK) || err.raw_os_error() == Some(libc::EAGAIN) {
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "the process is already claimed"));
+            }
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if !same_file_inode(&file, &path) {
+            drop(file);
+            continue;
+        }
+        return Ok(UnixFlockClaim { file, path });
+    }
+    Err(io::Error::other("could not stabilize process claim lock file"))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn acquire_claim() -> io::Result<Claim> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "process claims require Unix or Windows"))
 }
 
 #[cfg(windows)]
@@ -116,8 +243,26 @@ fn acquire_event(name: &str) -> io::Result<Claim> {
 }
 
 #[cfg(windows)]
+fn claim_event_name(pid: u32, ok: i32, high: u32, low: u32) -> String {
+    if ok != 0 {
+        format!("Local\\elmdb-binding-{pid}-{high:08x}-{low:08x}")
+    } else {
+        format!("Local\\elmdb-binding-{pid}-0")
+    }
+}
+
+#[cfg(windows)]
 fn acquire_claim() -> io::Result<Claim> {
-    acquire_event(&format!("Local\\elmdb-binding-{}", std::process::id()))
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+    let mut creation = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut exit = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut kernel = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut user = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    // SAFETY: `GetCurrentProcess()` returns a valid pseudo-handle and all 4 FILETIME out-pointers are valid.
+    let ok = unsafe { GetProcessTimes(GetCurrentProcess(), &mut creation, &mut exit, &mut kernel, &mut user) };
+    acquire_event(&claim_event_name(std::process::id(), ok, creation.dwHighDateTime, creation.dwLowDateTime))
 }
 
 /// Keep the accepted Windows image and its static claim mapped after its first worker unloads it. A leaked claim
@@ -166,18 +311,13 @@ fn refusal(claimed: io::Result<()>) -> std::result::Result<(), (&'static str, St
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
             let mine = process_path::get_dylib_path()
                 .map_or_else(|| "an unknown file".to_owned(), |p| p.display().to_string());
-            #[cfg(target_os = "macos")]
-            let message = format!(
-                "The Mach process claim name is occupied, so {mine} can't open a database. Another elmdb binary or an unrelated component may own it. Ensure only one elmdb package is loaded; if the collision persists, report the conflicting component"
-            );
-            #[cfg(not(target_os = "macos"))]
             let message = format!(
                 "Another elmdb binary already claimed this process, so {mine} can't open a database. Load one elmdb package"
             );
-            Err(("ALREADY_LOADED", message))
+            Err((elmdb::ErrorCode::AlreadyLoaded.as_str(), message))
         }
         Err(error) => Err((
-            "IO",
+            elmdb::ErrorCode::Io.as_str(),
             format!("Cannot claim this process: {error}. Ensure the operating system permits the process claim"),
         )),
     }
@@ -257,5 +397,36 @@ mod tests {
         assert_eq!(acquire_claim().unwrap_err().kind(), io::ErrorKind::WouldBlock);
         drop(first);
         acquire_claim().unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_claim_does_not_collide_with_legacy_mach_port_name() {
+        unsafe extern "C" {
+            static mach_task_self_: u32;
+            fn mach_port_allocate_name(task: u32, right: u32, name: u32) -> i32;
+            fn mach_port_mod_refs(task: u32, name: u32, right: u32, delta: i32) -> i32;
+        }
+        const LEGACY_MACH_NAME: u32 = 0x000e_1d03;
+        const RECEIVE: u32 = 1;
+        let _claiming = CHILDREN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Occupy the exact Mach port name that used to collide in Electron/Chrome processes.
+        // SAFETY: `mach_task_self_` is our live task; we release the right below if allocated.
+        let rc = unsafe { mach_port_allocate_name(mach_task_self_, RECEIVE, LEGACY_MACH_NAME) };
+        let claim = acquire_claim().expect("per-OFD flock claim must never collide with Mach ports");
+        drop(claim);
+        if rc == 0 {
+            // SAFETY: We allocated `LEGACY_MACH_NAME` above and release it exactly once.
+            unsafe {
+                mach_port_mod_refs(mach_task_self_, LEGACY_MACH_NAME, RECEIVE, -1);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_claim_event_name_includes_creation_time_when_available() {
+        assert_eq!(claim_event_name(42, 1, 0x01d9_abcd, 0x1234_5678), "Local\\elmdb-binding-42-01d9abcd-12345678");
+        assert_eq!(claim_event_name(42, 0, 0x01d9_abcd, 0x1234_5678), "Local\\elmdb-binding-42-0");
     }
 }

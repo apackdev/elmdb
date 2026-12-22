@@ -22,6 +22,8 @@ const PYTHON: &str = "python3";
 /// Where the readings a step writes for a later one go
 const READINGS: &str = "target/pre-push";
 
+const NONZERO_TESTS: &str = "<nonzero-tests>";
+
 /// One check: what it is called, the command it runs from the workspace root with what it adds to the environment,
 /// where its standard output goes when a later step reads it, and what that output must hold for the check to count
 struct Step {
@@ -42,7 +44,7 @@ const FIRST: &[Step] = &[
     step("format", &["cargo", "fmt", "--all", "--check"]),
     step("clippy", &["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]),
     step(
-        "clippy with diagnostics",
+        "clippy (diagnostics)",
         &[
             "cargo",
             "clippy",
@@ -58,74 +60,185 @@ const FIRST: &[Step] = &[
             "warnings",
         ],
     ),
+    step(
+        "clippy (failpoints)",
+        &["cargo", "clippy", "--workspace", "--all-targets", "--features", "elmdb/failpoints", "--", "-D", "warnings"],
+    ),
+    step(
+        "clippy (op-counts)",
+        &[
+            "cargo",
+            "clippy",
+            "-p",
+            "elmdb",
+            "-p",
+            "elmdb-hardwood",
+            "--all-targets",
+            "--features",
+            "elmdb/op-counts",
+            "--",
+            "-D",
+            "warnings",
+        ],
+    ),
+    step("mutation history tests", &[PYTHON, "-B", "scripts/test-mutant-history.py"]),
+    step("mutation issue tests", &[PYTHON, "-B", "scripts/test-mutant-issues.py"]),
     step("mutants-in-diff's own tests", &[PYTHON, "-B", "scripts/test-mutants-in-diff.py"]),
+    step("callgrind script tests", &[PYTHON, "-B", "scripts/test-callgrind.py"]),
+    step("read-profile script tests", &[PYTHON, "-B", "scripts/test-read-profile.py"]),
 ];
 
-/// After the repository checks: the suites, the heap bound and the benchmarks' smoke, and the concurrency models with
-/// CI's configuration and target directories, so a model run shares nothing with the suite's build
+/// After the repository checks: workspace test suites, diagnostics/failpoints, heap/bench smoke, doc tests, and concurrency models
 const THEN: &[Step] = &[
     step("tests", &["cargo", "nextest", "run", "--workspace"]),
-    step("tests with diagnostics", &["cargo", "nextest", "run", "-p", "elmdb", "--features", "diagnostics"]),
+    step("tests (diagnostics)", &["cargo", "nextest", "run", "-p", "elmdb", "--features", "diagnostics"]),
+    step(
+        "tests (op-counts)",
+        &[
+            "cargo",
+            "nextest",
+            "run",
+            "-p",
+            "elmdb",
+            "--features",
+            "op-counts",
+            "-E",
+            "binary(read_counts) | binary(review_cut)",
+        ],
+    ),
+    step(
+        "tests (failpoints)",
+        &[
+            "cargo",
+            "nextest",
+            "run",
+            "-p",
+            "elmdb-storage",
+            "-p",
+            "elmdb",
+            "--features",
+            "elmdb/failpoints",
+            "-E",
+            "binary(failpoints) | test(failpoints::)",
+        ],
+    ),
+    Step {
+        name: "heap bounds (dhat)",
+        command: &[
+            "cargo",
+            "test",
+            "-p",
+            "elmdb",
+            "--release",
+            "--test",
+            "maintenance_heap",
+            "--",
+            "--ignored",
+            "--exact",
+            "maintenance_heap_bounds",
+            "--color",
+            "never",
+        ],
+        env: &[],
+        stdout_to: None,
+        expect: Some(NONZERO_TESTS),
+    },
+    step(
+        "benchmark smoke",
+        &["cargo", "bench", "-p", "elmdb", "--bench", "maintenance", "--bench", "reads", "--", "--test"],
+    ),
     step("doc tests", &["cargo", "test", "--workspace", "--doc"]),
     Step {
-        // An exact filter that matches nothing passes, so the test is held to having run
-        expect: Some("test maintenance_heap_bounds ... ok"),
-        ..step(
-            "heap bound",
-            &[
-                "cargo",
-                "test",
-                "-p",
-                "elmdb",
-                "--release",
-                "--test",
-                "maintenance_heap",
-                "--",
-                "--ignored",
-                "--exact",
-                "maintenance_heap_bounds",
-                "--nocapture",
-                "--color",
-                "never",
-            ],
-        )
-    },
-    step("maintenance benchmark smoke", &["cargo", "bench", "-p", "elmdb", "--bench", "maintenance", "--", "--test"]),
-    step("reads benchmark smoke", &["cargo", "bench", "-p", "elmdb", "--bench", "reads", "--", "--test"]),
-    Step {
+        name: "concurrency models (Loom: locks)",
+        command: &[
+            "cargo",
+            "test",
+            "-p",
+            "elmdb-storage",
+            "--release",
+            "--lib",
+            "locks::model",
+            "--",
+            "--color",
+            "never",
+        ],
         env: &[("RUSTFLAGS", "--cfg loom"), ("LOOM_MAX_PREEMPTIONS", "3"), ("CARGO_TARGET_DIR", "target/loom")],
-        ..step("Loom models", &["cargo", "test", "-p", "elmdb", "--release", "--lib", "store::unit_slot::model"])
+        stdout_to: None,
+        expect: Some(NONZERO_TESTS),
     },
     Step {
+        name: "concurrency models (Loom: lifecycle)",
+        command: &["cargo", "test", "-p", "elmdb", "--release", "--lib", "lifecycle::model", "--", "--color", "never"],
+        env: &[("RUSTFLAGS", "--cfg loom"), ("LOOM_MAX_PREEMPTIONS", "3"), ("CARGO_TARGET_DIR", "target/loom")],
+        stdout_to: None,
+        expect: Some(NONZERO_TESTS),
+    },
+    Step {
+        name: "concurrency models (Shuttle: locks)",
+        command: &[
+            "cargo",
+            "test",
+            "-p",
+            "elmdb-storage",
+            "--release",
+            "--lib",
+            "locks::model",
+            "--",
+            "--color",
+            "never",
+        ],
         env: &[("RUSTFLAGS", "--cfg shuttle"), ("CARGO_TARGET_DIR", "target/shuttle")],
-        ..step(
-            "Shuttle models",
-            &[
-                "cargo",
-                "test",
-                "-p",
-                "elmdb",
-                "--release",
-                "--lib",
-                "--",
-                "store::unit_slot::model",
-                "store::call_reads::model",
-                "engine::watch::model",
-                "engine::builder::model",
-            ],
-        )
+        stdout_to: None,
+        expect: Some(NONZERO_TESTS),
     },
     Step {
-        stdout_to: Some("read-allocations.json"),
-        ..step(
-            "read allocations",
-            &["cargo", "run", "-q", "-p", "elmdb", "--example", "read-allocations", "--", "--json"],
-        )
+        name: "concurrency models (Shuttle: durability)",
+        command: &[
+            "cargo",
+            "test",
+            "-p",
+            "elmdb-hardwood",
+            "--release",
+            "--lib",
+            "durability::model",
+            "--",
+            "--color",
+            "never",
+        ],
+        env: &[("RUSTFLAGS", "--cfg shuttle"), ("CARGO_TARGET_DIR", "target/shuttle")],
+        stdout_to: None,
+        expect: Some(NONZERO_TESTS),
+    },
+    Step {
+        name: "concurrency models (Shuttle: lifecycle)",
+        command: &["cargo", "test", "-p", "elmdb", "--release", "--lib", "lifecycle::model", "--", "--color", "never"],
+        env: &[("RUSTFLAGS", "--cfg shuttle"), ("CARGO_TARGET_DIR", "target/shuttle")],
+        stdout_to: None,
+        expect: Some(NONZERO_TESTS),
+    },
+    Step {
+        name: "concurrency models (Shuttle: invalidation)",
+        command: &[
+            "cargo",
+            "test",
+            "-p",
+            "elmdb-invalidation",
+            "--release",
+            "--lib",
+            "model",
+            "--",
+            "--color",
+            "never",
+        ],
+        env: &[("RUSTFLAGS", "--cfg shuttle"), ("CARGO_TARGET_DIR", "target/shuttle")],
+        stdout_to: None,
+        expect: Some(NONZERO_TESTS),
     },
 ];
 
-/// The binding and EARS, and the readings over the binding, as CI's jobs run them, once `npm ci` has run where the
-/// lockfile moved
+/// The binding and EARS checks as CI runs them (on Windows, build the cdylib directly to avoid
+/// `@napi-rs/cli`'s Windows lockfile hang, matching `.github/workflows/ci.yml`).
+#[cfg(not(windows))]
 const NPM_STEPS: &[Step] = &[
     step("build: the binding, then EARS' dist", &[NPM, "run", "build"]),
     step("typecheck: the binding and EARS", &[NPM, "run", "typecheck"]),
@@ -136,12 +249,21 @@ const NPM_STEPS: &[Step] = &[
         &["git", "diff", "--exit-code", "--", "crates/elmdb-node/index.js", "crates/elmdb-node/index.d.ts"],
     ),
     Step {
-        stdout_to: Some("read-codecs.json"),
-        ..step("read codecs", &["node", "crates/elmdb-node/bench/reads.mjs", "--json", "--runs", "2"])
+        name: "read allocations (Rust dhat)",
+        command: &["cargo", "run", "-p", "elmdb", "--example", "read-allocations", "--", "--json"],
+        env: &[],
+        stdout_to: Some("read-allocations.json"),
+        expect: Some("\"workloads\""),
     },
-    step("read profile's own tests", &[PYTHON, "-B", "scripts/test-read-profile.py"]),
+    Step {
+        name: "read codecs (Node)",
+        command: &["node", "crates/elmdb-node/bench/reads.mjs", "--json", "--runs", "2"],
+        env: &[],
+        stdout_to: Some("read-codecs.json"),
+        expect: Some("\"workloads\""),
+    },
     step(
-        "read profile",
+        "read profile cross-check (Rust vs Node SHA-256)",
         &[
             PYTHON,
             "scripts/check-read-profile.py",
@@ -151,21 +273,24 @@ const NPM_STEPS: &[Step] = &[
             "target/pre-push/read-codecs.json",
         ],
     ),
-    Step {
-        // Small enough to run in a second: that it still runs and the two engines answer alike, not a reading
-        stdout_to: Some("against-sqlite.json"),
-        ..step(
-            "against SQLite, at 2,000 notes",
-            &["node", "crates/elmdb-node/bench/against-sqlite.mjs", "--json", "--notes", "2000"],
-        )
-    },
 ];
 
-/// Linux's own: the process claim as a user with no account, home or /proc, and its fallbacks' assertions
+#[cfg(windows)]
+const NPM_STEPS: &[Step] = &[
+    step("build: native binding (Windows)", &["cargo", "build", "--release", "-p", "elmdb-node"]),
+    step("build: EARS dist", &[NPM, "run", "build", "-w", "@elmdb/ears"]),
+    step("typecheck: the binding and EARS", &[NPM, "run", "typecheck"]),
+    step("tests: the binding's, then EARS'", &[NPM, "test"]),
+    step("EARS' API reports", &[NPM, "run", "api:check", "-w", "@elmdb/ears"]),
+];
+
+/// Linux's own: process claim, read-only mount, and negative controls
 #[cfg(target_os = "linux")]
 const LINUX: &[Step] = &[
     step("process claim without an account", &[PYTHON, "scripts/check-process-claim-linux.py"]),
     step("process publication mutations", &[PYTHON, "scripts/check-process-publication-mutations.py"]),
+    step("read-only mount verification", &[PYTHON, "scripts/check-read-only-mount.py"]),
+    step("negative controls", &[PYTHON, "scripts/check-negative-controls.py"]),
 ];
 #[cfg(not(target_os = "linux"))]
 const LINUX: &[Step] = &[];
@@ -206,10 +331,15 @@ fn run(root: &Path, step: &Step, extra: &[String]) -> Result<(), String> {
         if !output.status.success() {
             return Err(failed(output.status.to_string()));
         }
-        if let Some(expected) = step.expect
-            && !text.contains(expected)
-        {
-            return Err(failed(format!("its output doesn't say {expected:?}")));
+        if let Some(expected) = step.expect {
+            if expected == NONZERO_TESTS {
+                let re = regex::Regex::new(r"test result: ok\. [1-9][0-9]* passed;").expect("valid regex");
+                if !re.is_match(&text) {
+                    return Err(failed("matched zero passing tests".to_owned()));
+                }
+            } else if !text.contains(expected) {
+                return Err(failed(format!("its output doesn't say {expected:?}")));
+            }
         }
     } else {
         let status = command.status().map_err(|e| format!("pre-push: {} didn't start: {e}", step.name))?;
@@ -272,10 +402,25 @@ pub fn pre_push(root: &Path, args: &[String], checks: &[Check<'_>]) -> Result<()
     if install_owed(modified("package-lock.json"), modified("node_modules/.package-lock.json")) {
         run(root, &step("npm ci, the lockfile having moved since the last install", &[NPM, "ci"]), &[])?;
     }
-    for step in NPM_STEPS.iter().chain(LINUX) {
+    for (idx, step) in NPM_STEPS.iter().enumerate() {
+        run(root, step, &[])?;
+        #[cfg(windows)]
+        if idx == 0 {
+            let dll = target.join("release/elmdb_node.dll");
+            let node = root.join("crates/elmdb-node/elmdb.win32-x64-msvc.node");
+            std::fs::copy(&dll, &node).map_err(|e| format!("copy {} -> {}: {e}", dll.display(), node.display()))?;
+        }
+        #[cfg(not(windows))]
+        let _ = idx;
+    }
+    for step in LINUX {
         run(root, step, &[])?;
     }
-    run(root, &step("mutants of the change", &[PYTHON, "scripts/mutants-in-diff.py"]), &[base])?;
+    #[cfg(windows)]
+    let mutant_args = vec![base, "2".to_owned(), "--windows-only".to_owned()];
+    #[cfg(not(windows))]
+    let mutant_args = vec![base];
+    run(root, &step("mutants of the change", &[PYTHON, "scripts/mutants-in-diff.py"]), &mutant_args)?;
     println!("pre-push: everything passed in {:.0?}", started.elapsed());
     Ok(())
 }

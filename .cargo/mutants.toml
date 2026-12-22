@@ -1,30 +1,33 @@
 # cargo-mutants: what it mutates and how it tests each mutant. A run is scoped by `--file` or `--in-diff`, never the
-# whole crate (`docs/architecture/testing.md`, Mutation testing, has the commands and the two passes).
+# whole workspace (`docs/architecture/testing.md`, Mutation testing, has the commands and the two passes).
 
-# The tests themselves, and code no spec of the engine's covers by design
+# The tests themselves, benches, examples, tooling, and pure N-API JS-boundary glue
 exclude_globs = [
-    "crates/elmdb/src/**/tests/**",
-    "crates/elmdb/src/**/tests.rs",
-    "crates/elmdb/benches/**",
-    "crates/elmdb/examples/**",
-    "xtask/**",
-    # Built only with --cfg loom or --cfg shuttle, which no suite cargo-mutants runs is: the models and what they run on
+    "crates/*/src/**/tests/**",
+    "crates/*/src/**/tests.rs",
+    "crates/*/tests/**",
+    "crates/*/benches/**",
+    "crates/*/examples/**",
+    # Built only with --cfg loom or --cfg shuttle, which no suite cargo-mutants runs builds
     # (`docs/architecture/testing.md`, Concurrency models)
-    "crates/elmdb/src/sync/model.rs",
-    "crates/elmdb/src/sync/shuttle_primitives.rs",
-    "crates/elmdb/src/engine/watch/model.rs",
-    "crates/elmdb/src/engine/builder/model.rs",
-    "crates/elmdb/src/store/call_reads/model.rs",
+    "crates/*/src/**/*model.rs",
+    # Test-only instrumentation compiled out unless `--features op-counts` (which cargo-mutants never enables)
+    "crates/elmdb-hardwood/src/op_counts.rs",
+    "xtask/**",
     # The binding's exports and the conversions they make for JavaScript: only JavaScript reaches them, its suite
-    # (`crates/elmdb-node/test/`, `npm test`) holds them, and cargo-mutants runs no JavaScript, so no mutant of this file
+    # (`crates/elmdb-node/test/`, `npm test`) holds them, and cargo-mutants runs no JavaScript, so no mutant of these files
     # is ever caught here. The binding's other files, which their own Rust tests reach, keep their mutants
     "crates/elmdb-node/src/lib.rs",
+    "crates/elmdb-node/src/codec.rs",
+    "crates/elmdb-node/src/database.rs",
+    "crates/elmdb-node/src/hooks.rs",
+    "crates/elmdb-node/src/options.rs",
+    "crates/elmdb-node/src/query_parse.rs",
+    "crates/elmdb-node/src/read_view.rs",
     # The pool's jobs: each runs when a promise is made by JavaScript, which only the binding's suite calls
     # (`test/offthread.test.mjs`)
     "crates/elmdb-node/src/jobs.rs",
 ]
-# A mutant of the engine is tested by the engine's suite, which the binding's and the CLI's add nothing to
-test_package = ["elmdb"]
 # Each test in its own process under `.config/nextest.toml`'s deadlines, so a mutant that hangs one is caught at it
 test_tool = "nextest"
 # Under the machine's other load a suite can run several times its baseline
@@ -34,38 +37,12 @@ output = "target"
 # Without debug info (`Cargo.toml`, profile.mutants): each job's copy is a fraction of a debug build's
 profile = "mutants"
 
-# Mutants that answer exactly what the code answers, each with why (`docs/evidence/verification-tooling.md`). These
-# name no line. A mutant excused on its line is named by a `// mutant-skip:` comment above that line and nowhere here,
+# Mutants that answer exactly what the code answers or are only reachable from Node.js (`docs/evidence/verification-tooling.md`).
+# These name no line. A mutant excused on its line is named by a `// mutant-skip:` comment above that line and nowhere here,
 # so a run reads `--config "$(cargo xtask mutant-exclusions)"`: this file with a pattern for each of those comments,
 # written to target/ and never committed (`docs/architecture/testing.md`, Mutation testing)
 exclude_re = [
-    # The block a trigram's place is filed under is layout: the writes, the builds and check() all ask block_of, so any
-    # function of the place answers the same, and only the file's size and a write's cost tell them apart
-    "trigram.rs:.*replace block_of -> u64 with",
-    # unique_keys' arms for one field absent and one field held each give what its general arm gives those inputs
-    "entities.rs:.*delete match arm \\[None\\] in unique_keys",
-    "entities.rs:.*delete match arm \\[Some\\(v\\)\\] in unique_keys",
-    # within's guard: the DFA is built for the distance within asks, and reports Exact only up to its own maximum
-    "search.rs:.*replace match guard d <= distance with true in within",
-    # walk_places merges the trash into the live range by place, and no two entities share a place
-    "reads.rs:.*replace < with <= in Query<'_, R>::walk_places",
-    # The value spec refuses every extension but the timestamp, and every number that isn't finite, so no stored value
-    # reaches these guards' other side
-    "reads.rs:.*replace match guard \\*t == TIMESTAMP_EXTENSION with true in sort_key",
-    "reads.rs:.*replace match guard n.is_finite\\(\\) with true in json_text",
-    # check_stamp's newer-format arm: the format equal to this elmdb's is the arm above it
-    "store/mod.rs:.*replace > with >= in check_stamp",
-    # A build error other than a refusal recurs in the fallback's walk of the same rows, which returns it
-    "derive.rs:.*replace match guard matches!\\(e.code, ErrorCode::Unique \\| ErrorCode::ValueInvalid\\) with true in rebuild",
-    # buildable_entry's own-entry skip: index_parts files each of an entity's values once, so an entity never meets its
-    # own entry under one key
-    "derive.rs:.*replace match guard other != id with true in buildable_entry",
-    # A growth when the map is short of so many times what is in use: at exactly as many, growing or not is a
-    # page's difference
-    "store/mod.rs:.*replace > with >= in Store::map_short_of",
-    # Disjoint flag bits, which | and ^ join alike: MoveFileExW's replace and write-through, GetModuleHandleExW's
-    # from-address and pin
-    "backup.rs:.*replace \\| with \\^ in move_file",
+    # Disjoint flag bits, which | and ^ join alike: GetModuleHandleExW's from-address and pin
     "process.rs:.*replace \\| with \\^ in pin_module",
     # claim's conversion to a napi error, and pin_module (Windows), which keeps a claim alive after its first worker:
     # each needs Node, and the binding's own suite holds them (`test/process.test.mjs`: a refusal answered as
@@ -81,28 +58,8 @@ exclude_re = [
     "elmdb-node/src/panics.rs:.*replace asked_for with ",
     # The closes made as an environment or the process ends, which only a Node process that ends reaches:
     # `test/exit.test.mjs` holds them, by the semaphores a database left open would leave
-    "elmdb-node/src/exit.rs:.*replace (close_at_process_exit|close_at_exit|opened) ",
+    "elmdb-node/src/exit.rs:.*replace (close_at_process_exit|close_at_exit|prepare_close_at_exit|opened) ",
     # An export's answer made of a caught panic: a napi error, which a test binary can't link the dropping of
     # without Node (`napi_delete_reference`). `test/panics.test.mjs` holds each through every export
-    "elmdb-node/src/panics.rs:.*replace (guarded|Health::guarded|Health::unrefused) -> ",
-    # A stored value streamed, which every one is with the guard false or the one-call size made 0: the stream
-    # decompresses the same bytes, so only what a read costs tells them apart (`benches/reads.rs`)
-    "values.rs:.*replace match guard size <= ONE_CALL_UP_TO with false in decompress",
-    # rank's stop: a round whose scores moved by exactly the tolerance stops, or runs one more round that moves them
-    # less; the two differ only where an L1 sum of floats lands on the tolerance to the bit
-    "algorithms.rs:.*replace < with <= in rank",
-    # project's fast path: a start of distinct types hands each entity on once and no step hands one on twice, so
-    # dropping repeats from a set that holds none answers the same, at the cost of marking every id
-    "reads.rs:.*replace == with != in Query<'_, R>::holds_each_once",
-    "reads.rs:.*delete ! in Query<'_, R>::holds_each_once",
-    # When a drain starts: a pause for commits to stop leaving pushes, which in a suite here only a drain's cost shows
-    # (the bench); that it waits for quiet, and no longer than its cap, is the builder's Shuttle model
-    # (`engine/builder/model.rs`), which no suite cargo-mutants runs builds
-    "builder.rs:.*Core::await_quiet",
-    # Whether a piece of work is told to stop: the builder also checks between pieces, so the suite here ends either way;
-    # a stop that never reaches the work underway is the Shuttle model's (`a_stop_ends_the_work_underway…` never ends)
-    "builder.rs:.*replace Core::over -> bool with false",
-    # Busy after a piece of work whether or not more waits: a waiter waits while the queue holds work whatever it says,
-    # and the loop's next turn sets it from the queue before anything reads it otherwise
-    "builder.rs:.*delete ! in Core::run",
+    "elmdb-node/src/panics.rs:.*replace (guarded|guarded_raw|Health::guarded|Health::guarded_raw|Health::unrefused) -> ",
 ]

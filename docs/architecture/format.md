@@ -1,5 +1,9 @@
 # Format
 
+> [!WARNING]
+> **Historical v1 reference — superseded by [`v2-design.md`](v2-design.md).**
+> Retained at this path to preserve historical cross-links from `docs/archive/` and `docs/roadmap/`. Consult [`v2-design.md`](v2-design.md) for the current elmdb v2 storage format and wire encoding.
+
 How a database lays out its data, and how a layout changes. Built: `crates/elmdb/src/format/`, `crates/elmdb/src/store/`.
 
 ## Keys

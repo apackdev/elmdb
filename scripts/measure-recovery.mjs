@@ -1,159 +1,239 @@
-// Synthetic recovery workloads only. Run each operation in a fresh process; resourceUsage includes native RSS.
-// node scripts/measure-recovery.mjs seed /private/tmp/elmdb-recovery-run 10000 1024
-// node scripts/measure-recovery.mjs check|rebuild|rebuild-value|rebuild-text|rebuild-vector|replace|replace-populated|backup /private/tmp/elmdb-recovery-run
+#!/usr/bin/env node
+// Measures elmdb v2 recovery and maintenance operations in isolated fresh Node processes:
+// `node scripts/measure-recovery.mjs <seed|check|rebuild|rebuild-value|rebuild-text|rebuild-vector|backup|dump|load> <dir> [--rows N] [--body-bytes N] [--profile text|vector] [--vector-dims N] [--observe-disk]`
+import fs from 'node:fs';
+import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
-import * as fs from 'node:fs';
-import { join, resolve } from 'node:path';
-import { Packr } from 'msgpackr';
 
-const { Database } = createRequire(import.meta.url)('../crates/elmdb-node/index.js');
-const packr = new Packr({ useRecords: false, moreTypes: true, mapsAsObjects: true });
-const [mode, directory, rowsArg = '10000', bytesArg = '1024', profile = 'text'] = process.argv.slice(2);
-const modes = ['seed', 'check', 'rebuild', 'rebuild-value', 'rebuild-text', 'rebuild-vector', 'replace', 'replace-populated', 'backup'];
-if (!modes.includes(mode) || !directory) throw new Error('Usage: measure-recovery.mjs seed|check|rebuild|rebuild-value|rebuild-text|rebuild-vector|replace|replace-populated|backup <owned-workload-dir> [rows] [body-bytes] [text|vector]');
-const root = resolve(directory);
+const require = createRequire(import.meta.url);
+const { Database } = require('../crates/elmdb-node/index.js');
+const { WireBatchBuilder } = require('../crates/elmdb-node/client.js');
+
+const [, , mode, root, ...rest] = process.argv;
+if (!mode || !root) {
+  console.error('usage: measure-recovery.mjs <seed|check|rebuild|rebuild-value|rebuild-text|rebuild-vector|backup|dump|load> <dir> [options]');
+  process.exit(2);
+}
+
+const opt = (name, fallback) => {
+  const idx = rest.indexOf(name);
+  return idx >= 0 ? rest[idx + 1] : fallback;
+};
+
+const observeDisk = rest.includes('--observe-disk');
 const source = join(root, 'source');
 const manifestPath = join(root, 'workload.json');
-const owner = 'elmdb-recovery-measure-v1';
-if (!['text', 'vector'].includes(profile)) throw new Error('Profile must be text or vector');
-const schema = {
-  $schema: 'https://elmdb.dev/schema/1.json',
-  relations: { refs: { cardinality: 'many-to-many' } },
-  types: { Note: { fields: {
-    title: { type: 'string' }, body: { type: 'string' }, slug: { type: 'string' }, state: { type: 'string' },
-  }, indexes: {
-    slug: { kind: 'value', fields: ['slug'], unique: true },
-    state: { kind: 'value', fields: ['state'] },
-    text: { kind: 'text', fields: { title: {}, body: {} } },
-  } } },
-};
-if (profile === 'vector') {
-  schema.types.Note.indexes.meaning = { kind: 'vector', from: ['body'], dims: 1536, model: 'synthetic-recovery' };
+
+function diskBytes(dir) {
+  let total = 0;
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return 0;
+    throw err;
+  }
+  for (const entry of entries) {
+    const p = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      total += diskBytes(p);
+    } else if (entry.isFile()) {
+      try {
+        total += fs.statSync(p).size;
+      } catch (err) {
+        if (!err || err.code !== 'ENOENT') throw err;
+      }
+    }
+  }
+  return total;
 }
-function diskBytes(path) {
-  return fs.readdirSync(path, { withFileTypes: true }).reduce((sum, entry) => {
-    const child = join(path, entry.name);
-    return sum + (entry.isDirectory() ? diskBytes(child) : fs.statSync(child).size);
-  }, 0);
+
+fs.mkdirSync(root, { recursive: true });
+
+if (observeDisk) {
+  const scratch = fs.mkdtempSync(join(root, 'scratch-'));
+  let peakScratchBytes = 0;
+  let peakLogicalDiskBytes = diskBytes(root);
+  const timer = setInterval(() => {
+    peakScratchBytes = Math.max(peakScratchBytes, diskBytes(scratch));
+    peakLogicalDiskBytes = Math.max(peakLogicalDiskBytes, diskBytes(root));
+  }, 100);
+  let childExitedOk = false;
+  let exitCode = 0;
+  try {
+    const childArgs = [process.argv[1], mode, root, ...rest.filter((a) => a !== '--observe-disk')];
+    const child = spawn(process.execPath, childArgs, { env: { ...process.env, TMPDIR: scratch } });
+    let output = '';
+    let errOut = '';
+    child.stdout.on('data', (d) => { output += d; });
+    child.stderr.on('data', (d) => { errOut += d; });
+    const code = await new Promise((resolve) => child.on('close', resolve));
+    clearInterval(timer);
+    if (code !== 0) {
+      process.stderr.write(errOut || output);
+      exitCode = code ?? 1;
+    } else {
+      const report = JSON.parse(output);
+      if (fs.readdirSync(scratch).length) throw new Error(`Scratch cleanup incomplete: ${scratch}`);
+      childExitedOk = true;
+      console.log(JSON.stringify({
+        ...report,
+        peakScratchBytes,
+        peakLogicalDiskBytes,
+        diskSampling: '100 ms metadata observer; sampled peaks are lower bounds',
+      }));
+    }
+  } finally {
+    clearInterval(timer);
+    if (childExitedOk) fs.rmdirSync(scratch);
+    else fs.rmSync(scratch, { recursive: true, force: true });
+  }
+  process.exit(exitCode);
 }
+
 let workload;
 if (mode === 'seed') {
-  const rows = Number(rowsArg), bodyBytes = Number(bytesArg);
-  if (!Number.isSafeInteger(rows) || rows < 1 || rows > 1000000 || !Number.isSafeInteger(bodyBytes) || bodyBytes < 1 || bodyBytes > 262144) {
-    throw new Error('Rows must be 1..1000000 and body bytes 1..262144');
+  const rows = Number(opt('--rows', '5000'));
+  const bodyBytes = Number(opt('--body-bytes', '512'));
+  const profile = opt('--profile', 'text');
+  const vectorDims = profile === 'vector' ? Number(opt('--vector-dims', '128')) : 0;
+  const indexes = {
+    slug: { kind: 'value', fields: ['slug'], unique: true },
+    state: { kind: 'value', fields: ['state'] },
+    text: { kind: 'text', fields: [['title', 200], ['body', 100]] },
+  };
+  if (vectorDims > 0) {
+    indexes.meaning = { kind: 'vector', fields: ['body'], dims: vectorDims, quantization: 'sq8' };
   }
-  fs.mkdirSync(root); // Refuse an existing directory rather than adopting somebody else's data.
-  workload = { owner, profile, vectorDims: profile === 'vector' ? 1536 : 0, rows, bodyBytes, relations: Math.max(0, rows - 1) + Math.max(0, rows - 2), schema };
+  workload = {
+    profile,
+    rows,
+    bodyBytes,
+    vectorDims,
+    relations: Math.max(0, rows * 2 - 3),
+    embeddings: 0,
+    schema: {
+      types: {
+        Note: {
+          fields: {
+            title: { type: 'string' },
+            body: { type: 'string' },
+            slug: { type: 'string' },
+            state: { type: 'enum', values: ['open', 'done', 'archived'] },
+          },
+          indexes,
+        },
+      },
+      relations: {
+        refs: { cardinality: 'manyToMany' },
+      },
+    },
+  };
   fs.writeFileSync(manifestPath, JSON.stringify(workload, null, 2));
 } else {
   workload = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-  if (workload.owner !== owner || !fs.existsSync(join(source, 'data.mdb'))) throw new Error('Not an owned synthetic workload');
 }
-if (mode !== 'seed' && rowsArg === '--observe') {
-  const scratch = fs.mkdtempSync(join(root, 'scratch-'));
-  const child = spawn(process.execPath, [fileURLToPath(import.meta.url), mode, root], {
-    env: { ...process.env, TMPDIR: scratch, TEMP: scratch, TMP: scratch }, stdio: ['ignore', 'pipe', 'inherit'],
-  });
-  let output = '', peakScratchBytes = 0, peakLogicalDiskBytes = diskBytes(root);
-  child.stdout.setEncoding('utf8');
-  child.stdout.on('data', bytes => { output += bytes; });
-  const sample = () => {
-    // Scratch runs are renamed/deleted during merge; a vanished entry is a concurrent observation, not a failure.
-    try { peakScratchBytes = Math.max(peakScratchBytes, diskBytes(scratch)); } catch (error) { if (error.code !== 'ENOENT') throw error; }
-    try { peakLogicalDiskBytes = Math.max(peakLogicalDiskBytes, diskBytes(root)); } catch (error) { if (error.code !== 'ENOENT') throw error; }
-  };
-  const timer = setInterval(sample, 100);
-  const code = await new Promise((resolve, reject) => { child.on('error', reject); child.on('close', resolve); });
-  clearInterval(timer); sample();
-  if (code !== 0) { console.error(`Measurement failed; owned scratch retained at ${scratch}`); process.exit(code ?? 1); }
-  const report = JSON.parse(output);
-  if (fs.readdirSync(scratch).length) throw new Error(`Scratch cleanup incomplete: ${scratch}`);
-  fs.rmdirSync(scratch);
-  console.log(JSON.stringify({ ...report, peakScratchBytes, peakLogicalDiskBytes,
-    diskSampling: '100 ms metadata observer; sampled peaks are lower bounds; filesystem allocation may differ' }));
-  process.exit(0);
-}
+
 const beforeBytes = diskBytes(root);
 const started = performance.now();
-let target, preparationMs = 0, operationElapsedMs;
+let target;
+let preparationMs = 0;
+let operationElapsedMs;
+
 if (mode === 'seed') {
-  const db = Database.open(source, { schema, syncs: false });
+  const db = Database.open(source, {
+    schema: workload.schema,
+    durability: 'grouped',
+    buildPolicy: 'eager',
+    mapSizeBytes: 512 * 1024 * 1024,
+  });
   try {
     for (let first = 0; first < workload.rows; first += 500) {
-      const ops = [];
+      const batch = new WireBatchBuilder();
       for (let i = first; i < Math.min(first + 500, workload.rows); ++i) {
         const phrase = `Conversation memory ${i} project agent recovery document message context. `;
         const body = phrase.repeat(Math.ceil(workload.bodyBytes / phrase.length)).slice(0, workload.bodyBytes);
-        ops.push({ op: 'create', type: 'Note', id: `Note-${i}`, fields: {
-          title: `Message ${i}`, body, slug: `message-${i}`, state: ['open', 'done', 'archived'][i % 3],
-        } });
-        for (const previous of [i - 1, i - 2].filter(n => n >= 0)) {
-          ops.push({ op: 'link', source: `Note-${i}`, target: `Note-${previous}`, kind: 'refs' });
+        batch.create('Note', {
+          title: `Message ${i}`,
+          body,
+          slug: `message-${i}`,
+          state: ['open', 'done', 'archived'][i % 3],
+        }, `Note-${i}`);
+        for (const previous of [i - 1, i - 2].filter((n) => n >= 0)) {
+          batch.link(`Note-${i}`, 'refs', `Note-${previous}`);
         }
       }
-      db.write(packr.pack({ ops, now: 1000 }));
+      db.executeWireBatch(batch.encode());
     }
-    if (workload.vectorDims) {
-      let embedded = 0;
-      for (;;) {
-        const [pending] = packr.unpack(db.read(packr.pack({
-          reads: [{ read: 'pendingEmbeddings', type: 'Note', index: 'meaning', limit: 100 }],
-        })));
-        if (!pending.chunks.length) break;
-        const ops = pending.chunks.map((chunk) => {
-          const ordinal = ++embedded;
-          return { op: 'embed', id: chunk.id, index: 'meaning', chunk: chunk.chunk, hash: chunk.hash,
-            model: 'synthetic-recovery', vector: Array.from({ length: workload.vectorDims }, (_, j) =>
-              Math.sin(ordinal * (j + 1) * 0.001)) };
-        });
-        const result = packr.unpack(db.write(packr.pack({ ops, now: 1000 })));
-        if (result.results.some(row => row.kind !== 'done')) throw new Error('Synthetic embedding refused');
+    if (workload.vectorDims > 0) {
+      for (let i = 0; i < workload.rows; i++) {
+        const vec = Array.from({ length: workload.vectorDims }, (_, j) => Math.sin((i + 1) * (j + 1) * 0.001));
+        db.setEmbeddings('meaning', `Note-${i}`, [vec]);
       }
-      workload.embeddings = embedded;
+      workload.embeddings = workload.rows;
       fs.writeFileSync(manifestPath, JSON.stringify(workload, null, 2));
     }
-  } finally { db.close(); }
-} else if (mode === 'replace' || mode === 'replace-populated') {
-  target = fs.mkdtempSync(join(root, 'replace-'));
-  if (mode === 'replace-populated') {
-    const incumbent = Database.open(source, { readOnly: true });
-    try { incumbent.backup(target); } finally { incumbent.close(); }
+    db.flush();
+  } finally {
+    db.close();
   }
-  const destination = Database.open(target, { schema: workload.schema });
+} else if (mode === 'load') {
+  const dumpFile = join(root, 'snapshot.json');
+  if (!fs.existsSync(dumpFile)) {
+    const db = Database.open(source, { readOnly: true });
+    try { db.dump(dumpFile); } finally { db.close(); }
+  }
+  target = join(root, `loaded-${Date.now()}`);
   preparationMs = performance.now() - started;
-  const operationStarted = performance.now();
-  try { destination.replaceWith(source); } finally {
-    destination.close();
-    operationElapsedMs = performance.now() - operationStarted;
-  }
+  const opStart = performance.now();
+  Database.load(dumpFile, target);
+  operationElapsedMs = performance.now() - opStart;
 } else {
-  const db = Database.open(source, { readOnly: mode === 'check' || mode === 'backup' });
+  const readOnly = mode === 'check' || mode === 'backup' || mode === 'dump';
+  const db = Database.open(source, { readOnly, durability: 'grouped' });
   try {
     if (mode === 'check') {
       const report = db.check();
-      if (report.differences.length || report.violations.length) throw new Error(JSON.stringify(report));
+      if (!report.clean) throw new Error(JSON.stringify(report));
     } else if (mode === 'rebuild') {
       db.rebuild();
     } else if (mode.startsWith('rebuild-')) {
       const index = { 'rebuild-value': 'slug', 'rebuild-text': 'text', 'rebuild-vector': 'meaning' }[mode];
+      if (!index) throw new Error(`Unknown rebuild mode: ${mode}`);
       if (mode === 'rebuild-vector' && !workload.vectorDims) throw new Error('This workload has no vector index');
-      db.rebuild('Note', index);
+      db.rebuild(index);
     } else if (mode === 'backup') {
       target = fs.mkdtempSync(join(root, 'backup-'));
       db.backup(target);
-
+    } else if (mode === 'dump') {
+      target = join(root, `dump-${Date.now()}.json`);
+      db.dump(target);
+    } else {
+      throw new Error(`Unknown mode: ${mode}`);
     }
-  } finally { db.close(); }
+  } finally {
+    db.close();
+  }
 }
+
 const elapsedMs = performance.now() - started;
 console.log(JSON.stringify({
-  mode, root, target, profile: workload.profile ?? 'text', vectorDims: workload.vectorDims ?? 0, embeddings: workload.embeddings ?? 0, rows: workload.rows, bodyBytes: workload.bodyBytes, relations: workload.relations,
-  elapsedMs, preparationMs, operationElapsedMs: operationElapsedMs ?? elapsedMs, maxRssKiB: process.resourceUsage().maxRSS,
+  mode,
+  root,
+  target,
+  profile: workload.profile ?? 'text',
+  vectorDims: workload.vectorDims ?? 0,
+  embeddings: workload.embeddings ?? 0,
+  rows: workload.rows,
+  bodyBytes: workload.bodyBytes,
+  relations: workload.relations,
+  elapsedMs,
+  preparationMs,
+  operationElapsedMs: operationElapsedMs ?? elapsedMs,
+  maxRssKiB: process.resourceUsage().maxRSS,
   sourceFileBytes: fs.statSync(join(source, 'data.mdb')).size,
-  logicalDiskBefore: beforeBytes, logicalDiskAfter: diskBytes(root),
-  writerOccupancyUpperBoundMs: (['replace', 'replace-populated', 'rebuild'].includes(mode) || mode.startsWith('rebuild-')) ? (operationElapsedMs ?? elapsedMs) : mode === 'seed' ? null : 0,
-  destinationInitiallyPopulated: mode === 'replace-populated',
-  conditions: 'elapsedMs/RSS include preparation; operationElapsedMs excludes incumbent preparation and includes destination close; fresh Node process; filesystem cache uncontrolled; seed syncs disabled, maintenance defaults; synthetic data',
+  logicalDiskBefore: beforeBytes,
+  logicalDiskAfter: diskBytes(root),
+  conditions: 'fresh Node process; filesystem cache uncontrolled; synthetic data',
 }));

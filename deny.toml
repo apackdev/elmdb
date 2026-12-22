@@ -32,7 +32,8 @@ ignore = []
 [bans]
 multiple-versions = "warn"
 
-# crates.io and nothing else: no other registry and no git repository
+# crates.io plus the pinned pre-release hardwood storage kernel repository for v3 cutover
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+allow-git = ["https://github.com/spankyed/hardwood"]

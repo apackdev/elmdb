@@ -1,5 +1,9 @@
 # The engine
 
+> [!WARNING]
+> **Historical v1 reference — superseded by [`v2-design.md`](v2-design.md).**
+> Retained at this path to preserve historical cross-links from `docs/archive/` and `docs/roadmap/`. Consult [`v2-design.md`](v2-design.md) for the current elmdb v2 engine, durability, and protocol contracts.
+
 The schema, the operations and the protocol. Built: `crates/elmdb/src/engine/`.
 
 ## Opening

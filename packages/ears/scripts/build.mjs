@@ -48,6 +48,12 @@ function rewriteDeclarationExtensions(dir) {
       }
       after = `${after.slice(0, start)}${fileName.slice(0, -'.ts'.length)}.js${after.slice(stop)}`;
     }
+    // `tsc --declaration` drops `/// <reference lib="esnext.disposable" />` from emitted `.d.ts` files.
+    // Re-attach it when a declaration exposes `[Symbol.dispose]()` so consumers targeting `lib: ['ES2022']`
+    // with `skipLibCheck: false` still type-check cleanly.
+    if (after.includes('[Symbol.dispose]') && !after.includes('reference lib="esnext.disposable"')) {
+      after = `/// <reference lib="esnext.disposable" />\n${after}`;
+    }
     if (after !== before) fs.writeFileSync(file, after);
   }
 }

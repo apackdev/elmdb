@@ -1,11 +1,12 @@
-# The concurrency models with deeper bounds than a pull request's run: Loom one preemption further, Shuttle a hundred
-# times the schedules (docs/architecture/testing.md, Concurrency models). On a dispatch; the nightly schedule is
-# commented out until it's wanted
+# Concurrency models with deeper bounds than a pull request's run (daily schedule + `workflow_dispatch`):
+# Loom one preemption further (`LOOM_MAX_PREEMPTIONS=4`), Shuttle a hundred times the schedules
+# (`10_000_000`) across all four v3 models, sharded across 4 parallel Shuttle runners
+# (`docs/architecture/testing.md`).
 name: models
 
 on:
-  # schedule:
-  #   - cron: "17 7 * * *"
+  schedule:
+    - cron: "17 7 * * *"
   workflow_dispatch:
 
 permissions:
@@ -24,10 +25,27 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo test -p elmdb --release --lib store::unit_slot::model
+      - run: |
+          set -euo pipefail
+          run_checked() {
+            local log; log=$(mktemp)
+            "$@" -- --color never 2>&1 | tee "$log"
+            grep -Eq 'test result: ok\. [1-9][0-9]* passed;' "$log"
+            rm -f "$log"
+          }
+          run_checked cargo test -p elmdb-storage --release --lib locks::model
+          run_checked cargo test -p elmdb --release --lib lifecycle::model
 
   shuttle:
-    name: concurrency models, deep (Shuttle)
+    name: concurrency models, deep (Shuttle — ${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: locks, package: elmdb-storage, filter: locks::model }
+          - { name: durability, package: elmdb-hardwood, filter: durability::model }
+          - { name: lifecycle, package: elmdb, filter: lifecycle::model }
+          - { name: invalidation, package: elmdb-invalidation, filter: model }
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
@@ -38,4 +56,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo test -p elmdb --release --lib -- store::unit_slot::model store::call_reads::model engine::watch::model engine::builder::model
+      - run: |
+          set -euo pipefail
+          log=$(mktemp)
+          cargo test -p ${{ matrix.package }} --release --lib ${{ matrix.filter }} -- --color never 2>&1 | tee "$log"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed;' "$log"
+          rm -f "$log"

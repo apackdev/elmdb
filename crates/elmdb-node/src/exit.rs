@@ -1,6 +1,6 @@
 //! Closing what is open as Node ends. Node runs no destructor as a process exits, so a database still open then would
-//! never close: LMDB removes its lock's named semaphores (macOS) as the last process closes, and a database left open
-//! at a path no one opens again keeps them until the machine restarts, where a table of them fills.
+//! never close cleanly: an unclosed Hardwood writer leaves its session lock file and unsynced commits until the next
+//! opener recovers the directory.
 //!
 //! - **A process exit** — a natural end or `process.exit` — runs C's `exit`, which runs the `atexit` handler this
 //!   registers after every JavaScript `exit` listener, whatever a program did to those: it closes every database the
@@ -67,8 +67,28 @@ fn opened(env: &Env) -> Result<Opened> {
     Ok(opened)
 }
 
-/// Keeps `db` to be closed as its environment or the process ends, if it is still open then
-pub fn close_at_exit(env: &Env, db: &Arc<elmdb::Database>) -> Result<()> {
+/// Handle pre-registered on the JS thread when an open starts (including `openAsync`),
+/// allowing the worker thread to register the newly opened `Database` immediately upon open
+/// rather than waiting for Promise resolution.
+pub struct ExitRegistrar {
+    opened: Opened,
+}
+
+impl ExitRegistrar {
+    pub fn register(&self, db: &Arc<elmdb::Database>) {
+        for list in [
+            &mut *self.opened.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+            &mut *PROCESS.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+        ] {
+            list.retain(|held| held.strong_count() > 0);
+            list.push(Arc::downgrade(db));
+        }
+    }
+}
+
+/// Ensures the process `atexit` handler and environment cleanup hook are registered up front
+/// and returns a `Send` registrar handle for synchronous or async database opens.
+pub fn prepare_close_at_exit(env: &Env) -> Result<ExitRegistrar> {
     AT_EXIT.call_once(|| {
         // SAFETY: `close_at_process_exit` is a plain function that catches what would unwind, and doesn't call back
         // into the runtime `exit` is tearing down; registering it has no other effect
@@ -77,12 +97,50 @@ pub fn close_at_exit(env: &Env, db: &Arc<elmdb::Database>) -> Result<()> {
         }
     });
     let opened = opened(env)?;
-    for list in [
-        &mut *opened.lock().expect("the opened list's lock is never poisoned"),
-        &mut *PROCESS.lock().expect("the process list's lock is never poisoned"),
-    ] {
-        list.retain(|held| held.strong_count() > 0);
-        list.push(Arc::downgrade(db));
-    }
+    Ok(ExitRegistrar { opened })
+}
+
+/// Keeps `db` to be closed as its environment or the process ends, if it is still open then
+pub fn close_at_exit(env: &Env, db: &Arc<elmdb::Database>) -> Result<()> {
+    prepare_close_at_exit(env)?.register(db);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use elmdb::OpenOptions;
+
+    use super::{ExitRegistrar, Opened};
+
+    #[test]
+    fn exit_registrar_tracks_live_handles_and_prunes_dropped_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let opened: Opened = Arc::default();
+        let registrar = ExitRegistrar { opened: Arc::clone(&opened) };
+
+        let db1 = Arc::new(elmdb::Database::open(tmp.path().join("d1"), OpenOptions::default()).unwrap());
+        registrar.register(&db1);
+        assert_eq!(opened.lock().unwrap().len(), 1);
+
+        // Drop `db1` (strong_count -> 0), keep `db2` with strong_count == 2 and `db3` with strong_count == 1.
+        db1.close().unwrap();
+        drop(db1);
+
+        let db2 = Arc::new(elmdb::Database::open(tmp.path().join("d2"), OpenOptions::default()).unwrap());
+        let db2_extra = Arc::clone(&db2);
+        registrar.register(&db2);
+        assert_eq!(opened.lock().unwrap().len(), 1, "dropped handle must be pruned");
+
+        let db3 = Arc::new(elmdb::Database::open(tmp.path().join("d3"), OpenOptions::default()).unwrap());
+        registrar.register(&db3);
+        assert_eq!(opened.lock().unwrap().len(), 2, "both strong_count==2 and strong_count==1 handles must stay");
+
+        let to_close = std::mem::take(&mut *opened.lock().unwrap());
+        super::close_all(to_close);
+        assert_eq!(db2.stats().unwrap_err().code, elmdb::ErrorCode::Closed);
+        assert_eq!(db3.stats().unwrap_err().code, elmdb::ErrorCode::Closed);
+        drop(db2_extra);
+    }
 }

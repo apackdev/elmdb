@@ -1,11 +1,10 @@
 name: full tier
 
 # What a pull request ready for review must pass beyond ci.yml's fast tier: the binding's suites on every other target
-# it ships for (design.md, Packages), glibc and musl, the instruction counts and the diagnostics overhead. It runs for
-# a pull request that is ready: when it is opened or reopened ready, when a draft is marked ready, and on every push
-# to it from then on. Its concurrency group is its own, so marking ready starts these jobs and neither cancels nor
-# repeats ci.yml's run of the same commit. A draft's push starts a run that skips them all. A dispatch runs the
-# targets on a branch, and neither Valgrind reading. `full-pass` is the check a merge waits on.
+# it ships for, glibc and musl. It runs for a pull request that is ready: when it is opened or reopened ready, when a
+# draft is marked ready, and on every push to it from then on. Its concurrency group is its own, so marking ready starts
+# these jobs and neither cancels nor repeats ci.yml's run of the same commit. A draft's push starts a run that skips
+# them all. A dispatch runs the targets on a branch. `full-pass` is the check a merge waits on.
 #
 # Every job has a time limit, as ci.yml's do and by the same rule; the Intel Mac's suites take over twice the other
 # targets', and its limit is as much longer.
@@ -49,13 +48,14 @@ jobs:
           fi
 
   # Each benchmarked operation's instructions under Valgrind, on the base and on the change: a count doesn't move with
-  # the runner's load, so the step summary shows what the change costs. Reported, never a failure
+  # the runner's load, so the step summary shows what the change costs. Reported, never a failure.
   instructions:
     name: instruction counts (Linux)
     needs: scope
     if: needs.scope.outputs.code == 'true' && github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
-    timeout-minutes: 55
+    # Compiles and runs Callgrind on both HEAD^1 and HEAD; match `diagnostics`'s 65-minute budget.
+    timeout-minutes: 65
     steps:
       # The merge commit and its first parent, the base it merges into
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -70,18 +70,16 @@ jobs:
       - run: python3 scripts/instruction-counts.py HEAD^1
         env:
           GUNGRAUN_HOME: ${{ runner.temp }}/gungraun
-      # What Valgrind wrote, the callgrind files of a run that measured nothing among them, kept when the step fails
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: failure()
         with:
           name: instruction-counts-gungraun
           path: ${{ runner.temp }}/gungraun
           if-no-files-found: ignore
-          # Read soon after the failure it explains, so not kept the repository's 90 days
           retention-days: 7
 
   # The same operations' instructions on this commit without the diagnostics feature and with it, nothing collecting:
-  # fails when a gated case grows past its declared bound (docs/architecture/testing.md, Diagnostics)
+  # fails when a gated case grows past its declared bound (docs/architecture/testing.md, Diagnostics).
   diagnostics:
     name: diagnostics overhead (Linux)
     needs: scope
@@ -100,14 +98,12 @@ jobs:
       - run: python3 scripts/diagnostics-overhead.py
         env:
           GUNGRAUN_HOME: ${{ runner.temp }}/gungraun
-      # What Valgrind wrote, the callgrind files of a run that measured nothing among them, kept when the step fails
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: failure()
         with:
           name: diagnostics-overhead-gungraun
           path: ${{ runner.temp }}/gungraun
           if-no-files-found: ignore
-          # Read soon after the failure it explains, so not kept the repository's 90 days
           retention-days: 7
 
   platforms:
@@ -181,15 +177,32 @@ jobs:
           # The container writes as root; the cache is saved by the runner's user
           sudo chown -R "$(id -u):$(id -g)" "$cache" target
 
+  oracle-deep:
+    name: deep equivalence & watch soundness oracles (Linux)
+    needs: scope
+    if: needs.scope.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: 5,000-seed optimizer equivalence & 500-seed watch soundness oracles
+        env:
+          ELMDB_ORACLE_SEEDS: "5000"
+          ELMDB_WATCH_ORACLE_SEEDS: "500"
+        run: |
+          cargo test --release -p elmdb-query --test optimizer_equivalence
+          cargo test --release -p elmdb-invalidation --test watch_soundness_oracle
+
   # The check a merge waits on: every job above passed or was skipped (a documentation-only change). Only a run for a
   # pull request ready for review reports under that name. A draft's run, where every job above is skipped, would
   # otherwise leave a passing `full-pass` on the head, and that one would stand from the moment the pull request is
-  # marked ready until the run that click starts reports its own, which is after its last job; a dispatch runs no
-  # Valgrind reading
+  # marked ready until the run that click starts reports its own, which is after its last job.
   full-pass:
     name: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft && 'full-pass' || 'full tier (not a merge gate)' }}
     if: always()
-    needs: [scope, instructions, diagnostics, platforms, musl]
+    needs: [scope, instructions, diagnostics, platforms, musl, oracle-deep]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

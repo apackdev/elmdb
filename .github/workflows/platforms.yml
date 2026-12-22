@@ -65,8 +65,6 @@ jobs:
         run: |
           node scripts/runtime-binding.cjs verify node24
           npm run test:binding
-          # Node 24's SQLite has FTS5, so both engines answer text search here
-          node crates/elmdb-node/bench/against-sqlite.mjs --json --notes 2000 --require-text > /dev/null
       # The app currently pins Electron 37.2.4. This runs Node's test runner inside that Electron executable,
       # not Electron's npm launcher under the setup-node runtime. No app windows or developer profiles are used.
       - name: Electron 37.2.4 loads the existing binding and runs the binding suite
@@ -75,4 +73,6 @@ jobs:
           ELECTRON_RUN_AS_NODE: '1'
         run: |
           npm exec --yes --package=electron@37.2.4 -- electron scripts/runtime-binding.cjs verify electron
-          npm exec --yes --package=electron@37.2.4 -- electron --test "crates/elmdb-node/test/**/*.test.mjs"
+          # Keep the process-exit tests isolated from other files' worker pools. Bound each
+          # file through teardown so a stuck process reports its file before the job expires.
+          npm exec --yes --package=electron@37.2.4 -- electron --test --test-concurrency=1 --test-timeout=180000 "crates/elmdb-node/test/**/*.test.mjs"

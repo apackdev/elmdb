@@ -1,4 +1,4 @@
-"""Validate allocation/codec reports and their common fixture; observations are never timing budgets."""
+"""Validate Rust/Node read-profile reports and prove both measured the byte-identical fixture."""
 import argparse
 import json
 from pathlib import Path

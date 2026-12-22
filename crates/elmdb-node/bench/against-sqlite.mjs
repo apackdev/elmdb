@@ -1,32 +1,26 @@
-// One workload on elmdb and on SQLite (Node's built-in `node:sqlite`, FTS5 and WAL), a million notes unless told
-// otherwise: `node crates/elmdb-node/bench/against-sqlite.mjs [--json] [--notes N] [--dir PATH]` after `npm run build`
-// (`docs/architecture/testing.md`, Against SQLite). Each note has a title in a text index and a number, a status and a
-// name in value indexes: the name a string no other note holds, the status one of two. It reads what a note costs in
-// bytes, what a create's commit costs at a twentieth of the notes and at all of them, and what a search, a page of one
-// past a cursor, an ordered read, one of the notes a filter keeps, a range, a page in the order the notes were made and
-// one in their number's, the same four reads of the name's order, a unit that changes names or statuses, a check and
-// a rebuild cost at all of them. Neither engine syncs. The two answer each read alike before any is timed.
+// Head-to-head workload on elmdb v2 and SQLite (Node's built-in `node:sqlite`, FTS5 and WAL):
+// `node crates/elmdb-node/bench/against-sqlite.mjs [--json] [--notes N] [--dir PATH] [--require-text]`
+// after `npm run build:binding`. Neither engine syncs. Both engines must produce identical answers
+// for every shared read before timing is accepted.
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { tmpdir, cpus, totalmem, loadavg, platform, arch } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
-import { Packr } from 'msgpackr';
 
 const require = createRequire(import.meta.url);
 const { Database } = require('../index.js');
+const { WireBatchBuilder } = require('../client.js');
 const { DatabaseSync } = require('node:sqlite');
-const packr = new Packr({ useRecords: false, mapsAsObjects: true });
 
 const USAGE = 'usage: against-sqlite.mjs [--json] [--notes N] [--dir PATH] [--require-text]';
 const args = process.argv.slice(2);
 let json = false;
-let NOTES = 1_000_000;
+let NOTES = 100_000;
 let parent = tmpdir();
-// Refuses a SQLite built without FTS5, which answers no search for elmdb's to be held to
 let requireText = false;
 while (args.length) {
   const arg = args.shift();
@@ -36,9 +30,7 @@ while (args.length) {
   else if (arg === '--require-text') requireText = true;
   else assert.fail(USAGE);
 }
-// A range's last 500 and a first checkpoint of a twentieth need this many
 assert.ok(Number.isSafeInteger(NOTES) && NOTES >= 2000, 'notes must be a whole number, 2000 or more');
-// The notes' numbers and the notes a timed unit changes are spread by this stride, each note once
 assert.ok(NOTES % 7919 !== 0, 'notes must be no multiple of 7919');
 assert.ok(parent, USAGE);
 
@@ -47,10 +39,7 @@ const UNIT = 5000;
 const COMMITS = 41;
 const id = (i) => `Note-${String(i).padStart(7, '0')}`;
 const numberOf = (i) => (i * 7919) % NOTES;
-// A note's name, which no other holds: two of the words and its number, lowercase letters, digits and spaces, which
-// the root collation and SQLite's comparison of bytes order alike
 const nameOf = (i) => `${WORDS[i % 12]} ${WORDS[(i * 7) % 12]} ${i}`;
-// Six terms a note: three every note holds, two a twelfth hold, and its own number, which no other holds
 const note = (i) => ({
   id: id(i),
   title: `the ${WORDS[i % 12]} ${WORDS[(i * 7) % 12]} note number ${i}`,
@@ -59,28 +48,17 @@ const note = (i) => ({
   status: i % 2 ? 'open' : 'done',
 });
 
-// The note 200 from the last in the order of the notes' numbers, those of one number in the order they were made: the
-// cursor of a page near that order's end
 const numbered = Uint32Array.from({ length: NOTES }, (_, i) => i).sort((a, b) => numberOf(a) - numberOf(b) || a - b);
-const NEAR_END_BY_NUMBER = id(numbered[NOTES - 200]);
-// The same in the order of the notes' names. The last of them are the notes whose first word is the last of the
-// words, which all hold one second word, in the order of their numbers as text: the cursor is 200 from the last of
-// those, or the first of them when they are fewer
+const NEAR_END_BY_NUMBER_IDX = numbered[NOTES - 200];
+const NEAR_END_BY_NUMBER = id(NEAR_END_BY_NUMBER_IDX);
 const lastNamed = Array.from({ length: Math.ceil((NOTES - 11) / 12) }, (_, k) => 11 + 12 * k)
   .sort((a, b) => (String(a) < String(b) ? -1 : 1));
 const NEAR_END_BY_NAME = lastNamed[Math.max(0, lastNamed.length - 200)];
-// How many notes a unit of the timed changes changes, and the notes of the unit numbered `unit`, each note in one
-// unit only: spread over the notes, as `numberOf` spreads their numbers. A note's other name begins with another of
-// the words, so the change moves it elsewhere in the names' order
 const CHANGED = Math.min(1000, Math.floor(NOTES / 20));
 const changedIn = (unit) => Array.from({ length: CHANGED }, (_, k) => ((unit * CHANGED + k) * 7919) % NOTES);
 const otherNameOf = (i) => `${WORDS[(i + 5) % 12]} ${nameOf(i)}`;
-// Many ids as one value to compare: how many, and a hash of them in their order
 const digest = (ids) => `${ids.length} ${createHash('sha256').update(ids.join(' ')).digest('hex')}`;
 
-// Ten more notes, of ten words each, holding a word no other does from once to ten times: equally long, so either
-// engine's ranking puts the one holding it most first, whatever its formula's constants. Their numbers are past every
-// other note's, so they are the ten highest
 const RANKED = Array.from({ length: 10 }, (_, k) => ({
   id: `Note-r${k}`,
   title: [...Array(k + 1).fill('quokka'), ...Array(9 - k).fill('wombat')].join(' '),
@@ -90,10 +68,6 @@ const RANKED = Array.from({ length: 10 }, (_, k) => ({
 }));
 const RANKED_BEST = RANKED.map((one) => one.id).reverse();
 
-// Where a page of a search begins: the id it is after, which is elmdb's cursor, and how many matches are ranked up to
-// it, which is SQLite's offset. One is after the third of the ranked notes, whose order any ranking gives. The other
-// is 200 from the last of the notes holding a word every note holds, which tie in the order they were made behind
-// the first commits' shorter notes: a page that walked to its cursor would read nearly all of them
 const RANKED_PAGE = { cursor: RANKED_BEST[2], before: 3 };
 const EVERY_PAGE = { cursor: id(NOTES - 200), before: COMMITS + NOTES - 199 };
 
@@ -105,7 +79,6 @@ const seconds = (work) => {
   work();
   return round(ms(from) / 1000, 2);
 };
-// The median of a read's time in milliseconds, and its last answer
 function timed(runs, work) {
   const samples = [];
   let answer;
@@ -120,122 +93,140 @@ const progress = (text) => process.stderr.write(`${text}\n`);
 
 const root = mkdtempSync(join(parent, 'elmdb-against-sqlite-'));
 
-// The plans of the ordered reads, the range and the pages
-const LOWEST = [{ step: 'orderBy', field: 'n' }, { step: 'limit', n: 10 }];
-const HIGHEST = [{ step: 'orderBy', field: 'n', descending: true }, { step: 'limit', n: 10 }];
-// The ten lowest of the half that are open: each engine has an index on the status and one on the number, and none on
-// both
-const OPEN_LOWEST = [{ step: 'where', field: 'status', value: 'open' }, ...LOWEST];
-// The notes' own numbers from `least` on: below the ranked notes', which are past them
-const atLeast = (least) => [{ step: 'range', field: 'n', atLeast: least, below: NOTES }];
-const pageAfter = (cursor) => [{ step: 'after', id: cursor }, { step: 'limit', n: 50 }];
-const pageByNumberAfter = (cursor) => [{ step: 'orderBy', field: 'n' }, { step: 'after', id: cursor }, { step: 'limit', n: 50 }];
-// Every note in the number's order
-const BY_NUMBER = [{ step: 'orderBy', field: 'n' }];
-// The same of the names: the first ten, a page of fifty past a cursor, the names from one on that are a loaded
-// note's (the ranked notes' and the commits' are past `m`), and every note in the names' order
-const BY_NAME = [{ step: 'orderBy', field: 'name' }];
-const FIRST_BY_NAME = [...BY_NAME, { step: 'limit', n: 10 }];
-const pageByNameAfter = (cursor) => [...BY_NAME, { step: 'after', id: cursor }, { step: 'limit', n: 50 }];
-const namesFrom = (least) => [{ step: 'range', field: 'name', atLeast: least, below: 'm' }];
-
-// elmdb through the binding, as a program calls it
 function elmdb() {
   const dir = join(root, 'elmdb');
   const schema = {
-    $schema: 'https://elmdb.dev/schema/1.json',
     types: {
       Note: {
         fields: {
-          title: { type: 'string' }, name: { type: 'string' }, n: { type: 'number' },
+          title: { type: 'string' },
+          name: { type: 'string' },
+          n: { type: 'number' },
           status: { type: 'enum', values: ['open', 'done'] },
         },
         indexes: {
           status: { kind: 'value', fields: ['status'] },
           name: { kind: 'value', fields: ['name'] },
           n: { kind: 'value', fields: ['n'] },
-          text: { kind: 'text', fields: { title: {} } },
+          text: { kind: 'text', fields: [['title', 100]] },
         },
       },
     },
     relations: {},
   };
-  const db = Database.open(dir, { schema, syncs: false });
-  const create = ({ id, ...fields }) => ({ op: 'create', type: 'Note', id, fields });
-  const query = (steps, terminal, extra = {}) => {
-    const plan = { start: { from: 'types', types: ['Note'] }, steps, terminal };
-    return packr.unpack(db.read(packr.pack({ reads: [{ read: 'query', plan, ...extra }] })))[0];
+  const db = Database.open(dir, {
+    schema,
+    buildPolicy: 'eager',
+  });
+
+  const query = (steps, terminal, explain = false) => db.query({
+    source: { kind: 'type', typeName: 'Note' },
+    steps,
+    terminal,
+    explain,
+  });
+
+  const bm25 = (text, opts = {}) => ({
+    kind: 'score',
+    spec: { kind: 'bm25f', index: 'text', query: text, ...opts },
+  });
+
+  const scoreCache = new Map();
+  const cursorScore = (text, cursorId) => {
+    const key = `${text}::${cursorId}`;
+    if (!scoreCache.has(key)) {
+      const hits = query([bm25(text)], { kind: 'hits' }).hits;
+      const found = hits.find((h) => h.id === cursorId);
+      assert.ok(found, `cursor ${cursorId} not found in search '${text}'`);
+      scoreCache.set(key, found.score);
+    }
+    return scoreCache.get(key);
   };
-  const search = (text, fuzzy) => ({ step: 'search', query: text, ...(fuzzy ? {} : { options: { fuzzy: false } }) });
-  const bestAfter = (text, cursor) => [search(text, false), { step: 'after', id: cursor }, { step: 'limit', n: 10 }];
+
+  const LOWEST = [{ kind: 'orderSlice', by: 'field', field: 'n', dir: 'asc', limit: 10 }];
+  const HIGHEST = [{ kind: 'orderSlice', by: 'field', field: 'n', dir: 'desc', limit: 10 }];
+  const OPEN_LOWEST = [{ kind: 'filter', expr: { op: 'eq', field: 'status', value: 'open' } }, ...LOWEST];
+  const atLeast = (least) => [{
+    kind: 'filter',
+    expr: { op: 'range', field: 'n', low: [least, true], high: [NOTES, false] },
+  }];
+  const pageAfter = (cursor) => [{ kind: 'orderSlice', by: 'id', dir: 'asc', afterId: cursor, limit: 50 }];
+  const pageByNumberAfter = (cursor, val) => [{
+    kind: 'orderSlice', by: 'field', field: 'n', dir: 'asc', afterId: cursor, afterValue: val, limit: 50,
+  }];
+  const BY_NUMBER = [{ kind: 'orderSlice', by: 'field', field: 'n', dir: 'asc' }];
+  const BY_NAME = [{ kind: 'orderSlice', by: 'field', field: 'name', dir: 'asc' }];
+  const FIRST_BY_NAME = [{ kind: 'orderSlice', by: 'field', field: 'name', dir: 'asc', limit: 10 }];
+  const pageByNameAfter = (cursor, val) => [{
+    kind: 'orderSlice', by: 'field', field: 'name', dir: 'asc', afterId: cursor, afterValue: val, limit: 50,
+  }];
+  const namesFrom = (least) => [{
+    kind: 'filter',
+    expr: { op: 'range', field: 'name', low: [least, true], high: ['m', false] },
+  }];
+
   return {
     text: true,
-    load: (notes) => db.write(packr.pack({ ops: notes.map(create) })),
-    create: (one) => db.write(packr.pack({ ops: [create(one)] })),
-    settle: () => db.waitForIndexBuilds(),
-    best: (text, fuzzy = false) => query([search(text, fuzzy), { step: 'limit', n: 10 }], { answer: 'ids' }).ids,
-    // How many entities the plan visited to answer the best ten
-    visited: (text) => query([search(text, false), { step: 'limit', n: 10 }], { answer: 'ids' }, { explain: true }).visited,
-    count: (text) => query([search(text, false)], { answer: 'count' }).n,
-    // The ten best ranked past a page's cursor, how many entities reading them visited, and whether any matches
-    bestAfter: (text, page) => query(bestAfter(text, page.cursor), { answer: 'ids' }).ids,
-    bestAfterVisited: (text, page) => query(bestAfter(text, page.cursor), { answer: 'ids' }, { visits: true }).visited,
-    any: (text) => query([search(text, false)], { answer: 'exists' }).value,
-    lowest: () => query(LOWEST, { answer: 'rows', fields: ['n'] }).rows.map((row) => row.n),
-    highest: () => query(HIGHEST, { answer: 'rows', fields: ['n'] }).rows.map((row) => row.n),
-    openLowest: () => query(OPEN_LOWEST, { answer: 'rows', fields: ['n'] }).rows.map((row) => row.n),
-    atLeast: (least) => query(atLeast(least), { answer: 'count' }).n,
-    pageAfter: (cursor) => query(pageAfter(cursor), { answer: 'ids' }).ids,
-    pageByNumberAfter: (cursor) => query(pageByNumberAfter(cursor), { answer: 'ids' }).ids,
-    firstByName: () => query(FIRST_BY_NAME, { answer: 'rows', fields: ['name'] }).rows.map((row) => row.name),
-    pageByNameAfter: (cursor) => query(pageByNameAfter(cursor), { answer: 'ids' }).ids,
-    namesFrom: (least) => query(namesFrom(least), { answer: 'count' }).n,
-    allByName: () => query(BY_NAME, { answer: 'ids' }).ids,
-    allByNumber: () => query(BY_NUMBER, { answer: 'ids' }).ids,
-    // A unit that gives each of the notes another name, and one that gives each the other status
-    rename: (notes) => db.write(packr.pack({
-      ops: notes.map((i) => ({ op: 'set', id: id(i), fields: { name: otherNameOf(i) }, touch: false })),
-    })),
-    restatus: (notes) => db.write(packr.pack({
-      ops: notes.map((i) => ({ op: 'set', id: id(i), fields: { status: i % 2 ? 'done' : 'open' }, touch: false })),
-    })),
-    // The bytes of each value index's keys and their values
-    indexBytes: () => {
-      const bytes = db.stats().indexBytes;
-      return { nameIndexBytes: bytes['Note.name'], statusIndexBytes: bytes['Note.status'], numberIndexBytes: bytes['Note.n'] };
+    load: (notes) => {
+      const batch = new WireBatchBuilder();
+      for (const { id: extId, ...fields } of notes) batch.create('Note', fields, extId);
+      db.executeWireBatch(batch.encode());
     },
-    // How many entities each of those plans visited
-    visits: () => {
-      const visited = (steps) => query(steps, { answer: 'ids' }, { visits: true }).visited;
-      return {
-        lowestTenVisited: visited(LOWEST),
-        highestTenVisited: visited(HIGHEST),
-        openLowestTenVisited: visited(OPEN_LOWEST),
-        last500Visited: visited(atLeast(NOTES - 500)),
-        pageNearEndVisited: visited(pageAfter(id(NOTES - 200))),
-        pageByNumberNearEndVisited: visited(pageByNumberAfter(NEAR_END_BY_NUMBER)),
-        firstTenByNameVisited: visited(FIRST_BY_NAME),
-        pageByNameNearEndVisited: visited(pageByNameAfter(id(NEAR_END_BY_NAME))),
-        lastNamesVisited: visited(namesFrom(nameOf(NEAR_END_BY_NAME))),
-        allByNameVisited: visited(BY_NAME),
-        allByNumberVisited: visited(BY_NUMBER),
-      };
+    create: ({ id: extId, ...fields }) => {
+      const batch = new WireBatchBuilder();
+      batch.create('Note', fields, extId);
+      db.executeWireBatch(batch.encode());
+    },
+    settle: () => {
+      while (db.driveBackgroundWork(10_000)) {}
+    },
+    best: (text, prefix = false) =>
+      query([bm25(text, { prefix, topK: 10 }), { kind: 'orderSlice', by: 'score', dir: 'desc', limit: 10 }], { kind: 'ids' }).ids,
+    count: (text) => query([bm25(text)], { kind: 'count' }).count,
+    bestAfter: (text, page) => {
+      const afterScore = cursorScore(text, page.cursor);
+      return query([
+        bm25(text),
+        { kind: 'orderSlice', by: 'score', dir: 'desc', afterId: page.cursor, afterScore, limit: 10 },
+      ], { kind: 'ids' }).ids;
+    },
+    any: (text) => query([bm25(text)], { kind: 'exists' }).exists,
+    lowest: () => query(LOWEST, { kind: 'rows', fields: ['n'] }).rows.map((row) => row.fields.n),
+    highest: () => query(HIGHEST, { kind: 'rows', fields: ['n'] }).rows.map((row) => row.fields.n),
+    openLowest: () => query(OPEN_LOWEST, { kind: 'rows', fields: ['n'] }).rows.map((row) => row.fields.n),
+    atLeast: (least) => query(atLeast(least), { kind: 'count' }).count,
+    pageAfter: (cursor) => query(pageAfter(cursor), { kind: 'ids' }).ids,
+    pageByNumberAfter: (cursor) => query(pageByNumberAfter(cursor, numberOf(NEAR_END_BY_NUMBER_IDX)), { kind: 'ids' }).ids,
+    firstByName: () => query(FIRST_BY_NAME, { kind: 'rows', fields: ['name'] }).rows.map((row) => row.fields.name),
+    pageByNameAfter: (cursor) => query(pageByNameAfter(cursor, nameOf(NEAR_END_BY_NAME)), { kind: 'ids' }).ids,
+    namesFrom: (least) => query(namesFrom(least), { kind: 'count' }).count,
+    allByName: () => query(BY_NAME, { kind: 'ids' }).ids,
+    allByNumber: () => query(BY_NUMBER, { kind: 'ids' }).ids,
+    rename: (notes) => {
+      const batch = new WireBatchBuilder();
+      for (const i of notes) batch.patch(id(i), { name: otherNameOf(i) });
+      db.executeWireBatch(batch.encode());
+    },
+    restatus: (notes) => {
+      const batch = new WireBatchBuilder();
+      for (const i of notes) batch.patch(id(i), { status: i % 2 ? 'done' : 'open' });
+      db.executeWireBatch(batch.encode());
     },
     check: () => {
       const report = db.check();
-      assert.deepEqual([report.differences.length, report.violations.length], [0, 0], 'elmdb: check() found a difference');
+      assert.equal(report.clean, true, `elmdb: check() found mismatches: ${JSON.stringify(report.mismatches)}`);
     },
     rebuild: () => db.rebuild(),
-    bytes: () => statSync(join(dir, 'data.mdb')).size,
+    bytes: () => readdirSync(dir).reduce((sum, name) => sum + statSync(join(dir, name)).size, 0),
     compacted: () => {
-      db.backup(join(root, 'elmdb-compacted'));
-      return statSync(join(root, 'elmdb-compacted', 'data.mdb')).size;
+      const target = join(root, 'elmdb-compacted');
+      db.backup(target);
+      return readdirSync(target).reduce((sum, name) => sum + statSync(join(target, name)).size, 0);
     },
     close: () => db.close(),
   };
 }
 
-// SQLite with the same fields, indexes and a text index over the title, kept by triggers
 function sqlite() {
   const file = join(root, 'sqlite.db');
   const db = new DatabaseSync(file);
@@ -246,7 +237,6 @@ function sqlite() {
     CREATE INDEX notes_status ON notes(status);
     CREATE INDEX notes_name ON notes(name);
     CREATE INDEX notes_n ON notes(n);`);
-  // Some Node releases build SQLite without FTS5 (23.11 does): there SQLite keeps no text index and answers no search
   let text = true;
   try {
     db.exec(`
@@ -255,7 +245,6 @@ function sqlite() {
         INSERT INTO notes_fts(rowid, title) VALUES (new.rowid, new.title);
       END;`);
   } catch (error) {
-    // Only a SQLite without the module: anything else wrong with the statements is a failure of this script
     if (!/fts5/i.test(String(error?.message))) throw error;
     text = false;
   }
@@ -263,9 +252,6 @@ function sqlite() {
   const create = (one) => insert.run(one.id, one.title, one.name, one.n, one.status);
   const best = text && db.prepare('SELECT n.id FROM notes_fts f JOIN notes n ON n.rowid = f.rowid WHERE notes_fts MATCH ? ORDER BY f.rank LIMIT 10');
   const count = text && db.prepare('SELECT count(*) AS n FROM notes_fts WHERE notes_fts MATCH ?');
-  // FTS5 ranks as it reads, with no key to seek a rank by. A page is read two ways: past its offset, the common
-  // idiom, and past the rank and rowid of its cursor, which a caller keeps from the page before: that one scores
-  // every match and keeps ten, as elmdb does past its cursor
   const bestAfter = text && db.prepare('SELECT n.id FROM notes_fts f JOIN notes n ON n.rowid = f.rowid WHERE notes_fts MATCH ? ORDER BY f.rank LIMIT 10 OFFSET ?');
   const keyOf = text && db.prepare('SELECT f.rank AS rank, f.rowid AS at FROM notes_fts f JOIN notes n ON n.rowid = f.rowid WHERE notes_fts MATCH ? AND n.id = ?');
   const bestPast = text && db.prepare('SELECT n.id FROM notes_fts f JOIN notes n ON n.rowid = f.rowid WHERE notes_fts MATCH ? AND (f.rank > ? OR (f.rank = ? AND f.rowid > ?)) ORDER BY f.rank, f.rowid LIMIT 10');
@@ -299,17 +285,16 @@ function sqlite() {
     load: (notes) => unit(() => notes.forEach(create)),
     create,
     settle: () => {},
-    best: (text) => best.all(text).map((row) => row.id),
-    count: (text) => count.get(text).n,
-    bestAfter: (text, page) => bestAfter.all(text, page.before).map((row) => row.id),
-    // The cursor's rank and rowid are found once, outside any timing, as kept from the page before
-    bestPast: (text, page) => {
-      const name = `${text} ${page.cursor}`;
-      if (!keys.has(name)) keys.set(name, keyOf.get(text, page.cursor));
-      const key = keys.get(name);
-      return bestPast.all(text, key.rank, key.rank, key.at).map((row) => row.id);
+    best: (q) => best.all(q).map((row) => row.id),
+    count: (q) => count.get(q).n,
+    bestAfter: (q, page) => bestAfter.all(q, page.before).map((row) => row.id),
+    bestPast: (q, page) => {
+      const k = `${q} ${page.cursor}`;
+      if (!keys.has(k)) keys.set(k, keyOf.get(q, page.cursor));
+      const key = keys.get(k);
+      return bestPast.all(q, key.rank, key.rank, key.at).map((row) => row.id);
     },
-    any: (text) => any.get(text).found === 1,
+    any: (q) => any.get(q).found === 1,
     lowest: () => lowest.all().map((row) => row.n),
     highest: () => highest.all().map((row) => row.n),
     openLowest: () => openLowest.all().map((row) => row.n),
@@ -330,24 +315,21 @@ function sqlite() {
       return statSync(file).size;
     },
     compacted: () => {
-      db.exec(`VACUUM INTO '${join(root, 'sqlite-compacted.db')}'`);
-      return statSync(join(root, 'sqlite-compacted.db')).size;
+      const target = join(root, 'sqlite-compacted.db');
+      const escaped = target.replace(/'/g, "''");
+      db.exec(`VACUUM INTO '${escaped}'`);
+      return statSync(target).size;
     },
     close: () => db.close(),
   };
 }
 
-// One engine's readings. Both are handed the same notes in the same order, the commits' own included
 function measure(name, engine) {
   const out = { commits: [] };
   let made = 0;
   let extra = 0;
   let scatter = 0;
-  // Terms that exist already, each some other note's number, spread over the notes so each is in a page of its own
   const rare = (count) => Array.from({ length: count }, () => String((scatter++ * 66667 + 13) % made)).join(' ');
-  // What a create's commit costs: a note of three terms every note holds, and a message of thirty, fifteen of them
-  // widely held and fifteen rare. Wall time as a median, and the process's CPU over them all, which a busy machine
-  // inflates less. A commit's note sorts before every loaded one by its number, each a number of its own
   const commits = () => {
     const shapes = {
       small: () => 'the alpha note',
@@ -404,12 +386,16 @@ function measure(name, engine) {
     allByName: digest(engine.allByName()),
     allByNumber: digest(engine.allByNumber()),
   };
-  // What every note holds, what a twelfth hold, and a word one letter off one a sixth hold
   if (engine.text) {
     Object.assign(answers, {
-      everyCount: engine.count('the'), twelfthCount: engine.count('alpha'), twelfthBest: engine.best('alpha').length,
-      ranked: engine.best('quokka'), rankedPage: engine.bestAfter('quokka', RANKED_PAGE),
-      everyPage: engine.bestAfter('the', EVERY_PAGE).length, everyAny: engine.any('the'), noneAny: engine.any('zyzzyva'),
+      everyCount: engine.count('the'),
+      twelfthCount: engine.count('alpha'),
+      twelfthBest: engine.best('alpha').length,
+      ranked: engine.best('quokka'),
+      rankedPage: engine.bestAfter('quokka', RANKED_PAGE),
+      everyPage: engine.bestAfter('the', EVERY_PAGE).length,
+      everyAny: engine.any('the'),
+      noneAny: engine.any('zyzzyva'),
     });
     out.searches = {
       everyBestTenMs: timed(5, () => engine.best('the')).ms,
@@ -418,9 +404,11 @@ function measure(name, engine) {
       everyAnyMs: timed(5, () => engine.any('the')).ms,
       twelfthBestTenMs: timed(5, () => engine.best('alpha')).ms,
       twelfthCountMs: timed(5, () => engine.count('alpha')).ms,
-      misspelledMs: timed(5, () => engine.best('foxtrott', true)).ms,
-      misspelledFound: engine.best('foxtrott', true).length,
     };
+    if (name === 'elmdb') {
+      out.searches.prefixMs = timed(5, () => engine.best('foxtro', true)).ms;
+      out.searches.prefixFound = engine.best('foxtro', true).length;
+    }
     if (engine.bestPast) {
       assert.deepEqual(engine.bestPast('quokka', RANKED_PAGE), answers.rankedPage, `${name} cut a page past a rank elsewhere than past its offset`);
       assert.equal(engine.bestPast('the', EVERY_PAGE).length, answers.everyPage, `${name} read another page past a rank than past its offset`);
@@ -440,19 +428,13 @@ function measure(name, engine) {
     allByNameMs: timed(3, () => engine.allByName()).ms,
     allByNumberMs: timed(3, () => engine.allByNumber()).ms,
   };
-  if (engine.visited) {
-    out.searches.everyBestTenVisited = engine.visited('the');
-    out.searches.everyPageNearEndVisited = engine.bestAfterVisited('the', EVERY_PAGE);
-    Object.assign(out.reads, engine.visits());
-  }
-  if (engine.indexBytes) out.indexes = engine.indexBytes();
   progress(`${name}: read`);
   commits();
-  // What a unit costs that changes the names of `CHANGED` notes, each to a name no note holds, and one that changes
-  // their statuses, each to the other: five units of each, no note in two of them. Wall time as a median, and the
-  // process's CPU over the five
   out.units = { notes: CHANGED };
-  const changes = { rename: (unit) => engine.rename(changedIn(unit)), restatus: (unit) => engine.restatus(changedIn(5 + unit)) };
+  const changes = {
+    rename: (unit) => engine.rename(changedIn(unit)),
+    restatus: (unit) => engine.restatus(changedIn(5 + unit)),
+  };
   for (const [change, work] of Object.entries(changes)) {
     const samples = [];
     const cpu = process.cpuUsage();
@@ -471,49 +453,62 @@ function measure(name, engine) {
     engine.settle();
   });
   out.bytesPerNoteCompacted = Math.round(engine.compacted() / (NOTES + extra));
-  engine.close();
   progress(`${name}: checked, rebuilt and compacted`);
   return { out, answers };
+}
+
+function measureAndClose(name, engine) {
+  try {
+    return measure(name, engine);
+  } finally {
+    try { engine.close(); } catch { /* best-effort cleanup */ }
+  }
 }
 
 const git = (...words) => execFileSync('git', words, { cwd: fileURLToPath(new URL('../../../', import.meta.url)), encoding: 'utf8' }).trim();
 const report = {
   benchmark: 'against-sqlite',
-  fixtureVersion: 3,
+  fixtureVersion: 4,
   notes: NOTES,
   source: { commit: git('rev-parse', 'HEAD'), dirty: Boolean(git('status', '--porcelain', '--untracked-files=normal')) },
   host: {
-    cpu: cpus()[0].model, cores: cpus().length, memoryBytes: totalmem(), platform: `${platform()}-${arch()}`,
-    node: process.version, loadBefore: round(loadavg()[0], 1),
+    cpu: cpus()[0]?.model ?? arch(),
+    cores: cpus().length,
+    memoryBytes: totalmem(),
+    platform: `${platform()}-${arch()}`,
+    node: process.version,
+    loadBefore: round(loadavg()[0], 1),
   },
 };
+let lite;
 try {
-  const lite = sqlite();
+  lite = sqlite();
   report.host.sqlite = lite.version;
   report.host.sqliteText = lite.text;
   assert.ok(lite.text || !requireText, 'this Node\'s SQLite has no FTS5, and --require-text was given');
-  const ours = measure('elmdb', elmdb());
-  const theirs = measure('sqlite', lite);
-  // The misspelled word is left out: SQLite finds nothing for it, which is its answer and not a difference in the notes
+  const ours = measureAndClose('elmdb', elmdb());
+  const theirs = measureAndClose('sqlite', lite);
+  lite = undefined;
   for (const [read, answer] of Object.entries(theirs.answers)) {
     assert.deepEqual(ours.answers[read], answer, `elmdb and SQLite answered ${read} differently`);
   }
-  // elmdb's own searches, held to what the notes say whether or not SQLite answered any
   assert.deepEqual(ours.answers.ranked, RANKED_BEST, 'elmdb ranked the notes holding a word most often out of order');
   assert.deepEqual(ours.answers.rankedPage, RANKED_BEST.slice(3), 'elmdb cut a page of the ranked notes elsewhere than past its cursor');
-  assert.deepEqual([ours.answers.everyPage, ours.answers.everyAny, ours.answers.noneAny], [10, true, false], 'elmdb answered a page of ten, or whether a word has a match, otherwise');
-  assert.equal(ours.out.searches.misspelledFound, 10, 'elmdb found fewer than ten notes for a word one letter off');
+  assert.deepEqual([ours.answers.everyPage, ours.answers.everyAny, ours.answers.noneAny], [10, true, false]);
+  assert.equal(ours.out.searches.prefixFound, 10, 'elmdb found fewer than ten notes for prefix search');
   report.elmdb = ours.out;
   report.sqlite = theirs.out;
   report.host.loadAfter = round(loadavg()[0], 1);
 } finally {
+  if (lite) {
+    try { lite.close(); } catch { /* best-effort cleanup */ }
+  }
   rmSync(root, { recursive: true, force: true });
 }
 
 if (json) {
   console.log(JSON.stringify(report, null, 2));
 } else {
-  // A reading a line, `name=value`, which `cargo xtask compare` reads
   const lines = (prefix, value) =>
     typeof value === 'object'
       ? Object.entries(value).flatMap(([key, inner]) => lines(Array.isArray(value) ? `${prefix}_at${inner.notes}` : `${prefix}_${key}`, inner))

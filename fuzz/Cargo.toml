@@ -1,0 +1,58 @@
+[workspace]
+
+[package]
+name = "elmdb-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+libfuzzer-sys = "0.4"
+serde_json = "1"
+elmdb = { path = "../crates/elmdb" }
+elmdb-engine = { path = "../crates/elmdb-engine" }
+elmdb-projections = { path = "../crates/elmdb-projections" }
+elmdb-query = { path = "../crates/elmdb-query" }
+elmdb-sim = { path = "../crates/elmdb-sim" }
+elmdb-storage = { path = "../crates/elmdb-storage" }
+elmdb-wire = { path = "../crates/elmdb-wire" }
+
+[[bin]]
+name = "fuzz_wire_decode"
+path = "fuzz_targets/fuzz_wire_decode.rs"
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_row_decompress"
+path = "fuzz_targets/fuzz_row_decompress.rs"
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_protocol_coerce"
+path = "fuzz_targets/fuzz_protocol_coerce.rs"
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_query_equivalence"
+path = "fuzz_targets/fuzz_query_equivalence.rs"
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_projection_codecs"
+path = "fuzz_targets/fuzz_projection_codecs.rs"
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_dump_load"
+path = "fuzz_targets/fuzz_dump_load.rs"
+doc = false
+bench = false

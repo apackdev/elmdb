@@ -26,8 +26,8 @@
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "vitest run && vitest run --config vitest.integration.config.ts",
     "bench": "node scripts/build.mjs && vitest bench --run",
-    "bench:heap": "node scripts/build.mjs && node --expose-gc bench/heap.ts",
-    "bench:watch": "node scripts/build.mjs && node bench/watch-stress.ts",
+    "bench:heap": "node scripts/build.mjs && node --expose-gc --experimental-strip-types bench/heap.ts",
+    "bench:watch": "node scripts/build.mjs && node --experimental-strip-types bench/watch-stress.ts",
     "api:check": "node scripts/api-report.mjs",
     "api:update": "node scripts/api-report.mjs --local"
   },
@@ -38,14 +38,11 @@
     },
     "./package.json": "./package.json",
     "./database": {
-      "types": "./dist/lmdb/index.d.ts",
-      "default": "./dist/lmdb/index.js"
+      "types": "./dist/database/index.d.ts",
+      "default": "./dist/database/index.js"
     }
   },
   "peerDependencies": {
     "elmdb": "0.1.0"
-  },
-  "dependencies": {
-    "msgpackr": "^2.1.4"
   }
 }

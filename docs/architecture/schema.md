@@ -1,5 +1,9 @@
 # Schema
 
+> [!WARNING]
+> **Historical v1 reference — superseded by [`v2-design.md`](v2-design.md).**
+> Retained at this path to preserve historical cross-links from `docs/archive/` and `docs/roadmap/`. Consult [`v2-design.md`](v2-design.md) for the current elmdb v2 schema system.
+
 What a database holds and the rules it keeps, declared as data. Built: `crates/elmdb/src/schema/`.
 
 ## Principles

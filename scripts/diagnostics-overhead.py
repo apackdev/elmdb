@@ -7,10 +7,8 @@ a gate. Exits nonzero when a gated case grew past its bound or spends anything m
 benchmark runs is neither gated nor named as reported only, or when a gated case is missing or shows no allocator, so it
 can't pass having compared nothing. A failure names the functions that grew.
 
-The bound is declared: with no collector a span costs one cached check of its callsite, an operation's spans a couple of hundred
-instructions, while what the gate is for — work per row, such as an event or a clock read — grows with the rows. One
-uncollected event per sorted entry costs a 1,000-entity rebuild about 0.1%, twice the bound (`docs/evidence/
-diagnostics.md`, where the firing cases are).
+The bound is declared: with no collector a span costs one cached check of its callsite, an operation's spans a couple of
+hundred instructions, while what the gate is for — work per row, such as an event or a clock read — grows with the rows.
 """
 import json
 import os

@@ -1,0 +1,198 @@
+import { BatchSlot, WireBatchBuilder, type EntityTarget, type LinkOptions } from 'elmdb/client';
+import { EarsError, toEarsError } from './errors.ts';
+
+export { BatchSlot };
+export type { EntityTarget, LinkOptions };
+
+/**
+ * Fluent builder for constructing a single atomic `elmdb-wire` (`EWB2`) binary write batch.
+ *
+ * Every mutation inside a batch executes in a single Hardwood write transaction and a single FFI crossing.
+ * Entities created in the batch return a `BatchSlot` that subsequent `patch`/`link`/`unlink` operations
+ * in the same batch can target without waiting for a commit.
+ */
+export interface BatchWriter {
+  create(typeName: string, fields: Record<string, unknown>, externalId?: string): BatchSlot;
+  patch(target: EntityTarget, fields: Record<string, unknown>): this;
+  unset(target: EntityTarget, fields: readonly string[]): this;
+  trash(target: EntityTarget): this;
+  restore(target: EntityTarget): this;
+  destroy(target: EntityTarget): this;
+  link(source: EntityTarget, relKind: string, target: EntityTarget, opts?: LinkOptions): this;
+  unlink(source: EntityTarget, relKind?: string, target?: EntityTarget): this;
+  upsert(typeName: string, row: { readonly id: string } & Record<string, unknown>): this;
+  readonly length: number;
+  encode(returnFlags?: number): Uint8Array;
+}
+
+const MAX_BATCH_INPUT_ARRAY_LEN = 1_000_000;
+
+function wrapBuilderOp<T>(fn: () => T): T {
+  try {
+    return fn();
+  } catch (error) {
+    throw toEarsError(error, 'INVALID_ARGUMENT');
+  }
+}
+
+class WireBatchWriterImpl implements BatchWriter {
+  readonly #inner = new WireBatchBuilder();
+
+  create(typeName: string, fields: Record<string, unknown>, externalId?: string): BatchSlot {
+    return wrapBuilderOp(() =>
+      externalId === undefined
+        ? this.#inner.create(typeName, fields)
+        : this.#inner.create(typeName, fields, externalId),
+    );
+  }
+
+  patch(target: EntityTarget, fields: Record<string, unknown>): this {
+    wrapBuilderOp(() => {
+      this.#inner.patch(target, fields);
+    });
+    return this;
+  }
+
+  unset(target: EntityTarget, fields: readonly string[]): this {
+    wrapBuilderOp(() => {
+      if (!Array.isArray(fields)) {
+        throw new TypeError('unset() fields must be an array of field names');
+      }
+      if (fields.length > MAX_BATCH_INPUT_ARRAY_LEN) {
+        throw new RangeError(`unset() fields exceeds maximum length (${MAX_BATCH_INPUT_ARRAY_LEN})`);
+      }
+      const copy = new Array<string>(fields.length);
+      for (let i = 0; i < fields.length; i += 1) {
+        copy[i] = fields[i] as string;
+      }
+      this.#inner.unset(target, copy);
+    });
+    return this;
+  }
+
+  trash(target: EntityTarget): this {
+    wrapBuilderOp(() => {
+      this.#inner.trash(target);
+    });
+    return this;
+  }
+
+  restore(target: EntityTarget): this {
+    wrapBuilderOp(() => {
+      this.#inner.restore(target);
+    });
+    return this;
+  }
+
+  destroy(target: EntityTarget): this {
+    wrapBuilderOp(() => {
+      this.#inner.destroy(target);
+    });
+    return this;
+  }
+
+  link(source: EntityTarget, relKind: string, target: EntityTarget, opts?: LinkOptions): this {
+    wrapBuilderOp(() => {
+      if (opts === undefined) this.#inner.link(source, relKind, target);
+      else this.#inner.link(source, relKind, target, opts);
+    });
+    return this;
+  }
+
+  unlink(source: EntityTarget, relKind?: string, target?: EntityTarget): this {
+    wrapBuilderOp(() => {
+      if (relKind === undefined && target === undefined) this.#inner.unlink(source);
+      else if (target === undefined) this.#inner.unlink(source, relKind);
+      else this.#inner.unlink(source, relKind, target);
+    });
+    return this;
+  }
+
+  upsert(typeName: string, row: { readonly id: string } & Record<string, unknown>): this {
+    wrapBuilderOp(() => {
+      this.#inner.upsert(typeName, row);
+    });
+    return this;
+  }
+
+  get length(): number {
+    return this.#inner.length;
+  }
+
+  encode(returnFlags?: number): Uint8Array {
+    return wrapBuilderOp(() =>
+      returnFlags === undefined ? this.#inner.encode() : this.#inner.encode(returnFlags),
+    );
+  }
+}
+
+/** Creates a standalone `BatchWriter` backed by the canonical `elmdb-wire` binary encoder. */
+export function createBatchWriter(): BatchWriter {
+  return new WireBatchWriterImpl();
+}
+
+/** A synchronous operation cannot consume a Promise returned from its callback. */
+export type SyncCallback<T> = () => T & (T extends Promise<unknown> ? never : unknown);
+
+// Browser-compatible. Checking before invocation stops declared async functions,
+// including bound callbacks, from scheduling writes beyond the unit's lifetime.
+const asyncFunctionPrototype = Object.getPrototypeOf(async () => undefined) as object;
+
+export function observeRejection(value: unknown, onError: (error: unknown) => void): void {
+  if (value === null || typeof value !== 'object') return;
+  try {
+    // Use the intrinsic on genuine Promises, without calling arbitrary thenables
+    // or reading a user-provided .then getter a second time.
+    Promise.prototype.then.call(value, undefined, onError);
+  } catch {
+    // Other returned objects have no native Promise rejection to observe.
+  }
+}
+
+/** Internal helper detecting Promise/thenable return values from synchronous-only callbacks. */
+export function isThenable(value: unknown): boolean {
+  if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return false;
+  return typeof (value as { readonly then?: unknown }).then === 'function';
+}
+
+/**
+ * Invokes a synchronous callback, allowing user callback exceptions to propagate verbatim while
+ * rejecting Promises/thenables with `EarsError('ASYNC_CALLBACK_FORBIDDEN')` and wrapping hostile
+ * throwing `.then` getters as `EarsError('INVALID_ARGUMENT')`.
+ */
+export function runSyncCallback<TArg, TResult>(
+  fn: (arg: TArg) => TResult,
+  arg: TArg,
+  asyncErrorMessage: string,
+  original: Function = fn,
+): TResult {
+  if (Object.prototype.isPrototypeOf.call(asyncFunctionPrototype, original)) {
+    throw new EarsError('ASYNC_CALLBACK_FORBIDDEN', asyncErrorMessage);
+  }
+  const returned = fn(arg);
+  let thenable: boolean;
+  try {
+    thenable = isThenable(returned);
+  } catch (error) {
+    throw toEarsError(error, 'INVALID_ARGUMENT');
+  }
+  if (thenable) {
+    observeRejection(returned, () => undefined);
+    throw new EarsError('ASYNC_CALLBACK_FORBIDDEN', asyncErrorMessage);
+  }
+  return returned;
+}
+
+/**
+ * Synchronously populates and encodes an atomic `elmdb-wire` binary batch.
+ * Rejects Promises/thenables with `EarsError('ASYNC_CALLBACK_FORBIDDEN')`.
+ */
+export function encodeBatch(fn: (batch: BatchWriter) => void, returnFlags?: number): Uint8Array {
+  const writer = createBatchWriter();
+  runSyncCallback(
+    fn,
+    writer,
+    'Batch callbacks must be synchronous (Promises and async callbacks are forbidden)',
+  );
+  return writer.encode(returnFlags);
+}

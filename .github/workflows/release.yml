@@ -16,7 +16,7 @@ name: release
 #      binary and names each platform package as an optional dependency, so npm installs the machine's alone
 #      (`scripts/release-pack.mjs`); writes each target's CycloneDX SBOM, `elmdb.<platform>.cdx.json`: every crate
 #      that target's binary is built from, as cargo-cyclonedx reads them from the lockfile, build scripts' dependencies
-#      left out. LMDB is there as `lmdb-master-sys`, the crate that compiles it; the Rust standard library is listed
+#      left out. The Rust standard library is listed
 #      nowhere, and its notices ship in the package (`COPYRIGHT-rust-library.html`); and packs EARS, `@elmdb/ears`, as
 #      `elmdb-ears-<version>.tgz`, its `dist` built from this checkout;
 #   3. installs the binding and EARS into an empty project on each target, with the Node floor their `engines` name,
@@ -39,11 +39,11 @@ name: release
 #      run for the same commit again replaces their files. A dispatch naming a commit on main, such as one whose run
 #      failed, builds that commit and publishes its prerelease the same way, from the platform packages' commit on.
 #
-# A pull request that changes this workflow, its smoke, the binding's package or loader, EARS' manifest or build
-# script, a crate's manifest or build
+# A pull request that changes this workflow, its smoke, the binding's package, loader or Rust source, EARS' manifest or
+# build script, a crate's manifest or build
 # script, the workspace's manifest, lockfile or Cargo configuration, the root package's tooling or the toolchain runs
 # steps 1 to 3 and keeps what they made as the run's artifacts, as do a dispatch on any branch and each Monday's run on
-# main. A change to Rust source alone, such as one calling a newer libc function, is first built here by each push to
+# main. A change to non-binding Rust source alone is first built here by each push to
 # main. None checks the tag or drafts a release, only a push to main or a dispatch naming a commit publishes a
 # prerelease, and none gates a merge.
 on:
@@ -63,6 +63,7 @@ on:
       - crates/elmdb-node/index.js
       - crates/elmdb-node/index.d.ts
       - crates/elmdb-node/protocol/**
+      - crates/elmdb-node/src/**
       - packages/ears/package.json
       - packages/ears/scripts/build.mjs
       - packages/ears/scripts/dist-current.mjs
@@ -86,6 +87,7 @@ on:
 
 permissions:
   contents: read
+  issues: read
 
 # A pull request's runs replace each other; every other run is its commit's own, so that two pushes to main in a row
 # each publish their prerelease rather than the second cancelling the first while it waits
@@ -146,6 +148,28 @@ jobs:
         run: |
           if grep -nE '^[^#]*(npm[[:space:]]+(publish|unpublish|dist-tag|deprecate)|NPM_TOKEN|NODE_AUTH_TOKEN|registry-url|id-token:)' running/.github/workflows/*.yml .github/workflows/*.yml; then
             echo "::error::A workflow above could publish to npm; publishing is the owner's, by hand"
+            exit 1
+          fi
+      - name: release tag has zero open mutation-survivor issues
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          bad=""
+          for label in mutants mutants-model; do
+            # Fail closed: `gh issue list` returns exit 0 with empty output when a label has no open issues
+            # (or does not exist yet), so any non-zero exit indicates an API/auth/network error.
+            nums=$(gh issue list --label "$label" --state open --json number -q '.[].number')
+            if [ -n "$nums" ]; then
+              for n in $nums; do
+                bad="${bad} #${n}(${label})"
+              done
+            fi
+          done
+          if [ -n "$bad" ]; then
+            echo "::error::Cannot cut release tag while mutation-survivor issues remain open:${bad}"
             exit 1
           fi
 

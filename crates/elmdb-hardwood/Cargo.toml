@@ -1,0 +1,32 @@
+[package]
+name = "elmdb-hardwood"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+default = []
+op-counts = []
+
+[dependencies]
+elmdb-storage.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hardwood.workspace = true
+getrandom.workspace = true
+same-file.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+elmdb-sim.workspace = true
+elmdb-wire.workspace = true
+tempfile.workspace = true
+
+[target.'cfg(shuttle)'.dependencies]
+shuttle.workspace = true
+
+[lints]
+workspace = true

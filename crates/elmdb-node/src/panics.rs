@@ -104,6 +104,22 @@ pub fn guarded<T>(export: &'static str, work: impl FnOnce() -> napi::Result<T, C
     }
 }
 
+/// `caught`, for a handle-free export returning `napi::Result<T>` (allowing structured `to_js_error_raw` errors).
+pub fn guarded_raw<T>(
+    env: &napi::Env,
+    export: &'static str,
+    work: impl FnOnce() -> napi::Result<T>,
+) -> napi::Result<T> {
+    let ran = caught(export, || {
+        asked_for(export);
+        work()
+    });
+    match ran {
+        Ok(answered) => answered,
+        Err(panicked) => Err(crate::to_js_error_raw(env, panicked)),
+    }
+}
+
 /// Whether a database handle has panicked, and what the panic was: shared by the handle, its units and its promises
 #[derive(Clone, Default)]
 pub struct Health(Arc<OnceLock<String>>);
@@ -159,6 +175,19 @@ impl Health {
         match self.caught(export, work) {
             Ok(answered) => answered,
             Err(panicked) => Err(to_js(panicked)),
+        }
+    }
+
+    /// `caught`, for an export returning `napi::Result<T>` so thrown JS errors pass through verbatim
+    pub fn guarded_raw<T>(
+        &self,
+        env: &napi::Env,
+        export: &'static str,
+        work: impl FnOnce() -> napi::Result<T>,
+    ) -> napi::Result<T> {
+        match self.caught(export, work) {
+            Ok(answered) => answered,
+            Err(panicked) => Err(napi::Error::from(napi::JsError::from(to_js(panicked)).into_unknown(*env))),
         }
     }
 
@@ -240,13 +269,18 @@ mod tests {
     #[test]
     fn a_hold_let_go_closes_its_database_once_the_last_is() {
         let dir = tempfile::tempdir().unwrap();
-        let open = || elmdb::Database::open(dir.path(), elmdb::OpenOptions { syncs: false, ..Default::default() });
-        let held = Held::new(Arc::new(open().unwrap()));
+        let open = || elmdb::Database::open(dir.path(), elmdb::OpenOptions::default());
+        let arc = Arc::new(open().unwrap());
+        let weak = Arc::downgrade(&arc);
+        let held = Held::new(arc);
         let again = held.again();
-        assert_eq!(again.path(), held.path());
+        assert_eq!(weak.strong_count(), 2);
+        assert_eq!(again.dir(), held.dir());
         drop(held);
-        assert_eq!(open().err().map(|error| error.code), Some(elmdb::ErrorCode::AlreadyOpen), "one hold is left");
+        assert_eq!(weak.strong_count(), 1);
+        assert!(again.stats().is_ok(), "one hold is left");
         drop(again);
+        assert_eq!(weak.strong_count(), 0, "dropping last Held must drop inner Arc<Database>");
         assert!(open().is_ok());
     }
 

@@ -16,54 +16,6 @@ ignore-dev-dependencies = true
 # whose file differs fails the notices, and `notices` with it, until the clarification is read again. A checksum covers
 # its file, or the part of it between `start` and `end`; it says nothing of the crate's other files.
 
-# lmdb-master-sys declares Apache-2.0, its Rust bindings' license, but compiles LMDB's mdb.c and midl.c into the
-# binary too: they are under the OpenLDAP Public License, with LMDB's copyright statements, and mdb.c holds code derived
-# from Martin Hedenfalk's btree.c under ISC.
-[lmdb-master-sys]
-accepted = ["OLDAP-2.8"]
-
-[lmdb-master-sys.clarify]
-license = "Apache-2.0 AND OLDAP-2.8 AND ISC"
-
-[[lmdb-master-sys.clarify.files]]
-path = "lmdb/libraries/liblmdb/LICENSE"
-license = "OLDAP-2.8"
-checksum = "310fe25c858a9515fc8c8d7d1f24a67c9496f84a91e0a0e41ea9975b1371e569"
-
-[[lmdb-master-sys.clarify.files]]
-path = "lmdb/libraries/liblmdb/COPYRIGHT"
-license = "OLDAP-2.8"
-checksum = "3c87f63656b6a12fda225b6f798c547fe89e3404f499e890b445761eb310fd4f"
-
-[[lmdb-master-sys.clarify.files]]
-path = "lmdb/libraries/liblmdb/midl.c"
-license = "OLDAP-2.8"
-start = "Copyright 2000-2021 The OpenLDAP Foundation."
-end = "All rights reserved."
-checksum = "16c89becc1889c8c24a5a0b1e1e795ff83ec4e188720b1a15e0f9c99d465adae"
-
-[[lmdb-master-sys.clarify.files]]
-path = "lmdb/libraries/liblmdb/mdb.c"
-license = "ISC"
-start = "Copyright (c) 2009, 2010 Martin Hedenfalk"
-end = "PERFORMANCE OF THIS SOFTWARE."
-checksum = "e302571743666b83ea2722bf903e47d17363a011010981a8aa1f5a4078dca6b7"
-
-# rust-stemmers' stemmers are generated from Snowball's algorithms, under Snowball's BSD-3-Clause license, beside the
-# crate's own MIT
-[rust-stemmers.clarify]
-license = "MIT AND BSD-3-Clause"
-
-[[rust-stemmers.clarify.files]]
-path = "LICENSE"
-license = "MIT"
-checksum = "e46379f1aba07707c23fab8733d3441e9df981b1543046e0317b2036f8fdaef8"
-
-[[rust-stemmers.clarify.files]]
-path = "algorithms/LICENSE"
-license = "BSD-3-Clause"
-checksum = "ea2879fe94b4b2e6b3c6fb18b3bf265f9ff162637e5e1ac21fabc43d8cf34961"
-
 # regex-syntax's Unicode tables are derived from Unicode's data, under its license
 [regex-syntax.clarify]
 license = "(MIT OR Apache-2.0) AND Unicode-DFS-2016"

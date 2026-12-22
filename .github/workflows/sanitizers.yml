@@ -1,10 +1,10 @@
 # Targeted Miri and Linux AddressSanitizer / UndefinedBehaviorSanitizer runs: weekly, and on a dispatch.
 #
-# Miri checks the pure-Rust modules (key and value codecs, exact summation, interval tracking, label matching,
-# graph algorithms, and watch CallbackScope TLS pointer cleanup on unwind) without crossing the LMDB C FFI.
+# Miri checks the pure-Rust crates (`elmdb-wire`, `elmdb-storage`, `elmdb-projections`, `elmdb-vec`,
+# `elmdb-query`, `elmdb-invalidation`, and `elmdb-sim`) without crossing zstd C FFI.
 #
-# ASan + UBSan instruments both Rust (`-Zsanitizer=address`) and the bundled C libraries (`lmdb-master-sys`,
-# `zstd-sys`) across real LMDB transactions, including `WriteTxn::into_static`, compression, and boundary fuzzing.
+# ASan + UBSan instruments both Rust (`-Zsanitizer=address`) and the bundled C library (`zstd-sys`)
+# across real Hardwood transactions, OS helpers, compression, and full E2E suites.
 name: sanitizers
 
 on:
@@ -24,7 +24,7 @@ env:
 
 jobs:
   miri:
-    name: Miri (pure-Rust unit tests)
+    name: Miri (pure-Rust v3 unit tests)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -36,54 +36,52 @@ jobs:
           key: miri
       - name: prepare miri sysroot
         run: cargo +nightly miri setup
-      - name: run pure-Rust unit tests under Miri
+      - name: run pure-Rust v3 unit tests under Miri
         run: |
           set -euo pipefail
           run_miri() {
+            local pkg="$1"
+            shift
+            local cargo_args=()
+            local test_args=()
+            local seen_sep=0
+            for arg in "$@"; do
+              if [ "$seen_sep" -eq 0 ] && [ "$arg" = "--" ]; then
+                seen_sep=1
+              elif [ "$seen_sep" -eq 0 ]; then
+                cargo_args+=("$arg")
+              else
+                test_args+=("$arg")
+              fi
+            done
             local log
             log=$(mktemp)
-            cargo +nightly miri test -p elmdb --lib -- "$@" --color never 2>&1 | tee "$log"
+            cargo +nightly miri test -p "$pkg" "${cargo_args[@]}" -- --color never "${test_args[@]}" 2>&1 | tee "$log"
             # Guard against empty filters silently passing
             grep -Eq 'test result: ok\. [1-9][0-9]* passed;' "$log"
             rm -f "$log"
           }
-          run_miri format::key::tests \
-            --skip byte_order_is_tuple_order \
-            --skip decodes_what_it_encodes \
-            --skip a_key_splits_into_its_parts_encodings_and_a_cut_part_into_none \
-            --skip a_prefix_range_holds_exactly_the_keys_that_extend_the_prefix
-          run_miri format::value::tests
-          run_miri engine::sum::tests
-          run_miri engine::tracking::tests \
-            --skip finds_exactly_the_owners_a_scan_of_every_read_set_finds
-          run_miri engine::text::labels::tests
-          run_miri engine::algorithms::tests \
-            --skip rank_agrees_with_the_dense_reference \
-            --skip weighted_rank_agrees_with_the_dense_reference \
-            --skip unit_weights_rank_as_no_weights_to_the_bit \
-            --skip components_agree_with_breadth_first_search \
-            --skip strong_components_agree_with_mutual_reachability \
-            --skip reversing_every_edge_leaves_the_strong_components \
-            --skip each_strong_component_lies_in_one_weak_one_and_together_they_form_no_cycle \
-            --skip relabelling_the_nodes_permutes_the_scores \
-            --skip communities_cover_every_node_once_each_connected_and_no_worse_than_alone \
-            --skip the_topological_order_agrees_with_its_definition \
-            --skip groups_from_labels_agree_with_grouping_by_hand \
-            --skip a_long_chain_or_cycle_walks_without_overflowing_the_stack \
-            --skip a_long_chain_orders_without_overflowing_the_stack
-          run_miri engine::watch::tests::callback_scope
+          # Skip proptest! (reads filesystem/env under Miri isolation).
+          run_miri elmdb-wire --lib -- \
+            --skip unified_numeric_key_matches_exact_compare_for_all_ints_and_floats
+          run_miri elmdb-storage --lib
+          run_miri elmdb-projections --lib
+          run_miri elmdb-vec --lib
+          run_miri elmdb-query --lib
+          run_miri elmdb-invalidation --lib
+          run_miri elmdb-sim --lib
+          run_miri elmdb-invalidation --test invalidation_dst -- --exact sans_io_scheduler_adaptive_gap_turn_slicing_dedup_and_lifecycle
 
   asan-ubsan:
     name: ASan + UBSan (Linux x64)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
-      # Clang matches rustc's LLVM ASan runtime; `-fno-sanitize=alignment` excludes LMDB's intentional
-      # 2-byte-aligned `EVEN(n)` pointers in `mdb.c`, and `-fsanitize-trap=undefined` traps C UB
+      # Clang matches rustc's LLVM ASan runtime; `-fsanitize-trap=undefined` traps C UB
       # immediately without requiring a separate libubsan runtime beside rustc's ASan runtime.
       CC: clang
       RUSTFLAGS: -Zsanitizer=address
-      CFLAGS: -fsanitize=address,undefined -fno-sanitize=alignment -fsanitize-trap=undefined -fno-omit-frame-pointer
+      CFLAGS: -fsanitize=address,undefined -fsanitize-trap=undefined -fno-omit-frame-pointer
       # LeakSanitizer reports false positives on Rust's test harness TLS, parking_lot globals, and child-process
       # crash/exit tests that intentionally terminate without running destructors.
       ASAN_OPTIONS: detect_leaks=0:halt_on_error=1:abort_on_error=1
@@ -95,19 +93,22 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: asan-ubsan
-      - name: run FFI, store, compression and boundary tests under ASan + UBSan
+      - name: run FFI, Hardwood, durability, compression, and E2E suites under ASan + UBSan
         run: |
           set -euo pipefail
-          cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu -p elmdb \
-            --test store_soundness \
-            --test boundary_fuzz \
-            --test engine_correctness
-          cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu -p elmdb --lib -- \
-            store:: \
-            engine::tests::compression \
-            engine::tests::commits \
-            engine::tests::tracked \
-            engine::tests::graph \
-            engine::tests::trigram \
-            engine::watch:: \
-            --skip measure_idle_reader_
+          cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu \
+            -p elmdb-storage \
+            -p elmdb-os \
+            -p elmdb-sim \
+            -p elmdb-hardwood \
+            -p elmdb-wire \
+            -p elmdb-engine \
+            -p elmdb-projections \
+            -p elmdb-vec \
+            -p elmdb-query \
+            -p elmdb-invalidation \
+            -p elmdb \
+            -p elmdb-cli \
+            --lib --bins --tests -- --color never
+          cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu \
+            -p elmdb-node --lib -- --color never

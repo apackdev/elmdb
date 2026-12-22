@@ -672,6 +672,9 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
 
     /// Finalizes `meta["commit_seq"]` and commits the root transaction, sealing durability under the
     /// same `WriterLock` when `force_sync` is `true`. Returns `Ok(None)` when `!is_dirty()`.
+    ///
+    /// A failed sync does not undo the commit: the outcome then has `durable: false`, and
+    /// the caller can wait for its sequence to become durable.
     pub fn finish_and_commit_with_sync(
         mut self,
         want_summary: bool,
@@ -866,10 +869,9 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
         let maint_seq = if want_summary { read_maint_seq(&self.txn, &self.engine.dbs)? } else { 0 };
         let receipt = self.txn.commit()?;
         drop(self._writer_guard);
-        if force_sync {
-            self.engine.store.sync_seq(receipt.txnid)?;
-        }
-        let durable = force_sync;
+        // The commit stands even if this sync fails. An error would make the caller repeat it, and would keep
+        // the summary from its watches.
+        let durable = force_sync && self.engine.store.sync_seq(receipt.txnid).is_ok();
         self.engine.record_verified_schema_seq(self.schema.epoch, receipt.txnid);
         let commit_seq = self.phase.effective_seq();
         let summary = want_summary.then(|| CommitDeltaSummary {

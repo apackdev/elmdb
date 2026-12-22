@@ -4691,3 +4691,23 @@ fn another_format_version_is_reported_as_wrong_format_not_as_corruption() {
     assert_eq!(error.code, ErrorCode::WrongFormat);
     assert!(error.message.contains(&format!("format_version {}", DB_FORMAT_VERSION + 1)), "{error}");
 }
+
+#[test]
+fn a_failed_sync_after_the_commit_returns_the_receipt_as_not_durable() {
+    use elmdb_wire::WireOp;
+
+    let eng = Arc::new(Engine::open(SimKvStore::new(SimKvConfig::default()), SimClock::new(1_000)).unwrap());
+    eng.set_schema(&RawSchema {
+        types: BTreeMap::from([("Node".into(), RawType::default())]),
+        relations: BTreeMap::new(),
+    })
+    .unwrap();
+    let mut txn = eng.begin_owned_txn().unwrap();
+    txn.exec(&WireOp::Create { type_name: "Node".into(), external_id: Some("n".into()), fields: vec![] }).unwrap();
+    eng.store.inject_sync_io_failures(1);
+
+    let outcome = txn.finish_and_commit_with_sync(true, true).unwrap().unwrap();
+    assert!(!outcome.durable);
+    assert_eq!(outcome.summary.unwrap().entity_deltas.len(), 1);
+    assert!(eng.get_row("n").unwrap().is_some());
+}

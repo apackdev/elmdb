@@ -89,6 +89,7 @@ where
             // physical key list may change between pages of the same query.
             let mut digest =
                 spec.steps.iter().any(|step| matches!(step, QueryStep::OrderSlice { .. })).then(Sha256::new);
+            budget.charge(ids.len().saturating_mul(size_of::<EntityKey>()))?;
             let mut keys = Vec::with_capacity(ids.len());
             for id in ids {
                 budget.check_cancel()?;

@@ -40,6 +40,29 @@ afterEach(() => {
 });
 
 describe('@elmdb/ears algebraic QueryBuilder', () => {
+  it('reads the in shorthand once and gives both spellings one aggregate node budget', () => {
+    const { database } = temps.open({ schema: querySchema });
+    const docs = createEarsEngine({ database }).query.of('Doc');
+    let reads = 0;
+    const query = docs.where('score', { get in() { reads++; return [1, 2]; } });
+    expect(reads).toBe(1);
+    expect(query.toSpec().steps?.[0]).toMatchObject({ expr: { op: 'in', values: [1, 2] } });
+
+    // Four nodes for the filter, op, field and outer array. The remaining
+    // 999,996 are 998 groups of 1,001 nodes and a final group of 998.
+    const groups = Array<number[]>(998).fill(Array<number>(1000).fill(0));
+    const tail = Array<number>(997).fill(0);
+    const values = [...groups, tail];
+    const raw = () => docs.where({ op: 'in', field: 'score', values });
+    const shorthand = () => docs.where('score', { in: values });
+    expect(raw).not.toThrow();
+    expect(shorthand).not.toThrow();
+    tail.push(0);
+    expect(raw).toThrow('maximum node count');
+    expect(shorthand).toThrow('maximum node count');
+    expect(() => docs.where('score', { in: new Array(1_000_001) })).toThrow('maximum length');
+  });
+
   it('owns filter and score inputs and isolates exported specifications across branches', () => {
     const { database } = temps.open({ schema: querySchema });
     const engine = createEarsEngine({ database });

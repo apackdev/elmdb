@@ -562,6 +562,27 @@ fn scoring_bm25f_vector_rank_fuzzy_recency_and_hybrid_fusion() {
     assert!(vlhits.iter().all(|h| h.key != k_rust));
     assert_eq!(vlhits[0].key, k_hybrid);
 
+    // The type source skips candidate materialization. Both scorers still
+    // need a budget for their scan, even when only two hits are returned.
+    for plan in [&vec_plan, &vlike_plan] {
+        let tight = ExecBudgets { max_heap_bytes: 4096, ..Default::default() };
+        assert_eq!(qe.execute(&engine, plan, tight).unwrap_err().code, ErrorCode::ResourceLimit);
+    }
+    for (spec, expected) in [
+        (ScoreSpec::VectorNear { index_id: ids.idx_vec, vector: vec![1.0, 0.0, 0.0, 0.0], top_k: 129 }, 3),
+        (ScoreSpec::VectorLike { index_id: ids.idx_vec, seed: k_rust, top_k: 128 }, 2),
+    ] {
+        let plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Score { input: Box::new(src()), spec }),
+            terminal: TerminalSpec::Ids,
+        });
+        let QueryResult::Ids(keys) = qe.execute(&engine, &plan, ExecBudgets::default()).unwrap().result else {
+            panic!("expected IDs");
+        };
+        assert_eq!(keys.len(), expected);
+    }
+    assert!(qe.execute(&engine, &vec_plan, ExecBudgets::default()).is_ok());
+
     // RankIndex (doc_hybrid cited by both others -> highest PageRank!)
     let rank_plan = LogicalPlan::new(LogicalNode::Terminal {
         input: Box::new(LogicalNode::OrderSlice {
@@ -3710,22 +3731,29 @@ fn phase2_fast_path_telemetry_and_mutant_boundaries() {
     assert_eq!(sp_unopt.result, sp_def.result);
 
     // Duplicate seeds with exact `max_traversal_visited = 2` on 1-hop path (kills `|| -> &&` on `fwd_dist.contains_key(&s)`).
-    let sp_dup = LogicalPlan::new(LogicalNode::Terminal {
-        input: Box::new(LogicalNode::Traverse {
-            input: Box::new(LogicalNode::Source(SourceSpec::LiteralKeys(vec![keys[0], keys[0]]))),
-            spec: TraverseSpec::ShortestPath {
-                rel_kinds: vec![rlink],
-                dir: EdgeDir::Out,
-                target: keys[1],
-                max_hops: 2,
-            },
-        }),
-        terminal: TerminalSpec::Ids,
-    });
-    assert_eq!(
-        qe.execute(&engine, &sp_dup, ExecBudgets { max_traversal_visited: 2, ..Default::default() }).unwrap().result,
-        QueryResult::Ids(vec![keys[0], keys[1]])
-    );
+    let sp_dup = |target| {
+        LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Traverse {
+                input: Box::new(LogicalNode::Source(SourceSpec::LiteralKeys(vec![keys[0], keys[0]]))),
+                spec: TraverseSpec::ShortestPath { rel_kinds: vec![rlink], dir: EdgeDir::Out, target, max_hops: 2 },
+            }),
+            terminal: TerminalSpec::Ids,
+        })
+    };
+    for mode in [ExecMode::Optimized, ExecMode::ForceUnoptimizedScan] {
+        let path = |target, max_traversal_visited| {
+            qe.execute_with_mode(
+                &engine,
+                &sp_dup(target),
+                ExecBudgets { max_traversal_visited, ..Default::default() },
+                mode,
+            )
+        };
+        assert_eq!(path(keys[1], 2).unwrap().result, QueryResult::Ids(vec![keys[0], keys[1]]));
+        assert_eq!(path(keys[1], 1).unwrap_err().code, ErrorCode::ResourceLimit);
+        assert_eq!(path(keys[0], 1).unwrap().result, QueryResult::Ids(vec![keys[0]]));
+        assert_eq!(path(keys[0], 0).unwrap_err().code, ErrorCode::ResourceLimit);
+    }
 
     let sp_1hop = LogicalPlan::new(LogicalNode::Terminal {
         input: Box::new(LogicalNode::Traverse {

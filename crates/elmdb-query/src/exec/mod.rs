@@ -10,10 +10,11 @@ use std::sync::{Arc, OnceLock};
 use elmdb_engine::{
     Cardinality, CompiledSchema, DecodedFieldRef, EXTRA_BLOB_FIELD_ID, Engine, EntityKey, FieldDirProbe, FieldId,
     FieldKind, FieldMask, IndexDef, IndexId, IndexKind, PackedRow, PackedRowLayout, PackedRowRef, RelKindId, ScalarRef,
-    SystemDbs, TypeId, count_type_keys, read_commit_seq, read_maint_seq,
+    SystemDbs, TypeId, any_adj_in_with_cursor, any_adj_out_with_cursor, count_type_keys, read_commit_seq,
+    read_maint_seq,
     row::{blob_key, decode_row_header_ref},
-    scan_adj_in_raw, scan_adj_out_raw, scan_all_type_keys_directed, scan_live_type_keys_by_offset,
-    scan_live_type_keys_directed, visit_adj_in_with_cursor, visit_adj_out_with_cursor,
+    scan_all_type_keys_directed, scan_live_type_keys_by_offset, scan_live_type_keys_directed, visit_adj_in_with_cursor,
+    visit_adj_out_with_cursor,
 };
 use elmdb_projections::{
     CollatorCache, ScanBudget, order, rank, text, trigram,
@@ -21,7 +22,7 @@ use elmdb_projections::{
 };
 use elmdb_storage::locks::sync::RwLock as SyncRwLock;
 use elmdb_storage::{Clock, DbFlags, KvBytes, KvCursor, KvRead, KvStore, LockScopeId, SubDbHandle};
-use elmdb_vec::{SearchNearOpts, search_like, search_near};
+use elmdb_vec::{SearchNearOpts, search_like_budgeted, search_near_budgeted};
 use elmdb_wire::{
     CanonicalValue, ElmdbError, ErrorCode, Result, compare_numeric, compare_values, value::compare_int_float,
 };

@@ -406,7 +406,7 @@ impl StreamOp {
                         ctx.recorder.record_point_entity(ek, &empty_mask);
                         let exists = present_in_window.contains(&ek) || ctx.raw_row_cache.contains_key(&ek);
                         if exists {
-                            ctx.charge_heap(16)?;
+                            ctx.charge_heap(size_of::<f64>())?;
                             out.push(ek, 0.0);
                         }
                     }
@@ -724,6 +724,8 @@ pub(super) fn eval_source<R: KvRead>(
             Ok(op.with_limit(limit_hint))
         }
         SourceSpec::LiteralKeys(keys) => {
+            // Reserve all keys before cloning, including those a limit may never pull.
+            ctx.charge_heap(keys.len().saturating_mul(size_of::<EntityKey>()))?;
             let op = StreamOp::LiteralKeys { keys: keys.clone(), pos: 0 };
             Ok(op.with_limit(limit_hint))
         }

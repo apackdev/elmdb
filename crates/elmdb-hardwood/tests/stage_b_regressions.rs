@@ -135,11 +135,32 @@ fn c3_bounded_close_with_timeout_does_not_hang_on_drop_or_panic_on_duration_max(
         w.put(db, b"u", b"1").expect("put");
         elmdb_hardwood::u64_to_seq(w.commit().expect("commit").txnid)
     };
+
+    // A writer lock alone does not guarantee that a sync stays in flight.
+    // Park the worker in its first completion, outside its queue lock, until
+    // the second waiter has been rejected and the writer can finish.
+    let (parked, entered) = std::sync::mpsc::channel();
+    let (unpark, proceed) = std::sync::mpsc::channel();
+    let (w0_tx, w0_rx) = std::sync::mpsc::channel();
+    let waiter = kv.clone();
+    // Request from a foreign thread to bypass synchronous owner delivery.
+    std::thread::spawn(move || {
+        waiter.wait_durable_async(
+            unsynced_seq,
+            Box::new(move |result| {
+                parked.send(()).unwrap();
+                proceed.recv_timeout(Duration::from_secs(10)).expect("release worker");
+                w0_tx.send(result).unwrap();
+            }),
+        );
+    })
+    .join()
+    .unwrap();
+    entered.recv_timeout(Duration::from_secs(5)).expect("worker entered the first callback");
+
     let kv_for_writer = kv.clone();
-    let started = Arc::new(AtomicBool::new(false));
-    let release = Arc::new(AtomicBool::new(false));
-    let started_w = Arc::clone(&started);
-    let release_w = Arc::clone(&release);
+    let (started, ready) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel();
 
     let writer_thread = std::thread::spawn(move || {
         // Begin and mutate an eager write on the foreign thread, holding `hardwood`'s writer lock
@@ -149,30 +170,15 @@ fn c3_bounded_close_with_timeout_does_not_hang_on_drop_or_panic_on_duration_max(
         let db = txn.open_subdb("entities", DbFlags::DEFAULT).expect("entities");
         txn.put(db, b"hold_lock", b"1").expect("put under writer lock");
         drop(kv_for_writer);
-        started_w.store(true, Ordering::Release);
-        let hold_until = Instant::now() + Duration::from_millis(800);
-        while !release_w.load(Ordering::Acquire) && Instant::now() < hold_until {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        started.send(()).unwrap();
+        // Disconnection also releases the writer if an assertion unwinds.
+        let _ = resume.recv_timeout(Duration::from_secs(10));
         drop(txn);
     });
+    ready.recv_timeout(Duration::from_secs(5)).expect("writer acquired the lock");
 
-    while !started.load(Ordering::Acquire) {
-        std::thread::yield_now();
-    }
-
-    // Park `elmdb-hw-durable` on `w0` (`unsynced_seq`, blocked behind `writer_thread`'s writer lock),
-    // then enqueue `w1` so `w1` is deterministically queued in `state.waiters` when `close_with_timeout`
-    // calls `take_aborted_waiters()` (`MEDIUM-R2-1`).
-    let (w0_tx, w0_rx) = std::sync::mpsc::channel();
-    kv.wait_durable_async(
-        unsynced_seq,
-        Box::new(move |res| {
-            let _ = w0_tx.send(res);
-        }),
-    );
-    std::thread::sleep(Duration::from_millis(20));
-
+    // The actor and worker are now independently parked. The second
+    // request must still be queued when bounded shutdown takes the waiters.
     let (w1_tx, w1_rx) = std::sync::mpsc::channel();
     kv.wait_durable_async(
         Seq::new(unsynced_seq.epoch(), unsynced_seq.place() + 50),
@@ -202,9 +208,10 @@ fn c3_bounded_close_with_timeout_does_not_hang_on_drop_or_panic_on_duration_max(
         "post-close wait_durable_async must reject immediately with Closed"
     );
 
-    release.store(true, Ordering::Release);
+    release.send(()).expect("writer still holding the lock");
+    unpark.send(()).expect("worker still parked");
     writer_thread.join().expect("join writer thread");
-    assert!(w0_rx.recv_timeout(Duration::from_secs(2)).is_ok(), "in-flight sync waiter must settle once writer drops");
+    assert!(matches!(w0_rx.recv_timeout(Duration::from_secs(2)), Ok(Ok(WaitDurableOutcome::Durable { .. }))));
 
     assert!(
         elapsed < Duration::from_millis(500),

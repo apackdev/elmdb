@@ -47,7 +47,7 @@ impl Database {
         self.registry.clear_all_build_failures();
         // Transfer hooks LAST so any fallible step above cannot strip `old_engine`'s hooks on error.
         let (prior, next) = (old_engine.schema(), new_engine.schema());
-        for hook in self.host_hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter_mut() {
+        for hook in self.host_hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter_mut().flatten() {
             hook.filter.rebind(&prior, &next);
         }
         new_engine.take_hooks_from(old_engine);
@@ -152,6 +152,7 @@ impl Database {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .iter()
+                .flatten()
                 .any(|hook| hook.filter.requires_catalog());
             let adopted = retry_on_snapshot_expired(|| {
                 old_eng.validate_hook_adoption(epoch, typed_hooks)?;

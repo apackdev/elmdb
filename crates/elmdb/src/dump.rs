@@ -543,23 +543,21 @@ pub fn load(dump_file: impl AsRef<Path>, target_dir: impl AsRef<Path>) -> Result
         })?;
     }
 
-    // Pass 4: Rebuild all derived projections cleanly, restore caught-up v3 projection cursors
-    // at the final loaded commit sequence, and flush + fsync durability!
+    // The maintenance import has no per-entity feed rows. Publish its history boundary
+    // atomically with all caught-up cursors, even when the dump contains no cursors.
     db.rebuild(None)?;
-    let caught_up_cursors: Vec<&DumpCursor> = payload.cursors.iter().filter(|c| c.caught_up).collect();
-    if !caught_up_cursors.is_empty() {
-        db.transact_scoped(TransactOptions::default(), || {
-            for c in &caught_up_cursors {
-                let spec = CursorAdvanceSpec {
-                    position: CursorPositionTarget::ThisCommit,
-                    pass: CursorPassTarget::None,
-                    version: c.version,
-                };
-                db.advance_cursor(&c.name, None, &spec)?;
-            }
-            Ok(())
-        })?;
-    }
+    db.transact_scoped(TransactOptions::default(), || {
+        db.record_loaded_feed_boundary()?;
+        for c in payload.cursors.iter().filter(|c| c.caught_up) {
+            let spec = CursorAdvanceSpec {
+                position: CursorPositionTarget::ThisCommit,
+                pass: CursorPassTarget::None,
+                version: c.version,
+            };
+            db.advance_cursor(&c.name, None, &spec)?;
+        }
+        Ok(())
+    })?;
     db.flush()?;
     db.close()?;
 
@@ -898,6 +896,36 @@ mod stage1c2b_dump_tests {
         );
         assert!(loaded.read_cursor("mid_pass").unwrap().is_none(), "mid-pass cursor must not falsely advance");
         loaded.close().unwrap();
+
+        let origin = crate::ChangedPosition::at(crate::u64_to_seq(0));
+        let mut without_cursors = raw_json.clone();
+        without_cursors["cursors"] = serde_json::json!([]);
+        let no_pins = dir.path().join("no_pins");
+        let no_pins_json = dir.path().join("no_pins.json");
+        fs::write(&no_pins_json, serde_json::to_vec(&without_cursors).unwrap()).unwrap();
+        load(&no_pins_json, &no_pins).unwrap();
+        for read_only in [true, false] {
+            for path in [&dst_dir, &no_pins] {
+                let copy = Database::open(path, OpenOptions { read_only, ..Default::default() }).unwrap();
+                assert!(!copy.changed_since(&["Note"], &origin, 64).unwrap().complete);
+                if path == &dst_dir {
+                    let page = copy.changed_since(&["Note"], &c_caught.position, 64).unwrap();
+                    assert!(page.complete && page.done && page.ids.is_empty());
+                }
+                copy.close().unwrap();
+            }
+        }
+        let copy = Database::open(&dst_dir, OpenOptions::default()).unwrap();
+        copy.execute_batch(&[WireOp::Create {
+            type_name: "Note".into(),
+            external_id: Some("later".into()),
+            fields: vec![("title".into(), CanonicalValue::String("four".into()))],
+        }])
+        .unwrap();
+        let page = copy.changed_since(&["Note"], &c_caught.position, 64).unwrap();
+        assert!(page.complete && page.done);
+        assert_eq!(page.ids, ["later"]);
+        copy.close().unwrap();
 
         // Tampered formatVersion 2 must fail with InvalidArgument:
         let mut v2_json = raw_json.clone();

@@ -25,6 +25,10 @@ pub(super) struct ActiveActorRead {
 }
 
 elmdb_storage::locks::sync::thread_local! {
+    // User callbacks can nest across handles. Keep every scope until unwind
+    // so a nested callback cannot wait for an outer worker to finish.
+    #[allow(clippy::missing_const_for_thread_local)]
+    static CALLBACK_SCOPES: std::cell::RefCell<Vec<LockScopeId>> = std::cell::RefCell::new(Vec::new());
     /// Owner-thread long-lived `hardwood::Db` readers keyed by `HardwoodActorHandle::lock_scope`.
     ///
     /// Two-case reader policy: ONLY the owner thread (`owner_thread == current_thread`) caches a
@@ -222,4 +226,30 @@ impl Drop for ThreadReaderGuard {
         }
         // Otherwise `reader` drops here immediately, closing its `hardwood::Db` / `ReadOnly`.
     }
+}
+
+pub(super) fn in_store_callback(scope: LockScopeId) -> bool {
+    let active = |scopes: &std::cell::RefCell<Vec<LockScopeId>>| scopes.borrow().contains(&scope);
+    #[cfg(not(any(loom, shuttle)))]
+    {
+        CALLBACK_SCOPES.try_with(active).unwrap_or(false)
+    }
+    #[cfg(any(loom, shuttle))]
+    {
+        CALLBACK_SCOPES.with(active)
+    }
+}
+
+pub(super) fn run_store_callback(scope: LockScopeId, f: impl FnOnce()) {
+    struct Pop<'a>(&'a std::cell::RefCell<Vec<LockScopeId>>);
+    impl Drop for Pop<'_> {
+        fn drop(&mut self) {
+            self.0.borrow_mut().pop();
+        }
+    }
+    CALLBACK_SCOPES.with(|scopes| {
+        scopes.borrow_mut().push(scope);
+        let _guard = Pop(scopes);
+        f();
+    });
 }

@@ -1434,37 +1434,44 @@ pub(crate) fn canonical_answer_to_js_code(env: &Env, ans: &CanonicalQueryAnswer)
 
 pub(crate) fn stored_cursor_to_raw(
     raw_env: napi::sys::napi_env,
-    cur: &StoredCursorValue,
-    pending_receipt: Option<u64>,
+    cur: &elmdb::CursorReceipt,
+    pending_seq: Option<u64>,
 ) -> Result<napi::sys::napi_value, Code> {
-    let pos_seq_u = seq_to_js_safe(cur.position.sequence).map_err(|e| to_js(elmdb::hardwood_error_to_elmdb(e)))?;
-    let pos_seq = js_safe_seq_f64(pos_seq_u).map_err(to_js)?;
+    let pos_u = seq_to_js_safe(cur.position.sequence).map_err(|e| to_js(elmdb::hardwood_error_to_elmdb(e)))?;
     let pin_u = seq_to_js_safe(cur.native_pin).map_err(|e| to_js(elmdb::hardwood_error_to_elmdb(e)))?;
-    let pin = js_safe_seq_f64(pin_u).map_err(to_js)?;
-    // Keep the JS-safe integer namespaces disjoint. Negative receipts are
-    // valid only while the issuing native unit is active.
-    let rev = if let Some(token) = pending_receipt {
+    // Pending revisions are unit-local. A concrete pass can pin committed
+    // history even when the position itself points at the pending commit.
+    let rev = if let Some(token) = cur.pending_id() {
+        if pending_seq.is_none() {
+            return Err(to_js(ElmdbError::new(ErrorCode::Internal, "pending cursor outside a write unit")));
+        }
         -js_safe_seq_f64(token).map_err(to_js)?
     } else {
         js_safe_seq_f64(cur.rev).map_err(to_js)?
     };
-    let pass_f = match cur.pass {
-        Some(p) => {
-            let p_u = seq_to_js_safe(p).map_err(|e| to_js(elmdb::hardwood_error_to_elmdb(e)))?;
-            Some(js_safe_seq_f64(p_u).map_err(to_js)?)
-        }
-        None => None,
-    };
+    let pin = if Some(pin_u) == pending_seq { rev } else { js_safe_seq_f64(pin_u).map_err(to_js)? };
     let map_e = |e: napi::Error| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason);
-    let pos_obj = raw_obj(raw_env).map_err(map_e)?;
-    set_own_prop_utf8(raw_env, pos_obj, "sequence", raw_f64(raw_env, pos_seq).map_err(map_e)?).map_err(map_e)?;
-    if let Some(ref k) = cur.position.key {
-        set_own_prop_utf8(raw_env, pos_obj, "key", raw_utf8_str(raw_env, k).map_err(map_e)?).map_err(map_e)?;
-    }
+    let pos = if Some(pos_u) == pending_seq {
+        raw_utf8_str(raw_env, "thisCommit").map_err(map_e)?
+    } else {
+        let obj = raw_obj(raw_env).map_err(map_e)?;
+        let seq = js_safe_seq_f64(pos_u).map_err(to_js)?;
+        set_own_prop_utf8(raw_env, obj, "sequence", raw_f64(raw_env, seq).map_err(map_e)?).map_err(map_e)?;
+        if let Some(ref k) = cur.position.key {
+            set_own_prop_utf8(raw_env, obj, "key", raw_utf8_str(raw_env, k).map_err(map_e)?).map_err(map_e)?;
+        }
+        obj
+    };
     let out = raw_obj(raw_env).map_err(map_e)?;
-    set_own_prop_utf8(raw_env, out, "position", pos_obj).map_err(map_e)?;
-    if let Some(pf) = pass_f {
-        set_own_prop_utf8(raw_env, out, "pass", raw_f64(raw_env, pf).map_err(map_e)?).map_err(map_e)?;
+    set_own_prop_utf8(raw_env, out, "position", pos).map_err(map_e)?;
+    if let Some(pass) = cur.pass {
+        let pass_u = seq_to_js_safe(pass).map_err(|e| to_js(elmdb::hardwood_error_to_elmdb(e)))?;
+        let value = if Some(pass_u) == pending_seq {
+            raw_utf8_str(raw_env, "thisCommit").map_err(map_e)?
+        } else {
+            raw_f64(raw_env, js_safe_seq_f64(pass_u).map_err(to_js)?).map_err(map_e)?
+        };
+        set_own_prop_utf8(raw_env, out, "pass", value).map_err(map_e)?;
     }
     set_own_prop_utf8(raw_env, out, "version", raw_u64(raw_env, u64::from(cur.version)).map_err(map_e)?)
         .map_err(map_e)?;

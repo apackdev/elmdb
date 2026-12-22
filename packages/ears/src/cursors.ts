@@ -43,11 +43,16 @@ export interface CursorAdvanceInput {
   readonly version: number;
 }
 
-/** Raw persisted cursor payload returned by the native binding's `readCursorRaw` / `advanceCursorRaw`. */
+/**
+ * Raw cursor returned by `readCursorRaw` and `advanceCursorRaw`. Pending
+ * coordinates stay symbolic until a fresh read after commit. Only concrete
+ * positions can resume a change-feed scan.
+ */
 export interface RawStoredCursor {
-  position: ChangedPosition;
-  pass?: number;
+  position: ChangedPosition | 'thisCommit';
+  pass?: number | 'thisCommit';
   version: number;
+  /** Return this opaque pin together with rev. A pending pin expires with its unit. */
   nativePin: number;
   /** Opaque CAS receipt. A pending revision expires when its unit ends. Read again after commit. */
   rev: number;
@@ -114,20 +119,13 @@ function freezeCursorValue(val: CursorValue): CursorValue {
 }
 
 function projectRawCursorValue(raw: RawStoredCursor, activeReadsFrom: number | null): CursorValue {
-  const pos: ChangedPosition | 'thisCommit' =
-    activeReadsFrom !== null && raw.position.sequence > activeReadsFrom
-      ? 'thisCommit'
-      : raw.position;
-  const pass: number | 'thisCommit' | undefined =
-    raw.pass === undefined
-      ? undefined
-      : activeReadsFrom !== null && raw.pass > activeReadsFrom
-        ? 'thisCommit'
-        : raw.pass;
+  if (activeReadsFrom === null) return freezeCursorValue(raw);
+  // Older custom ports may still encode a pending coordinate numerically.
+  const { position, pass, version } = raw;
   return freezeCursorValue({
-    position: pos,
-    ...(pass !== undefined && { pass }),
-    version: raw.version,
+    position: position !== 'thisCommit' && position.sequence > activeReadsFrom ? 'thisCommit' : position,
+    pass: typeof pass === 'number' && pass > activeReadsFrom ? 'thisCommit' : pass,
+    version,
   });
 }
 
@@ -201,7 +199,7 @@ export class CursorUnitTracker {
       throw toEarsError(error);
     }
     let activeReadsFrom: number | null = null;
-    if (raw !== null && getActiveReadsFrom !== undefined) {
+    if (!readReceipt && raw !== null && getActiveReadsFrom !== undefined) {
       try {
         activeReadsFrom = getActiveReadsFrom();
       } catch (error) {

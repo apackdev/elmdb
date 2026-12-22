@@ -39,7 +39,7 @@ const HARDWOOD_EPOCHS_TREE: &[u8] = b"\0epochs";
 type StartupSignal = Arc<(Mutex<Option<Result<(), HardwoodError>>>, Condvar)>;
 
 /// Listener invoked on an external data change or a gap in retained history.
-pub type ExternalChangeListener = Arc<dyn Fn(Seq) + Send + Sync + 'static>;
+pub type ExternalChangeListener = std::sync::Arc<dyn Fn(Seq) + Send + Sync + 'static>;
 
 /// Result of polling for external commits since the handle's last observed sequence.
 #[derive(Debug)]
@@ -91,7 +91,7 @@ struct WakeState {
     in_flight_local: Option<Seq>,
     local_set: HashSet<Seq>,
     local_order: VecDeque<Seq>,
-    pending_changed_elsewhere: bool,
+    pending_changed_elsewhere: Option<Seq>,
     next_listener_id: u64,
     listeners: Vec<(u64, ExternalChangeListener)>,
     closing: bool,
@@ -105,7 +105,7 @@ impl WakeState {
             in_flight_local: None,
             local_set: HashSet::new(),
             local_order: VecDeque::new(),
-            pending_changed_elsewhere: false,
+            pending_changed_elsewhere: None,
             next_listener_id: 1,
             listeners: Vec::new(),
             closing: false,
@@ -168,8 +168,8 @@ impl WakeState {
         self.last_observed = head_seq;
         self.prune_local_through(head_seq);
         if external {
-            self.pending_changed_elsewhere = true;
-            let cbs = self.listeners.iter().map(|(_, cb)| Arc::clone(cb)).collect();
+            self.pending_changed_elsewhere = Some(head_seq);
+            let cbs = self.listeners.iter().map(|(_, cb)| std::sync::Arc::clone(cb)).collect();
             AdvanceOutcome::Advanced { found_elsewhere: true, listeners: cbs }
         } else {
             AdvanceOutcome::Advanced { found_elsewhere: false, listeners: Vec::new() }
@@ -183,6 +183,23 @@ pub(crate) struct WakeShared {
 }
 
 impl WakeShared {
+    /// Refresh outside the tracker lock. A failed refresh leaves the event available,
+    /// and a later observation cannot be acknowledged by an older refresh.
+    pub(crate) fn acknowledge_with<E>(&self, refresh: impl FnOnce() -> Result<(), E>) -> Result<bool, E> {
+        let observed = self.state.lock().unwrap_or_else(|e| e.into_inner()).pending_changed_elsewhere;
+        let Some(observed) = observed else { return Ok(false) };
+        refresh()?;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(current) = state.pending_changed_elsewhere else {
+            // Another poll completed the refresh first.
+            return Ok(false);
+        };
+        if current == observed {
+            state.pending_changed_elsewhere = None;
+        }
+        Ok(true)
+    }
+
     pub(crate) fn unsubscribe(&self, id: u64) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let before = state.listeners.len();
@@ -356,12 +373,18 @@ impl Drop for ExternalChangePump {
     }
 }
 
-/// Polls `store` synchronously using a cloned `Arc<WakeShared>` (zero `RefCell` borrow held across
-/// listener callbacks) and fires registered `onFoundElsewhere` listeners outside all locks.
-pub(crate) fn poll_shared(
-    shared: &Arc<WakeShared>,
-    store: &HardwoodStore,
-) -> Result<ExternalPollOutcome, HardwoodError> {
+/// The actor returns the listener snapshot to the polling thread. User code
+/// may itself need that actor for a read.
+pub(crate) struct PendingPoll(pub(crate) ExternalPollOutcome, pub(crate) Vec<ExternalChangeListener>);
+
+impl PendingPoll {
+    pub(crate) fn deliver(self) -> ExternalPollOutcome {
+        invoke_listeners(&self.1, self.0.head_seq);
+        self.0
+    }
+}
+
+pub(crate) fn poll_shared(shared: &Arc<WakeShared>, store: &HardwoodStore) -> Result<PendingPoll, HardwoodError> {
     const MAX_CAS_RETRIES: usize = 4;
     for _ in 0..MAX_CAS_RETRIES {
         let prev = {
@@ -370,7 +393,10 @@ pub(crate) fn poll_shared(
         };
         let head_seq = store.committed()?;
         if head_seq == prev {
-            return Ok(ExternalPollOutcome { found_elsewhere: false, head_seq, changes: Some(Vec::new()) });
+            return Ok(PendingPoll(
+                ExternalPollOutcome { found_elsewhere: false, head_seq, changes: Some(Vec::new()) },
+                Vec::new(),
+            ));
         }
         let changes = store.changes(prev)?;
         if changes.is_none() {
@@ -387,26 +413,21 @@ pub(crate) fn poll_shared(
         match outcome {
             AdvanceOutcome::StalePrev => continue,
             AdvanceOutcome::DeferredInFlight => {
-                return Ok(ExternalPollOutcome { found_elsewhere: false, head_seq: effective_head, changes });
+                return Ok(PendingPoll(
+                    ExternalPollOutcome { found_elsewhere: false, head_seq: effective_head, changes },
+                    Vec::new(),
+                ));
             }
             AdvanceOutcome::Advanced { found_elsewhere, listeners } => {
-                invoke_listeners(&listeners, effective_head);
-                return Ok(ExternalPollOutcome { found_elsewhere, head_seq: effective_head, changes });
+                return Ok(PendingPoll(
+                    ExternalPollOutcome { found_elsewhere, head_seq: effective_head, changes },
+                    listeners,
+                ));
             }
         }
     }
     let head_seq = store.committed()?;
-    Ok(ExternalPollOutcome { found_elsewhere: false, head_seq, changes: None })
-}
-
-/// Polls `store` via `poll_shared` and reports any possible external change since the
-/// previous `changed_elsewhere` call, clearing the latched flag without holding `RefCell` borrows.
-pub(crate) fn changed_elsewhere_shared(shared: &Arc<WakeShared>, store: &HardwoodStore) -> Result<bool, HardwoodError> {
-    let _ = poll_shared(shared, store)?;
-    let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-    let found = state.pending_changed_elsewhere;
-    state.pending_changed_elsewhere = false;
-    Ok(found)
+    Ok(PendingPoll(ExternalPollOutcome { found_elsewhere: false, head_seq, changes: None }, Vec::new()))
 }
 
 fn invoke_listeners(listeners: &[ExternalChangeListener], head_seq: Seq) {

@@ -34,6 +34,15 @@ fn collect_unique_neighbors_budgeted<R: KvRead>(
     Ok((nexts, charged))
 }
 
+// Seeds, hidden vertices and the reverse frontier share one distinct-node allowance.
+// Call only after ruling out duplicates and intersections with the other search.
+fn admit_path_node(remaining: &mut usize) -> Result<()> {
+    *remaining = remaining.checked_sub(1).ok_or_else(|| {
+        ElmdbError::new(ErrorCode::ResourceLimit, "shortest-path exceeded max_traversal_visited budget")
+    })?;
+    Ok(())
+}
+
 pub(super) fn eval_traverse<R: KvRead>(
     ctx: &mut ExecCtx<'_, R>,
     input: &LogicalNode,
@@ -127,6 +136,7 @@ pub(super) fn eval_traverse<R: KvRead>(
                 return eval_shortest_path_bidir(ctx, seeds, rel_kinds, *dir, *target, *max_hops, include_trashed);
             }
 
+            let mut remaining = ctx.budgets.max_traversal_visited;
             let mut parent: FxHashMap<EntityKey, Option<EntityKey>> = FxHashMap::default();
             let mut hidden: FxHashSet<EntityKey> = FxHashSet::default();
             let mut queue: VecDeque<(EntityKey, u32)> = VecDeque::new();
@@ -135,25 +145,14 @@ pub(super) fn eval_traverse<R: KvRead>(
                 if parent.contains_key(&s) || hidden.contains(&s) {
                     continue;
                 }
+                admit_path_node(&mut remaining)?;
                 if !is_entity_visible(ctx, s, include_trashed)? {
-                    if parent.len().saturating_add(hidden.len()) >= ctx.budgets.max_traversal_visited {
-                        return Err(ElmdbError::new(
-                            ErrorCode::ResourceLimit,
-                            "shortest-path exceeded max_traversal_visited budget",
-                        ));
-                    }
                     ctx.charge_heap(16)?;
                     hidden.insert(s);
                     continue;
                 }
                 if s == *target {
                     return Ok(StreamOp::from_vec(vec![(s, 0.0)]));
-                }
-                if parent.len().saturating_add(hidden.len()) >= ctx.budgets.max_traversal_visited {
-                    return Err(ElmdbError::new(
-                        ErrorCode::ResourceLimit,
-                        "shortest-path exceeded max_traversal_visited budget",
-                    ));
                 }
                 parent.insert(s, None);
                 ctx.charge_heap(32)?;
@@ -172,12 +171,7 @@ pub(super) fn eval_traverse<R: KvRead>(
                     if parent.contains_key(&v) || hidden.contains(&v) {
                         continue;
                     }
-                    if parent.len().saturating_add(hidden.len()) >= ctx.budgets.max_traversal_visited {
-                        return Err(ElmdbError::new(
-                            ErrorCode::ResourceLimit,
-                            "shortest-path exceeded max_traversal_visited budget",
-                        ));
-                    }
+                    admit_path_node(&mut remaining)?;
                     if !is_entity_visible(ctx, v, include_trashed)? {
                         ctx.charge_heap(16)?;
                         hidden.insert(v);
@@ -228,6 +222,7 @@ pub(super) fn eval_shortest_path_bidir<R: KvRead>(
     };
 
     let mut hidden: FxHashSet<EntityKey> = FxHashSet::default();
+    let mut remaining = ctx.budgets.max_traversal_visited;
     let mut fwd_dist: FxHashMap<EntityKey, u32> = FxHashMap::default();
     // FIFO discovery from ordered seeds and sorted neighbors ranks each
     // level by its lexicographically least prefix. One parent per vertex suffices.
@@ -239,25 +234,14 @@ pub(super) fn eval_shortest_path_bidir<R: KvRead>(
         if fwd_dist.contains_key(&s) || hidden.contains(&s) {
             continue;
         }
+        admit_path_node(&mut remaining)?;
         if !is_entity_visible(ctx, s, include_trashed)? {
-            if fwd_dist.len().saturating_add(hidden.len()) >= ctx.budgets.max_traversal_visited {
-                return Err(ElmdbError::new(
-                    ErrorCode::ResourceLimit,
-                    "shortest-path exceeded max_traversal_visited budget",
-                ));
-            }
             ctx.charge_heap(16)?;
             hidden.insert(s);
             continue;
         }
         if s == target {
             return Ok(StreamOp::from_vec(vec![(s, 0.0)]));
-        }
-        if fwd_dist.len().saturating_add(hidden.len()) >= ctx.budgets.max_traversal_visited {
-            return Err(ElmdbError::new(
-                ErrorCode::ResourceLimit,
-                "shortest-path exceeded max_traversal_visited budget",
-            ));
         }
         fwd_dist.insert(s, 0);
         ctx.charge_heap(32)?;
@@ -270,6 +254,7 @@ pub(super) fn eval_shortest_path_bidir<R: KvRead>(
 
     let mut bwd_dist: FxHashMap<EntityKey, u32> = FxHashMap::default();
     let mut bwd_succ: FxHashMap<EntityKey, EntityKey> = FxHashMap::default();
+    admit_path_node(&mut remaining)?;
     bwd_dist.insert(target, 0);
     ctx.charge_heap(32)?;
     let mut bwd_frontier: Vec<EntityKey> = vec![target];
@@ -304,13 +289,7 @@ pub(super) fn eval_shortest_path_bidir<R: KvRead>(
                     if fwd_dist.contains_key(&v) || hidden.contains(&v) {
                         continue;
                     }
-                    let total_vis = fwd_dist.len().saturating_add(bwd_dist.len()).saturating_add(hidden.len());
-                    if total_vis >= ctx.budgets.max_traversal_visited {
-                        return Err(ElmdbError::new(
-                            ErrorCode::ResourceLimit,
-                            "shortest-path exceeded max_traversal_visited budget",
-                        ));
-                    }
+                    admit_path_node(&mut remaining)?;
                     if !is_entity_visible(ctx, v, include_trashed)? {
                         ctx.charge_heap(16)?;
                         hidden.insert(v);
@@ -349,13 +328,7 @@ pub(super) fn eval_shortest_path_bidir<R: KvRead>(
                     if bwd_dist.contains_key(&v) || hidden.contains(&v) {
                         continue;
                     }
-                    let total_vis = fwd_dist.len().saturating_add(bwd_dist.len()).saturating_add(hidden.len());
-                    if total_vis >= ctx.budgets.max_traversal_visited {
-                        return Err(ElmdbError::new(
-                            ErrorCode::ResourceLimit,
-                            "shortest-path exceeded max_traversal_visited budget",
-                        ));
-                    }
+                    admit_path_node(&mut remaining)?;
                     if !is_entity_visible(ctx, v, include_trashed)? {
                         ctx.charge_heap(16)?;
                         hidden.insert(v);

@@ -2178,41 +2178,129 @@ fn pre_resolve_source_ids_batches_multi_id_sources_and_skips_singleton_or_type()
     let k1 = db.get_row("d1").unwrap().unwrap().key;
     let k2 = db.get_row("d2").unwrap().unwrap().key;
 
+    use crate::protocol::{QueryAnswerBody, QueryTerminal};
+    let query = |source, terminal| QuerySpec { source, terminal: Some(terminal), steps: vec![], explain: false };
+    let multi = query(
+        QuerySource::Ids { ids: vec!["d2".into(), "missing".into(), "d1".into(), "d2".into()] },
+        QueryTerminal::Ids,
+    );
+    let answer = db.execute_query_spec(&multi, ExecBudgets::default()).unwrap();
+    assert!(matches!(answer.body, QueryAnswerBody::Ids { ids } if ids == ["d2", "d1", "d2"]));
+    let missing =
+        query(QuerySource::Ids { ids: (0..1024).map(|i| format!("missing-{i}")).collect() }, QueryTerminal::Count);
+    let tight = ExecBudgets { max_heap_bytes: 4096, ..Default::default() };
+    assert_eq!(db.execute_query_spec(&missing, tight).unwrap_err().code, ErrorCode::ResourceLimit);
+    let count = db.execute_query_spec(&missing, ExecBudgets::default()).unwrap();
+    assert!(matches!(count.body, QueryAnswerBody::Count { count: 0 }));
+
     let eng = db.enter_op().unwrap();
     let dbs = eng.dbs();
-    eng.with_read_pinned(|ro, _| {
-        assert!(
-            super::pre_resolve_source_ids_in_txn(
-                ro,
-                &dbs,
-                &crate::protocol::QuerySource::Type { type_name: "Doc".into(), include_trashed: false },
-            )?
-            .is_none()
+    eng.with_read_pinned(|ro, schema| {
+        for source in [
+            QuerySource::Type { type_name: "Doc".into(), include_trashed: false },
+            QuerySource::Ids { ids: vec![] },
+            QuerySource::Ids { ids: vec!["d1".into()] },
+        ] {
+            let single = query(source, QueryTerminal::Ids);
+            assert!(QueryIds::new(&single, ExecBudgets::default(), false)?.source.is_empty());
+        }
+        // All four occurrences need a key slot while compiling, including
+        // the miss. Only a watch also retains point-dependency slots.
+        let keys = 4 * size_of::<EntityKey>();
+        for watch in [false, true] {
+            let peak = 4 * size_of::<SourceId>() + keys + if watch { keys } else { 0 };
+            let budgets = |max_heap_bytes| ExecBudgets { max_heap_bytes, ..Default::default() };
+            assert!(
+                matches!(QueryIds::new(&multi, budgets(peak - 1), watch), Err(e) if e.code == ErrorCode::ResourceLimit)
+            );
+            let lookup = QueryIds::new(&multi, budgets(peak), watch)?;
+            assert_eq!(lookup.compile_budget.max_heap_bytes, keys);
+            assert_eq!(lookup.execution_budget.max_heap_bytes, 0);
+        }
+        let lookup = QueryIds::new(&multi, ExecBudgets::default(), false)?;
+        assert_eq!(lookup.source.len(), 3);
+        let (_, seed) = lookup.compile(ro, &dbs, schema, &[], None)?;
+        assert_eq!(seed.len(), 2);
+        assert!(seed.iter().any(|id| id.key == Some(k1) && id.name == Some("d1")));
+        assert!(seed.iter().any(|id| id.key == Some(k2) && id.name == Some("d2")));
+        let scalar = query(multi.source.clone(), QueryTerminal::Count);
+        let lookup = QueryIds::new(&scalar, ExecBudgets::default(), false)?;
+        assert_eq!(
+            lookup.execution_budget.max_heap_bytes,
+            ExecBudgets::default().max_heap_bytes - 4 * size_of::<EntityKey>()
         );
-        assert!(
-            super::pre_resolve_source_ids_in_txn(ro, &dbs, &crate::protocol::QuerySource::Ids { ids: vec![] },)?
-                .is_none()
-        );
-        assert!(
-            super::pre_resolve_source_ids_in_txn(
-                ro,
-                &dbs,
-                &crate::protocol::QuerySource::Ids { ids: vec!["d1".into()] },
-            )?
-            .is_none()
-        );
-        let src_multi =
-            crate::protocol::QuerySource::Ids { ids: vec!["d2".into(), "missing".into(), "d1".into(), "d2".into()] };
-        let (id_map, key_map) = super::pre_resolve_source_ids_in_txn(ro, &dbs, &src_multi)?.expect("len > 1 batches");
-        assert_eq!(id_map.get("d1"), Some(&Some(k1)));
-        assert_eq!(id_map.get("d2"), Some(&Some(k2)));
-        assert_eq!(id_map.get("missing"), Some(&None));
-        assert_eq!(key_map.get(&k1).map(String::as_str), Some("d1"));
-        assert_eq!(key_map.get(&k2).map(String::as_str), Some("d2"));
+        let (_, seed) = lookup.compile(ro, &dbs, schema, &[], None)?;
+        assert_eq!(seed.capacity(), 0);
 
+        // Exercise the trait's default batched reader. It calls get per name,
+        // so cancellation can be requested synchronously during the first lookup.
+        use elmdb_storage::{KvBytes, SubDbHandle};
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        struct CancelRead<'a, R>(&'a R, AtomicBool);
+        impl<R: KvRead> KvRead for CancelRead<'_, R> {
+            type Cursor<'a>
+                = R::Cursor<'a>
+            where
+                Self: 'a;
+            fn get(&self, db: SubDbHandle, key: &[u8]) -> std::result::Result<Option<KvBytes<'_>>, StorageError> {
+                assert!(!self.1.swap(true, AtomicOrdering::Relaxed), "read past cancellation");
+                self.0.get(db, key)
+            }
+            fn cursor(&self, db: SubDbHandle) -> std::result::Result<Self::Cursor<'_>, StorageError> {
+                self.0.cursor(db)
+            }
+            fn entries(&self, db: SubDbHandle) -> std::result::Result<u64, StorageError> {
+                self.0.entries(db)
+            }
+            fn txnid(&self) -> u64 {
+                self.0.txnid()
+            }
+            fn open_subdb_existing(
+                &self,
+                name: &str,
+                flags: DbFlags,
+            ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
+                self.0.open_subdb_existing(name, flags)
+            }
+        }
+        let cancelled = CancelRead(ro, AtomicBool::new(false));
+        let budgets = ExecBudgets { cancel: Some(&cancelled.1), ..Default::default() };
+        let mut lookup = QueryIds::new(&missing, budgets, false)?;
+        assert_eq!(lookup.resolve(&cancelled, &dbs).unwrap_err().code, ErrorCode::Cancelled);
+
+        // A dense graph needs only an optional name per key. The final
+        // key is missing, so its slot must stay empty.
+        let after = EntityKey(k1.0 + 1);
+        let dense = elmdb_query::QueryResult::GraphGroups(vec![vec![k1, after, k2]]);
+        let peak = 4 * size_of::<EntityKey>() + 3 * size_of::<Option<String>>() + "d1d2".len();
+        let prefetch_dense = |remaining: &mut usize| {
+            super::prefetch_unresolved_ext_ids_in_txn(
+                ro,
+                &dbs,
+                &dense,
+                FxHashMap::default(),
+                Vec::new(),
+                remaining,
+                ExecBudgets::default(),
+            )
+        };
+        let mut short = peak - 1;
+        assert!(matches!(prefetch_dense(&mut short), Err(e) if e.code == ErrorCode::ResourceLimit));
+        let mut exact = peak;
+        let mut pref = prefetch_dense(&mut exact)?;
+        assert!(matches!(&pref.sorted, PrefetchedRows::Dense { .. }));
+        assert_eq!(exact, 4 * size_of::<EntityKey>());
+        assert_eq!(pref.resolve(EntityKey(0)), None);
+        assert_eq!(pref.resolve(EntityKey(u64::MAX)), None);
+        assert_eq!(pref.resolve(after), None);
+        assert_eq!(pref.resolve(k1).as_deref(), Some("d1"));
+        assert_eq!(pref.resolve(k1), None);
+        assert_eq!(pref.resolve(k2).as_deref(), Some("d2"));
+
+        let mut remaining = ExecBudgets::default().max_heap_bytes;
         // Direct unit coverage for `prefetch_unresolved_ext_ids_in_txn` & `PrefetchedExtIds::resolve`
         // across `take_once` (`GraphPpr`, `GraphTopo`, `GraphGroups`) vs shared (`Ids`), `from_plan`,
-        // `seed_ext_ids` (`or_insert` non-overwriting), `sorted` binary search, and missing keys!
+        // source seeds (plan takes precedence), `sorted` binary search, and missing keys.
         for graph_res in [
             elmdb_query::QueryResult::GraphPpr(elmdb_query::PprResult {
                 scores: vec![(k1, 0.5), (k2, 0.5), (EntityKey(999_999), 0.0)],
@@ -2227,9 +2315,17 @@ fn pre_resolve_source_ids_batches_multi_id_sources_and_skips_singleton_or_type()
         ] {
             let mut from_plan = FxHashMap::default();
             from_plan.insert(k1, "from-plan-d1".into());
-            let mut seed = FxHashMap::default();
-            seed.insert(k1, "from-seed-ignored".into());
-            let mut pref = super::prefetch_unresolved_ext_ids_in_txn(ro, &dbs, &graph_res, from_plan, Some(seed))?;
+            let seed = vec![SourceId { key: Some(k1), name: Some("from-seed-ignored") }];
+            let mut pref = super::prefetch_unresolved_ext_ids_in_txn(
+                ro,
+                &dbs,
+                &graph_res,
+                from_plan,
+                seed,
+                &mut remaining,
+                ExecBudgets::default(),
+            )?;
+            assert!(matches!(&pref.sorted, PrefetchedRows::Sparse(_)));
             assert_eq!(pref.resolve(k1).as_deref(), Some("from-plan-d1"));
             assert_eq!(pref.resolve(k1), None, "take_once must move from_plan entry on first resolve");
             assert_eq!(pref.resolve(k2).as_deref(), Some("d2"));
@@ -2238,10 +2334,32 @@ fn pre_resolve_source_ids_batches_multi_id_sources_and_skips_singleton_or_type()
         }
 
         let ids_res = elmdb_query::QueryResult::Ids(vec![k1, k2, k1, k2, EntityKey(999_999)]);
-        let mut seed_only = FxHashMap::default();
-        seed_only.insert(k1, "seeded-d1".into());
-        let mut pref_shared =
-            super::prefetch_unresolved_ext_ids_in_txn(ro, &dbs, &ids_res, FxHashMap::default(), Some(seed_only))?;
+        // The seed covers both occurrences of k1. The three remaining
+        // occurrences occupy four scratch slots, then dedup to two result
+        // slots. Only k2 contributes an owned name. Scratch is refunded.
+        let scratch = 4 * size_of::<EntityKey>();
+        let retained = 2 * size_of::<(EntityKey, Option<String>)>() + "d2".len();
+        let peak = scratch + retained;
+        let prefetch = |remaining: &mut usize| {
+            let seed = vec![SourceId { key: Some(k1), name: Some("seeded-d1") }];
+            super::prefetch_unresolved_ext_ids_in_txn(
+                ro,
+                &dbs,
+                &ids_res,
+                FxHashMap::default(),
+                seed,
+                remaining,
+                ExecBudgets::default(),
+            )
+        };
+        for limit in [size_of::<EntityKey>(), peak - 1] {
+            let mut short = limit;
+            assert!(matches!(prefetch(&mut short), Err(e) if e.code == ErrorCode::ResourceLimit));
+            assert_eq!(short, limit);
+        }
+        let mut exact = peak;
+        let mut pref_shared = prefetch(&mut exact)?;
+        assert_eq!(exact, scratch);
         assert_eq!(pref_shared.resolve(k1).as_deref(), Some("seeded-d1"));
         assert_eq!(pref_shared.resolve(k1).as_deref(), Some("seeded-d1"), "shared Ids must clone repeatedly");
         assert_eq!(pref_shared.resolve(k2).as_deref(), Some("d2"));
@@ -2292,8 +2410,15 @@ fn pre_resolve_source_ids_batches_multi_id_sources_and_skips_singleton_or_type()
             ),
             (elmdb_query::QueryResult::Degrees(vec![(k2, 4)]), None, Some("d2")),
         ] {
-            let mut pref_arm =
-                super::prefetch_unresolved_ext_ids_in_txn(ro, &dbs, &res_arm, FxHashMap::default(), None)?;
+            let mut pref_arm = super::prefetch_unresolved_ext_ids_in_txn(
+                ro,
+                &dbs,
+                &res_arm,
+                FxHashMap::default(),
+                Vec::new(),
+                &mut remaining,
+                ExecBudgets::default(),
+            )?;
             assert_eq!(pref_arm.resolve(k1).as_deref(), expected_k1);
             assert_eq!(pref_arm.resolve(k2).as_deref(), expected_k2);
             assert_eq!(pref_arm.resolve(k2).as_deref(), expected_k2);

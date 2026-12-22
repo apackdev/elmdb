@@ -1,5 +1,5 @@
 import { expect, test, type TestContext } from 'vitest';
-import { EarsError, createEarsEngine, encodeBatch, type WatchHandle } from '../src/index.ts';
+import { EarsError, createEarsEngine, encodeBatch, type EarsDatabase, type WatchHandle } from '../src/index.ts';
 import { createTemporaryDatabases, openDatabase } from '../src/database/index.ts';
 import { createFakeClock } from './_support/clock.ts';
 
@@ -142,17 +142,23 @@ test('a terminal watch read rejects unmet barriers before retiring the watch', a
   expect(clock.pendingTimers).toBe(0);
 });
 
-test('an adapter defers its first wake and rejects pending delivery on fatal catch-up', async t => {
-  const { db, clock, read } = fixture(t);
-  // Keep adapter state separate from the wrapped native handle.
-  const adapter = new Proxy({} as typeof db, {
+// Keep adapter state separate from the wrapped native handle.
+function adapterFor(db: EarsDatabase, overrides: Partial<EarsDatabase> = {}): EarsDatabase {
+  return new Proxy({} as EarsDatabase, {
     get(target, prop) {
       if (typeof prop === 'symbol') return Reflect.get(target, prop);
       if (prop === 'cursorReadReceipt') return undefined;
-      if (prop === 'catchUpCrossProcess') return () => { throw new EarsError('POISONED', 'failed wake'); };
+      if (Object.hasOwn(overrides, prop)) return Reflect.get(overrides, prop);
       const value = Reflect.get(db, prop, db);
       return typeof value === 'function' ? value.bind(db) : value;
     },
+  });
+}
+
+test('an adapter defers its first wake and rejects pending delivery on fatal catch-up', async t => {
+  const { db, clock, read } = fixture(t);
+  const adapter = adapterFor(db, {
+    catchUpCrossProcess() { throw new EarsError('POISONED', 'failed wake'); },
   });
   let wake: (() => void) | undefined;
   const owner = createEarsEngine({
@@ -175,6 +181,122 @@ test('an adapter defers its first wake and rejects pending delivery on fatal cat
   clock.advance(1);
   expect(delivered).toEqual([0]);
   expect(owner.watches.activeCount).toBe(0);
+});
+
+test('a wake during a unit survives a transient catch-up failure with no later write', async t => {
+  const { db, clock, otherHandle } = fixture(t);
+  let attempts = 0;
+  const errors: string[] = [];
+  const adapter = adapterFor(db, {
+    catchUpCrossProcess(now) {
+      if (++attempts === 1) throw new EarsError('IO', 'try again');
+      return db.catchUpCrossProcess(now);
+    },
+  });
+  let wake!: () => void;
+  const owner = createEarsEngine({
+    database: adapter, clock,
+    crossProcessWake: { subscribe(callback) { wake = callback; return () => {}; } },
+    onWatchError(error) { errors.push(error.code); },
+  });
+  const counts: number[] = [], seen: number[] = [];
+  owner.query.of('Doc').watchCount(n => counts.push(n), { minGapMs: 0, adaptiveMultiplier: 0 });
+  owner.watch(() => owner.query.of('Doc').count(), n => seen.push(n));
+  clock.advance(0);
+  otherHandle().create('Doc', { n: 1 }, 'external');
+  owner.transact(() => {
+    wake();
+    wake();
+    expect(attempts).toBe(0);
+  });
+  expect(errors).toEqual(['IO']);
+  expect(owner.watches.settled()).toBe(false);
+  expect(owner.watches.caughtUp()).toBe(false);
+  const settled = owner.watches.settledAsync();
+  clock.advance(49);
+  expect(attempts).toBe(1);
+  clock.advance(2);
+  expect(attempts).toBe(2);
+  expect(counts).toEqual([1, 2]);
+  expect(seen).toEqual(counts);
+  await settled;
+  owner.admin.stopWatches();
+  expect(clock.pendingTimers).toBe(0);
+});
+
+test('stopping or closing drops a pending wake retry and late callbacks', async t => {
+  for (const close of [false, true]) {
+    const { db, clock, read } = fixture(t);
+    let wake!: () => void;
+    let attempts = 0;
+    const owner = createEarsEngine({
+      database: adapterFor(db, {
+        catchUpCrossProcess() { attempts++; throw new EarsError('IO', 'retry'); },
+      }),
+      clock,
+      crossProcessWake: { subscribe(callback) { wake = callback; return () => {}; } },
+    });
+    owner.watch(read, () => {});
+    clock.advance(0);
+    wake();
+    const pending = owner.watches.settledAsync();
+    clock.advance(149);
+    expect(attempts).toBe(2);
+    if (close) owner.admin.close();
+    else owner.admin.stopWatches();
+    await pending;
+    expect(clock.pendingTimers).toBe(0);
+    wake();
+    clock.advance(500);
+    expect(attempts).toBe(2);
+  }
+});
+
+test('a purge hook defers barriers and first subscriptions until commit or rollback', async t => {
+  for (const mode of ['raw', 'adapter', 'abort']) {
+    const { db, clock, otherHandle } = fixture(t);
+    db.setSchema({ types: {}, relations: {} });
+    const database = mode === 'raw' ? db : adapterFor(db);
+    const owner = createEarsEngine({ database, clock });
+    const before = owner.lastCommit();
+    const seen: number[] = [], late: number[] = [];
+    const watch = owner.watch(() => owner.lastCommit(), n => seen.push(n));
+    clock.advance(0);
+    let wake: (() => void) | undefined;
+    const subscriber = createEarsEngine({
+      database, clock,
+      crossProcessWake: {
+        subscribe(callback) {
+          if (db.inUnit()) throw new Error('still in a transaction');
+          wake = callback;
+          return () => {};
+        },
+      },
+    });
+    let barrier: Promise<number | undefined> | undefined;
+    const off = owner.beforeCommit(null, () => {
+      barrier = watch.caughtUp().then(() => seen.at(-1));
+      subscriber.watch(() => subscriber.lastCommit(), n => late.push(n));
+      if (mode === 'abort') throw new Error('abort purge');
+    });
+    if (mode === 'abort') expect(() => owner.admin.purgeArchived('Doc')).toThrow();
+    else expect(mode === 'raw' ? db.purgeArchived('Doc') : owner.admin.purgeArchived('Doc')).toBe(1);
+    off();
+    expect(wake).toBeDefined();
+    const after = owner.lastCommit();
+    expect(after).toBe(before + (mode === 'abort' ? 0 : 1));
+    await Promise.resolve();
+    clock.advance(1);
+    await expect(barrier).resolves.toBe(after);
+    expect(late).toEqual([after]);
+    const writer = otherHandle();
+    writer.nextCounter('step');
+    wake!();
+    clock.advance(1);
+    expect(late).toEqual([after, writer.lastCommit()]);
+    subscriber.admin.stopWatches();
+    watch.stop();
+  }
 });
 
 test('a barrier requested by a standalone commit hook waits for the published batch', async t => {
@@ -243,6 +365,76 @@ test('a raw batch wakes each owner and closing the database retires even inactiv
   expect(query.active).toBe(false);
   expect(a.watches.activeCount).toBe(0);
   expect(() => inactive.watch(read, () => {})).toThrow(expect.objectContaining({ code: 'CLOSED' }));
+});
+
+test('registration discovering an external schema bump schedules the idle owner on its own clock', async t => {
+  const { a, db, clock, otherHandle } = fixture(t);
+  const peerClock = createFakeClock();
+  const peer = createEarsEngine({ database: db, clock: peerClock });
+  const counts: number[] = [];
+  const opts = { minGapMs: 0, adaptiveMultiplier: 0 };
+  a.query.of('Doc').watchCount(n => counts.push(n), opts);
+  const writer = otherHandle();
+  writer.admin.setSchema({
+    types: { Doc: { fields: { n: { type: 'integer' }, extra: { type: 'string', optional: true } } } },
+    relations: {},
+  });
+  writer.create('Doc', { n: 1 }, 'second');
+  peer.query.of('Doc').watchCount(() => {}, opts);
+  const settled = peer.watches.settledAsync();
+  peerClock.advance(10);
+  expect(counts).toEqual([1]);
+  clock.advance(10);
+  expect(counts).toEqual([1, 2]);
+  await settled;
+});
+
+test('raw stopWatches retires all owners, timers and barriers without closing the database', async t => {
+  const { db, a, b, clock, read } = fixture(t);
+  const counts: number[] = [], values: unknown[] = [];
+  const query = a.query.of('Doc').watchCount(n => counts.push(n));
+  const closure = b.watch(read, n => values.push(n));
+  clock.advance(0);
+  a.create('Doc', { n: 2 }, 'second');
+  b.patch('d', { n: 1 });
+  const pending = [a.watches.settledAsync(), b.watches.settledAsync(), closure.caughtUp()];
+  db.stopWatches();
+  await Promise.all(pending);
+  expect(query.active).toBe(false);
+  expect(clock.pendingTimers).toBe(0);
+  for (const engine of [a, b, createEarsEngine({ database: db, clock })]) {
+    expect(engine.watches.activeCount).toBe(0);
+    expect(() => engine.watch(read, () => {})).toThrow(expect.objectContaining({ code: 'CLOSED' }));
+    expect(() => engine.query.of('Doc').watchCount(() => {})).toThrow(expect.objectContaining({ code: 'CLOSED' }));
+  }
+  a.patch('d', { n: 3 });
+  clock.advance(100);
+  expect(read()).toBe(3);
+  expect(counts).toEqual([1]);
+  expect(values).toEqual([0]);
+});
+
+test('queued external-change callbacks respect unsubscribe, close and rejected listeners', async t => {
+  const { db, clock } = fixture(t);
+  let queued!: () => void;
+  const database = adapterFor(db, {
+    registerFoundElsewhere(callback) { queued = callback; return 1; },
+    unregisterFoundElsewhere() { return true; },
+  });
+  const owner = createEarsEngine({ database, clock });
+  let calls = 0;
+  const off = owner.admin.onFoundElsewhere(async () => {
+    calls++;
+    throw new Error('listener failure');
+  });
+  queued();
+  await Promise.resolve();
+  off();
+  queued();
+  owner.admin.onFoundElsewhere(() => { calls++; });
+  owner.admin.close();
+  queued();
+  expect(calls).toBe(1);
 });
 
 test('a sibling query drain releases onSettled without a polling timer', t => {

@@ -235,26 +235,35 @@ fn typed_cursor_reads_follow_nested_read_and_write_savepoints() {
 
 #[test]
 fn resetting_the_oldest_cursor_releases_the_feed_up_to_the_remaining_pin() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = open(dir.path(), &["Doc"]);
-    let start = ChangedPosition::at(u64_to_seq(db.last_commit().unwrap()));
-    let pin = |name| {
-        let spec =
-            CursorAdvanceSpec { position: CursorPositionTarget::ReadsFrom, pass: CursorPassTarget::None, version: 1 };
-        db.transact_scoped(TransactOptions::default(), || db.advance_cursor(name, None, &spec)).unwrap()
-    };
-    pin("slow");
-    insert(&db, "Doc", "one");
-    insert(&db, "Doc", "two");
-    let fast = pin("fast");
-    assert_eq!(db.changed_since(&["Doc"], &start, 8).unwrap().ids, ["one", "two"]);
-    db.transact_scoped(TransactOptions::default(), || {
-        assert!(db.reset_cursor("slow")?);
-        Ok(())
-    })
-    .unwrap();
-    assert!(!db.changed_since(&["Doc"], &start, 8).unwrap().complete);
-    assert!(db.changed_since(&["Doc"], &fast.position, 8).unwrap().complete);
+    for standalone in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path(), &["Doc"]);
+        let start = ChangedPosition::at(u64_to_seq(db.last_commit().unwrap()));
+        let pin = |name| {
+            let spec = CursorAdvanceSpec {
+                position: CursorPositionTarget::ReadsFrom,
+                pass: CursorPassTarget::None,
+                version: 1,
+            };
+            db.transact_scoped(TransactOptions::default(), || db.advance_cursor(name, None, &spec)).unwrap()
+        };
+        pin("slow");
+        insert(&db, "Doc", "one");
+        insert(&db, "Doc", "two");
+        let fast = pin("fast");
+        assert_eq!(db.changed_since(&["Doc"], &start, 8).unwrap().ids, ["one", "two"]);
+        if standalone {
+            assert!(db.reset_cursor("slow").unwrap());
+        } else {
+            db.transact_scoped(TransactOptions::default(), || {
+                assert!(db.reset_cursor("slow")?);
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert!(!db.changed_since(&["Doc"], &start, 8).unwrap().complete);
+        assert!(db.changed_since(&["Doc"], &fast.position, 8).unwrap().complete);
+    }
 }
 
 #[test]
@@ -559,3 +568,5 @@ fn primary_visitors_reject_close_and_writes_without_retiring_the_handle() {
     assert_eq!(db.next_counter("k").unwrap(), 1);
     db.close().unwrap();
 }
+
+mod concurrency_tests;

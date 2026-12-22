@@ -355,7 +355,7 @@ function inScope<T>(state: DatabaseState, run: () => T): T {
 export function prepareNativeDatabase(db: EarsDatabase): EarsDatabase {
   const state = stateFor(db);
   if (state.tracksTransactions) return db;
-  const { read, readTrackedWatch, transact, transactWithReceipt, executeWireBatch, close } = db;
+  const { read, readTrackedWatch, transact, transactWithReceipt, executeWireBatch, purgeArchived, stopWatches, close } = db;
   db.read = fn => inScope(state, () => read.call(db, fn));
   db.readTrackedWatch = (id, fn) => inScope(state, () => readTrackedWatch.call(db, id, fn));
   db.transactWithReceipt = (fn, opts) => {
@@ -400,7 +400,11 @@ export function prepareNativeDatabase(db: EarsDatabase): EarsDatabase {
   db.replaceWith = standalone(db.replaceWith);
   db.setSchema = standalone(db.setSchema);
   db.declareSchema = standalone(db.declareSchema);
-  db.purgeArchived = standalone(db.purgeArchived, removed => removed > 0);
+  // A nonempty purge runs commit hooks, just like a standalone batch.
+  db.purgeArchived = standalone(
+    (typeName: string) => inScope(state, () => purgeArchived.call(db, typeName)),
+    removed => removed > 0,
+  );
   // Maintenance can dirty native watches before failing. Preserve the
   // existing finally notification, including calls through the raw handle.
   function maintenance<Args extends unknown[], Result>(
@@ -427,6 +431,10 @@ export function prepareNativeDatabase(db: EarsDatabase): EarsDatabase {
   db.renameField = maintenance(db.renameField);
   db.renameRelation = maintenance(db.renameRelation);
   db.setEmbeddings = maintenance(db.setEmbeddings);
+  db.stopWatches = () => {
+    stopWatches.call(db);
+    state.watches.stopWatches();
+  };
   db.close = () => {
     try {
       close.call(db);
@@ -456,6 +464,9 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
   }
   const cursors = shared.cursors;
   const runTransaction = <T>(fn: () => T): T => shared.tracksTransactions ? fn() : cursors.run(fn);
+  const runBatchOrPurge = <T>(fn: () => T): T => shared.tracksTransactions
+    ? fn()
+    : inScope(shared, () => cursors.hasActiveUnit ? fn() : cursors.run(fn));
   const ownedTokens = new WeakSet<CursorToken>();
   const isInWriteTxn = (): boolean => {
     if (txnDepth > 0 || hookDepth > 0) return true;
@@ -607,6 +618,11 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       },
       stopAll: stopAllClosureWatches,
       ownsOuterUnit: () => shared.owner === pump,
+      deferUntilScopeExit: callback => {
+        if (shared.scopeDepth === 0) return false;
+        (shared.afterScope ??= []).push(callback);
+        return true;
+      },
     },
     options.warn,
     shared.watches,
@@ -781,7 +797,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     const finish = observeMutation?.('write', ops, !standaloneOuter);
     let result: BatchResult;
     try {
-      result = cursors.hasActiveUnit ? db.executeWireBatch(payload) : runTransaction(() => db.executeWireBatch(payload));
+      result = runBatchOrPurge(() => db.executeWireBatch(payload));
     } catch (error) {
       const earsErr = toEarsError(error);
       finish?.({
@@ -890,7 +906,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     },
     purgeArchived(typeName: string): number {
       try {
-        return cursors.hasActiveUnit ? db.purgeArchived(typeName) : runTransaction(() => db.purgeArchived(typeName));
+        return runBatchOrPurge(() => db.purgeArchived(typeName));
       } catch (error) {
         throw toEarsError(error);
       } finally {
@@ -1073,10 +1089,13 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         throw new EarsError('INVALID_ARGUMENT', 'onFoundElsewhere listener must be a function');
       }
       let subId: number;
+      let active = true;
       try {
         subId = db.registerFoundElsewhere(() => {
+          if (!active || shared.watches.closed) return;
           try {
-            listener();
+            const result: unknown = listener();
+            if (result !== undefined) observeRejection(result, () => {});
           } catch {
             // Isolate user listener errors.
           }
@@ -1084,7 +1103,6 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       } catch (error) {
         throw toEarsError(error);
       }
-      let active = true;
       return () => {
         if (!active) return;
         active = false;
@@ -1443,8 +1461,8 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       if (typeof read !== 'function' || typeof heard !== 'function') {
         throw new EarsError('INVALID_ARGUMENT', 'watch(read, heard) requires two functions');
       }
-      if (closureWatchesClosed || shared.watches.closed) {
-        throw new EarsError('CLOSED', 'database is closed');
+      if (closureWatchesClosed || shared.watches.stopped) {
+        throw new EarsError('CLOSED', 'Cannot register a watch after the engine has stopped');
       }
       const timer = new TimerSlot(clock, error => {
         // A failed replacement leaves the previous wake intact. If there was
@@ -1576,10 +1594,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         },
       };
       closureWatches.add(entry);
-      // Native subscription is refused inside a read or transaction. Check
-      // for remaining watches after unwind, before the initial timed delivery.
-      if (shared.scopeDepth > 0) (shared.afterScope ??= []).push(() => pump.ensureWakeSubscribed());
-      else pump.ensureWakeSubscribed();
+      pump.ensureWakeSubscribed();
       scheduleClosureWatch(entry, 0);
       const stopClosureWatch = (): void => {
         if (entry.stopped) return;

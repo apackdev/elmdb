@@ -525,6 +525,17 @@ impl Database {
         Ok(())
     }
 
+    pub(crate) fn record_loaded_feed_boundary(&self) -> Result<()> {
+        use elmdb_storage::KvMut;
+        self.with_active_ctx_mut(|ctx| {
+            ctx.ensure_write_ready()?;
+            let boundary = elmdb_hardwood::seq_to_be_bytes(u64_to_seq(ctx.commit_seq()));
+            let meta = ctx.dbs().meta;
+            ctx.txn_mut().put(meta, elmdb_hardwood::META_FEED_DELETED_THROUGH, &boundary)?;
+            Ok(())
+        })
+    }
+
     /// Restores primary entities with exact `EntityKey`s, `SEQ_ENTITY_KEY` HWM, and strict
     /// required-field enforcement during `dump::load`.
     pub(crate) fn restore_loaded_entities_strict(

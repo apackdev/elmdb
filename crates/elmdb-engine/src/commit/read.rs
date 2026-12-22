@@ -1374,15 +1374,15 @@ pub fn read_packed_row_projected<R: KvRead, P: Fn(FieldId) -> bool>(
     Ok(Some(packed))
 }
 
-pub(super) fn visit_adj_raw_with_cursor<'a, C: KvCursor<'a>, F>(
+fn any_adj_raw_with_cursor<'a, C: KvCursor<'a>, F>(
     cur: &mut C,
     tag: u8,
     node: EntityKey,
     kinds: &[RelKindId],
     mut f: F,
-) -> Result<()>
+) -> Result<bool>
 where
-    F: FnMut(EntityKey, f64, RelKindId) -> Result<()>,
+    F: FnMut(EntityKey, f64, RelKindId) -> Result<bool>,
 {
     if kinds.is_empty() {
         let mut prefix = [0u8; 9];
@@ -1399,7 +1399,9 @@ where
             let kind = RelKindId(u16::from_be_bytes(k[9..11].try_into().expect("2")));
             let peer = EntityKey::from_be_bytes(v[0..8].try_into().expect("8"));
             let weight = f64::from_bits(u64::from_le_bytes(v[8..16].try_into().expect("8")));
-            f(peer, weight, kind)?;
+            if f(peer, weight, kind)? {
+                return Ok(true);
+            }
             entry = cur.next()?;
         }
     } else {
@@ -1425,12 +1427,14 @@ where
                 }
                 let peer = EntityKey::from_be_bytes(v[0..8].try_into().expect("8"));
                 let weight = f64::from_bits(u64::from_le_bytes(v[8..16].try_into().expect("8")));
-                f(peer, weight, kind)?;
+                if f(peer, weight, kind)? {
+                    return Ok(true);
+                }
                 entry = cur.next()?;
             }
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Visits outgoing edges `(target_entity, weight, kind)` from `src` using a caller-owned cursor on `dbs.adj`.
@@ -1438,12 +1442,29 @@ pub fn visit_adj_out_with_cursor<'a, C: KvCursor<'a>, F>(
     cur: &mut C,
     src: EntityKey,
     kinds: &[RelKindId],
-    f: F,
+    mut f: F,
 ) -> Result<()>
 where
     F: FnMut(EntityKey, f64, RelKindId) -> Result<()>,
 {
-    visit_adj_raw_with_cursor(cur, TAG_ADJ_OUT, src, kinds, f)
+    any_adj_out_with_cursor(cur, src, kinds, |peer, weight, kind| {
+        f(peer, weight, kind)?;
+        Ok(false)
+    })?;
+    Ok(())
+}
+
+/// Tests outgoing edges in cursor order, stopping as soon as the predicate succeeds.
+pub fn any_adj_out_with_cursor<'a, C: KvCursor<'a>, F>(
+    cur: &mut C,
+    src: EntityKey,
+    kinds: &[RelKindId],
+    f: F,
+) -> Result<bool>
+where
+    F: FnMut(EntityKey, f64, RelKindId) -> Result<bool>,
+{
+    any_adj_raw_with_cursor(cur, TAG_ADJ_OUT, src, kinds, f)
 }
 
 /// A single lower-bound probe, independent of the degree of this vertex.
@@ -1459,12 +1480,29 @@ pub fn visit_adj_in_with_cursor<'a, C: KvCursor<'a>, F>(
     cur: &mut C,
     dst: EntityKey,
     kinds: &[RelKindId],
-    f: F,
+    mut f: F,
 ) -> Result<()>
 where
     F: FnMut(EntityKey, f64, RelKindId) -> Result<()>,
 {
-    visit_adj_raw_with_cursor(cur, TAG_ADJ_IN, dst, kinds, f)
+    any_adj_in_with_cursor(cur, dst, kinds, |peer, weight, kind| {
+        f(peer, weight, kind)?;
+        Ok(false)
+    })?;
+    Ok(())
+}
+
+/// Tests incoming edges in cursor order, stopping as soon as the predicate succeeds.
+pub fn any_adj_in_with_cursor<'a, C: KvCursor<'a>, F>(
+    cur: &mut C,
+    dst: EntityKey,
+    kinds: &[RelKindId],
+    f: F,
+) -> Result<bool>
+where
+    F: FnMut(EntityKey, f64, RelKindId) -> Result<bool>,
+{
+    any_adj_raw_with_cursor(cur, TAG_ADJ_IN, dst, kinds, f)
 }
 
 /// Visits outgoing edges `(target_entity, weight, kind)` from `src` filtered to `kinds` (empty = all kinds)

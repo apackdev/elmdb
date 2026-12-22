@@ -169,19 +169,55 @@ test('bare native handles coordinate a wrapper opened before a raw savepoint', t
   });
 });
 
+test('pending pin receipts follow the pass when it differs from the position', t => {
+  const { db, a } = shared(t);
+  const before = a.lastCommit();
+  db.transact(() => {
+    const first = db.advanceCursorRaw('p', null, null, {
+      position: 'thisCommit', pass: 'readsFrom', version: 1,
+    });
+    expect(first).toMatchObject({ position: 'thisCommit', pass: before, nativePin: before });
+    expect(db.readCursorRaw('p')).toEqual(first);
+    const second = db.advanceCursorRaw('p', first.nativePin, first.rev, {
+      position: 'readsFrom', pass: 'thisCommit', version: 2,
+    });
+    expect(second).toMatchObject({ position: { sequence: before }, pass: 'thisCommit' });
+    expect(second.nativePin).toBeLessThan(0);
+    expect(db.readCursorRaw('p')).toEqual(second);
+    const token = a.admin.cursor('p');
+    expect(token.value).toEqual({ position: { sequence: before }, pass: 'thisCommit', version: 2 });
+    a.admin.advanceCursor(token, { position: 'thisCommit', version: 3 });
+    const last = db.readCursorRaw('p')!;
+    expect(last.position).toBe('thisCommit');
+    expect(last.nativePin).toBeLessThan(0);
+    expect(() => db.advanceCursorRaw('p', second.nativePin, last.rev, { position: 'readsFrom', version: 4 }))
+      .toThrow(expect.objectContaining({ code: 'CURSOR_MOVED' }));
+  });
+  const sequence = a.lastCommit();
+  expect(db.readCursorRaw('p')).toMatchObject({ position: { sequence }, nativePin: sequence, version: 3 });
+});
+
 test('a pending receipt is local to its root even when another writer reuses both persisted counters', t => {
-  const { db } = shared(t);
+  const { db, a } = shared(t);
   const sibling = Database.open(db.path);
   t.onTestFinished(() => sibling.close());
-  const advance = (version: number) => ({ position: 'thisCommit', version }) as const;
+  const writer = createEarsEngine({ database: sibling });
+  const before = db.lastCommit();
+  const advance = (version: number) => ({ position: 'thisCommit', pass: 'thisCommit', version }) as const;
   let aborted!: RawStoredCursor;
   expect(() => db.transact(() => {
     aborted = db.advanceCursorRaw('p', null, null, advance(1));
+    expect(aborted.position).toBe('thisCommit');
+    expect(aborted.pass).toBe('thisCommit');
+    expect(aborted.nativePin).toBeLessThan(0);
+    expect(db.readCursorRaw('p')).toEqual(aborted);
+    expect(a.admin.cursor('p').value).toEqual(advance(1));
     throw new Error('abort');
   })).toThrow('abort');
   sibling.transact(() => {
+    writer.create('Doc', { title: 'new' }, 'sibling');
     const current = sibling.advanceCursorRaw('p', null, null, advance(2));
-    expect(current.nativePin).toBe(aborted.nativePin);
+    expect(current.nativePin).not.toBe(aborted.nativePin);
     expect(current.rev).not.toBe(aborted.rev);
     expect(sibling.read(() => sibling.readCursorRaw('p'))).toEqual(current);
     expect(() => sibling.advanceCursorRaw('p', aborted.nativePin, aborted.rev, advance(3)))
@@ -190,7 +226,11 @@ test('a pending receipt is local to its root even when another writer reuses bot
   });
   expect(() => db.transact(() => db.advanceCursorRaw('p', aborted.nativePin, aborted.rev, advance(5))))
     .toThrow(expect.objectContaining({ code: 'CURSOR_MOVED' }));
-  expect(db.readCursorRaw('p')?.version).toBe(4);
+  const sequence = before + 1;
+  expect(db.readCursorRaw('p')).toMatchObject({ position: { sequence }, pass: sequence, nativePin: sequence, version: 4 });
+  // @ts-expect-error a pending raw position cannot be used as a committed continuation
+  expect(() => db.changedSince(['Doc'], aborted.position, 10)).toThrow(expect.objectContaining({ code: 'INVALID_ARGUMENT' }));
+  expect(db.changedSince(['Doc'], { sequence: before }, 10).ids).toContain('sibling');
 });
 
 test('closing a database retires all owners and resolves pending barriers', async t => {

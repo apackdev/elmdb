@@ -75,6 +75,29 @@ test('a hook for Z still watches Z when a replacement changes the numeric type o
   assert.deepEqual(seen, ['Z']);
 });
 
+test('hook registration resolves names against the catalog after reading JS accessors', t => {
+  const { db, engine, cleanup } = fixture(t, { Z: doc });
+  const source = fixture(t, { A: doc, Z: doc });
+  source.db.sync();
+  let reads = 0;
+  const names = ['Z'];
+  Object.defineProperty(names, 0, {
+    get() {
+      reads++;
+      db.replaceWith(source.path);
+      return 'Z';
+    },
+  });
+  const seen: string[] = [];
+  cleanup.push(engine.beforeCommit(names, delta => {
+    for (const e of delta.entities) seen.push(e.typeName);
+  }));
+  assert.equal(reads, 1);
+  engine.create('A', { title: 'ignored' }, 'a');
+  engine.create('Z', { title: 'matched' }, 'z');
+  assert.deepEqual(seen, ['Z']);
+});
+
 function mixed(t: TestContext) {
   const { engine } = fixture(t, { A: doc, B: { fields: { secret: string } } });
   engine.create('A', { title: 'public' }, 'a');

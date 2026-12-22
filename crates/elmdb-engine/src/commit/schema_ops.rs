@@ -1,4 +1,5 @@
 use super::*;
+use crate::row::DecodedFieldRef;
 
 impl<S: KvStore, C: Clock> Engine<S, C> {
     /// Compiles and installs a new schema and drops the trees of retired indexes.
@@ -686,8 +687,10 @@ pub(super) fn validate_schema_tightening<R: KvRead>(
         let mut checks: Vec<(&FieldDef, bool, bool, bool)> = Vec::new();
         for nf in nt.fields().iter().filter(|f| !f.archived) {
             let pf = pt.fields().iter().find(|f| f.id == nf.id);
-            let need_present = !nf.optional && (pt.archived || pf.is_none_or(|p| p.archived || p.optional));
-            let need_non_null = !nf.nullable && (pt.archived || pf.is_none_or(|p| p.archived || p.nullable));
+            // Entities written before the field existed, or while it was archived, may lack it. Nothing writes
+            // to an archived type, and an adopted value has been validated already.
+            let need_present = !nf.optional && pf.is_none_or(|p| p.archived || p.optional);
+            let need_non_null = !nf.nullable && pf.is_some_and(|p| p.nullable);
             // A stricter `onDelete` is a tightening. A type or field that returns with the policy it had
             // is not: its references only dangle because nothing guarded them while it was archived, and
             // refusing would make the pack impossible to reinstall. `check()` reports those references.
@@ -705,42 +708,34 @@ pub(super) fn validate_schema_tightening<R: KvRead>(
             let Some(raw) = txn.get(dbs.entities, &key.to_ne_bytes())? else {
                 continue;
             };
-            let row =
-                decode_row(&raw, |fid| Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned)))?;
+            let row = PackedRowRef::parse(&raw)?;
             for &(nf, need_present, need_non_null, forbid_dangling) in &checks {
-                match row.fields.get(&nf.id) {
-                    None => {
-                        if need_present {
-                            return Err(ElmdbError::new(
-                                ErrorCode::ValidationFailed,
-                                format!(
-                                    "cannot tighten '{}.{}' to required: entity '{}' is missing the field",
-                                    nt.name, nf.name, row.header.ext_id
-                                ),
-                            ));
-                        }
+                let refuse = |change: &str, reason: &str| {
+                    ElmdbError::new(
+                        ErrorCode::ValidationFailed,
+                        format!(
+                            "cannot tighten '{}.{}' {change}: entity '{}' {reason}",
+                            nt.name,
+                            nf.name,
+                            row.header().ext_id
+                        ),
+                    )
+                };
+                if row.probe_field_dir(nf.id)?.is_none() {
+                    if need_present {
+                        return Err(refuse("to required", "is missing the field"));
                     }
-                    Some(CanonicalValue::Null) => {
-                        if need_non_null {
-                            return Err(ElmdbError::new(
-                                ErrorCode::ValidationFailed,
-                                format!(
-                                    "cannot tighten '{}.{}' to non-nullable: entity '{}' has null",
-                                    nt.name, nf.name, row.header.ext_id
-                                ),
-                            ));
+                } else if need_non_null || forbid_dangling {
+                    let value =
+                        row.get_field_ref(nf.id, |fid| txn.get(dbs.blobs, &blob_key(key, fid)).map_err(Into::into))?;
+                    match value.map(DecodedFieldRef::into_owned) {
+                        Some(CanonicalValue::Null) if need_non_null => {
+                            return Err(refuse("to non-nullable", "has null"));
                         }
-                    }
-                    Some(val) => {
-                        if forbid_dangling && value_has_dangling_ref(val) {
-                            return Err(ElmdbError::new(
-                                ErrorCode::ValidationFailed,
-                                format!(
-                                    "cannot tighten '{}.{}' onDelete: entity '{}' contains a dangling reference",
-                                    nt.name, nf.name, row.header.ext_id
-                                ),
-                            ));
+                        Some(value) if forbid_dangling && value_has_dangling_ref(&value) => {
+                            return Err(refuse("onDelete", "contains a dangling reference"));
                         }
+                        _ => {}
                     }
                 }
             }

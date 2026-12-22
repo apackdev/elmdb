@@ -4588,3 +4588,48 @@ fn dropping_a_vector_index_keeps_its_embeddings_until_the_entity_is_destroyed() 
     let (ro, _) = eng.begin_read_pinned().unwrap();
     assert_eq!(ro.entries(db).unwrap(), 0);
 }
+
+#[test]
+fn a_schema_change_reads_only_the_values_it_tightens() {
+    use elmdb_wire::WireOp;
+
+    let schema = |with_doc: bool, title_nullable: bool, ts_optional: bool| {
+        let field = |kind, optional, nullable| RawField { kind, optional, nullable };
+        let fields = BTreeMap::from([
+            ("title".into(), field(RawFieldKind::String, false, title_nullable)),
+            ("ts".into(), field(RawFieldKind::Integer, ts_optional, false)),
+            ("body".into(), field(RawFieldKind::String, false, false)),
+        ]);
+        let mut types = BTreeMap::from([("Other".into(), RawType::default())]);
+        if with_doc {
+            types.insert("Doc".into(), RawType { fields, ..Default::default() });
+        }
+        RawSchema { types, relations: BTreeMap::new() }
+    };
+    let eng = Engine::open(SimKvStore::new(SimKvConfig::default()), SimClock::new(1_000)).unwrap();
+    eng.set_schema(&schema(true, true, true)).unwrap();
+    eng.execute_batch(&[WireOp::Create {
+        type_name: "Doc".into(),
+        external_id: Some("d1".into()),
+        fields: vec![
+            ("title".into(), CanonicalValue::String("t".into())),
+            ("ts".into(), CanonicalValue::Int(1)),
+            ("body".into(), CanonicalValue::String("long ".repeat(4_000))),
+        ],
+    }])
+    .unwrap();
+    let store = |edit: &dyn Fn(&mut <SimKvStore as KvStore>::RwTxn)| {
+        let mut txn = eng.store.begin_write().unwrap();
+        edit(&mut txn);
+        txn.commit().unwrap();
+    };
+
+    // Without its blob the row cannot be decoded as a whole, but `body` is not being tightened.
+    store(&|txn| txn.truncate(eng.dbs.blobs).unwrap());
+    eng.set_schema(&schema(true, false, false)).unwrap();
+
+    // A type that returns unchanged tightens nothing, so its rows are not read at all.
+    eng.set_schema(&schema(false, false, false)).unwrap();
+    store(&|txn| txn.put(eng.dbs.entities, &1u64.to_ne_bytes(), b"unreadable").unwrap());
+    eng.set_schema(&schema(true, false, false)).unwrap();
+}

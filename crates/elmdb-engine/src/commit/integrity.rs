@@ -1,8 +1,13 @@
 use super::*;
 
-/// Streaming O(1)-working-memory integrity verifier across primary and system tables:
+/// Streaming integrity verifier across primary and system tables:
 /// verifies bidirectional consistency of `ext_id <-> entities`, `entities <-> blobs`,
 /// `entities <-> adj(TAG_TYPE_LIST, TAG_REF_IN)`, and `relations <-> adj(TAG_ADJ_OUT, TAG_ADJ_IN, TAG_ADJ_BY_KIND)`.
+///
+/// It also reports stored data that the schema does not allow: values that no write of the field accepts,
+/// missing required fields, undeclared fields, references that dangle although `onDelete` forbids it, and
+/// edges against the endpoints, weight, cardinality or acyclicity of their relation. Those come last, so
+/// they never crowd out damage. Working memory is constant, except for the edges of acyclic relations.
 pub fn check_primary_integrity<R: KvRead>(
     ro: &R,
     schema: &CompiledSchema,
@@ -13,6 +18,13 @@ pub fn check_primary_integrity<R: KvRead>(
     let push = |mismatches: &mut Vec<String>, msg: String| {
         if mismatches.len() < max_mismatches {
             mismatches.push(msg);
+        }
+    };
+
+    let mut violations: Vec<String> = Vec::new();
+    let mut report = |violation: String| {
+        if violations.len() < max_mismatches {
+            violations.push(format!("primary(constraints): {violation}"));
         }
     };
 
@@ -116,6 +128,7 @@ pub fn check_primary_integrity<R: KvRead>(
                     ),
                 );
             }
+            report_entity_violations(ro, schema, dbs, &row, &mut report)?;
             let mut refs: FxHashSet<(EntityKey, FieldId)> = FxHashSet::default();
             for (&fid, val) in &row.fields {
                 collect_entity_refs(val, fid, &mut refs);
@@ -235,6 +248,7 @@ pub fn check_primary_integrity<R: KvRead>(
 
     // 4. `relations` -> `entities` & `adj` (`TAG_ADJ_OUT`, `TAG_ADJ_IN`, `TAG_ADJ_BY_KIND`)
     let mut max_rel_key = 0u64;
+    let mut acyclic_edges: BTreeMap<RelKindId, Vec<(EntityKey, EntityKey)>> = BTreeMap::new();
     {
         let mut cur = ro.cursor(dbs.relations)?;
         let mut step = cur.first()?;
@@ -257,8 +271,17 @@ pub fn check_primary_integrity<R: KvRead>(
                     continue;
                 }
             };
-            if schema.relation_by_id(edge.kind).is_none() {
-                push(&mut mismatches, format!("primary(relations): edge {rk:?} has unknown kind {}", edge.kind.0));
+            match schema.relation_by_id(edge.kind) {
+                None => {
+                    push(&mut mismatches, format!("primary(relations): edge {rk:?} has unknown kind {}", edge.kind.0))
+                }
+                Some(rdef) if !rdef.archived => {
+                    report_edge_violations(ro, schema, dbs, rdef, &edge, &mut report)?;
+                    if rdef.acyclic {
+                        acyclic_edges.entry(rdef.id).or_default().push((edge.src, edge.dst));
+                    }
+                }
+                Some(_) => {}
             }
             if ro.get(dbs.entities, &edge.src.to_ne_bytes())?.is_none() {
                 push(&mut mismatches, format!("primary(relations): edge {rk:?} missing src {:?}", edge.src));
@@ -282,6 +305,14 @@ pub fn check_primary_integrity<R: KvRead>(
                 push(&mut mismatches, format!("primary(relations): edge {rk:?} missing in adj_by_kind"));
             }
             step = cur.next()?;
+        }
+    }
+
+    for (kind, edges) in acyclic_edges {
+        if has_cycle(edges)
+            && let Some(rdef) = schema.relation_by_id(kind)
+        {
+            report(format!("acyclic relation '{}' contains a cycle", rdef.name));
         }
     }
 
@@ -433,5 +464,7 @@ pub fn check_primary_integrity<R: KvRead>(
         }
     }
 
+    violations.truncate(max_mismatches.saturating_sub(mismatches.len()));
+    mismatches.extend(violations);
     Ok(mismatches)
 }

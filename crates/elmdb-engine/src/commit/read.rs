@@ -1644,8 +1644,8 @@ pub fn read_raw_stored_row<R: KvRead>(
 }
 
 /// Reads an entity row for lossless `dump()`, strictly separating declared fields (`packed.fields`,
-/// both active and archived) from all schemaless `additionalFields`. A later rename can
-/// make a currently shadowed extra visible again. Precedence belongs to materialized reads.
+/// both active and archived) from all schemaless `additionalFields`. Precedence between them belongs
+/// to materialized reads.
 pub fn read_raw_dump_row<R: KvRead>(
     txn: &R,
     schema: &CompiledSchema,

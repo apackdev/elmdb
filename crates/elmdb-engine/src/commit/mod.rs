@@ -26,6 +26,7 @@ use crate::row::{
 use crate::row::{encode_row_with_reuse, extra_maps_identical_repr};
 
 mod adopt;
+mod constraints;
 mod integrity;
 mod open;
 mod ops;
@@ -41,6 +42,7 @@ mod vectors;
 mod projected_read_tests;
 
 use self::adopt::adopt_undeclared_values;
+use self::constraints::*;
 pub use self::integrity::check_primary_integrity;
 pub use self::open::SYSTEM_DB_COUNT;
 use self::open::*;

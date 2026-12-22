@@ -646,23 +646,6 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
     }
 }
 
-pub(super) fn kind_forbids_dangling_ref(kind: &FieldKind) -> bool {
-    match kind {
-        FieldKind::Ref { on_delete, .. } => matches!(on_delete, OnDeletePolicy::Restrict | OnDeletePolicy::SetNull),
-        FieldKind::List(inner) => kind_forbids_dangling_ref(inner),
-        _ => false,
-    }
-}
-
-pub(super) fn value_has_dangling_ref(val: &CanonicalValue) -> bool {
-    match val {
-        CanonicalValue::DanglingRef(_) => true,
-        CanonicalValue::Array(items) => items.iter().any(value_has_dangling_ref),
-        CanonicalValue::Object(entries) => entries.iter().any(|(_, v)| value_has_dangling_ref(v)),
-        _ => false,
-    }
-}
-
 pub(super) fn cardinality_tightened(prev: Cardinality, next: Cardinality) -> bool {
     match (prev, next) {
         (a, b) if a == b => false,
@@ -822,42 +805,11 @@ pub(super) fn validate_schema_tightening<R: KvRead>(
                 }
             }
         }
-        if check_acyclic {
-            let mut adj: FxHashMap<EntityKey, Vec<EntityKey>> = FxHashMap::default();
-            let mut in_deg: FxHashMap<EntityKey, usize> = FxHashMap::default();
-            for e in &edges {
-                if e.src == e.dst {
-                    return Err(ElmdbError::new(
-                        ErrorCode::CycleDetected,
-                        format!("cannot mark relation '{}' acyclic: existing self-loop found", nr.name),
-                    ));
-                }
-                adj.entry(e.src).or_default().push(e.dst);
-                in_deg.entry(e.src).or_insert(0);
-                *in_deg.entry(e.dst).or_insert(0) += 1;
-            }
-            let mut queue: std::collections::VecDeque<EntityKey> =
-                in_deg.iter().filter_map(|(&k, &deg)| (deg == 0).then_some(k)).collect();
-            let mut visited = 0usize;
-            while let Some(node) = queue.pop_front() {
-                visited += 1;
-                if let Some(nbrs) = adj.get(&node) {
-                    for &nxt in nbrs {
-                        if let Some(deg) = in_deg.get_mut(&nxt) {
-                            *deg -= 1;
-                            if *deg == 0 {
-                                queue.push_back(nxt);
-                            }
-                        }
-                    }
-                }
-            }
-            if visited != in_deg.len() {
-                return Err(ElmdbError::new(
-                    ErrorCode::CycleDetected,
-                    format!("cannot mark relation '{}' acyclic: existing cycle found", nr.name),
-                ));
-            }
+        if check_acyclic && has_cycle(edges.iter().map(|edge| (edge.src, edge.dst))) {
+            return Err(ElmdbError::new(
+                ErrorCode::CycleDetected,
+                format!("cannot mark relation '{}' acyclic: existing cycle found", nr.name),
+            ));
         }
     }
     Ok(())

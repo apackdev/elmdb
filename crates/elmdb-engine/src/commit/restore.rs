@@ -143,7 +143,7 @@ pub(super) fn validate_and_resolve_loaded_field<R: KvRead>(
 ) -> Result<CanonicalValue> {
     validate_field_kind_with_resolver(kind, val, path, true, &mut |to, ext_id| {
         let target_key = lookup_ext_id_in_txn(txn, dbs, ext_id)?.ok_or_else(|| {
-            ElmdbError::new(ErrorCode::EntityNotFound, format!("loaded ref target '{ext_id}' not found"))
+            ElmdbError::new(ErrorCode::EntityNotFound, format!("reference target '{ext_id}' not found"))
         })?;
         let raw = txn
             .get(dbs.entities, &target_key.to_ne_bytes())?
@@ -152,7 +152,7 @@ pub(super) fn validate_and_resolve_loaded_field<R: KvRead>(
         if !to.contains(&hdr.type_id) {
             return Err(ElmdbError::new(
                 ErrorCode::ValidationFailed,
-                format!("loaded ref target '{ext_id}' has disallowed type"),
+                format!("reference target '{ext_id}' has a type that is not allowed"),
             ));
         }
         Ok(target_key)

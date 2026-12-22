@@ -298,6 +298,10 @@ fn a_type_or_field_returns_unchanged_after_its_reference_target_was_destroyed() 
 
             db.declare_schema(&blog(on_delete, true, true)).unwrap();
             assert!(db.get_row("hello").unwrap().unwrap().fields.contains_key("author"));
+            let report = db.check(None).unwrap();
+            assert!(!report.clean);
+            assert_eq!(report.mismatches.len(), 1);
+            assert!(report.mismatches[0].contains("entity 'hello' field 'Post.author'"), "{:?}", report.mismatches);
 
             // The reinstalled database can still be exported and imported.
             let file = dir.path().join("dump.json");

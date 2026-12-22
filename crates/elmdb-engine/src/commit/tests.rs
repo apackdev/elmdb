@@ -4711,3 +4711,142 @@ fn a_failed_sync_after_the_commit_returns_the_receipt_as_not_durable() {
     assert_eq!(outcome.summary.unwrap().entity_deltas.len(), 1);
     assert!(eng.get_row("n").unwrap().is_some());
 }
+
+/// Stored data that no write would accept is written behind the engine's back, one violation at a time.
+#[test]
+fn check_reports_stored_data_that_the_schema_does_not_allow() {
+    use elmdb_wire::WireOp;
+
+    let field = |kind, optional| RawField { kind, optional, nullable: false };
+    let owner = |on_delete| RawFieldKind::Ref { to: vec!["Node".into()], on_delete };
+    let fields = BTreeMap::from([
+        ("count".into(), field(RawFieldKind::Integer, false)),
+        ("state".into(), field(RawFieldKind::Enum { values: vec!["on".into(), "off".into()] }, true)),
+        ("owner".into(), field(owner(OnDeletePolicy::Restrict), true)),
+        ("tags".into(), field(RawFieldKind::List { of: Box::new(RawFieldKind::String) }, true)),
+    ]);
+    let relation = |cardinality, acyclic, endpoints: &[(&str, &str)]| crate::RawRelation {
+        cardinality,
+        acyclic,
+        weighted: false,
+        endpoints: endpoints
+            .iter()
+            .map(|(source, target)| crate::RawEndpoint { source: (*source).into(), target: (*target).into() })
+            .collect(),
+        declared_by: None,
+    };
+    let schema = RawSchema {
+        types: BTreeMap::from([
+            ("Node".into(), RawType { fields, ..Default::default() }),
+            ("Other".into(), RawType::default()),
+        ]),
+        relations: BTreeMap::from([
+            ("PARENT".into(), relation(Cardinality::ManyToOne, true, &[])),
+            ("CHILD".into(), relation(Cardinality::OneToMany, false, &[("Node", "Node")])),
+        ]),
+    };
+
+    type Rows<'a> = &'a dyn Fn(&TypeDef, &mut PackedRow);
+    // Applies `edit` to the row of `a` and stores `edges` (kind, source, target, weight) beside it.
+    let report = |edit: Rows, edges: &[(&str, u64, u64, f64)]| {
+        let eng = Engine::open(SimKvStore::new(SimKvConfig::default()), SimClock::new(1_000)).unwrap();
+        eng.set_schema(&schema).unwrap();
+        let count = || vec![("count".into(), CanonicalValue::Int(1))];
+        let node =
+            |id: &str| WireOp::Create { type_name: "Node".into(), external_id: Some(id.into()), fields: count() };
+        let other = WireOp::Create { type_name: "Other".into(), external_id: Some("o".into()), fields: vec![] };
+        eng.execute_batch(&[node("a"), node("b"), node("c"), other]).unwrap();
+        let schema = eng.schema();
+        let mut txn = eng.store.begin_write().unwrap();
+        let before = read_packed_row(&txn, &eng.dbs, EntityKey(1)).unwrap().unwrap();
+        let mut after = before.clone();
+        edit(schema.type_by_name("Node").unwrap(), &mut after);
+        after.header.field_count = after.fields.len() as u16;
+        let raw = encode_row(&before).unwrap().row_bytes;
+        write_row_and_blobs(&mut txn, &eng.dbs, EntityKey(1), Some((&raw, &before)), &after, &[]).unwrap();
+        update_ref_in_for_row(&mut txn, &eng.dbs, EntityKey(1), Some(&before), Some(&after)).unwrap();
+        for (key, &(kind, src, dst, weight)) in (1u64..).zip(edges) {
+            let kind = schema.relation_by_name(kind).unwrap().id;
+            let (key, src, dst) = (RelKey(key), EntityKey(src), EntityKey(dst));
+            let edge = PackedEdge { key, kind, src, dst, weight, created_at_ms: 0, info: None };
+            txn.put(eng.dbs.relations, &key.to_ne_bytes(), &edge.encode()).unwrap();
+            let far = |node: EntityKey| [node.to_be_bytes(), weight.to_bits().to_le_bytes()].concat();
+            txn.put(eng.dbs.adj, &adj_key(TAG_ADJ_OUT, src, kind, key), &far(dst)).unwrap();
+            txn.put(eng.dbs.adj, &adj_key(TAG_ADJ_IN, dst, kind, key), &far(src)).unwrap();
+            txn.put(eng.dbs.adj, &adj_by_kind_key(kind, key), &[]).unwrap();
+        }
+        txn.put(eng.dbs.sequences, SEQ_REL_KEY, &100u64.to_le_bytes()).unwrap();
+        txn.commit().unwrap();
+        eng.with_read_pinned(|ro, schema| check_primary_integrity(ro, schema, &eng.dbs, 16)).unwrap()
+    };
+    let set = |name: &'static str, value: CanonicalValue| {
+        move |tdef: &TypeDef, row: &mut PackedRow| {
+            row.fields.insert(tdef.field_by_name(name).unwrap().id, value.clone());
+        }
+    };
+    let text = |value: &str| CanonicalValue::String(value.into());
+    let clean: Rows = &|_, _| {};
+    let entity = |edit: Rows, expected: &str| {
+        assert_eq!(report(edit, &[]), [format!("primary(constraints): entity 'a' {expected}")]);
+    };
+    let relation = |edges: &[(&str, u64, u64, f64)], expected: &str| {
+        assert_eq!(report(clean, edges), [format!("primary(constraints): {expected}")]);
+    };
+
+    assert_eq!(report(clean, &[("PARENT", 1, 2, 1.0), ("PARENT", 2, 3, 1.0), ("CHILD", 1, 2, 1.0)]), [""; 0]);
+    assert_eq!(report(&set("owner", CanonicalValue::EntityRef(2)), &[]), [""; 0]);
+
+    let mismatch =
+        |field: &str| format!("field 'Node.{field}': value does not match declared field type for '{field}'");
+    entity(&|_, row| row.fields.clear(), "field 'Node.count': no value in a required field");
+    entity(&set("count", text("one")), &mismatch("count"));
+    entity(&set("count", CanonicalValue::Null), "field 'Node.count': null in a field that is not nullable");
+    entity(
+        &set("count", CanonicalValue::Float(2.0)),
+        "field 'Node.count': a value that is not stored in the form of its field type",
+    );
+    entity(&set("state", text("broken")), &mismatch("state"));
+    entity(&set("tags", CanonicalValue::Array(vec![text("x"), CanonicalValue::Int(1)])), &mismatch("tags"));
+    entity(
+        &set("owner", CanonicalValue::EntityRef(4)),
+        "field 'Node.owner': reference target 'o' has a type that is not allowed",
+    );
+    entity(
+        &set("owner", CanonicalValue::DanglingRef("gone".into())),
+        "field 'Node.owner': a reference to a destroyed entity, which onDelete does not allow",
+    );
+    entity(
+        &|_, row| {
+            row.fields.insert(FieldId(99), CanonicalValue::Int(1));
+        },
+        "has a value for unknown field 99 of type 'Node'",
+    );
+    entity(
+        &|_, row| {
+            row.extra.insert("mood".into(), CanonicalValue::Int(1));
+        },
+        "has undeclared field 'mood', but type 'Node' has no additionalFields",
+    );
+    entity(
+        &|_, row| {
+            row.extra.insert("state".into(), CanonicalValue::Int(1));
+        },
+        "field 'Node.state' hides an undeclared value of the same name",
+    );
+
+    relation(
+        &[("PARENT", 1, 2, 1.0), ("PARENT", 1, 3, 1.0)],
+        "relation 'PARENT' from 'a' to 'c': the source already has another target",
+    );
+    relation(
+        &[("CHILD", 1, 3, 1.0), ("CHILD", 2, 3, 1.0)],
+        "relation 'CHILD' from 'b' to 'c': the target already has another source",
+    );
+    relation(
+        &[("CHILD", 1, 4, 1.0)],
+        "relation 'CHILD' from 'a' to 'o': 'Node' to 'Other' is not one of its endpoints",
+    );
+    relation(&[("CHILD", 1, 2, 0.5)], "relation 'CHILD' from 'a' to 'b': weight 0.5 is not allowed");
+    relation(&[("PARENT", 1, 2, 1.0), ("PARENT", 2, 1, 1.0)], "acyclic relation 'PARENT' contains a cycle");
+    relation(&[("PARENT", 1, 1, 1.0)], "acyclic relation 'PARENT' contains a cycle");
+}

@@ -271,6 +271,38 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
     expect(errors).toEqual([]);
   });
 
+  it('gives every query watch callback its handle, so that even the first delivery can stop the watch', () => {
+    const clock = createFakeClock();
+    const engine = createEarsEngine({ database: temps.open({ schema: watchSchema }).database, clock });
+    engine.create('Task', { title: 'a', done: false }, 'a');
+    const tasks = engine.query.of('Task');
+    const heard: string[] = [];
+    const stopFirst = (name: string) => (answer: unknown, watch: WatchHandle): void => {
+      heard.push(name);
+      expect(watch.active).toBe(true);
+      watch.stop();
+      expect(watch.active).toBe(false);
+    };
+    const watches = [
+      tasks.watch(stopFirst('rows')),
+      tasks.filterLocal(() => true).watch(stopFirst('local')),
+      tasks.watchIds(stopFirst('ids')),
+      tasks.recency('done', { nowMs: 1, halfLifeMs: 1 }).watchHits(stopFirst('hits')),
+      tasks.watchCount(stopFirst('count')),
+    ];
+    expect(watches.map(watch => watch.active)).toEqual([false, false, false, false, false]);
+
+    // A later delivery gets the handle that watch() returned.
+    const handles: WatchHandle[] = [];
+    const lasting = tasks.watchCount((_count, watch) => { handles.push(watch); });
+    engine.create('Task', { title: 'b', done: false }, 'b');
+    clock.advance(1000);
+    expect(handles).toEqual([lasting, lasting]);
+    lasting.stop();
+    expect(heard).toEqual(['rows', 'local', 'ids', 'hits', 'count']);
+    expect(engine.watches.activeCount).toBe(0);
+  });
+
   it('prevents livelock on schema-broken watches, clears stale timers after flushSync, and cleans up failed immediate registration', () => {
     const handle = temps.open({ schema: watchSchema });
     const clock = createFakeClock(20_000);

@@ -898,25 +898,28 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
   /** Executes a `ppr` graph query asynchronously. */
   graphPprAsync(opts?: AsyncQueryOptions): Promise<GraphPprResult>;
 
-  /** Subscribes to live row updates driven by the engine's sans-I/O `WatchPump`. */
+  /**
+   * Subscribes to live row updates driven by the engine's sans-I/O `WatchPump`. The callback of this and the other
+   * `watch*` methods gets the watch's handle as its second argument.
+   */
   watch(
-    callback: (rows: TResult[]) => void,
+    callback: (rows: TResult[], watch: WatchHandle) => void,
     opts?: Omit<WatchRowsOptions<EntityFieldKey<TResult>>, 'fields'> & { readonly fields?: undefined },
   ): WatchHandle;
   watch<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
-    callback: (rows: ProjectedEntityRow<TResult, TKeys>[]) => void,
+    callback: (rows: ProjectedEntityRow<TResult, TKeys>[], watch: WatchHandle) => void,
     opts: Omit<WatchRowsOptions<EntityFieldKey<TResult>>, 'fields'> & { readonly fields: TKeys },
   ): WatchHandle;
   watch(
-    callback: (rows: PartialProjectedEntityRow<TResult>[]) => void,
+    callback: (rows: PartialProjectedEntityRow<TResult>[], watch: WatchHandle) => void,
     opts?: WatchRowsOptions<EntityFieldKey<TResult>>,
   ): WatchHandle;
   /** Subscribes to live ID list updates. */
-  watchIds(callback: (ids: Array<TResult['id']>) => void, opts?: WatchOptions): WatchHandle;
+  watchIds(callback: (ids: Array<TResult['id']>, watch: WatchHandle) => void, opts?: WatchOptions): WatchHandle;
   /** Subscribes to live scored hit updates (with optional projected fields and UTF-16 highlights). */
-  watchHits(callback: (hits: EntityHit<TResult>[]) => void, opts?: WatchHitsOptions): WatchHandle;
+  watchHits(callback: (hits: EntityHit<TResult>[], watch: WatchHandle) => void, opts?: WatchHitsOptions): WatchHandle;
   /** Subscribes to live count updates. */
-  watchCount(callback: (count: number) => void, opts?: WatchOptions): WatchHandle;
+  watchCount(callback: (count: number, watch: WatchHandle) => void, opts?: WatchOptions): WatchHandle;
 }
 
 /** Root query entrypoints bound to an `EarsEngine`. */
@@ -1941,20 +1944,20 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   watch(
-    callback: (rows: TResult[]) => void,
+    callback: (rows: TResult[], watch: WatchHandle) => void,
     opts?: Omit<WatchRowsOptions<EntityFieldKey<TResult>>, 'fields'> & { readonly fields?: undefined },
   ): WatchHandle;
   watch<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
-    callback: (rows: ProjectedEntityRow<TResult, TKeys>[]) => void,
+    callback: (rows: ProjectedEntityRow<TResult, TKeys>[], watch: WatchHandle) => void,
     opts: Omit<WatchRowsOptions<EntityFieldKey<TResult>>, 'fields'> & { readonly fields: TKeys },
   ): WatchHandle;
   watch(
-    callback: (rows: PartialProjectedEntityRow<TResult>[]) => void,
+    callback: (rows: PartialProjectedEntityRow<TResult>[], watch: WatchHandle) => void,
     opts?: WatchRowsOptions<EntityFieldKey<TResult>>,
   ): WatchHandle;
-  watch(callback: (rows: never[]) => void, opts?: WatchRowsOptions): WatchHandle {
+  watch(callback: (rows: never[], watch: WatchHandle) => void, opts?: WatchRowsOptions): WatchHandle {
     checkOptions(opts, WATCH_ROWS_KEYS, 'watch() options');
-    const deliver = callback as unknown as (rows: TResult[]) => void;
+    const deliver = callback as unknown as (rows: TResult[], watch: WatchHandle) => void;
     const { terminal: term, project } = this.#prepareRows(this.#rowsTerminal(opts?.fields, 'watch()'));
     const spec = this.toSpec(term);
     const dedupPostFilter = this.#localFilters.length > 0 && opts?.mode !== 'imperative';
@@ -2011,7 +2014,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
           if (serialized === lastFilteredJson) return;
           lastFilteredJson = serialized;
         }
-        if (watch.active) return deliver(filtered);
+        if (watch.active) return deliver(filtered, watch);
       },
       opts,
       dedupPostFilter
@@ -2022,46 +2025,46 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     );
   }
 
-  watchIds(callback: (ids: Array<TResult['id']>) => void, opts?: WatchOptions): WatchHandle {
+  watchIds(callback: (ids: Array<TResult['id']>, watch: WatchHandle) => void, opts?: WatchOptions): WatchHandle {
     checkOptions(opts, WATCH_KEYS, 'watchIds() options');
     this.#forbidLocalFilter('watchIds');
     return this.#pump.register(
       this.toSpec({ kind: 'ids' }),
-      (answer) => {
+      (answer, watch) => {
         if (answer.kind !== 'ids') {
           throw new EarsError('INTERNAL', `Expected 'ids' watch answer, got '${answer.kind}'`);
         }
-        return callback(answer.ids);
+        return callback(answer.ids, watch);
       },
       opts,
     );
   }
 
-  watchHits(callback: (hits: EntityHit<TResult>[]) => void, opts?: WatchHitsOptions): WatchHandle {
+  watchHits(callback: (hits: EntityHit<TResult>[], watch: WatchHandle) => void, opts?: WatchHitsOptions): WatchHandle {
     checkOptions(opts, WATCH_HITS_KEYS, 'watchHits() options');
     this.#forbidLocalFilter('watchHits');
     return this.#pump.register(
       this.toSpec(this.#hitsTerminal(opts)),
-      (answer) => {
+      (answer, watch) => {
         if (answer.kind !== 'hits') {
           throw new EarsError('INTERNAL', `Expected 'hits' watch answer, got '${answer.kind}'`);
         }
-        return callback(answer.hits as unknown as EntityHit<TResult>[]);
+        return callback(answer.hits as unknown as EntityHit<TResult>[], watch);
       },
       opts,
     );
   }
 
-  watchCount(callback: (count: number) => void, opts?: WatchOptions): WatchHandle {
+  watchCount(callback: (count: number, watch: WatchHandle) => void, opts?: WatchOptions): WatchHandle {
     checkOptions(opts, WATCH_KEYS, 'watchCount() options');
     this.#forbidLocalFilter('watchCount');
     return this.#pump.register(
       this.toSpec({ kind: 'count' }),
-      (answer) => {
+      (answer, watch) => {
         if (answer.kind !== 'count') {
           throw new EarsError('INTERNAL', `Expected 'count' watch answer, got '${answer.kind}'`);
         }
-        return callback(answer.count);
+        return callback(answer.count, watch);
       },
       opts,
     );

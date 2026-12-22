@@ -72,7 +72,10 @@ export interface WatchOptions {
   readonly minGapMs?: number;
   /** Adaptive backoff multiplier applied to rerun duration (default `4`). */
   readonly adaptiveMultiplier?: number;
-  /** Deliver the initial query snapshot immediately upon registration (default `true`). */
+  /**
+   * Whether the callback gets the first answer (default `true`). It does before `watch()` returns, when a variable for the
+   * handle has no value yet. To stop the watch from the callback, use the handle that is its second argument.
+   */
   readonly immediate?: boolean;
   /**
    * Called when a rerun of this watch or its callback throws, or its callback's promise rejects. Defaults to the engine's
@@ -215,12 +218,12 @@ const MAX_TRANSIENT_BACKOFF_MS = 30_000;
 const DEFAULT_TURN_SLICE_MS = 8;
 const UNHANDLED_WATCH_ERROR = 'a watch failed (its onError or the engine\'s onWatchError would get this instead):';
 
-type DeliverAnswer = (answer: QueryAnswer, watch: Pick<WatchHandle, 'active'>) => void;
+type DeliverAnswer = (answer: QueryAnswer, watch: WatchHandle) => void;
 
 interface WatchEntry {
   readonly id: number;
   readonly spec: QuerySpec;
-  readonly deliver: DeliverAnswer;
+  readonly deliver: (answer: QueryAnswer) => void;
   readonly onError: ((error: EarsError) => void) | undefined;
   active: boolean;
   /** Measured wall-clock duration (ms) of the previous rerun, fed into Rust's adaptive backoff. */
@@ -567,8 +570,8 @@ export class WatchPump implements WatchController {
       const entry: WatchEntry = {
         id: reg.watchId,
         spec,
-        deliver: (answer, watch) => {
-          const delivered: unknown = deliver(answer, watch);
+        deliver: (answer) => {
+          const delivered: unknown = deliver(answer, handle);
           if (delivered !== undefined) {
             observeRejection(delivered, error => this.#reportError(entry, toEarsError(error), true));
           }
@@ -579,31 +582,8 @@ export class WatchPump implements WatchController {
         backoffMs: 0,
         backoffUntilMs: 0,
       };
-      // A clock, observer or wake subscription may stop the owner during
-      // registration. Never publish or deliver an abandoned registration.
-      this.#entries.set(reg.watchId, entry);
-      if (this.#stopped || this.#group.stopped || generation !== this.#stopGeneration) {
-        this.#unregister(entry.id);
-      } else {
-        this.#ensureWakeSubscribed();
-      }
-
-      const initial = immediate ? entry.deliver : onSuppressImmediate;
-      if (entry.active && initial !== undefined) {
-        try {
-          initial(reg.answer, entry);
-        } catch (error) {
-          try {
-            this.#reportError(entry, toEarsError(error), false);
-          } catch (handlerError) {
-            this.#unregister(entry.id);
-            throw handlerError;
-          }
-        }
-      }
-
       const self = this;
-      return {
+      const handle: WatchHandle = {
         get id(): number {
           return entry.id;
         },
@@ -617,6 +597,30 @@ export class WatchPump implements WatchController {
           self.#unregister(entry.id);
         },
       };
+      // A clock, observer or wake subscription may stop the owner during
+      // registration. Never publish or deliver an abandoned registration.
+      this.#entries.set(reg.watchId, entry);
+      if (this.#stopped || this.#group.stopped || generation !== this.#stopGeneration) {
+        this.#unregister(entry.id);
+      } else {
+        this.#ensureWakeSubscribed();
+      }
+
+      if (entry.active) {
+        try {
+          if (immediate) entry.deliver(reg.answer);
+          else onSuppressImmediate?.(reg.answer, handle);
+        } catch (error) {
+          try {
+            this.#reportError(entry, toEarsError(error), false);
+          } catch (handlerError) {
+            this.#unregister(entry.id);
+            throw handlerError;
+          }
+        }
+      }
+
+      return handle;
     } finally {
       // If a cross-process schema bump during registration or a concurrent write inside the
       // immediate callback dirtied this or any sibling watch, schedule a wake even on error cleanup.
@@ -1146,7 +1150,7 @@ export class WatchPump implements WatchController {
             ran++;
             if (fastEntry.active && drained.changed) {
               try {
-                fastEntry.deliver(drained.answer, fastEntry);
+                fastEntry.deliver(drained.answer);
               } catch (callbackErr) {
                 this.#reportError(fastEntry, toEarsError(callbackErr), true);
               }
@@ -1387,7 +1391,7 @@ export class WatchPump implements WatchController {
         ran++;
         if (entry.active && rerun.changed) {
           try {
-            entry.deliver(rerun.answer, entry);
+            entry.deliver(rerun.answer);
           } catch (callbackErr) {
             this.#reportError(entry, toEarsError(callbackErr), true);
           }

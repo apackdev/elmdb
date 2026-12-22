@@ -957,18 +957,18 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
     sumAsync(field: EntityFieldKey<TResult>, opts?: AsyncQueryOptions): Promise<number>;
     topoSort(relKinds?: readonly string[]): QueryBuilder<EntityRow>;
     toSpec(terminal?: QueryTerminal, explain?: boolean): QuerySpec;
-    watch(callback: (rows: TResult[]) => void, opts?: Omit<WatchRowsOptions<EntityFieldKey<TResult>>, 'fields'> & {
+    watch(callback: (rows: TResult[], watch: WatchHandle) => void, opts?: Omit<WatchRowsOptions<EntityFieldKey<TResult>>, 'fields'> & {
         readonly fields?: undefined;
     }): WatchHandle;
     // (undocumented)
-    watch<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(callback: (rows: ProjectedEntityRow<TResult, TKeys>[]) => void, opts: Omit<WatchRowsOptions<EntityFieldKey<TResult>>, 'fields'> & {
+    watch<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(callback: (rows: ProjectedEntityRow<TResult, TKeys>[], watch: WatchHandle) => void, opts: Omit<WatchRowsOptions<EntityFieldKey<TResult>>, 'fields'> & {
         readonly fields: TKeys;
     }): WatchHandle;
     // (undocumented)
-    watch(callback: (rows: PartialProjectedEntityRow<TResult>[]) => void, opts?: WatchRowsOptions<EntityFieldKey<TResult>>): WatchHandle;
-    watchCount(callback: (count: number) => void, opts?: WatchOptions): WatchHandle;
-    watchHits(callback: (hits: EntityHit<TResult>[]) => void, opts?: WatchHitsOptions): WatchHandle;
-    watchIds(callback: (ids: Array<TResult['id']>) => void, opts?: WatchOptions): WatchHandle;
+    watch(callback: (rows: PartialProjectedEntityRow<TResult>[], watch: WatchHandle) => void, opts?: WatchRowsOptions<EntityFieldKey<TResult>>): WatchHandle;
+    watchCount(callback: (count: number, watch: WatchHandle) => void, opts?: WatchOptions): WatchHandle;
+    watchHits(callback: (hits: EntityHit<TResult>[], watch: WatchHandle) => void, opts?: WatchHitsOptions): WatchHandle;
+    watchIds(callback: (ids: Array<TResult['id']>, watch: WatchHandle) => void, opts?: WatchOptions): WatchHandle;
     weakComponents(relKinds?: readonly string[]): QueryBuilder<EntityRow>;
     where(filter: QueryFilter): QueryBuilder<TResult>;
     // (undocumented)

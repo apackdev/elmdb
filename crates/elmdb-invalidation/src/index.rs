@@ -2029,6 +2029,9 @@ mod ring_budget_tests {
             ("create in another type", commit(None, row(), true, 2), [false, true, true]),
             ("trash or restore", commit(row(), row(), true, 1), [true, true, false]),
             ("destroy", commit(row(), None, true, 1), [true, true, false]),
+            // The rows alone say as much.
+            ("create, with liveness unmarked", commit(None, row(), false, 1), [true, true, true]),
+            ("destroy, with liveness unmarked", commit(row(), None, false, 1), [true, true, false]),
             ("write a field and link", commit(row(), row(), false, 1), [false, false, false]),
         ] {
             for (read, expected) in reads.iter().zip(expected) {

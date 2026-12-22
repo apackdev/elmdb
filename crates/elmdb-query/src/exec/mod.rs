@@ -388,7 +388,7 @@ impl QueryEngine {
     }
 
     /// Executes `plan` directly against any [`KvRead`] transaction and [`SystemDbs`] handle set
-    /// (e.g., `HardwoodSnapTxn` or `HardwoodWriteTxn`) without requiring an LMDB `Engine`.
+    /// (e.g., `HardwoodSnapTxn` or `HardwoodWriteTxn`) without an `Engine`.
     #[allow(clippy::too_many_arguments)]
     pub fn execute_with_dbs<R: KvRead>(
         &self,

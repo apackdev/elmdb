@@ -1,7 +1,7 @@
 //! `elmdb_storage::{KvRead, KvMut, KvCursor}` adapter over `hardwood::Snap` and `hardwood::Tx`.
 //!
 //! Enables `elmdb-engine`, `elmdb-projections`, `elmdb-vec`, and `elmdb-query` to execute
-//! directly against `HardwoodStore` with zero LMDB `DurabilityGate` / `MapGate` / `SubDbPool`,
+//! directly against `HardwoodStore`, with
 //! transparent `DbFlags::INTEGER_KEY` numeric ordering (`ne <-> be`), O(log N) `Snap::count_in`,
 //! native `Tx::delete_range`, RAII transactional `SubDbRegistry` rollback, and adaptive-prefetch
 //! bidirectional cursors.

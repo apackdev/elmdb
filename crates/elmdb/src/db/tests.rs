@@ -393,7 +393,7 @@ fn pr268_batch1_transact_map_full_grows_for_retry_and_cross_db_nested_locks_and_
         Ok(())
     })
     .unwrap();
-    assert_eq!(calls, 1, "hardwood commits large batches without fixed LMDB map_size limits");
+    assert_eq!(calls, 1, "a batch of any size commits at the first try");
     assert!(db1.get_row("doc_7").unwrap().is_some());
 
     // 2. Item 1.8: Cross-DB nested read inside `db1.transact_scoped()` works in debug builds without lock-tracker panic!

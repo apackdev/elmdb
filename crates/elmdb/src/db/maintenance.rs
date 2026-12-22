@@ -149,8 +149,7 @@ impl Database {
         Ok(())
     }
 
-    /// Flushes LMDB pages and seals `synced.v2` durably WITHOUT draining deferred index builds,
-    /// HNSW pending queues, or PageRank push queues — cheap, predictable durability sync.
+    /// Makes every commit so far durable. It does none of the pending index work, which [`Self::flush`] also does.
     pub fn sync(&self) -> Result<()> {
         let eng = self.enter_op()?;
         self.forbid_inside_txn("sync")?;

@@ -1340,7 +1340,7 @@ pub(crate) enum JaccardCardinalityHint {
     /// `dir` degree is structurally `<= 1` (`ManyToOne(Out)`, `OneToMany(In)`): `seed` has at most 1
     /// live neighbor `mid` and every live candidate on `adj(mid, rev_dir)` has `a == b == shared == 1`
     /// (`score == 1.0`), streamed directly into an O(top_k) smallest-`EntityKey` heap with zero hash
-    /// tables and zero Phase-2 LMDB seeks.
+    /// tables and zero Phase-2 seeks.
     SinglePeerUnique,
 }
 
@@ -2861,7 +2861,7 @@ mod phase2_graph_tests {
         )
         .unwrap();
         assert!(res_empty.is_empty());
-        assert_eq!((empty_adj, empty_ent), (0, 0), "AlwaysEmpty must perform 0 LMDB reads");
+        assert_eq!((empty_adj, empty_ent), (0, 0), "AlwaysEmpty must perform 0 reads");
 
         // 2. `SinglePeerUnique` (Out & In): streams `adj(mid, rev_dir)` into bounded O(top_k) heap with
         //    ZERO Phase-2 `on_adj_read` calls, skipping trashed/non-matching peers and enforcing heap budget.
@@ -2981,7 +2981,7 @@ mod phase2_graph_tests {
         // 3. General Phase-2 exact upper-bound pruning:
         //    - At `top_k = 1`, after inspecting 301 (score 1.0), 302 (0.75) is inspected only because
         //      its `ub = 3/3 = 1.0`? No: `ub(302) = (302, 1.0) >= worst(301, 1.0)` because `302 > 301`!
-        //      So 302, 303, 304, 305 are ALL pruned in 0 Phase-2 LMDB reads!
+        //      So 302, 303, 304, 305 are ALL pruned in 0 Phase-2 reads!
         let mut adj_k1 = Vec::new();
         let mut sink_k1 = ClosureReadSink { on_adj: &mut |u, d| adj_k1.push((u, d)), on_entity: &mut |_| {} };
         let res_k1 = jaccard_similar_with_sink(
@@ -3104,7 +3104,7 @@ mod phase2_graph_tests {
         assert_ne!(TopKSimEntry { key: EntityKey(1), score: 0.5 }, TopKSimEntry { key: EntityKey(1), score: 0.75 });
 
         // 7. `SinglePeerUnique` uses ZERO `meta_cache` (true O(top_k) = 16 B even with `include_trashed: false`
-        //    across `Any`, `Type`, and `Set` candidates — and `Set` skips LMDB reads for non-member peers!).
+        //    across `Any`, `Type`, and `Set` candidates — and `Set` skips reads for non-member peers!).
         let spu_live_16 = GraphBuildOpts { include_trashed: false, max_heap_bytes: 16, ..GraphBuildOpts::default() };
         assert_eq!(
             jaccard_similar_with_sink(
@@ -3174,8 +3174,8 @@ mod phase2_graph_tests {
         )
         .unwrap();
         assert_eq!(res_set_live, vec![(EntityKey(3), 1.0)]);
-        assert!(!set_ent_reads.contains(&EntityKey(4)), "Set filter must skip LMDB read for non-member peer 4");
-        assert!(!set_ent_reads.contains(&EntityKey(5)), "Set filter must skip LMDB read for non-member peer 5");
+        assert!(!set_ent_reads.contains(&EntityKey(4)), "Set filter must skip the read for non-member peer 4");
+        assert!(!set_ent_reads.contains(&EntityKey(5)), "Set filter must skip the read for non-member peer 5");
         // Trashed seed (6) on `SinglePeerUnique` with `!include_trashed` returns empty cleanly.
         assert!(
             jaccard_similar_with_sink(

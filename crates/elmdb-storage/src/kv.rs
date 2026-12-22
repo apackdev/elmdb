@@ -599,6 +599,11 @@ pub trait KvStore: Send + Sync {
     type DirectRoTxn<'a>: KvRead;
     type RwTxn: KvWrite + 'static;
 
+    /// Opens a snapshot for the caller to hold.
+    ///
+    /// A store may take a snapshot away from a read that lasts too long, and find that out only when the read ends.
+    /// What was read of it is then not to be used. [`KvStore::with_read`] answers `SnapshotExpired` in that case, and
+    /// dropping this transaction says nothing: use `with_read` for whatever is handed on.
     fn begin_read(&self) -> Result<Self::RoTxn<'_>, StorageError>;
 
     /// Executes `f` inside a single read snapshot directly on the owner thread without per-call

@@ -11,12 +11,14 @@ use elmdb_storage::{
     LockScopeId, OwnedKvEntry, StorageError, SubDbHandle, USED_IN_ITS_OWN_CALLBACK,
 };
 
-/// Maximum key size matching `hardwood`'s 64 KiB key ceiling (`H12`).
-pub const MAX_KEY_BYTES: usize = 65_536;
+/// The longest key a put takes, as `elmdb-hardwood`'s `MAX_KEY_BYTES` (`H12`).
+pub const MAX_KEY_BYTES: usize = 960 << 10;
 /// Maximum named tree length matching `elmdb-hardwood`'s `MAX_TREE_NAME_BYTES` (`H12`).
 pub const MAX_TREE_NAME_BYTES: usize = 1024;
 const SIM_JOURNAL_WINDOW: usize = 4096;
 const SIM_JOURNAL_POINT_KEY_CAP: usize = 256;
+/// How many of the newest unsynced commits a crash may stop at. Each is a copy of the whole store.
+const CRASH_POINTS: usize = 16;
 
 /// Packs `(epoch, place)` into `hardwood`'s 64-bit monotonic sequence layout `(epoch << 32) | place`.
 #[inline]
@@ -242,6 +244,10 @@ struct StoreInner {
     mem_snap: Arc<KvSnapshot>,
     /// Latest synced snapshot persisted to durable storage.
     disk_snap: Arc<KvSnapshot>,
+    /// The newest commits since the last sync, oldest first, of which a crash keeps some.
+    unsynced: VecDeque<Arc<KvSnapshot>>,
+    /// How many recoveries there were. A write begun before one cannot commit after it.
+    recoveries: u64,
     active_writer: bool,
     /// Store-level monotonic 0-based handle counter (never recycled across savepoint/txn aborts).
     next_handle: u32,
@@ -259,6 +265,8 @@ struct StoreInner {
     /// Per-commit conflict log for optimistic lazy `begin_lazy_write` read-set validation.
     commit_log: VecDeque<SimCommitWriteLog>,
     commit_log_evicted_through: u64,
+    /// What becomes of the next commit, whose maker is told that nobody knows.
+    unknown_commit: Option<bool>,
 }
 
 impl StoreInner {
@@ -285,6 +293,40 @@ impl StoreInner {
         }
     }
 
+    /// Whether a recovery took commit `seq` back.
+    fn is_lost(&self, seq: u64) -> bool {
+        let (epoch, place) = unpack_sim_seq(seq);
+        self.epoch_ends.get(&epoch).is_some_and(|end| place > *end)
+    }
+
+    /// Ends the session with `kept` as the newest commit there is, as a recovery finds it. Every transaction open
+    /// before is refused after, and the next write or sync begins a new epoch.
+    fn recover(&mut self, kept: Arc<KvSnapshot>) {
+        let newest = kept.txnid;
+        let (epoch, place) = unpack_sim_seq(newest);
+        self.epoch_ends.insert(epoch, place);
+        for later in epoch + 1..=self.max_seen_epoch {
+            self.epoch_ends.insert(later, 0);
+        }
+        self.max_seen_epoch = self.max_seen_epoch.saturating_add(1);
+        self.pending_epoch = Some(self.max_seen_epoch);
+        self.mem_snap = kept;
+        self.unsynced.retain(|commit| commit.txnid <= newest);
+        self.recoveries += 1;
+        self.active_writer = false;
+        self.min_live_snap_gen = self.min_live_snap_gen.saturating_add(1);
+        self.journal.retain(|entry| entry.txnid <= newest);
+        self.journal_evicted_through = self.journal_evicted_through.min(newest);
+        self.commit_log.retain(|entry| entry.txnid <= newest);
+        self.commit_log_evicted_through = self.commit_log_evicted_through.min(newest);
+    }
+
+    fn sync(&mut self) {
+        self.seal_pending_epoch_for_sync();
+        self.disk_snap = Arc::clone(&self.mem_snap);
+        self.unsynced.clear();
+    }
+
     fn alloc_handle(&mut self) -> Result<SubDbHandle, StorageError> {
         let raw = self.next_handle;
         self.next_handle = self
@@ -295,10 +337,17 @@ impl StoreInner {
     }
 }
 
-/// Deterministic in-memory MVCC KV store acting as a high-fidelity behavioral twin of `HardwoodKvStore`
+/// Deterministic in-memory MVCC KV store that behaves as `HardwoodKvStore` does towards the layers above it
 /// (`H12`): epoch-packed `(epoch << 32) | place` sequences, optimistic lazy read-to-write units with
 /// tracked read-set `WriteConflict` detection, sequence-verified `sync_seq`, `SnapshotExpired` fault
-/// injection, 0-based never-recycled `SubDbHandle`s, and native counted B-tree operations.
+/// injection, 0-based never-recycled `SubDbHandle`s, native counted B-tree operations, and recoveries that take
+/// back unsynced commits and end every open transaction.
+///
+/// It differs where a test needs the real store:
+/// - a second writer is refused with `InvalidState`, where Hardwood waits for the first
+/// - a lazy unit that stops a scan early depends on the whole range it asked for, so it conflicts more often
+/// - an expired snapshot refuses the next read, where Hardwood may answer it and say so once the transaction ends
+/// - there is no change feed or cursor, wake pump, durability worker, replacement or storage thread
 #[derive(Clone)]
 pub struct SimKvStore {
     inner: Arc<Mutex<StoreInner>>,
@@ -318,6 +367,8 @@ impl SimKvStore {
                 lock_scope: LockScopeId::fresh(),
                 mem_snap: Arc::clone(&initial),
                 disk_snap: initial,
+                unsynced: VecDeque::new(),
+                recoveries: 0,
                 active_writer: false,
                 next_handle: 0,
                 max_seen_epoch: 1,
@@ -328,6 +379,7 @@ impl SimKvStore {
                 journal_evicted_through: 0,
                 commit_log: VecDeque::new(),
                 commit_log_evicted_through: 0,
+                unknown_commit: None,
             })),
             staging: Arc::new(elmdb_storage::locks::sync::RwLock::new(())),
             inject_commit_io_fails: Arc::new(AtomicU32::new(0)),
@@ -363,26 +415,31 @@ impl SimKvStore {
         inner.min_live_snap_gen = inner.min_live_snap_gen.saturating_add(1);
     }
 
-    /// Simulates an abrupt power loss: discards all unsynced commits, records the crashed epoch's
-    /// durable end `place` so `sync_seq` detects wiped commits, rolls back memory state to
-    /// `disk_snap`, and schedules `epoch + 1` for the next post-recovery write or sync.
+    /// Makes the next commit that changes something answer that its outcome is unknown, as Hardwood does when the
+    /// session fails while the commit's record is on its way. `made` says whether the recovery that follows finds the
+    /// commit. It finds every commit before it.
+    pub fn inject_unknown_commit(&self, made: bool) {
+        self.inner.lock().unknown_commit = Some(made);
+    }
+
+    /// Simulates a loss of power that takes every unsynced commit with it.
     pub fn crash_power_loss(&self) {
         let mut inner = self.inner.lock();
-        let disk_txnid = inner.disk_snap.txnid;
-        let (disk_ep, disk_place) = unpack_sim_seq(disk_txnid);
-        inner.epoch_ends.insert(disk_ep, disk_place);
-        for wiped_ep in disk_ep..=inner.max_seen_epoch {
-            inner.epoch_ends.entry(wiped_ep).or_insert(0);
-        }
-        let next_ep = inner.max_seen_epoch.saturating_add(1);
-        inner.max_seen_epoch = next_ep;
-        inner.pending_epoch = Some(next_ep);
-        inner.mem_snap = Arc::clone(&inner.disk_snap);
-        inner.active_writer = false;
-        inner.journal.retain(|entry| entry.txnid <= disk_txnid);
-        inner.journal_evicted_through = inner.journal_evicted_through.min(disk_txnid);
-        inner.commit_log.retain(|entry| entry.txnid <= disk_txnid);
-        inner.commit_log_evicted_through = inner.commit_log_evicted_through.min(disk_txnid);
+        let synced = Arc::clone(&inner.disk_snap);
+        inner.recover(synced);
+    }
+
+    /// Simulates a loss of power that the last sync and any number of the commits after it survive, as a disk may have
+    /// written some that nobody waited for. Those are still not synced, so the next loss may take them. Returns the
+    /// newest commit there is.
+    pub fn crash_power_loss_at_random(&self, rng: &mut crate::SimRng) -> u64 {
+        let mut inner = self.inner.lock();
+        let kept = match rng.gen_range(inner.unsynced.len() + 1) {
+            0 => Arc::clone(&inner.disk_snap),
+            n => Arc::clone(&inner.unsynced[n - 1]),
+        };
+        inner.recover(kept);
+        inner.mem_snap.txnid
     }
 
     fn take_fault(counter: &AtomicU32) -> bool {
@@ -454,6 +511,8 @@ pub struct SimRwTxn {
     inject_commit_corrupt_fails: Arc<AtomicU32>,
     inject_snapshot_expired_fails: Arc<AtomicU32>,
     snap_gen: u64,
+    /// How many recoveries there had been when this transaction became the writer.
+    recoveries: u64,
     is_lazy: bool,
     upgraded: bool,
     reads_from: u64,
@@ -971,11 +1030,20 @@ impl SimRwTxn {
         self.stack.last_mut().expect("write txn always has root snapshot")
     }
 
+    /// Refuses a write that was open when the store was recovered: what it read may be gone.
+    fn check_same_session(&self, inner: &StoreInner) -> Result<(), StorageError> {
+        if self.upgraded && self.recoveries != inner.recoveries {
+            return Err(StorageError::SnapshotExpired("simulated write was open across a recovery".to_owned()));
+        }
+        Ok(())
+    }
+
     fn check_read_live(&self) -> Result<(), StorageError> {
         self.in_callback.check();
         if let Some(ref p) = self.poison {
             return Err(p.to_storage_error());
         }
+        self.check_same_session(&self.inner.lock())?;
         if self.is_lazy
             && !self.upgraded
             && (SimKvStore::take_fault(&self.inject_snapshot_expired_fails)
@@ -991,7 +1059,7 @@ impl SimRwTxn {
             return Err(p.to_storage_error());
         }
         if !self.is_lazy || self.upgraded {
-            return Ok(());
+            return self.check_same_session(&self.inner.lock());
         }
         if SimKvStore::take_fault(&self.inject_snapshot_expired_fails) {
             let p = SimUnitPoison::SnapshotExpired("simulated lazy unit snapshot expired on upgrade".to_owned());
@@ -1019,15 +1087,6 @@ impl SimRwTxn {
             self.finished = true;
             return Err(err);
         }
-        // Also detect if a crash wiped `self.reads_from` before upgrade!
-        let (rf_ep, rf_place) = unpack_sim_seq(self.reads_from);
-        if inner.epoch_ends.get(&rf_ep).is_some_and(|&end_pl| rf_place > end_pl) {
-            let p = SimUnitPoison::SnapshotExpired("simulated lazy unit base snapshot lost in crash".to_owned());
-            let err = p.to_storage_error();
-            self.poison = Some(p);
-            self.finished = true;
-            return Err(err);
-        }
         for entry in &inner.commit_log {
             if entry.txnid > self.reads_from && taken_rs.conflicts_with(entry) {
                 let p = SimUnitPoison::WriteConflict("simulated lazy unit read-set conflict on upgrade".to_owned());
@@ -1038,6 +1097,7 @@ impl SimRwTxn {
             }
         }
         inner.active_writer = true;
+        self.recoveries = inner.recoveries;
         let new_reads_from = inner.mem_snap.txnid;
         let next_seq = inner.preview_next_write_txnid();
         let depth = self.stack.len();
@@ -1060,7 +1120,10 @@ impl Drop for SimRwTxn {
     fn drop(&mut self) {
         if !self.finished && self.upgraded {
             let mut inner = self.inner.lock();
-            inner.active_writer = false;
+            // After a recovery the writer may be someone else.
+            if inner.recoveries == self.recoveries {
+                inner.active_writer = false;
+            }
         }
     }
 }
@@ -1418,12 +1481,26 @@ impl KvWrite for SimRwTxn {
         final_snap.pending_broad_change = false;
 
         let mut inner = self.inner.lock();
+        self.check_same_session(&inner)?;
         if was_dirty {
+            let unknown = inner.unknown_commit.take();
+            let outcome_unknown =
+                || StorageError::DurabilityFailed("simulated commit has an unknown outcome".to_owned());
+            if unknown == Some(false) {
+                let before = Arc::clone(&inner.mem_snap);
+                inner.recover(before);
+                self.finished = true;
+                return Err(outcome_unknown());
+            }
             let txnid = inner.alloc_next_write_txnid();
             final_snap.txnid = txnid;
             write_log.txnid = txnid;
             let arc = Arc::new(final_snap);
             inner.mem_snap = Arc::clone(&arc);
+            inner.unsynced.push_back(Arc::clone(&arc));
+            if inner.unsynced.len() > CRASH_POINTS {
+                inner.unsynced.pop_front();
+            }
             inner.journal.push_back(JournalCommitChanges { txnid, maintains, has_broad_change, point_keys });
             while inner.journal.len() > SIM_JOURNAL_WINDOW {
                 if let Some(evicted) = inner.journal.pop_front() {
@@ -1440,6 +1517,10 @@ impl KvWrite for SimRwTxn {
                 inner.active_writer = false;
             }
             self.finished = true;
+            if unknown == Some(true) {
+                inner.recover(arc);
+                return Err(outcome_unknown());
+            }
             Ok(CommitReceipt { txnid })
         } else {
             let txnid = if self.upgraded { inner.mem_snap.txnid } else { self.reads_from };
@@ -1496,6 +1577,7 @@ impl KvStore for SimKvStore {
         let reads_from = inner.mem_snap.txnid;
         let next_seq = inner.preview_next_write_txnid();
         let snap_gen = inner.min_live_snap_gen;
+        let recoveries = inner.recoveries;
         let mut snap = (*inner.mem_snap).clone();
         snap.dirty = false;
         snap.pending_write_log = SimCommitWriteLog::default();
@@ -1506,6 +1588,7 @@ impl KvStore for SimKvStore {
             inject_commit_corrupt_fails: Arc::clone(&self.inject_commit_corrupt_fails),
             inject_snapshot_expired_fails: Arc::clone(&self.inject_snapshot_expired_fails),
             snap_gen,
+            recoveries,
             is_lazy: false,
             upgraded: true,
             reads_from,
@@ -1533,6 +1616,7 @@ impl KvStore for SimKvStore {
             inject_commit_corrupt_fails: Arc::clone(&self.inject_commit_corrupt_fails),
             inject_snapshot_expired_fails: Arc::clone(&self.inject_snapshot_expired_fails),
             snap_gen,
+            recoveries: 0,
             is_lazy: true,
             upgraded: false,
             reads_from,
@@ -1551,9 +1635,7 @@ impl KvStore for SimKvStore {
         if Self::take_fault(&self.inject_sync_io_fails) {
             return Err(StorageError::Io(std::io::Error::other("injected simulated sync I/O error")));
         }
-        let mut inner = self.inner.lock();
-        inner.seal_pending_epoch_for_sync();
-        inner.disk_snap = Arc::clone(&inner.mem_snap);
+        self.inner.lock().sync();
         Ok(())
     }
 
@@ -1565,15 +1647,12 @@ impl KvStore for SimKvStore {
             return Err(StorageError::Io(std::io::Error::other("injected simulated sync I/O error")));
         }
         let mut inner = self.inner.lock();
-        let (ask_ep, ask_place) = unpack_sim_seq(seq);
-        if ask_place == 0 {
+        if unpack_sim_seq(seq).1 == 0 {
             return Err(StorageError::DurabilityFailed(format!("invalid sequence {seq:#x} with place == 0")));
         }
-        if let Some(&end_place) = inner.epoch_ends.get(&ask_ep)
-            && ask_place > end_place
-        {
+        if inner.is_lost(seq) {
             return Err(StorageError::DurabilityFailed(format!(
-                "commit sequence {seq:#x} was lost across crash recovery (epoch {ask_ep} ended at place {end_place})"
+                "commit sequence {seq:#x} was lost across crash recovery"
             )));
         }
         inner.seal_pending_epoch_for_sync();
@@ -1583,7 +1662,7 @@ impl KvStore for SimKvStore {
                 inner.mem_snap.txnid
             )));
         }
-        inner.disk_snap = Arc::clone(&inner.mem_snap);
+        inner.sync();
         Ok(())
     }
 
@@ -1610,7 +1689,7 @@ impl KvStore for SimKvStore {
 
     fn journal_changes_since(&self, after_txnid: u64) -> Result<Option<Vec<JournalCommitChanges>>, StorageError> {
         let inner = self.inner.lock();
-        if after_txnid < inner.journal_evicted_through {
+        if after_txnid < inner.journal_evicted_through || inner.is_lost(after_txnid) {
             return Ok(None);
         }
         Ok(Some(inner.journal.iter().filter(|c| c.txnid > after_txnid).cloned().collect()))
@@ -2379,11 +2458,10 @@ mod tests {
         store.sync().unwrap();
         assert_eq!(store.begin_read().unwrap().txnid(), pack_sim_seq(4, 1));
 
-        // Verify `commit_log.retain(|e| e.txnid <= disk_txnid)` (#279): a lazy unit opened BEFORE a
-        // synced conflicting write `s_sync` still conflicts after a subsequent crash, while a lazy
-        // unit opened AT `s_sync` upgrades cleanly after a crash wipes an unsynced conflicting `s_wiped`!
+        // A recovery ends the units open across it, as Hardwood's does, whether or not their snapshot survived. One
+        // begun after it does not conflict with a commit that was wiped (`commit_log.retain`, #279).
         {
-            let mut lazy_before_sync = store.begin_lazy_write().unwrap();
+            let lazy_before_sync = store.begin_lazy_write().unwrap();
             let _ = lazy_before_sync.get(h0, b"retain_k").unwrap();
             {
                 let mut w = store.begin_write().unwrap();
@@ -2391,7 +2469,7 @@ mod tests {
                 w.commit().unwrap();
             }
             store.sync().unwrap();
-            let mut lazy_at_sync = store.begin_lazy_write().unwrap();
+            let lazy_at_sync = store.begin_lazy_write().unwrap();
             assert_eq!(lazy_at_sync.get(h0, b"retain_k").unwrap().as_deref(), Some(&b"synced_v"[..]));
             {
                 let mut w = store.begin_write().unwrap();
@@ -2399,10 +2477,14 @@ mod tests {
                 w.commit().unwrap();
             }
             store.crash_power_loss();
-            assert!(matches!(lazy_before_sync.ensure_write_upgraded(), Err(StorageError::WriteConflict(_))));
-            lazy_before_sync.abort();
-            lazy_at_sync.ensure_write_upgraded().expect("wiped commit must be pruned from commit_log on crash");
-            lazy_at_sync.abort();
+            for mut lazy in [lazy_before_sync, lazy_at_sync] {
+                assert!(matches!(lazy.ensure_write_upgraded(), Err(StorageError::SnapshotExpired(_))));
+                lazy.abort();
+            }
+            let mut lazy_after = store.begin_lazy_write().unwrap();
+            assert_eq!(lazy_after.get(h0, b"retain_k").unwrap().as_deref(), Some(&b"synced_v"[..]));
+            lazy_after.ensure_write_upgraded().expect("wiped commit must be pruned from commit_log on crash");
+            lazy_after.abort();
         }
 
         // 5. Exact journal window eviction boundaries (`SIM_JOURNAL_WINDOW = 4096`, #355, #357, #425, #427):
@@ -2646,5 +2728,106 @@ mod tests {
         let both =
             read.get_with(db, b"a", |a| Ok::<_, StorageError>((a.to_vec(), other.get(db, b"b")?.unwrap().to_vec())));
         assert_eq!(both.unwrap(), Some((b"1".to_vec(), b"2".to_vec())));
+    }
+
+    /// One key that counts the commits, and the numbers of those commits.
+    fn counted(store: &SimKvStore, commits: std::ops::Range<u64>) -> Vec<u64> {
+        commits
+            .map(|n| {
+                let mut write = store.begin_write().unwrap();
+                let db = write.open_subdb("kv", DbFlags::DEFAULT).unwrap();
+                write.put(db, b"n", &n.to_be_bytes()).unwrap();
+                write.commit().unwrap().txnid
+            })
+            .collect()
+    }
+
+    fn count(store: &SimKvStore) -> u64 {
+        let read = store.begin_read().unwrap();
+        let db = read.open_subdb_existing("kv", DbFlags::DEFAULT).unwrap().unwrap();
+        let bytes = read.get(db, b"n").unwrap().unwrap();
+        u64::from_be_bytes(bytes.as_ref().try_into().unwrap())
+    }
+
+    #[test]
+    fn a_loss_of_power_stops_at_any_commit_since_the_last_sync() {
+        let mut rng = crate::SimRng::seeded(7);
+        let mut stopped_at = BTreeSet::new();
+        for _ in 0..200 {
+            let store = SimKvStore::default();
+            let synced = *counted(&store, 0..3).last().unwrap();
+            store.sync().unwrap();
+            let unsynced = counted(&store, 3..8);
+            let kept = store.crash_power_loss_at_random(&mut rng);
+            let n = count(&store);
+            stopped_at.insert(n);
+            assert!(kept >= synced);
+            assert_eq!(kept, if n == 2 { synced } else { unsynced[n as usize - 3] });
+            assert_eq!(store.last_txnid().unwrap(), kept);
+            for seq in unsynced {
+                assert_eq!(store.journal_changes_since(seq).unwrap().is_none(), seq > kept, "{seq:#x} after {kept:#x}");
+                if seq > kept {
+                    assert!(matches!(store.sync_seq(seq), Err(StorageError::DurabilityFailed(_))));
+                }
+            }
+
+            // What the first loss spared was not synced, so a second one may take it.
+            let newer = counted(&store, 20..21)[0];
+            assert!(unpack_sim_seq(newer).0 > unpack_sim_seq(kept).0);
+            let kept_again = store.crash_power_loss_at_random(&mut rng);
+            assert!(kept_again == newer || kept_again <= kept);
+            assert_eq!(store.sync_seq(newer).is_ok(), kept_again == newer);
+            assert_eq!(store.sync_seq(kept).is_ok(), kept_again >= kept);
+            store.sync().unwrap();
+            let synced_now = count(&store);
+            store.crash_power_loss_at_random(&mut rng);
+            assert_eq!(count(&store), synced_now);
+        }
+        assert_eq!(stopped_at.into_iter().collect::<Vec<_>>(), (2..8).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_write_open_across_a_recovery_changes_nothing_after_it() {
+        let store = SimKvStore::default();
+        counted(&store, 0..1);
+        store.sync().unwrap();
+        counted(&store, 1..2);
+        let mut stale = store.begin_write().unwrap();
+        let db = stale.open_subdb("kv", DbFlags::DEFAULT).unwrap();
+        stale.put(db, b"n", &9u64.to_be_bytes()).unwrap();
+        let reader = store.begin_read().unwrap();
+
+        store.crash_power_loss();
+        assert!(matches!(reader.get(db, b"n"), Err(StorageError::SnapshotExpired(_))));
+        assert!(matches!(stale.get(db, b"n"), Err(StorageError::SnapshotExpired(_))));
+        assert!(matches!(stale.put(db, b"n", b"10"), Err(StorageError::SnapshotExpired(_))));
+        let writer = store.begin_write().unwrap();
+        assert!(matches!(stale.commit(), Err(StorageError::SnapshotExpired(_))), "it would bring the lost rows back");
+        assert!(
+            matches!(store.begin_write(), Err(StorageError::InvalidState(_))),
+            "the new writer still has the store"
+        );
+        drop(writer);
+        assert_eq!(count(&store), 0);
+    }
+
+    #[test]
+    fn a_commit_of_unknown_outcome_was_made_or_not() {
+        for made in [false, true] {
+            let store = SimKvStore::default();
+            let before = *counted(&store, 0..2).last().unwrap();
+            store.inject_unknown_commit(made);
+            let mut write = store.begin_write().unwrap();
+            let db = write.open_subdb("kv", DbFlags::DEFAULT).unwrap();
+            write.put(db, b"n", &7u64.to_be_bytes()).unwrap();
+            let seq = write.commit_seq_override().unwrap();
+            assert!(matches!(write.commit(), Err(StorageError::DurabilityFailed(_))));
+
+            assert_eq!(count(&store), if made { 7 } else { 1 });
+            assert_eq!(store.last_txnid().unwrap(), if made { seq } else { before });
+            assert_eq!(store.sync_seq(seq).is_ok(), made, "asking is how its maker finds out");
+            assert!(counted(&store, 8..9)[0] > seq, "the session is over");
+            assert_eq!(count(&store), 8, "and it is told once");
+        }
     }
 }

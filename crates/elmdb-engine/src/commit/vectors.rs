@@ -16,6 +16,26 @@ fn entity_prefix(index: IndexId, entity: EntityKey) -> [u8; 12] {
     prefix
 }
 
+/// Deletes every embedding whose key starts with `prefix` and returns how many there were.
+fn delete_embeddings<W: KvMut>(txn: &mut W, dbs: &SystemDbs, prefix: &[u8]) -> Result<u64> {
+    let mut stored = Vec::new();
+    {
+        let mut cur = txn.cursor(dbs.embeddings)?;
+        let mut entry = cur.seek_ge(prefix)?;
+        while let Some((key, _)) = entry {
+            if !key.starts_with(prefix) {
+                break;
+            }
+            stored.push(key.to_vec());
+            entry = cur.next()?;
+        }
+    }
+    for key in &stored {
+        txn.del(dbs.embeddings, key)?;
+    }
+    Ok(stored.len() as u64)
+}
+
 /// Deletes every embedding of `entity` stored for `index`.
 pub(super) fn delete_entity_embeddings<W: KvMut>(
     txn: &mut W,
@@ -23,22 +43,7 @@ pub(super) fn delete_entity_embeddings<W: KvMut>(
     index: IndexId,
     entity: EntityKey,
 ) -> Result<()> {
-    let prefix = entity_prefix(index, entity);
-    let mut stored = Vec::new();
-    {
-        let mut cur = txn.cursor(dbs.embeddings)?;
-        let mut entry = cur.seek_ge(&prefix)?;
-        while let Some((key, _)) = entry {
-            if !key.starts_with(&prefix) {
-                break;
-            }
-            stored.push(key.to_vec());
-            entry = cur.next()?;
-        }
-    }
-    for key in stored {
-        txn.del(dbs.embeddings, &key)?;
-    }
+    delete_embeddings(txn, dbs, &entity_prefix(index, entity))?;
     Ok(())
 }
 
@@ -70,7 +75,76 @@ pub(super) fn has_embeddings<R: KvRead>(txn: &R, dbs: &SystemDbs, def: &IndexDef
     Ok(cur.seek_ge(&prefix)?.is_some_and(|(key, _)| key.starts_with(&prefix)))
 }
 
+/// Embeddings kept for a vector index that is no longer declared (see [`CompiledSchema::retained_vectors`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetainedVectors {
+    pub type_name: String,
+    pub index_name: String,
+    pub dims: u32,
+    /// Stored embeddings. An entity that was embedded in chunks counts once per chunk.
+    pub embeddings: u64,
+}
+
+/// Lists every retained vector index that still has embeddings.
+pub fn list_retained_vectors<R: KvRead>(
+    txn: &R,
+    schema: &CompiledSchema,
+    dbs: &SystemDbs,
+) -> Result<Vec<RetainedVectors>> {
+    let mut out = Vec::new();
+    for def in &schema.retained_vectors {
+        let prefix = def.id.0.to_be_bytes();
+        let mut embeddings = 0;
+        let mut cur = txn.cursor(dbs.embeddings)?;
+        let mut entry = cur.seek_ge(&prefix)?;
+        while entry.is_some_and(|(key, _)| key.starts_with(&prefix)) {
+            embeddings += 1;
+            entry = cur.next()?;
+        }
+        if embeddings > 0
+            && let (Some(tdef), Some(dims)) = (schema.type_by_id(def.type_id), def.kind.vector_dims())
+        {
+            out.push(RetainedVectors { type_name: tdef.name.clone(), index_name: def.name.clone(), dims, embeddings });
+        }
+    }
+    Ok(out)
+}
+
 impl<S: KvStore, C: Clock> Engine<S, C> {
+    /// Deletes the embeddings retained for `type_name.index_name` at every dimension, together with
+    /// their definitions, and returns how many embeddings were deleted.
+    ///
+    /// A declared index of the same name keeps its own embeddings.
+    pub fn purge_retained_vectors(&self, type_name: &str, index_name: &str) -> Result<(u64, Arc<CompiledSchema>)> {
+        let (mut txn, _) = self.begin_write_with_fresh_schema()?;
+        let mut schema = load_schema(&*txn, &self.dbs)?;
+        let type_id = schema
+            .type_by_name_any(type_name)
+            .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{type_name}'")))?
+            .id;
+        let (purged, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut schema.retained_vectors)
+            .into_iter()
+            .partition(|def| def.type_id == type_id && def.name == index_name);
+        let mut deleted = 0;
+        for def in &purged {
+            deleted += delete_embeddings(&mut *txn, &self.dbs, &def.id.0.to_be_bytes())?;
+        }
+        if deleted == 0 {
+            return Err(ElmdbError::new(
+                ErrorCode::UnknownIndex,
+                format!("no embeddings are retained for vector index '{type_name}.{index_name}'"),
+            ));
+        }
+        schema.retained_vectors = kept;
+        schema.epoch = schema.epoch.saturating_add(1);
+        let seq = self.next_commit_seq(&*txn)?;
+        persist_schema(&mut *txn, &self.dbs, &schema, seq)?;
+        txn.commit()?;
+        let schema = Arc::new(schema);
+        self.publish_schema_monotonic(Arc::clone(&schema));
+        Ok((deleted, schema))
+    }
+
     /// Stores `(index, external ID, chunks)` embeddings for retained vector indexes during `dump::load`.
     ///
     /// A retained index has no graph, so only the primary rows are written. They get generation 1;

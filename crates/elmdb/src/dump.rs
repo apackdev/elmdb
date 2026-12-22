@@ -428,8 +428,9 @@ fn parse_dump(raw: &[u8]) -> Result<DumpPayload> {
         .map_err(|e| ElmdbError::new(ErrorCode::InvalidArgument, format!("invalid dump file: {e}")))
 }
 
-/// Atomically loads a dump file of the current format version into a brand-new database at `target_dir` (staged beside `target_dir`
-/// so failures never leave a half-populated DB), rebuilding every derived index and verifying cleanliness.
+/// Atomically loads a dump file of the current format version into a brand-new database at `target_dir`,
+/// rebuilding every derived index and verifying cleanliness. The database is staged beside `target_dir`,
+/// so a failure never leaves a half-populated one.
 pub fn load(dump_file: impl AsRef<Path>, target_dir: impl AsRef<Path>) -> Result<DumpReport> {
     let dump_file = dump_file.as_ref();
     let target_dir = target_dir.as_ref();

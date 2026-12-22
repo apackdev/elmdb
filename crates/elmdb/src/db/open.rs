@@ -179,6 +179,34 @@ impl Database {
         self.query_engine.clear_cache();
     }
 
+    /// Lists the embeddings kept for vector indexes that are no longer declared: indexes that were
+    /// dropped, changed their dimensions, or belong to an archived type.
+    ///
+    /// They take up space until a matching index is declared again, their entity is destroyed, one of
+    /// their source fields changes, or [`Self::purge_retained_vectors`] deletes them.
+    pub fn retained_vectors(&self) -> Result<Vec<elmdb_engine::RetainedVectors>> {
+        let eng = self.enter_op()?;
+        self.forbid_inside_txn("retainedVectors")?;
+        retry_on_snapshot_expired(|| {
+            eng.with_read_pinned(|ro, schema| elmdb_engine::list_retained_vectors(ro, schema, &eng.dbs()))
+        })
+    }
+
+    /// Deletes the embeddings retained for the vector index `index_name` of `type_name`, whatever
+    /// their dimensions, and returns how many were deleted. This cannot be undone.
+    ///
+    /// A declared index keeps its embeddings, even if it has the same name. Fails with
+    /// `UNKNOWN_INDEX` when nothing is retained under that name.
+    pub fn purge_retained_vectors(&self, type_name: &str, index_name: &str) -> Result<u64> {
+        let eng = self.enter_op()?;
+        self.require_writable()?;
+        self.forbid_inside_txn("purgeRetainedVectors")?;
+        self.forbid_cross_db_write("purgeRetainedVectors")?;
+        let (deleted, compiled) = eng.purge_retained_vectors(type_name, index_name)?;
+        self.schema_change_committed(&eng, &compiled);
+        Ok(deleted)
+    }
+
     /// Restores the embeddings of vector indexes that are no longer declared during `dump::load`.
     pub(crate) fn restore_retained_embeddings(
         &self,

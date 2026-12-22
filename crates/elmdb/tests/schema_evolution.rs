@@ -1,8 +1,8 @@
 //! What a schema change does to data that is already stored.
 
 use elmdb::{
-    BackupInto, BuildPolicy, CanonicalValue, Database, EntityTarget, Error, ExecBudgets, OpenOptions, QuerySpec,
-    Schema, WireOp, dump,
+    BackupInto, BuildPolicy, CanonicalValue, Database, EntityTarget, Error, ErrorCode, ExecBudgets, OpenOptions,
+    QuerySpec, Schema, TransactOptions, WireOp, dump,
 };
 use serde_json::{Value, json};
 use tempfile::tempdir;
@@ -153,6 +153,62 @@ fn purging_an_archived_type_deletes_its_retained_embeddings() {
         Ok(tx.txn_mut().entries(tree)?)
     });
     assert_eq!(stored.unwrap(), 0);
+}
+
+/// `(index, dims, embeddings)` of everything retained for `Note`.
+fn retained(db: &Database) -> Vec<(String, u32, u64)> {
+    let all = db.retained_vectors().unwrap();
+    assert!(all.iter().all(|r| r.type_name == "Note"));
+    all.into_iter().map(|r| (r.index_name, r.dims, r.embeddings)).collect()
+}
+
+#[test]
+fn retained_embeddings_can_be_purged_without_touching_the_declared_index() {
+    let dir = tempdir().unwrap();
+    let db = open(dir.path());
+    seed_notes(&db);
+    assert_eq!(retained(&db), []);
+    db.set_schema(&notes(vector(&["body"], 3, "sq8"))).unwrap();
+    db.set_embeddings("v", "near", &[vec![1.0, 0.0, 0.0], vec![0.0, 1.0, 0.0]]).unwrap();
+    db.set_schema(&notes(vector(&["body"], 4, "sq8"))).unwrap();
+    db.set_embeddings("v", "far", &[vec![0.0, 0.0, 0.0, 1.0]]).unwrap();
+    let mut listed = retained(&db);
+    listed.sort();
+    assert_eq!(listed, [("v".into(), 2, 3), ("v".into(), 3, 2)]);
+
+    let unknown = |name: &str| db.purge_retained_vectors("Note", name).unwrap_err();
+    assert_eq!(unknown("w").code, ErrorCode::UnknownIndex);
+    assert_eq!(db.purge_retained_vectors("Note", "v").unwrap(), 5);
+    let again = unknown("v");
+    assert_eq!(again.code, ErrorCode::UnknownIndex);
+    assert!(again.message.contains("no embeddings are retained for vector index 'Note.v'"), "{again}");
+    assert_clean(&db);
+    db.close().unwrap();
+
+    let db = open(dir.path());
+    assert_eq!(retained(&db), []);
+    assert_clean(&db);
+    // The declared 4-dimensional index still has its embedding: dropping it retains exactly that one.
+    db.set_schema(&notes(None)).unwrap();
+    assert_eq!(retained(&db), [("v".into(), 4, 1)]);
+    db.set_schema(&notes(vector(&["body"], 2, "sq8"))).unwrap();
+    assert!(nearest(&db).is_empty());
+    assert_clean(&db);
+}
+
+#[test]
+fn purging_retained_embeddings_needs_a_writable_database_outside_a_transaction() {
+    let dir = tempdir().unwrap();
+    let db = open(dir.path());
+    seed_notes(&db);
+    db.set_schema(&notes(None)).unwrap();
+    let inside = db.transact_scoped(TransactOptions::default(), || db.purge_retained_vectors("Note", "v"));
+    assert_eq!(inside.unwrap_err().code, ErrorCode::InvalidArgument);
+    db.close().unwrap();
+    let opts = OpenOptions { read_only: true, ..Default::default() };
+    let reader = Database::open_existing(dir.path(), opts).unwrap();
+    assert_eq!(reader.purge_retained_vectors("Note", "v").unwrap_err().code, ErrorCode::ReadOnly);
+    assert_eq!(retained(&reader), [("v".into(), 2, 3)]);
 }
 
 #[test]

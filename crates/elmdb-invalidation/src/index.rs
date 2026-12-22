@@ -1191,6 +1191,22 @@ impl InvalidationIndex {
         index_id: IndexId,
         key: &[u8],
     ) -> Vec<WatchId> {
+        self.notify_subdb_writes_at_maint(seq, schema_epoch, maint_seq, &[index_id], key)
+    }
+
+    /// Notifies one maintenance write that touched several indexes. They share one `maint_seq`, so
+    /// separate notifications would drop every index after the first as already seen.
+    pub fn notify_subdb_writes_at_maint(
+        &mut self,
+        seq: u64,
+        schema_epoch: u64,
+        maint_seq: u64,
+        index_ids: &[IndexId],
+        key: &[u8],
+    ) -> Vec<WatchId> {
+        if index_ids.is_empty() {
+            return Vec::new();
+        }
         let prev_seq = self.latest_seq;
         let prev_maint = self.latest_maint_seq;
         let prev_epoch = self.latest_schema_epoch;
@@ -1209,12 +1225,13 @@ impl InvalidationIndex {
             self.record_full_invalidation(seq, effective_maint, schema_epoch);
             return self.all_watch_ids();
         }
-        self.push_ring(seq, effective_maint, 1, CommitRingPayload::SubDbWrite { index_id, key: key.to_vec() });
-
         let mut out = Vec::new();
-        if let Some(arena) = self.slot_arenas.get_mut(&index_id) {
-            self.scratch_touched.reset(self.next_owner_idx as usize);
-            arena.stab_key(key, &mut self.scratch_touched, &mut out);
+        self.scratch_touched.reset(self.next_owner_idx as usize);
+        for &index_id in index_ids {
+            self.push_ring(seq, effective_maint, 1, CommitRingPayload::SubDbWrite { index_id, key: key.to_vec() });
+            if let Some(arena) = self.slot_arenas.get_mut(&index_id) {
+                arena.stab_key(key, &mut self.scratch_touched, &mut out);
+            }
         }
         out
     }

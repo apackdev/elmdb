@@ -398,8 +398,21 @@ impl LiveQueryHub {
         key: &[u8],
         now_ms: u64,
     ) -> Vec<WatchId> {
+        self.notify_subdb_writes_with_maint(seq, schema_epoch, maint_seq, &[index_id], key, now_ms)
+    }
+
+    /// Notifies one maintenance write that touched several indexes under a single `maint_seq`.
+    pub fn notify_subdb_writes_with_maint(
+        &self,
+        seq: u64,
+        schema_epoch: u64,
+        maint_seq: u64,
+        index_ids: &[elmdb_engine::IndexId],
+        key: &[u8],
+        now_ms: u64,
+    ) -> Vec<WatchId> {
         let mut guard = self.state.lock().expect("hub lock poisoned");
-        let dirty = guard.index.notify_subdb_write_at_maint(seq, schema_epoch, maint_seq, index_id, key);
+        let dirty = guard.index.notify_subdb_writes_at_maint(seq, schema_epoch, maint_seq, index_ids, key);
         guard.scheduler.mark_dirty(&dirty, now_ms);
         dirty
     }

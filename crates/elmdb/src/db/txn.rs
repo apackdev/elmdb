@@ -657,10 +657,14 @@ impl Database {
             return Ok(());
         }
         let (touched, mr) = elmdb_vec::set_entity_embeddings_batch_by_ext_id(&eng, entries)?;
-        let now_ms = self.watch_clock_ms();
-        for idx_id in touched {
-            self.hub.notify_subdb_write_with_maint(mr.seq, mr.schema_epoch, mr.maint_seq, idx_id, &[0x01], now_ms);
-        }
+        self.hub.notify_subdb_writes_with_maint(
+            mr.seq,
+            mr.schema_epoch,
+            mr.maint_seq,
+            &touched,
+            &[0x01],
+            self.watch_clock_ms(),
+        );
         Ok(())
     }
 }

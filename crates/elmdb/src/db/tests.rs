@@ -2584,3 +2584,69 @@ fn opposite_worker_reads_do_not_wait_on_each_others_actors() {
         worker.join().unwrap();
     }
 }
+
+/// A database with one `Doc` type and a vector index on each of two fields.
+fn open_two_vector_indexes(dir: &std::path::Path) -> Database {
+    let db = Database::open(dir, OpenOptions { unsafe_test_no_sync: true, ..Default::default() }).unwrap();
+    let schema: Schema = serde_json::from_value(serde_json::json!({
+        "types": {
+            "Doc": {
+                "fields": { "title": { "type": "string" }, "body": { "type": "string" } },
+                "indexes": {
+                    "titleEmb": { "kind": "vector", "fields": ["title"], "dims": 2 },
+                    "bodyEmb": { "kind": "vector", "fields": ["body"], "dims": 2 }
+                }
+            }
+        }
+    }))
+    .unwrap();
+    db.set_schema(&schema).unwrap();
+    db
+}
+
+fn create_doc(id: &str) -> WireOp {
+    WireOp::Create {
+        type_name: "Doc".into(),
+        external_id: Some(id.into()),
+        fields: vec![
+            ("title".into(), CanonicalValue::String("t".into())),
+            ("body".into(), CanonicalValue::String("b".into())),
+        ],
+    }
+}
+
+fn near(index: &str) -> QuerySpec {
+    QuerySpec {
+        source: crate::protocol::QuerySource::Type { type_name: "Doc".into(), include_trashed: false },
+        steps: vec![crate::protocol::QueryStep::Score {
+            spec: crate::protocol::QueryScore::VectorNear { index: index.into(), vector: vec![1.0, 0.0], top_k: 5 },
+        }],
+        terminal: Some(crate::protocol::QueryTerminal::Ids),
+        explain: false,
+    }
+}
+
+/// Claims every due watch.
+fn due_watches(db: &Database) -> Vec<WatchId> {
+    let mut due = Vec::new();
+    let now = db.watch_clock_ms() + 60_000;
+    while let Some(id) = db.next_due_watch(now, 0).watch_id {
+        due.push(id);
+    }
+    due.sort_unstable();
+    due
+}
+
+#[test]
+fn an_embedding_batch_wakes_the_watches_of_every_index_it_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_two_vector_indexes(dir.path());
+    db.execute_batch(&[create_doc("d")]).unwrap();
+    let watch = |index| db.register_query_watch(&near(index), WatchPolicy::default(), db.watch_clock_ms()).unwrap().0;
+    let mut watches = vec![watch("titleEmb"), watch("bodyEmb")];
+    watches.sort_unstable();
+
+    let v = [vec![1.0f32, 0.0]];
+    db.set_embeddings_batch(&[("titleEmb", "d", &v), ("bodyEmb", "d", &v)]).unwrap();
+    assert_eq!(due_watches(&db), watches);
+}

@@ -11,7 +11,7 @@ const PACKAGE = fileURLToPath(new URL('..', import.meta.url));
 
 test('the example in the README prints what the README says', (t) => {
   const readme = readFileSync(join(PACKAGE, 'README.md'), 'utf8');
-  const [, code, printed] = /```js\n(.*?)```\s+It prints (.*?)\.\n/s.exec(readme) ?? [];
+  const [, code, printed] = /```js\r?\n(.*?)```\s+It prints (.*?)\.\r?\n/s.exec(readme) ?? [];
   assert.ok(code.includes("'./notes'"));
   const dir = mkdtempSync(join(tmpdir(), 'elmdb-readme-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

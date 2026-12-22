@@ -9,7 +9,7 @@ const packageDir = fileURLToPath(new URL('..', import.meta.url));
 const readme = readFileSync(new URL('../../../README.md', import.meta.url), 'utf8');
 
 /** Every `js`/`ts` block of the README that opens a database, in order. */
-const examples = [...readme.matchAll(/```(?:js|ts)\n([\s\S]*?)```/g)]
+const examples = [...readme.matchAll(/```(?:js|ts)\r?\n([\s\S]*?)```/g)]
   .map((match) => match[1]!)
   .filter((code) => code.includes("'./notes'"));
 

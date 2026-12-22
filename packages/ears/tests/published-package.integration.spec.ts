@@ -38,7 +38,7 @@ engine.admin.flush();
 `;
 
 /** The code in the README that npm shows */
-const readmeExample = (): string => /```ts\n(.*?)```/s.exec(fs.readFileSync(path.join(consumer().installed, 'README.md'), 'utf8'))![1]!;
+const readmeExample = (): string => /```ts\r?\n(.*?)```/s.exec(fs.readFileSync(path.join(consumer().installed, 'README.md'), 'utf8'))![1]!;
 
 describe('the packed package', () => {
   it('parses a successful pack result even when npm prints a notice to stderr', async () => {

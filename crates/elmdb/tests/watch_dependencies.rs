@@ -323,6 +323,9 @@ fn watches_match_fresh_answers(seeds: std::ops::Range<u64>, watches: usize, anot
         };
         let db = Database::open(dir.path(), options).unwrap();
         define(&db, &mut rng);
+        // The rank index answers once it has scored something, whatever the writes below leave of it.
+        db.execute_batch(&[create("Item", "i0", &[])]).unwrap();
+        db.flush().unwrap();
         for _ in 0..40 {
             write(&mut rng, &db);
         }

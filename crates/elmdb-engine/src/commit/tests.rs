@@ -4633,3 +4633,47 @@ fn a_schema_change_reads_only_the_values_it_tightens() {
     store(&|txn| txn.put(eng.dbs.entities, &1u64.to_ne_bytes(), b"unreadable").unwrap());
     eng.set_schema(&schema(true, false, false)).unwrap();
 }
+
+#[test]
+fn linking_from_a_source_without_incoming_edges_walks_no_graph() {
+    use elmdb_wire::WireOp;
+
+    let relation = crate::RawRelation {
+        cardinality: Cardinality::ManyToMany,
+        acyclic: true,
+        weighted: false,
+        endpoints: vec![],
+        declared_by: None,
+    };
+    let eng = Engine::open(SimKvStore::new(SimKvConfig::default()), SimClock::new(1_000)).unwrap();
+    eng.set_schema(&RawSchema {
+        types: BTreeMap::from([("Node".into(), RawType::default())]),
+        relations: BTreeMap::from([("NEXT".into(), relation)]),
+    })
+    .unwrap();
+    let link = |source: &str, target: &str| {
+        eng.execute_batch(&[WireOp::Link {
+            source: EntityTarget::ExternalId(source.into()),
+            rel_kind: "NEXT".into(),
+            target: EntityTarget::ExternalId(target.into()),
+            weight: None,
+            info: None,
+        }])
+    };
+    let nodes = ["a", "b", "c"].map(|id| WireOp::Create {
+        type_name: "Node".into(),
+        external_id: Some(id.into()),
+        fields: vec![],
+    });
+    eng.execute_batch(&nodes).unwrap();
+    link("b", "c").unwrap();
+    assert_eq!(link("c", "b").unwrap_err().code, ErrorCode::CycleDetected);
+    assert_eq!(link("a", "a").unwrap_err().code, ErrorCode::CycleDetected);
+
+    // Make the edge below `b` unreadable: only a walk through `b` would notice.
+    let kind = eng.schema().relation_by_name("NEXT").unwrap().id;
+    let mut txn = eng.store.begin_write().unwrap();
+    txn.put(eng.dbs.adj, &adj_key(TAG_ADJ_OUT, EntityKey(2), kind, RelKey(1)), &[1, 2, 3]).unwrap();
+    txn.commit().unwrap();
+    link("a", "b").unwrap();
+}

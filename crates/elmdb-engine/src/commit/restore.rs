@@ -514,7 +514,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                     ));
                 }
                 check_cardinality_in_txn(txn, dbs, rdef, src, dst)?;
-                if rdef.acyclic && (src == dst || reachable_via_in_txn(txn, dbs, rdef.id, dst, src)?) {
+                if rdef.acyclic && closes_cycle_in_txn(txn, dbs, rdef.id, src, dst)? {
                     return Err(ElmdbError::new(
                         ErrorCode::CycleDetected,
                         format!("relation '{}' would introduce a cycle", rdef.name),

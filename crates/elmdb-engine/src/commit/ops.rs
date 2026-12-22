@@ -512,8 +512,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                 // Enforce cardinality and reject duplicate parallel edges on single-valued cardinalities.
                 self.check_cardinality(&rdef, src, dst)?;
 
-                // Enforce acyclicity via zero-String-allocation `FxHashSet<u64>` DFS.
-                if rdef.acyclic && (src == dst || self.reachable_via(rdef.id, dst, src)?) {
+                if rdef.acyclic && closes_cycle_in_txn(&self.txn, &self.engine.dbs, rdef.id, src, dst)? {
                     return Err(ElmdbError::new(
                         ErrorCode::CycleDetected,
                         format!("linking '{}' would introduce a cycle", rdef.name),

@@ -206,10 +206,6 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
         check_cardinality_in_txn(&self.txn, &self.engine.dbs, rdef, src, dst)
     }
 
-    pub(super) fn reachable_via(&self, kind: RelKindId, start: EntityKey, goal: EntityKey) -> Result<bool> {
-        reachable_via_in_txn(&self.txn, &self.engine.dbs, kind, start, goal)
-    }
-
     pub(super) fn find_outgoing_edges(
         &self,
         src: EntityKey,
@@ -349,7 +345,23 @@ pub(super) fn check_cardinality_in_txn<R: KvRead>(
     }
 }
 
-pub(super) fn reachable_via_in_txn<R: KvRead>(
+/// Whether an edge from `src` to `dst` would close a cycle of `kind`.
+///
+/// A path from `dst` back to `src` has to arrive through an edge into `src`. A new source has none, so
+/// the graph below `dst` need not be walked.
+pub(super) fn closes_cycle_in_txn<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    kind: RelKindId,
+    src: EntityKey,
+    dst: EntityKey,
+) -> Result<bool> {
+    Ok(src == dst
+        || (first_adj_far_in_txn(txn, dbs, TAG_ADJ_IN, src, kind)?.is_some()
+            && reachable_via_in_txn(txn, dbs, kind, dst, src)?))
+}
+
+fn reachable_via_in_txn<R: KvRead>(
     txn: &R,
     dbs: &SystemDbs,
     kind: RelKindId,

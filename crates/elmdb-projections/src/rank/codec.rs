@@ -332,7 +332,7 @@ pub(super) fn update_dirty<W: KvMut>(
 ) -> Result<()> {
     if old != new || repair {
         if let Some(key) = old {
-            txn.del(db, key.bytes())?;
+            txn.remove(db, key.bytes())?;
         }
         if let Some(key) = new {
             txn.put(db, key.bytes(), &[])?;

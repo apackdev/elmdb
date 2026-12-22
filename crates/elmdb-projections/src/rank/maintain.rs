@@ -220,8 +220,8 @@ pub fn apply_deltas<W: KvMut>(
                 }
             }
             budget.replace(old_node.x, old_node.r, 0.0, 0.0)?;
-            txn.del(db, &node_key(k))?;
-            txn.del(db, &order_key(old_node.indexed_x, k))?;
+            txn.remove(db, &node_key(k))?;
+            txn.remove(db, &order_key(old_node.indexed_x, k))?;
             if old_node.indexed_x != old_node.x {
                 cells::track(&mut budget, old_node.indexed_x, false)?;
             }
@@ -758,7 +758,7 @@ pub fn drain_pushes_in_txn<W: KvMut>(
     }
 
     for key in stale_dirty {
-        txn.del(db, &key)?;
+        txn.remove(db, &key)?;
     }
     let mut updated = ws.budget;
     // The loop ends before the push limit only when it has nothing left to do.

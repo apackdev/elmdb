@@ -88,7 +88,7 @@ fn set_doc_length<W: KvMut>(txn: &mut W, db: SubDbHandle, bucket: u64, offset: u
         (Err(_), None) => {}
     }
     if entries.is_empty() {
-        txn.del(db, &key)?;
+        txn.remove(db, &key)?;
     } else {
         txn.put(db, &key, &encode_length_block(&entries))?;
     }
@@ -109,7 +109,7 @@ pub(super) fn remove_term_posting<W: KvMut>(
         if let Ok(idx) = blk.postings.binary_search_by_key(&offset, |p| p.offset) {
             blk.postings.remove(idx);
             if blk.postings.is_empty() {
-                txn.del(db, &bk)?;
+                txn.remove(db, &bk)?;
             } else {
                 blk.recompute_bounds();
                 txn.put(db, &bk, &blk.encode())?;
@@ -122,7 +122,7 @@ pub(super) fn remove_term_posting<W: KvMut>(
         if let Ok(idx) = pblk.entries.binary_search_by_key(&offset, |&(o, _)| o) {
             pblk.entries.remove(idx);
             if pblk.entries.is_empty() {
-                txn.del(db, &pk)?;
+                txn.remove(db, &pk)?;
             } else {
                 txn.put(db, &pk, &pblk.encode())?;
             }
@@ -133,7 +133,7 @@ pub(super) fn remove_term_posting<W: KvMut>(
         let mut entry = TermDictEntry::decode(&raw)?;
         entry.doc_freq = entry.doc_freq.saturating_sub(1);
         if entry.doc_freq == 0 {
-            txn.del(db, &dk)?;
+            txn.remove(db, &dk)?;
         } else {
             if posting.weighted_tf >= entry.max_weighted_tf {
                 entry.max_weighted_tf = max_tf_from_blocks(txn, db, term)?;
@@ -211,7 +211,7 @@ pub(super) fn remove_stored_doc<W: KvMut>(
         remove_term_posting(txn, db, bucket, term, posting)?;
     }
 
-    txn.del(db, &doc_key(key))?;
+    txn.remove(db, &doc_key(key))?;
     Ok(())
 }
 
@@ -395,7 +395,7 @@ pub fn apply_delta<W: KvMut>(
         stats.doc_count += 1;
     }
     if stats.doc_count == 0 {
-        txn.del(db, &[TAG_STATS])?;
+        txn.remove(db, &[TAG_STATS])?;
     } else {
         txn.put(db, &[TAG_STATS], &stats.encode())?;
     }

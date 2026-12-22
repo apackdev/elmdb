@@ -461,7 +461,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                 update_ref_in_for_row(&mut self.txn, &self.engine.dbs, key, Some(&old_row), None)?;
                 let old_blobs = blob_field_ids_of(&old_raw)?;
                 for fid in old_blobs {
-                    self.txn.del(self.engine.dbs.blobs, &blob_key(key, fid))?;
+                    self.txn.remove(self.engine.dbs.blobs, &blob_key(key, fid))?;
                 }
                 // Purge the embeddings of declared and retained vector indexes here, so primary storage
                 // never leaks them even if an index is `Failed`/`Degraded` or runs under `NoopProjectionSink`.
@@ -470,7 +470,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                         delete_entity_embeddings(&mut self.txn, &self.engine.dbs, idx.id, key)?;
                     }
                 }
-                self.txn.del(self.engine.dbs.ext_id, old_row.header.ext_id.as_bytes())?;
+                self.txn.remove(self.engine.dbs.ext_id, old_row.header.ext_id.as_bytes())?;
                 apply_entity_trash_state(
                     &mut self.txn,
                     &self.engine.dbs,
@@ -478,7 +478,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                     key,
                     TrashTransition::Destroy { was_trashed: old_row.header.is_trashed() },
                 )?;
-                self.txn.del(self.engine.dbs.entities, &key.to_ne_bytes())?;
+                self.txn.remove(self.engine.dbs.entities, &key.to_ne_bytes())?;
 
                 self.record_pending_entity(key, type_id, Some(old_row), None, FieldMask::empty(), true);
                 Ok(())
@@ -771,16 +771,16 @@ pub(super) fn apply_entity_trash_state<W: KvMut>(
         }
         TrashTransition::Trash { row } => {
             row.header.set_trashed(true);
-            txn.del(dbs.adj, &type_membership_key(type_id, key, false))?;
+            txn.remove(dbs.adj, &type_membership_key(type_id, key, false))?;
             txn.put(dbs.adj, &type_membership_key(type_id, key, true), &[])?;
         }
         TrashTransition::Restore { row } => {
             row.header.set_trashed(false);
-            txn.del(dbs.adj, &type_membership_key(type_id, key, true))?;
+            txn.remove(dbs.adj, &type_membership_key(type_id, key, true))?;
             txn.put(dbs.adj, &type_membership_key(type_id, key, false), &[])?;
         }
         TrashTransition::Destroy { was_trashed } => {
-            txn.del(dbs.adj, &type_membership_key(type_id, key, was_trashed))?;
+            txn.remove(dbs.adj, &type_membership_key(type_id, key, was_trashed))?;
         }
     }
     Ok(())
@@ -809,7 +809,7 @@ pub(super) fn write_row_and_blobs<W: KvMut>(
     // Delete any previously spilled blobs that are no longer spilled or were unset.
     for old_fid in prev_blobs {
         if !new_blob_set.contains(&old_fid) {
-            txn.del(dbs.blobs, &blob_key(key, old_fid))?;
+            txn.remove(dbs.blobs, &blob_key(key, old_fid))?;
         }
     }
     txn.put(dbs.entities, &key.to_ne_bytes(), &enc.row_bytes)?;

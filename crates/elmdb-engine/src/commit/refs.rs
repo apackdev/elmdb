@@ -45,7 +45,7 @@ pub(super) fn update_ref_in_for_row<W: KvMut>(
         }
     }
     for &(target, fid) in old_refs.difference(&new_refs) {
-        txn.del(dbs.adj, &ref_in_key(target, referrer, fid))?;
+        txn.remove(dbs.adj, &ref_in_key(target, referrer, fid))?;
     }
     for &(target, fid) in new_refs.difference(&old_refs) {
         txn.put(dbs.adj, &ref_in_key(target, referrer, fid), &[])?;
@@ -185,10 +185,10 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
             return Ok(());
         };
         let edge = PackedEdge::decode(rel_key, &raw)?;
-        self.txn.del(self.engine.dbs.adj, &adj_key(TAG_ADJ_OUT, edge.src, edge.kind, rel_key))?;
-        self.txn.del(self.engine.dbs.adj, &adj_key(TAG_ADJ_IN, edge.dst, edge.kind, rel_key))?;
-        self.txn.del(self.engine.dbs.adj, &adj_by_kind_key(edge.kind, rel_key))?;
-        self.txn.del(self.engine.dbs.relations, &rel_key.to_ne_bytes())?;
+        self.txn.remove(self.engine.dbs.adj, &adj_key(TAG_ADJ_OUT, edge.src, edge.kind, rel_key))?;
+        self.txn.remove(self.engine.dbs.adj, &adj_key(TAG_ADJ_IN, edge.dst, edge.kind, rel_key))?;
+        self.txn.remove(self.engine.dbs.adj, &adj_by_kind_key(edge.kind, rel_key))?;
+        self.txn.remove(self.engine.dbs.relations, &rel_key.to_ne_bytes())?;
 
         // Track endpoint types so `beforeCommit` hooks watching those types see the unlink!
         let src_ty = self.load_row_header(edge.src).ok().map(|h| h.type_id);

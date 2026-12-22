@@ -394,7 +394,7 @@ pub(super) fn read_staging_trees<R: KvRead>(txn: &R, dbs: &SystemDbs) -> Result<
 
 pub(super) fn write_staging_trees<W: KvMut>(txn: &mut W, dbs: &SystemDbs, trees: &[String]) -> Result<()> {
     if trees.is_empty() {
-        let _ = txn.del(dbs.meta, META_STAGING_TREES_KEY)?;
+        txn.remove(dbs.meta, META_STAGING_TREES_KEY)?;
     } else {
         let bytes = serde_json::to_vec(trees).map_err(|e| ElmdbError::new(ErrorCode::Internal, e.to_string()))?;
         txn.put(dbs.meta, META_STAGING_TREES_KEY, &bytes)?;
@@ -416,6 +416,6 @@ pub(super) fn reclaim_staging_trees<W: KvMut>(
             let _ = txn.drop_subdb(tree)?;
         }
     }
-    let _ = txn.del(dbs.meta, META_STAGING_TREES_KEY)?;
+    txn.remove(dbs.meta, META_STAGING_TREES_KEY)?;
     Ok(())
 }

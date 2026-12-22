@@ -87,7 +87,7 @@ pub(super) fn write<W: KvMut>(
             return Ok(());
         }
         if indexed != node.x {
-            txn.del(db, &order_key(indexed, key))?;
+            txn.remove(db, &order_key(indexed, key))?;
         }
     }
     if old.is_none_or(|(indexed, _)| indexed != node.x) {

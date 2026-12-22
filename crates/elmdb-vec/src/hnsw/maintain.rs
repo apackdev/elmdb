@@ -366,9 +366,9 @@ pub(super) fn remove_single_chunk<W: KvMut>(
 ) -> Result<()> {
     let (index_id, entity, chunk) = target;
     if delete_primary {
-        txn.del(dbs.embeddings, &primary_emb_key(index_id, entity, chunk))?;
+        txn.remove(dbs.embeddings, &primary_emb_key(index_id, entity, chunk))?;
     }
-    txn.del(db, &live_map_key(entity, chunk))?;
+    txn.remove(db, &live_map_key(entity, chunk))?;
     detach_vector(txn, db, meta, old_map, entity, chunk)?;
     let pk = pending_key(entity, chunk);
     if txn.del(db, &pk)? {
@@ -424,7 +424,7 @@ fn purge_primary_embeddings_for_entity<W: KvMut>(
         }
     }
     for k in to_del {
-        txn.del(dbs.embeddings, &k)?;
+        txn.remove(dbs.embeddings, &k)?;
     }
     Ok(())
 }
@@ -500,7 +500,7 @@ fn detach_from_node<W: KvMut>(
     graph.live_vectors = graph.live_vectors.saturating_sub(1);
     let count_key = member_count_key(node_id);
     if let Some(count) = txn.get_with(db, &count_key, decode_u32)? {
-        txn.del(db, &member_key(node_id, entity, chunk))?;
+        txn.remove(db, &member_key(node_id, entity, chunk))?;
         let left = count.saturating_sub(1);
         txn.put(db, &count_key, &left.to_le_bytes())?;
         if left > 0 {
@@ -1022,7 +1022,7 @@ fn compact_step_in_txn<W: KvMut>(
             })?;
         }
         for key in &keys {
-            txn.del(db, key)?;
+            txn.remove(db, key)?;
         }
         if keys.len() < max_entries {
             meta.compaction = Compaction::Idle;

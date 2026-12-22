@@ -225,7 +225,7 @@ fn remove_trigram<W: KvMut>(txn: &mut W, db: SubDbHandle, trig: &str, key: Entit
     let mut bm = decode_bitmap(&raw)?;
     if bm.remove(offset) {
         if bm.is_empty() {
-            txn.del(db, &tk)?;
+            txn.remove(db, &tk)?;
         } else {
             txn.put(db, &tk, &encode_bitmap(&bm)?)?;
         }
@@ -237,7 +237,7 @@ fn remove_trigram<W: KvMut>(txn: &mut W, db: SubDbHandle, trig: &str, key: Entit
             let cur_df = u32::from_le_bytes(raw_df.as_ref().try_into().expect("4"));
             let next_df = cur_df.saturating_sub(1);
             if next_df == 0 {
-                txn.del(db, &dk)?;
+                txn.remove(db, &dk)?;
             } else {
                 txn.put(db, &dk, &next_df.to_le_bytes())?;
             }
@@ -270,7 +270,7 @@ pub fn apply_delta<W: KvMut>(
         if new_overflowed {
             txn.put(db, &ovk, &[])?;
         } else {
-            txn.del(db, &ovk)?;
+            txn.remove(db, &ovk)?;
         }
     }
     if old_trigs == new_trigs {
@@ -306,7 +306,7 @@ pub fn apply_delta<W: KvMut>(
     }
 
     if new_trigs.is_empty() {
-        txn.del(db, &dtk)?;
+        txn.remove(db, &dtk)?;
     } else {
         txn.put(db, &dtk, &encode_doc_trigs(&new_trigs))?;
     }

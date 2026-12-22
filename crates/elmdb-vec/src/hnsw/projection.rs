@@ -70,7 +70,7 @@ pub(super) fn store_changes<W: KvMut>(txn: &mut W, db: SubDbHandle, changes: Hns
     for (key, value) in changes {
         match value {
             Some(value) => txn.put(db, &key, &value)?,
-            None => drop(txn.del(db, &key)?),
+            None => txn.remove(db, &key)?,
         }
     }
     Ok(())
@@ -368,7 +368,7 @@ impl<S: KvStore> ExternalProjection<S> for VectorProjection {
             }
         }
         for ok in orphans {
-            txn.del(dbs.embeddings, &ok)?;
+            txn.remove(dbs.embeddings, &ok)?;
         }
         meta.next_vec_gen = max_gen.saturating_add(1);
         mem.put(db, &[TAG_META], &meta.encode())?;

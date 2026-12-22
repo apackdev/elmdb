@@ -217,7 +217,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                         |fid| Ok(txn.get(self.dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned)),
                     )?;
                     let mut row = before_row.clone();
-                    txn.del(self.dbs.ext_id, old_ext.as_bytes())?;
+                    txn.remove(self.dbs.ext_id, old_ext.as_bytes())?;
                     if !txn.put_no_overwrite(self.dbs.ext_id, new_ext.as_bytes(), &key.0.to_le_bytes())? {
                         return Err(ElmdbError::new(
                             ErrorCode::EntityAlreadyExists,

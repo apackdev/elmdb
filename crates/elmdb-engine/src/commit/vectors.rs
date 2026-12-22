@@ -31,7 +31,7 @@ fn delete_embeddings<W: KvMut>(txn: &mut W, dbs: &SystemDbs, prefix: &[u8]) -> R
         }
     }
     for key in &stored {
-        txn.del(dbs.embeddings, key)?;
+        txn.remove(dbs.embeddings, key)?;
     }
     Ok(stored.len() as u64)
 }

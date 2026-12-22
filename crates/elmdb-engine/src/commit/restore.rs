@@ -662,7 +662,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
             }
             for old_fid in prev_blobs {
                 if !new_blob_set.contains(&old_fid) {
-                    txn.del(self.dbs.blobs, &blob_key(key, old_fid))?;
+                    txn.remove(self.dbs.blobs, &blob_key(key, old_fid))?;
                 }
             }
             txn.put(self.dbs.entities, &key.to_ne_bytes(), &enc.row_bytes)?;

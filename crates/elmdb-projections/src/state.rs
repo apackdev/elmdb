@@ -125,7 +125,7 @@ pub fn write_build_state<W: KvMut>(txn: &mut W, dbs: &SystemDbs, id: IndexId, st
 }
 
 pub fn delete_build_state<W: KvMut>(txn: &mut W, dbs: &SystemDbs, id: IndexId) -> Result<()> {
-    let _ = txn.del(dbs.meta, &idx_state_key(id))?;
+    txn.remove(dbs.meta, &idx_state_key(id))?;
     Ok(())
 }
 

@@ -41,7 +41,7 @@ pub(super) fn insert_posting<W: KvMut>(
 }
 
 pub(super) fn remove_posting<W: KvMut>(txn: &mut W, db: SubDbHandle, payload: &[u8], key: EntityKey) -> Result<()> {
-    txn.del(db, &main_entity_key(payload, key))?;
+    txn.remove(db, &main_entity_key(payload, key))?;
     Ok(())
 }
 
@@ -227,7 +227,7 @@ pub(super) fn remove_unique_hash<W: KvMut>(
     row: &PackedRow,
 ) -> Result<()> {
     let h = hash_row_unique_tuple(row, fields);
-    txn.del(db, &unique_hash_key(&h, key))?;
+    txn.remove(db, &unique_hash_key(&h, key))?;
     Ok(())
 }
 

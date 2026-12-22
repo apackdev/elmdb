@@ -223,10 +223,10 @@ pub fn apply_delta<W: KvMut>(
     if before.is_some() {
         match old_s {
             Some(s) => {
-                txn.del(db, &order_key(&cached.collator, s, key))?;
+                txn.remove(db, &order_key(&cached.collator, s, key))?;
             }
             None => {
-                txn.del(db, &missing_key(key))?;
+                txn.remove(db, &missing_key(key))?;
             }
         }
     }

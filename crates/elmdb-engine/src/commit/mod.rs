@@ -76,9 +76,11 @@ pub const CROSS_PROC_ENTITY_CAP: usize = 64;
 /// Magic bytes stored in `meta["format_magic"]` identifying a native elmdb v2 database.
 pub const DB_FORMAT_MAGIC: &[u8; 8] = b"ELMDBV2\0";
 /// On-disk database format version stored in `meta["format_version"]`.
-/// Current on-disk database format version (format 9: single-partition total-ordered `TAG_MAIN`
-/// `Value` index with `240 B` zero-escaped `cut`-sentinel framing).
-pub const DB_FORMAT_VERSION: u32 = 9;
+///
+/// Format 10: the catalog names the vector indexes whose embeddings are retained, equal embeddings share an HNSW node,
+/// text postings no longer carry document lengths, camelCase words are indexed whole as well, and a rank index
+/// records whether its scores have been computed. Format 9 brought the single, totally ordered `TAG_MAIN` partition.
+pub const DB_FORMAT_VERSION: u32 = 10;
 
 const META_FORMAT_MAGIC_KEY: &[u8] = b"format_magic";
 const META_FORMAT_VERSION_KEY: &[u8] = b"format_version";

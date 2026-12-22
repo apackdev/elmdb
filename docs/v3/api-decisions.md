@@ -299,16 +299,16 @@ V3 has no in-place upgrade from LMDB. Keep the original directory, a backup and 
 3. **Verify before switching.** Run `elmdb inspect NEW_DIR` and `elmdb check NEW_DIR`. The latter compares derived indexes with primary state. Compare the schema, per-type counts and application queries against the source as well. A consistent index cannot tell you that an export omitted rows.
 4. **Switch writers together.** Point all readers and writers at the new directory. Keep the old copy for rollback. Once writes resume, account for any new changes before going back. For existing Hardwood databases, also review [rank index compatibility](seam.md#51-pagerank-convergence-and-compatibility) before rebuilding.
 
-For a **v3-to-v3** transfer, `elmdb dump SOURCE_DIR DUMP_FILE` creates a new JSON file outside the database. `elmdb load DUMP_FILE NEW_DIR` accepts only dump version 3. The loader uses temporary space for multi-pass restore of entities, relations and vectors. Use a new or empty directory separate from the source and dump file. The destination cannot be a symlink.
+For a **v3-to-v3** transfer, `elmdb dump SOURCE_DIR DUMP_FILE` creates a new JSON file outside the database. `elmdb load DUMP_FILE NEW_DIR` accepts only dump version 4. The loader uses temporary space for multi-pass restore of entities, relations and vectors. Use a new or empty directory separate from the source and dump file. The destination cannot be a symlink.
 
 The loader rebuilds derived indexes, flushes the staged database and publishes it atomically. It restores only projection cursors that had caught up at export. Consumers with a lagging cursor or an unfinished pass must start a fresh pass. Run the same verification steps after loading.
 
 | Identifier | V3 value | What it identifies |
 | --- | --- | --- |
 | Hardwood file format | `8` | Storage pages and journal |
-| `DB_FORMAT_VERSION` | `9` | elmdb's internal database layout |
+| `DB_FORMAT_VERSION` | `10` | elmdb's internal database layout |
 | `DATABASE_FORMAT` | `elmdb/3` | Database identifier exposed by `@elmdb/ears` |
-| `DUMP_FORMAT_VERSION` | `3` | Logical JSON export accepted by `load` |
+| `DUMP_FORMAT_VERSION` | `4` | Logical JSON export accepted by `load` |
 
 The [accepted Hardwood contract](seam.md#42-accepted-contract-for-v3) covers new and existing databases, page size, read-only opens and backup behavior.
 

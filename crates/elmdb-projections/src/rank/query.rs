@@ -120,24 +120,17 @@ pub fn scan_ranked_budgeted<R: KvRead>(
     Ok(out)
 }
 
-/// Fails with `IndexNotReady` until the scores have been computed once. A query that scores many keys with
-/// [`rank_of`] calls this first.
+/// Fails with `IndexNotReady` until the scores have been computed once. Call this once before a series of [`rank_of`].
 pub fn require_scores<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<()> {
     readable_layout(txn, db).map(drop)
 }
 
 /// Returns a single entity's current PageRank score `x` (or `None` if not in the rank index).
 ///
-/// A computed score is always above zero, so only a zero costs a second read to tell a new node from an index
-/// without scores. This does not notice an index whose first drain is still under way.
+/// The score is zero for a node that is waiting for its first one, and for every node of an index without scores, which
+/// [`require_scores`] tells apart.
 pub fn rank_of<R: KvRead>(txn: &R, db: SubDbHandle, key: EntityKey) -> Result<Option<f64>> {
-    let Some(node) = load_node(txn, db, key)? else {
-        return Ok(None);
-    };
-    if node.x == 0.0 {
-        require_scores(txn, db)?;
-    }
-    Ok(Some(node.x))
+    Ok(load_node(txn, db, key)?.map(|n| n.x))
 }
 
 /// Returns a single entity's exact 0-based ordinal position in `TAG_ORDER` (`(PageRank DESC, EntityKey ASC)`)

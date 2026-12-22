@@ -548,6 +548,7 @@ pub(super) fn eval_score_signal<R: KvRead>(
                     Ok(out)
                 }
                 Some(_) => {
+                    rank::require_scores(ctx.txn, db)?;
                     score_candidates(ctx, input, candidates, limit_hint, |ctx, key| rank::rank_of(ctx.txn, db, key))
                 }
             }

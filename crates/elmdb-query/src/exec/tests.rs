@@ -847,8 +847,7 @@ fn stack3_cached_strategy_cursor_prefix_hits_and_bounds() {
     assert_eq!(ctx.explain.order_pushdown.as_deref(), Some("val_b"));
     drop(ro);
 
-    // 2. `materialize_hits` prefix highlights: ready index caps highlights to top-64 expanded terms,
-    //    while `ExecMode::ForceUnoptimizedScan` does NOT restrict highlights to the index!
+    // 2. A prefix finds and highlights every word that starts with it, however many there are.
     let qe = QueryEngine::default();
     let fts_id = id_of("fts");
     let hits_plan = LogicalPlan::new(LogicalNode::Terminal {
@@ -872,7 +871,7 @@ fn stack3_cached_strategy_cursor_prefix_hits_and_bounds() {
     });
     let opt_hits = qe.execute(&eng, &hits_plan, ExecBudgets::default()).unwrap();
     let QueryResult::Hits(ref opt_list) = opt_hits.result else { panic!("expected Hits") };
-    assert_eq!(opt_list.len(), 64, "indexed prefix BM25F expands top-64 terms");
+    assert_eq!(opt_list.len(), 70);
     assert!(opt_list.iter().all(|h| h.highlights.as_ref().is_some_and(|m| !m.is_empty())));
     assert!(opt_hits.next_cursor.is_some());
 
@@ -5142,6 +5141,7 @@ fn stage_d2_scan_budgets_count_pushdown_and_rrf_ta_exactness() {
         input: Box::new(LogicalNode::Score { input: Box::new(src()), spec: ScoreSpec::RankIndex { index_id: idx_rk } }),
         terminal: TerminalSpec::Ids,
     });
+    reg.rebuild(&eng, Some(idx_rk)).unwrap();
     assert_eq!(qe.execute(&eng, &rank_plan, tiny).unwrap_err().code, ErrorCode::ResourceLimit);
 
     let sp_plan = LogicalPlan::new(LogicalNode::Terminal {

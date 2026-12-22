@@ -341,7 +341,7 @@ fn rebuild_in_txn_converges_weighted_graph_and_supports_deferred_mode() {
             assert_eq!(live.len(), 3);
             assert_eq!(load_node(txn, db, live[0])?.unwrap().x, 0.0);
             assert_eq!(scan_ranked(txn, db, false, None).unwrap_err().code, ErrorCode::IndexNotReady);
-            assert_eq!(rank_of(txn, db, live[0]).unwrap_err().code, ErrorCode::IndexNotReady);
+            assert_eq!(require_scores(txn, db).unwrap_err().code, ErrorCode::IndexNotReady);
             assert_eq!(ordinal_rank_of(txn, db, live[0]).unwrap_err().code, ErrorCode::IndexNotReady);
 
             // Every live node must be dirty so background drain converges them.

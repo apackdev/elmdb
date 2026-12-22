@@ -1,5 +1,10 @@
 use super::*;
 
+mod strict;
+
+pub(super) use self::strict::no_other_keys;
+pub use self::strict::{parse_query_spec, parse_schema, unknown_key};
+
 // ---------------------------------------------------------------------------
 // Schema Protocol Types (TS + JSON Schema)
 // ---------------------------------------------------------------------------
@@ -36,14 +41,21 @@ impl From<OnDeletePolicy> for ProtocolOnDelete {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(TS, JsonSchema))]
-#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum FieldSpec {
+    #[serde(deserialize_with = "no_other_keys")]
     String,
+    #[serde(deserialize_with = "no_other_keys")]
     Number,
+    #[serde(deserialize_with = "no_other_keys")]
     Integer,
+    #[serde(deserialize_with = "no_other_keys")]
     Int64,
+    #[serde(deserialize_with = "no_other_keys")]
     Boolean,
+    #[serde(deserialize_with = "no_other_keys")]
     Bytes,
+    #[serde(deserialize_with = "no_other_keys")]
     Timestamp,
     Enum {
         values: Vec<String>,
@@ -57,12 +69,15 @@ pub enum FieldSpec {
     List {
         of: Box<FieldSpec>,
     },
+    #[serde(deserialize_with = "no_other_keys")]
     Object,
+    #[serde(deserialize_with = "no_other_keys")]
     Any,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "codegen", derive(TS, JsonSchema))]
+// Read by hand (`strict.rs`): serde cannot refuse unknown keys next to `flatten`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "codegen", derive(TS, JsonSchema), schemars(deny_unknown_fields))]
 #[serde(rename_all = "camelCase")]
 pub struct FieldDefinition {
     #[serde(flatten)]
@@ -77,7 +92,7 @@ pub struct FieldDefinition {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(TS, JsonSchema))]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum IndexDefinition {
     Value {
         fields: Vec<String>,
@@ -132,7 +147,7 @@ pub(super) fn default_vec_quant() -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(TS, JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TypeDefinition {
     #[serde(default)]
     #[cfg_attr(feature = "codegen", ts(as = "Option<BTreeMap<String, FieldDefinition>>", optional))]
@@ -167,7 +182,7 @@ pub enum ProtocolCardinality {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(TS, JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RelationEndpoint {
     pub source: String,
     pub target: String,
@@ -175,7 +190,7 @@ pub struct RelationEndpoint {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(TS, JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RelationDefinition {
     #[serde(default)]
     #[cfg_attr(feature = "codegen", ts(as = "Option<ProtocolCardinality>", optional))]
@@ -198,7 +213,7 @@ pub struct RelationDefinition {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(TS, JsonSchema))]
 #[cfg_attr(feature = "codegen", ts(export))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Schema {
     #[serde(rename = "$schema", default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(optional))]

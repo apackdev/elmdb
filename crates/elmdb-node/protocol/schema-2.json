@@ -26,6 +26,7 @@
       "default": {}
     }
   },
+  "additionalProperties": false,
   "$defs": {
     "TypeDefinition": {
       "type": "object",
@@ -66,7 +67,8 @@
           ],
           "default": null
         }
-      }
+      },
+      "additionalProperties": false
     },
     "FieldDefinition": {
       "type": "object",
@@ -80,6 +82,7 @@
           "default": false
         }
       },
+      "unevaluatedProperties": false,
       "oneOf": [
         {
           "type": "object",
@@ -269,7 +272,8 @@
           },
           "required": [
             "type"
-          ]
+          ],
+          "additionalProperties": false
         },
         {
           "type": "object",
@@ -281,7 +285,8 @@
           },
           "required": [
             "type"
-          ]
+          ],
+          "additionalProperties": false
         },
         {
           "type": "object",
@@ -293,7 +298,8 @@
           },
           "required": [
             "type"
-          ]
+          ],
+          "additionalProperties": false
         },
         {
           "type": "object",
@@ -305,7 +311,8 @@
           },
           "required": [
             "type"
-          ]
+          ],
+          "additionalProperties": false
         },
         {
           "type": "object",
@@ -317,7 +324,8 @@
           },
           "required": [
             "type"
-          ]
+          ],
+          "additionalProperties": false
         },
         {
           "type": "object",
@@ -329,7 +337,8 @@
           },
           "required": [
             "type"
-          ]
+          ],
+          "additionalProperties": false
         },
         {
           "type": "object",
@@ -341,7 +350,8 @@
           },
           "required": [
             "type"
-          ]
+          ],
+          "additionalProperties": false
         },
         {
           "type": "object",
@@ -357,6 +367,7 @@
               }
             }
           },
+          "additionalProperties": false,
           "required": [
             "type",
             "values"
@@ -380,6 +391,7 @@
               "default": "restrict"
             }
           },
+          "additionalProperties": false,
           "required": [
             "type",
             "to"
@@ -396,6 +408,7 @@
               "$ref": "#/$defs/FieldSpec"
             }
           },
+          "additionalProperties": false,
           "required": [
             "type",
             "of"
@@ -411,7 +424,8 @@
           },
           "required": [
             "type"
-          ]
+          ],
+          "additionalProperties": false
         },
         {
           "type": "object",
@@ -423,7 +437,8 @@
           },
           "required": [
             "type"
-          ]
+          ],
+          "additionalProperties": false
         }
       ]
     },
@@ -476,6 +491,7 @@
               "maxItems": 2
             }
           },
+          "additionalProperties": false,
           "required": [
             "kind",
             "fields"
@@ -499,6 +515,7 @@
               "default": true
             }
           },
+          "additionalProperties": false,
           "required": [
             "kind",
             "field",
@@ -532,6 +549,7 @@
               }
             }
           },
+          "additionalProperties": false,
           "required": [
             "kind",
             "fields"
@@ -551,6 +569,7 @@
               }
             }
           },
+          "additionalProperties": false,
           "required": [
             "kind",
             "fields"
@@ -579,6 +598,7 @@
               "default": "sq8"
             }
           },
+          "additionalProperties": false,
           "required": [
             "kind",
             "fields",
@@ -603,6 +623,7 @@
               "default": false
             }
           },
+          "additionalProperties": false,
           "required": [
             "kind",
             "relations"
@@ -639,7 +660,8 @@
           ],
           "default": null
         }
-      }
+      },
+      "additionalProperties": false
     },
     "ProtocolCardinality": {
       "type": "string",
@@ -660,6 +682,7 @@
           "type": "string"
         }
       },
+      "additionalProperties": false,
       "required": [
         "source",
         "target"

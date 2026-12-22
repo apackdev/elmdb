@@ -377,7 +377,7 @@ pub fn fuzz_representative_schema() -> CompiledSchema {
                     "en": { "type": "enum", "values": ["a", "b", "c"] },
                     "rf": { "type": "ref", "to": ["Target"] },
                     "lst": { "type": "list", "of": { "type": "integer" } },
-                    "obj": { "type": "object", "fields": { "k": { "type": "string" } } },
+                    "obj": { "type": "object" },
                     "any": { "type": "any" }
                 },
                 "indexes": {

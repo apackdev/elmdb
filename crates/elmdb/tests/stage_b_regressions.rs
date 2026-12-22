@@ -23,7 +23,6 @@ fn item_schema() -> Schema {
 fn item_count_query() -> QuerySpec {
     serde_json::from_value(serde_json::json!({
         "source": { "kind": "type", "typeName": "Item" },
-        "stages": [],
         "terminal": { "kind": "count" }
     }))
     .unwrap()

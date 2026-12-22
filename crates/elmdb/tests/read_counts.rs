@@ -64,7 +64,7 @@ fn seed_fixture() -> (tempfile::TempDir, Database) {
             }
         },
         "relations": {
-            "CONTAINS": { "from": "Thread", "to": "Message" }
+            "CONTAINS": {}
         }
     }))
     .expect("schema");
@@ -903,9 +903,9 @@ fn whole_thread_open_three_queries_single_snapshot_zero_hops_baseline() {
             }
         },
         "relations": {
-            "CONTAINS": { "from": "Thread", "to": "Message" },
-            "has_block": { "from": "Message", "to": "Block" },
-            "has_message_text": { "from": "Message", "to": "MessageText" }
+            "CONTAINS": {},
+            "has_block": {},
+            "has_message_text": {}
         }
     }))
     .expect("schema");
@@ -1851,7 +1851,7 @@ fn stage3a_read_write_floor_count_assertions() {
             }
         },
         "relations": {
-            "CITES": { "from": "Node", "to": "Node" }
+            "CITES": {}
         }
     }))
     .expect("schema");
@@ -2020,7 +2020,7 @@ fn stage3a_read_write_floor_count_assertions() {
         let q_rank = spec(json!({
             "source": { "kind": "type", "typeName": "Node" },
             "steps": [
-                { "kind": "score", "spec": { "kind": "rankIndex", "index": "pr", "topK": 25 } },
+                { "kind": "score", "spec": { "kind": "rankIndex", "index": "pr" } },
                 { "kind": "orderSlice", "by": "score", "dir": "desc", "limit": 25 }
             ],
             "terminal": { "kind": "ids" }
@@ -2367,9 +2367,7 @@ fn stage3c_graph_pagination_writes_and_closure_watch_counts() {
         },
         "relations": {
             "LINKS": {
-                "cardinality": "manyToMany",
-                "from": ["Node"],
-                "to": ["Node"]
+                "cardinality": "manyToMany"
             }
         }
     }))
@@ -3230,8 +3228,8 @@ fn stage_d2_zerocopy_counts_bmw_and_budgets() {
             }
         },
         "relations": {
-            "LINKS": { "from": "Doc", "to": "Doc" },
-            "EDGES": { "from": "RankNode", "to": "RankNode" }
+            "LINKS": {},
+            "EDGES": {}
         }
     }))
     .expect("schema_v1");

@@ -236,7 +236,7 @@ fn bootstrap_and_decoupled_sync() {
                     "fields": { "body": { "type": "string" } },
                     "indexes": {
                         "txt": { "kind": "text", "fields": [["body", 1]] },
-                        "emb": { "kind": "vector", "fields": ["body"], "dims": 4, "metric": "cosine" }
+                        "emb": { "kind": "vector", "fields": ["body"], "dims": 4 }
                     }
                 }
             }

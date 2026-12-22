@@ -859,7 +859,7 @@ fn hardwood_feed_cursors_elsewhere_replace_and_close_at_exit_contract() {
             }
         },
         "relations": {
-            "refs": { "from": "Doc", "to": "Doc" }
+            "refs": {}
         }
     });
     let schema: Schema = serde_json::from_value(schema_json).unwrap();

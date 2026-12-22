@@ -193,10 +193,7 @@ fn oracle_schema(extra_field: Option<&str>, include_scratch: bool) -> Schema {
     serde_json::from_value(serde_json::json!({
         "types": types,
         "relations": {
-            "refs": {
-                "from": ["Note"],
-                "to": ["Note"]
-            }
+            "refs": {}
         }
     }))
     .unwrap()
@@ -1383,8 +1380,6 @@ fn approx_schema() -> Schema {
         },
         "relations": {
             "cites": {
-                "from": ["Doc"],
-                "to": ["Doc"],
                 "weighted": true
             }
         }

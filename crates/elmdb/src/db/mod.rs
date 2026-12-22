@@ -79,7 +79,8 @@ pub struct TransactOptions {
     /// Whether `beforeCommit` hooks fire on the outermost commit (default `true`).
     /// Pass `false` for projection catch-up chunks that must bypass hooks.
     pub run_before_commit: bool,
-    /// When `true`, ensures the committed transaction is synced durably before returning (default `false`).
+    /// When `true`, syncs the commit to disk before returning (default `false`). If that sync fails, the commit still
+    /// stands and is reported with `durable: false`, not as an error.
     pub wait_durable: bool,
     /// Optional commit sequence that must still be held in database history under the writer lock
     /// before the callback executes (default `None`). If recovery lost the commit, the transaction

@@ -52,7 +52,7 @@ elmdb_storage::locks::sync::thread_local! {
     /// While an entry is present, the DB's actor thread is blocked inside `run_write_loop` or
     /// `run_lazy_unit_loop` serving `unit_queue`, so any synchronous `ActorCmd` or owner-thread
     /// `with_read()` fails fast with `InvalidArgument` instead of deadlocking or reading stale state.
-    static ACTIVE_ACTOR_WRITES: std::cell::RefCell<HashMap<LockScopeId, Vec<Arc<Queue<WriteCmd>>>>> =
+    static ACTIVE_ACTOR_WRITES: std::cell::RefCell<HashMap<LockScopeId, Vec<ActiveActorWrite>>> =
         std::cell::RefCell::new(HashMap::new());
     #[allow(clippy::missing_const_for_thread_local)]
     static CACHED_THREAD_ID: std::cell::Cell<Option<std::thread::ThreadId>> = std::cell::Cell::new(None);
@@ -90,35 +90,90 @@ pub(super) fn try_current_thread_id() -> Option<std::thread::ThreadId> {
 
 #[cfg(not(any(loom, shuttle)))]
 pub(super) fn try_with_actor_writes<R>(
-    f: impl FnOnce(&std::cell::RefCell<HashMap<LockScopeId, Vec<Arc<Queue<WriteCmd>>>>>) -> R,
+    f: impl FnOnce(&std::cell::RefCell<HashMap<LockScopeId, Vec<ActiveActorWrite>>>) -> R,
 ) -> Option<R> {
     ACTIVE_ACTOR_WRITES.try_with(f).ok()
 }
 
 #[cfg(any(loom, shuttle))]
 pub(super) fn try_with_actor_writes<R>(
-    f: impl FnOnce(&std::cell::RefCell<HashMap<LockScopeId, Vec<Arc<Queue<WriteCmd>>>>>) -> R,
+    f: impl FnOnce(&std::cell::RefCell<HashMap<LockScopeId, Vec<ActiveActorWrite>>>) -> R,
 ) -> Option<R> {
     Some(ACTIVE_ACTOR_WRITES.with(f))
 }
 
-pub(super) fn register_active_actor_write(scope: LockScopeId, unit_queue: &Arc<Queue<WriteCmd>>) {
+/// A write transaction open on this thread.
+pub(super) struct ActiveActorWrite {
+    unit_queue: Arc<Queue<WriteCmd>>,
+    dir: PathBuf,
+    /// It holds the writer lock, as a lazy one does only from its first write.
+    has_writer: bool,
+}
+
+pub(super) fn register_active_actor_write(
+    scope: LockScopeId,
+    unit_queue: &Arc<Queue<WriteCmd>>,
+    dir: &Path,
+    has_writer: bool,
+) {
     let _ = try_with_actor_writes(|map| {
         if let Ok(mut map) = map.try_borrow_mut() {
-            map.entry(scope).or_default().push(Arc::clone(unit_queue));
+            let write = ActiveActorWrite { unit_queue: Arc::clone(unit_queue), dir: dir.to_path_buf(), has_writer };
+            map.entry(scope).or_default().push(write);
         }
     });
+}
+
+/// Refuses to wait for the writer lock of the database in `dir` while another transaction of this thread holds it.
+/// The thread could not end that transaction while it waited.
+pub(super) fn check_writer_not_held_here(dir: &Path) -> Result<(), HardwoodError> {
+    let held = try_with_actor_writes(|map| {
+        map.try_borrow().map_or(true, |map| map.values().flatten().any(|write| write.has_writer && write.dir == dir))
+    });
+    if held.unwrap_or(false) {
+        return Err(HardwoodError::InvalidArgument(format!(
+            "another write transaction on '{}' is open on this thread",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Runs `upgrade`, by which the lazy transaction of `unit_queue` takes the writer lock.
+pub(super) fn upgrade_active_actor_write<T>(
+    scope: LockScopeId,
+    unit_queue: &Arc<Queue<WriteCmd>>,
+    upgrade: impl FnOnce() -> Result<T, HardwoodError>,
+) -> Result<T, HardwoodError> {
+    let with_own = |f: &mut dyn FnMut(&mut ActiveActorWrite)| {
+        let _ = try_with_actor_writes(|map| {
+            if let Ok(mut map) = map.try_borrow_mut()
+                && let Some(writes) = map.get_mut(&scope)
+                && let Some(own) = writes.iter_mut().find(|write| Arc::ptr_eq(&write.unit_queue, unit_queue))
+            {
+                f(own);
+            }
+        });
+    };
+    let mut dir = None;
+    with_own(&mut |own| dir = (!own.has_writer).then(|| own.dir.clone()));
+    if let Some(dir) = dir {
+        check_writer_not_held_here(&dir)?;
+    }
+    let upgraded = upgrade()?;
+    with_own(&mut |own| own.has_writer = true);
+    Ok(upgraded)
 }
 
 pub(super) fn release_active_actor_write(scope: LockScopeId, unit_queue: &Arc<Queue<WriteCmd>>) {
     let _ = try_with_actor_writes(|map| {
         if let Ok(mut map) = map.try_borrow_mut()
-            && let Some(queues) = map.get_mut(&scope)
+            && let Some(writes) = map.get_mut(&scope)
         {
-            if let Some(pos) = queues.iter().rposition(|q| Arc::ptr_eq(q, unit_queue)) {
-                queues.remove(pos);
+            if let Some(pos) = writes.iter().rposition(|write| Arc::ptr_eq(&write.unit_queue, unit_queue)) {
+                writes.remove(pos);
             }
-            if queues.is_empty() {
+            if writes.is_empty() {
                 map.remove(&scope);
             }
         }
@@ -128,11 +183,11 @@ pub(super) fn release_active_actor_write(scope: LockScopeId, unit_queue: &Arc<Qu
 pub(super) fn end_active_actor_write_for_shutdown(scope: LockScopeId) {
     let _ = try_with_actor_writes(|map| {
         if let Ok(mut map) = map.try_borrow_mut()
-            && let Some(queues) = map.remove(&scope)
+            && let Some(writes) = map.remove(&scope)
         {
-            for q in queues {
-                let _ = q.send(WriteCmd::AbortRoot);
-                q.close();
+            for ActiveActorWrite { unit_queue, .. } in writes {
+                let _ = unit_queue.send(WriteCmd::AbortRoot);
+                unit_queue.close();
             }
         }
     });

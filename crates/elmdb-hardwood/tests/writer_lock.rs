@@ -1,5 +1,6 @@
 //! Hardwood takes the writer lock to say how many pages are free and whether a commit of an earlier epoch is durable.
 //! Another process may keep that lock for as long as its write runs, and the thread that asks does not wait for it.
+//! Nor does a thread ask for the lock while a write of its own holds it.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -7,7 +8,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use elmdb_hardwood::{HardwoodError, HardwoodKvStore, HardwoodStore, WaitDurableOutcome};
-use elmdb_storage::{DbFlags, KvMut, KvStore, KvWrite};
+use elmdb_storage::{DbFlags, KvMut, KvStore, KvWrite, StorageError};
 use hardwood::{Durability, Seq};
 
 /// How long the other write runs if nobody ends it, so a caller who waits for it fails and does not hang.
@@ -139,4 +140,46 @@ fn closing_does_not_wait_for_a_question_that_a_write_elsewhere_holds_up() {
     let again = HardwoodKvStore::open(dir.path(), false).expect("open again");
     assert!(again.free_pages().expect("free pages").is_some());
     again.close();
+}
+
+#[test]
+fn a_thread_never_waits_for_a_write_of_its_own_on_another_store() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (first, old) = reopened(dir.path());
+    let second = HardwoodKvStore::open(dir.path(), false).expect("open a second store");
+    let other_dir = tempfile::tempdir().expect("tempdir");
+    let (other, _) = reopened(other_dir.path());
+    let refused = |answer: Result<(), StorageError>| {
+        let err = answer.expect_err("it would wait for this very thread");
+        assert!(err.to_string().contains("open on this thread"), "{err}");
+    };
+
+    // A lazy transaction that only read so far is in nobody's way.
+    let mut reading = second.begin_lazy_write().expect("begin lazy");
+    let write = first.begin_write().expect("begin write");
+    refused(reading.ensure_write_upgraded());
+    drop(reading);
+    refused(second.begin_write().map(drop));
+    refused(second.reset().map(drop).map_err(StorageError::from));
+    refused(second.reset_cursor_standalone("feed").map(drop).map_err(StorageError::from));
+    refused(second.prune_unretained_feed_maint(Some(0)).map(drop).map_err(StorageError::from));
+    other.begin_write().expect("another database has its own writer").abort();
+
+    let settled = asked(|| wait_durable(&second, old));
+    write.abort();
+    let outcome = settled.recv_timeout(Duration::from_secs(20)).expect("settled").expect("outcome");
+    assert_eq!(outcome, WaitDurableOutcome::Durable { durable_seq: old });
+
+    // Once a lazy transaction writes it holds the writer like any other.
+    let mut write = first.begin_lazy_write().expect("begin lazy");
+    let begun = second.begin_write().expect("nothing holds the writer");
+    refused(write.ensure_write_upgraded());
+    begun.abort();
+    write.ensure_write_upgraded().expect("upgrade");
+    refused(second.begin_write().map(drop));
+    drop(write);
+    second.begin_write().expect("the writer was let go").abort();
+    for store in [first, second, other] {
+        store.close();
+    }
 }

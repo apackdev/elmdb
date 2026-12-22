@@ -604,8 +604,9 @@ impl HardwoodActorWriteTxn {
         if matches!(self.phase, elmdb_storage::UnitPhase::Writing { .. }) {
             return Ok(());
         }
-        let (reads_from, commit_seq) =
-            self.call(|reply| WriteCmd::EnsureWriteUpgraded { reply }).map_err(|_| HardwoodError::Closed)??;
+        let (reads_from, commit_seq) = upgrade_active_actor_write(self.lock_scope, &self.unit_queue, || {
+            self.call(|reply| WriteCmd::EnsureWriteUpgraded { reply }).map_err(|_| HardwoodError::Closed)?
+        })?;
         self.phase = elmdb_storage::UnitPhase::Writing { reads_from, commit_seq };
         Ok(())
     }
@@ -682,8 +683,9 @@ impl HardwoodActorWriteTxn {
         if seq == Seq::NONE {
             return Ok(true);
         }
-        let (held, reads_from, commit_seq) =
-            self.call(|reply| WriteCmd::Holds { seq, reply }).map_err(|_| HardwoodError::Closed)??;
+        let (held, reads_from, commit_seq) = upgrade_active_actor_write(self.lock_scope, &self.unit_queue, || {
+            self.call(|reply| WriteCmd::Holds { seq, reply }).map_err(|_| HardwoodError::Closed)?
+        })?;
         self.phase = elmdb_storage::UnitPhase::Writing { reads_from, commit_seq };
         Ok(held)
     }

@@ -457,9 +457,8 @@ impl Database {
         })
     }
 
-    /// Creates a consistent, durable Hardwood backup. Replacing an existing
-    /// backup uses directory exchange or a recoverable two-rename swap.
-    /// Copies one commit of this database into `target`.
+    /// Copies one commit of this database into `target` and makes the copy durable. An existing backup is replaced by
+    /// exchanging the two directories, or by two renames that a crash between them leaves recoverable.
     ///
     /// The copy carries a marker that lets a later [`BackupInto::Backups`] replace it. Opening the copy for writing
     /// takes the marker away for good, so a restored backup is never overwritten. Open it read-only to inspect it.

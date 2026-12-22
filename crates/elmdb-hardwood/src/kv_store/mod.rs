@@ -523,6 +523,7 @@ impl HardwoodKvStore {
 
     pub fn replace_with_dir(&self, source_dir: impl AsRef<Path>) -> Result<ReplaceReceipt, HardwoodError> {
         self.ensure_not_in_actor_read()?;
+        check_writer_not_held_here(&self.actor.canonical_dir)?;
         self.invalidate_thread_readers();
         let (tx, rx) = oneshot();
         self.actor
@@ -543,6 +544,7 @@ impl HardwoodKvStore {
         F: FnOnce(&mut hardwood::Snap<'_>) -> Result<(), HardwoodError> + Send + 'static,
     {
         self.ensure_not_in_actor_read()?;
+        check_writer_not_held_here(&self.actor.canonical_dir)?;
         self.invalidate_thread_readers();
         let (tx, rx) = oneshot();
         self.actor
@@ -564,6 +566,7 @@ impl HardwoodKvStore {
         preserve_meta_keys: &[&[u8]],
     ) -> Result<ReplaceReceipt, HardwoodError> {
         self.ensure_not_in_actor_read()?;
+        check_writer_not_held_here(&self.actor.canonical_dir)?;
         self.invalidate_thread_readers();
         let (tx, rx) = oneshot();
         self.actor
@@ -581,6 +584,7 @@ impl HardwoodKvStore {
 
     pub fn reset(&self) -> Result<ReplaceReceipt, HardwoodError> {
         self.ensure_not_in_actor_read()?;
+        check_writer_not_held_here(&self.actor.canonical_dir)?;
         self.invalidate_thread_readers();
         let (tx, rx) = oneshot();
         self.actor.cmd_queue.send(ActorCmd::ResetAll { reply: tx }).map_err(|_| HardwoodError::Closed)?;
@@ -671,6 +675,7 @@ impl HardwoodKvStore {
 
     pub fn reset_cursor_standalone(&self, name: &str) -> Result<bool, HardwoodError> {
         self.ensure_not_in_actor_read()?;
+        check_writer_not_held_here(&self.actor.canonical_dir)?;
         let (tx, rx) = oneshot();
         self.actor
             .cmd_queue
@@ -684,11 +689,15 @@ impl HardwoodKvStore {
     #[doc(hidden)]
     pub fn start_feed_maintenance(&self, defer: bool) -> Result<(), StorageError> {
         self.ensure_not_in_actor_read().map_err(StorageError::from)?;
+        if !defer {
+            check_writer_not_held_here(&self.actor.canonical_dir).map_err(StorageError::from)?;
+        }
         self.actor.cmd_queue.call(|reply| ActorCmd::StartFeedMaintenance { defer, reply })?
     }
 
     pub fn prune_unretained_feed_maint(&self, unpinned_max_rows: Option<u64>) -> Result<Option<Seq>, HardwoodError> {
         self.ensure_not_in_actor_read()?;
+        check_writer_not_held_here(&self.actor.canonical_dir)?;
         let (tx, rx) = oneshot();
         self.actor
             .cmd_queue
@@ -1113,11 +1122,12 @@ impl KvStore for HardwoodKvStore {
             return Err(StorageError::ReadOnly);
         }
         self.ensure_not_in_actor_read().map_err(StorageError::from)?;
+        check_writer_not_held_here(&self.actor.canonical_dir).map_err(StorageError::from)?;
         let unit_queue = Queue::new();
         let (tx, rx) = oneshot();
         self.actor.cmd_queue.send(ActorCmd::BeginWrite { unit_queue: Arc::clone(&unit_queue), reply: tx })?;
         let info = rx.recv()??;
-        register_active_actor_write(self.actor.lock_scope, &unit_queue);
+        register_active_actor_write(self.actor.lock_scope, &unit_queue, &self.actor.canonical_dir, true);
         Ok(HardwoodActorWriteTxn {
             unit_queue,
             lock_scope: self.actor.lock_scope,
@@ -1139,7 +1149,7 @@ impl KvStore for HardwoodKvStore {
         let (tx, rx) = oneshot();
         self.actor.cmd_queue.send(ActorCmd::BeginLazyUnit { unit_queue: Arc::clone(&unit_queue), reply: tx })?;
         let info = rx.recv()??;
-        register_active_actor_write(self.actor.lock_scope, &unit_queue);
+        register_active_actor_write(self.actor.lock_scope, &unit_queue, &self.actor.canonical_dir, false);
         Ok(HardwoodActorWriteTxn {
             unit_queue,
             lock_scope: self.actor.lock_scope,

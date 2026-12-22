@@ -1,7 +1,7 @@
 import { getEventListeners } from 'node:events';
 import * as vm from 'node:vm';
 import { afterEach, describe, expect, it } from 'vitest';
-import { EarsError, createEarsEngine, isEarsError, type AsyncQueryOptions, type Schema } from '../src/index.ts';
+import { EarsError, createEarsEngine, isEarsError, type AsyncQueryOptions, type EntityRow, type QueryAnswer, type Schema } from '../src/index.ts';
 import { createTemporaryDatabases } from '../src/database/index.ts';
 
 const querySchema: Schema = {
@@ -921,6 +921,49 @@ it('slices literal and traversal results in their original order across pages', 
     const first = q.limit(1).page();
     expect(first.rows.map(row => row.id)).toEqual(ids.slice(0, 1));
     expect(q.afterCursor(first.nextCursor!).ids()).toEqual(ids.slice(1));
+  }
+});
+
+it('first() after filterLocal() stops at the first match, and reads all rows only when it must', async () => {
+  const { database } = temps.open({ schema: querySchema });
+  const engine = createEarsEngine({ database });
+  engine.batch(b => {
+    for (let i = 0; i < 300; i++) b.create('Doc', { title: `t${i}`, body: '', category: 'x', score: i }, `d${999 - i}`);
+  });
+  let fetched: number[] = [];
+  const count = (answer: QueryAnswer): QueryAnswer => {
+    if (answer.kind === 'rows') fetched.push(answer.rows.length);
+    return answer;
+  };
+  const { query, queryAsync } = database;
+  database.query = spec => count(query.call(database, spec));
+  database.queryAsync = async (spec, options) => count(await queryAsync.call(database, spec, options));
+
+  let tested = 0;
+  const from = (score: number) => (row: EntityRow): boolean => {
+    tested += 1;
+    return Number(row.fields['score']) >= score;
+  };
+  const docs = engine.query.of('Doc');
+  const cases = [
+    { query: docs.orderBy('score'), score: 10, id: 'd989', fetched: [64], tested: 11 },
+    { query: docs.orderBy('score').where('category', 'x'), score: 63, id: 'd936', fetched: [64], tested: 64 },
+    { query: docs.orderBy('score'), score: 100, id: 'd899', fetched: [64, 300], tested: 64 + 101 },
+    { query: docs.orderBy('score'), score: 300, id: undefined, fetched: [64, 300], tested: 64 + 300 },
+    { query: docs.orderBy('score', 'desc').where('score', { gte: 290 }), score: 300, id: undefined, fetched: [10], tested: 10 },
+    // Without an order the first row is the first that all() returns, which a limit would change.
+    { query: docs, score: 10, id: 'd989', fetched: [300], tested: 11 },
+  ];
+  for (const expected of cases) {
+    const filtered = expected.query.filterLocal(from(expected.score));
+    for (const run of [() => filtered.first(['title']), () => filtered.firstAsync(['title'])]) {
+      fetched = [];
+      tested = 0;
+      const row = await run();
+      expect({ id: row?.id, fetched, tested }).toEqual({ id: expected.id, fetched: expected.fetched, tested: expected.tested });
+      if (row) expect(Object.keys(row.fields)).toEqual(['title']);
+      expect(filtered.all()[0]?.id).toBe(expected.id);
+    }
   }
 });
 

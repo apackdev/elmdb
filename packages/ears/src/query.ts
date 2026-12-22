@@ -402,6 +402,8 @@ const GRAPH_ANALYZE_STEP_KINDS: Readonly<Record<string, true>> = Object.freeze({
 });
 
 const MAX_INPUT_ARRAY_LEN = 1_000_000;
+/** How many rows `first()` reads for `filterLocal()` to find one in, before it reads them all */
+const FIRST_LOCAL_ROWS = 64;
 
 const arrayBufferByteLengthGetter = Object.getOwnPropertyDescriptor(
   ArrayBuffer.prototype,
@@ -793,6 +795,7 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
    * Explicit single-snapshot JavaScript post-filter applied to materialized rows (`all`/`first`/`watch`).
    * Must be placed at the end of the pipeline and cannot be combined with `limit()` or `offset()`
    * (chaining further Rust steps or calling non-row terminals throws `INVALID_ARGUMENT`).
+   * The predicate should depend on the row alone: how often it is called for one row is not defined.
    */
   filterLocal(predicate: (row: TResult) => boolean): QueryBuilder<TResult>;
 
@@ -1163,10 +1166,16 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     return { terminal: { ...terminal, kind: 'rowsForLocalFilter' }, project };
   }
 
-  #applyLocalFilters(rows: Row[], project?: LocalProjection, watch?: Pick<WatchHandle, 'active'>): Row[] {
+  #applyLocalFilters(
+    rows: Row[],
+    project?: LocalProjection,
+    watch?: Pick<WatchHandle, 'active'>,
+    most = Infinity,
+  ): Row[] {
     if (this.#localFilters.length === 0) return rows.slice();
     const result: Row[] = [];
     rows: for (const row of rows) {
+      if (result.length === most) break;
       for (const predicate of this.#localFilters) {
         const keep = predicate(row as TResult);
         if (watch && !watch.active) return [];
@@ -1175,6 +1184,36 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
       result.push(project ? project(row) : row);
     }
     return result;
+  }
+
+  /**
+   * The queries that `first()` makes after `filterLocal()`, until one has a row to return: for the first rows in the
+   * order that was asked for, then for all rows. Each finds its row in one snapshot. Without an order there is only the
+   * second, since a limit would bring an order of its own.
+   */
+  #firstLocalQueries(): ReadonlyArray<{ readonly query: QueryBuilderImpl<TResult>; readonly limit: number }> {
+    const everything = { query: this, limit: Infinity };
+    const unfiltered = new QueryBuilderImpl<TResult>(
+      this.#db,
+      this.#pump,
+      this.#source,
+      this.#steps,
+      [],
+      this.#implicitOrderSlice,
+      this.#observer,
+      this.#inUnit,
+      this.#previewFields,
+      this.#warnUnindexedWalk,
+    );
+    const few = unfiltered.#withUpdatedOrderSlice({ limit: FIRST_LOCAL_ROWS });
+    return few.#implicitOrderSlice ? [everything] : [{ query: few, limit: FIRST_LOCAL_ROWS }, everything];
+  }
+
+  /** What `first()` returns for the answer to one of those queries, or `undefined` when it has to ask the next */
+  #firstLocalRow(answer: QueryAnswer, limit: number, project?: LocalProjection): Row | null | undefined {
+    if (answer.kind !== 'rows') throw new EarsError('INTERNAL', `Expected 'rows' query answer, got '${answer.kind}'`);
+    const [row] = this.#applyLocalFilters(answer.rows, project, undefined, 1);
+    return row ?? (answer.rows.length < limit ? null : undefined);
   }
 
   #existingZeroLimit(): boolean {
@@ -1684,11 +1723,15 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   first(fields?: readonly EntityFieldKey<TResult>[]): PartialProjectedEntityRow<TResult> | null;
   first(fields?: readonly string[]): TResult | PartialProjectedEntityRow<TResult> | null {
     const typedFields = fields as readonly EntityFieldKey<TResult>[] | undefined;
-    const rows =
-      this.#localFilters.length === 0 && !this.#existingZeroLimit()
-        ? this.limit(1).all(typedFields)
-        : this.all(typedFields);
-    return rows[0] ?? null;
+    if (this.#localFilters.length === 0) {
+      return (this.#existingZeroLimit() ? this : this.limit(1)).all(typedFields)[0] ?? null;
+    }
+    const { terminal, project } = this.#prepareRows(this.#rowsTerminal(fields, 'first()'));
+    for (const { query, limit } of this.#firstLocalQueries()) {
+      const row = this.#firstLocalRow(query.#run(terminal), limit, project);
+      if (row !== undefined) return row as TResult | null;
+    }
+    return null;
   }
 
   firstAsync(fields?: undefined, opts?: AsyncQueryOptions): Promise<TResult | null>;
@@ -1699,11 +1742,15 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   firstAsync(fields?: readonly EntityFieldKey<TResult>[], opts?: AsyncQueryOptions): Promise<PartialProjectedEntityRow<TResult> | null>;
   async firstAsync(fields?: readonly string[], opts?: AsyncQueryOptions): Promise<TResult | PartialProjectedEntityRow<TResult> | null> {
     const typedFields = fields as readonly EntityFieldKey<TResult>[] | undefined;
-    const rows =
-      this.#localFilters.length === 0 && !this.#existingZeroLimit()
-        ? await this.limit(1).allAsync(typedFields, opts)
-        : await this.allAsync(typedFields, opts);
-    return rows[0] ?? null;
+    if (this.#localFilters.length === 0) {
+      return (await (this.#existingZeroLimit() ? this : this.limit(1)).allAsync(typedFields, opts))[0] ?? null;
+    }
+    const { terminal, project } = this.#prepareRows(this.#rowsTerminal(fields, 'firstAsync()'));
+    for (const { query, limit } of this.#firstLocalQueries()) {
+      const row = this.#firstLocalRow(await query.#runAsync(terminal, opts), limit, project);
+      if (row !== undefined) return row as TResult | null;
+    }
+    return null;
   }
 
   ids(): Array<TResult['id']> {

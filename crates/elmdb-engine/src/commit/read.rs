@@ -418,6 +418,8 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                 if disk_epoch < cached.epoch && !looked_back {
                     return Ok(Step::LookBack);
                 }
+                // mutant-skip: replace < with <= in Engine<S, C>::with_read_pinned_inner
+                // Equal epochs returned above, so here they differ.
                 if disk_epoch < cached.epoch {
                     let historical = load_schema(ro, &self.dbs)?;
                     let func = f.take().expect("with_read_pinned closure invoked once");
@@ -491,6 +493,8 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                 looked_back = true;
                 continue;
             }
+            // mutant-skip: replace < with <= in Engine<S, C>::begin_read_pinned
+            // Equal epochs returned above, so here they differ.
             if disk_epoch < cached.epoch {
                 let historical = load_schema(&ro, &self.dbs)?;
                 return Ok((ro, Arc::new(historical)));

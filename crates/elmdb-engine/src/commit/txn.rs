@@ -35,6 +35,9 @@ impl DeltaBatch {
                     // earlier changes forward instead of decoding the blob again.
                     // A later explicit unset always wins.
                     if let Some(next) = &mut after
+                        // mutant-skip: replace < with <= in DeltaBatch::record_entity
+                        // A row with all its fields gains nothing: a field that the earlier change left and this
+                        // row lacks was removed by this change, which then names it in `changed_fields`.
                         && next.fields.len() < usize::from(next.header.field_count)
                         && let Some(previous) = existing.after.take()
                     {

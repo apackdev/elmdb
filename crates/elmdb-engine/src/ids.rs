@@ -81,6 +81,8 @@ impl Default for TypeMask {
 
 impl TypeMask {
     pub fn empty() -> Self {
+        // mutant-skip: replace TypeMask::empty -> Self with Default::default\(\)
+        // `Self::default()` is the same call.
         Self::default()
     }
 
@@ -174,6 +176,8 @@ pub struct FieldMask {
 
 impl FieldMask {
     pub fn empty() -> Self {
+        // mutant-skip: replace FieldMask::empty -> Self with Default::default\(\)
+        // `Self::default()` is the same call.
         Self::default()
     }
 
@@ -293,5 +297,17 @@ mod stage1c2_ids_tests {
         assert_eq!(empty.specific_ids(), None);
         empty.union_with(&m_disjoint);
         assert!(empty.is_all());
+    }
+
+    #[test]
+    fn a_field_mask_holds_exactly_the_ids_put_in() {
+        // The mask changes its representation at 128.
+        let ids = [0, 1, 126, 127, 128, 129, 255, 256, u16::MAX].map(FieldId);
+        assert!(ids.iter().all(|&id| !FieldMask::empty().contains(id)));
+        for inserted in ids {
+            let mut mask = FieldMask::empty();
+            mask.insert(inserted);
+            assert_eq!(ids.map(|id| mask.contains(id)), ids.map(|id| id == inserted), "{inserted:?}");
+        }
     }
 }

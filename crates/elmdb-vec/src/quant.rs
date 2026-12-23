@@ -104,26 +104,15 @@ impl PreparedQuery {
 }
 
 /// Unit-normalizes a finite `f32` slice in `f64` (immune to `f32` norm overflow/underflow).
+/// Gives zeros for a vector without a direction: one of length zero, or with an element that is not finite.
 fn normalize_f64(vec: &[f32]) -> Vec<f64> {
-    let max_abs = vec.iter().map(|&x| (x as f64).abs()).fold(0.0f64, f64::max);
-    if max_abs <= 0.0 || !max_abs.is_finite() {
+    let norm = l2_norm(vec);
+    if norm <= 0.0 || !norm.is_finite() {
         return vec![0.0; vec.len()];
     }
-    let mut sum_sq = 0.0f64;
-    for &x in vec {
-        let s = (x as f64) / max_abs;
-        sum_sq += s * s;
-    }
-    let scaled_norm = sum_sq.sqrt();
-    if scaled_norm <= 0.0 || !scaled_norm.is_finite() {
-        return vec![0.0; vec.len()];
-    }
-    let inv = 1.0 / (scaled_norm * max_abs);
-    if inv.is_finite() {
-        vec.iter().map(|&x| (x as f64) * inv).collect()
-    } else {
-        vec.iter().map(|&x| ((x as f64) / max_abs) / scaled_norm).collect()
-    }
+    // The shortest vector has one element of about 1.4e-45, the least `f32`, so this is finite.
+    let inv = 1.0 / norm;
+    vec.iter().map(|&x| (x as f64) * inv).collect()
 }
 
 impl QuantVec {

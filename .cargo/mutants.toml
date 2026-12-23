@@ -25,8 +25,11 @@ exclude_globs = [
     "crates/elmdb-node/src/query_parse.rs",
     "crates/elmdb-node/src/read_view.rs",
     # The pool's jobs: each runs when a promise is made by JavaScript, which only the binding's suite calls
-    # (`test/offthread.test.mjs`)
+    # (`test/query.test.mjs`, `test/database.test.mjs`)
     "crates/elmdb-node/src/jobs.rs",
+    # A query's hold on its caller's `AbortSignal`: each of its functions takes the environment of a running Node
+    # (`test/cancel.test.mjs`)
+    "crates/elmdb-node/src/cancel.rs",
 ]
 # Each test in its own process under `.config/nextest.toml`'s deadlines, so a mutant that hangs one is caught at it
 test_tool = "nextest"

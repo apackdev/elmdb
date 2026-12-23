@@ -1019,9 +1019,7 @@ impl KvWrite for HardwoodActorWriteTxn {
         Ok(receipt)
     }
 
-    fn abort(mut self) {
-        let _ = self.unit_queue.send(WriteCmd::AbortRoot);
-        self.finished = true;
-        self.unit_queue.close();
+    fn abort(self) {
+        // Dropping it aborts.
     }
 }

@@ -3257,3 +3257,134 @@ fn a_full_heap_breaks_score_ties_by_entity_then_chunk() {
     assert_eq!(budget.used(), 2 * slot);
     assert_eq!(collector.into_vec(&mut budget).unwrap(), [hit(1, 1), hit(2, 6)]);
 }
+
+/// `count` documents with one vector each, all of them in the graph.
+fn indexed_docs(count: u32) -> (Engine<SimKvStore, elmdb_sim::SimClock>, IndexDef, Vec<EntityKey>) {
+    use elmdb_engine::{RawIndex, RawIndexKind, RawSchema, RawType};
+    use elmdb_wire::WireOp;
+
+    let engine = Engine::open(SimKvStore::new(SimKvConfig::default()), elmdb_sim::SimClock::new(1_000)).unwrap();
+    let title = elmdb_engine::RawField { kind: elmdb_engine::RawFieldKind::String, optional: true, nullable: false };
+    let kind = RawIndexKind::Vector { fields: vec!["title".into()], dims: 4, quantization: "sq8".into() };
+    let doc = RawType {
+        fields: BTreeMap::from([("title".into(), title)]),
+        indexes: BTreeMap::from([("emb".into(), RawIndex { kind })]),
+        ..Default::default()
+    };
+    let types = BTreeMap::from([("Doc".into(), doc)]);
+    engine.set_schema(&RawSchema { types, relations: BTreeMap::new() }).unwrap();
+    let def = engine.schema().indexes[0].clone();
+    let mut keys = Vec::new();
+    for i in 0..count {
+        let id = format!("d{i}");
+        let create = WireOp::Create { type_name: "Doc".into(), external_id: Some(id.clone()), fields: vec![] };
+        engine.execute_batch(&[create]).unwrap();
+        let key = engine.get_row(&id).unwrap().unwrap().key;
+        let angle = f64::from(i) / f64::from(count) * std::f64::consts::TAU;
+        let vector = vec![angle.cos() as f32, angle.sin() as f32, 0.0, 0.0];
+        set_entity_embeddings(&engine, def.id, key, &[vector]).unwrap();
+        keys.push(key);
+    }
+    while drain_pending_batch(&engine, def.id, 64).unwrap().processed > 0 {}
+    (engine, def, keys)
+}
+
+fn edit_index<T>(
+    engine: &Engine<SimKvStore, elmdb_sim::SimClock>,
+    def: &IndexDef,
+    edit: impl Fn(&mut <SimKvStore as KvStore>::RwTxn, SubDbHandle, &mut HnswMeta) -> Result<T>,
+) -> T {
+    let (edited, _) = engine
+        .run_maintenance_write(|txn, _, _| {
+            let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
+            let mut meta = load_meta_or_init(txn, db, def)?;
+            let edited = edit(txn, db, &mut meta)?;
+            txn.put(db, &[TAG_META], &meta.encode())?;
+            Ok(edited)
+        })
+        .unwrap();
+    edited
+}
+
+fn mismatches_in(engine: &Engine<SimKvStore, elmdb_sim::SimClock>, def: &IndexDef) -> Vec<String> {
+    let found = engine.with_read_pinned(|txn, schema| {
+        let db = txn.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT)?;
+        let vectors = VectorProjection;
+        <VectorProjection as ExternalProjection<SimKvStore>>::check_index(&vectors, txn, schema, &engine.dbs(), def, db)
+    });
+    found.unwrap().into_iter().map(|mismatch| mismatch.detail).collect()
+}
+
+#[test]
+fn an_index_is_clean_after_every_step_of_a_compaction() {
+    let (engine, def, keys) = indexed_docs(60);
+    let none: [String; 0] = [];
+    assert_eq!(mismatches_in(&engine, &def), none);
+    for round in 0..2 {
+        let end = (*keys.last().unwrap(), 0);
+        let before = edit_index(&engine, &def, |_, _, meta| {
+            let before = meta.graph;
+            meta.compaction = Compaction::Copying { graph: Graph::new(1 - before.half()), copied_to: None, end };
+            Ok(before)
+        });
+        assert!(before.max_level > 0, "some node must be on two levels");
+        let mut clearing = 0;
+        while compact_step(&engine, def.id, 1).unwrap().needs_compaction {
+            assert_eq!(mismatches_in(&engine, &def), none, "round {round}, clearing for {clearing} steps");
+            clearing += u32::from(edit_index(&engine, &def, |_, _, meta| Ok(meta.compaction == Compaction::Clearing)));
+        }
+        // 60 nodes and 60 vector keys, 16 at a time, so one check sees vector keys whose nodes are gone.
+        assert_eq!(clearing, 8);
+        assert_eq!(mismatches_in(&engine, &def), none);
+        let after = edit_index(&engine, &def, |_, _, meta| Ok(meta.graph));
+        assert_eq!((before.half(), after.half()), (round, 1 - round));
+        assert_eq!((after.live_nodes, after.live_vectors, after.dead_nodes), (60, 60, 0));
+    }
+}
+
+#[test]
+fn a_node_that_belongs_to_no_graph_is_a_mismatch() {
+    let (engine, def, _) = indexed_docs(3);
+    edit_index(&engine, &def, |txn, db, _| {
+        let node = txn.get(db, &node_key(0))?.unwrap().into_owned();
+        txn.put(db, &node_key(Graph::new(1).next_node_id), &node)?;
+        Ok(())
+    });
+    let found = mismatches_in(&engine, &def);
+    assert!(found.iter().any(|m| m == "HNSW node 2147483648 belongs to no graph"), "{found:?}");
+}
+
+#[test]
+fn a_node_above_the_top_level_is_a_mismatch() {
+    let (engine, def, _) = indexed_docs(60);
+    let top = edit_index(&engine, &def, |_, _, meta| {
+        meta.graph.max_level -= 1;
+        Ok(meta.graph.max_level)
+    });
+    let found = mismatches_in(&engine, &def);
+    let expected = format!("level {} > meta.max_level {top}", top + 1);
+    assert!(found.iter().any(|m| m.ends_with(&expected)), "{found:?}");
+}
+
+#[test]
+fn draining_a_vector_again_adds_no_second_node() {
+    let (engine, def, keys) = indexed_docs(3);
+    let before = edit_index(&engine, &def, |txn, db, meta| {
+        let stored = txn.get_with(db, &live_map_key(keys[1], 0), LiveMapping::decode)?.unwrap();
+        txn.put(db, &pending_key(keys[1], 0), &PendingUpsert(stored.vec_gen).encode())?;
+        meta.pending_count += 1;
+        Ok(meta.graph)
+    });
+    assert_eq!(drain_pending_batch(&engine, def.id, 16).unwrap().processed, 1);
+    assert_eq!(edit_index(&engine, &def, |_, _, meta| Ok((meta.graph, meta.pending_count))), (before, 0));
+    assert!(mismatches_in(&engine, &def).is_empty());
+}
+
+#[test]
+fn a_filter_is_measured_in_nodes_of_which_equal_vectors_share_one() {
+    let graph = |live_vectors, live_nodes| Graph { live_vectors, live_nodes, ..Graph::new(0) };
+    assert_eq!(nodes_holding(30, &graph(300, 100)), 10);
+    assert_eq!(nodes_holding(31, &graph(300, 100)), 11);
+    assert_eq!(nodes_holding(30, &graph(100, 100)), 30);
+    assert_eq!(nodes_holding(30, &graph(0, 0)), 30);
+}

@@ -933,6 +933,12 @@ pub fn search_near_budgeted<R: KvRead>(
     Ok(hits)
 }
 
+/// About how many nodes hold `vectors` of the graph's vectors. The beam walks nodes, and equal vectors share one.
+pub(super) fn nodes_holding(vectors: usize, graph: &Graph) -> usize {
+    let vectors_per_node = graph.live_vectors.max(1) as f64 / graph.live_nodes.max(1) as f64;
+    (vectors as f64 / vectors_per_node).ceil() as usize
+}
+
 fn search_near_inner<R: KvRead>(
     txn: &R,
     dbs: &SystemDbs,
@@ -977,11 +983,7 @@ fn search_near_inner<R: KvRead>(
     if rerank_k > MAX_ANN_BEAM {
         return scan_exact(txn, dbs, db, def.id, &q, opts, ExactScan::Live, budget, |_, _| {});
     }
-    // The beam walks nodes, so estimate how many of them hold an allowed vector.
-    let matching_nodes = candidates.map(|allowed| {
-        let vectors_per_node = meta.graph.live_vectors.max(1) as f64 / meta.graph.live_nodes.max(1) as f64;
-        (allowed.len() as f64 / vectors_per_node).ceil() as usize
-    });
+    let matching_nodes = candidates.map(|allowed| nodes_holding(allowed.len(), &meta.graph));
     let (ef_eff, max_visits, enable_two_hop) =
         compute_filtered_ann_params(meta.graph.live_nodes, meta.graph.dead_nodes, matching_nodes, rerank_k);
     let mut pool: FxHashMap<(EntityKey, u32), f32> = FxHashMap::default();

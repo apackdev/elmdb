@@ -203,3 +203,20 @@ fn batches_obey_both_limits_and_emit_one_empty_batch_only_for_empty_input() {
     assert_eq!(sizes(vec![String::new(); 257]), [256, 1]);
     assert_eq!(sizes(vec!["x".repeat(512 * 1024); 5]), [2, 2, 1]);
 }
+
+#[test]
+fn a_section_that_is_no_array_says_what_it_should_be() {
+    let refused = serde_json::from_str::<Spool<String>>("5").err().unwrap();
+    assert_eq!(refused.to_string(), "invalid type: integer `5`, expected an array of dump records at line 1 column 1");
+}
+
+#[test]
+fn a_spool_stays_in_memory_up_to_128_kib() {
+    let rolled = |bytes: usize| {
+        // Each record is written with its two quotes and a line break.
+        let rows: Vec<String> = [bytes / 2, bytes - bytes / 2].map(|part| "x".repeat(part - 3)).into();
+        let spool: Spool<String> = serde_json::from_slice(&serde_json::to_vec(&rows).unwrap()).unwrap();
+        spool.file.is_rolled()
+    };
+    assert_eq!([2 << 10, 128 << 10, (128 << 10) + 1].map(rolled), [false, false, true]);
+}

@@ -619,6 +619,34 @@ fn update_stored_doc_diff_matches_remove_plus_insert_and_skips_unchanged_terms()
 }
 
 #[test]
+fn hits_leave_memory_once_they_take_as_much_as_a_rebuild_may_hold() {
+    let hit = |term: &str, key, words_by_field: &[usize]| RebuildTermHit {
+        term: term.to_owned(),
+        key: EntityKey(key),
+        wtf: 1,
+        fpos: (0u8..)
+            .zip(words_by_field)
+            .map(|(field, n)| (field, vec![WordSpan { start: 0, width: 1 }; *n]))
+            .collect(),
+    };
+    let mut buffer = HitBuffer::default();
+    assert!(buffer.spill_at(1).unwrap().is_none(), "nothing to write");
+    // 64 bytes for a hit, 24 for a field, and 8 for the place of a word.
+    buffer.push(hit("term", 2, &[3, 1]));
+    let first = 64 + 4 + (24 + 3 * 8) + (24 + 8);
+    buffer.push(hit("be", 1, &[2]));
+    let both = first + 64 + 2 + (24 + 2 * 8);
+    assert!(buffer.spill_at(both + 1).unwrap().is_none());
+    assert_eq!(buffer.hits.len(), 2);
+
+    let mut run = BufReader::new(buffer.spill_at(both).unwrap().expect("as much as may be held"));
+    let terms: Vec<_> = std::iter::from_fn(|| read_hit_record(&mut run).unwrap()).map(|hit| hit.term).collect();
+    assert_eq!(terms, ["be", "term"]);
+    assert!(buffer.hits.is_empty());
+    assert!(buffer.spill_at(1).unwrap().is_none(), "what was written no longer counts");
+}
+
+#[test]
 fn stage3b_compact_run_levels_and_reduce_run_fanin_bound_open_files() {
     let mk_run = |term: &str, ek: u64| {
         let mut buf = vec![RebuildTermHit {

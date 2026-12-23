@@ -182,8 +182,9 @@ impl ShewchukBand {
                 break;
             }
         }
+        // No part is 0, and there is one left only after a loss, so both have a sign.
         if let Some(&below) = parts.next()
-            && ((lost < 0.0 && below < 0.0) || (lost > 0.0 && below > 0.0))
+            && lost.is_sign_negative() == below.is_sign_negative()
         {
             let twice = lost * 2.0;
             let other = total + twice;
@@ -1107,9 +1108,9 @@ pub fn leiden_communities(
             let w = ws.map_or(1.0, |weights| weights[idx]) / scale;
             if w > 0.0 && w.is_finite() {
                 // Canonicalize `(a <= b)` so mutual directed edges `u->v` & `v->u` merge cleanly in undirected CSR.
-                let (a, b) = if u <= v as usize { (u, v as usize) } else { (v as usize, u) };
+                let v = v as usize;
                 builder
-                    .add_edge(a, b, w)
+                    .add_edge(u.min(v), u.max(v), w)
                     .map_err(|e| ElmdbError::new(ErrorCode::Internal, format!("leiden graph error: {e}")))?;
             }
         }

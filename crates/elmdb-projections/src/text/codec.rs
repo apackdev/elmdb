@@ -257,7 +257,8 @@ impl PostingBlock {
         let first_offset = raw[6];
         let bw_delta = raw[7];
         let bw_tf = raw[8];
-        if (first_offset as usize) >= max_per_block || first_offset > max_doc_offset || bw_delta > 7 || bw_tf > 32 {
+        // `decode_header` holds `max_doc_offset` within the block, and so this holds `first_offset` there.
+        if first_offset > max_doc_offset || bw_delta > 7 || bw_tf > 32 {
             return Err(ElmdbError::new(ErrorCode::Corrupted, "invalid BP128 bit widths or offsets"));
         }
         let d_bytes = packed_byte_len(count - 1, bw_delta);

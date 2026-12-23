@@ -69,6 +69,9 @@ pub(crate) use self::terminal::value_has_only_finite_floats;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod budget_tests;
+#[cfg(test)]
+#[path = "tests/execution.rs"]
+mod execution_tests;
 
 use self::covering::*;
 pub use self::ctx::value_payload_bytes;

@@ -891,4 +891,111 @@ mod tests {
         assert!(matches!(tx_err, HardwoodError::InvalidArgument(_)));
         store.close();
     }
+
+    #[test]
+    fn a_read_in_a_write_continues_within_the_newest_commit_it_may_see() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HardwoodStore::open(dir.path()).unwrap();
+        append(&store, &["a"]);
+        let head = append(&store, &["b", "c", "d"]);
+        let read = |position: &ChangedPosition, upper| {
+            store.write(|tx| changed_since_tx(tx, &[1], position, upper, 1, None)).unwrap().0
+        };
+        let first = read(&ChangedPosition::at(Seq::new(head.epoch(), head.place() - 1)), head);
+        assert_eq!((first.ids.as_slice(), first.done, first.complete), (["b".to_owned()].as_slice(), false, true));
+        let second = read(&first.next, head);
+        assert_eq!((second.ids.as_slice(), second.done, second.complete), (["c".to_owned()].as_slice(), false, true));
+        let last = read(&second.next, head);
+        assert_eq!((last.ids.as_slice(), last.done, last.complete), (["d".to_owned()].as_slice(), true, true));
+        assert_eq!(last.next, ChangedPosition::at(head));
+    }
+
+    #[test]
+    fn a_read_in_a_write_is_incomplete_from_where_the_journal_or_the_feed_was_trimmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HardwoodStore::open(dir.path()).unwrap();
+        let commits = ["a", "b", "c", "d"].map(|id| append(&store, &[id]));
+        let read = |position: Seq, trimmed: Option<Seq>| {
+            let position = ChangedPosition::at(position);
+            let page = store.write(|tx| changed_since_tx(tx, &[1], &position, commits[3], 10, trimmed)).unwrap().0;
+            assert!(page.complete || (page.ids.is_empty() && page.next == position), "{page:?}");
+            page.complete.then_some(page.ids)
+        };
+        assert_eq!(read(commits[1], None).unwrap(), ["c", "d"]);
+        assert_eq!(read(commits[1], Some(commits[0])).unwrap(), ["c", "d"]);
+        assert_eq!(read(commits[1], Some(commits[1])), None);
+        assert_eq!(read(commits[1], Some(commits[2])), None);
+
+        // The feed itself lost the rows of the first two commits.
+        store.write(|tx| prune_feed_below_tx(tx, commits[2])).unwrap();
+        assert_eq!(read(commits[0], None), None);
+        assert_eq!(read(commits[1], None).unwrap(), ["c", "d"]);
+    }
+
+    #[test]
+    fn a_position_behind_the_pruned_feed_is_given_back_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HardwoodStore::open(dir.path()).unwrap();
+        let commits = ["a", "b", "c", "d"].map(|id| append(&store, &[id]));
+        store.write(|tx| prune_feed_below_tx(tx, commits[2])).unwrap();
+        let behind = store.changed_since(&[1], &ChangedPosition::at(commits[0]), 10).unwrap();
+        assert!(!behind.complete && behind.done && behind.ids.is_empty());
+        assert_eq!(behind.next, ChangedPosition::at(commits[0]), "it may not pass for a position that was read up to");
+        let kept = store.changed_since(&[1], &ChangedPosition::at(commits[1]), 10).unwrap();
+        assert_eq!((kept.complete, kept.ids), (true, vec!["c".to_owned(), "d".to_owned()]));
+        assert_eq!(kept.next, ChangedPosition::at(store.committed().unwrap()));
+    }
+
+    #[test]
+    fn a_scan_ends_at_the_first_chunk_that_is_not_full() {
+        // By how many rows there are: how many chunks are asked for.
+        let full = FEED_SCAN_CHUNK;
+        for (count, chunks) in
+            [(0, 1), (1, 1), (full - 1, 1), (full, 2), (full + 1, 2), (2 * full, 3), (2 * full + 5, 3)]
+        {
+            let rows: Vec<hardwood::Row> = (0..count)
+                .map(|n| (encode_feed_key(Seq::new(1, 2), 1, &format!("{n:04}")), encode_feed_value(false).to_vec()))
+                .collect();
+            let mut asked = 0;
+            let scan = |(lower, _): &KeyRange, limit: usize| {
+                asked += 1;
+                let from = match lower {
+                    Bound::Excluded(last) => rows.partition_point(|(key, _)| key <= last),
+                    _ => 0,
+                };
+                Ok(rows[from..].iter().take(limit).cloned().collect())
+            };
+            let position = ChangedPosition::at(Seq::new(1, 1));
+            let limit = FEED_SCAN_CHUNK;
+            let page = scan_feed_bounded(scan, &[1], &position, Seq::new(1, 2), limit).unwrap();
+            assert_eq!(page.ids.len(), count.min(limit), "{count} rows");
+            assert_eq!(page.done, count <= limit, "{count} rows");
+            // One that finds more than the limit ends there.
+            assert_eq!(asked, if count > limit { 2 } else { chunks }, "{count} rows");
+        }
+    }
+
+    #[test]
+    fn a_prune_moves_the_mark_of_what_was_deleted_only_forward() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HardwoodStore::open(dir.path()).unwrap();
+        let commits = ["a", "b", "c"].map(|id| append(&store, &[id]));
+        let again = |seq: Seq| {
+            let entry = FeedDeltaEntry { entity_id: "again".to_owned(), type_id: 1, destroyed: false };
+            store.write(|tx| write_feed_entries_tx(tx, seq, &[entry])).unwrap();
+        };
+        let prune = || {
+            let before = store.committed().unwrap();
+            let (deleted, _) = store.write(|tx| prune_feed_below_tx(tx, commits[2])).unwrap();
+            let changes = store.changes(before).unwrap().unwrap();
+            let marked = changes.iter().any(|(_, ranges)| ranges.of_trees().any(|(tree, _)| tree == TREE_META));
+            (deleted, store.read(read_feed_deleted_through_snap).unwrap().0, marked)
+        };
+        assert_eq!(prune(), (Some(commits[1]), commits[1], true));
+        assert_eq!(prune(), (None, commits[1], false));
+        for seq in [commits[0], commits[1]] {
+            again(seq);
+            assert_eq!(prune(), (Some(seq), commits[1], false), "the mark says so already");
+        }
+    }
 }

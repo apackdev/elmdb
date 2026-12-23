@@ -151,4 +151,15 @@ mod tests {
         assert_eq!(BackupLease::validate(publisher, &path).unwrap_err().kind(), ErrorKind::NotFound);
         assert!(BackupLease::open(dir.path()).unwrap().is_none());
     }
+
+    // Windows calls a path below a file not found, as it does a missing one.
+    #[cfg(unix)]
+    #[test]
+    fn a_marker_that_cannot_be_looked_for_is_an_error_and_not_a_missing_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        assert_eq!(BackupLease::open(&file).unwrap_err().kind(), ErrorKind::NotADirectory);
+        assert!(BackupLease::open(&dir.path().join("missing")).unwrap().is_none());
+    }
 }

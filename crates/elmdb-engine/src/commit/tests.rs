@@ -1781,8 +1781,8 @@ fn stage1c2_commit_log_prev_seq_chain_trash_flags_preservation_and_unlink_archiv
     assert!(after_trash.header.has_blobs(), "Trash delta must preserve FLAG_HAS_BLOBS");
     assert!(after_trash.header.has_extra(), "Trash delta must preserve FLAG_HAS_EXTRA");
 
-    // 2. H10: Unlink validates in the same order as Link: missing target returns `EntityNotFound`
-    // even when `src` is trashed (matching `oracle_state_machine.rs`), and trashed src/dst return `EntityTrashed`.
+    // 2. H10: Unlink resolves both ends first: a missing target returns `EntityNotFound` even when `src` is
+    // trashed (matching `oracle_state_machine.rs`). A trashed source returns `EntityTrashed`.
     let unlink_missing_dst_err = eng
         .execute_batch(&[WireOp::Unlink {
             source: EntityTarget::ExternalId("d1".into()),
@@ -1801,8 +1801,7 @@ fn stage1c2_commit_log_prev_seq_chain_trash_flags_preservation_and_unlink_archiv
         .unwrap_err();
     assert_eq!(unlink_src_err.code, ErrorCode::EntityTrashed);
 
-    // Restore d1 (also verifying non-trash flags survive Restore), add a live edge d1 -> d3 to
-    // verify wildcard Unlink atomicity & live-edge deletion, and trash d2 to test trashed target.
+    // Restore d1 (also verifying non-trash flags survive Restore), and trash d2 to test a trashed target.
     let restore_out = eng.execute_batch(&[WireOp::Restore { target: EntityTarget::ExternalId("d1".into()) }]).unwrap();
     let after_restore = restore_out.summary.as_ref().unwrap().entity_deltas[0].after.as_ref().unwrap();
     assert!(!after_restore.header.is_trashed());
@@ -1831,64 +1830,45 @@ fn stage1c2_commit_log_prev_seq_chain_trash_flags_preservation_and_unlink_archiv
     .unwrap();
     assert!(eng.relations_out("d3", None).unwrap().is_empty());
 
-    let unlink_dst_err = eng
-        .execute_batch(&[WireOp::Unlink {
+    // Only the source must be writable: an edge to a trashed target, to a target of an archived type, or of an
+    // archived relation can be removed, by name and by wildcard.
+    let unlink = |rel_kind: Option<&str>, target: Option<&str>| {
+        eng.execute_batch(&[WireOp::Unlink {
             source: EntityTarget::ExternalId("d1".into()),
-            rel_kind: Some("REL".into()),
-            target: Some(EntityTarget::ExternalId("d2".into())),
+            rel_kind: rel_kind.map(Into::into),
+            target: target.map(|id| EntityTarget::ExternalId(id.into())),
         }])
-        .unwrap_err();
-    assert_eq!(unlink_dst_err.code, ErrorCode::EntityTrashed);
-    // Wildcard Unlink (`target: None`) against trashed d2 must also reject atomically without deleting d1 -> o1.
-    let unlink_wildcard_trashed = eng
-        .execute_batch(&[WireOp::Unlink {
+        .unwrap();
+        eng.relations_out("d1", None).unwrap().len()
+    };
+    let link = |target: &str| {
+        eng.execute_batch(&[WireOp::Link {
             source: EntityTarget::ExternalId("d1".into()),
-            rel_kind: Some("REL".into()),
-            target: None,
+            rel_kind: "REL".into(),
+            target: EntityTarget::ExternalId(target.into()),
+            weight: None,
+            info: None,
         }])
-        .unwrap_err();
-    assert_eq!(unlink_wildcard_trashed.code, ErrorCode::EntityTrashed);
-    assert_eq!(eng.relations_out("d1", None).unwrap().len(), 2);
-
-    // Restore d2 so d1's remaining invalid edge is archived `Other` (`o1`), testing wildcard TypeArchived too.
+        .unwrap();
+    };
+    assert_eq!(unlink(Some("REL"), Some("d2")), 1);
     eng.execute_batch(&[WireOp::Restore { target: EntityTarget::ExternalId("d2".into()) }]).unwrap();
+    link("d2");
+    link("d3");
+
     let mut raw_arch_other = raw.clone();
     raw_arch_other.types.remove("Other");
     eng.set_schema(&raw_arch_other).unwrap();
-    let unlink_arch_dst = eng
-        .execute_batch(&[WireOp::Unlink {
-            source: EntityTarget::ExternalId("d1".into()),
-            rel_kind: Some("REL".into()),
-            target: Some(EntityTarget::ExternalId("o1".into())),
-        }])
-        .unwrap_err();
-    assert_eq!(unlink_arch_dst.code, ErrorCode::TypeArchived);
-    let unlink_wildcard_arch_dst = eng
-        .execute_batch(&[WireOp::Unlink {
-            source: EntityTarget::ExternalId("d1".into()),
-            rel_kind: Some("REL".into()),
-            target: None,
-        }])
-        .unwrap_err();
-    assert_eq!(unlink_wildcard_arch_dst.code, ErrorCode::TypeArchived);
-    assert_eq!(eng.relations_out("d1", None).unwrap().len(), 2);
+    assert_eq!(unlink(Some("REL"), Some("o1")), 2);
 
-    // Archive `REL`: `relations_out("d1", Some("REL"))` must agree with `relations_out("d1", None)`
-    // and wildcard Unlink (`rel_kind: None`) must reject archived relations atomically!
+    // `relations_out` agrees with and without the name of an archived relation, and so does Unlink.
     let mut raw_arch_rel = raw_arch_other.clone();
     raw_arch_rel.relations.remove("REL");
     eng.set_schema(&raw_arch_rel).unwrap();
     assert_eq!(eng.relations_out("d1", None).unwrap().len(), 2);
     assert_eq!(eng.relations_out("d1", Some("REL")).unwrap().len(), 2);
-    let unlink_wildcard_arch_rel = eng
-        .execute_batch(&[WireOp::Unlink {
-            source: EntityTarget::ExternalId("d1".into()),
-            rel_kind: None,
-            target: None,
-        }])
-        .unwrap_err();
-    assert_eq!(unlink_wildcard_arch_rel.code, ErrorCode::UnknownRelation);
-    assert_eq!(eng.relations_out("d1", None).unwrap().len(), 2);
+    assert_eq!(unlink(Some("REL"), Some("d2")), 1);
+    assert_eq!(unlink(None, None), 0);
 
     // 3. Journal-derived `read_cross_proc_catchup_snapshot` & `read_commit_summaries_since`:
     //    - Schema change in window fails strictly safe (`None`)
@@ -3872,47 +3852,16 @@ fn stage_c_restore_loaded_dangling_ref_and_auto_id_hwm_unit_tests() {
             .unwrap();
     eng.install_loaded_schema(compiled, &diff).unwrap();
 
-    // 1. Active `Restrict` `Ref` and `List<Ref>` MUST reject `DanglingRef`:
-    let bad_single = [LoadedEntitySpec {
-        key: EntityKey(1),
-        id: "a1".into(),
-        type_name: "Active".into(),
-        fields: vec![("restrict_ref".into(), CanonicalValue::DanglingRef("gone".into()))],
-        extra: BTreeMap::new(),
-        trashed: false,
-        created_at_ms: 10,
-        updated_at_ms: 10,
-        trashed_at_ms: 0,
-    }];
-    assert_eq!(
-        eng.restore_loaded_entities_with_options(&bad_single, 1, true).unwrap_err().code,
-        ErrorCode::ValidationFailed
-    );
-
-    let bad_list = [LoadedEntitySpec {
-        key: EntityKey(1),
-        id: "a1".into(),
-        type_name: "Active".into(),
-        fields: vec![("restrict_list".into(), CanonicalValue::Array(vec![CanonicalValue::DanglingRef("gone".into())]))],
-        extra: BTreeMap::new(),
-        trashed: false,
-        created_at_ms: 10,
-        updated_at_ms: 10,
-        trashed_at_ms: 0,
-    }];
-    assert_eq!(
-        eng.restore_loaded_entities_with_options(&bad_list, 1, true).unwrap_err().code,
-        ErrorCode::ValidationFailed
-    );
-
-    // 2. Archived type (`tdef.archived`), archived field (`fdef.archived`), and active `AllowDangling List<Ref>`
-    //    MUST permit `DanglingRef`:
+    // A loaded database may hold dangling references under every policy: a type or field can return from
+    // the archive with one.
     let valid_entities = [
         LoadedEntitySpec {
             key: EntityKey(1),
             id: "a1".into(),
             type_name: "Active".into(),
             fields: vec![
+                ("restrict_ref".into(), CanonicalValue::DanglingRef("gone-4".into())),
+                ("restrict_list".into(), CanonicalValue::Array(vec![CanonicalValue::DanglingRef("gone-5".into())])),
                 ("allow_list".into(), CanonicalValue::Array(vec![CanonicalValue::DanglingRef("gone-1".into())])),
                 ("arch_restrict_ref".into(), CanonicalValue::DanglingRef("gone-2".into())),
             ],
@@ -4592,7 +4541,7 @@ fn dangling_rewrite_keeps_unrelated_refs_and_rewrites_every_occurrence() {
 }
 
 #[test]
-fn retiring_one_vector_index_removes_only_its_embeddings() {
+fn dropping_a_vector_index_keeps_its_embeddings_until_the_entity_is_destroyed() {
     use crate::{RawIndex, RawIndexKind};
 
     let eng = Engine::open(SimKvStore::default(), SimClock::new(1)).unwrap();
@@ -4630,6 +4579,350 @@ fn retiring_one_vector_index_removes_only_its_embeddings() {
     eng.set_schema(&raw).unwrap();
     let (ro, _) = eng.begin_read_pinned().unwrap();
     let db = eng.dbs().embeddings;
-    assert!(ro.get(db, &key("first")).unwrap().is_none());
-    assert_eq!(ro.get(db, &key("second")).unwrap().as_deref(), Some(payload.as_slice()));
+    for name in ["first", "second"] {
+        assert_eq!(ro.get(db, &key(name)).unwrap().as_deref(), Some(payload.as_slice()));
+    }
+    assert!(check_primary_integrity(&ro, &eng.schema(), &eng.dbs(), 16).unwrap().is_empty());
+    drop(ro);
+    eng.execute_batch(&[WireOp::Destroy { target: EntityTarget::ExternalId("d".into()) }]).unwrap();
+    let (ro, _) = eng.begin_read_pinned().unwrap();
+    assert_eq!(ro.entries(db).unwrap(), 0);
+}
+
+#[test]
+fn a_schema_change_reads_only_the_values_it_tightens() {
+    use elmdb_wire::WireOp;
+
+    let schema = |with_doc: bool, title_nullable: bool, ts_optional: bool| {
+        let field = |kind, optional, nullable| RawField { kind, optional, nullable };
+        let fields = BTreeMap::from([
+            ("title".into(), field(RawFieldKind::String, false, title_nullable)),
+            ("ts".into(), field(RawFieldKind::Integer, ts_optional, false)),
+            ("body".into(), field(RawFieldKind::String, false, false)),
+        ]);
+        let mut types = BTreeMap::from([("Other".into(), RawType::default())]);
+        if with_doc {
+            types.insert("Doc".into(), RawType { fields, ..Default::default() });
+        }
+        RawSchema { types, relations: BTreeMap::new() }
+    };
+    let eng = Engine::open(SimKvStore::new(SimKvConfig::default()), SimClock::new(1_000)).unwrap();
+    eng.set_schema(&schema(true, true, true)).unwrap();
+    eng.execute_batch(&[WireOp::Create {
+        type_name: "Doc".into(),
+        external_id: Some("d1".into()),
+        fields: vec![
+            ("title".into(), CanonicalValue::String("t".into())),
+            ("ts".into(), CanonicalValue::Int(1)),
+            ("body".into(), CanonicalValue::String("long ".repeat(4_000))),
+        ],
+    }])
+    .unwrap();
+    let store = |edit: &dyn Fn(&mut <SimKvStore as KvStore>::RwTxn)| {
+        let mut txn = eng.store.begin_write().unwrap();
+        edit(&mut txn);
+        txn.commit().unwrap();
+    };
+
+    // Without its blob the row cannot be decoded as a whole, but `body` is not being tightened.
+    store(&|txn| txn.truncate(eng.dbs.blobs).unwrap());
+    eng.set_schema(&schema(true, false, false)).unwrap();
+
+    // A type that returns unchanged tightens nothing, so its rows are not read at all.
+    eng.set_schema(&schema(false, false, false)).unwrap();
+    store(&|txn| txn.put(eng.dbs.entities, &1u64.to_ne_bytes(), b"unreadable").unwrap());
+    eng.set_schema(&schema(true, false, false)).unwrap();
+}
+
+#[test]
+fn linking_from_a_source_without_incoming_edges_walks_no_graph() {
+    use elmdb_wire::WireOp;
+
+    let relation = crate::RawRelation {
+        cardinality: Cardinality::ManyToMany,
+        acyclic: true,
+        weighted: false,
+        endpoints: vec![],
+        declared_by: None,
+    };
+    let eng = Engine::open(SimKvStore::new(SimKvConfig::default()), SimClock::new(1_000)).unwrap();
+    eng.set_schema(&RawSchema {
+        types: BTreeMap::from([("Node".into(), RawType::default())]),
+        relations: BTreeMap::from([("NEXT".into(), relation)]),
+    })
+    .unwrap();
+    let link = |source: &str, target: &str| {
+        eng.execute_batch(&[WireOp::Link {
+            source: EntityTarget::ExternalId(source.into()),
+            rel_kind: "NEXT".into(),
+            target: EntityTarget::ExternalId(target.into()),
+            weight: None,
+            info: None,
+        }])
+    };
+    let nodes = ["a", "b", "c"].map(|id| WireOp::Create {
+        type_name: "Node".into(),
+        external_id: Some(id.into()),
+        fields: vec![],
+    });
+    eng.execute_batch(&nodes).unwrap();
+    link("b", "c").unwrap();
+    assert_eq!(link("c", "b").unwrap_err().code, ErrorCode::CycleDetected);
+    assert_eq!(link("a", "a").unwrap_err().code, ErrorCode::CycleDetected);
+
+    // Make the edge below `b` unreadable: only a walk through `b` would notice.
+    let kind = eng.schema().relation_by_name("NEXT").unwrap().id;
+    let mut txn = eng.store.begin_write().unwrap();
+    txn.put(eng.dbs.adj, &adj_key(TAG_ADJ_OUT, EntityKey(2), kind, RelKey(1)), &[1, 2, 3]).unwrap();
+    txn.commit().unwrap();
+    link("a", "b").unwrap();
+}
+
+#[test]
+fn another_format_version_is_reported_as_wrong_format_not_as_corruption() {
+    let store = SimKvStore::new(SimKvConfig::default());
+    let eng = Engine::open(store.clone(), SimClock::new(1_000)).unwrap();
+    let mut txn = store.begin_write().unwrap();
+    txn.put(eng.dbs.meta, META_FORMAT_VERSION_KEY, &(DB_FORMAT_VERSION + 1).to_le_bytes()).unwrap();
+    txn.commit().unwrap();
+    drop(eng);
+
+    let error = Engine::open(store, SimClock::new(1_000)).err().unwrap();
+    assert_eq!(error.code, ErrorCode::WrongFormat);
+    assert!(error.message.contains(&format!("format_version {}", DB_FORMAT_VERSION + 1)), "{error}");
+}
+
+#[test]
+fn a_failed_sync_after_the_commit_returns_the_receipt_as_not_durable() {
+    use elmdb_wire::WireOp;
+
+    let eng = Arc::new(Engine::open(SimKvStore::new(SimKvConfig::default()), SimClock::new(1_000)).unwrap());
+    eng.set_schema(&RawSchema {
+        types: BTreeMap::from([("Node".into(), RawType::default())]),
+        relations: BTreeMap::new(),
+    })
+    .unwrap();
+    let mut txn = eng.begin_owned_txn().unwrap();
+    txn.exec(&WireOp::Create { type_name: "Node".into(), external_id: Some("n".into()), fields: vec![] }).unwrap();
+    eng.store.inject_sync_io_failures(1);
+
+    let outcome = txn.finish_and_commit_with_sync(true, true).unwrap().unwrap();
+    assert!(!outcome.durable);
+    assert_eq!(outcome.summary.unwrap().entity_deltas.len(), 1);
+    assert!(eng.get_row("n").unwrap().is_some());
+}
+
+/// Stored data that no write would accept is written behind the engine's back, one violation at a time.
+#[test]
+fn check_reports_stored_data_that_the_schema_does_not_allow() {
+    use elmdb_wire::WireOp;
+
+    let field = |kind, optional| RawField { kind, optional, nullable: false };
+    let owner = |on_delete| RawFieldKind::Ref { to: vec!["Node".into()], on_delete };
+    let fields = BTreeMap::from([
+        ("count".into(), field(RawFieldKind::Integer, false)),
+        ("state".into(), field(RawFieldKind::Enum { values: vec!["on".into(), "off".into()] }, true)),
+        ("owner".into(), field(owner(OnDeletePolicy::Restrict), true)),
+        ("tags".into(), field(RawFieldKind::List { of: Box::new(RawFieldKind::String) }, true)),
+    ]);
+    let relation = |cardinality, acyclic, endpoints: &[(&str, &str)]| crate::RawRelation {
+        cardinality,
+        acyclic,
+        weighted: false,
+        endpoints: endpoints
+            .iter()
+            .map(|(source, target)| crate::RawEndpoint { source: (*source).into(), target: (*target).into() })
+            .collect(),
+        declared_by: None,
+    };
+    let schema = RawSchema {
+        types: BTreeMap::from([
+            ("Node".into(), RawType { fields, ..Default::default() }),
+            ("Other".into(), RawType::default()),
+        ]),
+        relations: BTreeMap::from([
+            ("PARENT".into(), relation(Cardinality::ManyToOne, true, &[])),
+            ("CHILD".into(), relation(Cardinality::OneToMany, false, &[("Node", "Node")])),
+        ]),
+    };
+
+    type Rows<'a> = &'a dyn Fn(&TypeDef, &mut PackedRow);
+    // Applies `edit` to the row of `a` and stores `edges` (kind, source, target, weight) beside it.
+    let report = |edit: Rows, edges: &[(&str, u64, u64, f64)]| {
+        let eng = Engine::open(SimKvStore::new(SimKvConfig::default()), SimClock::new(1_000)).unwrap();
+        eng.set_schema(&schema).unwrap();
+        let count = || vec![("count".into(), CanonicalValue::Int(1))];
+        let node =
+            |id: &str| WireOp::Create { type_name: "Node".into(), external_id: Some(id.into()), fields: count() };
+        let other = WireOp::Create { type_name: "Other".into(), external_id: Some("o".into()), fields: vec![] };
+        eng.execute_batch(&[node("a"), node("b"), node("c"), other]).unwrap();
+        let schema = eng.schema();
+        let mut txn = eng.store.begin_write().unwrap();
+        let before = read_packed_row(&txn, &eng.dbs, EntityKey(1)).unwrap().unwrap();
+        let mut after = before.clone();
+        edit(schema.type_by_name("Node").unwrap(), &mut after);
+        after.header.field_count = after.fields.len() as u16;
+        let raw = encode_row(&before).unwrap().row_bytes;
+        write_row_and_blobs(&mut txn, &eng.dbs, EntityKey(1), Some((&raw, &before)), &after, &[]).unwrap();
+        update_ref_in_for_row(&mut txn, &eng.dbs, EntityKey(1), Some(&before), Some(&after)).unwrap();
+        for (key, &(kind, src, dst, weight)) in (1u64..).zip(edges) {
+            let kind = schema.relation_by_name(kind).unwrap().id;
+            let (key, src, dst) = (RelKey(key), EntityKey(src), EntityKey(dst));
+            let edge = PackedEdge { key, kind, src, dst, weight, created_at_ms: 0, info: None };
+            txn.put(eng.dbs.relations, &key.to_ne_bytes(), &edge.encode()).unwrap();
+            let far = |node: EntityKey| [node.to_be_bytes(), weight.to_bits().to_le_bytes()].concat();
+            txn.put(eng.dbs.adj, &adj_key(TAG_ADJ_OUT, src, kind, key), &far(dst)).unwrap();
+            txn.put(eng.dbs.adj, &adj_key(TAG_ADJ_IN, dst, kind, key), &far(src)).unwrap();
+            txn.put(eng.dbs.adj, &adj_by_kind_key(kind, key), &[]).unwrap();
+        }
+        txn.put(eng.dbs.sequences, SEQ_REL_KEY, &100u64.to_le_bytes()).unwrap();
+        txn.commit().unwrap();
+        eng.with_read_pinned(|ro, schema| check_primary_integrity(ro, schema, &eng.dbs, 16)).unwrap()
+    };
+    let set = |name: &'static str, value: CanonicalValue| {
+        move |tdef: &TypeDef, row: &mut PackedRow| {
+            row.fields.insert(tdef.field_by_name(name).unwrap().id, value.clone());
+        }
+    };
+    let text = |value: &str| CanonicalValue::String(value.into());
+    let clean: Rows = &|_, _| {};
+    let entity = |edit: Rows, expected: &str| {
+        assert_eq!(report(edit, &[]), [format!("primary(constraints): entity 'a' {expected}")]);
+    };
+    let relation = |edges: &[(&str, u64, u64, f64)], expected: &str| {
+        assert_eq!(report(clean, edges), [format!("primary(constraints): {expected}")]);
+    };
+
+    assert_eq!(report(clean, &[("PARENT", 1, 2, 1.0), ("PARENT", 2, 3, 1.0), ("CHILD", 1, 2, 1.0)]), [""; 0]);
+    assert_eq!(report(&set("owner", CanonicalValue::EntityRef(2)), &[]), [""; 0]);
+
+    let mismatch =
+        |field: &str| format!("field 'Node.{field}': value does not match declared field type for '{field}'");
+    entity(&|_, row| row.fields.clear(), "field 'Node.count': no value in a required field");
+    entity(&set("count", text("one")), &mismatch("count"));
+    entity(&set("count", CanonicalValue::Null), "field 'Node.count': null in a field that is not nullable");
+    entity(
+        &set("count", CanonicalValue::Float(2.0)),
+        "field 'Node.count': a value that is not stored in the form of its field type",
+    );
+    entity(&set("state", text("broken")), &mismatch("state"));
+    entity(&set("tags", CanonicalValue::Array(vec![text("x"), CanonicalValue::Int(1)])), &mismatch("tags"));
+    entity(
+        &set("owner", CanonicalValue::EntityRef(4)),
+        "field 'Node.owner': reference target 'o' has a type that is not allowed",
+    );
+    entity(
+        &set("owner", CanonicalValue::DanglingRef("gone".into())),
+        "field 'Node.owner': a reference to a destroyed entity, which onDelete does not allow",
+    );
+    entity(
+        &|_, row| {
+            row.fields.insert(FieldId(99), CanonicalValue::Int(1));
+        },
+        "has a value for unknown field 99 of type 'Node'",
+    );
+    entity(
+        &|_, row| {
+            row.extra.insert("mood".into(), CanonicalValue::Int(1));
+        },
+        "has undeclared field 'mood', but type 'Node' never had additionalFields",
+    );
+    entity(
+        &|_, row| {
+            row.extra.insert("state".into(), CanonicalValue::Int(1));
+        },
+        "field 'Node.state' hides an undeclared value of the same name",
+    );
+
+    relation(
+        &[("PARENT", 1, 2, 1.0), ("PARENT", 1, 3, 1.0)],
+        "relation 'PARENT' from 'a' to 'c': the source already has another target",
+    );
+    relation(
+        &[("CHILD", 1, 3, 1.0), ("CHILD", 2, 3, 1.0)],
+        "relation 'CHILD' from 'b' to 'c': the target already has another source",
+    );
+    relation(
+        &[("CHILD", 1, 4, 1.0)],
+        "relation 'CHILD' from 'a' to 'o': 'Node' to 'Other' is not one of its endpoints",
+    );
+    relation(&[("CHILD", 1, 2, 0.5)], "relation 'CHILD' from 'a' to 'b': weight 0.5 is not allowed");
+    relation(&[("PARENT", 1, 2, 1.0), ("PARENT", 2, 1, 1.0)], "acyclic relation 'PARENT' contains a cycle");
+    relation(&[("PARENT", 1, 1, 1.0)], "acyclic relation 'PARENT' contains a cycle");
+}
+
+/// `Item` accepts undeclared fields; `fields` are its declared ones, all of them optional.
+fn items_with(fields: &[(&str, RawFieldKind)], indexes: BTreeMap<String, crate::catalog::RawIndex>) -> RawSchema {
+    let fields = fields
+        .iter()
+        .map(|(name, kind)| ((*name).into(), RawField { kind: kind.clone(), optional: true, nullable: false }))
+        .collect();
+    let item = RawType { fields, indexes, additional_fields: true, ..Default::default() };
+    RawSchema { types: BTreeMap::from([("Item".into(), item)]), relations: BTreeMap::new() }
+}
+
+fn create_item(id: &str, fields: &[(&str, &str)]) -> WireOp {
+    let fields = fields.iter().map(|(name, text)| ((*name).into(), CanonicalValue::String((*text).into()))).collect();
+    WireOp::Create { type_name: "Item".into(), external_id: Some(id.into()), fields }
+}
+
+#[test]
+fn a_field_that_returns_adopts_what_was_stored_under_its_name_meanwhile() {
+    let engine = Engine::open(SimKvStore::new(SimKvConfig::default()), SimClock::new(1)).unwrap();
+    let titled = items_with(&[("title", RawFieldKind::String)], BTreeMap::new());
+    engine.set_schema(&titled).unwrap();
+    engine.set_schema(&items_with(&[], BTreeMap::new())).unwrap();
+    engine.execute_batch(&[create_item("one", &[("title", "undeclared"), ("other", "kept")])]).unwrap();
+
+    engine.set_schema(&titled).unwrap();
+    let schema = engine.schema();
+    let title = schema.type_by_name("Item").unwrap().field_by_name("title").unwrap().id;
+    let key = engine.get_row("one").unwrap().unwrap().key;
+    let row = read_packed_row(&engine.store.begin_read().unwrap(), &engine.dbs, key).unwrap().unwrap();
+    assert_eq!(row.fields, BTreeMap::from([(title, CanonicalValue::String("undeclared".into()))]));
+    assert_eq!(row.extra, BTreeMap::from([("other".into(), CanonicalValue::String("kept".into()))]));
+}
+
+#[test]
+fn a_stored_value_that_does_not_fit_a_new_field_is_named_in_the_refusal() {
+    let engine = Engine::open(SimKvStore::new(SimKvConfig::default()), SimClock::new(1)).unwrap();
+    engine.set_schema(&items_with(&[], BTreeMap::new())).unwrap();
+    engine.execute_batch(&[create_item("one", &[("mood", "happy")])]).unwrap();
+    let to_item = RawFieldKind::Ref { to: vec!["Item".into()], on_delete: Default::default() };
+    for kind in [RawFieldKind::Integer, RawFieldKind::Enum { values: vec!["sad".into()] }, to_item] {
+        let error = engine.set_schema(&items_with(&[("mood", kind)], BTreeMap::new())).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ValidationFailed, "{error}");
+        let refusal = "cannot declare 'Item.mood': entity 'one' stores an undeclared value under that name, and ";
+        assert!(error.message.starts_with(refusal), "{error}");
+    }
+}
+
+#[test]
+fn a_new_source_text_retires_the_embedding_kept_for_it() {
+    let engine = Engine::open(SimKvStore::new(SimKvConfig::default()), SimClock::new(1)).unwrap();
+    let kind =
+        crate::catalog::RawIndexKind::Vector { fields: vec!["body".into()], dims: 2, quantization: "sq8".into() };
+    let texts = [("body", RawFieldKind::String), ("title", RawFieldKind::String)];
+    let index = BTreeMap::from([("v".into(), crate::catalog::RawIndex { kind })]);
+    engine.set_schema(&items_with(&texts, index)).unwrap();
+    engine.execute_batch(&["one", "two", "three"].map(|id| create_item(id, &[("body", "old")]))).unwrap();
+    let index = engine.schema().indexes[0].id;
+    let key_of = |id: &str| engine.get_row(id).unwrap().unwrap().key;
+    let mut txn = engine.store.begin_write().unwrap();
+    for id in ["one", "two", "three"] {
+        let key = [&index.0.to_be_bytes()[..], &key_of(id).to_be_bytes(), &[0; 4]].concat();
+        txn.put(engine.dbs.embeddings, &key, b"embedding").unwrap();
+    }
+    txn.commit().unwrap();
+    engine.set_schema(&items_with(&texts, BTreeMap::new())).unwrap();
+
+    let patch = |id: &str, field: &str| WireOp::Patch {
+        target: EntityTarget::ExternalId(id.into()),
+        fields: vec![(field.into(), CanonicalValue::String("new".into()))],
+    };
+    engine.execute_batch(&[patch("one", "body"), patch("two", "title")]).unwrap();
+    let ro = engine.store.begin_read().unwrap();
+    let retained = list_retained_vectors(&ro, &engine.schema(), &engine.dbs).unwrap();
+    let [of_body] = &retained[..] else { panic!("one index is retained, not {retained:?}") };
+    assert_eq!((of_body.index_name.as_str(), of_body.embeddings), ("v", 2));
 }

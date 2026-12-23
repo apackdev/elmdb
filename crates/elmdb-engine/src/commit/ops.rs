@@ -171,8 +171,8 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
             key,
             TrashTransition::Create { row: &mut row, trashed: false },
         )?;
-        self.write_row_and_blobs(key, None, &row, &[])?;
-        self.update_ref_in_for_row(key, None, Some(&row))?;
+        write_row_and_blobs(&mut self.txn, &self.engine.dbs, key, None, &row, &[])?;
+        update_ref_in_for_row(&mut self.txn, &self.engine.dbs, key, None, Some(&row))?;
 
         self.record_pending_entity(key, tdef.id, None, Some(row), changed_fields, true);
         if push_slot {
@@ -211,7 +211,9 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
             if let Some(fdef) = tdef.field_by_name(fname) {
                 let resolved = self.validate_and_resolve_field(fdef, raw_val, slots)?;
                 // Scrub any stale extra entry shadowed by a schema-evolved/renamed declared field.
-                next.extra.remove(fname);
+                if next.extra.remove(fname).is_some() {
+                    changed_fields.insert(crate::row::EXTRA_BLOB_FIELD_ID);
+                }
                 if !next.fields.get(&fdef.id).is_some_and(|cur| cur.identical_repr(&resolved)) {
                     changed_fields.insert(fdef.id);
                     next.fields.insert(fdef.id, resolved);
@@ -223,13 +225,15 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                         format!("extra field '{fname}' cannot contain internal EntityRef/DanglingRef"),
                     ));
                 }
+                let extra_changed = !next.extra.get(fname).is_some_and(|cur| cur.identical_repr(raw_val));
                 // Scrub any archived declared field with the same name so a later Unset cannot resurrect it.
+                // The field adopts the extra when it is declared again, so a new extra changes it as well.
                 for f in tdef.fields() {
-                    if f.name == *fname && next.fields.remove(&f.id).is_some() {
+                    if f.name == *fname && (next.fields.remove(&f.id).is_some() || extra_changed) {
                         changed_fields.insert(f.id);
                     }
                 }
-                if !next.extra.get(fname).is_some_and(|cur| cur.identical_repr(raw_val)) {
+                if extra_changed {
                     changed_fields.insert(crate::row::EXTRA_BLOB_FIELD_ID);
                     next.extra.insert(fname.clone(), raw_val.clone());
                 }
@@ -240,12 +244,16 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                 ));
             }
         }
+        // Writing the values an entity already has is no change: no new timestamp, hook, watch or feed entry.
+        if changed_fields.is_empty() {
+            return Ok(());
+        }
         next.header.updated_seq = self.commit_seq();
         next.header.updated_at_ms = self.now_ms;
         next.header.field_count = (next.fields.len() + preserved_blobs.len()) as u16;
 
-        self.write_row_and_blobs(key, Some((&old_raw, &old_row)), &next, &preserved_blobs)?;
-        self.update_ref_in_for_row(key, Some(&old_row), Some(&next))?;
+        write_row_and_blobs(&mut self.txn, &self.engine.dbs, key, Some((&old_raw, &old_row)), &next, &preserved_blobs)?;
+        update_ref_in_for_row(&mut self.txn, &self.engine.dbs, key, Some(&old_row), Some(&next))?;
         self.record_pending_entity(key, tdef.id, Some(old_row), Some(next), changed_fields, false);
         Ok(())
     }
@@ -334,25 +342,28 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                             ));
                         }
                         // Scrub any stale extra entry shadowed by a schema-evolved/renamed declared field.
-                        next.extra.remove(fname);
+                        if next.extra.remove(fname).is_some() {
+                            changed_fields.insert(crate::row::EXTRA_BLOB_FIELD_ID);
+                        }
                         if next.fields.remove(&fdef.id).is_some() {
                             changed_fields.insert(fdef.id);
                         }
                     } else {
+                        // Whatever is stored can be removed, even if the type no longer accepts such a field.
+                        let had_extra = next.extra.remove(fname).is_some();
+                        if had_extra {
+                            changed_fields.insert(crate::row::EXTRA_BLOB_FIELD_ID);
+                        }
                         let mut matched_archived = false;
                         for f in tdef.fields() {
                             if f.name == *fname {
                                 matched_archived = true;
-                                if next.fields.remove(&f.id).is_some() {
+                                if next.fields.remove(&f.id).is_some() || had_extra {
                                     changed_fields.insert(f.id);
                                 }
                             }
                         }
-                        if matched_archived || tdef.additional_fields {
-                            if next.extra.remove(fname).is_some() {
-                                changed_fields.insert(crate::row::EXTRA_BLOB_FIELD_ID);
-                            }
-                        } else {
+                        if !had_extra && !matched_archived && !tdef.additional_fields {
                             return Err(ElmdbError::new(
                                 ErrorCode::UnknownField,
                                 format!("unknown field '{fname}' on type '{}'", tdef.name),
@@ -360,12 +371,22 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                         }
                     }
                 }
+                if changed_fields.is_empty() {
+                    return Ok(());
+                }
                 next.header.updated_seq = self.commit_seq();
                 next.header.updated_at_ms = self.now_ms;
                 next.header.field_count = (next.fields.len() + preserved_blobs.len()) as u16;
 
-                self.write_row_and_blobs(key, Some((&old_raw, &old_row)), &next, &preserved_blobs)?;
-                self.update_ref_in_for_row(key, Some(&old_row), Some(&next))?;
+                write_row_and_blobs(
+                    &mut self.txn,
+                    &self.engine.dbs,
+                    key,
+                    Some((&old_raw, &old_row)),
+                    &next,
+                    &preserved_blobs,
+                )?;
+                update_ref_in_for_row(&mut self.txn, &self.engine.dbs, key, Some(&old_row), Some(&next))?;
                 self.record_pending_entity(key, tdef.id, Some(old_row), Some(next), changed_fields, false);
                 Ok(())
             }
@@ -391,7 +412,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                     key,
                     TrashTransition::Trash { row: &mut next },
                 )?;
-                self.write_row_and_blobs(key, Some((&old_raw, &old_row)), &next, &[])?;
+                write_row_and_blobs(&mut self.txn, &self.engine.dbs, key, Some((&old_raw, &old_row)), &next, &[])?;
                 self.record_pending_entity(key, type_id, Some(old_row), Some(next), FieldMask::empty(), true);
                 Ok(())
             }
@@ -417,7 +438,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                     key,
                     TrashTransition::Restore { row: &mut next },
                 )?;
-                self.write_row_and_blobs(key, Some((&old_raw, &old_row)), &next, &[])?;
+                write_row_and_blobs(&mut self.txn, &self.engine.dbs, key, Some((&old_raw, &old_row)), &next, &[])?;
                 self.record_pending_entity(key, type_id, Some(old_row), Some(next), FieldMask::empty(), true);
                 Ok(())
             }
@@ -437,41 +458,19 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                 }
 
                 // 3. Remove referrer entries owned by this entity, blobs, ext_id, type_list, and row.
-                self.update_ref_in_for_row(key, Some(&old_row), None)?;
+                update_ref_in_for_row(&mut self.txn, &self.engine.dbs, key, Some(&old_row), None)?;
                 let old_blobs = blob_field_ids_of(&old_raw)?;
                 for fid in old_blobs {
-                    self.txn.del(self.engine.dbs.blobs, &blob_key(key, fid))?;
+                    self.txn.remove(self.engine.dbs.blobs, &blob_key(key, fid))?;
                 }
-                // Purge any primary `dbs.embeddings` rows owned by `key` directly in `Destroy`
-                // so primary storage never leaks orphan embeddings even if a Vector index is
-                // `Failed`/`Degraded` or running under `NoopProjectionSink`.
-                for idx in &self.schema.indexes {
-                    if idx.type_id != type_id {
-                        continue;
-                    }
-                    let IndexKind::Vector { .. } = idx.kind else {
-                        continue;
-                    };
-                    let mut prefix = [0u8; 12];
-                    prefix[0..4].copy_from_slice(&idx.id.0.to_be_bytes());
-                    prefix[4..12].copy_from_slice(&key.to_be_bytes());
-                    let mut to_del = Vec::new();
-                    {
-                        let mut cur = self.txn.cursor(self.engine.dbs.embeddings)?;
-                        let mut step = cur.seek_ge(&prefix)?;
-                        while let Some((k, _)) = step {
-                            if !k.starts_with(&prefix) {
-                                break;
-                            }
-                            to_del.push(k.to_vec());
-                            step = cur.next()?;
-                        }
-                    }
-                    for k in to_del {
-                        self.txn.del(self.engine.dbs.embeddings, &k)?;
+                // Purge the embeddings of declared and retained vector indexes here, so primary storage
+                // never leaks them even if an index is `Failed`/`Degraded` or runs under `NoopProjectionSink`.
+                for idx in self.schema.indexes.iter().chain(&self.schema.retained_vectors) {
+                    if idx.type_id == type_id && idx.kind.vector_dims().is_some() {
+                        delete_entity_embeddings(&mut self.txn, &self.engine.dbs, idx.id, key)?;
                     }
                 }
-                self.txn.del(self.engine.dbs.ext_id, old_row.header.ext_id.as_bytes())?;
+                self.txn.remove(self.engine.dbs.ext_id, old_row.header.ext_id.as_bytes())?;
                 apply_entity_trash_state(
                     &mut self.txn,
                     &self.engine.dbs,
@@ -479,7 +478,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                     key,
                     TrashTransition::Destroy { was_trashed: old_row.header.is_trashed() },
                 )?;
-                self.txn.del(self.engine.dbs.entities, &key.to_ne_bytes())?;
+                self.txn.remove(self.engine.dbs.entities, &key.to_ne_bytes())?;
 
                 self.record_pending_entity(key, type_id, Some(old_row), None, FieldMask::empty(), true);
                 Ok(())
@@ -513,8 +512,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                 // Enforce cardinality and reject duplicate parallel edges on single-valued cardinalities.
                 self.check_cardinality(&rdef, src, dst)?;
 
-                // Enforce acyclicity via zero-String-allocation `FxHashSet<u64>` DFS.
-                if rdef.acyclic && (src == dst || self.reachable_via(rdef.id, dst, src)?) {
+                if rdef.acyclic && closes_cycle_in_txn(&self.txn, &self.engine.dbs, rdef.id, src, dst)? {
                     return Err(ElmdbError::new(
                         ErrorCode::CycleDetected,
                         format!("linking '{}' would introduce a cycle", rdef.name),
@@ -569,8 +567,8 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                 Ok(())
             }
             WireOp::Unlink { source, rel_kind, target } => {
-                // Validate in the exact same order as `WireOp::Link`: resolve targets and relation
-                // name first, then load headers, check active types, and reject trashed entities.
+                // Removing an edge asks less than adding one: only the source must be writable. A trashed
+                // target, a target of an archived type or an archived relation must not pin the edge.
                 let src = self.resolve_target(source, slots)?;
                 let dst_filter = match target {
                     Some(t) => Some(self.resolve_target(t, slots)?),
@@ -579,7 +577,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                 let kind_filter = match rel_kind {
                     Some(name) => Some(
                         self.schema
-                            .relation_by_name(name)
+                            .relation_by_name_any(name)
                             .ok_or_else(|| {
                                 ElmdbError::new(ErrorCode::UnknownRelation, format!("unknown relation '{name}'"))
                             })?
@@ -588,45 +586,14 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                     None => None,
                 };
                 let src_hdr = self.load_row_header(src)?;
-                let dst_hdr = match dst_filter {
-                    Some(d) => Some(self.load_row_header(d)?),
-                    None => None,
-                };
                 let _ = require_active_type(&self.schema, src_hdr.type_id)?;
-                if let Some(ref dh) = dst_hdr {
-                    let _ = require_active_type(&self.schema, dh.type_id)?;
-                }
-                if src_hdr.is_trashed() || dst_hdr.as_ref().is_some_and(RowHeader::is_trashed) {
-                    return Err(ElmdbError::new(ErrorCode::EntityTrashed, "cannot unlink a trashed entity"));
+                if src_hdr.is_trashed() {
+                    return Err(ElmdbError::new(
+                        ErrorCode::EntityTrashed,
+                        format!("cannot unlink from trashed entity '{}'", src_hdr.ext_id),
+                    ));
                 }
                 let to_delete = self.find_outgoing_edges(src, kind_filter, dst_filter)?;
-                // Wildcard `Unlink` (`rel_kind: None` or `target: None`) must enforce the same
-                // active-relation, active-target-type, and non-trashed-target invariants on every
-                // matched edge atomically before deleting any edge.
-                if kind_filter.is_none() || dst_filter.is_none() {
-                    for &rel_key in &to_delete {
-                        let Some(raw) = self.txn.get(self.engine.dbs.relations, &rel_key.to_ne_bytes())? else {
-                            continue;
-                        };
-                        let edge = PackedEdge::decode(rel_key, &raw)?;
-                        if kind_filter.is_none() && self.schema.relation_by_id(edge.kind).is_none_or(|r| r.archived) {
-                            return Err(ElmdbError::new(
-                                ErrorCode::UnknownRelation,
-                                format!("cannot unlink archived relation kind {}", edge.kind.0),
-                            ));
-                        }
-                        if dst_filter.is_none() {
-                            let dh = self.load_row_header(edge.dst)?;
-                            let _ = require_active_type(&self.schema, dh.type_id)?;
-                            if dh.is_trashed() {
-                                return Err(ElmdbError::new(
-                                    ErrorCode::EntityTrashed,
-                                    "cannot unlink a trashed entity",
-                                ));
-                            }
-                        }
-                    }
-                }
                 for rel_key in to_delete {
                     self.delete_edge_by_key(rel_key)?;
                 }
@@ -727,35 +694,6 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
         )
     }
 
-    pub(super) fn write_row_and_blobs(
-        &mut self,
-        key: EntityKey,
-        old: Option<(&[u8], &PackedRow)>,
-        next: &PackedRow,
-        preserved_blobs: &[(FieldId, usize)],
-    ) -> Result<()> {
-        let prev_blobs: FxHashSet<FieldId> = match old {
-            Some((old_raw, _)) => blob_field_ids_of(old_raw)?.into_iter().collect(),
-            None => FxHashSet::default(),
-        };
-        let enc = encode_row_with_reuse_preserving_blobs(next, old, preserved_blobs)?;
-        let new_blob_set: FxHashSet<FieldId> = enc.blob_field_ids.iter().copied().collect();
-
-        // `encode_row_with_reuse_preserving_blobs` emits only newly spilled or changed blobs;
-        // unchanged already-spilled blobs remain untouched in `dbs.blobs`.
-        for (fid, blob_bytes) in enc.blobs {
-            self.txn.put(self.engine.dbs.blobs, &blob_key(key, fid), &blob_bytes)?;
-        }
-        // Delete any previously spilled blobs that are no longer spilled or were unset.
-        for old_fid in prev_blobs {
-            if !new_blob_set.contains(&old_fid) {
-                self.txn.del(self.engine.dbs.blobs, &blob_key(key, old_fid))?;
-            }
-        }
-        self.txn.put(self.engine.dbs.entities, &key.to_ne_bytes(), &enc.row_bytes)?;
-        Ok(())
-    }
-
     pub(super) fn validate_and_resolve_field(
         &self,
         fdef: &FieldDef,
@@ -833,17 +771,47 @@ pub(super) fn apply_entity_trash_state<W: KvMut>(
         }
         TrashTransition::Trash { row } => {
             row.header.set_trashed(true);
-            txn.del(dbs.adj, &type_membership_key(type_id, key, false))?;
+            txn.remove(dbs.adj, &type_membership_key(type_id, key, false))?;
             txn.put(dbs.adj, &type_membership_key(type_id, key, true), &[])?;
         }
         TrashTransition::Restore { row } => {
             row.header.set_trashed(false);
-            txn.del(dbs.adj, &type_membership_key(type_id, key, true))?;
+            txn.remove(dbs.adj, &type_membership_key(type_id, key, true))?;
             txn.put(dbs.adj, &type_membership_key(type_id, key, false), &[])?;
         }
         TrashTransition::Destroy { was_trashed } => {
-            txn.del(dbs.adj, &type_membership_key(type_id, key, was_trashed))?;
+            txn.remove(dbs.adj, &type_membership_key(type_id, key, was_trashed))?;
         }
     }
+    Ok(())
+}
+
+pub(super) fn write_row_and_blobs<W: KvMut>(
+    txn: &mut W,
+    dbs: &SystemDbs,
+    key: EntityKey,
+    old: Option<(&[u8], &PackedRow)>,
+    next: &PackedRow,
+    preserved_blobs: &[(FieldId, usize)],
+) -> Result<()> {
+    let prev_blobs: FxHashSet<FieldId> = match old {
+        Some((old_raw, _)) => blob_field_ids_of(old_raw)?.into_iter().collect(),
+        None => FxHashSet::default(),
+    };
+    let enc = encode_row_with_reuse_preserving_blobs(next, old, preserved_blobs)?;
+    let new_blob_set: FxHashSet<FieldId> = enc.blob_field_ids.iter().copied().collect();
+
+    // `encode_row_with_reuse_preserving_blobs` emits only newly spilled or changed blobs;
+    // unchanged already-spilled blobs remain untouched in `dbs.blobs`.
+    for (fid, blob_bytes) in enc.blobs {
+        txn.put(dbs.blobs, &blob_key(key, fid), &blob_bytes)?;
+    }
+    // Delete any previously spilled blobs that are no longer spilled or were unset.
+    for old_fid in prev_blobs {
+        if !new_blob_set.contains(&old_fid) {
+            txn.remove(dbs.blobs, &blob_key(key, old_fid))?;
+        }
+    }
+    txn.put(dbs.entities, &key.to_ne_bytes(), &enc.row_bytes)?;
     Ok(())
 }

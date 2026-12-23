@@ -144,9 +144,7 @@ let operationElapsedMs;
 if (mode === 'seed') {
   const db = Database.open(source, {
     schema: workload.schema,
-    durability: 'grouped',
     buildPolicy: 'eager',
-    mapSizeBytes: 512 * 1024 * 1024,
   });
   try {
     for (let first = 0; first < workload.rows; first += 500) {
@@ -191,7 +189,7 @@ if (mode === 'seed') {
   operationElapsedMs = performance.now() - opStart;
 } else {
   const readOnly = mode === 'check' || mode === 'backup' || mode === 'dump';
-  const db = Database.open(source, { readOnly, durability: 'grouped' });
+  const db = Database.open(source, { readOnly });
   try {
     if (mode === 'check') {
       const report = db.check();

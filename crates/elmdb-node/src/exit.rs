@@ -8,7 +8,8 @@
 //! - **A worker thread's end** runs its environment's cleanup hook, which closes the databases that environment opened.
 //!
 //! A signal that kills the process runs neither. A database a unit still holds is left as it is, since the unit's
-//! transaction is the unit's to end; a later open at the same path clears what it left.
+//! transaction is the unit's to end; a later open at the same path clears what it left. When the unit's own callback
+//! ended the process, it is left at once: the unit can't end any more.
 
 use std::os::raw::c_int;
 use std::sync::{Arc, Mutex, Once, Weak};
@@ -24,6 +25,35 @@ const CLOSE_WAIT: Duration = Duration::from_secs(1);
 /// Every database this binary opened in the process, for the exit handler
 static PROCESS: Mutex<Vec<Weak<elmdb::Database>>> = Mutex::new(Vec::new());
 static AT_EXIT: Once = Once::new();
+
+/// The databases that wait for a JavaScript callback to return, by address: once for each such callback. The thread-locals
+/// that know a thread's units are gone when the exit handler runs, since C's `exit` destroys them first.
+static CALLING_BACK: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// Kept while a database waits for a JavaScript callback of a unit, a read or a hook to return
+pub struct CallingBack(usize);
+
+impl CallingBack {
+    /// `address` is the database's, from [`address`].
+    pub fn new(address: usize) -> Self {
+        CALLING_BACK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(address);
+        Self(address)
+    }
+}
+
+impl Drop for CallingBack {
+    fn drop(&mut self) {
+        let mut calling = CALLING_BACK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(last) = calling.iter().rposition(|address| *address == self.0) {
+            calling.remove(last);
+        }
+    }
+}
+
+/// What tells one open database from another in [`CallingBack`]
+pub fn address(db: &elmdb::Database) -> usize {
+    std::ptr::from_ref(db) as usize
+}
 
 unsafe extern "C" {
     fn atexit(handler: extern "C" fn()) -> c_int;
@@ -43,8 +73,11 @@ extern "C" fn close_at_process_exit() {
         let open = std::mem::take(&mut *PROCESS.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         // On Windows `exit` has ended every other thread before this runs, each database's sync and index threads
         // among them, so the close waits on none of them
+        let calling = CALLING_BACK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         for db in open.iter().filter_map(Weak::upgrade) {
-            let _ = db.close_at_exit(CLOSE_WAIT);
+            // A callback that runs now is the one that ended the process: what waits for it would wait in vain
+            let wait = if calling.contains(&address(&db)) { Duration::ZERO } else { CLOSE_WAIT };
+            let _ = db.close_at_exit(wait);
         }
     });
 }

@@ -2326,8 +2326,7 @@ fn batch3_watch_settlement_xproc_maint_future_ids_trashed_graph_trigram_phrase_a
     assert!(ts_sp.is_empty(), "shortestPath from trashed LiteralKeys seed must be empty, got {ts_sp:?}");
 
     // -------------------------------------------------------------------------
-    // 7. P1-11: Dropping and re-adding a Vector index produces clean empty recall
-    //    (physical `dbs.embeddings` purge is directly asserted in `vector_and_rank_dst.rs`!)
+    // 7. P1-11: Dropping and re-adding a Vector index gives it back the embeddings stored for it.
     // -------------------------------------------------------------------------
     let mut dropped_vec_schema = schema.clone();
     dropped_vec_schema.types.get_mut("Note").unwrap().indexes.remove("emb");
@@ -2338,7 +2337,7 @@ fn batch3_watch_settlement_xproc_maint_future_ids_trashed_graph_trigram_phrase_a
     else {
         panic!("expected Ids");
     };
-    assert!(after_readd.is_empty(), "dropped vector index must have purged primary embeddings: {after_readd:?}");
+    assert_eq!(after_readd, vec!["n1", "n2"], "dropping a vector index must not delete embeddings");
 
     // 8. P2-3: `db.flush()` dirties a Vector watch ONLY when pending vector work actually flushed,
     //    and leaves settled watches untouched when idle!

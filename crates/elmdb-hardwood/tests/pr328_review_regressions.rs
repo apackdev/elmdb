@@ -71,10 +71,11 @@ fn c1_aborted_write_rollback_does_not_destroy_or_alias_concurrent_reader_subdb_h
     store.close();
 }
 
-/// C2: Two-case reader policy — only the owner thread reads directly; foreign threads route through
-/// the actor and NEVER open/leak a thread-local `hardwood::Db` (`own-*` lock file / mmap).
+/// C2: Two-case reader policy — only the owner thread reads directly; every other thread is served by
+/// the store's few reader threads and NEVER opens/leaks a `hardwood::Db` (`own-*` lock file / mmap) of its own.
 #[test]
 fn c2_foreign_thread_reads_do_not_leak_thread_local_hardwood_handles() {
+    const WORKERS: usize = 12;
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(HardwoodKvStore::open(dir.path(), false).unwrap());
     {
@@ -96,32 +97,35 @@ fn c2_foreign_thread_reads_do_not_leak_thread_local_hardwood_handles() {
     let _ = store.with_read(|ro| ro.open_subdb_existing("t", DbFlags::DEFAULT)).unwrap();
     let own_before_foreign = own_files(dir.path());
 
-    // Spawn 2 foreign worker threads that stay alive (simulating a worker threadpool) after reading.
+    // Foreign worker threads read one after another and stay alive (simulating a worker threadpool).
     let (done_tx, done_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
-    let store_worker = Arc::clone(&store);
-    let worker = std::thread::spawn(move || {
-        let got = store_worker
-            .with_read(|ro| {
-                let h = ro.open_subdb_existing("t", DbFlags::DEFAULT)?.unwrap();
-                Ok::<_, StorageError>(ro.get(h, b"a")?.map(|b| b.into_owned()))
-            })
-            .unwrap();
-        assert_eq!(got.as_deref(), Some(b"1".as_slice()));
-        done_tx.send(()).unwrap();
-        let _ = release_rx.recv();
-    });
-
-    done_rx.recv().unwrap();
-    let own_after_foreign = own_files(dir.path());
-    assert_eq!(
-        own_after_foreign, own_before_foreign,
-        "foreign thread with_read must route via actor and never create a leaked per-thread own-* handle"
-    );
+    let mut release = Vec::new();
+    let mut workers = Vec::new();
+    for _ in 0..WORKERS {
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (store_worker, done_tx) = (Arc::clone(&store), done_tx.clone());
+        workers.push(std::thread::spawn(move || {
+            let got = store_worker
+                .with_read(|ro| {
+                    let h = ro.open_subdb_existing("t", DbFlags::DEFAULT)?.unwrap();
+                    Ok::<_, StorageError>(ro.get(h, b"a")?.map(|b| b.into_owned()))
+                })
+                .unwrap();
+            assert_eq!(got.as_deref(), Some(b"1".as_slice()));
+            done_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        }));
+        release.push(release_tx);
+        done_rx.recv().unwrap();
+    }
+    let opened = own_files(dir.path()) - own_before_foreign;
+    assert!((1..=4).contains(&opened), "{WORKERS} foreign threads opened {opened} own-* handles between them");
 
     store.close();
-    let _ = release_tx.send(());
-    worker.join().unwrap();
+    drop(release);
+    for worker in workers {
+        worker.join().unwrap();
+    }
 }
 
 /// C3: `HardwoodError::SnapshotExpired` must map to a dedicated `StorageError` / `ErrorCode`

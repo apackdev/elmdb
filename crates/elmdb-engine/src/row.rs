@@ -3,7 +3,7 @@
 //! Hybrid Packed-Row + 4 KiB out-of-line blob encoding (`PackedRow`) and `PackedEdge`.
 //!
 //! Layout guarantees:
-//! - Single `MDB_INTEGERKEY` lookup reads all row metadata + inline fields (`<= 4 KiB` each,
+//! - One lookup by `EntityKey` reads all row metadata + inline fields (`<= 4 KiB` each,
 //!   total inline payload capped at `16 KiB` by spilling largest fields first to `blobs`).
 //! - `ExtraFields` (`additionalFields: true`) also respects the 4 KiB spill ceiling, spilling
 //!   to `blobs` under the reserved `EXTRA_BLOB_FIELD_ID = FieldId(0)`.
@@ -11,7 +11,7 @@
 //!   single-field access without decompressing or decoding sibling fields.
 //! - Large inline fields (`>= FIELD_ZSTD_THRESHOLD`) and large inline `ExtraFields` are
 //!   zstd-compressed individually (`FIELD_FLAG_ZSTD` / `FLAG_EXTRA_ZSTD`) rather than
-//!   compressing the whole row, so small/projected fields read directly from the mmap slice.
+//!   compressing the whole row, so small/projected fields read directly from the stored bytes.
 //! - Bounded streaming zstd decompression prevents 4 GiB upfront-allocation OOM bombs on
 //!   corrupted length headers.
 
@@ -146,7 +146,7 @@ pub enum ScalarRef<'a> {
 /// Zero-copy or owned decoded field value returned by `PackedRowRef::get_field_ref`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DecodedFieldRef<'a> {
-    /// Borrowed directly from the mmap row slice (uncompressed inline scalar field, zero heap allocation).
+    /// Borrowed directly from the stored row (uncompressed inline scalar field, zero heap allocation).
     Borrowed(ScalarRef<'a>),
     /// Owned value (decompressed zstd inline field, out-of-line blob, or nested array/object).
     Owned(CanonicalValue),
@@ -172,7 +172,7 @@ impl DecodedFieldRef<'_> {
     }
 }
 
-/// Zero-copy borrowed view over an encoded `PackedRow` slice (e.g. an LMDB mmap slice).
+/// Zero-copy borrowed view over the encoded bytes of a `PackedRow`.
 ///
 /// Parses the fixed 40-byte header, `ext_id`, `FieldDir` bounds, and inline `ExtraFields`
 /// bounds once in O(1) with zero heap allocations, enabling repeated O(log F) field lookups
@@ -1808,7 +1808,7 @@ fn decompress_blob(stored: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
     }
 }
 
-/// Primary edge record stored in `relations` (`MDB_INTEGERKEY`: `RelKey(u64)`).
+/// Primary edge record stored in `relations` under its `RelKey(u64)`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PackedEdge {
     pub key: RelKey,

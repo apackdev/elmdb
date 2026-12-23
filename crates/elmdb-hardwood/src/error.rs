@@ -155,7 +155,7 @@ impl From<HardwoodError> for StorageError {
                 StorageError::DurabilityFailed(format!("commit {seq:?} is not yet durable"))
             }
             HardwoodError::StorageFull(msg) => StorageError::StorageFull(msg),
-            HardwoodError::ValueTooLarge(_) => StorageError::BadValSize { len: 0 },
+            HardwoodError::ValueTooLarge(_) => StorageError::InvalidArgument(err.to_string()),
             HardwoodError::SnapshotExpired(msg) => StorageError::SnapshotExpired(msg),
             HardwoodError::Io(io_err) => StorageError::Io(io_err),
             HardwoodError::DataReplaced { known_epoch, current_epoch } => StorageError::DataReplaced(format!(

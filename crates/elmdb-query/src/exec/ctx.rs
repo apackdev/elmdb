@@ -13,6 +13,21 @@ impl ExecBudgets<'_> {
     }
 }
 
+pub(super) fn open_index_ro<R: KvRead>(
+    txn: &R,
+    meta: Option<&SnapshotMetaCache>,
+    schema: &CompiledSchema,
+    index_id: IndexId,
+) -> Result<Option<SubDbHandle>> {
+    if let Some(meta) = meta {
+        return meta.open_index_ro(txn, schema, index_id);
+    }
+    let def = schema
+        .index_by_id(index_id)
+        .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", index_id.0)))?;
+    Ok(txn.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT)?)
+}
+
 /// Execution context carrying MVCC RO or active RW snapshot, pinned schema, budgets, read recorder, and `EXPLAIN`.
 pub(super) struct ExecCtx<'a, R: KvRead> {
     pub(super) scope: Option<LockScopeId>,
@@ -45,6 +60,35 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
     /// to acquire dependencies on indexes the planner might discard.
     pub(super) fn may_estimate(&self) -> bool {
         self.txn.is_read_only() && !self.txn.tracks_reads()
+    }
+
+    /// Names the step that finds the first rows. Steps run from the source outwards, so the first
+    /// one to say so is the start of the query.
+    pub(super) fn starts_at(&mut self, path: &str) {
+        if self.explain.access_path.is_empty() {
+            self.explain.access_path = path.to_owned();
+        }
+    }
+
+    pub(super) fn reads_index_id(&mut self, id: IndexId) {
+        if let Some(def) = self.schema.index_by_id(id) {
+            self.reads_index(def);
+        }
+    }
+
+    pub(super) fn reads_index(&mut self, def: &IndexDef) {
+        let kind = match &def.kind {
+            IndexKind::Value { .. } => "ValueIndex",
+            IndexKind::Order { .. } => "OrderIndex",
+            IndexKind::Text { .. } => "TextIndex",
+            IndexKind::Trigram { .. } => "TrigramIndex",
+            IndexKind::Vector { .. } => "VectorIndex",
+            IndexKind::Rank { .. } => "RankIndex",
+        };
+        self.starts_at(&format!("{kind}({})", def.name));
+        if !self.explain.chosen_indexes.contains(&def.name) {
+            self.explain.chosen_indexes.push(def.name.clone());
+        }
     }
 
     #[inline]
@@ -88,15 +132,7 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
     }
 
     pub(super) fn open_index_ro(&self, index_id: IndexId) -> Result<Option<SubDbHandle>> {
-        if let Some(meta) = self.meta_cache {
-            return meta.open_index_ro(self.txn, self.schema, index_id);
-        }
-        let def = self
-            .schema
-            .index_by_id(index_id)
-            .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", index_id.0)))?;
-        let handle = self.txn.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT)?;
-        Ok(handle)
+        open_index_ro(self.txn, self.meta_cache, self.schema, index_id)
     }
 
     #[inline]
@@ -211,6 +247,7 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
             let (hdr, _) = decode_row_header_ref(raw)?;
             return Ok(Some((hdr.type_id, hdr.is_trashed())));
         }
+        self.explain.rows_scanned += 1;
         if !self.cache_raw_rows {
             return self.txn.get_with(self.dbs.entities, &key.to_ne_bytes(), |raw| {
                 let (hdr, _) = decode_row_header_ref(raw)?;
@@ -230,15 +267,19 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
         Ok(Some((type_id, trashed)))
     }
 
+    /// Finds the slot of a shared field on this entity, and records the dependency on that slot.
+    /// An entity never changes type, so its other fields cannot affect the outcome.
     pub(super) fn resolve_slot(&mut self, key: EntityKey, binding: FieldId) -> Result<Option<FieldId>> {
         if !self.schema.is_query_binding(binding) {
             return Ok(Some(binding));
         }
-        self.recorder.record_point_entity_all_fields(key);
-        let Some((ty, _)) = self.read_header_meta(key)? else {
-            return Ok(None);
-        };
-        Ok(self.schema.physical_field(ty, binding))
+        let slot = self.read_header_meta(key)?.and_then(|(ty, _)| self.schema.physical_field(ty, binding));
+        let mut mask = FieldMask::empty();
+        if let Some(slot) = slot {
+            mask.insert(slot);
+        }
+        self.recorder.record_point_entity(key, &mask);
+        Ok(slot)
     }
 
     /// Reads a single declared `FieldId` zero-copy from `raw_row_cache` or `PackedRowRef`,
@@ -407,7 +448,7 @@ pub(super) fn charge_plan_cursors(mut node: &LogicalNode, budget: &mut ScanBudge
 
 /// Heap owned by a value beyond its slot. Nested vectors own full
 /// CanonicalValue slots even when the wire payload is a single boolean.
-pub(super) fn value_payload_bytes(v: &CanonicalValue) -> usize {
+pub fn value_payload_bytes(v: &CanonicalValue) -> usize {
     match v {
         CanonicalValue::String(s) | CanonicalValue::DanglingRef(s) => s.len(),
         CanonicalValue::Bytes(b) => b.len(),
@@ -476,6 +517,7 @@ pub(super) fn precompile_filter_regexes(expr: &FilterExpr, cache: &mut FxHashMap
         FilterExpr::Eq(..)
         | FilterExpr::Ne(..)
         | FilterExpr::In(..)
+        | FilterExpr::SameIds { .. }
         | FilterExpr::Range { .. }
         | FilterExpr::IsPresent(..)
         | FilterExpr::IsNull(..)

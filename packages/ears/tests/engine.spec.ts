@@ -228,7 +228,10 @@ describe('@elmdb/ears engine, batches, hooks, schema evolution & durability', ()
         buildPolicy: 'eager',
       });
       engine.create('Task', { title: 'Rename me', done: false }, 't-1');
-      expect(engine.admin.renameField('Task', 'title', 'heading')).toBe(2);
+      const { schemaEpoch } = engine.admin.stats();
+      const renamed = engine.admin.renameField('Task', 'title', 'heading');
+      expect(renamed).toBeGreaterThan(schemaEpoch);
+      expect(engine.admin.stats().schemaEpoch).toBe(renamed);
       expect(engine.get('t-1')?.fields['heading']).toBe('Rename me');
 
       const gotSchema = engine.admin.getSchema();
@@ -431,6 +434,29 @@ describe('@elmdb/ears engine, batches, hooks, schema evolution & durability', ()
 
     unsub();
     watch.stop();
+  });
+
+  it('gives an aborted commit the error its hook threw as cause, so a caller can tell why', () => {
+    class QuotaError extends Error {
+      constructor(readonly left: number) {
+        super(`only ${left} left`);
+      }
+    }
+    const engine = createEarsEngine({ database: temps.open({ schema: baseSchema }).database });
+    const thrown = new QuotaError(3);
+    engine.beforeCommit(['Task'], () => { throw thrown; });
+    const writes = [
+      () => engine.create('Task', { title: 'a', done: false }),
+      () => engine.transact(() => { engine.create('Task', { title: 'b', done: false }); }),
+    ];
+    for (const write of writes) {
+      expect(write).toThrowError(expect.objectContaining({ code: 'HOOK_ABORTED', message: 'only 3 left' }));
+      try {
+        write();
+      } catch (error) {
+        expect((error as EarsError).cause).toBe(thrown);
+      }
+    }
   });
 
   it('preserves JS error messages from throwing beforeCommit hooks and clears pending N-API exceptions (P1-12) and avoids phantom sequence on rolled-back nested transact (P1-15)', () => {
@@ -1635,4 +1661,56 @@ describe('@elmdb/ears engine, batches, hooks, schema evolution & durability', ()
     expect(fsErr.path).toBeUndefined();
     expect(fsErr.declaredBy).toBeUndefined();
   });
+});
+
+it('the idle timer of autoMaintain does not keep Node running, and still does its work', async () => {
+  const { setTimeout, clearTimeout } = globalThis;
+  const clocks = {
+    'the default clock': undefined,
+    'a clock with setTimeout': { now: Date.now, setTimeout, clearTimeout: (handle: unknown) => clearTimeout(handle as NodeJS.Timeout) },
+  };
+  // Only the timers that keep Node running are listed.
+  const keeping = (): number => process.getActiveResourcesInfo().filter(kind => kind === 'Timeout').length;
+  for (const [name, clock] of Object.entries(clocks)) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ears-idle-'));
+    const database = openDatabase({ path: dir, schema: baseSchema });
+    try {
+      let slices = 0;
+      const drive = database.driveBackgroundWork.bind(database);
+      database.driveBackgroundWork = max => {
+        slices += 1;
+        return drive(max);
+      };
+      const before = keeping();
+      createEarsEngine({ database, autoMaintain: { idleIntervalMs: 5 }, ...(clock && { clock }) });
+      expect(keeping() - before, name).toBe(0);
+      await expect.poll(() => slices, { message: name }).toBeGreaterThan(2);
+    } finally {
+      database.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+it('lists and purges the embeddings of an index that is no longer declared', () => {
+  const { database } = temps.open();
+  const { admin, ...engine } = createEarsEngine({ database });
+  const schema = (indexes: NonNullable<NonNullable<Schema['types']>[string]['indexes']>): Schema => ({
+    types: { Note: { fields: { title: { type: 'string' } }, indexes } },
+    relations: {},
+  });
+  admin.setSchema(schema({ byMeaning: { kind: 'vector', fields: ['title'], dims: 2 } }));
+  engine.create('Note', { title: 'one' }, 'n1');
+  engine.setEmbeddings('byMeaning', 'n1', [[1, 0]]);
+  expect(admin.retainedVectors()).toEqual([]);
+
+  admin.setSchema(schema({}));
+  const retained = [{ typeName: 'Note', indexName: 'byMeaning', dims: 2, embeddings: 1 }];
+  expect(admin.retainedVectors()).toEqual(retained);
+  expect(() => admin.purgeRetainedVectors('Note', 'other')).toThrow(
+    expect.objectContaining({ name: 'EarsError', code: 'UNKNOWN_INDEX' }),
+  );
+  expect(admin.retainedVectors()).toEqual(retained);
+  expect(admin.purgeRetainedVectors('Note', 'byMeaning')).toBe(1);
+  expect(admin.retainedVectors()).toEqual([]);
 });

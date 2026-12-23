@@ -9,6 +9,14 @@ pub(super) struct TypeMergeLeg {
     pub(super) done: bool,
 }
 
+/// Direction and starting point of a stream that yields rows in entity-key order. The default is
+/// every row, ascending.
+#[derive(Clone, Copy, Default)]
+pub(super) struct KeyOrder {
+    pub(super) reverse: bool,
+    pub(super) after: Option<EntityKey>,
+}
+
 pub(super) enum StreamOp {
     Vec(VecStreamOp),
     TypeScan {
@@ -53,7 +61,7 @@ pub(super) enum StreamOp {
     },
     Filter {
         input: Box<StreamOp>,
-        expr: FilterExpr,
+        filter: RowFilter,
         include_trashed: bool,
         in_batch: Box<KeyBatch>,
         in_pos: usize,
@@ -217,11 +225,33 @@ impl StreamOp {
         Self::from_vec(Vec::new())
     }
 
+    pub(super) fn filter(self, expr: FilterExpr, include_trashed: bool) -> Self {
+        Self::Filter {
+            input: Box::new(self),
+            filter: RowFilter::new(expr),
+            include_trashed,
+            in_batch: Box::default(),
+            in_pos: 0,
+        }
+    }
+
     pub(super) fn with_limit(self, limit: Option<u64>) -> Self {
         match limit {
             Some(remaining) => Self::Limit { input: Box::new(self), remaining },
             None => self,
         }
+    }
+
+    /// Drop the first `skip` rows, one batch at a time.
+    pub(super) fn skip<R: KvRead>(mut self, ctx: &mut ExecCtx<'_, R>, mut skip: u64) -> Result<Self> {
+        let mut batch = KeyBatch::default();
+        while skip != 0 {
+            if !self.next_batch(ctx, skip.min(BATCH_SIZE as u64) as u16, &mut batch)? {
+                return Ok(Self::empty());
+            }
+            skip -= u64::from(batch.len);
+        }
+        Ok(self)
     }
 
     pub(super) fn next_batch<R: KvRead>(
@@ -400,6 +430,10 @@ impl StreamOp {
                         Ok(())
                     })?;
 
+                    if !ctx.cache_raw_rows {
+                        // Rows kept for a later step count when it uses them.
+                        ctx.explain.rows_scanned += present_in_window.len() as u64;
+                    }
                     for &ek in window {
                         *pos += 1;
                         // Record existence dependency even when absent so creating/destroying `ek` invalidates watches!
@@ -441,6 +475,7 @@ impl StreamOp {
                         let visible = if *include_trashed {
                             true
                         } else {
+                            ctx.explain.rows_scanned += 1;
                             let (hdr, _) = decode_row_header_ref(&v)?;
                             !hdr.is_trashed()
                         };
@@ -494,7 +529,7 @@ impl StreamOp {
                 ctx.explain.batches_pulled += 1;
                 Ok(true)
             }
-            Self::Filter { input, expr, include_trashed, in_batch, in_pos } => {
+            Self::Filter { input, filter, include_trashed, in_batch, in_pos } => {
                 // Scale initial upstream pull to downstream demand (`cap`) and double up to
                 // `BATCH_SIZE` only when refills are needed — avoids pulling 256 index keys to
                 // answer `LIMIT 10` when the filter passes most rows.
@@ -511,7 +546,7 @@ impl StreamOp {
                     let sc = in_batch.scores[*in_pos];
                     *in_pos += 1;
                     ctx.check_cancel()?;
-                    if eval_predicate(ctx, ek, expr, *include_trashed)? {
+                    if eval_predicate(ctx, ek, filter, *include_trashed)? {
                         out.push(ek, sc);
                     }
                 }
@@ -652,8 +687,8 @@ pub(super) fn eval_stream<R: KvRead>(
 ) -> Result<StreamOp> {
     ctx.check_cancel()?;
     match node {
-        LogicalNode::Source(src) => eval_source(ctx, src, limit_hint),
-        LogicalNode::Filter { input, expr } => eval_filter(ctx, input, expr, limit_hint),
+        LogicalNode::Source(src) => eval_source(ctx, src, KeyOrder::default(), limit_hint),
+        LogicalNode::Filter { input, expr } => eval_filter(ctx, input, expr, None, limit_hint),
         LogicalNode::Score { input, spec } => eval_score(ctx, input, spec, limit_hint),
         LogicalNode::Traverse { input, spec } => eval_traverse(ctx, input, spec),
         LogicalNode::Distinct { input } => {
@@ -680,19 +715,21 @@ pub(super) fn eval_stream<R: KvRead>(
 pub(super) fn eval_source<R: KvRead>(
     ctx: &mut ExecCtx<'_, R>,
     src: &SourceSpec,
+    order: KeyOrder,
     limit_hint: Option<u64>,
 ) -> Result<StreamOp> {
     if limit_hint == Some(0) {
         return Ok(StreamOp::empty());
     }
+    ctx.starts_at(if matches!(src, SourceSpec::LiteralKeys(_)) { "Ids" } else { "PrimaryScan" });
     match src {
         SourceSpec::Type { type_id, include_trashed } => {
             ctx.recorder.record_type_scan(*type_id);
             let op = StreamOp::TypeScan {
                 type_id: *type_id,
                 include_trashed: *include_trashed,
-                reverse: false,
-                boundary: None,
+                reverse: order.reverse,
+                boundary: order.after,
                 pending: Vec::new(),
                 pending_pos: 0,
                 done: false,
@@ -708,19 +745,24 @@ pub(super) fn eval_source<R: KvRead>(
                 ctx.recorder.record_type_scan(tid);
                 legs.push(TypeMergeLeg {
                     type_id: tid,
-                    boundary: None,
+                    boundary: order.after,
                     pending: Vec::new(),
                     pending_pos: 0,
                     done: false,
                 });
             }
-            let op =
-                StreamOp::TypesMerge { legs, include_trashed: *include_trashed, reverse: false, last_emitted: None };
+            let op = StreamOp::TypesMerge {
+                legs,
+                include_trashed: *include_trashed,
+                reverse: order.reverse,
+                last_emitted: None,
+            };
             Ok(op.with_limit(limit_hint))
         }
         SourceSpec::AllEntities { include_trashed } => {
             ctx.recorder.record_all_entities();
-            let op = StreamOp::AllEntities { include_trashed: *include_trashed, after_key: None, done: false };
+            debug_assert!(!order.reverse, "the entity table is only read in ascending order");
+            let op = StreamOp::AllEntities { include_trashed: *include_trashed, after_key: order.after, done: false };
             Ok(op.with_limit(limit_hint))
         }
         SourceSpec::LiteralKeys(keys) => {

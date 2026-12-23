@@ -2,7 +2,7 @@ import type { BatchResult, QueryAnswer, QuerySpec, RelationRow, TransactOptions 
 import { type SyncCallback, type BatchSlot, type BatchWriter, type LinkOptions } from './batch.ts';
 import type { CommitDelta, EdgeDirection, TransactReceipt } from './database.ts';
 import type { BeforeCommitHook, EarsAdmin, EarsEngine, ClosureWatchHandle } from './engine.ts';
-import type { EntityRow, QueryBuilder, SourceOptions } from './query.ts';
+import type { AsyncQueryOptions, EmbeddingVector, EntityRow, QueryBuilder, SourceOptions } from './query.ts';
 import type { WatchController } from './watch.ts';
 
 /**
@@ -42,7 +42,9 @@ export function asEntityId<TName extends string>(id: string): EARS.EntityId<TNam
 
 /** Compile-time schema contract accepted by `defineEars<TSchema>`. */
 export interface EarsSchemaShape {
+  /** The fields of each entity type, by its name. */
   readonly entities: { readonly [typeName: string]: object };
+  /** The names of the relations, as a union of strings. */
   readonly relations?: string;
 }
 
@@ -96,74 +98,127 @@ export type TypedBeforeCommitHook<TSchema extends EarsSchemaShape> = (
 
 /** Strongly typed options for `TypedEars.getEdges`. */
 export interface TypedGetEdgesOptions<TSchema extends EarsSchemaShape> {
+  /** The kind of relation. Default: every kind. */
   readonly relKind?: RelationKindName<TSchema>;
+  /** Whether the relations leave the entity, arrive at it, or either. Default: `'out'`. */
   readonly dir?: EdgeDirection;
+  /** The entity at the other end. Default: any. */
   readonly targetId?: EARS.EntityId<EntityTypeName<TSchema>>;
 }
 
+/** A relation returned by `TypedEars.getEdges`, with IDs that can be passed on to any typed call. */
+export type TypedRelationRow<TSchema extends EarsSchemaShape> = Omit<RelationRow, 'relKind' | 'sourceId' | 'targetId'> & {
+  readonly relKind: RelationKindName<TSchema>;
+  readonly sourceId: EARS.EntityId<EntityTypeName<TSchema>>;
+  readonly targetId: EARS.EntityId<EntityTypeName<TSchema>>;
+};
+
 /** Strongly typed `BatchWriter` scoped to `TSchema`. */
 export interface TypedBatchWriter<TSchema extends EarsSchemaShape> {
+  /**
+   * Creates an entity, with a generated ID unless `externalId` gives one. The slot stands for it in later calls of this
+   * batch.
+   */
   create<TName extends EntityTypeName<TSchema>>(
     typeName: TName,
     fields: TSchema['entities'][TName],
-    externalId?: EARS.UpsertId<TName>,
+    externalId?: EARS.UpsertId<NoInfer<TName>>,
   ): EARS.TypedBatchSlot<TName>;
+  /**
+   * Changes the fields that `fields` names. `null` is stored as a value, and a field that holds `undefined` is left as
+   * it is.
+   */
   patch<TName extends EntityTypeName<TSchema>>(
     target: EARS.EntityId<TName> | EARS.TypedBatchSlot<TName>,
     fields: Partial<TSchema['entities'][TName]>,
   ): this;
+  /**
+   * Creates the entity `row.id` with the other fields of `row`, or changes those fields if it exists. Fields that `row`
+   * does not name stay as they are.
+   */
   upsert<TName extends EntityTypeName<TSchema>>(
     typeName: TName,
-    row: { readonly id: EARS.UpsertId<TName> } & Omit<Partial<TSchema['entities'][TName]>, 'id'>,
+    row: { readonly id: EARS.UpsertId<NoInfer<TName>> } & Omit<Partial<TSchema['entities'][TName]>, 'id'>,
   ): this;
+  /** Removes these fields. Only optional ones can be removed. */
   unset<TName extends EntityTypeName<TSchema>>(
     target: EARS.EntityId<TName> | EARS.TypedBatchSlot<TName>,
     fields: ReadonlyArray<Extract<keyof TSchema['entities'][TName], string>>,
   ): this;
+  /** Hides an entity from queries until `restore()`. `get()` still returns it, with `trashed: true`. */
   trash(target: EARS.EntityId<EntityTypeName<TSchema>> | EARS.TypedBatchSlot<EntityTypeName<TSchema>>): this;
+  /** Takes an entity out of the trash. */
   restore(target: EARS.EntityId<EntityTypeName<TSchema>> | EARS.TypedBatchSlot<EntityTypeName<TSchema>>): this;
+  /** Deletes an entity for good, together with its relations. */
   destroy(target: EARS.EntityId<EntityTypeName<TSchema>> | EARS.TypedBatchSlot<EntityTypeName<TSchema>>): this;
+  /**
+   * Adds a relation from `source` to `target`. With `manyToMany` each call adds one more. Otherwise a second one
+   * between the same two throws `RELATION_ALREADY_EXISTS`.
+   */
   link(
     source: EARS.EntityId<EntityTypeName<TSchema>> | EARS.TypedBatchSlot<EntityTypeName<TSchema>>,
     relKind: RelationKindName<TSchema>,
     target: EARS.EntityId<EntityTypeName<TSchema>> | EARS.TypedBatchSlot<EntityTypeName<TSchema>>,
     opts?: LinkOptions,
   ): this;
+  /** Removes the `relKind` relations from `source` to `target`. A missing or undefined argument throws; `unlinkAll` is the wide form. */
   unlink(
     source: EARS.EntityId<EntityTypeName<TSchema>> | EARS.TypedBatchSlot<EntityTypeName<TSchema>>,
-    relKind?: RelationKindName<TSchema>,
-    target?: EARS.EntityId<EntityTypeName<TSchema>> | EARS.TypedBatchSlot<EntityTypeName<TSchema>>,
+    relKind: RelationKindName<TSchema>,
+    target: EARS.EntityId<EntityTypeName<TSchema>> | EARS.TypedBatchSlot<EntityTypeName<TSchema>>,
   ): this;
+  /** Removes every relation leaving `source`, of every kind. */
+  unlinkAll(
+    source: EARS.EntityId<EntityTypeName<TSchema>> | EARS.TypedBatchSlot<EntityTypeName<TSchema>>,
+  ): this;
+  /** Removes every `relKind` relation leaving `source`. An undefined `relKind` throws. */
+  unlinkAll(
+    source: EARS.EntityId<EntityTypeName<TSchema>> | EARS.TypedBatchSlot<EntityTypeName<TSchema>>,
+    relKind: RelationKindName<TSchema>,
+  ): this;
+  /** The number of operations so far. */
   readonly length: number;
 }
 
 /** Strongly typed query entrypoints scoped to `TSchema`. */
 export interface TypedQueryRoot<TSchema extends EarsSchemaShape> {
+  /** Starts a query for the entities of one type. */
   of<TName extends EntityTypeName<TSchema>>(
     typeName: TName,
     opts?: SourceOptions,
   ): QueryBuilder<TypedEntityRow<TSchema, TName>>;
+  /** Starts a query for the entities of any of these types. */
   ofTypes<TName extends EntityTypeName<TSchema>>(
     typeNames: readonly TName[],
     opts?: SourceOptions,
   ): QueryBuilder<TypedEntityRow<TSchema, TName>>;
+  /** Starts a query for the entities of every type. Their fields are not typed. */
   allEntities(opts?: SourceOptions): QueryBuilder<EntityRow>;
+  /** Starts a query for these entities, in this order. An ID that no entity has is left out. */
   ids<TName extends EntityTypeName<TSchema>>(
     ids: ReadonlyArray<EARS.EntityId<TName>>,
   ): QueryBuilder<TypedEntityRow<TSchema, TName>>;
+  /** Runs a `QuerySpec`, such as one from `toSpec()`. */
   raw(spec: QuerySpec): QueryAnswer;
-  rawAsync(spec: QuerySpec): Promise<QueryAnswer>;
+  /** Runs a `QuerySpec` on Node's worker pool. */
+  rawAsync(spec: QuerySpec, opts?: AsyncQueryOptions): Promise<QueryAnswer>;
 }
 
 /** Strongly typed EARS facade returned by `defineEars<TSchema>(getEngine)`. */
 export interface TypedEars<TSchema extends EarsSchemaShape> {
+  /** The engine that `defineEars` was given. */
   readonly engine: () => EarsEngine;
+  /** Queries, starting from `query.of(typeName)`. */
   readonly query: TypedQueryRoot<TSchema>;
+  /** The engine's `watches`. */
   readonly watches: () => WatchController;
+  /** The engine's `admin`. */
   readonly admin: () => EarsAdmin;
+  /** The entity with this ID, trashed or not, or `null`. */
   get<TName extends EntityTypeName<TSchema>>(
     id: EARS.EntityId<TName>,
   ): TypedEntityRow<TSchema, TName> | null;
+  /** One field of an entity: `null` if that is its value, `undefined` if there is no such entity or value. */
   getField<
     TName extends EntityTypeName<TSchema>,
     TField extends Extract<keyof TSchema['entities'][TName], string>,
@@ -171,58 +226,94 @@ export interface TypedEars<TSchema extends EarsSchemaShape> {
     id: EARS.EntityId<TName>,
     field: TField,
   ): DecodedValue<TSchema['entities'][TName][TField]> | undefined;
+  /** The relations of an entity. Default: those that leave it. */
   getEdges(
     id: EARS.EntityId<EntityTypeName<TSchema>>,
     opts?: TypedGetEdgesOptions<TSchema>,
-  ): RelationRow[];
+  ): TypedRelationRow<TSchema>[];
+  /** Creates an entity and returns its ID, which is generated unless `externalId` gives one. */
   create<TName extends EntityTypeName<TSchema>>(
     typeName: TName,
     fields: TSchema['entities'][TName],
-    externalId?: EARS.UpsertId<TName>,
+    externalId?: EARS.UpsertId<NoInfer<TName>>,
   ): EARS.EntityId<TName>;
+  /**
+   * Changes the fields that `fields` names. `null` is stored as a value, and a field that holds `undefined` is left as
+   * it is.
+   */
   patch<TName extends EntityTypeName<TSchema>>(
     id: EARS.EntityId<TName>,
     fields: Partial<TSchema['entities'][TName]>,
   ): BatchResult;
+  /**
+   * Creates the entity `row.id` with the other fields of `row`, or changes those fields if it exists. Fields that `row`
+   * does not name stay as they are.
+   */
   upsert<TName extends EntityTypeName<TSchema>>(
     typeName: TName,
-    row: { readonly id: EARS.UpsertId<TName> } & Omit<Partial<TSchema['entities'][TName]>, 'id'>,
+    row: { readonly id: EARS.UpsertId<NoInfer<TName>> } & Omit<Partial<TSchema['entities'][TName]>, 'id'>,
   ): BatchResult;
+  /** Removes these fields. Only optional ones can be removed. */
   unset<TName extends EntityTypeName<TSchema>>(
     id: EARS.EntityId<TName>,
     fields: ReadonlyArray<Extract<keyof TSchema['entities'][TName], string>>,
   ): BatchResult;
+  /** Hides an entity from queries until `restore()`. `get()` still returns it, with `trashed: true`. */
   trash(id: EARS.EntityId<EntityTypeName<TSchema>>): BatchResult;
+  /** Takes an entity out of the trash. */
   restore(id: EARS.EntityId<EntityTypeName<TSchema>>): BatchResult;
+  /** Deletes an entity for good, together with its relations. */
   destroy(id: EARS.EntityId<EntityTypeName<TSchema>>): BatchResult;
+  /**
+   * Adds a relation from `sourceId` to `targetId`. With `manyToMany` each call adds one more. Otherwise a second one
+   * between the same two throws `RELATION_ALREADY_EXISTS`.
+   */
   link(
     sourceId: EARS.EntityId<EntityTypeName<TSchema>>,
     relKind: RelationKindName<TSchema>,
     targetId: EARS.EntityId<EntityTypeName<TSchema>>,
     opts?: LinkOptions,
   ): BatchResult;
+  /** Removes the `relKind` relations from `sourceId` to `targetId`. A missing or undefined argument throws; `unlinkAll` is the wide form. */
   unlink(
     sourceId: EARS.EntityId<EntityTypeName<TSchema>>,
-    relKind?: RelationKindName<TSchema>,
-    targetId?: EARS.EntityId<EntityTypeName<TSchema>>,
+    relKind: RelationKindName<TSchema>,
+    targetId: EARS.EntityId<EntityTypeName<TSchema>>,
   ): BatchResult;
+  /** Removes every relation leaving `sourceId`, of every kind. Relations that point at it stay. */
+  unlinkAll(sourceId: EARS.EntityId<EntityTypeName<TSchema>>): BatchResult;
+  /** Removes every `relKind` relation leaving `sourceId`. An undefined `relKind` throws. */
+  unlinkAll(sourceId: EARS.EntityId<EntityTypeName<TSchema>>, relKind: RelationKindName<TSchema>): BatchResult;
+  /** Sets the vectors of an entity in a vector index, in place of those it had. */
   setEmbeddings(
     indexName: string,
     id: EARS.EntityId<EntityTypeName<TSchema>>,
-    vectors: ReadonlyArray<ReadonlyArray<number>>,
+    vectors: ReadonlyArray<EmbeddingVector>,
   ): void;
+  /** As `EarsEngine.batch()`: makes all writes of `fn` in one commit. */
   batch(fn: (batch: TypedBatchWriter<TSchema>) => void): BatchResult;
+  /** As `EarsEngine.read()`: runs `fn` on one snapshot. */
   read<T>(fn: SyncCallback<T>): T;
+  /** As `EarsEngine.transact()`: runs `fn` in a write transaction, which a throw rolls back. */
   transact<T>(fn: SyncCallback<T>, opts?: TransactOptions): T;
+  /** As `EarsEngine.transactWithReceipt()`: a `transact()` that also returns its commit. */
   transactWithReceipt<T>(fn: SyncCallback<T>, opts?: TransactOptions): TransactReceipt<T>;
+  /** The latest commit. */
   lastCommit(): number;
+  /** Adds 1 to a stored counter and returns it. The first is 1. */
   nextCounter(name: string): number;
+  /** The value of a stored counter, or 0. */
   getCounter(name: string): number;
+  /** Sets a stored counter. */
   setCounter(name: string, value: number): void;
+  /**
+   * As `EarsEngine.beforeCommit()`: calls `callback` in every commit that changes these types. Returns what ends that.
+   */
   beforeCommit(
     typeNames: readonly EntityTypeName<TSchema>[] | null,
     callback: TypedBeforeCommitHook<TSchema>,
   ): () => void;
+  /** As `EarsEngine.watch()`: calls `heard` with what `read` returns, now and whenever that may have changed. */
   watch<T>(read: SyncCallback<T>, heard: (value: T, commit: number) => void): ClosureWatchHandle;
 }
 
@@ -253,8 +344,8 @@ export function defineEars<TSchema extends EarsSchemaShape>(
     raw(spec) {
       return getEngine().query.raw(spec);
     },
-    rawAsync(spec) {
-      return getEngine().query.rawAsync(spec);
+    rawAsync(spec, opts) {
+      return getEngine().query.rawAsync(spec, opts);
     },
   };
 
@@ -273,7 +364,7 @@ export function defineEars<TSchema extends EarsSchemaShape>(
       return getEngine().getField(id, field) as DecodedValue<TSchema['entities'][TName][TField]> | undefined;
     },
     getEdges(id, opts) {
-      return getEngine().getEdges(id, opts);
+      return getEngine().getEdges(id, opts) as TypedRelationRow<TSchema>[];
     },
     create<TName extends EntityTypeName<TSchema>>(
       typeName: TName,
@@ -305,6 +396,9 @@ export function defineEars<TSchema extends EarsSchemaShape>(
     },
     unlink(sourceId, relKind, targetId) {
       return getEngine().unlink(sourceId, relKind, targetId);
+    },
+    unlinkAll(...args: [sourceId: string, relKind?: string]) {
+      return getEngine().unlinkAll(...(args as [string, string]));
     },
     setEmbeddings(indexName, id, vectors) {
       getEngine().setEmbeddings(indexName, id, vectors);

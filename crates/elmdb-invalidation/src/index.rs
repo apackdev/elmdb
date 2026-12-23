@@ -6,11 +6,11 @@ use std::cmp::Ordering;
 use std::collections::VecDeque;
 
 use elmdb_engine::{
-    CommitDeltaSummary, CompiledSchema, CrossProcCommitSummary, EdgeDelta, Engine, EntityKey, FieldId, IndexId,
-    IndexKind, PackedRow, RelKindId, TypeId,
+    CommitDeltaSummary, CompiledSchema, CrossProcCommitSummary, EdgeDelta, Engine, EntityDelta, EntityKey, FieldId,
+    IndexId, IndexKind, PackedEdge, PackedRow, RelKindId, TypeId, TypeMask,
 };
 use elmdb_projections::value;
-use elmdb_query::{EdgeDir, OrderDir, compare_values_total, hash_canonical_value};
+use elmdb_query::{EdgeDir, OrderDir, compare_values_total, hash_canonical_value, value_payload_bytes};
 use elmdb_storage::{Clock, KvStore};
 use elmdb_wire::{CanonicalValue, Result};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -19,10 +19,13 @@ use crate::read_set::{CoalescedRange, EdgeAdjWatch, PointWatch, ReadSet, TopKWat
 
 /// Capacity of the in-process `CommitRing` used to catch up lock-free MVCC readers after query completion.
 pub const COMMIT_RING_CAP: usize = 1024;
-/// Maximum total entity/edge/sub-DB deltas retained across all entries in `CommitRing`.
-/// Keeps an open `Database` strictly O(1) memory even during bulk imports while preserving the
-/// full `COMMIT_RING_CAP` window for single-entity commits and fail-safe dirtying on overflow.
+/// Maximum total entity/edge/sub-DB deltas retained across all entries in `CommitRing`, so replay
+/// for one late reader stays bounded. Overflow marks readers dirty instead of dropping a change.
 pub const COMMIT_RING_MAX_DELTAS: usize = 4096;
+/// Maximum estimated heap held by the deltas in `CommitRing` (4 MiB). A delta carries its whole row
+/// before and after the commit, so counts alone would let one streamed text field pin hundreds of
+/// megabytes. Readers older than the retained window are marked dirty.
+pub const COMMIT_RING_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Dense Owner BitSet for O(1) `touched_bitset` short-circuiting in `stab()`
@@ -495,6 +498,7 @@ impl TopKWatchIndex {
 struct WatchEntry {
     owner_idx: u32,
     all_entities: bool,
+    entity_created: bool,
     type_scans: Vec<TypeId>,
     point_entities: Vec<(EntityKey, PointWatch)>,
     indexed_eqs: Vec<(IndexId, u64)>,
@@ -519,6 +523,7 @@ struct CommitRingEntry {
     seq: u64,
     maint_seq: u64,
     delta_count: usize,
+    bytes: usize,
     payload: CommitRingPayload,
 }
 
@@ -533,6 +538,8 @@ pub struct InvalidationStats {
     pub latest_schema_epoch: u64,
     pub latest_maint_seq: u64,
     pub ring_len: usize,
+    /// Estimated heap held by the retained commits, at most [`COMMIT_RING_MAX_BYTES`].
+    pub ring_bytes: usize,
 }
 
 /// Two-tier live-query invalidation index with lock-free MVCC `CommitRing` catch-up
@@ -547,6 +554,8 @@ pub struct InvalidationIndex {
 
     // Tier 1 structural inverted maps.
     all_entities_watchers: FxHashSet<WatchId>,
+    /// Watches that resolved an ID to nothing.
+    creation_watchers: FxHashSet<WatchId>,
     by_type: FxHashMap<TypeId, FxHashSet<WatchId>>,
     by_point: FxHashMap<EntityKey, FxHashMap<WatchId, (u32, PointWatch)>>,
     by_indexed_eq: FxHashMap<(IndexId, u64), FxHashSet<WatchId>>,
@@ -568,6 +577,7 @@ pub struct InvalidationIndex {
     ring_dropped_seq_up_to: u64,
     ring_dropped_maint_up_to: u64,
     ring_deltas: usize,
+    ring_bytes: usize,
     ring: VecDeque<CommitRingEntry>,
 
     // Reusable scratch bitset for zero-alloc `stab` deduplication.
@@ -603,11 +613,17 @@ impl InvalidationIndex {
             latest_schema_epoch: self.latest_schema_epoch,
             latest_maint_seq: self.latest_maint_seq,
             ring_len: self.ring.len(),
+            ring_bytes: self.ring_bytes,
         }
     }
 
     pub fn latest_seq(&self) -> u64 {
         self.latest_seq
+    }
+
+    /// The newest `(commit_seq, maint_seq, schema_epoch)` it has heard of.
+    pub fn clocks(&self) -> (u64, u64, u64) {
+        (self.latest_seq, self.latest_maint_seq, self.latest_schema_epoch)
     }
 
     pub fn latest_schema_epoch(&self) -> u64 {
@@ -631,6 +647,9 @@ impl InvalidationIndex {
     fn remove_entry_from_tables(&mut self, watch_id: WatchId, entry: &WatchEntry) {
         if entry.all_entities {
             self.all_entities_watchers.remove(&watch_id);
+        }
+        if entry.entity_created {
+            self.creation_watchers.remove(&watch_id);
         }
         for &tid in &entry.type_scans {
             if let Some(set) = self.by_type.get_mut(&tid) {
@@ -770,6 +789,9 @@ impl InvalidationIndex {
         if read_set.all_entities {
             self.all_entities_watchers.insert(watch_id);
         }
+        if read_set.entity_created {
+            self.creation_watchers.insert(watch_id);
+        }
         for &tid in &type_scans {
             self.by_type.entry(tid).or_default().insert(watch_id);
         }
@@ -808,6 +830,7 @@ impl InvalidationIndex {
         let entry = WatchEntry {
             owner_idx,
             all_entities: read_set.all_entities,
+            entity_created: read_set.entity_created,
             type_scans,
             point_entities,
             indexed_eqs,
@@ -883,12 +906,14 @@ impl InvalidationIndex {
         self.ring_dropped_seq_up_to = self.latest_seq;
         self.ring_dropped_maint_up_to = self.latest_maint_seq;
         self.ring_deltas = 0;
+        self.ring_bytes = 0;
         self.ring.clear();
     }
 
     fn evict_oldest_ring_entry(&mut self) {
         if let Some(evicted) = self.ring.pop_front() {
             self.ring_deltas = self.ring_deltas.saturating_sub(evicted.delta_count);
+            self.ring_bytes = self.ring_bytes.saturating_sub(evicted.bytes);
             match evicted.payload {
                 CommitRingPayload::SubDbWrite { .. } => {
                     self.ring_dropped_maint_up_to = self.ring_dropped_maint_up_to.max(evicted.maint_seq);
@@ -900,22 +925,32 @@ impl InvalidationIndex {
         }
     }
 
-    fn push_ring(&mut self, seq: u64, maint_seq: u64, delta_count: usize, payload: CommitRingPayload) {
-        debug_assert!(delta_count <= COMMIT_RING_MAX_DELTAS);
+    /// Retains one commit, evicting the oldest until it fits. A commit that exceeds a limit on its
+    /// own becomes a barrier: `payload` is never built, and every older reader is marked dirty.
+    fn push_ring(
+        &mut self,
+        seq: u64,
+        maint_seq: u64,
+        delta_count: usize,
+        bytes: usize,
+        payload: impl FnOnce() -> CommitRingPayload,
+    ) {
+        if delta_count > COMMIT_RING_MAX_DELTAS || bytes > COMMIT_RING_MAX_BYTES {
+            self.record_full_invalidation(seq, maint_seq, self.latest_schema_epoch);
+            return;
+        }
         self.latest_seq = self.latest_seq.max(seq);
         self.latest_maint_seq = self.latest_maint_seq.max(maint_seq);
         while !self.ring.is_empty()
             && (self.ring.len() >= COMMIT_RING_CAP
-                || self.ring_deltas.saturating_add(delta_count) > COMMIT_RING_MAX_DELTAS)
+                || self.ring_deltas.saturating_add(delta_count) > COMMIT_RING_MAX_DELTAS
+                || self.ring_bytes.saturating_add(bytes) > COMMIT_RING_MAX_BYTES)
         {
             self.evict_oldest_ring_entry();
         }
         self.ring_deltas = self.ring_deltas.saturating_add(delta_count);
-        self.ring.push_back(CommitRingEntry { seq, maint_seq, delta_count, payload });
-    }
-
-    fn skip_oversized_ring_entry(&mut self, seq: u64, maint_seq: u64) {
-        self.record_full_invalidation(seq, maint_seq, self.latest_schema_epoch);
+        self.ring_bytes = self.ring_bytes.saturating_add(bytes);
+        self.ring.push_back(CommitRingEntry { seq, maint_seq, delta_count, bytes, payload: payload() });
     }
 
     /// Processes an in-process committed `CommitDeltaSummary`, appends it to `CommitRing`,
@@ -951,11 +986,9 @@ impl InvalidationIndex {
             self.record_full_invalidation(missing_up_to, prev_maint, summary.schema_epoch);
         }
         let delta_count = summary.entity_deltas.len().saturating_add(summary.edge_deltas.len()).max(1);
-        if delta_count > COMMIT_RING_MAX_DELTAS {
-            self.skip_oversized_ring_entry(summary.seq, summary.maint_seq);
-        } else {
-            self.push_ring(summary.seq, summary.maint_seq, delta_count, CommitRingPayload::Local(summary.clone()));
-        }
+        self.push_ring(summary.seq, summary.maint_seq, delta_count, commit_heap_bytes(summary), || {
+            CommitRingPayload::Local(summary.clone())
+        });
 
         if seq_gap {
             return self.all_watch_ids();
@@ -968,46 +1001,20 @@ impl InvalidationIndex {
         let num_owners = self.next_owner_idx as usize;
         self.scratch_touched.reset(num_owners);
 
-        // 1. `AllEntities` watchers (any entity or edge delta invalidates).
-        if !summary.entity_deltas.is_empty() || !summary.edge_deltas.is_empty() {
-            for &wid in &self.all_entities_watchers {
-                if let Some(we) = self.watches.get(&wid)
-                    && self.scratch_touched.set(we.owner_idx)
-                {
-                    out.push(wid);
-                }
+        // 1. Membership: `AllEntities`, `TypeScan(type_id)` and watches on an absent ID.
+        let membership = MembershipChange::of(summary);
+        let all_entities = (!membership.types.is_empty()).then_some(&self.all_entities_watchers);
+        let created = membership.created.then_some(&self.creation_watchers);
+        let scans = self.by_type.iter().filter(|(tid, _)| membership.types.contains(**tid)).map(|(_, set)| set);
+        for &wid in all_entities.into_iter().chain(created).chain(scans).flatten() {
+            if let Some(we) = self.watches.get(&wid)
+                && self.scratch_touched.set(we.owner_idx)
+            {
+                out.push(wid);
             }
         }
 
-        // 2. `TypeScan(type_id)` watchers.
-        match summary.touched_types.specific_ids() {
-            Some(ids) => {
-                for tid in ids {
-                    if let Some(set) = self.by_type.get(&tid) {
-                        for &wid in set {
-                            if let Some(we) = self.watches.get(&wid)
-                                && self.scratch_touched.set(we.owner_idx)
-                            {
-                                out.push(wid);
-                            }
-                        }
-                    }
-                }
-            }
-            None => {
-                for set in self.by_type.values() {
-                    for &wid in set {
-                        if let Some(we) = self.watches.get(&wid)
-                            && self.scratch_touched.set(we.owner_idx)
-                        {
-                            out.push(wid);
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3. `PointEntity(ek, fields)` watchers — true field-level precision!
+        // 2. `PointEntity(ek, fields)` watchers — true field-level precision!
         for delta in &summary.entity_deltas {
             if let Some(map) = self.by_point.get(&delta.key) {
                 for (&wid, (owner_idx, pw)) in map {
@@ -1021,7 +1028,7 @@ impl InvalidationIndex {
             }
         }
 
-        // 4. `EdgeAdj(entity, rel_kinds, dir)` watchers.
+        // 3. `EdgeAdj(entity, rel_kinds, dir)` watchers.
         for ed in &summary.edge_deltas {
             let (src, dst) = edge_endpoints(ed);
             if let Some(src_ek) = src
@@ -1054,7 +1061,7 @@ impl InvalidationIndex {
             }
         }
 
-        // 4b. `TopKWatermark(type_id, field_id, dir, boundary)` watchers — O(log W + k_matched)!
+        // 4. `TopKWatermark(type_id, field_id, dir, boundary)` watchers — O(log W + k_matched)!
         if !self.by_topk.is_empty() {
             for delta in &summary.entity_deltas {
                 let Some(field_map) = self.by_topk.get_mut(&delta.type_id) else {
@@ -1180,41 +1187,64 @@ impl InvalidationIndex {
 
     /// Notifies a direct index tree write outside `execute_batch` (e.g., `set_entity_embeddings` or background vector/rank drain).
     pub fn notify_subdb_write(&mut self, seq: u64, schema_epoch: u64, index_id: IndexId, key: &[u8]) -> Vec<WatchId> {
-        self.notify_subdb_write_at_maint(seq, schema_epoch, 0, index_id, key)
+        let last = self.latest_maint_seq;
+        self.notify_subdb_writes_at_maint(seq, schema_epoch, (last, last.saturating_add(1)), &[index_id], key)
     }
 
     pub fn notify_subdb_write_at_maint(
         &mut self,
         seq: u64,
         schema_epoch: u64,
-        maint_seq: u64,
+        maint: (u64, u64),
         index_id: IndexId,
         key: &[u8],
     ) -> Vec<WatchId> {
+        self.notify_subdb_writes_at_maint(seq, schema_epoch, maint, &[index_id], key)
+    }
+
+    /// Notifies one maintenance write that touched several indexes. They share one `maint_seq`, so
+    /// separate notifications would drop every index after the first as already seen.
+    ///
+    /// `maint` is the maintenance sequence before and after the write. If the one before is not the last that was heard
+    /// of, a write was missed.
+    pub fn notify_subdb_writes_at_maint(
+        &mut self,
+        seq: u64,
+        schema_epoch: u64,
+        (last_maint, maint_seq): (u64, u64),
+        index_ids: &[IndexId],
+        key: &[u8],
+    ) -> Vec<WatchId> {
+        if index_ids.is_empty() {
+            return Vec::new();
+        }
         let prev_seq = self.latest_seq;
         let prev_maint = self.latest_maint_seq;
         let prev_epoch = self.latest_schema_epoch;
 
         // Ignore stale delayed receipts already superseded by a newer catch-up, schema change, or barrier.
-        if maint_seq > 0 && maint_seq <= prev_maint && seq <= prev_seq && schema_epoch <= prev_epoch {
+        if maint_seq <= prev_maint && seq <= prev_seq && schema_epoch <= prev_epoch {
             return Vec::new();
         }
 
         let schema_changed = schema_epoch != prev_epoch;
         let seq_gap = seq > prev_seq;
-        let effective_maint = if maint_seq > 0 { maint_seq } else { prev_maint.saturating_add(1) };
-        let maint_gap = effective_maint > prev_maint.saturating_add(1);
+        let maint_gap = last_maint != prev_maint;
 
         if seq_gap || maint_gap || schema_changed {
-            self.record_full_invalidation(seq, effective_maint, schema_epoch);
+            self.record_full_invalidation(seq, maint_seq, schema_epoch);
             return self.all_watch_ids();
         }
-        self.push_ring(seq, effective_maint, 1, CommitRingPayload::SubDbWrite { index_id, key: key.to_vec() });
-
         let mut out = Vec::new();
-        if let Some(arena) = self.slot_arenas.get_mut(&index_id) {
-            self.scratch_touched.reset(self.next_owner_idx as usize);
-            arena.stab_key(key, &mut self.scratch_touched, &mut out);
+        self.scratch_touched.reset(self.next_owner_idx as usize);
+        for &index_id in index_ids {
+            self.push_ring(seq, maint_seq, 1, key.len(), || CommitRingPayload::SubDbWrite {
+                index_id,
+                key: key.to_vec(),
+            });
+            if let Some(arena) = self.slot_arenas.get_mut(&index_id) {
+                arena.stab_key(key, &mut self.scratch_touched, &mut out);
+            }
         }
         out
     }
@@ -1230,7 +1260,8 @@ impl InvalidationIndex {
     }
 
     /// Resets hub clocks and drops the commit ring directly to `(new_seq, new_maint, new_epoch)`
-    /// after whole-database replacement, `clear()`, `reset()`, or `adopt_replacement()`.
+    /// after whole-database replacement, `clear()`, `reset()`, or `adopt_replacement()`, or a
+    /// recovery that lost commits.
     ///
     /// Unlike `record_full_invalidation`, this assigns directly (without `.max(...)`) so lowering
     /// clocks never strands pre-existing watches or drops subsequent commits, and never invents a
@@ -1242,6 +1273,7 @@ impl InvalidationIndex {
         self.ring_dropped_seq_up_to = new_seq;
         self.ring_dropped_maint_up_to = new_maint;
         self.ring_deltas = 0;
+        self.ring_bytes = 0;
         self.ring.clear();
         self.all_watch_ids()
     }
@@ -1359,11 +1391,9 @@ impl InvalidationIndex {
             return self.all_watch_ids();
         }
         let delta_count = cp.touched_entities.as_ref().map_or(1, Vec::len).max(1);
-        if delta_count > COMMIT_RING_MAX_DELTAS {
-            self.skip_oversized_ring_entry(cp.seq, maint_seq);
-        } else {
-            self.push_ring(cp.seq, maint_seq, delta_count, CommitRingPayload::CrossProc(cp.clone()));
-        }
+        // Type, relation and entity IDs only: no row travels in a cross-process summary.
+        let bytes = (cp.touched_types.len() + cp.touched_rel_kinds.len() + delta_count) * size_of::<EntityKey>();
+        self.push_ring(cp.seq, maint_seq, delta_count, bytes, || CommitRingPayload::CrossProc(cp.clone()));
         if self.watches.is_empty() {
             return Vec::new();
         }
@@ -1371,9 +1401,10 @@ impl InvalidationIndex {
         let mut out = Vec::new();
         self.scratch_touched.reset(self.next_owner_idx as usize);
 
-        // 1. AllEntities watchers.
+        // 1. AllEntities and absent-ID watchers. The journal does not say which entities were
+        //    created or removed, so any write counts here, and any write to the type below.
         if !cp.touched_types.is_empty() || !cp.touched_rel_kinds.is_empty() {
-            for &wid in &self.all_entities_watchers {
+            for &wid in self.all_entities_watchers.iter().chain(&self.creation_watchers) {
                 if let Some(we) = self.watches.get(&wid)
                     && self.scratch_touched.set(we.owner_idx)
                 {
@@ -1478,6 +1509,7 @@ impl InvalidationIndex {
     pub fn clear_all_watches(&mut self) {
         self.watches.clear();
         self.all_entities_watchers.clear();
+        self.creation_watchers.clear();
         self.by_type.clear();
         self.by_point.clear();
         self.by_indexed_eq.clear();
@@ -1499,6 +1531,56 @@ impl InvalidationIndex {
 // ---------------------------------------------------------------------------
 // Helpers shared by live `notify_commit` and `CommitRing` catch-up replay
 // ---------------------------------------------------------------------------
+
+/// The part of a commit that a scan depends on: which entities exist and are live. Every field or
+/// edge that a query reads during a scan has its own dependency on that entity.
+struct MembershipChange {
+    /// Types with an entity created, destroyed, trashed or restored.
+    types: TypeMask,
+    created: bool,
+}
+
+impl MembershipChange {
+    fn of(summary: &CommitDeltaSummary) -> Self {
+        // A summary that cannot name its types cannot rule out a creation either.
+        if summary.touched_types.is_all() {
+            return Self { types: summary.touched_types.clone(), created: true };
+        }
+        let mut change = Self { types: TypeMask::empty(), created: false };
+        for delta in &summary.entity_deltas {
+            let created = delta.before.is_none();
+            if delta.liveness_changed || created || delta.after.is_none() {
+                change.types.insert(delta.type_id);
+                change.created |= created;
+            }
+        }
+        change
+    }
+}
+
+/// Estimates the heap a cloned summary owns. Map nodes are approximated by their entry size.
+fn commit_heap_bytes(summary: &CommitDeltaSummary) -> usize {
+    let row_bytes = |row: &Option<PackedRow>| {
+        row.as_ref().map_or(0, |r| {
+            r.header.ext_id.len()
+                + r.fields.values().map(|v| size_of::<CanonicalValue>() + value_payload_bytes(v)).sum::<usize>()
+                + r.extra
+                    .iter()
+                    .map(|(k, v)| size_of::<(String, CanonicalValue)>() + k.len() + value_payload_bytes(v))
+                    .sum::<usize>()
+        })
+    };
+    let edge_bytes =
+        |edge: &Option<PackedEdge>| edge.as_ref().and_then(|e| e.info.as_ref()).map_or(0, value_payload_bytes);
+    let entities: usize = summary
+        .entity_deltas
+        .iter()
+        .map(|d| size_of::<EntityDelta>() + row_bytes(&d.before) + row_bytes(&d.after))
+        .sum();
+    let edges: usize =
+        summary.edge_deltas.iter().map(|d| size_of::<EdgeDelta>() + edge_bytes(&d.before) + edge_bytes(&d.after)).sum();
+    entities + edges
+}
 
 #[inline]
 fn live_row(row: Option<&PackedRow>) -> Option<&PackedRow> {
@@ -1543,11 +1625,14 @@ fn entry_matches_subdb_key(entry: &WatchEntry, index_id: IndexId, key: &[u8]) ->
 }
 
 fn entry_matches_local_commit(entry: &WatchEntry, schema: &CompiledSchema, summary: &CommitDeltaSummary) -> bool {
-    if entry.all_entities && (!summary.entity_deltas.is_empty() || !summary.edge_deltas.is_empty()) {
-        return true;
-    }
-    if entry.type_scans.iter().any(|tid| summary.touched_types.contains(*tid)) {
-        return true;
+    if entry.all_entities || entry.entity_created || !entry.type_scans.is_empty() {
+        let membership = MembershipChange::of(summary);
+        if (entry.all_entities && !membership.types.is_empty())
+            || (entry.entity_created && membership.created)
+            || entry.type_scans.iter().any(|tid| membership.types.contains(*tid))
+        {
+            return true;
+        }
     }
     for delta in &summary.entity_deltas {
         if entry
@@ -1673,7 +1758,9 @@ fn entry_matches_local_commit(entry: &WatchEntry, schema: &CompiledSchema, summa
 }
 
 fn entry_matches_cross_proc(entry: &WatchEntry, schema: &CompiledSchema, cp: &CrossProcCommitSummary) -> bool {
-    if entry.all_entities && (!cp.touched_types.is_empty() || !cp.touched_rel_kinds.is_empty()) {
+    if (entry.all_entities || entry.entity_created)
+        && (!cp.touched_types.is_empty() || !cp.touched_rel_kinds.is_empty())
+    {
         return true;
     }
     if entry.type_scans.iter().any(|tid| cp.touched_types.contains(tid)) {
@@ -1719,7 +1806,7 @@ fn entry_matches_cross_proc(entry: &WatchEntry, schema: &CompiledSchema, cp: &Cr
 
 #[cfg(test)]
 mod ring_budget_tests {
-    use elmdb_engine::{EntityDelta, FieldMask, PackedEdge, RawSchema, RelKey, TypeMask};
+    use elmdb_engine::{FieldMask, RawSchema, RelKey, RowHeader, TypeMask};
     use elmdb_query::QueryReadRecorder;
 
     use super::*;
@@ -1804,6 +1891,64 @@ mod ring_budget_tests {
         assert_eq!(idx.ring_dropped_seq_up_to, 3);
     }
 
+    /// One patch of a row whose text field holds `len` bytes before and after the commit.
+    fn patch_of_long_text(seq: u64, schema_epoch: u64, len: usize) -> CommitDeltaSummary {
+        let row = || {
+            Some(PackedRow {
+                header: RowHeader::new(TypeId(0), 1, "m".into(), seq, 0, 0, 0),
+                fields: [(FieldId(0), CanonicalValue::String("x".repeat(len)))].into(),
+                extra: Default::default(),
+            })
+        };
+        let mut summary = commit_with_deltas(seq, schema_epoch, 1, 0);
+        let delta = &mut summary.entity_deltas[0];
+        (delta.before, delta.after, delta.liveness_changed) = (row(), row(), false);
+        summary
+    }
+
+    #[test]
+    fn commit_ring_bounds_retained_bytes_when_long_text_is_streamed() {
+        let schema = empty_schema();
+        let epoch = schema.epoch;
+        let mut idx = InvalidationIndex::new(0, epoch);
+        let len = 100_000;
+        for seq in 1..=COMMIT_RING_CAP as u64 {
+            idx.notify_commit(&schema, &patch_of_long_text(seq, epoch, len));
+            let stats = idx.stats();
+            assert!(stats.ring_bytes <= COMMIT_RING_MAX_BYTES, "commit {seq} retains {} bytes", stats.ring_bytes);
+        }
+        let stats = idx.stats();
+        assert_eq!(stats.ring_len, COMMIT_RING_MAX_BYTES / (2 * len + 200), "the window should stay as long as it can");
+        assert_eq!(idx.ring_dropped_seq_up_to, COMMIT_RING_CAP as u64 - stats.ring_len as u64);
+
+        // Readers the window still covers are matched exactly, older ones are marked dirty.
+        let mut rs = ReadSet::default();
+        rs.record_point_entity(EntityKey(9_999_999), &FieldMask::default());
+        let covered = idx.ring_dropped_seq_up_to;
+        assert!(!idx.register_after_read(WatchId(1), covered, epoch, &rs, &schema).0);
+        assert!(idx.register_after_read(WatchId(2), covered - 1, epoch, &rs, &schema).0);
+
+        idx.reset_clocks_for_replacement(0, 0, epoch);
+        assert_eq!((idx.stats().ring_len, idx.stats().ring_bytes), (0, 0));
+    }
+
+    #[test]
+    fn commit_larger_than_the_ring_is_a_barrier_and_leaves_unrelated_watches_clean() {
+        let schema = empty_schema();
+        let epoch = schema.epoch;
+        let mut idx = InvalidationIndex::new(0, epoch);
+        let mut rs = ReadSet::default();
+        rs.record_point_entity(EntityKey(42_000_000), &FieldMask::default());
+        assert!(!idx.register_after_read(WatchId(1), 0, epoch, &rs, &schema).0);
+        idx.notify_commit(&schema, &commit_with_deltas(1, epoch, 5, 0));
+
+        let dirty = idx.notify_commit(&schema, &patch_of_long_text(2, epoch, COMMIT_RING_MAX_BYTES / 2));
+        assert!(dirty.is_empty(), "a registered watch is matched against the commit itself");
+        assert_eq!((idx.stats().ring_len, idx.stats().ring_bytes), (0, 0));
+        assert!(idx.register_after_read(WatchId(2), 1, epoch, &rs, &schema).0, "a reader before it must rerun");
+        assert!(!idx.register_after_read(WatchId(2), 2, epoch, &rs, &schema).0, "a reader after it is current");
+    }
+
     #[test]
     fn commit_ring_enforces_entry_cap_and_subdb_eviction() {
         let schema = empty_schema();
@@ -1811,7 +1956,7 @@ mod ring_budget_tests {
         let mut idx = InvalidationIndex::new(0, epoch);
 
         // First entry is a SubDbWrite (maint_seq = 1), followed by COMMIT_RING_CAP - 1 single-delta commits.
-        idx.notify_subdb_write_at_maint(0, epoch, 1, IndexId(7), b"k1");
+        idx.notify_subdb_write_at_maint(0, epoch, (0, 1), IndexId(7), b"k1");
         for seq in 1..(COMMIT_RING_CAP as u64) {
             idx.notify_commit(&schema, &commit_with_deltas(seq, epoch, 1, 0));
         }
@@ -1857,6 +2002,110 @@ mod ring_budget_tests {
         // An in-flight reader pinned at seq 1 (< 2) must fail-safely mark dirty.
         let (dirty, _) = idx.register_after_read(WatchId(2), 1, epoch, &rs, &schema);
         assert!(dirty, "in-flight reader before oversized commit must fail-safely mark dirty");
+    }
+
+    #[test]
+    fn scans_and_absent_ids_depend_on_membership_in_live_and_replayed_commits() {
+        let schema = empty_schema();
+        let epoch = schema.epoch;
+        let row = || patch_of_long_text(1, epoch, 1).entity_deltas.remove(0).after;
+        let commit = |before, after, liveness_changed, ty| {
+            let mut summary = commit_with_deltas(1, epoch, 1, 1);
+            summary.touched_types.insert(TypeId(ty));
+            let delta = &mut summary.entity_deltas[0];
+            (delta.before, delta.after, delta.type_id) = (before, after, TypeId(ty));
+            delta.liveness_changed = liveness_changed;
+            delta.changed_fields.insert(FieldId(0));
+            summary
+        };
+        let mut reads = [ReadSet::new(), ReadSet::new(), ReadSet::new()];
+        reads[0].record_type_scan(TypeId(1));
+        reads[1].record_all_entities();
+        reads[2].record_absent_id();
+
+        // Expected matches for a scan of type 1, a scan of all types and an absent ID.
+        for (what, summary, expected) in [
+            ("create", commit(None, row(), true, 1), [true, true, true]),
+            ("create in another type", commit(None, row(), true, 2), [false, true, true]),
+            ("trash or restore", commit(row(), row(), true, 1), [true, true, false]),
+            ("destroy", commit(row(), None, true, 1), [true, true, false]),
+            // The rows alone say as much.
+            ("create, with liveness unmarked", commit(None, row(), false, 1), [true, true, true]),
+            ("destroy, with liveness unmarked", commit(row(), None, false, 1), [true, true, false]),
+            ("write a field and link", commit(row(), row(), false, 1), [false, false, false]),
+        ] {
+            for (read, expected) in reads.iter().zip(expected) {
+                let mut live = InvalidationIndex::new(0, epoch);
+                assert!(!live.register_after_read(WatchId(1), 0, epoch, read, &schema).0);
+                assert_eq!(!live.notify_commit(&schema, &summary).is_empty(), expected, "live: {what}");
+
+                let mut replay = InvalidationIndex::new(0, epoch);
+                replay.notify_commit(&schema, &summary);
+                assert_eq!(
+                    replay.register_after_read(WatchId(1), 0, epoch, read, &schema).0,
+                    expected,
+                    "replay: {what}"
+                );
+
+                // The journal names types, not membership, so another process may only over-report.
+                let cp = CrossProcCommitSummary {
+                    seq: 1,
+                    prev_seq: 0,
+                    schema_epoch: epoch,
+                    touched_types: summary.touched_types.specific_ids().unwrap(),
+                    touched_rel_kinds: Vec::new(),
+                    touched_entities: Some(vec![summary.entity_deltas[0].key]),
+                };
+                let mut other = InvalidationIndex::new(0, epoch);
+                assert!(!other.register_after_read(WatchId(1), 0, epoch, read, &schema).0);
+                let live = !other.apply_cross_proc_summary(&schema, &cp).is_empty();
+                let replayed = other.register_after_read(WatchId(1), 0, epoch, read, &schema).0;
+                assert!(live >= expected && replayed == live, "cross-process: {what}");
+            }
+        }
+
+        // Unregistering leaves no entry behind.
+        let mut idx = InvalidationIndex::new(0, epoch);
+        assert!(!idx.register_after_read(WatchId(1), 0, epoch, &reads[2], &schema).0);
+        assert!(idx.unregister_watch(WatchId(1)));
+        assert!(idx.creation_watchers.is_empty());
+    }
+
+    #[test]
+    fn a_commit_elsewhere_that_only_changed_links_wakes_watches_on_all_entities_and_missing_ids() {
+        let schema = empty_schema();
+        let epoch = schema.epoch;
+        let summary = |touched_rel_kinds| CrossProcCommitSummary {
+            seq: 1,
+            prev_seq: 0,
+            schema_epoch: epoch,
+            touched_types: vec![],
+            touched_rel_kinds,
+            touched_entities: None,
+        };
+        let mut all = ReadSet::new();
+        all.record_all_entities();
+        let mut missing = ReadSet::new();
+        missing.record_absent_id();
+        let reads = [(WatchId(1), &all), (WatchId(2), &missing)];
+
+        // The journal does not say what a commit created, so every one that wrote something counts.
+        for (touched, stale) in [(vec![RelKindId(1)], true), (vec![], false)] {
+            let mut live = InvalidationIndex::new(0, epoch);
+            for (id, read) in reads {
+                assert!(!live.register_after_read(id, 0, epoch, read, &schema).0);
+            }
+            let mut woken = live.apply_cross_proc_summary(&schema, &summary(touched.clone()));
+            woken.sort_unstable();
+            assert_eq!(woken, if stale { vec![WatchId(1), WatchId(2)] } else { vec![] });
+
+            // The same for reads that started before the commit and are registered after it.
+            let mut late = InvalidationIndex::new(0, epoch);
+            assert!(late.apply_cross_proc_summary(&schema, &summary(touched)).is_empty());
+            for (id, read) in reads {
+                assert_eq!(late.register_after_read(id, 0, epoch, read, &schema).0, stale, "{id:?}");
+            }
+        }
     }
 
     #[test]
@@ -3093,7 +3342,9 @@ mod ring_budget_tests {
         all.record_all_entities();
         let mut live = InvalidationIndex::new(1, schema.epoch);
         assert!(!live.register_after_read(WatchId(1), 1, schema.epoch, &all, &schema).0);
-        assert_eq!(live.notify_commit(&schema, &rank_commit), [WatchId(1)]);
+        // A scan reads which entities exist. An edge has its own dependency on both endpoints.
+        assert!(live.notify_commit(&schema, &rank_commit).is_empty());
+        assert!(!replay_matches(rank_commit.clone(), &all));
         for (entity, expected) in [(EntityKey(1), true), (EntityKey(2), false)] {
             let mut outgoing = ReadSet::new();
             // Repeating a read must not broaden its direction to include incoming edges.
@@ -3176,7 +3427,7 @@ mod ring_budget_tests {
         // 6. SubDbWrite CommitRing replay (`maint_seq > read_at_maint_seq` + `entry_matches_subdb_key`):
         //    kills all 8 mutants at `index.rs:839` and `index.rs:1546`!
         let mut idx_sub = InvalidationIndex::new_with_maint_seq(1, schema.epoch, 5);
-        let _ = idx_sub.notify_subdb_write_at_maint(1, schema.epoch, 6, id_vec, &[0x01, 0x05]);
+        let _ = idx_sub.notify_subdb_write_at_maint(1, schema.epoch, (5, 6), id_vec, &[0x01, 0x05]);
         assert!(
             idx_sub
                 .register_after_read_with_maint(

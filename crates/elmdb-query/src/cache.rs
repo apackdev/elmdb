@@ -33,6 +33,9 @@ pub enum OrderPlan {
     Input,
     /// Direct `TAG_TYPE_LIVE` / `TAG_TYPE_TRASHED` scan for `OrderSpec::EntityKey(Asc | Desc)`.
     TypeKeyOrder,
+    /// A filter over a type scan or value index that already yields rows in entity-key order, so
+    /// a page starts at its cursor and stops at its limit.
+    FilteredKeyOrder,
     /// Seek through the external ID map, applying type and trash visibility before the limit.
     ExternalIdOrder,
     /// Direct ICU-collated `Order` index scan (`None | Offset | Cursor::Field`).
@@ -57,6 +60,7 @@ impl OrderPlan {
             Self::OrderIndex(id) | Self::ValueIndex(id) | Self::CompoundValueOrder(id) => Some(id),
             Self::Input
             | Self::TypeKeyOrder
+            | Self::FilteredKeyOrder
             | Self::ExternalIdOrder
             | Self::ScoreLimit { .. }
             | Self::TopKHeap
@@ -102,6 +106,7 @@ pub enum FilterShape {
         field: FieldId,
         bucket: InBucket,
     },
+    SameIds(FieldId),
     Range {
         field: FieldId,
         has_low: bool,
@@ -233,6 +238,7 @@ fn shape_filter(expr: &FilterExpr) -> FilterShape {
         },
         FilterExpr::Ne(field, val) => FilterShape::Ne { field: *field, is_null: matches!(val, CanonicalValue::Null) },
         FilterExpr::In(field, vals) => FilterShape::In { field: *field, bucket: bucket_len(vals.len()) },
+        FilterExpr::SameIds { field, .. } => FilterShape::SameIds(*field),
         FilterExpr::Range { field, low, high } => FilterShape::Range {
             field: *field,
             has_low: low.is_some(),

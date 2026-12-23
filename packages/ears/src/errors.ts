@@ -6,7 +6,10 @@ import type { ErrorCode } from 'elmdb';
  */
 export type EarsErrorCode = ErrorCode;
 
-/** Field names reserved by the elmdb v3 wire protocol and row model. */
+/**
+ * Names to avoid for a field. The database refuses only `__proto__`. The others are names of a row's own properties, and
+ * `upsert()` takes `id` for the entity's ID, so it can't set a field of that name.
+ */
 export const RESERVED_FIELDS: readonly string[] = Object.freeze([
   '__proto__',
   'id',
@@ -14,7 +17,7 @@ export const RESERVED_FIELDS: readonly string[] = Object.freeze([
   'trashed',
 ]);
 
-/** Entity type names reserved by the engine. */
+/** Names that the database refuses for an entity type. It also refuses a name with a `-` in it. */
 export const RESERVED_ENTITY_TYPES: readonly string[] = Object.freeze([
   '__proto__',
 ]);
@@ -92,8 +95,11 @@ const EARS_ERROR_BRAND = Symbol('elmdb.EarsError');
  * Typed error raised by `@elmdb/ears` carrying a canonical `EarsErrorCode`.
  */
 export class EarsError extends Error {
+  /** Which error it is. */
   readonly code: EarsErrorCode;
+  /** The place in the schema or the options that is wrong, such as `types.Task.fields.title`. */
   readonly path?: string;
+  /** The `declaredBy` of the definition that is wrong. */
   readonly declaredBy?: string;
 
   constructor(
@@ -152,6 +158,17 @@ export function isEarsError(error: unknown): error is EarsError {
   }
 }
 
+/**
+ * Prints an error of background work that the program gave no handler for, so that a broken watch or maintainer is not a
+ * silent one. It is not thrown: most such errors are retried, and an uncaught one would end a Node process. `CLOSED` is
+ * left out, since background work that meets a closed database has only been stopped.
+ */
+export function reportUnhandled(what: string, error: EarsError): void {
+  if (error.code === 'CLOSED') return;
+  const { console } = globalThis as { readonly console?: { readonly error?: (...data: unknown[]) => void } };
+  console?.error?.(`@elmdb/ears: ${what}`, error);
+}
+
 function safeReadProperty(obj: object, prop: string): unknown {
   try {
     return (obj as Record<string, unknown>)[prop];
@@ -190,7 +207,8 @@ export function hasKnownErrorCode(error: unknown): boolean {
 
 /**
  * Normalizes any thrown error (native `elmdb` N-API error or JS error) into an `EarsError`
- * while preserving its canonical `code` and original error as `cause`.
+ * while preserving its canonical `code` and original error as `cause`. For `HOOK_ABORTED` the `cause` is what the
+ * `beforeCommit` hook threw, and for `CANCELLED` the `reason` of the signal.
  */
 export function toEarsError(error: unknown, fallbackCode: EarsErrorCode = 'INTERNAL'): EarsError {
   if (isEarsError(error)) return error;
@@ -213,7 +231,7 @@ export function toEarsError(error: unknown, fallbackCode: EarsErrorCode = 'INTER
     const path = typeof maybePath === 'string' && maybePath.length > 0 ? maybePath : undefined;
     const declaredBy = typeof maybeDeclaredBy === 'string' && maybeDeclaredBy.length > 0 ? maybeDeclaredBy : undefined;
     return new EarsError(code, message, {
-      cause: error,
+      cause: code === 'HOOK_ABORTED' || code === 'CANCELLED' ? (safeReadProperty(error, 'cause') ?? error) : error,
       ...(path !== undefined && { path }),
       ...(declaredBy !== undefined && { declaredBy }),
     });

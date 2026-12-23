@@ -10,8 +10,8 @@ use std::sync::{Arc, OnceLock};
 use elmdb_engine::{
     Cardinality, CompiledSchema, DecodedFieldRef, EXTRA_BLOB_FIELD_ID, Engine, EntityKey, FieldDirProbe, FieldId,
     FieldKind, FieldMask, IndexDef, IndexId, IndexKind, PackedRow, PackedRowLayout, PackedRowRef, RelKindId, ScalarRef,
-    SystemDbs, TypeId, any_adj_in_with_cursor, any_adj_out_with_cursor, count_type_keys, read_commit_seq,
-    read_maint_seq,
+    SystemDbs, TypeId, any_adj_in_with_cursor, any_adj_out_with_cursor, count_type_keys, lookup_ext_id_in_txn,
+    read_commit_seq, read_maint_seq,
     row::{blob_key, decode_row_header_ref},
     scan_all_type_keys_directed, scan_live_type_keys_by_offset, scan_live_type_keys_directed, visit_adj_in_with_cursor,
     visit_adj_out_with_cursor,
@@ -57,6 +57,7 @@ mod filter;
 mod graph_eval;
 mod hydrate;
 mod order_slice;
+mod ref_forms;
 mod score;
 mod stream;
 mod terminal;
@@ -70,11 +71,13 @@ pub(crate) use self::terminal::value_has_only_finite_floats;
 mod budget_tests;
 
 use self::covering::*;
+pub use self::ctx::value_payload_bytes;
 use self::ctx::*;
 use self::filter::*;
 use self::graph_eval::*;
 use self::hydrate::HydrationBatch;
 use self::order_slice::*;
+use self::ref_forms::*;
 use self::score::*;
 use self::stream::*;
 use self::terminal::*;
@@ -166,7 +169,10 @@ pub trait QueryReadRecorder {
     fn record_point_entity_all_fields(&mut self, _key: EntityKey) {}
     fn record_indexed_eq(&mut self, _index_id: IndexId, _value_hash: u64) {}
     fn record_edge_adj(&mut self, _entity: EntityKey, _rel_kinds: &[RelKindId], _dir: EdgeDir) {}
+    /// Records a read of which entities of the type exist and are live. It covers no field or edge:
+    /// every value read during the scan must be recorded on its own entity.
     fn record_type_scan(&mut self, _type_id: TypeId) {}
+    /// [`record_type_scan`](Self::record_type_scan) for every type.
     fn record_all_entities(&mut self) {}
     fn record_subdb_range(&mut self, _index_id: IndexId, _low: &[u8], _high: &[u8]) {}
     /// Records an exact Top-K boundary watermark for unfiltered live `OrderSlice(Source(Type), Field { locale: None }, after: None, limit: Some(K))`
@@ -382,7 +388,7 @@ impl QueryEngine {
     }
 
     /// Executes `plan` directly against any [`KvRead`] transaction and [`SystemDbs`] handle set
-    /// (e.g., `HardwoodSnapTxn` or `HardwoodWriteTxn`) without requiring an LMDB `Engine`.
+    /// (e.g., `HardwoodSnapTxn` or `HardwoodWriteTxn`) without an `Engine`.
     #[allow(clippy::too_many_arguments)]
     pub fn execute_with_dbs<R: KvRead>(
         &self,
@@ -414,30 +420,22 @@ impl QueryEngine {
         let meta_arc = self.snapshot_meta_for(scope, txn, &dbs, schema)?;
         let meta_ref = meta_arc.as_deref();
         let force_unoptimized = mode == ExecMode::ForceUnoptimizedScan;
+        let bound =
+            if force_unoptimized { None } else { bind_single_ref_form(txn, &dbs, meta_ref, schema, plan, recorder)? };
+        let plan = bound.as_ref().unwrap_or(plan);
         let (strategy_opt, explain) = if force_unoptimized {
             (None, ExplainPlan { access_path: "ForceUnoptimizedScan".into(), ..Default::default() })
         } else {
             let plan_cache = scope.map(|_| &self.plan_cache);
             let (strategy, cache_hit) =
                 optimize_plan_with_meta(scope, txn, &dbs, meta_ref, schema, &self.collators, plan, plan_cache)?;
-            let mut explain = ExplainPlan {
-                access_path: strategy.access_label.clone(),
+            // The operators fill in the access path, the indexes and the
+            // order pushdown, so a fallback never leaves a stale name.
+            let explain = ExplainPlan {
                 count_pushdown: strategy.use_count_pushdown,
                 plan_cache_hit: cache_hit,
                 ..Default::default()
             };
-            if let Some(id) = strategy.chosen_index
-                && let Some(def) = schema.index_by_id(id)
-            {
-                explain.chosen_indexes.push(def.name.clone());
-            }
-            if let Some(id) = strategy.use_trigram_index
-                && let Some(def) = schema.index_by_id(id)
-            {
-                explain.chosen_indexes.push(def.name.clone());
-            }
-            // Note: `explain.order_pushdown` is populated from the bound runtime `BoundOrderPlan`
-            // (or `try_covering_rows`) so aux-spillover / stamp fallbacks never leave a stale index name.
             (Some(strategy), explain)
         };
 
@@ -494,6 +492,8 @@ impl QueryEngine {
         {
             let h = hash_canonical_value(val);
             ctx.recorder.record_indexed_eq(idx_id, h);
+            ctx.starts_at(&strategy.access_label);
+            ctx.reads_index(def);
             let cnt = value::count_eq(ctx.txn, db, &[val])?;
             ctx.explain.rows_returned = 1;
             return Ok(QueryOutput {
@@ -516,6 +516,7 @@ impl QueryEngine {
                 LogicalNode::Source(SourceSpec::Type { type_id, include_trashed }) => {
                     if let Some(cnt) = count_type_keys(ctx.txn, &ctx.dbs, *type_id, *include_trashed)? {
                         ctx.recorder.record_type_scan(*type_id);
+                        ctx.starts_at("TypeCount");
                         ctx.explain.count_pushdown = true;
                         ctx.explain.rows_returned = 1;
                         return Ok(QueryOutput {
@@ -548,6 +549,7 @@ impl QueryEngine {
                             for &tid in &uniq_types {
                                 ctx.recorder.record_type_scan(tid);
                             }
+                            ctx.starts_at("TypeCount");
                             ctx.explain.count_pushdown = true;
                             ctx.explain.rows_returned = 1;
                             return Ok(QueryOutput {
@@ -573,6 +575,7 @@ impl QueryEngine {
 
         let result = eval_root(&mut ctx, &plan.root)?;
         let next_cursor = compute_next_cursor(&mut ctx, &plan.root)?;
+        ctx.starts_at("Empty");
         Ok(QueryOutput {
             remaining_heap_bytes: ctx.remaining_heap(),
             result,

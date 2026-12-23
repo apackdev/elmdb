@@ -73,8 +73,13 @@ export type {
 } from './observer.ts';
 
 export type {
+  AbortSignalLike,
+  AsyncQueryOptions,
   DegreesOptions,
+  EmbeddingVector,
   EntityFieldKey,
+  EntityFieldValue,
+  EntityHit,
   EntityRow,
   FieldPredicate,
   FuseOptions,
@@ -129,6 +134,7 @@ export {
   type TypedEntityRow,
   type TypedGetEdgesOptions,
   type TypedQueryRoot,
+  type TypedRelationRow,
 } from './typed.ts';
 
 export type {
@@ -144,6 +150,7 @@ export type {
   QueryAnswer,
   QuerySpec,
   RelationRow,
+  RetainedVectors,
   Row,
   Schema,
   SchemaChange,

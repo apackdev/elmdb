@@ -17,7 +17,6 @@ fn eager_opts() -> OpenOptions {
 fn count_query(type_name: &str) -> QuerySpec {
     serde_json::from_value(serde_json::json!({
         "source": { "kind": "type", "typeName": type_name },
-        "stages": [],
         "terminal": { "kind": "count" }
     }))
     .unwrap()

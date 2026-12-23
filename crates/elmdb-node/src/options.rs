@@ -1,5 +1,62 @@
+use crate::codec::{extract_bounded_array, get_own_prop_raw, own_keys, strict_raw_str};
 use crate::query_parse::parse_schema_js;
 use crate::*;
+
+/// An object of named options, and the names it takes
+pub trait Options {
+    const NAME: &'static str;
+    const KEYS: &'static [&'static str];
+}
+
+/// Options refused when they have a key that `T` does not take. napi-rs drops such a key, and `{ readonly: true }` would
+/// open a database for writing.
+pub struct Strict<T>(pub T);
+
+impl<T: Options + FromNapiValue> FromNapiValue for Strict<T> {
+    unsafe fn from_napi_value(raw_env: napi::sys::napi_env, raw_val: napi::sys::napi_value) -> napi::Result<Self> {
+        refuse_unknown_keys(raw_env, raw_val, T::NAME, T::KEYS)
+            .map_err(|err| code_err_to_raw(&Env::from_raw(raw_env), err))?;
+        // SAFETY: the caller vouches for both handles, and they are passed on as they came.
+        Ok(Self(unsafe { T::from_napi_value(raw_env, raw_val) }?))
+    }
+}
+
+/// Refuses an object with a key that is not one of `known`, unless its value is `undefined`. What is not an object is left
+/// to the conversion that follows.
+fn refuse_unknown_keys(
+    raw_env: napi::sys::napi_env,
+    raw_val: napi::sys::napi_value,
+    owner: &str,
+    known: &'static [&'static str],
+) -> Result<(), Code> {
+    let mut vtype = napi::sys::ValueType::napi_undefined;
+    // SAFETY: `raw_env` and `raw_val` are valid handles on the current JS thread.
+    let st = unsafe { napi::sys::napi_typeof(raw_env, raw_val, &mut vtype) };
+    if st != napi::sys::Status::napi_ok || vtype != napi::sys::ValueType::napi_object {
+        return Ok(());
+    }
+    let keys = own_keys(raw_env, raw_val)?;
+    extract_bounded_array(raw_env, keys, MAX_JS_JSON_NODES, owner, |env, key| {
+        let key = strict_raw_str(env, key)?;
+        if !known.contains(&key.as_str()) && get_own_prop_raw(env, raw_val, &key)?.is_some() {
+            return Err(to_js(elmdb::protocol::unknown_key(&key, owner, known.iter().copied())));
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// `refuse_unknown_keys`, for an object already read as JSON
+fn refuse_unknown_json_keys(
+    object: &serde_json::Map<String, serde_json::Value>,
+    owner: &str,
+    known: &'static [&'static str],
+) -> Result<(), Code> {
+    match object.keys().find(|key| !known.contains(&key.as_str())) {
+        Some(key) => Err(to_js(elmdb::protocol::unknown_key(key, owner, known.iter().copied()))),
+        None => Ok(()),
+    }
+}
 
 /// Options for `Database.open` / `Database.openAsync`.
 #[napi(object)]
@@ -19,6 +76,12 @@ pub struct OpenOptions<'env> {
     pub unsafe_test_no_sync: Option<bool>,
 }
 
+impl Options for OpenOptions<'_> {
+    const NAME: &'static str = "open options";
+    const KEYS: &'static [&'static str] =
+        &["readOnly", "schema", "buildPolicy", "watchTurnSliceMs", "unsafeTestFeedCapSegments", "unsafeTestNoSync"];
+}
+
 /// Watch throttling & delivery mode policy for `registerWatch`.
 #[napi(object)]
 pub struct WatchPolicyOptions {
@@ -26,6 +89,11 @@ pub struct WatchPolicyOptions {
     pub mode: Option<String>,
     pub min_gap_ms: Option<f64>,
     pub adaptive_multiplier: Option<f64>,
+}
+
+impl Options for WatchPolicyOptions {
+    const NAME: &'static str = "watch policy";
+    const KEYS: &'static [&'static str] = &["mode", "minGapMs", "adaptiveMultiplier"];
 }
 
 /// Return value of `registerWatch`.
@@ -42,6 +110,15 @@ pub struct WatchRerun {
     #[napi(ts_type = "QueryAnswer")]
     pub answer: Unknown<'static>,
     pub changed: bool,
+}
+
+/// Return value of `trackedWatchesChanged`.
+#[napi(object)]
+pub struct TrackedWatchCheck {
+    /// The watches that may read something else now, in the order they were asked about.
+    pub changed: Vec<f64>,
+    /// The other watches would read the same as before at this commit.
+    pub commit: f64,
 }
 
 /// Return value of `nextDueWatch`.
@@ -69,13 +146,18 @@ pub struct TransactOptions {
     pub holds: Option<f64>,
 }
 
+impl Options for TransactOptions {
+    const NAME: &'static str = "transact options";
+    const KEYS: &'static [&'static str] = &["runBeforeCommit", "readOnly", "holds"];
+}
+
 pub(crate) fn parse_open_options(
     env: &Env,
-    opts: Option<OpenOptions<'_>>,
+    opts: Option<Strict<OpenOptions<'_>>>,
 ) -> Result<(elmdb::OpenOptions, Option<Schema>), Code> {
     let mut out = elmdb::OpenOptions::default();
     let mut schema = None;
-    if let Some(o) = opts {
+    if let Some(Strict(o)) = opts {
         if let Some(ro) = o.read_only {
             out.read_only = ro;
         }
@@ -103,9 +185,9 @@ pub(crate) fn parse_open_options(
     Ok((out, schema))
 }
 
-pub(crate) fn parse_watch_policy(opts: Option<WatchPolicyOptions>) -> Result<WatchPolicy, Code> {
+pub(crate) fn parse_watch_policy(opts: Option<Strict<WatchPolicyOptions>>) -> Result<WatchPolicy, Code> {
     let mut p = WatchPolicy::default();
-    if let Some(o) = opts {
+    if let Some(Strict(o)) = opts {
         match o.mode.as_deref() {
             None | Some("declarative") => p.mode = WatchMode::Declarative,
             Some("imperative") => p.mode = WatchMode::Imperative,
@@ -127,6 +209,7 @@ pub(crate) fn parse_changed_position(val: &serde_json::Value) -> Result<ChangedP
     let Some(obj) = val.as_object() else {
         return Err(bad_arg("position must be an object { sequence, key? }"));
     };
+    refuse_unknown_json_keys(obj, "position", &["sequence", "key"])?;
     let seq_u = obj
         .get("sequence")
         .and_then(|v| v.as_u64())
@@ -144,6 +227,7 @@ pub(crate) fn parse_cursor_advance_spec(val: &serde_json::Value) -> Result<Curso
     let Some(obj) = val.as_object() else {
         return Err(bad_arg("cursor advance value must be an object"));
     };
+    refuse_unknown_json_keys(obj, "cursor value", &["position", "pass", "version"])?;
     let pos_val = obj.get("position").ok_or_else(|| bad_arg("cursor value requires position"))?;
     let position = match pos_val {
         serde_json::Value::String(s) if s == "thisCommit" => CursorPositionTarget::ThisCommit,

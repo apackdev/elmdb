@@ -15,7 +15,7 @@ pub use cache::{
 pub use exec::{
     BATCH_SIZE, DEFAULT_MAX_HEAP_BYTES, DEFAULT_MAX_TRAVERSAL_VISITED, ExecBudgets, ExecMode, HitOutput, KeyBatch,
     NoopReadRecorder, ProjectedRow, QueryEngine, QueryOutput, QueryReadRecorder, QueryResult, compare_values_total,
-    hash_canonical_value,
+    hash_canonical_value, value_payload_bytes,
 };
 pub use graph::{
     CsrGraph, ExactSum, PprResult, TopoResult, adamic_adar_similar, jaccard_similar, leiden_communities, ppr, scc,

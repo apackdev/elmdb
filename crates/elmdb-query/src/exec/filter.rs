@@ -1,5 +1,48 @@
 use super::*;
 
+/// A conjunct estimated above this many rows is checked row by row once another conjunct has left
+/// at most 64 candidates.
+const RESIDUAL_COST: u64 = 512;
+
+/// The index entries of every row that has a value in the first field of a `Value` index.
+const PRESENT_RANGE: (&[u8], &[u8]) = (&[value::TAG_MAIN, value::PART_NULL + 1], &[value::TAG_MAIN + 1]);
+
+/// Read the entity keys in one byte range of a `Value` index, in index order, and record the range.
+/// Leaves 8 bytes charged for each key.
+fn read_index_range<R: KvRead>(
+    ctx: &mut ExecCtx<'_, R>,
+    index_id: IndexId,
+    db: SubDbHandle,
+    start: Vec<u8>,
+    end: Vec<u8>,
+    is_covering: bool,
+) -> Result<Vec<EntityKey>> {
+    ctx.recorder.record_subdb_range(index_id, &start, &end);
+    let mut cur = ValueIndexChunkCursor::new(start, end, false);
+    let mut out = Vec::new();
+    let mut chunk = Vec::with_capacity(BATCH_SIZE);
+    loop {
+        ctx.check_cancel()?;
+        chunk.clear();
+        let n = if ctx.collect_ext_ids {
+            cur.next_keys_with_ext_ids(ctx.txn, db, BATCH_SIZE, is_covering, &mut chunk)?
+        } else {
+            let mut ks = Vec::with_capacity(BATCH_SIZE);
+            let n = cur.next_keys(ctx.txn, db, BATCH_SIZE, &mut ks)?;
+            chunk.extend(ks.into_iter().map(|key| (key, None)));
+            n
+        };
+        if n == 0 {
+            return Ok(out);
+        }
+        ctx.charge_heap(n * size_of::<EntityKey>())?;
+        for (key, ext_id) in chunk.drain(..) {
+            ctx.record_resolved_ext_id(key, ext_id)?;
+            out.push(key);
+        }
+    }
+}
+
 /// Estimates selectivity/cardinality for a single pushdown conjunct in O(log N) / O(1) using
 /// `count_eq` and `probe_range_cardinality`, enabling rarest-first `AND` execution.
 pub(super) fn estimate_conjunct_cost<R: KvRead>(
@@ -106,9 +149,8 @@ pub(super) fn estimate_conjunct_cost<R: KvRead>(
             if let Some(idx) = ctx.find_ready_value_index(type_id, *field)?
                 && let Some(db) = ctx.open_index_ro(idx.id)?
             {
-                let lo = [value::TAG_MAIN, value::PART_NULL + 1];
-                let hi = [value::TAG_MAIN + 1];
-                if let Some(cnt) = ctx.txn.count_in(db, Bound::Included(&lo[..]), Bound::Excluded(&hi[..]))? {
+                let (lo, hi) = PRESENT_RANGE;
+                if let Some(cnt) = ctx.txn.count_in(db, Bound::Included(lo), Bound::Excluded(hi))? {
                     return Ok(cnt);
                 }
             }
@@ -133,9 +175,24 @@ pub(super) fn estimate_conjunct_cost<R: KvRead>(
             }
             Ok(u64::MAX / 2)
         }
-        FilterExpr::HasLink { target: Some(_), .. } => Ok(64),
-        FilterExpr::Contains(_, _) | FilterExpr::Regex(_, _) => Ok(512),
+        FilterExpr::HasLink { rel_kinds, dir, target: Some(target) } => {
+            // Count the links that driving from the target would visit, up to
+            // the point where a small candidate list no longer wants them.
+            let mut seen = 0;
+            let mut cur = ctx.txn.cursor(ctx.dbs.adj)?;
+            let mut enough = |_, _, _| {
+                seen += 1;
+                Ok(seen > RESIDUAL_COST)
+            };
+            let exact = !(matches!(dir, EdgeDir::Out | EdgeDir::Both)
+                && any_adj_in_with_cursor(&mut cur, *target, rel_kinds, &mut enough)?
+                || matches!(dir, EdgeDir::In | EdgeDir::Both)
+                    && any_adj_out_with_cursor(&mut cur, *target, rel_kinds, &mut enough)?);
+            Ok(if exact { seen } else { seen * 8 })
+        }
+        FilterExpr::Contains(_, _) | FilterExpr::Regex(_, _) => Ok(RESIDUAL_COST),
         FilterExpr::Range { .. }
+        | FilterExpr::SameIds { .. }
         | FilterExpr::HasLink { target: None, .. }
         | FilterExpr::And(..)
         | FilterExpr::Or(..)
@@ -143,12 +200,40 @@ pub(super) fn estimate_conjunct_cost<R: KvRead>(
     }
 }
 
+/// Whether at most one row in 16 of its type matches, as far as an ordinary snapshot can tell.
+fn matches_few_rows<R: KvRead>(ctx: &ExecCtx<'_, R>, type_id: TypeId, expr: &FilterExpr) -> Result<bool> {
+    if !ctx.may_estimate() {
+        return Ok(false);
+    }
+    let Some(rows) = count_type_keys(ctx.txn, &ctx.dbs, type_id, false)? else {
+        return Ok(false);
+    };
+    Ok(estimate_conjunct_cost(ctx, type_id, expr)? <= rows / 16)
+}
+
+/// Narrow the entries of one encoded value to those on the far side of a page boundary. Their keys
+/// are `start` followed by the entity key, so within the range they are in entity-key order.
+fn tighten_to_key_order(start: Vec<u8>, end: Vec<u8>, order: KeyOrder) -> Option<(Vec<u8>, Vec<u8>)> {
+    let Some(after) = order.after else { return Some((start, end)) };
+    let entry = |key: EntityKey| [start.as_slice(), &key.to_be_bytes()].concat();
+    if order.reverse {
+        Some((start.clone(), entry(after)))
+    } else {
+        Some((entry(EntityKey(after.0.checked_add(1)?)), end))
+    }
+}
+
+/// With `keys`, the stream is in that entity-key order and starts after its boundary. The input
+/// must then be a source for which [`crate::optimizer::source_has_key_order`] holds, and the caller
+/// applies its limit to the result, so `limit_hint` is `None`.
 pub(super) fn eval_filter<R: KvRead>(
     ctx: &mut ExecCtx<'_, R>,
     input: &LogicalNode,
     expr: &FilterExpr,
+    keys: Option<KeyOrder>,
     limit_hint: Option<u64>,
 ) -> Result<StreamOp> {
+    debug_assert!(keys.is_none() || limit_hint.is_none());
     if !ctx.force_unoptimized
         && let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) = input
     {
@@ -167,6 +252,7 @@ pub(super) fn eval_filter<R: KvRead>(
             if (is_exact_key_order || limit_hint == Some(1))
                 && (m.covers_all_conjuncts(conjuncts.len()) || m.bound_cols() >= 2)
             {
+                ctx.reads_index_id(m.index_id);
                 let Some((start_inc, end_exc)) = m.byte_range.clone() else {
                     ctx.recorder.record_subdb_range(m.index_id, value::RANGE_MAIN.0, value::RANGE_MAIN.1);
                     ctx.explain.pushed_filters.push(format!("CompoundEmpty({})", m.index_name));
@@ -188,9 +274,13 @@ pub(super) fn eval_filter<R: KvRead>(
                 }
                 ctx.explain.pushed_filters.push(format!("ValueStream({})", m.index_name));
                 let is_covering = ctx.schema.index_by_id(m.index_id).is_some_and(index_is_covering);
+                let order = keys.unwrap_or_default();
+                let Some((start, end)) = tighten_to_key_order(start_inc, end_exc, order) else {
+                    return Ok(StreamOp::empty());
+                };
                 let mut stream = StreamOp::ValueIndex {
                     db,
-                    cursor: Box::new(ValueIndexChunkCursor::new(start_inc, end_exc, false)),
+                    cursor: Box::new(ValueIndexChunkCursor::new(start, end, order.reverse)),
                     tmp: Vec::with_capacity(BATCH_SIZE),
                     is_covering,
                     order_col: None,
@@ -206,13 +296,7 @@ pub(super) fn eval_filter<R: KvRead>(
                     ctx.explain.residual_filters += residual.len();
                     let res_expr =
                         if residual.len() == 1 { residual.pop().unwrap() } else { FilterExpr::And(residual) };
-                    stream = StreamOp::Filter {
-                        input: Box::new(stream),
-                        expr: res_expr,
-                        include_trashed: false,
-                        in_batch: Box::default(),
-                        in_pos: 0,
-                    };
+                    stream = stream.filter(res_expr, false);
                 }
                 return Ok(stream.with_limit(limit_hint));
             }
@@ -227,40 +311,15 @@ pub(super) fn eval_filter<R: KvRead>(
             && m.bound_cols() >= 2
             && let Some(db) = ctx.open_index_ro(m.index_id)?
         {
+            ctx.reads_index_id(m.index_id);
             let keys = match m.byte_range.clone() {
                 None => {
                     ctx.recorder.record_subdb_range(m.index_id, value::RANGE_MAIN.0, value::RANGE_MAIN.1);
                     Vec::new()
                 }
                 Some((start_inc, end_exc)) => {
-                    ctx.recorder.record_subdb_range(m.index_id, &start_inc, &end_exc);
                     let is_covering = ctx.schema.index_by_id(m.index_id).is_some_and(index_is_covering);
-                    let mut cur = ValueIndexChunkCursor::new(start_inc, end_exc, false);
-                    let mut acc = Vec::new();
-                    let mut chunk = Vec::with_capacity(BATCH_SIZE);
-                    loop {
-                        ctx.check_cancel()?;
-                        chunk.clear();
-                        let n = if ctx.collect_ext_ids {
-                            cur.next_keys_with_ext_ids(ctx.txn, db, BATCH_SIZE, is_covering, &mut chunk)?
-                        } else {
-                            let mut ks = Vec::with_capacity(BATCH_SIZE);
-                            let n = cur.next_keys(ctx.txn, db, BATCH_SIZE, &mut ks)?;
-                            for ek in ks {
-                                chunk.push((ek, None));
-                            }
-                            n
-                        };
-                        if n == 0 {
-                            break;
-                        }
-                        ctx.charge_heap(n.saturating_mul(8))?;
-                        for (ek, ext_id) in chunk.drain(..) {
-                            ctx.record_resolved_ext_id(ek, ext_id)?;
-                            acc.push(ek);
-                        }
-                    }
-                    acc
+                    read_index_range(ctx, m.index_id, db, start_inc, end_exc, is_covering)?
                 }
             };
             ctx.explain.pushed_filters.push(format!("CompoundValue({})", m.index_name));
@@ -285,7 +344,8 @@ pub(super) fn eval_filter<R: KvRead>(
         // Cost probes in a tracked read become dependencies themselves.
         // Use schema-only hints there, with a stable field tie-break so that
         // permuting AND terms does not silently widen the read set.
-        let estimate = ctx.may_estimate();
+        // A lone conjunct has nothing to be ordered against.
+        let estimate = conjuncts.len() > 1 && ctx.may_estimate();
         let mut remaining_indices = Vec::new();
         for (ci, c) in conjuncts.iter().enumerate() {
             if !consumed[ci] {
@@ -309,7 +369,7 @@ pub(super) fn eval_filter<R: KvRead>(
                     Range { field, .. } | StartsWith(field, _) => (3, *field),
                     Ne(field, _) | IsPresent(field) => (4, *field),
                     Contains(field, _) | Regex(field, _) => (5, *field),
-                    HasLink { .. } | And(_) | Or(_) | Not(_) => (6, FieldId(0)),
+                    SameIds { .. } | HasLink { .. } | And(_) | Or(_) | Not(_) => (6, FieldId(0)),
                 }
             });
         }
@@ -318,13 +378,23 @@ pub(super) fn eval_filter<R: KvRead>(
             ctx.check_cancel()?;
             let c = &conjuncts[ci];
             // If we already have a small candidate list (<= 64 keys) and the next conjunct's
-            // estimated posting size is much larger (> 512), skip the secondary index scan and
+            // estimated posting size is much larger, skip the secondary index scan and
             // evaluate it as a fast residual predicate on the tiny candidate set!
             if let Some(min_existing) = index_lists.iter().map(Vec::len).min()
                 && min_existing <= 64
                 // mutant-skip: replace > with >= in eval_filter
                 // Heuristic threshold (`512` vs `513`) choosing residual evaluation over secondary index scan; output is identical.
-                && est > 512
+                && est > RESIDUAL_COST
+            {
+                residual.push(c.clone());
+                continue;
+            }
+            // Most rows have most fields. Their index is worth reading in full
+            // only as the first list, and a page that stops early on a plain
+            // scan does better unless few rows have the field.
+            let stops_early = keys.is_some() || limit_hint.is_some();
+            if matches!(c, FilterExpr::IsPresent(_))
+                && (!index_lists.is_empty() || stops_early && !matches_few_rows(ctx, *type_id, c)?)
             {
                 residual.push(c.clone());
                 continue;
@@ -346,7 +416,15 @@ pub(super) fn eval_filter<R: KvRead>(
 
         if !index_lists.is_empty() {
             ctx.check_cancel()?;
-            let candidates = leapfrog_intersect(index_lists);
+            let mut candidates = leapfrog_intersect(index_lists);
+            if let Some(order) = keys {
+                if let Some(after) = order.after {
+                    candidates.retain(|&key| if order.reverse { key < after } else { key > after });
+                }
+                if order.reverse {
+                    candidates.reverse();
+                }
+            }
             ctx.explain.residual_filters += residual.len();
             if candidates.is_empty() {
                 return Ok(StreamOp::empty());
@@ -357,29 +435,22 @@ pub(super) fn eval_filter<R: KvRead>(
                 return Ok(base.with_limit(limit_hint));
             }
             let res_expr = if residual.len() == 1 { residual.pop().unwrap() } else { FilterExpr::And(residual) };
-            let filtered = StreamOp::Filter {
-                input: Box::new(base),
-                expr: res_expr,
-                include_trashed: false,
-                in_batch: Box::default(),
-                in_pos: 0,
-            };
-            return Ok(filtered.with_limit(limit_hint));
+            return Ok(base.filter(res_expr, false).with_limit(limit_hint));
         }
     }
 
     // Pipelined fallback: pull lazily from input stream and apply predicate per batch!
     let include_trashed = source_includes_trashed(input);
-    let input_stream = eval_stream(ctx, input, None)?;
-    ctx.explain.residual_filters += 1;
-    let filtered = StreamOp::Filter {
-        input: Box::new(input_stream),
-        expr: expr.clone(),
-        include_trashed,
-        in_batch: Box::default(),
-        in_pos: 0,
+    let input_stream = match (keys, input) {
+        (Some(order), LogicalNode::Source(source)) => {
+            let label = if matches!(source, SourceSpec::Types { .. }) { "TypesKeyOrder" } else { "TypeKeyOrder" };
+            ctx.explain.pushed_filters.push(label.to_string());
+            eval_source(ctx, source, order, None)?
+        }
+        _ => eval_stream(ctx, input, None)?,
     };
-    Ok(filtered.with_limit(limit_hint))
+    ctx.explain.residual_filters += 1;
+    Ok(input_stream.filter(expr.clone(), include_trashed).with_limit(limit_hint))
 }
 
 fn try_pushdown_eq_value<R: KvRead>(
@@ -395,6 +466,7 @@ fn try_pushdown_eq_value<R: KvRead>(
     let Some(db) = ctx.open_index_ro(idx.id)? else {
         return Ok(None);
     };
+    ctx.reads_index(idx);
     let is_single = matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1);
     let is_covering = index_is_covering(idx);
     let enc = value::encode_compound_values(&[val]);
@@ -493,6 +565,7 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
             let Some(db) = ctx.open_index_ro(idx.id)? else {
                 return Ok(None);
             };
+            ctx.reads_index(idx);
             let is_single = matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1);
             let is_covering = index_is_covering(idx);
             let mut keys = Vec::new();
@@ -578,6 +651,7 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
             let Some(db) = ctx.open_index_ro(idx.id)? else {
                 return Ok(None);
             };
+            ctx.reads_index(idx);
             let l_arr;
             let h_arr;
             let lo = match low {
@@ -644,6 +718,7 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
             let Some(db) = ctx.open_index_ro(idx.id)? else {
                 return Ok(None);
             };
+            ctx.reads_index(idx);
             let is_covering = index_is_covering(idx);
             let (keys, needs_residual) =
                 match value::compute_compound_bounds(&[], value::TrailingBound::StartsWith(prefix)) {
@@ -691,6 +766,7 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
             let Some(db) = ctx.open_index_ro(idx.id)? else {
                 return Ok(None);
             };
+            ctx.reads_index(idx);
             ctx.recorder.record_subdb_range(idx.id, trigram::RANGE_ALL.0, trigram::RANGE_ALL.1);
             let mut tmp_charge = 0usize;
             let keys = {
@@ -700,8 +776,8 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
             Ok(Some((keys, true, format!("TrigramContains({})", idx.name))))
         }
         FilterExpr::Regex(field, pattern) => {
-            let trigs = extract_regex_trigrams(pattern);
-            if trigs.is_empty() {
+            let alternatives = extract_regex_trigrams(pattern);
+            if alternatives.is_empty() {
                 return Ok(None);
             }
             let Some(idx) = ctx.find_ready_trigram_index_cached(type_id, *field)? else {
@@ -710,15 +786,23 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
             let Some(db) = ctx.open_index_ro(idx.id)? else {
                 return Ok(None);
             };
+            ctx.reads_index(idx);
             ctx.recorder.record_subdb_range(idx.id, trigram::RANGE_ALL.0, trigram::RANGE_ALL.1);
             let mut tmp_charge = 0usize;
             let keys = {
                 let mut budget = ScanBudget::new(&mut tmp_charge, ctx.remaining_heap(), ctx.budgets.cancel);
-                trigram::intersect_trigrams_budgeted(ctx.txn, db, &trigs, &mut budget)?
+                let mut keys = Vec::new();
+                for trigrams in &alternatives {
+                    keys.extend(trigram::intersect_trigrams_budgeted(ctx.txn, db, trigrams, &mut budget)?);
+                }
+                keys.sort_unstable();
+                keys.dedup();
+                keys
             };
             Ok(Some((keys, true, format!("TrigramRegex({})", idx.name))))
         }
         FilterExpr::HasLink { rel_kinds, dir, target: Some(target_key) } => {
+            ctx.starts_at("Links");
             // Drive-from-smaller-side for `HasLink { target: X }`: verify target is live & record dependency!
             if !is_entity_visible(ctx, *target_key, false)? {
                 return Ok(Some((Vec::new(), false, "HasLinkDriveFromTarget".into())));
@@ -753,6 +837,7 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
                     })?;
                 }
             }
+            ctx.explain.links_scanned += peers.len() as u64;
             let mut linked = Vec::new();
             for peer in peers {
                 ctx.check_cancel()?;
@@ -768,8 +853,22 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
             ctx.heap_used = ctx.heap_used.saturating_sub(peers_charged);
             Ok(Some((linked, false, "HasLinkDriveFromTarget".into())))
         }
+        FilterExpr::IsPresent(field) => {
+            let Some(idx) = ctx.find_ready_value_index_cached(type_id, *field)? else {
+                return Ok(None);
+            };
+            let Some(db) = ctx.open_index_ro(idx.id)? else {
+                return Ok(None);
+            };
+            ctx.reads_index(idx);
+            let (lo, hi) = PRESENT_RANGE;
+            let keys = read_index_range(ctx, idx.id, db, lo.to_vec(), hi.to_vec(), index_is_covering(idx))?;
+            // The caller charges for the list that it keeps.
+            ctx.heap_used -= keys.len() * size_of::<EntityKey>();
+            Ok(Some((keys, false, format!("ValueIsPresent({})", idx.name))))
+        }
         FilterExpr::Ne(..)
-        | FilterExpr::IsPresent(..)
+        | FilterExpr::SameIds { .. }
         | FilterExpr::HasLink { target: None, .. }
         | FilterExpr::And(..)
         | FilterExpr::Or(..)
@@ -889,14 +988,45 @@ pub(super) fn eval_predicate_field<'a, R: KvRead, T>(
     Ok(Some(eval(view, &ctx.regex_cache)?))
 }
 
+/// A filter prepared for checking many rows: each `In` list is sorted and has no duplicates, and
+/// each `Contains` needle has its case folded.
+pub(super) struct RowFilter(pub(super) FilterExpr);
+
+impl RowFilter {
+    pub(super) fn new(mut expr: FilterExpr) -> Self {
+        fn prepare(expr: &mut FilterExpr) {
+            match expr {
+                FilterExpr::In(_, values) => {
+                    values.sort_by(compare_values_total);
+                    values.dedup_by(|a, b| compare_values_total(a, b).is_eq());
+                }
+                FilterExpr::Contains(_, needle) => *needle = trigram::fold_case(needle),
+                FilterExpr::And(parts) | FilterExpr::Or(parts) => parts.iter_mut().for_each(prepare),
+                FilterExpr::Not(inner) => prepare(inner),
+                FilterExpr::Eq(..)
+                | FilterExpr::Ne(..)
+                | FilterExpr::SameIds { .. }
+                | FilterExpr::Range { .. }
+                | FilterExpr::IsPresent(..)
+                | FilterExpr::IsNull(..)
+                | FilterExpr::StartsWith(..)
+                | FilterExpr::Regex(..)
+                | FilterExpr::HasLink { .. } => {}
+            }
+        }
+        prepare(&mut expr);
+        Self(expr)
+    }
+}
+
 pub(super) fn eval_predicate<R: KvRead>(
     ctx: &mut ExecCtx<'_, R>,
     key: EntityKey,
-    expr: &FilterExpr,
+    filter: &RowFilter,
     include_trashed: bool,
 ) -> Result<bool> {
     let mut lazy_row = LazyPackedRow::Unloaded;
-    let passed = eval_predicate_with_row(ctx, key, expr, include_trashed, &mut lazy_row)?;
+    let passed = eval_predicate_with_row(ctx, key, filter, include_trashed, &mut lazy_row)?;
     if passed && let LazyPackedRow::Loaded { raw, .. } = lazy_row {
         ctx.cache_raw_row(key, raw);
     }
@@ -904,6 +1034,16 @@ pub(super) fn eval_predicate<R: KvRead>(
 }
 
 pub(super) fn eval_predicate_with_row<'a, R: KvRead>(
+    ctx: &mut ExecCtx<'a, R>,
+    key: EntityKey,
+    filter: &RowFilter,
+    include_trashed: bool,
+    lazy_row: &mut LazyPackedRow<'a>,
+) -> Result<bool> {
+    eval_prepared(ctx, key, &filter.0, include_trashed, lazy_row)
+}
+
+fn eval_prepared<'a, R: KvRead>(
     ctx: &mut ExecCtx<'a, R>,
     key: EntityKey,
     expr: &FilterExpr,
@@ -928,9 +1068,15 @@ pub(super) fn eval_predicate_with_row<'a, R: KvRead>(
         }
         FilterExpr::In(field, targets) => Ok(eval_predicate_field(ctx, key, *field, lazy_row, |val_opt, _| {
             let val = val_opt.unwrap_or(ValueView::Ref(ScalarRef::Null));
-            Ok(targets.iter().any(|t| value_view_equal(val, t)))
+            Ok(sorted_values_contain(targets, val))
         })?
         .unwrap_or(false)),
+        FilterExpr::SameIds { field, live, bare } => {
+            Ok(eval_predicate_field(ctx, key, *field, lazy_row, |val_opt, _| {
+                Ok(matches!(val_opt, Some(ValueView::Canon(stored)) if shows_same_ids(stored, live, bare)))
+            })?
+            .unwrap_or(false))
+        }
         FilterExpr::Range { field, low, high } => {
             Ok(eval_predicate_field(ctx, key, *field, lazy_row, |val_opt, _| {
                 let Some(val) = val_opt else { return Ok(false) };
@@ -961,14 +1107,15 @@ pub(super) fn eval_predicate_with_row<'a, R: KvRead>(
             Ok(val_opt.and_then(ValueView::as_str).is_some_and(|s| s.starts_with(prefix.as_str())))
         })?
         .unwrap_or(false)),
-        FilterExpr::Contains(field, needle) => {
-            let low_needle = trigram::fold_case(needle);
+        FilterExpr::Contains(field, low_needle) => {
             Ok(eval_predicate_field(ctx, key, *field, lazy_row, |val_opt, _| match val_opt {
-                Some(ValueView::Ref(ScalarRef::String(s))) => Ok(trigram::fold_case(s).contains(&low_needle)),
-                Some(ValueView::Canon(CanonicalValue::String(s))) => Ok(trigram::fold_case(s).contains(&low_needle)),
-                Some(ValueView::Canon(CanonicalValue::Array(items))) => Ok(items
-                    .iter()
-                    .any(|it| matches!(it, CanonicalValue::String(s) if trigram::fold_case(s).contains(&low_needle)))),
+                Some(ValueView::Ref(ScalarRef::String(s))) => Ok(trigram::fold_case(s).contains(low_needle.as_str())),
+                Some(ValueView::Canon(CanonicalValue::String(s))) => {
+                    Ok(trigram::fold_case(s).contains(low_needle.as_str()))
+                }
+                Some(ValueView::Canon(CanonicalValue::Array(items))) => Ok(items.iter().any(
+                    |it| matches!(it, CanonicalValue::String(s) if trigram::fold_case(s).contains(low_needle.as_str())),
+                )),
                 _ => Ok(false),
             })?
             .unwrap_or(false))
@@ -1010,6 +1157,7 @@ pub(super) fn eval_predicate_with_row<'a, R: KvRead>(
             let mut cur = ctx.txn.cursor(ctx.dbs.adj)?;
             let mut matches_peer = |peer, _, _| {
                 ctx.check_cancel()?;
+                ctx.explain.links_scanned += 1;
                 if let Some(target) = target {
                     // Visibility and the point dependency were established above.
                     return Ok(*target == peer);
@@ -1028,7 +1176,7 @@ pub(super) fn eval_predicate_with_row<'a, R: KvRead>(
         }
         FilterExpr::And(parts) => {
             for p in parts {
-                if !eval_predicate_with_row(ctx, key, p, include_trashed, lazy_row)? {
+                if !eval_prepared(ctx, key, p, include_trashed, lazy_row)? {
                     return Ok(false);
                 }
             }
@@ -1036,12 +1184,12 @@ pub(super) fn eval_predicate_with_row<'a, R: KvRead>(
         }
         FilterExpr::Or(parts) => {
             for p in parts {
-                if eval_predicate_with_row(ctx, key, p, include_trashed, lazy_row)? {
+                if eval_prepared(ctx, key, p, include_trashed, lazy_row)? {
                     return Ok(true);
                 }
             }
             Ok(false)
         }
-        FilterExpr::Not(inner) => Ok(!eval_predicate_with_row(ctx, key, inner, include_trashed, lazy_row)?),
+        FilterExpr::Not(inner) => Ok(!eval_prepared(ctx, key, inner, include_trashed, lazy_row)?),
     }
 }

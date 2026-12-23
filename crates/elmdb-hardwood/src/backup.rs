@@ -1,5 +1,8 @@
 //! Coordinate backup publication with path-based storage handle reuse.
 //! The marker is part of the backup, so read-only opens need no sidecar.
+//!
+//! The marker says that a later backup may replace the directory. Opening it for writing takes the marker away: what is
+//! written there from then on is the only copy.
 
 use std::fs::File;
 use std::io::{self, ErrorKind};
@@ -28,7 +31,12 @@ impl BackupLease {
             Err(err) => return Err(err),
         };
         file.try_lock_shared()?;
-        let lease = Self::validate(file, &path)?;
+        let lease = match Self::validate(file, &path) {
+            Ok(lease) => lease,
+            // Opened for writing meanwhile, so no backup any more. No publisher replaces the directory now.
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
         #[cfg(windows)]
         let lease = {
             use std::os::windows::fs::OpenOptionsExt;
@@ -44,6 +52,23 @@ impl BackupLease {
             Self { _directory: Some(pin), ..lease }
         };
         Ok(Some(lease))
+    }
+
+    /// Makes `dir` a database like any other, durably, before the first write to it.
+    ///
+    /// The lease is held until then, so no publisher takes the directory in between. One that comes after finds no
+    /// marker and refuses.
+    pub(crate) fn retire(self, dir: &Path) -> io::Result<()> {
+        match std::fs::remove_file(dir.join(BACKUP_MARKER)) {
+            Ok(()) => {}
+            // Another handle opened it for writing at the same time.
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        elmdb_storage::sync_dir(dir).map_err(|err| match err {
+            elmdb_storage::StorageError::Io(err) => err,
+            other => io::Error::other(other.to_string()),
+        })
     }
 
     pub fn for_publication(path: &Path) -> io::Result<Self> {
@@ -107,5 +132,23 @@ mod tests {
         stale.try_lock_shared().unwrap();
         assert_eq!(BackupLease::validate(stale, &path).unwrap_err().kind(), ErrorKind::WouldBlock);
         assert!(BackupLease::open(dir.path()).unwrap().is_some());
+    }
+
+    #[test]
+    fn retiring_a_backup_shuts_out_a_publisher_that_already_has_its_marker_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(BACKUP_MARKER);
+        std::fs::write(&path, b"one").unwrap();
+        let publisher = File::open(&path).unwrap();
+        let reader = BackupLease::open(dir.path()).unwrap().unwrap();
+        let writer = BackupLease::open(dir.path()).unwrap().unwrap();
+        let other_writer = BackupLease::open(dir.path()).unwrap().unwrap();
+        writer.retire(dir.path()).unwrap();
+        other_writer.retire(dir.path()).unwrap();
+        drop(reader);
+        assert!(!path.exists());
+        publisher.try_lock().unwrap();
+        assert_eq!(BackupLease::validate(publisher, &path).unwrap_err().kind(), ErrorKind::NotFound);
+        assert!(BackupLease::open(dir.path()).unwrap().is_none());
     }
 }

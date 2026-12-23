@@ -81,6 +81,14 @@ pub(super) fn classify_unit_refusal(store: &HardwoodStore, err: hardwood::Error)
     UnitPoison::from_hardwood_error(&hw)
 }
 
+/// Where to go back to for a savepoint.
+#[derive(Clone, Copy)]
+pub(super) struct SavepointMarks {
+    hardwood: usize,
+    overlay: usize,
+    log: usize,
+}
+
 pub(super) struct LazyUnitState<'a> {
     pub(super) store: &'a HardwoodStore,
     pub(super) overlay: WriteSubDbOverlay,
@@ -90,8 +98,11 @@ pub(super) struct LazyUnitState<'a> {
     pub(super) upgraded_commit_seq: Option<u64>,
     pub(super) reads_from_upgrade: Seq,
     pub(super) local_guard: Option<LocalCommitGuard>,
-    pub(super) sp_marks: Vec<(usize, usize)>,
+    pub(super) sp_marks: Vec<SavepointMarks>,
+    pub(super) log: ChangeLog,
     pub(super) poison: Option<UnitPoison>,
+    /// A deferred write failed. Unlike poison, aborting the savepoint it was in clears it.
+    pub(super) failed: Option<UnitPoison>,
 }
 
 impl<'a> LazyUnitState<'a> {
@@ -127,9 +138,12 @@ impl<'a> LazyUnitState<'a> {
             return Err(HardwoodError::Closed);
         };
         let store = self.store;
+        let log = &mut self.log;
         match u.write(|tx| {
+            let tx = &mut Tx::new(tx, log);
             let (base, next) = check_tx_seq_in_js_safe_range(tx).map_err(LazyDoorErr::Inner)?;
             store.check_replacement_fence_tx(tx).map_err(LazyDoorErr::Inner)?;
+            tx.note_changes(store.last_reading().log_after(base));
             Ok::<_, LazyDoorErr<HardwoodError>>((base, next))
         }) {
             Ok((base, next)) => {
@@ -207,14 +221,14 @@ impl<'a> LazyUnitState<'a> {
 
     pub(super) fn run_write_storage<T>(
         &mut self,
-        f: impl FnOnce(&mut Tx<'_>, &mut WriteSubDbOverlay, u64) -> Result<T, StorageError>,
+        f: impl FnOnce(&mut Tx<'_, '_>, &mut WriteSubDbOverlay, u64) -> Result<T, StorageError>,
     ) -> Result<T, StorageError> {
         let (_rf, cseq) = self.ensure_upgraded()?;
         let Some(u) = self.unit.as_mut() else {
             return Err(StorageError::Closed);
         };
-        let overlay = &mut self.overlay;
-        match u.write(|tx| f(tx, overlay, cseq).map_err(LazyDoorErr::Inner)) {
+        let (overlay, log) = (&mut self.overlay, &mut self.log);
+        match u.write(|tx| f(&mut Tx::new(tx, log), overlay, cseq).map_err(LazyDoorErr::Inner)) {
             Ok(v) => Ok(v),
             Err(LazyDoorErr::Hardwood(hw_err)) => Err(StorageError::from(HardwoodError::from(hw_err))),
             Err(LazyDoorErr::Inner(err)) => Err(err),
@@ -223,7 +237,7 @@ impl<'a> LazyUnitState<'a> {
 
     pub(super) fn run_write_hw<T>(
         &mut self,
-        f: impl FnOnce(&mut Tx<'_>) -> Result<T, HardwoodError>,
+        f: impl FnOnce(&mut Tx<'_, '_>) -> Result<T, HardwoodError>,
     ) -> Result<T, HardwoodError> {
         if let Some(ref p) = self.poison {
             return Err(p.to_hardwood_error());
@@ -234,7 +248,8 @@ impl<'a> LazyUnitState<'a> {
         let Some(u) = self.unit.as_mut() else {
             return Err(HardwoodError::Closed);
         };
-        match u.write(|tx| f(tx).map_err(LazyDoorErr::Inner)) {
+        let log = &mut self.log;
+        match u.write(|tx| f(&mut Tx::new(tx, log)).map_err(LazyDoorErr::Inner)) {
             Ok(v) => Ok(v),
             Err(LazyDoorErr::Hardwood(hw_err)) => Err(HardwoodError::from(hw_err)),
             Err(LazyDoorErr::Inner(err)) => Err(err),
@@ -286,10 +301,18 @@ pub(super) fn run_lazy_unit_loop(
         reads_from_upgrade: Seq::NONE,
         local_guard: None,
         sp_marks: Vec::new(),
+        log: ChangeLog::default(),
         poison: None,
+        failed: None,
     };
 
     while let Some(cmd) = queue.recv() {
+        if let Some(why) = &state.failed
+            && !cmd.undoes()
+        {
+            cmd.refuse(why);
+            continue;
+        }
         match cmd {
             WriteCmd::Get { db, key, reply } => {
                 let seq = state.snap_seq;
@@ -421,20 +444,22 @@ pub(super) fn run_lazy_unit_loop(
                     reply.send(Err(p.to_hardwood_error()));
                     continue;
                 }
+                // Only the read phase may borrow the journal. The writer sees any trim observed here without having to
+                // borrow it again, and knows itself which commits its history holds.
+                let unreadable = if state.upgraded_commit_seq.is_some() {
+                    state
+                        .run_write_hw(|tx| Ok(tx.holds(position.sequence)?))
+                        .map(|held| if held { store.known_trimmed_through() } else { Some(position.sequence) })
+                } else {
+                    store.feed_unreadable_through(position.sequence)
+                };
                 let Some(u) = state.unit.as_mut() else {
                     reply.send(Err(HardwoodError::Closed));
                     continue;
                 };
-                // Only the read phase may borrow the journal. The writer sees
-                // any trim observed here without having to borrow it again.
-                let trimmed = if state.upgraded_commit_seq.is_some() {
-                    Ok(store.known_trimmed_through())
-                } else {
-                    store.feed_trimmed_through(position.sequence)
-                };
                 let res = match u.read(|snap| {
-                    let trimmed = trimmed.map_err(LazyDoorErr::Inner)?;
-                    changed_since_snap(snap, &type_ids, &position, upper_seq, limit, trimmed)
+                    let unreadable = unreadable.map_err(LazyDoorErr::Inner)?;
+                    changed_since_snap(snap, &type_ids, &position, upper_seq, limit, unreadable)
                         .map_err(LazyDoorErr::Inner)
                 }) {
                     Ok(page) => Ok(page),
@@ -500,15 +525,14 @@ pub(super) fn run_lazy_unit_loop(
                 });
                 reply.send(res);
             }
-            WriteCmd::Put { db, key, val, reply } => {
-                let res = state.run_write_storage(|tx, ov, cseq| {
-                    let owned_ov = std::mem::take(ov);
-                    let mut txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, owned_ov, cseq);
-                    let out = txn.put(db, &key, &val);
-                    *ov = txn.into_overlay();
-                    out
-                });
-                reply.send(res);
+            WriteCmd::Apply { writes, reply } => {
+                let res = state.run_write_hw(|tx| apply_deferred(tx, &writes));
+                if let Err(err) = &res {
+                    state.failed = Some(UnitPoison::from_hardwood_error(err));
+                }
+                if let Some(reply) = reply {
+                    reply.send(res.map_err(StorageError::from));
+                }
             }
             WriteCmd::PutNoOverwrite { db, key, val, reply } => {
                 let res = state.run_write_storage(|tx, ov, cseq| {
@@ -591,8 +615,8 @@ pub(super) fn run_lazy_unit_loop(
                     continue;
                 };
                 match u.savepoint() {
-                    Ok(hw_mark) => {
-                        state.sp_marks.push((hw_mark, ov_mark));
+                    Ok(hardwood) => {
+                        state.sp_marks.push(SavepointMarks { hardwood, overlay: ov_mark, log: state.log.mark() });
                         reply.send(Ok(state.sp_marks.len() as u32));
                     }
                     Err(err) => {
@@ -601,7 +625,7 @@ pub(super) fn run_lazy_unit_loop(
                 }
             }
             WriteCmd::CommitSavepoint { reply } => {
-                let Some(&(hw_mark, ov_mark)) = state.sp_marks.last() else {
+                let Some(&SavepointMarks { hardwood: hw_mark, overlay: ov_mark, .. }) = state.sp_marks.last() else {
                     reply.send(Err(StorageError::SavepointMismatch { expected: 1, actual: 0 }));
                     continue;
                 };
@@ -627,11 +651,15 @@ pub(super) fn run_lazy_unit_loop(
                 }
             }
             WriteCmd::AbortSavepoint { reply } => {
-                let Some(&(hw_mark, ov_mark)) = state.sp_marks.last() else {
+                let Some(&SavepointMarks { hardwood: hw_mark, overlay: ov_mark, log: log_mark }) =
+                    state.sp_marks.last()
+                else {
                     reply.send(Err(StorageError::SavepointMismatch { expected: 1, actual: 0 }));
                     continue;
                 };
                 state.overlay.rollback_to(ov_mark);
+                // No savepoint opens or closes over a failed write, so the failure is of this one.
+                state.failed = None;
                 if state.poison.is_some() {
                     // Unit is already ended/aborted; unwind nested savepoint cleanly while keeping poison sticky.
                     let _ = state.sp_marks.pop();
@@ -645,6 +673,7 @@ pub(super) fn run_lazy_unit_loop(
                 };
                 match u.rollback(hw_mark) {
                     Ok(()) => {
+                        state.log.undo_to(log_mark);
                         let _ = state.sp_marks.pop();
                         reply.send(Ok(()));
                     }
@@ -676,6 +705,8 @@ pub(super) fn run_lazy_unit_loop(
                         if !committed_overlay.is_empty() {
                             registry.write().unwrap_or_else(|e| e.into_inner()).commit_overlay(committed_overlay);
                         }
+                        let log = std::mem::take(&mut state.log);
+                        store.last_reading().follow(state.reads_from_upgrade, commit.seq, log);
                         if let Some(lg) = state.local_guard.take() {
                             lg.commit(state.reads_from_upgrade, commit.seq);
                         }

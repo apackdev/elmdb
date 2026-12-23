@@ -225,6 +225,12 @@ fn oracle_eval_expr<R: KvRead>(
         FilterExpr::Eq(f, v) => row_fields.get(f).is_some_and(|rv| oracle_eq(rv, v)),
         FilterExpr::Ne(f, v) => row_fields.get(f).is_none_or(|rv| !oracle_eq(rv, v)),
         FilterExpr::In(f, vs) => row_fields.get(f).is_some_and(|rv| vs.iter().any(|v| oracle_eq(rv, v))),
+        FilterExpr::SameIds { field, live, bare } => match (row_fields.get(field), live, bare) {
+            (Some(CanonicalValue::Array(row)), CanonicalValue::Array(live), CanonicalValue::Array(bare)) => {
+                row.len() == live.len() && (0..row.len()).all(|i| row[i] == live[i] || row[i] == bare[i])
+            }
+            _ => false,
+        },
         FilterExpr::Range { field, low, high } => {
             let Some(rv) = row_fields.get(field) else { return false };
             if let Some((lv, inc)) = low {
@@ -393,6 +399,7 @@ fn predicates_match_oracle_with_value_trigram_regex_leapfrog_and_long_strings() 
         FilterExpr::Contains(ids.body, "needle-superstring".into()),
         FilterExpr::Regex(ids.body, "[aA]pple".into()),
         FilterExpr::Regex(ids.body, "BM25F.*WAND".into()),
+        FilterExpr::Regex(ids.body, "(?i)APPLE P|Storage|missing".into()),
         // Null / Present
         FilterExpr::IsNull(ids.tag),
         FilterExpr::IsPresent(ids.tag),
@@ -3012,7 +3019,8 @@ fn pr273_review_oversized_text_rank_zero_unique_num_sum_and_inf() {
         qe.execute(&engine, &count_plan, ExecBudgets { cancel: Some(&cancel), ..Default::default() }).unwrap_err();
     assert_eq!(cancel_err.code, ErrorCode::Cancelled);
 
-    // P2-8: `OrderSlice` with `after` cursor or `Filter` over `include_trashed: true` must not claim index pushdown.
+    // P2-8: a page after a cursor seeks in the index of its order field and says so. A `Filter` over
+    // `include_trashed: true` reads no index and claims none.
     let after_plan = LogicalPlan::new(LogicalNode::Terminal {
         input: Box::new(LogicalNode::OrderSlice {
             input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: ids.note_type, include_trashed: false })),
@@ -3023,7 +3031,8 @@ fn pr273_review_oversized_text_rank_zero_unique_num_sum_and_inf() {
         terminal: TerminalSpec::Ids,
     });
     let after_out = qe.execute(&engine, &after_plan, ExecBudgets::default()).unwrap();
-    assert!(after_out.explain.chosen_indexes.is_empty(), "OrderSlice with cursor must not claim index order");
+    assert_eq!(after_out.explain.chosen_indexes.len(), 1);
+    assert_eq!(after_out.explain.order_pushdown.as_ref(), after_out.explain.chosen_indexes.first());
 
     let trashed_filter = LogicalPlan::new(LogicalNode::Terminal {
         input: Box::new(LogicalNode::Filter {

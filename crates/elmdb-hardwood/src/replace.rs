@@ -15,7 +15,7 @@ use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
 use elmdb_storage::hook_catalog::{HookCatalog, META_HOOK_CATALOG};
-use hardwood::{Loaded, Row, Seq, Snap, Tx};
+use hardwood::{Loaded, Row, Seq, Snap};
 use serde::Deserialize;
 
 use crate::cursors::end_all_cursors_for_replacement_tx;
@@ -26,6 +26,7 @@ use crate::layout::{
     encode_meta_u64, encode_tree_manifest, seq_to_be_bytes, validate_tree_name,
 };
 use crate::store::HardwoodStore;
+use crate::tx::Tx;
 
 /// A named tree paired with its strictly ascending `(key, value)` rows.
 pub type NamedTreeRows = (Vec<u8>, Vec<Row>);
@@ -60,7 +61,7 @@ pub struct BackupReceipt {
 }
 
 /// Registers dynamic (non-primary) tree names into `meta["tree_manifest"]` inside an open write.
-pub fn register_dynamic_trees_tx(tx: &mut Tx<'_>, names: &[&[u8]]) -> Result<(), HardwoodError> {
+pub fn register_dynamic_trees_tx(tx: &mut Tx<'_, '_>, names: &[&[u8]]) -> Result<(), HardwoodError> {
     let mut set: BTreeSet<Vec<u8>> = read_manifest_tx(tx)?.into_iter().collect();
     let mut changed = false;
     for &name in names {
@@ -78,7 +79,7 @@ pub fn register_dynamic_trees_tx(tx: &mut Tx<'_>, names: &[&[u8]]) -> Result<(),
 }
 
 /// Removes dynamic tree names from `meta["tree_manifest"]` inside an open write.
-pub fn unregister_dynamic_trees_tx(tx: &mut Tx<'_>, names: &[&[u8]]) -> Result<(), HardwoodError> {
+pub fn unregister_dynamic_trees_tx(tx: &mut Tx<'_, '_>, names: &[&[u8]]) -> Result<(), HardwoodError> {
     let mut set: BTreeSet<Vec<u8>> = read_manifest_tx(tx)?.into_iter().collect();
     let mut changed = false;
     for &name in names {
@@ -190,6 +191,7 @@ impl HardwoodStore {
                 }
                 capture_hook_catalog(tx, &mut meta_rows, next_epoch)?;
                 start_replacement_timeline(&mut meta_rows, next_epoch, deleted_through)?;
+                restart_counters(&mut meta_rows, deleted_through);
                 if incoming_dynamic.is_empty() {
                     meta_rows.remove(META_TREE_MANIFEST);
                 } else {
@@ -302,6 +304,7 @@ impl HardwoodStore {
             }
             capture_hook_catalog(tx, &mut meta_rows, next_epoch)?;
             start_replacement_timeline(&mut meta_rows, next_epoch, deleted_through)?;
+            restart_counters(&mut meta_rows, deleted_through);
             if incoming_dynamic.is_empty() {
                 meta_rows.remove(META_TREE_MANIFEST);
             } else {
@@ -521,6 +524,7 @@ impl HardwoodStore {
                             crate::layout::seq_to_u64(backup_deleted_through).to_le_bytes().to_vec(),
                         );
                     }
+                    restart_counters(&mut meta_rows, backup_deleted_through);
                     if !backup_dynamic.is_empty() {
                         meta_rows.insert(META_TREE_MANIFEST.to_vec(), encode_tree_manifest(&backup_dynamic)?);
                     }
@@ -551,7 +555,7 @@ impl HardwoodStore {
 // Project only the name table from the destination catalog while its writer
 // is pinned. A handle's cached schema may predate a sibling's last rename.
 fn capture_hook_catalog(
-    tx: &mut Tx<'_>,
+    tx: &mut Tx<'_, '_>,
     meta: &mut BTreeMap<Vec<u8>, Vec<u8>>,
     epoch: u64,
 ) -> Result<(), HardwoodError> {
@@ -599,16 +603,25 @@ fn start_replacement_timeline(
     Ok(())
 }
 
+/// The engine's counters follow the commit sequence of their directory, which the rows came to in `seq`.
+fn restart_counters(meta: &mut BTreeMap<Vec<u8>, Vec<u8>>, seq: Seq) {
+    for counter in [b"schema_epoch".as_slice(), b"maint_seq"] {
+        if let Some(value) = meta.get_mut(counter) {
+            *value = crate::layout::seq_to_u64(seq).to_le_bytes().to_vec();
+        }
+    }
+}
+
 fn is_primary_tree(name: &[u8]) -> bool {
     PRIMARY_TREES.contains(&name)
 }
 
 /// Computes the commit `Seq` that the active write transaction will publish (until stage-5 `Tx::seq()`).
-fn next_commit_seq(tx: &mut Tx<'_>) -> Result<Seq, HardwoodError> {
+fn next_commit_seq(tx: &mut Tx<'_, '_>) -> Result<Seq, HardwoodError> {
     crate::store::tx_commit_seq(tx)
 }
 
-fn load_rows_in_tx(tx: &mut Tx<'_>, rows: &[Row]) -> Result<Loaded, HardwoodError> {
+fn load_rows_in_tx(tx: &mut Tx<'_, '_>, rows: &[Row]) -> Result<Loaded, HardwoodError> {
     let mut loader = tx.load();
     for (k, v) in rows {
         loader.put(k, v)?;
@@ -637,7 +650,11 @@ fn cleanup_failed_backup_dir(target_path: &Path, target_preexisted: bool) {
 
 /// Streams `tree` from `snap` directly into `tx.load()` in O(chunk) memory without buffering the
 /// entire tree in RAM. Works for empty created trees (`0` rows -> `Loaded` with `create_tree`).
-fn stream_tree_into_tx_load(snap: &mut Snap<'_>, tx: &mut Tx<'_>, tree: &[u8]) -> Result<(Loaded, u64), HardwoodError> {
+fn stream_tree_into_tx_load(
+    snap: &mut Snap<'_>,
+    tx: &mut Tx<'_, '_>,
+    tree: &[u8],
+) -> Result<(Loaded, u64), HardwoodError> {
     // mutant-skip: replace == with != in stream_tree_into_tx_load
     // Equivalent chunk-size tuning: BLOB_SCAN_CHUNK_ROWS vs SCAN_CHUNK_ROWS streams identical rows.
     let chunk_rows = if tree == TREE_BLOBS { BLOB_SCAN_CHUNK_ROWS } else { SCAN_CHUNK_ROWS };
@@ -746,7 +763,7 @@ fn read_manifest_snap(snap: &mut Snap<'_>) -> Result<Vec<Vec<u8>>, HardwoodError
     }
 }
 
-fn read_manifest_tx(tx: &mut Tx<'_>) -> Result<Vec<Vec<u8>>, HardwoodError> {
+fn read_manifest_tx(tx: &mut Tx<'_, '_>) -> Result<Vec<Vec<u8>>, HardwoodError> {
     match tx.get(TREE_META, META_TREE_MANIFEST)? {
         Some(bytes) => decode_tree_manifest(&bytes),
         None => Ok(Vec::new()),

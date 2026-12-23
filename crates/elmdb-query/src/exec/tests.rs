@@ -1,6 +1,58 @@
 use super::*;
 use elmdb_storage::KvMut;
 
+/// A prepared list finds what a walk through the original list finds, for every pair of types.
+#[test]
+fn a_prepared_list_holds_the_same_values() {
+    use CanonicalValue as V;
+    fn scalar(value: &V) -> Option<ScalarRef<'_>> {
+        Some(match value {
+            V::Null => ScalarRef::Null,
+            V::Bool(v) => ScalarRef::Bool(*v),
+            V::Int(v) => ScalarRef::Int(*v),
+            V::Float(v) => ScalarRef::Float(*v),
+            V::Timestamp { ms, ns } => ScalarRef::Timestamp { ms: *ms, ns: *ns },
+            V::EntityRef(v) => ScalarRef::EntityRef(*v),
+            V::DanglingRef(v) => ScalarRef::DanglingRef(v),
+            V::String(v) => ScalarRef::String(v),
+            V::Bytes(v) => ScalarRef::Bytes(v),
+            V::Array(_) | V::Object(_) => return None,
+        })
+    }
+    let big = 1i64 << 53;
+    let mut all = vec![V::Null, V::Bool(false), V::Bool(true)];
+    all.extend([i64::MIN, -1, 0, 1, big, big + 1, i64::MAX].map(V::Int));
+    all.extend([f64::NEG_INFINITY, -0.0, 0.5, 1.0, big as f64, 1e300, f64::INFINITY].map(V::Float));
+    all.extend([(0, 0), (0, 1), (1, 0)].map(|(ms, ns)| V::Timestamp { ms, ns }));
+    all.extend([0, 1, u64::MAX].map(V::EntityRef));
+    for text in ["", "1", "a", "ab", "é"] {
+        all.extend([V::String(text.into()), V::DanglingRef(text.into()), V::Bytes(text.into())]);
+    }
+    all.extend([V::Array(vec![V::Int(1)]), V::Array(vec![V::Float(1.0)]), V::Array(vec![]), V::Object(vec![])]);
+    let mut rng = elmdb_sim::SimRng::seeded(7);
+    for _ in 0..200 {
+        let list: Vec<V> = (0..rng.gen_range(12)).map(|_| all[rng.gen_range(all.len())].clone()).collect();
+        let RowFilter(FilterExpr::In(_, sorted)) = RowFilter::new(FilterExpr::In(FieldId(1), list.clone())) else {
+            panic!("a list stays a list")
+        };
+        for value in &all {
+            for view in [Some(ValueView::Canon(value)), scalar(value).map(ValueView::Ref)].into_iter().flatten() {
+                let expected = list.iter().any(|item| value_view_equal(view, item));
+                assert_eq!(sorted_values_contain(&sorted, view), expected, "{value:?} in {list:?}");
+            }
+        }
+    }
+}
+
+/// Folding a needle once, before the first row, changes no match.
+#[test]
+fn folding_case_twice_is_folding_it_once() {
+    for c in ('\0'..=char::MAX).map(String::from) {
+        let once = trigram::fold_case(&c);
+        assert_eq!(trigram::fold_case(&once), once, "{c:?}");
+    }
+}
+
 #[test]
 fn default_heap_budget_is_64_mib() {
     assert_eq!(DEFAULT_MAX_HEAP_BYTES, 64 * 1024 * 1024);
@@ -352,7 +404,7 @@ fn estimate_conjunct_cost_covers_all_filter_variants() {
     use elmdb_engine::{Engine, RawField, RawFieldKind, RawIndex, RawIndexKind, RawSchema, RawType};
     use elmdb_projections::{BuildPolicy, ProjectionRegistry};
     use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
-    use elmdb_wire::WireOp;
+    use elmdb_wire::{EntityTarget, WireOp};
 
     let store = SimKvStore::new(SimKvConfig::default());
     let clock = SimClock::new(1_000);
@@ -376,21 +428,30 @@ fn estimate_conjunct_cost_covers_all_filter_variants() {
     );
     let mut types = BTreeMap::new();
     types.insert("Item".into(), RawType { fields, indexes, ..Default::default() });
-    eng.set_schema(&RawSchema { types, relations: BTreeMap::new() }).unwrap();
+    eng.set_schema(&RawSchema { types, relations: [("LINK".into(), Default::default())].into() }).unwrap();
 
     let schema = eng.schema();
     let tid = schema.type_by_name("Item").unwrap().id;
     let fk = schema.type_by_id(tid).unwrap().field_by_name("k").unwrap().id;
     let fu = schema.type_by_id(tid).unwrap().field_by_name("u").unwrap().id;
 
-    let ops: Vec<WireOp> = (0..5)
+    let mut ops: Vec<WireOp> = (0..5)
         .map(|i| WireOp::Create {
             type_name: "Item".into(),
             external_id: Some(format!("i{i}")),
             fields: vec![("k".into(), CanonicalValue::String("hit".into()))],
         })
         .collect();
+    let id = |i: usize| EntityTarget::ExternalId(format!("i{i}"));
+    ops.extend([(1, 0), (2, 0), (0, 3)].map(|(from, to)| WireOp::Link {
+        source: id(from),
+        target: id(to),
+        rel_kind: "LINK".into(),
+        weight: None,
+        info: None,
+    }));
     eng.execute_batch(&ops).unwrap();
+    let hub = eng.get_row("i0").unwrap().unwrap().key;
 
     let (txn, snap_schema) = eng.begin_read_pinned().unwrap();
     let mut noop = NoopReadRecorder;
@@ -496,15 +557,10 @@ fn estimate_conjunct_cost_covers_all_filter_variants() {
     assert_eq!(estimate_conjunct_cost(&ctx, tid, &FilterExpr::StartsWith(fu, "hi".into())).unwrap(), u64::MAX / 3);
 
     // HasLink(Some), Contains, Regex, and wildcard.
-    assert_eq!(
-        estimate_conjunct_cost(
-            &ctx,
-            tid,
-            &FilterExpr::HasLink { rel_kinds: vec![], dir: EdgeDir::Out, target: Some(EntityKey(1)) },
-        )
-        .unwrap(),
-        64
-    );
+    for (dir, links) in [(EdgeDir::Out, 2), (EdgeDir::In, 1), (EdgeDir::Both, 3)] {
+        let linked = FilterExpr::HasLink { rel_kinds: vec![], dir, target: Some(hub) };
+        assert_eq!(estimate_conjunct_cost(&ctx, tid, &linked).unwrap(), links, "{dir:?}");
+    }
     assert_eq!(estimate_conjunct_cost(&ctx, tid, &FilterExpr::Contains(fk, "hi".into())).unwrap(), 512);
     assert_eq!(estimate_conjunct_cost(&ctx, tid, &FilterExpr::Regex(fk, "hi".into())).unwrap(), 512);
     assert_eq!(estimate_conjunct_cost(&ctx, tid, &FilterExpr::IsPresent(fk)).unwrap(), 5);
@@ -791,8 +847,7 @@ fn stack3_cached_strategy_cursor_prefix_hits_and_bounds() {
     assert_eq!(ctx.explain.order_pushdown.as_deref(), Some("val_b"));
     drop(ro);
 
-    // 2. `materialize_hits` prefix highlights: ready index caps highlights to top-64 expanded terms,
-    //    while `ExecMode::ForceUnoptimizedScan` does NOT restrict highlights to the index!
+    // 2. A prefix finds and highlights every word that starts with it, however many there are.
     let qe = QueryEngine::default();
     let fts_id = id_of("fts");
     let hits_plan = LogicalPlan::new(LogicalNode::Terminal {
@@ -816,7 +871,7 @@ fn stack3_cached_strategy_cursor_prefix_hits_and_bounds() {
     });
     let opt_hits = qe.execute(&eng, &hits_plan, ExecBudgets::default()).unwrap();
     let QueryResult::Hits(ref opt_list) = opt_hits.result else { panic!("expected Hits") };
-    assert_eq!(opt_list.len(), 64, "indexed prefix BM25F expands top-64 terms");
+    assert_eq!(opt_list.len(), 70);
     assert!(opt_list.iter().all(|h| h.highlights.as_ref().is_some_and(|m| !m.is_empty())));
     assert!(opt_hits.next_cursor.is_some());
 
@@ -943,6 +998,7 @@ fn stack3_cached_strategy_cursor_prefix_hits_and_bounds() {
         (FilterExpr::StartsWith(fk, "pre00".into()), "ValuePrefix("),
         (FilterExpr::Contains(fk, "hello".into()), "TrigramContains("),
         (FilterExpr::Regex(fk, "hello".into()), "TrigramRegex("),
+        (FilterExpr::Regex(fk, "(?i)HELLO|goodbye".into()), "TrigramRegex("),
     ] {
         let p = LogicalPlan::new(LogicalNode::Terminal {
             input: Box::new(LogicalNode::Filter {
@@ -3198,10 +3254,13 @@ fn read_header_meta_caches_live_rows_and_skips_caching_trashed_rows() {
     assert!(is_trashed_binned);
     assert!(!ctx.raw_row_cache.contains_key(&trashed_key), "trashed row must not be cached in raw_row_cache");
 
+    // Both header reads count.
+    assert_eq!(ctx.explain.rows_scanned, 2);
+
     // `with_field_view` hitting `raw_row_cache` must increment `explain.rows_scanned += 1`
     // (kills `+= -> -=` and `+= -> *=` at `with_field_view`).
     let title_fid = sc.type_by_name("Doc").unwrap().field_by_name("title").unwrap().id;
-    for expected_scans in 1..=2u64 {
+    for expected_scans in 3..=4u64 {
         let seen = ctx
             .with_field_view(live_key, title_fid, |v| Ok(matches!(v, Some(ValueView::Ref(ScalarRef::String("alive"))))))
             .unwrap();
@@ -5083,6 +5142,7 @@ fn stage_d2_scan_budgets_count_pushdown_and_rrf_ta_exactness() {
         input: Box::new(LogicalNode::Score { input: Box::new(src()), spec: ScoreSpec::RankIndex { index_id: idx_rk } }),
         terminal: TerminalSpec::Ids,
     });
+    reg.rebuild(&eng, Some(idx_rk)).unwrap();
     assert_eq!(qe.execute(&eng, &rank_plan, tiny).unwrap_err().code, ErrorCode::ResourceLimit);
 
     let sp_plan = LogicalPlan::new(LogicalNode::Terminal {
@@ -6557,4 +6617,103 @@ fn input_order_skips_batches_and_pages_without_sorting() {
             assert_eq!(output.next_cursor, cursor);
         }
     }
+}
+
+#[test]
+fn an_answer_tells_which_indexes_it_used_and_what_it_read() {
+    use elmdb_engine::{RawField, RawFieldKind, RawIndex, RawIndexKind, RawRelation, RawSchema, RawType};
+    use elmdb_sim::{SimClock, SimKvStore};
+    use elmdb_wire::{EntityTarget, WireOp};
+
+    let projections = elmdb_projections::ProjectionRegistry::new(elmdb_projections::BuildPolicy::EagerInSchemaChange);
+    let engine =
+        Engine::open_with_projections(SimKvStore::default(), SimClock::new(1), Arc::new(projections) as _).unwrap();
+    let index = |field: &str| RawIndex {
+        kind: RawIndexKind::Value {
+            fields: vec![field.into()],
+            unique: false,
+            store_ext_id: false,
+            include: vec![],
+            preview_field: None,
+        },
+    };
+    let field = |kind| RawField { kind, optional: true, nullable: false };
+    let node = RawType {
+        fields: BTreeMap::from([
+            ("n".into(), field(RawFieldKind::Integer)),
+            ("tag".into(), field(RawFieldKind::String)),
+        ]),
+        indexes: BTreeMap::from([("byN".into(), index("n")), ("byTag".into(), index("tag"))]),
+        ..Default::default()
+    };
+    let (schema, _) = engine
+        .set_schema(&RawSchema {
+            types: BTreeMap::from([("Node".into(), node)]),
+            relations: BTreeMap::from([("LINK".into(), RawRelation::default())]),
+        })
+        .unwrap();
+    // Every node has a number, and one in 16 of the 64 that stay has a tag. The first links to the next three.
+    let id = |n: i64| EntityTarget::ExternalId(format!("node{n}"));
+    let nodes = (0..65).map(|n| {
+        let mut fields = vec![("n".into(), CanonicalValue::Int(n))];
+        if n % 16 == 1 {
+            fields.push(("tag".into(), CanonicalValue::String("rare".into())));
+        }
+        WireOp::Create { type_name: "Node".into(), external_id: Some(format!("node{n}")), fields }
+    });
+    let links = (1..=3).map(|n| WireOp::Link {
+        source: id(0),
+        target: id(n),
+        rel_kind: "LINK".into(),
+        weight: None,
+        info: None,
+    });
+    engine.execute_batch(&nodes.chain(links).collect::<Vec<_>>()).unwrap();
+    engine.execute_batch(&[WireOp::Trash { target: id(64) }]).unwrap();
+
+    let ty = schema.type_by_name("Node").unwrap();
+    let (number, tag) = (ty.field_by_name("n").unwrap().id, ty.field_by_name("tag").unwrap().id);
+    let key = |n: i64| engine.get_row(&format!("node{n}")).unwrap().unwrap().key;
+    let queries = QueryEngine::default();
+    let run = |input: LogicalNode, terminal: TerminalSpec| {
+        let plan = LogicalPlan::new(LogicalNode::Terminal { input: Box::new(input), terminal });
+        queries.execute(&engine, &plan, ExecBudgets::default()).unwrap()
+    };
+    let all_nodes = || LogicalNode::Source(SourceSpec::Type { type_id: ty.id, include_trashed: false });
+    let filtered = |input: LogicalNode, expr: FilterExpr| LogicalNode::Filter { input: Box::new(input), expr };
+    let rare = || FilterExpr::Eq(tag, CanonicalValue::String("rare".into()));
+
+    // Two small lists are intersected, and no row is read.
+    let high = || FilterExpr::Range { field: number, low: Some((CanonicalValue::Int(20), true)), high: None };
+    let both = run(filtered(all_nodes(), FilterExpr::And(vec![high(), rare()])), TerminalSpec::Ids);
+    assert_eq!(both.result, QueryResult::Ids(vec![key(33), key(49)]));
+    assert_eq!(both.explain.pushed_filters.len(), 2, "{:?}", both.explain);
+    assert_eq!((both.explain.residual_filters, both.explain.rows_scanned), (0, 0));
+
+    // An index of every node with a number is read to list them all. To find the first, a plain scan does.
+    let has = |field| filtered(all_nodes(), FilterExpr::IsPresent(field));
+    let listed = run(has(number), TerminalSpec::Ids);
+    assert_eq!(listed.explain.chosen_indexes, ["byN"]);
+    let first = run(has(number), TerminalSpec::Exists);
+    assert_eq!((first.result, first.explain.chosen_indexes), (QueryResult::Exists(true), vec![]));
+    // Few nodes have a tag, so that index finds the first one sooner.
+    let first = run(has(tag), TerminalSpec::Exists);
+    assert_eq!((first.result, first.explain.chosen_indexes), (QueryResult::Exists(true), vec!["byTag".to_owned()]));
+
+    let counted = run(filtered(all_nodes(), rare()), TerminalSpec::Count);
+    assert_eq!((counted.result, counted.explain.chosen_indexes), (QueryResult::Count(4), vec!["byTag".to_owned()]));
+    let counted = run(filtered(all_nodes(), high()), TerminalSpec::Count);
+    assert_eq!((counted.result, counted.explain.chosen_indexes), (QueryResult::Count(44), vec!["byN".to_owned()]));
+
+    let everything = run(LogicalNode::Source(SourceSpec::AllEntities { include_trashed: false }), TerminalSpec::Ids);
+    let QueryResult::Ids(ids) = everything.result else { panic!("a list of keys") };
+    assert_eq!((ids.len(), everything.explain.rows_scanned), (64, 65));
+
+    let source = || LogicalNode::Source(SourceSpec::LiteralKeys(vec![key(0)]));
+    let to_last = FilterExpr::HasLink { rel_kinds: vec![], dir: EdgeDir::Out, target: Some(key(3)) };
+    let linked = run(filtered(source(), to_last), TerminalSpec::Ids);
+    assert_eq!((linked.result, linked.explain.links_scanned), (QueryResult::Ids(vec![key(0)]), 3));
+    let one_hop = TraverseSpec::Hops { rel_kinds: vec![], dir: EdgeDir::Out, min_hops: 1, max_hops: 1 };
+    let reached = run(LogicalNode::Traverse { input: Box::new(source()), spec: one_hop }, TerminalSpec::Ids);
+    assert_eq!((reached.result, reached.explain.links_scanned), (QueryResult::Ids([1, 2, 3].map(key).to_vec()), 3));
 }

@@ -2,22 +2,29 @@
 import type { QueryAnswer, QuerySpec, WatchPolicyOptions } from 'elmdb';
 import type { EarsDatabase } from './database.ts';
 import { observeRejection } from './batch.ts';
-import { EarsError, isFatalHandleError, toEarsError, type EarsErrorCode } from './errors.ts';
+import { EarsError, isFatalHandleError, reportUnhandled, toEarsError, type EarsErrorCode } from './errors.ts';
 import type { EarsOperationObserver } from './observer.ts';
-import { TimerSlot } from './timer.ts';
+import { TimerSlot, unrefTimer } from './timer.ts';
 
 /** Warning payload emitted by `warn.unindexedWalk` when a filtered query performs a full scan. */
 export interface UnindexedWalkWarning {
+  /** How the planner reads the entities, such as `'PrimaryScan'`. */
   readonly accessPath: string;
+  /** How many entities were read. */
   readonly rowsScanned: number;
+  /** How many of them matched. */
   readonly rowsReturned: number;
+  /** The query. */
   readonly spec: QuerySpec;
 }
 
 /** Warning payload emitted by `warn.slowWatch` when a watch rerun meets or exceeds `slowWatchThresholdMs`. */
 export interface SlowWatchWarning {
+  /** The `id` of the watch's handle. */
   readonly watchId: number;
+  /** How long the rerun took, in milliseconds. */
   readonly costMs: number;
+  /** The query, for a query watch. */
   readonly spec?: QuerySpec;
 }
 
@@ -36,6 +43,7 @@ export interface EarsWarnOptions {
  * one watch is active, and unsubscribed immediately when the last watch stops or the engine closes.
  */
 export interface CrossProcessWakeSource {
+  /** Calls `onWake` whenever another process may have committed. Returns what ends that. */
   subscribe(onWake: () => void): () => void;
 }
 
@@ -43,10 +51,15 @@ export interface CrossProcessWakeSource {
  * Clock interface matching `@apackdev/clock` / `@apackdev/state` (`now()` + `after(ms, run) => cancel`).
  */
 export interface AfterClock {
+  /** The time in milliseconds since 1970. */
   now(): number;
   /** Optional monotonic clock in ms used for watch elapsed-time and cooldown calculations when provided. */
   monotonic?(): number;
-  after(ms: number, run: () => void): () => void;
+  /**
+   * Calls `run` after `ms` milliseconds. Returns what cancels that. `background` is true for a timer that should not
+   * keep the process alive, such as the idle one of `autoMaintain`.
+   */
+  after(ms: number, run: () => void, background?: boolean): () => void;
 }
 
 /**
@@ -54,10 +67,13 @@ export interface AfterClock {
  * Works identically in Node.js, Electron renderers, browsers, and deterministic unit tests.
  */
 export interface EarsClock {
+  /** The time in milliseconds since 1970. */
   now(): number;
   /** Optional monotonic clock in ms used for watch elapsed-time and cooldown calculations when provided. */
   monotonic?(): number;
+  /** What it returns is passed to `clearTimeout`. When it has an `unref()`, a background timer calls that. */
   setTimeout(callback: () => void, delayMs: number): unknown;
+  /** Cancels what `setTimeout` returned. */
   clearTimeout(handle: unknown): void;
 }
 
@@ -72,17 +88,27 @@ export interface WatchOptions {
   readonly minGapMs?: number;
   /** Adaptive backoff multiplier applied to rerun duration (default `4`). */
   readonly adaptiveMultiplier?: number;
-  /** Deliver the initial query snapshot immediately upon registration (default `true`). */
+  /**
+   * Whether the callback gets the first answer (default `true`). It does before `watch()` returns, when a variable for the
+   * handle has no value yet. To stop the watch from the callback, use the handle that is its second argument.
+   */
   readonly immediate?: boolean;
-  /** Optional error sink invoked if a watch rerun or callback throws. */
+  /**
+   * Called when a rerun of this watch or its callback throws, or its callback's promise rejects. Defaults to the engine's
+   * `onWatchError`, and without that to `console.error`.
+   */
   readonly onError?: (error: EarsError) => void;
 }
 
 /** Handle returned when subscribing to a live query watch. Supports explicit resource management (`using`). */
 export interface WatchHandle {
+  /** Tells this watch from the others on the same database. */
   readonly id: number;
+  /** `false` once the watch has stopped. */
   readonly active: boolean;
+  /** Stops the watch. Its callback is not called again. */
   stop(): void;
+  /** As `stop()`. */
   [Symbol.dispose](): void;
 }
 
@@ -130,8 +156,9 @@ export function createSystemClock(): EarsClock & AfterClock {
   return {
     now,
     monotonic: now,
-    after: (ms, run) => {
+    after: (ms, run, background) => {
       const handle = globalThis.setTimeout(run, ms);
+      if (background) unrefTimer(handle);
       return () => {
         globalThis.clearTimeout(handle);
       };
@@ -210,13 +237,14 @@ const WATCH_ERROR_POLICY: Readonly<Record<EarsErrorCode, WatchErrorPolicy>> = Ob
 const INITIAL_TRANSIENT_BACKOFF_MS = 50;
 const MAX_TRANSIENT_BACKOFF_MS = 30_000;
 const DEFAULT_TURN_SLICE_MS = 8;
+const UNHANDLED_WATCH_ERROR = 'a watch failed (its onError or the engine\'s onWatchError would get this instead):';
 
-type DeliverAnswer = (answer: QueryAnswer, watch: Pick<WatchHandle, 'active'>) => void;
+type DeliverAnswer = (answer: QueryAnswer, watch: WatchHandle) => void;
 
 interface WatchEntry {
   readonly id: number;
   readonly spec: QuerySpec;
-  readonly deliver: DeliverAnswer;
+  readonly deliver: (answer: QueryAnswer) => void;
   readonly onError: ((error: EarsError) => void) | undefined;
   active: boolean;
   /** Measured wall-clock duration (ms) of the previous rerun, fed into Rust's adaptive backoff. */
@@ -563,8 +591,8 @@ export class WatchPump implements WatchController {
       const entry: WatchEntry = {
         id: reg.watchId,
         spec,
-        deliver: (answer, watch) => {
-          const delivered: unknown = deliver(answer, watch);
+        deliver: (answer) => {
+          const delivered: unknown = deliver(answer, handle);
           if (delivered !== undefined) {
             observeRejection(delivered, error => this.#reportError(entry, toEarsError(error), true));
           }
@@ -575,31 +603,8 @@ export class WatchPump implements WatchController {
         backoffMs: 0,
         backoffUntilMs: 0,
       };
-      // A clock, observer or wake subscription may stop the owner during
-      // registration. Never publish or deliver an abandoned registration.
-      this.#entries.set(reg.watchId, entry);
-      if (this.#stopped || this.#group.stopped || generation !== this.#stopGeneration) {
-        this.#unregister(entry.id);
-      } else {
-        this.#ensureWakeSubscribed();
-      }
-
-      const initial = immediate ? entry.deliver : onSuppressImmediate;
-      if (entry.active && initial !== undefined) {
-        try {
-          initial(reg.answer, entry);
-        } catch (error) {
-          try {
-            this.#reportError(entry, toEarsError(error), false);
-          } catch (handlerError) {
-            this.#unregister(entry.id);
-            throw handlerError;
-          }
-        }
-      }
-
       const self = this;
-      return {
+      const handle: WatchHandle = {
         get id(): number {
           return entry.id;
         },
@@ -613,6 +618,30 @@ export class WatchPump implements WatchController {
           self.#unregister(entry.id);
         },
       };
+      // A clock, observer or wake subscription may stop the owner during
+      // registration. Never publish or deliver an abandoned registration.
+      this.#entries.set(reg.watchId, entry);
+      if (this.#stopped || this.#group.stopped || generation !== this.#stopGeneration) {
+        this.#unregister(entry.id);
+      } else {
+        this.#ensureWakeSubscribed();
+      }
+
+      if (entry.active) {
+        try {
+          if (immediate) entry.deliver(reg.answer);
+          else onSuppressImmediate?.(reg.answer, handle);
+        } catch (error) {
+          try {
+            this.#reportError(entry, toEarsError(error), false);
+          } catch (handlerError) {
+            this.#unregister(entry.id);
+            throw handlerError;
+          }
+        }
+      }
+
+      return handle;
     } finally {
       // If a cross-process schema bump during registration or a concurrent write inside the
       // immediate callback dirtied this or any sibling watch, schedule a wake even on error cleanup.
@@ -632,7 +661,9 @@ export class WatchPump implements WatchController {
 
   reportWatchError(error: unknown): void {
     try {
-      this.#onWatchError?.(toEarsError(error));
+      const reported = toEarsError(error);
+      if (this.#onWatchError === undefined) reportUnhandled(UNHANDLED_WATCH_ERROR, reported);
+      else this.#onWatchError(reported);
     } catch {
       // An owner's error sink cannot change the writer's result or block other owners.
     }
@@ -1140,7 +1171,7 @@ export class WatchPump implements WatchController {
             ran++;
             if (fastEntry.active && drained.changed) {
               try {
-                fastEntry.deliver(drained.answer, fastEntry);
+                fastEntry.deliver(drained.answer);
               } catch (callbackErr) {
                 this.#reportError(fastEntry, toEarsError(callbackErr), true);
               }
@@ -1381,7 +1412,7 @@ export class WatchPump implements WatchController {
         ran++;
         if (entry.active && rerun.changed) {
           try {
-            entry.deliver(rerun.answer, entry);
+            entry.deliver(rerun.answer);
           } catch (callbackErr) {
             this.#reportError(entry, toEarsError(callbackErr), true);
           }
@@ -1459,7 +1490,10 @@ export class WatchPump implements WatchController {
 
   #reportError(entry: WatchEntry, error: EarsError, isolateHandler: boolean): void {
     const handler = entry.onError ?? this.#onWatchError;
-    if (!handler) return;
+    if (!handler) {
+      reportUnhandled(UNHANDLED_WATCH_ERROR, error);
+      return;
+    }
     if (!isolateHandler) {
       handler(error);
       return;

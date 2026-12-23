@@ -8,6 +8,7 @@ import type { BuildPolicy, EarsDatabase } from '../database.ts';
 import { createEarsEngine, prepareNativeDatabase, type AutoMaintainOptions, type EarsEngine } from '../engine.ts';
 import { toEarsError, type EarsError } from '../errors.ts';
 import type { EarsOperationObserver } from '../observer.ts';
+import { checkOptions, type KeysOf } from '../options.ts';
 import type { AfterClock, CrossProcessWakeSource, EarsClock, EarsWarnOptions } from '../watch.ts';
 
 /** Canonical elmdb v3 on-disk format identifier. */
@@ -15,7 +16,8 @@ export const DATABASE_FORMAT = 'elmdb/3';
 
 /**
  * Non-writing OS directory wake source used ONLY for `readOnly: true` handles (where hardwood
- * writes zero session files so `onFoundElsewhere` is unavailable).
+ * writes zero session files so `onFoundElsewhere` is unavailable). Attached only while an engine
+ * on the handle has watches.
  */
 function createReadOnlyFsWake(dir: string): CrossProcessWakeSource {
   return {
@@ -50,36 +52,6 @@ function createReadOnlyFsWake(dir: string): CrossProcessWakeSource {
   };
 }
 
-/**
- * Built-in native cross-process wake source backed by hardwood's `Db::on_found_elsewhere`
- * (`Database.registerFoundElsewhere`), delivering instant cross-process wakeups without
- * `fs.watch` or periodic `setInterval` polling. Lazily attached ONLY while watches are active
- * and torn down immediately on last unregister / `close()`. Falls back to non-writing directory
- * watch on `readOnly: true` handles (which write zero session files).
- */
-function createNativeCrossProcessWake(database: EarsDatabase): CrossProcessWakeSource {
-  if (database.readOnly) {
-    return createReadOnlyFsWake(database.path);
-  }
-  return {
-    subscribe(onWake: () => void): () => void {
-      let active = true;
-      const subId = database.registerFoundElsewhere(() => {
-        if (active) onWake();
-      });
-      return () => {
-        if (!active) return;
-        active = false;
-        try {
-          database.unregisterFoundElsewhere(subId);
-        } catch {
-          // Best-effort if database was already closed.
-        }
-      };
-    },
-  };
-}
-
 /** Options for opening an elmdb v3 database via `@elmdb/ears/database`. */
 export interface DatabaseOptions {
   /** Database directory path (created unless `readOnly` is `true`). */
@@ -90,6 +62,7 @@ export interface DatabaseOptions {
   readonly readOnly?: boolean;
   /** Index build policy: `'deferred'` (default) or `'eager'`. */
   readonly buildPolicy?: BuildPolicy;
+  /** How long watches may run in one turn before they yield, in milliseconds. Default: 8. */
   readonly watchTurnSliceMs?: number;
   /** Test-only journal segment retention cap forwarded to `hardwood::Options::feed_cap_segments`. */
   readonly unsafeTestFeedCapSegments?: number;
@@ -99,19 +72,41 @@ export interface DatabaseOptions {
 
 /** Options for opening an `EarsEngine` directly in one call. */
 export interface OpenEngineOptions extends DatabaseOptions {
+  /** Time and timers for watches and maintenance. Default: the system's. */
   readonly clock?: EarsClock | AfterClock;
+  /** Called with the error of a watch that has no `onError` of its own. Defaults to `console.error`. */
   readonly onWatchError?: (error: EarsError) => void;
+  /** Told of each operation as it starts and ends. */
   readonly observer?: EarsOperationObserver;
   /** Optional cooperative background maintenance scheduler configuration. */
   readonly autoMaintain?: AutoMaintainOptions;
   /**
-   * Optional cross-process wake source override. Defaults to the native hardwood
-   * `onFoundElsewhere` wake channel; pass `false` to disable automatic cross-process wake.
+   * What wakes this engine's watches when another process commits. Defaults to the database's own notification, or to
+   * watching its directory when it is read-only; `false` turns it off.
    */
   readonly crossProcessWake?: CrossProcessWakeSource | false;
   /** Optional diagnostic warning sinks (`unindexedWalk`, `slowWatch`; zero overhead when omitted). */
   readonly warn?: EarsWarnOptions;
 }
+
+const DATABASE_KEYS: KeysOf<DatabaseOptions> = Object.freeze({
+  path: true,
+  schema: true,
+  readOnly: true,
+  buildPolicy: true,
+  watchTurnSliceMs: true,
+  unsafeTestFeedCapSegments: true,
+  unsafeTestNoSync: true,
+});
+const OPEN_ENGINE_KEYS: KeysOf<OpenEngineOptions> = Object.freeze({
+  ...DATABASE_KEYS,
+  clock: true,
+  onWatchError: true,
+  observer: true,
+  autoMaintain: true,
+  crossProcessWake: true,
+  warn: true,
+});
 
 function toNativeOpenOptions(options: DatabaseOptions): OpenOptions {
   const out: OpenOptions = {};
@@ -132,8 +127,17 @@ function toNativeOpenOptions(options: DatabaseOptions): OpenOptions {
  * Opens an elmdb v3 database at `options.path` and returns it as an `EarsDatabase` with zero casts.
  */
 export function openDatabase(options: DatabaseOptions): EarsDatabase {
+  checkOptions(options, DATABASE_KEYS, 'openDatabase() options');
+  return openNative(options);
+}
+
+function prepare(database: EarsDatabase): EarsDatabase {
+  return prepareNativeDatabase(database, database.readOnly ? createReadOnlyFsWake(database.path) : undefined);
+}
+
+function openNative(options: DatabaseOptions): EarsDatabase {
   try {
-    return prepareNativeDatabase(Database.open(options.path, toNativeOpenOptions(options)));
+    return prepare(Database.open(options.path, toNativeOpenOptions(options)));
   } catch (error) {
     throw toEarsError(error);
   }
@@ -143,8 +147,13 @@ export function openDatabase(options: DatabaseOptions): EarsDatabase {
  * Opens an elmdb v3 database asynchronously on Node's worker pool.
  */
 export async function openDatabaseAsync(options: DatabaseOptions): Promise<EarsDatabase> {
+  checkOptions(options, DATABASE_KEYS, 'openDatabaseAsync() options');
+  return openNativeAsync(options);
+}
+
+async function openNativeAsync(options: DatabaseOptions): Promise<EarsDatabase> {
   try {
-    return prepareNativeDatabase(await Database.openAsync(options.path, toNativeOpenOptions(options)));
+    return prepare(await Database.openAsync(options.path, toNativeOpenOptions(options)));
   } catch (error) {
     throw toEarsError(error);
   }
@@ -152,12 +161,9 @@ export async function openDatabaseAsync(options: DatabaseOptions): Promise<EarsD
 
 /** Opens an elmdb v3 database and wraps it in an `EarsEngine` in a single call. */
 export function openEngine(options: OpenEngineOptions): EarsEngine {
-  const database = openDatabase(options);
+  checkOptions(options, OPEN_ENGINE_KEYS, 'openEngine() options');
+  const database = openNative(options);
   try {
-    const crossProcessWake =
-      options.crossProcessWake === false
-        ? undefined
-        : (options.crossProcessWake ?? createNativeCrossProcessWake(database));
     return createEarsEngine({
       database,
       ...(options.clock !== undefined && { clock: options.clock }),
@@ -165,7 +171,7 @@ export function openEngine(options: OpenEngineOptions): EarsEngine {
       ...(options.observer !== undefined && { observer: options.observer }),
       ...(options.watchTurnSliceMs !== undefined && { watchTurnSliceMs: options.watchTurnSliceMs }),
       ...(options.autoMaintain !== undefined && { autoMaintain: options.autoMaintain }),
-      ...(crossProcessWake !== undefined && { crossProcessWake }),
+      ...(options.crossProcessWake !== undefined && { crossProcessWake: options.crossProcessWake }),
       ...(options.warn !== undefined && { warn: options.warn }),
     });
   } catch (error) {
@@ -180,12 +186,9 @@ export function openEngine(options: OpenEngineOptions): EarsEngine {
 
 /** Opens an elmdb v3 database asynchronously and wraps it in an `EarsEngine`. */
 export async function openEngineAsync(options: OpenEngineOptions): Promise<EarsEngine> {
-  const database = await openDatabaseAsync(options);
+  checkOptions(options, OPEN_ENGINE_KEYS, 'openEngineAsync() options');
+  const database = await openNativeAsync(options);
   try {
-    const crossProcessWake =
-      options.crossProcessWake === false
-        ? undefined
-        : (options.crossProcessWake ?? createNativeCrossProcessWake(database));
     return createEarsEngine({
       database,
       ...(options.clock !== undefined && { clock: options.clock }),
@@ -193,7 +196,7 @@ export async function openEngineAsync(options: OpenEngineOptions): Promise<EarsE
       ...(options.observer !== undefined && { observer: options.observer }),
       ...(options.watchTurnSliceMs !== undefined && { watchTurnSliceMs: options.watchTurnSliceMs }),
       ...(options.autoMaintain !== undefined && { autoMaintain: options.autoMaintain }),
-      ...(crossProcessWake !== undefined && { crossProcessWake }),
+      ...(options.crossProcessWake !== undefined && { crossProcessWake: options.crossProcessWake }),
       ...(options.warn !== undefined && { warn: options.warn }),
     });
   } catch (error) {
@@ -217,15 +220,21 @@ export function loadDump(dumpFile: string, targetDir: string): DumpReport {
 
 /** Temporary database handle created by `createTemporaryDatabases()`. Supports `using`. */
 export interface TemporaryDatabaseHandle {
+  /** Its directory. */
   readonly path: string;
+  /** The open database. */
   readonly database: EarsDatabase;
+  /** Closes the database and deletes its directory. */
   dispose(): void;
+  /** As `dispose()`. */
   [Symbol.dispose](): void;
 }
 
 /** Factory for isolated temporary elmdb v3 databases (tests & ephemeral tooling). */
 export interface TemporaryDatabases {
+  /** Opens a new, empty database in a temporary directory. */
   open(options?: Omit<DatabaseOptions, 'path'>): TemporaryDatabaseHandle;
+  /** Disposes every database it opened. */
   disposeAll(): void;
 }
 

@@ -4,6 +4,7 @@ import type { OpenReport } from './protocol/OpenReport.js'
 import type { BatchResult } from './protocol/BatchResult.js'
 import type { CheckReport } from './protocol/CheckReport.js'
 import type { IndexStatus } from './protocol/IndexStatus.js'
+import type { RetainedVectors } from './protocol/RetainedVectors.js'
 import type { DatabaseStats } from './protocol/DatabaseStats.js'
 import type { DumpReport } from './protocol/DumpReport.js'
 import type { WatchTick } from './protocol/WatchTick.js'
@@ -12,7 +13,7 @@ import type { RelationRow } from './protocol/RelationRow.js'
 import type { QuerySpec } from './protocol/QuerySpec.js'
 import type { QueryAnswer } from './protocol/QueryAnswer.js'
 export type { ErrorCode } from './protocol/ErrorCode.js'
-export type { Schema, SchemaChange, OpenReport, BatchResult, CheckReport, IndexStatus, DatabaseStats, DumpReport, WatchTick, Row, RelationRow, QuerySpec, QueryAnswer }
+export type { Schema, SchemaChange, OpenReport, BatchResult, CheckReport, IndexStatus, RetainedVectors, DatabaseStats, DumpReport, WatchTick, Row, RelationRow, QuerySpec, QueryAnswer }
 
 /**
  * Which binding artifact the generated loader actually loaded: `'native'` for
@@ -79,10 +80,20 @@ export declare class Database {
    * Participates in the active `transact()` / `beforeCommit` savepoint and rolls back on abort.
    */
   setCounter(name: string, value: number): void
-  /** Sets primary vector embeddings for `extId` on `indexName`. */
-  setEmbeddings(indexName: string, extId: string, vectors: Array<Array<number>>): void
+  /** Sets primary vector embeddings for `extId` on `indexName`. Each is an array of numbers or a `Float32Array`. */
+  setEmbeddings(indexName: string, extId: string, vectors: ReadonlyArray<ReadonlyArray<number> | Float32Array>): void
   /** Permanently destroys all entities belonging to an archived type. */
   purgeArchived(typeName: string): number
+  /**
+   * Lists the embeddings kept for vector indexes that are no longer declared. They come back when an index with the
+   * same type, name and dimensions is declared again, and take up space until then.
+   */
+  retainedVectors(): Array<RetainedVectors>
+  /**
+   * Permanently deletes the embeddings that `retainedVectors` lists for one index, and returns how many there were.
+   * The embeddings of a declared index are never touched.
+   */
+  purgeRetainedVectors(typeName: string, indexName: string): number
   /**
    * Registers a synchronous same-thread JS `beforeCommit` hook.
    *
@@ -107,7 +118,7 @@ export declare class Database {
   /** Executes a `QuerySpec` synchronously on a pinned lock-free MVCC read snapshot. */
   query(spec: QuerySpec): QueryAnswer
   /** Executes a `QuerySpec` off-thread on Node's libuv worker pool. */
-  queryAsync(spec: QuerySpec): Promise<QueryAnswer>
+  queryAsync(spec: QuerySpec, options?: QueryAsyncOptions | undefined | null): Promise<QueryAnswer>
   registerWatch(spec: QuerySpec, policy?: WatchPolicyOptions | undefined | null, nowMs?: number | undefined | null): WatchRegistration
   rerunWatch(watchId: number, spec: QuerySpec, nowMs?: number | undefined | null, costMs?: number | undefined | null): WatchRerun
   /** Reruns a registered watch using its stored canonical query spec (zero JS QuerySpec re-parse). */
@@ -133,9 +144,14 @@ export declare class Database {
   readTrackedWatch(watchId: number, callback: () => unknown): { value: unknown; readSeq: number }
   /**
    * Returns `true` iff any range observed by tracked watch `watch_id` may have changed since
-   * its last tracked snapshot (0 disk reads on hardwood's in-memory commit journal).
+   * its last tracked snapshot. Reads the journal only after a commit that another process or handle made.
    */
   trackedWatchChanged(watchId: number): boolean
+  /**
+   * Asks `trackedWatchChanged` about every watch in `watchIds` with one call. `commit` is read before the check, so
+   * what another process commits meanwhile is never taken for something these watches have seen.
+   */
+  trackedWatchesChanged(watchIds: ReadonlyArray<number>): TrackedWatchCheck
   /** Releases the tracked read ranges recorded for closure watch `watch_id`. */
   unregisterTrackedWatch(watchId: number): boolean
   driveBackgroundWork(maxEntities?: number | undefined | null): boolean
@@ -146,6 +162,7 @@ export declare class Database {
   check(indexName?: string | null | undefined): CheckReport
   checkAsync(indexName?: string | null | undefined): Promise<CheckReport>
   rebuild(indexName?: string | null | undefined): void
+  /** As `rebuild`, on a worker thread. It writes, so other writes wait for it. */
   rebuildAsync(indexName?: string | null | undefined): Promise<void>
   stats(): DatabaseStats
   indexStatus(): Array<IndexStatus>
@@ -192,6 +209,20 @@ export interface OpenOptions {
   unsafeTestFeedCapSegments?: number
   /** Test-only no-sync mode forwarded to `hardwood::Options::test_no_sync` (`api-decisions.md` §6). */
   unsafeTestNoSync?: boolean
+}
+
+/** Options for `Database.queryAsync`. */
+export interface QueryAsyncOptions {
+  /** An `AbortSignal`. Stops the query when it aborts. The promise then rejects with `CANCELLED`, with the signal's `reason` as `cause`. */
+  signal?: { readonly aborted: boolean; readonly reason?: unknown; addEventListener(type: 'abort', listener: () => void): void; removeEventListener(type: 'abort', listener: () => void): void }
+}
+
+/** Return value of `trackedWatchesChanged`. */
+export interface TrackedWatchCheck {
+  /** The watches that may read something else now, in the order they were asked about. */
+  changed: Array<number>
+  /** The other watches would read the same as before at this commit. */
+  commit: number
 }
 
 /**

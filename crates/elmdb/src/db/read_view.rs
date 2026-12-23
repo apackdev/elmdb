@@ -158,10 +158,10 @@ impl<'a, 's> ReadView<'a, 's> {
         }
     }
 
-    /// Reads bounded entity deltas from `TREE_FEED` pinned strictly to this snapshot's `read_seq`.
+    /// Reads bounded entity deltas from `TREE_FEED` pinned strictly to this snapshot's `read_seq`. A name that is no
+    /// type's is `UnknownType`.
     pub fn changed_since(&self, types: &[&str], position: &ChangedPosition, limit: usize) -> Result<ChangedEntities> {
-        let type_ids: Vec<u16> =
-            types.iter().filter_map(|name| self.schema.type_by_name_any(name).map(|td| td.id.0)).collect();
+        let type_ids = feed_type_ids(self.schema, types)?;
         let upper = u64_to_seq(self.read_seq());
         match self.txn {
             ReadViewTxn::Direct(ro) => {
@@ -532,6 +532,17 @@ impl Database {
     }
 }
 
+/// The IDs of the types a feed read names, archived ones included since their entities were changed too
+pub(super) fn feed_type_ids(schema: &CompiledSchema, types: &[&str]) -> Result<Vec<u16>> {
+    types
+        .iter()
+        .map(|name| match schema.type_by_name_any(name) {
+            Some(td) => Ok(td.id.0),
+            None => Err(ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{name}'"))),
+        })
+        .collect()
+}
+
 pub(super) fn read_canonical_row_resolved_in_txn<R: KvRead>(
     ro: &R,
     schema: &CompiledSchema,
@@ -619,4 +630,46 @@ pub(super) fn read_canonical_edges_resolved_in_txn<R: KvRead>(
         out.push(CanonicalRelationRow::from_stored_resolved(e, src_id, dst_id, &mut resolve_key)?);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_feed_read_that_names_no_type_is_refused_in_every_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path(), OpenOptions { unsafe_test_no_sync: true, ..Default::default() }).unwrap();
+        let schema = serde_json::json!({ "types": { "Doc": { "fields": {} }, "Note": { "fields": {} } } });
+        db.set_schema(&serde_json::from_value(schema).unwrap()).unwrap();
+        db.execute_batch(&[WireOp::Create { type_name: "Doc".into(), external_id: Some("d".into()), fields: vec![] }])
+            .unwrap();
+        db.rename_type("Doc", "Page", false).unwrap();
+
+        let start = ChangedPosition::at(Seq::NONE);
+        let everywhere = |types: &[&str]| {
+            [
+                db.changed_since(types, &start, 8),
+                db.read_scoped(|view| view.changed_since(types, &start, 8)),
+                db.transact_scoped(TransactOptions::default(), || db.changed_since(types, &start, 8)),
+            ]
+        };
+        // The name a type had before it was renamed is no type's, beside one that is or alone.
+        for (types, unknown) in [(&["Doc"][..], "Doc"), (&["Page", "Pgae"], "Pgae")] {
+            for answer in everywhere(types) {
+                let error = answer.unwrap_err();
+                assert_eq!(error.code, ErrorCode::UnknownType);
+                assert_eq!(error.message, format!("unknown type '{unknown}'"));
+            }
+        }
+        for answer in everywhere(&["Page", "Note"]) {
+            assert_eq!(answer.unwrap().ids, ["d"]);
+        }
+        // An archived type has no new entities, but a consumer still has its past ones to catch up on.
+        db.set_schema(&serde_json::from_value(serde_json::json!({ "types": { "Note": { "fields": {} } } })).unwrap())
+            .unwrap();
+        for answer in everywhere(&["Page"]) {
+            answer.unwrap();
+        }
+    }
 }

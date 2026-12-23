@@ -153,17 +153,73 @@ impl Database {
             hook.filter.resolve(&compiled);
         }
         if compiled.epoch != prev_epoch {
-            let (seq, maint_seq, epoch) = retry_on_snapshot_expired(|| {
-                eng.with_read_pinned(|ro, ro_schema| {
-                    let seq = read_commit_seq(ro, &eng.dbs())?;
-                    let maint_seq = read_maint_seq(ro, &eng.dbs())?;
-                    Ok((seq, maint_seq, ro_schema.epoch))
-                })
-            })?;
-            self.hub.notify_schema_change_with_maint(seq, epoch, maint_seq, self.watch_clock_ms());
-            self.query_engine.clear_cache();
+            self.schema_change_committed(&eng, &compiled);
         }
         Ok(SchemaChange::from_diff(&compiled, &diff))
+    }
+
+    /// Refreshes the plan cache and every watch after a schema change has committed.
+    ///
+    /// The change is durable state by now, so nothing here may turn it into an error for the caller.
+    pub(super) fn schema_change_committed(&self, eng: &EngineHandle, compiled: &CompiledSchema) {
+        let position = retry_on_snapshot_expired(|| {
+            eng.with_read_pinned(|ro, schema| {
+                Ok((read_commit_seq(ro, &eng.dbs())?, read_maint_seq(ro, &eng.dbs())?, schema.epoch))
+            })
+        });
+        self.refresh_after_schema_change(compiled.epoch, position);
+    }
+
+    /// `position` is the `(commit_seq, maint_seq, schema_epoch)` read after the commit. When that read
+    /// failed, zero stands for "unknown": the hub never moves its clocks back, and still marks every
+    /// watch dirty, so each one re-reads the current state.
+    fn refresh_after_schema_change(&self, committed_epoch: u64, position: Result<(u64, u64, u64)>) {
+        let (seq, maint_seq, epoch) = position.unwrap_or((0, 0, committed_epoch));
+        self.hub.notify_schema_change_with_maint(seq, epoch, maint_seq, self.watch_clock_ms());
+        self.query_engine.clear_cache();
+    }
+
+    /// Lists the embeddings kept for vector indexes that are no longer declared: indexes that were
+    /// dropped, changed their dimensions, or belong to an archived type.
+    ///
+    /// They take up space until a matching index is declared again, their entity is destroyed, one of
+    /// their source fields changes, or [`Self::purge_retained_vectors`] deletes them.
+    pub fn retained_vectors(&self) -> Result<Vec<crate::protocol::RetainedVectors>> {
+        let eng = self.enter_op()?;
+        self.forbid_inside_txn("retainedVectors")?;
+        let retained = retry_on_snapshot_expired(|| {
+            eng.with_read_pinned(|ro, schema| elmdb_engine::list_retained_vectors(ro, schema, &eng.dbs()))
+        })?;
+        Ok(retained.into_iter().map(Into::into).collect())
+    }
+
+    /// Deletes the embeddings retained for the vector index `index_name` of `type_name`, whatever
+    /// their dimensions, and returns how many were deleted. This cannot be undone.
+    ///
+    /// A declared index keeps its embeddings, even if it has the same name. Fails with
+    /// `UNKNOWN_INDEX` when nothing is retained under that name.
+    pub fn purge_retained_vectors(&self, type_name: &str, index_name: &str) -> Result<u64> {
+        let eng = self.enter_op()?;
+        self.require_writable()?;
+        self.forbid_inside_txn("purgeRetainedVectors")?;
+        self.forbid_cross_db_write("purgeRetainedVectors")?;
+        let (deleted, compiled) = eng.purge_retained_vectors(type_name, index_name)?;
+        self.schema_change_committed(&eng, &compiled);
+        Ok(deleted)
+    }
+
+    /// Restores the embeddings of vector indexes that are no longer declared during `dump::load`.
+    pub(crate) fn restore_retained_embeddings(
+        &self,
+        entries: &[(elmdb_engine::IndexId, &str, &[Vec<f32>])],
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let eng = self.enter_op()?;
+        self.require_writable()?;
+        self.forbid_inside_txn("restore_retained_embeddings")?;
+        eng.restore_retained_embeddings(entries)
     }
 
     pub fn rename_type(&self, old_type: &str, new_type: &str, rewrite_ids: bool) -> Result<u64> {
@@ -212,15 +268,7 @@ impl Database {
                 }
                 Ok(())
             })?;
-        let (seq, maint_seq, epoch) = retry_on_snapshot_expired(|| {
-            eng.with_read_pinned(|ro, ro_schema| {
-                let seq = read_commit_seq(ro, &eng.dbs())?;
-                let maint_seq = read_maint_seq(ro, &eng.dbs())?;
-                Ok((seq, maint_seq, ro_schema.epoch))
-            })
-        })?;
-        self.hub.notify_schema_change_with_maint(seq, epoch, maint_seq, self.watch_clock_ms());
-        self.query_engine.clear_cache();
+        self.schema_change_committed(&eng, &compiled);
         Ok(compiled.epoch)
     }
 
@@ -229,15 +277,7 @@ impl Database {
         self.require_writable()?;
         self.forbid_inside_txn("renameField")?;
         let compiled = eng.rename_field(type_name, old_field, new_field)?;
-        let (seq, maint_seq, epoch) = retry_on_snapshot_expired(|| {
-            eng.with_read_pinned(|ro, ro_schema| {
-                let seq = read_commit_seq(ro, &eng.dbs())?;
-                let maint_seq = read_maint_seq(ro, &eng.dbs())?;
-                Ok((seq, maint_seq, ro_schema.epoch))
-            })
-        })?;
-        self.hub.notify_schema_change_with_maint(seq, epoch, maint_seq, self.watch_clock_ms());
-        self.query_engine.clear_cache();
+        self.schema_change_committed(&eng, &compiled);
         Ok(compiled.epoch)
     }
 
@@ -246,15 +286,7 @@ impl Database {
         self.require_writable()?;
         self.forbid_inside_txn("renameRelation")?;
         let compiled = eng.rename_relation(old_rel, new_rel)?;
-        let (seq, maint_seq, epoch) = retry_on_snapshot_expired(|| {
-            eng.with_read_pinned(|ro, ro_schema| {
-                let seq = read_commit_seq(ro, &eng.dbs())?;
-                let maint_seq = read_maint_seq(ro, &eng.dbs())?;
-                Ok((seq, maint_seq, ro_schema.epoch))
-            })
-        })?;
-        self.hub.notify_schema_change_with_maint(seq, epoch, maint_seq, self.watch_clock_ms());
-        self.query_engine.clear_cache();
+        self.schema_change_committed(&eng, &compiled);
         Ok(compiled.epoch)
     }
 
@@ -373,5 +405,32 @@ impl Database {
             self.store.close_with_timeout(Some(fallback_budget));
         }
         close_res
+    }
+}
+
+#[cfg(test)]
+mod schema_commit_tests {
+    use super::*;
+    use crate::protocol::QuerySpec;
+
+    #[test]
+    fn a_failed_read_after_a_schema_commit_still_refreshes_watches_and_plans() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+        let schema = serde_json::json!({ "types": { "Note": { "fields": {} } } });
+        db.set_schema(&serde_json::from_value(schema).unwrap()).unwrap();
+        let notes: QuerySpec = serde_json::from_value(serde_json::json!({
+            "source": { "kind": "type", "typeName": "Note" }, "terminal": { "kind": "ids" }
+        }))
+        .unwrap();
+        db.register_query_watch(&notes, WatchPolicy::default(), 0).unwrap();
+        assert!(db.watches_settled());
+        assert_ne!(db.query_engine.cache_stats().entries, 0);
+
+        let unreadable = Err(ElmdbError::new(ErrorCode::Io, "read failed"));
+        db.refresh_after_schema_change(db.schema().unwrap().epoch + 1, unreadable);
+
+        assert!(!db.watches_settled());
+        assert_eq!(db.query_engine.cache_stats().entries, 0);
     }
 }

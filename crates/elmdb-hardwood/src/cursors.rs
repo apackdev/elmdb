@@ -18,7 +18,7 @@
 
 use std::ops::Bound;
 
-use hardwood::{Seq, Snap, Tx};
+use hardwood::{Seq, Snap};
 
 use crate::error::HardwoodError;
 use crate::feed::{ChangedPosition, prune_feed_below_tx};
@@ -26,6 +26,7 @@ use crate::layout::{
     META_CURSOR_ENV_PREFIX, META_CURSOR_REV_HWM, TREE_META, decode_meta_u64, encode_meta_u64, seq_from_be_bytes,
     seq_to_be_bytes,
 };
+use crate::tx::Tx;
 
 const ENVELOPE_FORMAT_V1: u8 = 1;
 const ENV_FLAG_HAS_POS_KEY: u8 = 0x01;
@@ -202,14 +203,14 @@ fn decode_envelope(raw: &[u8]) -> Result<CursorEnvelope, HardwoodError> {
     Ok(CursorEnvelope { rev, version, position: ChangedPosition { sequence: pos_seq, key: pos_key }, pass, native_pin })
 }
 
-fn read_cursor_rev_hwm_tx(tx: &mut Tx<'_>) -> Result<Option<u64>, HardwoodError> {
+fn read_cursor_rev_hwm_tx(tx: &mut Tx<'_, '_>) -> Result<Option<u64>, HardwoodError> {
     match tx.get(TREE_META, META_CURSOR_REV_HWM)? {
         Some(raw) => Ok(Some(decode_meta_u64(&raw, "cursor_rev_hwm")?)),
         None => Ok(None),
     }
 }
 
-fn next_cursor_rev_tx(tx: &mut Tx<'_>, floor: u64) -> Result<u64, HardwoodError> {
+fn next_cursor_rev_tx(tx: &mut Tx<'_, '_>, floor: u64) -> Result<u64, HardwoodError> {
     let base = read_cursor_rev_hwm_tx(tx)?.unwrap_or(0).max(floor);
     let next = base.checked_add(1).ok_or_else(|| HardwoodError::Corrupted("cursor rev u64 overflow".to_owned()))?;
     tx.put(TREE_META, META_CURSOR_REV_HWM, &encode_meta_u64(next))?;
@@ -241,7 +242,7 @@ pub fn read_cursor_snap(snap: &mut Snap<'_>, name: &str) -> Result<Option<Stored
 }
 
 /// Reads the active projection cursor `name` inside an open `Tx`.
-pub fn read_cursor_tx(tx: &mut Tx<'_>, name: &str) -> Result<Option<StoredCursorValue>, HardwoodError> {
+pub fn read_cursor_tx(tx: &mut Tx<'_, '_>, name: &str) -> Result<Option<StoredCursorValue>, HardwoodError> {
     validate_cursor_name(name)?;
     let Some(raw_env) = tx.get(TREE_META, &cursor_env_key(name))? else {
         return Ok(None);
@@ -269,7 +270,7 @@ pub fn read_cursor_tx(tx: &mut Tx<'_>, name: &str) -> Result<Option<StoredCursor
 ///   or [`HardwoodError::NotInHistory`] if `pin_seq` or `position.sequence` is not in `hardwood`'s
 ///   history.
 pub fn advance_cursor_tx(
-    tx: &mut Tx<'_>,
+    tx: &mut Tx<'_, '_>,
     name: &str,
     expected: Option<&StoredCursorValue>,
     spec: &CursorAdvanceSpec,
@@ -280,7 +281,7 @@ pub fn advance_cursor_tx(
 /// The actor owns this high-water mark outside every savepoint. Rolling back a
 /// savepoint restores the envelope and persisted counter, but cannot reissue a token.
 pub(crate) fn advance_cursor_in_unit(
-    tx: &mut Tx<'_>,
+    tx: &mut Tx<'_, '_>,
     name: &str,
     expected: Option<&StoredCursorValue>,
     spec: &CursorAdvanceSpec,
@@ -366,7 +367,7 @@ pub(crate) fn advance_cursor_in_unit(
 /// physically deleting both `hardwood`'s native `\0cursors[name]` (`Tx::end_cursor`) and the
 /// `TREE_META` `cursor_env/<name>` entry so journal retention pins and metadata rows are released
 /// immediately.
-pub fn reset_cursor_tx(tx: &mut Tx<'_>, name: &str) -> Result<bool, HardwoodError> {
+pub fn reset_cursor_tx(tx: &mut Tx<'_, '_>, name: &str) -> Result<bool, HardwoodError> {
     validate_cursor_name(name)?;
     let env_key = cursor_env_key(name);
     let Some(raw) = tx.get(TREE_META, &env_key)? else {
@@ -386,7 +387,7 @@ pub fn reset_cursor_tx(tx: &mut Tx<'_>, name: &str) -> Result<bool, HardwoodErro
 /// returns the preserved `META_CURSOR_REV_HWM` (if any cursors ever existed) so future cursor
 /// creates remain strictly ABA-monotonic while leaving zero `cursor_env/*` tombstones or native
 /// cursor pins behind.
-pub(crate) fn end_all_cursors_for_replacement_tx(tx: &mut Tx<'_>) -> Result<Option<u64>, HardwoodError> {
+pub(crate) fn end_all_cursors_for_replacement_tx(tx: &mut Tx<'_, '_>) -> Result<Option<u64>, HardwoodError> {
     let mut max_rev = read_cursor_rev_hwm_tx(tx)?;
     let range = cursor_env_range();
     let mut lower = range.0;
@@ -443,7 +444,7 @@ pub fn min_active_cursor_pin_snap(snap: &mut Snap<'_>) -> Result<Option<Seq>, Ha
 }
 
 /// Returns the minimum `native_pin` across all active projection cursors in an open `Tx`.
-pub fn min_active_cursor_pin_tx(tx: &mut Tx<'_>) -> Result<Option<Seq>, HardwoodError> {
+pub fn min_active_cursor_pin_tx(tx: &mut Tx<'_, '_>) -> Result<Option<Seq>, HardwoodError> {
     let range = cursor_env_range();
     let mut min_pin: Option<Seq> = None;
     let mut lower = range.0;
@@ -529,7 +530,7 @@ pub fn list_cursors_for_dump_snap(snap: &mut Snap<'_>) -> Result<Vec<DumpCursorE
 /// Part-1 active-cursor feed pruner (`api-decisions.md` §14 item 4): called once at unit commit
 /// finalization whenever any cursor was advanced or reset, pruning `TREE_FEED` entries strictly
 /// below `min(active cursors)` and raising `meta["feed_deleted_through"]`.
-pub fn prune_feed_to_active_cursors_tx(tx: &mut Tx<'_>) -> Result<Option<Seq>, HardwoodError> {
+pub fn prune_feed_to_active_cursors_tx(tx: &mut Tx<'_, '_>) -> Result<Option<Seq>, HardwoodError> {
     let Some(floor) = min_active_cursor_pin_tx(tx)? else {
         return Ok(None);
     };

@@ -29,6 +29,38 @@ struct HubState {
     scheduler: WatchScheduler,
 }
 
+/// The commit sequence, maintenance sequence and schema epoch of one moment. They only rise, except when a recovery
+/// loses commits.
+type Clocks = (u64, u64, u64);
+
+fn is_behind(clocks: Clocks, others: Clocks) -> bool {
+    clocks.0 < others.0 || clocks.1 < others.1 || clocks.2 < others.2
+}
+
+impl HubState {
+    /// Sets the clocks, which may be earlier ones, and has every watch run again. Reruns under way are refused.
+    fn go_back(&mut self, clocks: Clocks, now_ms: u64) -> Vec<WatchId> {
+        let dirty = self.index.reset_clocks_for_replacement(clocks.0, clocks.1, clocks.2);
+        self.scheduler.reset_for_replacement(&dirty, now_ms);
+        dirty
+    }
+
+    /// Goes back to the clocks of a write that are neither before nor after what was heard of, as a recovery lost some
+    /// of that. If the commit sequence of the write is not known, it is zero.
+    fn hear_of_loss(&mut self, write: Clocks, now_ms: u64) -> Option<Vec<WatchId>> {
+        let heard = self.index.clocks();
+        let lost = write.0 > 0 && is_behind(write, heard) && is_behind(heard, write);
+        lost.then(|| self.go_back(write, now_ms))
+    }
+
+    /// Goes back to the clocks of a snapshot that is behind `heard`, the clocks from before it was taken, as a recovery
+    /// lost commits. If there is news since then, a later snapshot tells.
+    fn see_loss(&mut self, snapshot: Clocks, heard: Clocks, now_ms: u64) -> Option<Vec<WatchId>> {
+        let lost = is_behind(snapshot, heard) && self.index.clocks() == heard;
+        lost.then(|| self.go_back(snapshot, now_ms))
+    }
+}
+
 /// Thread-safe coordinator combining `InvalidationIndex` (Tier-1 + Tier-2 + `CommitRing` + cross-process catch-up)
 /// with the sans-I/O `WatchScheduler`!
 ///
@@ -43,7 +75,7 @@ pub struct LiveQueryHub {
 /// Compile-time external ID resolution dependencies observed while compiling a watched query.
 #[derive(Debug, Default)]
 pub struct CompileReadNotes {
-    /// Set if any external ID failed to resolve (`None`), requiring a Tier-3 entity watch.
+    /// Set if any external ID failed to resolve (`None`), so creating an entity invalidates.
     pub unresolved_ext_id: bool,
     /// Every external ID that resolved to `Some(EntityKey)`, recorded as a Tier-1 point-entity
     /// read so destroying/recreating that entity invalidates even when the query matches 0 rows.
@@ -105,9 +137,13 @@ impl LiveQueryHub {
         cost_ms: u64,
         result_hash: impl FnOnce(&QueryOutput) -> Option<[u8; 16]>,
     ) -> Result<(WatchId, QueryOutput)> {
-        if self.state.lock().expect("hub lock poisoned").scheduler.is_stopped() {
-            return Err(elmdb_wire::ElmdbError::new(elmdb_wire::ErrorCode::Closed, "watch scheduler is stopped"));
-        }
+        let heard = {
+            let guard = self.state.lock().expect("hub lock poisoned");
+            if guard.scheduler.is_stopped() {
+                return Err(elmdb_wire::ElmdbError::new(elmdb_wire::ErrorCode::Closed, "watch scheduler is stopped"));
+            }
+            guard.index.clocks()
+        };
         let watch_id = self.alloc_watch_id();
         let (read_seq, read_maint_seq, read_epoch, output, read_set) =
             run_tracked_snapshot(engine, query_engine, plan, budgets)?;
@@ -120,8 +156,10 @@ impl LiveQueryHub {
             return Err(elmdb_wire::ElmdbError::new(elmdb_wire::ErrorCode::Closed, "watch scheduler is stopped"));
         }
         // P0-6: Mark `already_ran = true` even when `hash == None` (e.g. Imperative watches)!
+        let snapshot = (read_seq, read_maint_seq, read_epoch);
+        guard.see_loss(snapshot, heard, now_ms);
         guard.scheduler.register(watch_id, policy, now_ms, cost_ms, true, hash);
-        guard.scheduler.seed_snapshot(watch_id, (read_seq, read_maint_seq, read_epoch));
+        guard.scheduler.seed_snapshot(watch_id, snapshot);
         let (stale, other_dirty) = guard.index.register_after_read_with_maint(
             watch_id,
             read_seq,
@@ -152,13 +190,14 @@ impl LiveQueryHub {
         cost_ms: u64,
         result_hash: impl FnOnce(&QueryOutput) -> Option<[u8; 16]>,
     ) -> Result<(QueryOutput, bool)> {
-        let run_id = {
+        let (run_id, heard) = {
             // Fail fast on stopped/unregistered watches before taking a lock-free snapshot, and
             // track overlapping concurrent reruns so earlier runs cannot clear `running` under newer ones.
             let mut guard = self.state.lock().expect("hub lock poisoned");
-            guard.scheduler.enter_rerun(watch_id).ok_or_else(|| {
+            let run_id = guard.scheduler.enter_rerun(watch_id).ok_or_else(|| {
                 elmdb_wire::ElmdbError::new(elmdb_wire::ErrorCode::Closed, "watch is stopped or unregistered")
-            })?
+            })?;
+            (run_id, guard.index.clocks())
         };
         struct RerunAbortGuard<'a> {
             state: &'a Mutex<HubState>,
@@ -183,6 +222,7 @@ impl LiveQueryHub {
         let mut guard = self.state.lock().expect("hub lock poisoned");
         abort_guard.armed = false;
         let snapshot = (read_seq, read_maint_seq, read_epoch);
+        guard.see_loss(snapshot, heard, now_ms);
         // P0-4 & E3: Never resurrect an unregistered/stopped watch or overwrite a newer snapshot's ReadSet!
         if !guard.scheduler.can_accept_rerun(watch_id, run_id, snapshot) {
             guard.scheduler.abandon_rerun(watch_id);
@@ -219,9 +259,13 @@ impl LiveQueryHub {
             &mut CompileReadNotes,
         ) -> Result<(A, Option<[u8; 16]>)>,
     ) -> Result<(WatchId, A)> {
-        if self.state.lock().expect("hub lock poisoned").scheduler.is_stopped() {
-            return Err(elmdb_wire::ElmdbError::new(elmdb_wire::ErrorCode::Closed, "watch scheduler is stopped"));
-        }
+        let heard = {
+            let guard = self.state.lock().expect("hub lock poisoned");
+            if guard.scheduler.is_stopped() {
+                return Err(elmdb_wire::ElmdbError::new(elmdb_wire::ErrorCode::Closed, "watch scheduler is stopped"));
+            }
+            guard.index.clocks()
+        };
         let watch_id = self.alloc_watch_id();
         let (read_seq, read_maint_seq, read_epoch, answer, hash, read_set) =
             engine.with_read_pinned(|ro, schema| {
@@ -241,7 +285,7 @@ impl LiveQueryHub {
                     );
                 }
                 if notes.unresolved_ext_id {
-                    elmdb_query::QueryReadRecorder::record_all_entities(&mut read_set);
+                    read_set.record_absent_id();
                 }
                 Ok((read_seq, read_maint_seq, read_epoch, answer, hash, read_set))
             })?;
@@ -251,8 +295,10 @@ impl LiveQueryHub {
         if guard.scheduler.is_stopped() {
             return Err(elmdb_wire::ElmdbError::new(elmdb_wire::ErrorCode::Closed, "watch scheduler is stopped"));
         }
+        let snapshot = (read_seq, read_maint_seq, read_epoch);
+        guard.see_loss(snapshot, heard, now_ms);
         guard.scheduler.register(watch_id, policy, now_ms, cost_ms, true, hash);
-        guard.scheduler.seed_snapshot(watch_id, (read_seq, read_maint_seq, read_epoch));
+        guard.scheduler.seed_snapshot(watch_id, snapshot);
         let (stale, other_dirty) = guard.index.register_after_read_with_maint(
             watch_id,
             read_seq,
@@ -286,11 +332,12 @@ impl LiveQueryHub {
             &mut CompileReadNotes,
         ) -> Result<(A, Option<[u8; 16]>)>,
     ) -> Result<(A, bool)> {
-        let run_id = {
+        let (run_id, heard) = {
             let mut guard = self.state.lock().expect("hub lock poisoned");
-            guard.scheduler.enter_rerun(watch_id).ok_or_else(|| {
+            let run_id = guard.scheduler.enter_rerun(watch_id).ok_or_else(|| {
                 elmdb_wire::ElmdbError::new(elmdb_wire::ErrorCode::Closed, "watch is stopped or unregistered")
-            })?
+            })?;
+            (run_id, guard.index.clocks())
         };
         struct RerunAbortGuard<'a> {
             state: &'a Mutex<HubState>,
@@ -333,7 +380,7 @@ impl LiveQueryHub {
                     );
                 }
                 if notes.unresolved_ext_id {
-                    elmdb_query::QueryReadRecorder::record_all_entities(&mut read_set);
+                    read_set.record_absent_id();
                 }
                 Ok(RerunSnap { read_seq, read_maint_seq, read_epoch, answer, hash, read_set })
             })?;
@@ -342,6 +389,7 @@ impl LiveQueryHub {
         let mut guard = self.state.lock().expect("hub lock poisoned");
         abort_guard.armed = false;
         let snapshot = (read_seq, read_maint_seq, read_epoch);
+        guard.see_loss(snapshot, heard, now_ms);
         if !guard.scheduler.can_accept_rerun(watch_id, run_id, snapshot) {
             guard.scheduler.abandon_rerun(watch_id);
             return Ok((answer, false));
@@ -369,6 +417,9 @@ impl LiveQueryHub {
 
     pub fn notify_commit(&self, schema: &CompiledSchema, summary: &CommitDeltaSummary, now_ms: u64) -> Vec<WatchId> {
         let mut guard = self.state.lock().expect("hub lock poisoned");
+        if let Some(dirty) = guard.hear_of_loss((summary.seq, summary.maint_seq, summary.schema_epoch), now_ms) {
+            return dirty;
+        }
         let dirty = guard.index.notify_commit(schema, summary);
         guard.scheduler.mark_dirty(&dirty, now_ms);
         dirty
@@ -393,13 +444,30 @@ impl LiveQueryHub {
         &self,
         seq: u64,
         schema_epoch: u64,
-        maint_seq: u64,
+        maint: (u64, u64),
         index_id: elmdb_engine::IndexId,
         key: &[u8],
         now_ms: u64,
     ) -> Vec<WatchId> {
+        self.notify_subdb_writes_with_maint(seq, schema_epoch, maint, &[index_id], key, now_ms)
+    }
+
+    /// Notifies one maintenance write that touched several indexes. `maint` is the maintenance sequence before and
+    /// after it.
+    pub fn notify_subdb_writes_with_maint(
+        &self,
+        seq: u64,
+        schema_epoch: u64,
+        maint: (u64, u64),
+        index_ids: &[elmdb_engine::IndexId],
+        key: &[u8],
+        now_ms: u64,
+    ) -> Vec<WatchId> {
         let mut guard = self.state.lock().expect("hub lock poisoned");
-        let dirty = guard.index.notify_subdb_write_at_maint(seq, schema_epoch, maint_seq, index_id, key);
+        if let Some(dirty) = guard.hear_of_loss((seq, maint.1, schema_epoch), now_ms) {
+            return dirty;
+        }
+        let dirty = guard.index.notify_subdb_writes_at_maint(seq, schema_epoch, maint, index_ids, key);
         guard.scheduler.mark_dirty(&dirty, now_ms);
         dirty
     }
@@ -419,6 +487,9 @@ impl LiveQueryHub {
         now_ms: u64,
     ) -> Vec<WatchId> {
         let mut guard = self.state.lock().expect("hub lock poisoned");
+        if let Some(dirty) = guard.hear_of_loss((seq, maint_seq, new_schema_epoch), now_ms) {
+            return dirty;
+        }
         let dirty = guard.index.notify_schema_change_at_maint(seq, new_schema_epoch, maint_seq);
         guard.scheduler.mark_dirty(&dirty, now_ms);
         dirty
@@ -434,10 +505,7 @@ impl LiveQueryHub {
         schema_epoch: u64,
         now_ms: u64,
     ) -> Vec<WatchId> {
-        let mut guard = self.state.lock().expect("hub lock poisoned");
-        let dirty = guard.index.reset_clocks_for_replacement(seq, maint_seq, schema_epoch);
-        guard.scheduler.reset_for_replacement(&dirty, now_ms);
-        dirty
+        self.state.lock().expect("hub lock poisoned").go_back((seq, maint_seq, schema_epoch), now_ms)
     }
 
     pub fn notify_full_rebuild_with_maint(
@@ -448,6 +516,9 @@ impl LiveQueryHub {
         now_ms: u64,
     ) -> Vec<WatchId> {
         let mut guard = self.state.lock().expect("hub lock poisoned");
+        if let Some(dirty) = guard.hear_of_loss((seq, maint_seq, schema_epoch), now_ms) {
+            return dirty;
+        }
         let dirty = guard.index.notify_full_rebuild_at_maint(seq, schema_epoch, maint_seq);
         guard.scheduler.mark_dirty(&dirty, now_ms);
         dirty
@@ -458,16 +529,25 @@ impl LiveQueryHub {
         engine: &Engine<S, C>,
         now_ms: u64,
     ) -> Result<Vec<WatchId>> {
-        // Read `from_seq` briefly under the lock, then release the hub mutex BEFORE opening
-        // a read snapshot or scanning storage change journals so concurrent
-        // `notify_commit` / `tick` / `next_due` callers are never blocked behind storage I/O.
-        let from_seq = self.state.lock().expect("hub lock poisoned").index.latest_seq();
-        let (schema, tip_maint, tip_seq, summaries_opt) = engine.read_cross_proc_catchup_snapshot(from_seq)?;
+        loop {
+            // Read the clocks briefly under the lock, then release the hub mutex BEFORE opening
+            // a read snapshot or scanning storage change journals so concurrent
+            // `notify_commit` / `tick` / `next_due` callers are never blocked behind storage I/O.
+            let heard = self.state.lock().expect("hub lock poisoned").index.clocks();
+            let (schema, tip_maint, tip_seq, summaries_opt) = engine.read_cross_proc_catchup_snapshot(heard.0)?;
 
-        let mut guard = self.state.lock().expect("hub lock poisoned");
-        let dirty = guard.index.apply_cross_process_snapshot(&schema, tip_seq, tip_maint, summaries_opt);
-        guard.scheduler.mark_dirty(&dirty, now_ms);
-        Ok(dirty)
+            let mut guard = self.state.lock().expect("hub lock poisoned");
+            let tip = (tip_seq, tip_maint, schema.epoch);
+            if let Some(dirty) = guard.see_loss(tip, heard, now_ms) {
+                return Ok(dirty);
+            }
+            if is_behind(tip, heard) {
+                continue;
+            }
+            let dirty = guard.index.apply_cross_process_snapshot(&schema, tip_seq, tip_maint, summaries_opt);
+            guard.scheduler.mark_dirty(&dirty, now_ms);
+            return Ok(dirty);
+        }
     }
 
     pub fn tick(&self, now_ms: u64) -> TickResult {
@@ -628,7 +708,7 @@ mod stage1c_hub_tests {
         // Out-of-range key `b"0"` (maint_seq 1 -> 2) dirties nothing.
         assert!(hub.notify_subdb_write(1, schema.epoch, id1, b"0", 25).is_empty());
         // `notify_subdb_write_with_maint` (maint_seq 2 -> 3) on `id2` key `b"m"` dirties ONLY `w2` and advances `latest_maint_seq`!
-        assert_eq!(hub.notify_subdb_write_with_maint(1, schema.epoch, 3, id2, b"m", 30), vec![w2]);
+        assert_eq!(hub.notify_subdb_write_with_maint(1, schema.epoch, (2, 3), id2, b"m", 30), vec![w2]);
         assert_eq!(hub.stats().latest_maint_seq, 3);
         let mut due = hub.tick(30).due_ids;
         due.sort_by_key(|w| w.0);

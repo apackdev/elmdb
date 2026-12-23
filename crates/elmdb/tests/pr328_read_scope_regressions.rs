@@ -242,11 +242,18 @@ fn r2_h2_adopt_replacement_clears_query_meta_cache_atomically() {
     )
     .unwrap();
     db1.set_schema(&schema).unwrap();
-    db1.execute_batch(&[WireOp::Create {
-        type_name: "Item".into(),
-        external_id: Some("i1".into()),
-        fields: vec![("title".into(), CanonicalValue::String("alpha".into()))],
-    }])
+    db1.execute_batch(&[
+        WireOp::Create {
+            type_name: "Item".into(),
+            external_id: Some("i1".into()),
+            fields: vec![("title".into(), CanonicalValue::String("alpha".into()))],
+        },
+        WireOp::Create {
+            type_name: "Item".into(),
+            external_id: Some("i2".into()),
+            fields: vec![("title".into(), CanonicalValue::String("beta".into()))],
+        },
+    ])
     .unwrap();
 
     let db2 = Database::open(
@@ -257,7 +264,7 @@ fn r2_h2_adopt_replacement_clears_query_meta_cache_atomically() {
     // Warm `db2`'s `SnapshotMetaCache` via an indexed query.
     let q: QuerySpec = serde_json::from_value(serde_json::json!({
         "source": { "kind": "type", "typeName": "Item" },
-        "stages": [
+        "steps": [
             { "kind": "filter", "expr": { "op": "eq", "field": "title", "value": "alpha" } }
         ],
         "terminal": { "kind": "ids" }

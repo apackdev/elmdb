@@ -41,6 +41,7 @@
     "client.d.ts",
     "protocol/*.d.ts",
     "protocol/schema-2.json",
+    "README.md",
     "LICENSE-MIT",
     "LICENSE-APACHE",
     "THIRD-PARTY-NOTICES",
@@ -70,6 +71,6 @@
       "aarch64-unknown-linux-musl",
       "x86_64-pc-windows-msvc"
     ],
-    "dtsHeader": "import type { Schema } from './protocol/Schema.js'\nimport type { SchemaChange } from './protocol/SchemaChange.js'\nimport type { OpenReport } from './protocol/OpenReport.js'\nimport type { BatchResult } from './protocol/BatchResult.js'\nimport type { CheckReport } from './protocol/CheckReport.js'\nimport type { IndexStatus } from './protocol/IndexStatus.js'\nimport type { DatabaseStats } from './protocol/DatabaseStats.js'\nimport type { DumpReport } from './protocol/DumpReport.js'\nimport type { WatchTick } from './protocol/WatchTick.js'\nimport type { Row } from './protocol/Row.js'\nimport type { RelationRow } from './protocol/RelationRow.js'\nimport type { QuerySpec } from './protocol/QuerySpec.js'\nimport type { QueryAnswer } from './protocol/QueryAnswer.js'\nexport type { ErrorCode } from './protocol/ErrorCode.js'\nexport type { Schema, SchemaChange, OpenReport, BatchResult, CheckReport, IndexStatus, DatabaseStats, DumpReport, WatchTick, Row, RelationRow, QuerySpec, QueryAnswer }\n"
+    "dtsHeader": "import type { Schema } from './protocol/Schema.js'\nimport type { SchemaChange } from './protocol/SchemaChange.js'\nimport type { OpenReport } from './protocol/OpenReport.js'\nimport type { BatchResult } from './protocol/BatchResult.js'\nimport type { CheckReport } from './protocol/CheckReport.js'\nimport type { IndexStatus } from './protocol/IndexStatus.js'\nimport type { RetainedVectors } from './protocol/RetainedVectors.js'\nimport type { DatabaseStats } from './protocol/DatabaseStats.js'\nimport type { DumpReport } from './protocol/DumpReport.js'\nimport type { WatchTick } from './protocol/WatchTick.js'\nimport type { Row } from './protocol/Row.js'\nimport type { RelationRow } from './protocol/RelationRow.js'\nimport type { QuerySpec } from './protocol/QuerySpec.js'\nimport type { QueryAnswer } from './protocol/QueryAnswer.js'\nexport type { ErrorCode } from './protocol/ErrorCode.js'\nexport type { Schema, SchemaChange, OpenReport, BatchResult, CheckReport, IndexStatus, RetainedVectors, DatabaseStats, DumpReport, WatchTick, Row, RelationRow, QuerySpec, QueryAnswer }\n"
   }
 }

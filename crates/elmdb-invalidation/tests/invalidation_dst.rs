@@ -1196,7 +1196,8 @@ fn batch3_out_of_order_notify_commit_and_subdb_seq_gap_monotonicity() {
         .unwrap()
         .summary
         .unwrap();
-    let d_sub = idx.notify_subdb_write_at_maint(sum3.seq, sum3.schema_epoch, sum3.maint_seq + 1, ids.idx_vec, &[0x01]);
+    let maint = (sum3.maint_seq, sum3.maint_seq + 1);
+    let d_sub = idx.notify_subdb_write_at_maint(sum3.seq, sum3.schema_epoch, maint, ids.idx_vec, &[0x01]);
     assert!(
         d_sub.contains(&WatchId(1)),
         "notify_subdb_write observing an unseen normal commit seq MUST fail-safe invalidate all watches"
@@ -1217,22 +1218,25 @@ fn batch3_out_of_order_notify_commit_and_subdb_seq_gap_monotonicity() {
     let mut idx_mg = InvalidationIndex::new_with_maint_seq(s4, e4, m4);
     assert!(!idx_mg.register_after_read_with_maint(WatchId(77), s4, m4, e4, &rs4, &engine.schema()).0);
     // Per-commit local maintenance notifications (`m4 -> m4+1 -> m4+2`) on an unrelated vector slot stay selective!
-    assert!(idx_mg.notify_subdb_write_at_maint(s4, e4, m4 + 1, ids.idx_vec, &[0x01]).is_empty());
-    assert!(idx_mg.notify_subdb_write_at_maint(s4, e4, m4 + 2, ids.idx_vec, &[0x01]).is_empty());
+    let first = (m4, m4 + 1);
+    assert!(idx_mg.notify_subdb_write_at_maint(s4, e4, first, ids.idx_vec, &[0x01]).is_empty());
+    assert!(idx_mg.notify_subdb_write_at_maint(s4, e4, (m4 + 1, m4 + 2), ids.idx_vec, &[0x01]).is_empty());
     // Readers opened before or between chunks on Note are still NOT stale (slot doesn't match), and at m4+2 settle!
     assert!(!idx_mg.register_after_read_with_maint(WatchId(77), s4, m4, e4, &rs4, &engine.schema()).0);
     assert!(!idx_mg.register_after_read_with_maint(WatchId(77), s4, m4 + 1, e4, &rs4, &engine.schema()).0);
     assert!(!idx_mg.register_after_read_with_maint(WatchId(77), s4, m4 + 2, e4, &rs4, &engine.schema()).0);
     // Delayed stale receipt (`maint_seq <= latest_maint_seq`, even with an older schema_epoch) is safely ignored
     // and never advances `latest_maint_seq` or corrupts the ring!
-    assert!(idx_mg.notify_subdb_write_at_maint(s4, e4, m4 + 1, ids.idx_vec, &[0x01]).is_empty());
-    assert!(idx_mg.notify_subdb_write_at_maint(s4, e4.saturating_sub(1), m4 + 1, ids.idx_vec, &[0x01]).is_empty());
+    assert!(idx_mg.notify_subdb_write_at_maint(s4, e4, first, ids.idx_vec, &[0x01]).is_empty());
+    assert!(idx_mg.notify_subdb_write_at_maint(s4, e4.saturating_sub(1), first, ids.idx_vec, &[0x01]).is_empty());
     assert_eq!(idx_mg.latest_maint_seq(), m4 + 2);
-    // Unseen cross-process maintenance write (`m4 + 2 -> m4 + 4`) MUST fail-safe invalidate all watches!
-    let d_mg = idx_mg.notify_subdb_write_at_maint(s4, e4, m4 + 4, ids.idx_vec, &[0x01]);
+    // Numbers left out are not a missed write: this one says that it follows the last.
+    assert!(idx_mg.notify_subdb_write_at_maint(s4, e4, (m4 + 2, m4 + 40), ids.idx_vec, &[0x01]).is_empty());
+    // An unseen cross-process maintenance write (`m4 + 40 -> m4 + 41`) MUST fail-safe invalidate all watches!
+    let d_mg = idx_mg.notify_subdb_write_at_maint(s4, e4, (m4 + 41, m4 + 42), ids.idx_vec, &[0x01]);
     assert!(
         d_mg.contains(&WatchId(77)),
-        "notify_subdb_write_at_maint with maint_seq gap (> prev_maint + 1) MUST fail-safe invalidate all watches"
+        "notify_subdb_write_at_maint that follows an unseen one MUST fail-safe invalidate all watches"
     );
 
     // PR #261 P1-1 regression: zero-work `run_maintenance_write_opt` aborts without bumping `maint_seq`!
@@ -1269,7 +1273,7 @@ fn batch3_out_of_order_notify_commit_and_subdb_seq_gap_monotonicity() {
         touched_rel_kinds: vec![],
     };
     assert!(idx_clk.apply_cross_proc_summary(&schema_now, &cp_author).is_empty());
-    assert!(idx_clk.notify_subdb_write_at_maint(11, e_now, 6, ids.idx_vec, &[0x01]).is_empty());
+    assert!(idx_clk.notify_subdb_write_at_maint(11, e_now, (5, 6), ids.idx_vec, &[0x01]).is_empty());
     assert!(!idx_clk.register_after_read_with_maint(WatchId(200), 11, 5, e_now, &rs4, &schema_now).0);
     // Direct `apply_cross_proc_summary` touching Note invalidates WatchId(200).
     let cp_note = elmdb_engine::CrossProcCommitSummary {
@@ -1346,8 +1350,9 @@ fn batch3_out_of_order_notify_commit_and_subdb_seq_gap_monotonicity() {
     });
     let (vs, vm, ve, _vo, vrs) = run_tracked_snapshot(&engine, &qe, &vec_plan2, ExecBudgets::default()).unwrap();
     let mut idx_sub = InvalidationIndex::new_with_maint_seq(vs, ve, vm);
-    idx_sub.notify_subdb_write_at_maint(vs, ve, vm + 1, ids.idx_vec, &[0x01]);
-    idx_sub.notify_subdb_write_at_maint(vs, ve, vm + 2, IndexId(ids.idx_vec.0.wrapping_add(1)), &[0x01]);
+    idx_sub.notify_subdb_write_at_maint(vs, ve, (vm, vm + 1), ids.idx_vec, &[0x01]);
+    let unrelated = IndexId(ids.idx_vec.0.wrapping_add(1));
+    idx_sub.notify_subdb_write_at_maint(vs, ve, (vm + 1, vm + 2), unrelated, &[0x01]);
     assert!(
         !idx_sub.register_after_read_with_maint(WatchId(203), vs, vm + 1, ve, &vrs, &schema_now).0,
         "Vector reader at vm+1 with only unrelated slot write at vm+2 must NOT be stale"
@@ -1914,16 +1919,15 @@ fn pr268_batch2_cross_proc_schema_epoch_self_advances_and_dirties_sibling_watche
         .unwrap();
     assert_eq!(pw_idx.notify_commit(&engine.schema(), &sum_extra_patch), vec![WatchId(501)]);
 
-    // No-op extra-field Patch with identical value does NOT invalidate either watch!
+    // No-op extra-field Patch with identical value commits nothing, so it invalidates no watch!
     let sum_extra_noop = engine
         .execute_batch(&[WireOp::Patch {
             target: EntityTarget::ExternalId("pw-note".into()),
             fields: vec![("dyn_k".into(), CanonicalValue::String("v1".into()))],
         }])
         .unwrap()
-        .summary
-        .unwrap();
-    assert!(pw_idx.notify_commit(&engine.schema(), &sum_extra_noop).is_empty());
+        .summary;
+    assert!(sum_extra_noop.is_none());
 
     // Extra-field-only Unset invalidates all_fields watch (501) ONLY!
     let sum_extra_unset = engine

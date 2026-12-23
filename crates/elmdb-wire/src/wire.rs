@@ -68,6 +68,8 @@ pub enum WireOp {
     Destroy {
         target: EntityTarget,
     },
+    /// Adds an edge. Both ends must be live: a trashed one fails with `ENTITY_TRASHED`, although a ref
+    /// field may point at a trashed entity. An edge outlives the trashing of either end.
     Link {
         source: EntityTarget,
         rel_kind: String,

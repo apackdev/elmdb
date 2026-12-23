@@ -5,8 +5,11 @@ impl Database {
     // Maintenance, Integrity, Stats & Backup
     // -----------------------------------------------------------------------
 
-    /// Drives one cooperative bounded chunk of deferred index builds, HNSW pending drains, and PageRank pushes,
-    /// notifying `LiveQueryHub` immediately per committed maintenance transaction!
+    /// Drives one cooperative bounded chunk of deferred index builds, HNSW pending drains, HNSW compaction, and
+    /// PageRank pushes, notifying `LiveQueryHub` immediately per committed maintenance transaction!
+    ///
+    /// Returns `true` while there is more to do. No commit handles more than `max_entities` entities or vectors,
+    /// and vector commits stop at a smaller number of their own.
     pub fn drive_background_work(&self, max_entities: usize) -> Result<bool> {
         let eng = self.enter_op()?;
         self.require_writable()?;
@@ -16,7 +19,7 @@ impl Database {
 
         if let Some(mr) = self.registry.drive_build_chunk_with_receipt(&eng, max_entities.max(1))? {
             more = true;
-            self.hub.notify_full_rebuild_with_maint(mr.seq, mr.schema_epoch, mr.maint_seq, now_ms);
+            self.hub.notify_full_rebuild_with_maint(mr.seq, mr.schema_epoch, mr.maint.1, now_ms);
         }
         let schema = self.fresh_schema(&eng)?;
         let snap_epoch = schema.epoch;
@@ -37,7 +40,7 @@ impl Database {
                                 } else {
                                     DEFAULT_DRAIN_BATCH
                                 };
-                            Ok(Some(batch))
+                            Ok(Some(batch.min(max_entities.max(1))))
                         })
                     })?;
                     let Some(adaptive_batch) = adaptive_batch else {
@@ -55,7 +58,7 @@ impl Database {
                         self.hub.notify_subdb_write_with_maint(
                             mr.seq,
                             mr.schema_epoch,
-                            mr.maint_seq,
+                            mr.maint,
                             def.id,
                             &[0x01],
                             now_ms,
@@ -64,15 +67,16 @@ impl Database {
                     if dr.processed > 0 || dr.needs_compaction {
                         more = true;
                         if dr.needs_compaction {
-                            let Some((_, cmr)) = ignore_stale_index_race(
+                            let max_vectors = DEFAULT_DRAIN_BATCH.min(max_entities.max(1));
+                            let Some((step, receipt)) = ignore_stale_index_race(
                                 &eng,
                                 snap_epoch,
-                                elmdb_vec::compact_now_with_receipt(&eng, def.id),
+                                elmdb_vec::compact_step_with_receipt(&eng, def.id, max_vectors),
                             )?
                             else {
                                 continue;
                             };
-                            self.hub.notify_schema_change_with_maint(cmr.seq, cmr.schema_epoch, cmr.maint_seq, now_ms);
+                            self.notify_compact_step(def.id, step, receipt, now_ms);
                         }
                     }
                 }
@@ -90,7 +94,7 @@ impl Database {
                         self.hub.notify_subdb_write_with_maint(
                             mr.seq,
                             mr.schema_epoch,
-                            mr.maint_seq,
+                            mr.maint,
                             def.id,
                             &[0x01],
                             now_ms,
@@ -104,6 +108,19 @@ impl Database {
             }
         }
         Ok(more)
+    }
+
+    fn notify_compact_step(
+        &self,
+        index_id: IndexId,
+        step: elmdb_vec::CompactStep,
+        receipt: Option<elmdb_engine::MaintReceipt>,
+        now_ms: u64,
+    ) {
+        let Some(mr) = receipt else { return };
+        // Only a step that gives searches another graph can change what a watched query returns.
+        let key = if step.switched_graph { &[0x01][..] } else { elmdb_vec::hnsw::RANGE_ALL.1 };
+        self.hub.notify_subdb_write_with_maint(mr.seq, mr.schema_epoch, mr.maint, index_id, key, now_ms);
     }
 
     /// Drains up to `max_batch` pending vector index entries for `index_name` WITHOUT triggering
@@ -123,7 +140,7 @@ impl Database {
             self.hub.notify_subdb_write_with_maint(
                 mr.seq,
                 mr.schema_epoch,
-                mr.maint_seq,
+                mr.maint,
                 def.id,
                 &[0x01],
                 self.watch_clock_ms(),
@@ -145,12 +162,11 @@ impl Database {
             .find(|i| i.name == index_name && matches!(i.kind, IndexKind::Vector { .. }))
             .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown vector index '{index_name}'")))?;
         let (_, cmr) = elmdb_vec::compact_now_with_receipt(&eng, def.id)?;
-        self.hub.notify_schema_change_with_maint(cmr.seq, cmr.schema_epoch, cmr.maint_seq, self.watch_clock_ms());
+        self.hub.notify_schema_change_with_maint(cmr.seq, cmr.schema_epoch, cmr.maint.1, self.watch_clock_ms());
         Ok(())
     }
 
-    /// Flushes LMDB pages and seals `synced.v2` durably WITHOUT draining deferred index builds,
-    /// HNSW pending queues, or PageRank push queues — cheap, predictable durability sync.
+    /// Makes every commit so far durable. It does none of the pending index work, which [`Self::flush`] also does.
     pub fn sync(&self) -> Result<()> {
         let eng = self.enter_op()?;
         self.forbid_inside_txn("sync")?;
@@ -167,7 +183,7 @@ impl Database {
         self.require_writable()?;
         let now_ms = self.watch_clock_ms();
         while let Some(mr) = self.registry.drive_build_chunk_with_receipt(&eng, 2048)? {
-            self.hub.notify_full_rebuild_with_maint(mr.seq, mr.schema_epoch, mr.maint_seq, now_ms);
+            self.hub.notify_full_rebuild_with_maint(mr.seq, mr.schema_epoch, mr.maint.1, now_ms);
         }
         let schema = self.fresh_schema(&eng)?;
         let snap_epoch = schema.epoch;
@@ -187,7 +203,7 @@ impl Database {
                             self.hub.notify_subdb_write_with_maint(
                                 mr.seq,
                                 mr.schema_epoch,
-                                mr.maint_seq,
+                                mr.maint,
                                 def.id,
                                 &[0x01],
                                 now_ms,
@@ -197,16 +213,18 @@ impl Database {
                             break dr.needs_compaction;
                         }
                     };
-                    if needs_compact {
-                        let Some((_, cmr)) = ignore_stale_index_race(
+                    let mut needs_compact = needs_compact;
+                    while needs_compact {
+                        let Some((step, receipt)) = ignore_stale_index_race(
                             &eng,
                             snap_epoch,
-                            elmdb_vec::compact_now_with_receipt(&eng, def.id),
+                            elmdb_vec::compact_step_with_receipt(&eng, def.id, DEFAULT_DRAIN_BATCH),
                         )?
                         else {
-                            continue;
+                            break;
                         };
-                        self.hub.notify_schema_change_with_maint(cmr.seq, cmr.schema_epoch, cmr.maint_seq, now_ms);
+                        self.notify_compact_step(def.id, step, receipt, now_ms);
+                        needs_compact = step.needs_compaction;
                     }
                 }
                 IndexKind::Rank { .. } => {
@@ -219,7 +237,7 @@ impl Database {
                             self.hub.notify_subdb_write_with_maint(
                                 mr.seq,
                                 mr.schema_epoch,
-                                mr.maint_seq,
+                                mr.maint,
                                 def.id,
                                 &[0x01],
                                 now_ms,
@@ -278,6 +296,9 @@ impl Database {
         })
     }
 
+    /// Compares every index with what the primary rows say it should hold.
+    ///
+    /// On a worker thread it reads through a handle of its own, so writes on the owner thread go on beside it.
     pub fn check(&self, index_name: Option<&str>) -> Result<CheckReport> {
         let eng = self.enter_op()?;
         self.forbid_inside_txn("check")?;
@@ -300,6 +321,12 @@ impl Database {
         Ok(report)
     }
 
+    /// Builds one index, or every index, again from the primary rows.
+    ///
+    /// A rebuild writes, on whatever thread it runs, and every other write to this database waits while it holds the
+    /// writer. A value, order or trigram index is built in chunks of at most 256 rows with the writer let go between
+    /// them. A text, vector or rank index is built in one transaction, which holds the writer until that index is done.
+    /// Reads do not wait.
     pub fn rebuild(&self, index_name: Option<&str>) -> Result<()> {
         let eng = self.enter_op()?;
         self.require_writable()?;
@@ -320,7 +347,7 @@ impl Database {
             };
             let (_, mr) = self.registry.rebuild_with_receipt(&eng, idx_id)?;
             self.query_engine.clear_cache();
-            self.hub.notify_full_rebuild_with_maint(mr.seq, mr.schema_epoch, mr.maint_seq, self.watch_clock_ms());
+            self.hub.notify_full_rebuild_with_maint(mr.seq, mr.schema_epoch, mr.maint.1, self.watch_clock_ms());
             Ok(())
         });
         op.ended(res)
@@ -329,6 +356,9 @@ impl Database {
     /// Destroys all entities belonging to an archived type in a single atomic transaction.
     /// Routes through `transact_scoped_with_receipt` so both Rust and host/JS `beforeCommit` hooks
     /// run, live watches receive direct deltas, and 0-row purges abort without bumping `commit_seq`.
+    ///
+    /// A second commit then releases the definition of the type: a later schema may give the type other
+    /// fields, and its short code to another type. If only that commit fails, purging again completes it.
     pub fn purge_archived(&self, type_name: &str) -> Result<u64> {
         let eng = self.enter_op()?;
         self.require_writable()?;
@@ -354,9 +384,16 @@ impl Database {
                 Ok(count)
             })
         })?;
+        if let Some(compiled) = eng.release_archived_type(type_name)? {
+            self.schema_change_committed(&eng, &compiled);
+        }
         Ok(count)
     }
 
+    /// Samples counts and sizes of the newest commit.
+    ///
+    /// `freelist_pages` takes the writer lock to count. It is `None` when a write elsewhere holds that lock, rather
+    /// than hold up the caller, and always on a read-only database.
     pub fn stats(&self) -> Result<DatabaseStats> {
         let eng = self.enter_op()?;
         self.forbid_inside_txn("stats")?;
@@ -435,11 +472,17 @@ impl Database {
             hnsw_tombstone_ratio,
             rank_residual_l1,
             freelist_pages: store.free_pages()?,
+            // What the last commit left to do may still be going on: the storage thread does it after the receipt,
+            // and a caller of `stats` does not wait for a thread that may be writing.
+            background_failures: store.background_failures().into(),
         })
     }
 
-    /// Creates a consistent, durable Hardwood backup. Replacing an existing
-    /// backup uses directory exchange or a recoverable two-rename swap.
+    /// Copies one commit of this database into `target` and makes the copy durable. An existing backup is replaced by
+    /// exchanging the two directories, or by two renames that a crash between them leaves recoverable.
+    ///
+    /// The copy carries a marker that lets a later [`BackupInto::Backups`] replace it. Opening the copy for writing
+    /// takes the marker away for good, so a restored backup is never overwritten. Open it read-only to inspect it.
     pub fn backup_into(&self, target: impl AsRef<Path>, into: BackupInto) -> Result<()> {
         let eng = self.enter_op()?;
         self.forbid_inside_txn("backup")?;

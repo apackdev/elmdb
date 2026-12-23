@@ -79,22 +79,31 @@ fn sample_schema() -> RawSchema {
 }
 
 /// Minimal pure-Rust reference oracle verifying primary entity + field + blob + trash state.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct ReferenceOracle {
     rows: BTreeMap<String, (String, bool, BTreeMap<String, CanonicalValue>)>,
 }
 
 #[test]
 fn dst_engine_matches_reference_oracle_across_crud_blobs_and_reboots() {
-    let mut rng = SimRng::seeded(0xC0FF_EE42);
+    for seed in 0..40 {
+        engine_matches_reference_oracle(0xC0FF_EE42 + seed);
+    }
+}
+
+fn engine_matches_reference_oracle(seed: u64) {
+    let mut rng = SimRng::seeded(seed);
     let store = SimKvStore::new(SimKvConfig::default());
     let clock = SimClock::new(1_700_000_000_000);
 
-    let engine = Engine::open(store.clone(), clock).unwrap();
+    let mut engine = Engine::open(store.clone(), clock).unwrap();
     engine.set_schema(&sample_schema()).unwrap();
+    engine.sync().unwrap();
 
     let mut oracle = ReferenceOracle::default();
     let mut ids: Vec<String> = Vec::new();
+    // What there was after each commit that a crash may go back to.
+    let mut history = vec![(store.last_txnid().unwrap(), oracle.clone(), ids.clone())];
 
     for step in 0..80usize {
         engine.clock().advance_ms(10);
@@ -176,13 +185,18 @@ fn dst_engine_matches_reference_oracle_across_crud_blobs_and_reboots() {
             oracle.rows.remove(&id);
         }
 
-        // Periodically crash + reboot and verify full state matches ReferenceOracle bit-for-bit.
-        if step % 20 == 19 {
+        history.push((store.last_txnid().unwrap(), oracle.clone(), ids.clone()));
+        if rng.gen_range(6) == 0 {
             engine.sync().unwrap();
-            store.crash_power_loss();
-            let reopened = Engine::open(store.clone(), SimClock::new(1_700_000_000_000)).unwrap();
-            let rows = reopened.list_by_type("Task", true).unwrap();
-            assert_eq!(rows.len(), oracle.rows.len());
+        }
+        // Crash back to a commit since the last sync, reboot, and verify that the state is that of the commit.
+        if rng.gen_range(8) == 0 {
+            let kept = store.crash_power_loss_at_random(&mut rng);
+            history.retain(|(seq, ..)| *seq <= kept);
+            (_, oracle, ids) = history.last().unwrap().clone();
+            engine = Engine::open(store.clone(), SimClock::new(1_700_000_000_000 + step as i64 * 10)).unwrap();
+            let rows = engine.list_by_type("Task", true).unwrap();
+            assert_eq!(rows.len(), oracle.rows.len(), "seed {seed} step {step}");
             for row in rows {
                 let (ty, trashed, expected_fields) = oracle.rows.get(&row.id).unwrap();
                 assert_eq!(&row.type_name, ty);
@@ -765,39 +779,34 @@ fn batch_c_declared_over_extra_precedence_and_no_phantom_commit_seq() {
         .fields
         .insert("tag".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: false });
     engine.set_schema(&evolved).unwrap();
+    // `e-rename` has a value of its own in both, so neither may hide the other.
+    assert_eq!(engine.rename_field("Task", "title", "headline").unwrap_err().code, ErrorCode::ValidationFailed);
+    engine
+        .execute_batch(&[WireOp::Unset {
+            target: EntityTarget::ExternalId("e-rename".into()),
+            fields: vec!["headline".into()],
+        }])
+        .unwrap();
     engine.rename_field("Task", "title", "headline").unwrap();
 
-    // C1: Even before patching, `read_stored_row`, `read_raw_stored_row`, and `get_field` MUST enforce
-    // `Active Declared > Extra > Archived Declared`.
+    // C1: The new field `tag` adopted the values already stored under its name, on every read path.
     {
         let (ro, cur_schema) = engine.begin_read_pinned().unwrap();
         let dbs = engine.dbs();
         let k_ev = elmdb_engine::lookup_ext_id_in_txn(&ro, &dbs, "e-patch-only").unwrap().unwrap();
-        let k_rn = elmdb_engine::lookup_ext_id_in_txn(&ro, &dbs, "e-rename").unwrap().unwrap();
         for row in [
             read_stored_row(&ro, &cur_schema, &dbs, k_ev).unwrap().unwrap(),
             read_raw_stored_row(&ro, &cur_schema, &dbs, k_ev).unwrap().unwrap(),
         ] {
-            assert_eq!(row.fields.get("tag"), None, "unset declared field must not resurrect stale extra");
+            assert_eq!(row.fields.get("tag"), Some(&CanonicalValue::String("zombie_patch".into())));
             assert_eq!(row.fields.get("headline"), Some(&CanonicalValue::String("T1".into())));
             assert_eq!(row.fields.get("keep_extra"), Some(&CanonicalValue::String("legit_extra".into())));
         }
-        for row in [
-            read_stored_row(&ro, &cur_schema, &dbs, k_rn).unwrap().unwrap(),
-            read_raw_stored_row(&ro, &cur_schema, &dbs, k_rn).unwrap().unwrap(),
-        ] {
-            assert_eq!(
-                row.fields.get("headline"),
-                Some(&CanonicalValue::String("RealTitle".into())),
-                "renamed declared field must beat stale extra"
-            );
-        }
     }
-    assert_eq!(engine.get_field("e-patch-only", "tag").unwrap(), None);
+    assert_eq!(engine.get_field("e-patch-only", "tag").unwrap(), Some(CanonicalValue::String("zombie_patch".into())));
     assert_eq!(engine.get_field("e-rename", "headline").unwrap(), Some(CanonicalValue::String("RealTitle".into())));
 
-    // C1: Isolated `Patch` scrubbing on `e-patch-only` (NEVER unset) AND isolated `Unset` scrubbing on
-    // `e-unset-only` (NEVER patched) must BOTH physically remove stale `extra["tag"]`!
+    // C1: `Patch` on `e-patch-only` and `Unset` on `e-unset-only` leave no copy of the adopted value behind.
     engine
         .execute_batch(&[
             WireOp::Patch {
@@ -814,8 +823,8 @@ fn batch_c_declared_over_extra_precedence_and_no_phantom_commit_seq() {
     assert_eq!(engine.get_row("e-unset-only").unwrap().unwrap().fields.get("tag"), None);
 
     // Archive `tag` (removing it from active schema):
-    // - `e-unset-only` has neither declared `tag` nor `extra["tag"]` -> `None` (proves `Unset` scrubbed `extra`!)
-    // - `e-patch-only` retains archived declared `tag = "declared_v1"` (proves `Patch` scrubbed `zombie_patch`!)
+    // - `e-unset-only` has neither declared `tag` nor `extra["tag"]` -> `None` (the adopted value was moved, not copied)
+    // - `e-patch-only` retains archived declared `tag = "declared_v1"`
     // - Patching `e-patch-only` with live `extra["tag"] = "extra_v2"` MUST beat archived declared `"declared_v1"`
     //   across `get_field`, `read_stored_row`, and `read_raw_stored_row` (`Active Declared > Extra > Archived Declared`)!
     let mut post_archive = schema.clone();
@@ -826,12 +835,12 @@ fn batch_c_declared_over_extra_precedence_and_no_phantom_commit_seq() {
     assert_eq!(
         engine.get_row("e-unset-only").unwrap().unwrap().fields.get("tag"),
         None,
-        "Unset must scrub extra['tag'] independently of Patch"
+        "Unset must leave no copy of the adopted value"
     );
     assert_eq!(
         engine.get_row("e-patch-only").unwrap().unwrap().fields.get("tag"),
         Some(&CanonicalValue::String("declared_v1".into())),
-        "Patch must scrub zombie_patch so archived declared value is not clobbered"
+        "no copy of the adopted value may hide the archived declared one"
     );
     engine
         .execute_batch(&[WireOp::Patch {
@@ -1535,16 +1544,13 @@ fn pr273_adversarial_surface2_regressions() {
     assert_eq!(engine.set_schema(&unweighted).unwrap_err().code, ErrorCode::ValidationFailed);
 
     // 3. P1-4: Archive `Item`, destroy `t1` while `Item` is archived (creating `DanglingRef` on `i1.target`),
-    //    then try to revive `Item` with `Restrict` -> MUST fail with ValidationFailed!
+    //    then revive `Item` with the same `Restrict` policy: that tightens nothing, so it succeeds and keeps the value.
     let mut archived_item = base.clone();
     archived_item.types.remove("Item");
     engine.set_schema(&archived_item).unwrap();
     engine.execute_batch(&[WireOp::Destroy { target: EntityTarget::ExternalId("t1".into()) }]).unwrap();
-    assert_eq!(
-        engine.set_schema(&base).unwrap_err().code,
-        ErrorCode::ValidationFailed,
-        "reviving archived type with Restrict Ref containing DanglingRef must fail tightening"
-    );
+    engine.set_schema(&base).unwrap();
+    assert_eq!(engine.get_row("i1").unwrap().unwrap().fields.get("target"), Some(&CanonicalValue::String("t1".into())));
 }
 
 #[test]
@@ -1605,7 +1611,7 @@ fn stack2_format_version_foreign_lmdb_auto_id_refs_patch_tag_and_linear_savepoin
         let err = Engine::open_with_options(store.clone(), SimClock::default(), Arc::new(TestNoopSink), ro)
             .err()
             .expect("unknown format_version must be refused");
-        assert_eq!(err.code, ErrorCode::Corrupted);
+        assert_eq!(err.code, ErrorCode::WrongFormat);
     }
     // Restore version and corrupt magic.
     {
@@ -1791,7 +1797,7 @@ fn stack2_review_hardening_format_catalog_loaded_validation_and_all_delta_undo_a
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     // 1. Format validation edge cases & incompatible system sub-DB -> ErrorCode::Corrupted.
-    let run_corrupt_meta = |label: &str, setup: &dyn Fn(&mut <SimKvStore as KvStore>::RwTxn)| {
+    let run_bad_meta = |code: ErrorCode, label: &str, setup: &dyn Fn(&mut <SimKvStore as KvStore>::RwTxn)| {
         let store = SimKvStore::default();
         {
             let mut w = store.begin_write().unwrap();
@@ -1799,8 +1805,11 @@ fn stack2_review_hardening_format_catalog_loaded_validation_and_all_delta_undo_a
             w.commit().unwrap();
         }
         let err = Engine::open(store, SimClock::default()).err().expect("must fail closed");
-        assert_eq!(err.code, ErrorCode::Corrupted, "case {label}: expected Corrupted, got {err:?}");
+        assert_eq!(err.code, code, "case {label}: {err:?}");
         err
+    };
+    let run_corrupt_meta = |label: &str, setup: &dyn Fn(&mut <SimKvStore as KvStore>::RwTxn)| {
+        run_bad_meta(ErrorCode::Corrupted, label, setup)
     };
     let cur_fmt_ver = elmdb_engine::DB_FORMAT_VERSION.to_le_bytes();
     run_corrupt_meta("missing_magic", &|w| {
@@ -1821,7 +1830,7 @@ fn stack2_review_hardening_format_catalog_loaded_validation_and_all_delta_undo_a
         w.put(meta, b"format_magic", b"ELMDBV2\0").unwrap();
         w.put(meta, b"format_version", &[2u8, 0u8]).unwrap();
     });
-    let legacy_err = run_corrupt_meta("legacy_v2_refused", &|w| {
+    let legacy_err = run_bad_meta(ErrorCode::WrongFormat, "legacy_v2_refused", &|w| {
         let meta = w.open_subdb("meta", DbFlags::DEFAULT).unwrap();
         w.put(meta, b"format_magic", b"ELMDBV2\0").unwrap();
         w.put(meta, b"format_version", &2u32.to_le_bytes()).unwrap();
@@ -2340,4 +2349,80 @@ fn stack2_review_hardening_format_catalog_loaded_validation_and_all_delta_undo_a
         assert_eq!(sp_a.fields.get("title"), Some(&CanonicalValue::String("outer-a-pending".into())));
         assert_eq!(sum.edge_deltas.len(), 2, "both outer edges preserved and inner edges aborted");
     }
+}
+
+/// The sample schema and `extra` types that have a name.
+fn with_types(extra: impl IntoIterator<Item = String>) -> RawSchema {
+    let mut schema = sample_schema();
+    for ty in extra {
+        let name = RawField { kind: RawFieldKind::String, optional: false, nullable: false };
+        let fields = BTreeMap::from([("name".into(), name)]);
+        schema.types.insert(ty, RawType { fields, ..RawType::default() });
+    }
+    schema
+}
+
+fn create_with(type_name: String, field: &str, value: String) -> WireOp {
+    WireOp::Create { type_name, external_id: None, fields: vec![(field.into(), CanonicalValue::String(value))] }
+}
+
+/// An engine that goes on after the store lost some of its commits answers as one that was opened then, whether the
+/// commits changed rows or the schema, and also if it does not know what became of a commit.
+#[test]
+fn an_engine_that_lived_through_a_loss_answers_as_a_new_one() {
+    let mut losses = 0;
+    for seed in 0..60 {
+        let mut rng = SimRng::seeded(seed);
+        let store = SimKvStore::new(SimKvConfig::default());
+        let engine = Engine::open(store.clone(), SimClock::new(1_700_000_000_000)).unwrap();
+        engine.set_schema(&sample_schema()).unwrap();
+        engine.sync().unwrap();
+        let mut unknown = false;
+        for step in 0..40 {
+            engine.clock().advance_ms(10);
+            if rng.gen_range(6) == 0 {
+                store.inject_unknown_commit(rng.gen_bool(1, 2));
+                unknown = true;
+            }
+            let done = match rng.gen_range(5) {
+                0 | 1 => engine.execute_batch(&[create_with("Task".into(), "title", format!("T{step}"))]).map(drop),
+                2 => {
+                    let extra = rng.gen_range(4);
+                    engine.set_schema(&with_types((0..extra).map(|n| format!("Extra{n}")))).map(drop)
+                }
+                3 => {
+                    let ty = format!("Extra{}", rng.gen_range(4));
+                    engine.execute_batch(&[create_with(ty, "name", format!("E{step}"))]).map(drop)
+                }
+                _ => match engine.list_by_type("Task", true).unwrap() {
+                    rows if rows.is_empty() => Ok(()),
+                    rows => {
+                        let target = EntityTarget::ExternalId(rows[rng.gen_range(rows.len())].id.clone());
+                        engine.execute_batch(&[WireOp::Destroy { target }]).map(drop)
+                    }
+                },
+            };
+            match done.map_err(|err| err.code) {
+                Ok(()) | Err(ErrorCode::UnknownType | ErrorCode::TypeArchived) => {}
+                Err(ErrorCode::DurabilityFailed) if unknown => unknown = false,
+                Err(code) => panic!("seed {seed} step {step}: {code:?}"),
+            }
+            if rng.gen_range(5) == 0 {
+                engine.sync().unwrap();
+            }
+            if rng.gen_range(6) == 0 {
+                let newest = store.last_txnid().unwrap();
+                losses += usize::from(store.crash_power_loss_at_random(&mut rng) < newest);
+            }
+            let new = Engine::open(store.clone(), SimClock::new(1_700_000_000_000)).unwrap();
+            for ty in ["Task", "Extra0", "Extra1", "Extra2", "Extra3"] {
+                let rows = |engine: &Engine<SimKvStore, SimClock>| match engine.list_by_type(ty, true) {
+                    Ok(rows) => Ok(rows.into_iter().map(|row| (row.id, row.type_name, row.fields)).collect::<Vec<_>>()),
+                    Err(err) => Err(err.code),
+                };
+                assert_eq!(rows(&engine), rows(&new), "seed {seed} step {step}: {ty}");
+            }
+        }
+    }
+    assert!(losses > 100, "{losses}");
 }

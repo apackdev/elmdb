@@ -4,9 +4,20 @@ import * as path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { afterEach, describe, expect, it } from 'vitest';
-import { EarsError, createEarsEngine, createSystemClock, type AfterClock, type EarsClock, type Schema } from '../src/index.ts';
+import { Database } from 'elmdb';
+import {
+  EarsError,
+  createEarsEngine,
+  createSystemClock,
+  type AfterClock,
+  type EarsClock,
+  type EarsDatabase,
+  type EarsEngine,
+  type Schema,
+  type WatchHandle,
+} from '../src/index.ts';
 import { createFakeClock } from './_support/clock.ts';
-import { createTemporaryDatabases, openEngine } from '../src/database/index.ts';
+import { createTemporaryDatabases, openDatabase, openEngine } from '../src/database/index.ts';
 
 const require = createRequire(import.meta.url);
 const nativeElmdbPath = require.resolve('elmdb');
@@ -36,7 +47,53 @@ afterEach(() => {
   temps.disposeAll();
 });
 
+/** Counts the calls into the native handle, whoever makes them. */
+function countNativeCalls(database: EarsDatabase): { reset(): void; readonly calls: Readonly<Record<string, number>> } {
+  let calls: Record<string, number> = {};
+  const target = database as unknown as Record<string, unknown>;
+  for (const [name, { value }] of Object.entries(Object.getOwnPropertyDescriptors(Database.prototype))) {
+    if (name === 'constructor' || typeof value !== 'function') continue;
+    const call = target[name] as (...args: unknown[]) => unknown;
+    target[name] = (...args: unknown[]): unknown => {
+      calls[name] = (calls[name] ?? 0) + 1;
+      return Reflect.apply(call, database, args);
+    };
+  }
+  return { reset: () => { calls = {}; }, get calls() { return calls; } };
+}
+
 describe('@elmdb/ears sans-I/O WatchPump', () => {
+  it('checks every closure watch after a write in one native call, and reads only those it touched', () => {
+    const { database } = temps.open({ schema: watchSchema });
+    const native = countNativeCalls(database);
+    const clock = createFakeClock();
+    const engine = createEarsEngine({ database, clock });
+    const heard: string[] = [];
+    engine.batch(b => { for (let i = 0; i < 100; i++) b.create('Task', { title: 'a', done: false }, `t${i}`); });
+    for (let i = 0; i < 100; i++) {
+      engine.watch(() => engine.get(`t${i}`)!.fields.title, title => { heard.push(`t${i}=${String(title)}`); });
+    }
+    clock.advance(1);
+    expect(heard).toHaveLength(100);
+    heard.length = 0;
+
+    native.reset();
+    engine.create('Other', { name: 'noise' });
+    clock.advance(5);
+    expect(heard).toEqual([]);
+    const { executeWireBatch, ...checks } = native.calls;
+    expect(executeWireBatch).toBe(1);
+    expect(checks['trackedWatchesChanged']).toBe(1);
+    expect(Object.values(checks).reduce((sum, count) => sum + count, 0)).toBeLessThan(10);
+
+    native.reset();
+    engine.patch('t7', { title: 'b' });
+    clock.advance(5);
+    expect(heard).toEqual(['t7=b']);
+    expect(native.calls['readTrackedWatch']).toBe(1);
+    expect(Object.values(native.calls).reduce((sum, count) => sum + count, 0)).toBeLessThan(20);
+  });
+
   it('captures the published head after default transactions, raw receipts and aborts', async () => {
     const handle = temps.open({ schema: watchSchema });
     const clock = createFakeClock();
@@ -212,6 +269,38 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
     expect(delivered).toEqual([['t1']]);
     expect(engine.watches.activeCount).toBe(0);
     expect(errors).toEqual([]);
+  });
+
+  it('gives every query watch callback its handle, so that even the first delivery can stop the watch', () => {
+    const clock = createFakeClock();
+    const engine = createEarsEngine({ database: temps.open({ schema: watchSchema }).database, clock });
+    engine.create('Task', { title: 'a', done: false }, 'a');
+    const tasks = engine.query.of('Task');
+    const heard: string[] = [];
+    const stopFirst = (name: string) => (answer: unknown, watch: WatchHandle): void => {
+      heard.push(name);
+      expect(watch.active).toBe(true);
+      watch.stop();
+      expect(watch.active).toBe(false);
+    };
+    const watches = [
+      tasks.watch(stopFirst('rows')),
+      tasks.filterLocal(() => true).watch(stopFirst('local')),
+      tasks.watchIds(stopFirst('ids')),
+      tasks.recency('done', { nowMs: 1, halfLifeMs: 1 }).watchHits(stopFirst('hits')),
+      tasks.watchCount(stopFirst('count')),
+    ];
+    expect(watches.map(watch => watch.active)).toEqual([false, false, false, false, false]);
+
+    // A later delivery gets the handle that watch() returned.
+    const handles: WatchHandle[] = [];
+    const lasting = tasks.watchCount((_count, watch) => { handles.push(watch); });
+    engine.create('Task', { title: 'b', done: false }, 'b');
+    clock.advance(1000);
+    expect(handles).toEqual([lasting, lasting]);
+    lasting.stop();
+    expect(heard).toEqual(['rows', 'local', 'ids', 'hits', 'count']);
+    expect(engine.watches.activeCount).toBe(0);
   });
 
   it('prevents livelock on schema-broken watches, clears stale timers after flushSync, and cleans up failed immediate registration', () => {
@@ -1709,6 +1798,44 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
     }
   });
 
+  it('createEarsEngine hears other processes on any handle, as openEngine does, unless crossProcessWake is false', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ears-default-wake-'));
+    openDatabase({ path: dir, schema: watchSchema }).close();
+    const writer = `
+      const { Database } = require(${JSON.stringify(nativeElmdbPath)});
+      const { buildWireBatch } = require(${JSON.stringify(clientElmdbPath)});
+      const db = Database.open(${JSON.stringify(dir)});
+      db.executeWireBatch(buildWireBatch((b) => { b.create('Task', { title: 'remote', done: false }); }));
+      db.close();
+    `;
+    const handles: EarsDatabase[] = [
+      openDatabase({ path: dir }),
+      openDatabase({ path: dir, readOnly: true }),
+      Database.open(dir),
+    ];
+    const deaf = createEarsEngine({ database: openDatabase({ path: dir }), crossProcessWake: false });
+    const engines = handles.map((database) => createEarsEngine({ database }));
+    try {
+      const count = (engine: EarsEngine, seen: number[]): WatchHandle => engine.query.of('Task').watchCount((n) => seen.push(n));
+      const heard = engines.map((): number[] => []);
+      const unheard: number[] = [];
+      engines.forEach((engine, i) => count(engine, heard[i]!));
+      count(deaf, unheard);
+      execFileSync(process.execPath, ['-e', writer], { stdio: 'pipe' });
+      const deadline = Date.now() + 10_000;
+      while (heard.some((seen) => seen.at(-1) !== 1) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 15));
+      expect(heard).toEqual([[0, 1], [0, 1], [0, 1]]);
+      expect(unheard).toEqual([0]);
+      // It can still ask.
+      deaf.watches.catchUpCrossProcess();
+      deaf.watches.flushSync();
+      expect(unheard).toEqual([0, 1]);
+    } finally {
+      for (const engine of [...engines, deaf]) engine.admin.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('Stage 3B: single-crossing drainDueWatch fast path delivers updates and falls back safely on shared DB', () => {
     const clock = createFakeClock(200_000);
     const handle = temps.open({ schema: watchSchema });
@@ -1948,5 +2075,43 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
     expect(heard4).toEqual([0, 1]);
     expect(errors4).toEqual([]);
     cw4.stop();
+  });
+
+  it('delivers embeddings written in a transaction when it commits, and none of one that failed', () => {
+    const clock = createFakeClock();
+    const { database } = temps.open({
+      schema: {
+        types: {
+          Note: {
+            fields: { title: { type: 'string' } },
+            indexes: { byMeaning: { kind: 'vector', fields: ['title'], dims: 2 } },
+          },
+        },
+        relations: {},
+      },
+    });
+    const engine = createEarsEngine({ database, clock });
+    engine.create('Note', { title: 'one' }, 'n1');
+    engine.create('Note', { title: 'two' }, 'n2');
+    engine.setEmbeddings('byMeaning', 'n1', [[1, 0]]);
+
+    const nearest: string[][] = [];
+    engine.query.of('Note').near('byMeaning', [0, 1], 1).watchHits((hits) => nearest.push(hits.map((hit) => hit.id)));
+    expect(nearest).toEqual([['n1']]);
+
+    expect(() => engine.transact(() => {
+      engine.setEmbeddings('byMeaning', 'n2', [[0, 1]]);
+      throw new Error('no');
+    })).toThrow('no');
+    clock.advance(1_000);
+    expect(nearest).toEqual([['n1']]);
+
+    engine.transact(() => {
+      engine.setEmbeddings('byMeaning', 'n2', [[0, 1]]);
+      clock.advance(1_000);
+      expect(nearest).toHaveLength(1);
+    });
+    clock.advance(1_000);
+    expect(nearest).toEqual([['n1'], ['n2']]);
   });
 });

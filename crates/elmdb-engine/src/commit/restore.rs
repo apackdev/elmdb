@@ -130,39 +130,20 @@ where
     }
 }
 
-fn kind_forbids_dangling_ref(kind: &FieldKind) -> bool {
-    match kind {
-        FieldKind::Ref { on_delete, .. } => *on_delete != OnDeletePolicy::AllowDangling,
-        FieldKind::List(inner) => kind_forbids_dangling_ref(inner),
-        _ => false,
-    }
-}
-
-fn value_contains_dangling_ref(val: &CanonicalValue) -> bool {
-    match val {
-        CanonicalValue::DanglingRef(_) => true,
-        CanonicalValue::Array(items) => items.iter().any(value_contains_dangling_ref),
-        _ => false,
-    }
-}
-
+/// Validates a value that is already part of a database, from a dump or from an undeclared field.
+///
+/// A dangling reference is accepted under every `onDelete` policy: a type or field can return from
+/// the archive with one, and such a database must survive a dump and load.
 pub(super) fn validate_and_resolve_loaded_field<R: KvRead>(
     txn: &R,
     dbs: &SystemDbs,
     kind: &FieldKind,
     val: &CanonicalValue,
     path: &str,
-    allow_dangling: bool,
 ) -> Result<CanonicalValue> {
-    if !allow_dangling && value_contains_dangling_ref(val) {
-        return Err(ElmdbError::new(
-            ErrorCode::ValidationFailed,
-            format!("field '{path}' does not permit dangling references"),
-        ));
-    }
-    validate_field_kind_with_resolver(kind, val, path, allow_dangling, &mut |to, ext_id| {
+    validate_field_kind_with_resolver(kind, val, path, true, &mut |to, ext_id| {
         let target_key = lookup_ext_id_in_txn(txn, dbs, ext_id)?.ok_or_else(|| {
-            ElmdbError::new(ErrorCode::EntityNotFound, format!("loaded ref target '{ext_id}' not found"))
+            ElmdbError::new(ErrorCode::EntityNotFound, format!("reference target '{ext_id}' not found"))
         })?;
         let raw = txn
             .get(dbs.entities, &target_key.to_ne_bytes())?
@@ -171,7 +152,7 @@ pub(super) fn validate_and_resolve_loaded_field<R: KvRead>(
         if !to.contains(&hdr.type_id) {
             return Err(ElmdbError::new(
                 ErrorCode::ValidationFailed,
-                format!("loaded ref target '{ext_id}' has disallowed type"),
+                format!("reference target '{ext_id}' has a type that is not allowed"),
             ));
         }
         Ok(target_key)
@@ -219,14 +200,14 @@ pub fn read_auto_id_hwms_in_txn<R: KvRead>(
 impl<S: KvStore, C: Clock> Engine<S, C> {
     /// Atomically installs an already-compiled `CompiledSchema` on a fresh staging database
     /// during `dump::load`, pre-opening active index trees and initializing empty projections.
-    pub fn install_loaded_schema(&self, compiled: CompiledSchema, diff: &SchemaDiff) -> Result<()> {
+    pub fn install_loaded_schema(&self, mut compiled: CompiledSchema, diff: &SchemaDiff) -> Result<()> {
         let (mut txn, _) = self.begin_write_with_fresh_schema()?;
         for def in &compiled.indexes {
             let _ = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
         }
         self.projections.on_schema_change(&mut *txn, &compiled, &self.dbs, diff)?;
         let seq = self.next_commit_seq(&*txn)?;
-        persist_schema(&mut *txn, &self.dbs, &compiled, seq)?;
+        persist_schema(&mut *txn, &self.dbs, &mut compiled, seq)?;
         txn.commit()?;
         self.publish_schema_monotonic(Arc::new(compiled));
         Ok(())
@@ -404,7 +385,6 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                                     format!("unknown field '{fname}' on type '{}'", e.type_name),
                                 )
                             })?;
-                        let allow_dangling = tdef.archived || fdef.archived || !kind_forbids_dangling_ref(&fdef.kind);
                         let resolved = if matches!(raw_val, CanonicalValue::Null) {
                             if !fdef.nullable {
                                 return Err(ElmdbError::new(
@@ -414,7 +394,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                             }
                             CanonicalValue::Null
                         } else {
-                            validate_and_resolve_loaded_field(txn, dbs, &fdef.kind, raw_val, fname, allow_dangling)?
+                            validate_and_resolve_loaded_field(txn, dbs, &fdef.kind, raw_val, fname)?
                         };
                         let mut refs = FxHashSet::default();
                         collect_entity_refs(&resolved, fdef.id, &mut refs);
@@ -534,7 +514,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                     ));
                 }
                 check_cardinality_in_txn(txn, dbs, rdef, src, dst)?;
-                if rdef.acyclic && (src == dst || reachable_via_in_txn(txn, dbs, rdef.id, dst, src)?) {
+                if rdef.acyclic && closes_cycle_in_txn(txn, dbs, rdef.id, src, dst)? {
                     return Err(ElmdbError::new(
                         ErrorCode::CycleDetected,
                         format!("relation '{}' would introduce a cycle", rdef.name),
@@ -640,9 +620,8 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         }
         next_schema.epoch = next_schema.epoch.saturating_add(1);
         let seq = self.next_commit_seq(&*txn)?;
-        persist_schema(&mut *txn, &self.dbs, &next_schema, seq)?;
-        let next_maint = read_maint_seq(&*txn, &self.dbs)?.saturating_add(1);
-        txn.put(self.dbs.meta, META_MAINT_SEQ_KEY, &next_maint.to_le_bytes())?;
+        persist_schema(&mut *txn, &self.dbs, &mut next_schema, seq)?;
+        bump_maint_seq(&mut *txn, &self.dbs, seq)?;
 
         for (ext_id, field_vals) in retired_values {
             let Some(key) = lookup_ext_id_in_txn(&*txn, &self.dbs, ext_id)? else {
@@ -666,7 +645,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                 let resolved = if matches!(raw_val, CanonicalValue::Null) {
                     CanonicalValue::Null
                 } else {
-                    validate_and_resolve_loaded_field(&*txn, &self.dbs, &fdef.kind, raw_val, fname, true)?
+                    validate_and_resolve_loaded_field(&*txn, &self.dbs, &fdef.kind, raw_val, fname)?
                 };
                 let mut refs = FxHashSet::default();
                 collect_entity_refs(&resolved, fdef.id, &mut refs);
@@ -683,7 +662,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
             }
             for old_fid in prev_blobs {
                 if !new_blob_set.contains(&old_fid) {
-                    txn.del(self.dbs.blobs, &blob_key(key, old_fid))?;
+                    txn.remove(self.dbs.blobs, &blob_key(key, old_fid))?;
                 }
             }
             txn.put(self.dbs.entities, &key.to_ne_bytes(), &enc.row_bytes)?;

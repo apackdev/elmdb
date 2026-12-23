@@ -75,12 +75,20 @@ pub(super) fn collect_bm25f_specs<'a>(node: &'a LogicalNode, out: &mut Vec<Bm25f
     }
 }
 
-fn record_projection<R: KvRead>(ctx: &mut ExecCtx<'_, R>, key: EntityKey, fields: &FieldMask) {
-    if !ctx.recorder.is_noop() && fields.iter().into_iter().any(|f| ctx.schema.is_query_binding(f)) {
-        ctx.recorder.record_point_entity_all_fields(key);
-    } else {
-        ctx.recorder.record_point_entity(key, fields);
+/// Records the projected fields in the slots that this row's type gives them.
+fn record_projection<R: KvRead>(ctx: &mut ExecCtx<'_, R>, key: EntityKey, fields: &FieldMask, row: Option<&PackedRow>) {
+    if ctx.recorder.is_noop() {
+        return;
     }
+    let mut slots = FieldMask::empty();
+    if let Some(row) = row {
+        for field in fields.iter() {
+            if let Some(slot) = ctx.schema.physical_field(row.header.type_id, field) {
+                slots.insert(slot);
+            }
+        }
+    }
+    ctx.recorder.record_point_entity(key, &slots);
 }
 
 // These pairs remain live while the result is allocated. Account for spare
@@ -119,25 +127,6 @@ pub(super) fn materialize_hits<R: KvRead>(
             hits.extend(batch.iter().map(|&(key, score)| HitOutput { key, score, row: None, highlights: None }));
         }
         return Ok(hits);
-    }
-
-    // Precompute exact top-64 expanded prefix term sets once per prefix BM25F spec so highlights
-    // ONLY highlight terms actually matched by `PrefixGroupCursor`!
-    let mut expanded_prefix_sets: Vec<Option<FxHashSet<String>>> = Vec::with_capacity(bm25_specs.len());
-    if highlights {
-        for &(index_id, query, _, prefix) in bm25_specs {
-            if prefix && let Some(db) = ctx.open_index_ro(index_id)? {
-                let mut set = FxHashSet::default();
-                for tok in text::analyze_text(query) {
-                    for (term, _) in text::expanded_prefix_terms(ctx.txn, db, &tok.term)? {
-                        set.insert(term);
-                    }
-                }
-                expanded_prefix_sets.push(Some(set));
-            } else {
-                expanded_prefix_sets.push(None);
-            }
-        }
     }
 
     // Build minimal projected FieldMask (requested row fields U highlight text fields) and fetch
@@ -202,7 +191,7 @@ pub(super) fn materialize_hits<R: KvRead>(
 
             let proj_row = match fields {
                 Some(fm) => {
-                    record_projection(ctx, ek, fm);
+                    record_projection(ctx, ek, fm, row_opt);
                     if let Some(row) = row_opt {
                         let schema = ctx.schema;
                         let selected = || {
@@ -230,7 +219,7 @@ pub(super) fn materialize_hits<R: KvRead>(
 
             let hit_highlights = if highlights {
                 let mut hl_map: BTreeMap<String, Vec<(u32, usize, usize)>> = BTreeMap::new();
-                for (spec_idx, &(index_id, query, phrase, prefix)) in bm25_specs.iter().enumerate() {
+                for &(index_id, query, phrase, prefix) in bm25_specs {
                     let Some(def) = ctx.schema.index_by_id(index_id) else { continue };
                     let IndexKind::Text { fields: idx_fields } = &def.kind else { continue };
                     let Some(tdef) = ctx.schema.type_by_id(def.type_id) else { continue };
@@ -249,8 +238,7 @@ pub(super) fn materialize_hits<R: KvRead>(
                             .iter()
                             .filter_map(|&(fid, _)| tdef.field_by_id(fid).map(|f| (fid, f.name.as_str())))
                             .collect();
-                        let expanded = expanded_prefix_sets.get(spec_idx).and_then(Option::as_ref);
-                        let computed = text::compute_highlights(row, &field_defs, query, phrase, prefix, expanded);
+                        let computed = text::compute_highlights(row, &field_defs, query, phrase, prefix);
                         for (fname, spans) in computed {
                             let entry = hl_map.entry(fname).or_default();
                             if entry.is_empty() {
@@ -502,7 +490,7 @@ pub(super) fn eval_terminal<R: KvRead>(
                         None
                     };
                     match fields {
-                        Some(fm) => record_projection(ctx, ek, fm),
+                        Some(fm) => record_projection(ctx, ek, fm, row_opt.as_ref()),
                         None => ctx.recorder.record_point_entity_all_fields(ek),
                     }
                     if let Some(row) = row_opt {
@@ -583,6 +571,7 @@ pub(super) fn eval_terminal<R: KvRead>(
                 let total = acc
                     .try_total()
                     .ok_or_else(|| ElmdbError::new(ErrorCode::ResourceLimit, "sum overflowed finite f64"))?;
+                ctx.reads_index(idx);
                 ctx.explain.pushed_filters.push("CoveringSum".to_string());
                 ctx.explain.rows_returned = 1;
                 return Ok(QueryResult::Sum(total));
@@ -720,6 +709,7 @@ pub(super) fn eval_terminal<R: KvRead>(
                 } else {
                     None
                 };
+                ctx.reads_index(idx);
                 ctx.explain.pushed_filters.push("CoveringMinMax".to_string());
                 ctx.explain.rows_returned = 1;
                 return Ok(QueryResult::MinMax { min: min_v, max: max_v });
@@ -853,7 +843,9 @@ pub(super) fn eval_terminal<R: KvRead>(
                     (value, n)
                 }));
                 ctx.heap_used -= scratch;
+                let mut counts = RefGroups::default().merge_counts(ctx, counts)?;
                 counts.sort_unstable_by(|a, b| compare_values_total(&a.0, &b.0));
+                ctx.reads_index(idx);
                 ctx.explain.pushed_filters.push("CoveringGroupBy".to_string());
                 ctx.explain.rows_returned = counts.len() as u64;
                 return Ok(QueryResult::GroupCounts(counts));
@@ -863,6 +855,7 @@ pub(super) fn eval_terminal<R: KvRead>(
             let mut batch = KeyBatch::default();
             let mut fmask = FieldMask::empty();
             fmask.insert(*field);
+            let mut forms = RefGroups::default();
             if *counts_only {
                 let mut counts_map: FxHashMap<Vec<u8>, (CanonicalValue, u64)> = FxHashMap::default();
                 while stream.next_batch(ctx, BATCH_SIZE as u16, &mut batch)? {
@@ -870,9 +863,10 @@ pub(super) fn eval_terminal<R: KvRead>(
                         let ek = batch.keys[i];
                         ctx.recorder.record_point_entity(ek, &fmask);
                         let key_val = ctx.read_field(ek, *field)?.flatten().unwrap_or(CanonicalValue::Null);
-                        let gkey = canonical_group_key(&key_val);
-                        if let Some((_, c)) = counts_map.get_mut(&gkey) {
+                        let gkey = forms.key(ctx, &key_val)?;
+                        if let Some((shown, c)) = counts_map.get_mut(&gkey) {
                             *c += 1;
+                            keep_first_form(shown, key_val);
                         } else {
                             ctx.charge_heap(48 + gkey.len() + estimate_value_bytes(&key_val))?;
                             counts_map.insert(gkey, (key_val, 1));
@@ -890,10 +884,11 @@ pub(super) fn eval_terminal<R: KvRead>(
                         let ek = batch.keys[i];
                         ctx.recorder.record_point_entity(ek, &fmask);
                         let key_val = ctx.read_field(ek, *field)?.flatten().unwrap_or(CanonicalValue::Null);
-                        let gkey = canonical_group_key(&key_val);
-                        if let Some((_, members)) = groups_map.get_mut(&gkey) {
+                        let gkey = forms.key(ctx, &key_val)?;
+                        if let Some((shown, members)) = groups_map.get_mut(&gkey) {
                             ctx.charge_heap(8)?;
                             members.push(ek);
+                            keep_first_form(shown, key_val);
                         } else {
                             ctx.charge_heap(64 + gkey.len() + estimate_value_bytes(&key_val))?;
                             groups_map.insert(gkey, (key_val, vec![ek]));
@@ -925,6 +920,7 @@ pub(super) fn eval_terminal<R: KvRead>(
                     if matches!(dir, EdgeDir::Out | EdgeDir::Both) {
                         elmdb_engine::visit_adj_out_with_cursor(&mut adj_cur, ek, rel_kinds, |dst, _, _| {
                             ctx.check_cancel()?;
+                            ctx.explain.links_scanned += 1;
                             if is_entity_visible(ctx, dst, include_trashed)? {
                                 deg += 1;
                             }
@@ -934,6 +930,7 @@ pub(super) fn eval_terminal<R: KvRead>(
                     if matches!(dir, EdgeDir::In | EdgeDir::Both) {
                         elmdb_engine::visit_adj_in_with_cursor(&mut adj_cur, ek, rel_kinds, |src, _, _| {
                             ctx.check_cancel()?;
+                            ctx.explain.links_scanned += 1;
                             if is_entity_visible(ctx, src, include_trashed)? {
                                 deg += 1;
                             }
@@ -974,7 +971,8 @@ fn expr_has_only_finite_floats(expr: &FilterExpr) -> bool {
             low.as_ref().is_none_or(|(v, _)| value_has_only_finite_floats(v))
                 && high.as_ref().is_none_or(|(v, _)| value_has_only_finite_floats(v))
         }
-        FilterExpr::IsNull(_)
+        FilterExpr::SameIds { .. }
+        | FilterExpr::IsNull(_)
         | FilterExpr::IsPresent(_)
         | FilterExpr::StartsWith(_, _)
         | FilterExpr::Contains(_, _)
@@ -1024,6 +1022,7 @@ fn try_eval_indexed_count<R: KvRead>(
         && m.covers_all_conjuncts_exact(conjuncts.len())
         && let Some(db) = ctx.open_index_ro(m.index_id)?
     {
+        ctx.reads_index_id(m.index_id);
         let count = match m.byte_range {
             None => {
                 ctx.recorder.record_subdb_range(m.index_id, value::RANGE_MAIN.0, value::RANGE_MAIN.1);
@@ -1167,6 +1166,7 @@ fn try_eval_indexed_count<R: KvRead>(
     let Some(db) = ctx.open_index_ro(index_id)? else {
         return Ok(None);
     };
+    ctx.reads_index_id(index_id);
     ctx.recorder.record_subdb_range(index_id, &watch_lo, &watch_hi);
     let mut sum = 0u64;
     for (lo, hi) in &intervals {

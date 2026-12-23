@@ -283,7 +283,7 @@ impl PartialEq for CanonicalValue {
 
 impl Eq for CanonicalValue {}
 
-/// Zero-copy borrowed view directly over canonical binary bytes (from LMDB `&'txn [u8]` or wire slice).
+/// Zero-copy borrowed view directly over canonical binary bytes (a stored value or a slice of a wire frame).
 #[derive(Debug, Clone, Copy)]
 pub enum ValueRef<'a> {
     Null,

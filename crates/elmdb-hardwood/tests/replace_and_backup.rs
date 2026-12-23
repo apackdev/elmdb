@@ -1,6 +1,9 @@
 //! Integration & stress tests for atomic `replace_with`, `clear`, `reset`, online `backup_to`,
 //! `DATA_REPLACED` write fencing, and 100-tree `apack`-shaped restores (`#219`).
 
+#[path = "support/handles.rs"]
+mod handles;
+
 use elmdb_hardwood::{
     HardwoodError, HardwoodStore, META_FEED_DELETED_THROUGH, META_FORMAT_VERSION, META_REPLACEMENT_EPOCH,
     META_TREE_MANIFEST, PRIMARY_TREES, TREE_BLOBS, TREE_CATALOG, TREE_ENTITIES, TREE_FEED, TREE_META, decode_meta_u64,
@@ -447,4 +450,28 @@ fn replace_and_backup_errors_leave_original_database_untouched() {
     let (after_empty, _) =
         store.read(|snap| Ok::<_, HardwoodError>(snap.get(TREE_ENTITIES, b"keep")?)).expect("read after 0-commit");
     assert_eq!(after_empty, None);
+}
+
+#[test]
+fn the_owner_thread_keeps_its_reader_of_a_restored_backup_open_between_reads() {
+    use elmdb_hardwood::HardwoodKvStore;
+    use elmdb_hardwood::backup::BACKUP_MARKER;
+    use elmdb_storage::{DbFlags, KvRead, KvStore};
+    use handles::open_handles;
+
+    let temp = tempdir().expect("tempdir");
+    let copy = temp.path().join("copy");
+    let source = HardwoodKvStore::open(temp.path().join("source"), false).expect("open source");
+    source.backup_to(&copy).expect("backup");
+    std::fs::write(copy.join(BACKUP_MARKER), b"elmdb-v2-backup\n").expect("mark");
+
+    let restored = HardwoodKvStore::open(&copy, false).expect("open the copy for writing");
+    assert_eq!(open_handles(&copy), 1, "the actor's");
+    for _ in 0..2 {
+        restored.with_read(|snap| snap.open_subdb_existing("meta", DbFlags::DEFAULT).map(|_| ())).expect("read");
+        assert_eq!(open_handles(&copy), 2, "the actor's and the owner thread's");
+    }
+    assert!(!copy.join(BACKUP_MARKER).exists());
+    restored.close();
+    source.close();
 }

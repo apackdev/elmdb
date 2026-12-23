@@ -378,6 +378,7 @@ pub(super) fn eval_score_signal<R: KvRead>(
             if !ctx.is_index_ready(*index_id)? {
                 return Err(ElmdbError::new(ErrorCode::IndexNotReady, "text index is not ready"));
             }
+            ctx.reads_index(def);
             let Some(db) = ctx.open_index_ro(*index_id)? else {
                 return Ok(Vec::new());
             };
@@ -467,6 +468,7 @@ pub(super) fn eval_score_signal<R: KvRead>(
             if !ctx.is_index_ready(*index_id)? {
                 return Err(ElmdbError::new(ErrorCode::IndexNotReady, "vector index is not ready"));
             }
+            ctx.reads_index(def);
             let Some(db) = ctx.open_index_ro(*index_id)? else {
                 return Ok(Vec::new());
             };
@@ -504,6 +506,7 @@ pub(super) fn eval_score_signal<R: KvRead>(
             if !ctx.is_index_ready(*index_id)? {
                 return Err(ElmdbError::new(ErrorCode::IndexNotReady, "vector index is not ready"));
             }
+            ctx.reads_index(def);
             let Some(db) = ctx.open_index_ro(*index_id)? else {
                 return Ok(Vec::new());
             };
@@ -529,6 +532,7 @@ pub(super) fn eval_score_signal<R: KvRead>(
             if !ctx.is_index_ready(*index_id)? {
                 return Err(ElmdbError::new(ErrorCode::IndexNotReady, "rank index is not ready"));
             }
+            ctx.reads_index(def);
             let Some(db) = ctx.open_index_ro(*index_id)? else {
                 return Ok(Vec::new());
             };
@@ -544,6 +548,7 @@ pub(super) fn eval_score_signal<R: KvRead>(
                     Ok(out)
                 }
                 Some(_) => {
+                    rank::require_scores(ctx.txn, db)?;
                     score_candidates(ctx, input, candidates, limit_hint, |ctx, key| rank::rank_of(ctx.txn, db, key))
                 }
             }
@@ -597,6 +602,7 @@ pub(super) fn eval_score_signal<R: KvRead>(
                 && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1)
                 && let Some(db) = ctx.open_index_ro(idx.id)?
             {
+                ctx.reads_index(idx);
                 ctx.recorder.record_subdb_range(idx.id, value::RANGE_MAIN.0, value::RANGE_MAIN.1);
                 let max_ext_len = q_low.len().saturating_add(3);
                 let is_covering = index_is_covering(idx);

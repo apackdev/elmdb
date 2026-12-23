@@ -1,18 +1,65 @@
 use super::*;
+use crate::row::DecodedFieldRef;
 
 impl<S: KvStore, C: Clock> Engine<S, C> {
-    /// Compiles and installs a new schema, retiring dropped index slots via O(1) `truncate`
-    /// without calling `mdb_dbi_close()` and without holding `SchemaEpochLock` (L1) across I/O or builds.
+    /// Compiles and installs a new schema and drops the trees of retired indexes.
+    ///
+    /// Embeddings are never deleted here: they are caller data that elmdb cannot recompute. A vector
+    /// index that only changes its fields or quantization is rebuilt over them. The embeddings of an
+    /// index that is dropped, or whose type is archived, stay in [`CompiledSchema::retained_vectors`]
+    /// until a matching index returns, a source field changes, or the entity is destroyed.
+    ///
+    /// A field that takes over the name of undeclared values adopts them, or the change is refused.
+    ///
+    /// [`CompiledSchema::compile`] says when a field may change its type. An archived type keeps its
+    /// definition, and its short code reserved, until [`Self::release_archived_type`].
+    ///
+    /// Installing the schema that is already active writes nothing and keeps the epoch.
     pub fn set_schema(&self, raw: &RawSchema) -> Result<(Arc<CompiledSchema>, SchemaDiff)> {
-        self.apply_schema_evolution(false, |_| Ok(raw.clone()))
+        self.apply_schema_evolution(|_| Ok(raw.clone()))
     }
 
     /// Monotonically merges `partial` into the active schema in one atomic write transaction,
     /// preserving all omitted types, fields, indexes, and relations untouched while refusing
     /// incompatible re-declarations with `INVALID_SCHEMA`. Identical re-declarations are an
     /// idempotent zero-write no-op (no epoch bump, no commit, no fsync).
+    ///
+    /// Archived types and fields follow the rule of [`Self::set_schema`], and like declared ones they
+    /// are never made stricter here: values of an enum and targets of a ref are added to the old ones,
+    /// and an optional or nullable field stays so.
     pub fn declare_schema(&self, partial: &RawSchema) -> Result<(Arc<CompiledSchema>, SchemaDiff)> {
-        self.apply_schema_evolution(true, |cur| crate::catalog::merge_additive_schema(cur, partial))
+        self.apply_schema_evolution(|cur| crate::catalog::merge_additive_schema(cur, partial))
+    }
+
+    /// Forgets the fields and the short code of an archived type that has no entities left, live or
+    /// trashed, so that a later schema is free to choose them. This completes a purge of the type.
+    ///
+    /// Returns `None` and writes nothing when there is nothing to release: the type is active, still has
+    /// entities, or was released before.
+    pub fn release_archived_type(&self, type_name: &str) -> Result<Option<Arc<CompiledSchema>>> {
+        let (mut txn, _) = self.begin_write_with_fresh_schema()?;
+        let mut schema = load_schema(&*txn, &self.dbs)?;
+        let tdef = schema
+            .types
+            .iter_mut()
+            .find(|tdef| tdef.name == type_name)
+            .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{type_name}'")))?;
+        let type_id = tdef.id;
+        let released = tdef.fields().is_empty() && tdef.short_code.is_none();
+        if !tdef.archived || released || !scan_type_keys_in_range(&*txn, &self.dbs, type_id, None, None, 1)?.is_empty()
+        {
+            return Ok(None);
+        }
+        tdef.release_definition();
+        // Without entities there are no embeddings, and these definitions name the released fields.
+        schema.retained_vectors.retain(|def| def.type_id != type_id);
+        schema.epoch = schema.epoch.saturating_add(1);
+        let seq = self.next_commit_seq(&*txn)?;
+        persist_schema(&mut *txn, &self.dbs, &mut schema, seq)?;
+        txn.commit()?;
+        let schema = Arc::new(schema);
+        self.publish_schema_monotonic(Arc::clone(&schema));
+        Ok(Some(schema))
     }
 
     // A type that returns can be renamed before the next write. Bind the ID
@@ -25,43 +72,31 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
 
     pub(super) fn apply_schema_evolution(
         &self,
-        allow_noop: bool,
         build_raw: impl Fn(&CompiledSchema) -> Result<RawSchema>,
     ) -> Result<(Arc<CompiledSchema>, SchemaDiff)> {
         let (mut txn, _) = self.begin_write_with_fresh_schema()?;
         let cur_schema = load_schema(&*txn, &self.dbs)?;
         let raw = build_raw(&cur_schema)?;
-        if allow_noop && raw == cur_schema.to_raw_schema() {
+        if raw == cur_schema.to_raw_schema() {
             drop(txn);
             self.resolve_hook_filters(&cur_schema);
             return Ok((Arc::new(cur_schema), SchemaDiff::default()));
         }
-        let (compiled, diff) = CompiledSchema::compile(&raw, Some(&cur_schema))?;
+        let (mut compiled, diff) = CompiledSchema::compile(&raw, Some(&cur_schema))?;
+        let retained = std::mem::take(&mut compiled.retained_vectors);
+        for def in retained {
+            if has_embeddings(&*txn, &self.dbs, &def)? {
+                compiled.retained_vectors.push(def);
+            }
+        }
+        // Every index on such a field is new in this change, so it is built from the adopted values.
+        adopt_undeclared_values(&mut *txn, &self.dbs, &cur_schema, &compiled, |_, _| Ok(()))?;
         validate_schema_tightening(&*txn, &self.dbs, &cur_schema, &compiled)?;
 
         // Drop any orphaned staging trees and retired index trees cleanly.
         reclaim_staging_trees(&mut *txn, &self.dbs, &compiled)?;
         for tree in &diff.retired_trees {
             let _ = txn.drop_subdb(tree)?;
-        }
-        // Purge any primary embeddings owned by removed/recreated indexes so `dbs.embeddings` never leaks!
-        for &old_idx_id in &diff.removed_indexes {
-            let prefix = old_idx_id.0.to_be_bytes();
-            let mut to_del = Vec::new();
-            {
-                let mut cur = txn.cursor(self.dbs.embeddings)?;
-                let mut entry = cur.seek_ge(&prefix)?;
-                while let Some((k, _)) = entry {
-                    if !k.starts_with(&prefix) {
-                        break;
-                    }
-                    to_del.push(k.to_vec());
-                    entry = cur.next()?;
-                }
-            }
-            for k in to_del {
-                txn.del(self.dbs.embeddings, &k)?;
-            }
         }
         // Pre-open all active index trees at root write txn so readers see their handles immediately.
         for def in &compiled.indexes {
@@ -71,7 +106,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         self.projections.on_schema_change(&mut *txn, &compiled, &self.dbs, &diff)?;
 
         let seq = self.next_commit_seq(&*txn)?;
-        persist_schema(&mut *txn, &self.dbs, &compiled, seq)?;
+        persist_schema(&mut *txn, &self.dbs, &mut compiled, seq)?;
         txn.commit()?;
 
         self.resolve_hook_filters(&compiled);
@@ -80,7 +115,10 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         Ok((arc, diff))
     }
 
-    /// O(1) metadata rename of a field (0 rows rewritten, 0 indexes rebuilt).
+    /// Renames a field in the catalog. Its values and indexes stay in place.
+    ///
+    /// On a type that accepts undeclared fields, entities may already store a value under `new_field`.
+    /// The renamed field adopts it, or the rename is refused when the entity has a value in both.
     pub fn rename_field(&self, type_name: &str, old_field: &str, new_field: &str) -> Result<Arc<CompiledSchema>> {
         self.apply_schema_rename(|schema| schema.rename_field(type_name, old_field, new_field))
     }
@@ -179,7 +217,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                         |fid| Ok(txn.get(self.dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned)),
                     )?;
                     let mut row = before_row.clone();
-                    txn.del(self.dbs.ext_id, old_ext.as_bytes())?;
+                    txn.remove(self.dbs.ext_id, old_ext.as_bytes())?;
                     if !txn.put_no_overwrite(self.dbs.ext_id, new_ext.as_bytes(), &key.0.to_le_bytes())? {
                         return Err(ElmdbError::new(
                             ErrorCode::EntityAlreadyExists,
@@ -209,7 +247,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
             }
         }
 
-        persist_schema(&mut *txn, &self.dbs, &next, seq)?;
+        persist_schema(&mut *txn, &self.dbs, &mut next, seq)?;
         before_commit(&mut *txn, seq, type_id, &rewritten_pairs)?;
         txn.commit()?;
 
@@ -224,9 +262,14 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
     {
         let (mut txn, _) = self.begin_write_with_fresh_schema()?;
         let cur_schema = load_schema(&*txn, &self.dbs)?;
-        let next = f(&cur_schema)?;
+        let mut next = f(&cur_schema)?;
+        adopt_undeclared_values(&mut *txn, &self.dbs, &cur_schema, &next, |txn, delta| {
+            let delta = std::slice::from_ref(&delta);
+            self.projections.apply_deltas(txn, &next, &self.dbs, delta, &[])?;
+            retire_stale_retained_embeddings(txn, &self.dbs, &next, delta)
+        })?;
         let seq = self.next_commit_seq(&*txn)?;
-        persist_schema(&mut *txn, &self.dbs, &next, seq)?;
+        persist_schema(&mut *txn, &self.dbs, &mut next, seq)?;
         txn.commit()?;
         let arc = Arc::new(next);
         self.publish_schema_monotonic(Arc::clone(&arc));
@@ -283,7 +326,8 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         let txn = if lazy { self.begin_lazy_write_txn()? } else { self.begin_write_txn()? };
         let disk_epoch = read_schema_epoch(&*txn, &self.dbs)?;
         verify_dataset(&*txn, &self.dbs, &state.schema)?;
-        if disk_epoch <= state.schema.epoch {
+        // An older one is there if a recovery lost the commit that made the one in use.
+        if disk_epoch == state.schema.epoch {
             let schema = Arc::clone(&state.schema);
             drop(state);
             return Ok((txn, schema));
@@ -334,12 +378,12 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         let _ = txn.drop_subdb(&old_name)?;
 
         let seq = self.next_commit_seq(&*txn)?;
-        let maint_seq = bump_maint_seq(&mut *txn, &self.dbs)?;
-        persist_schema(&mut *txn, &self.dbs, &schema, seq)?;
+        let maint = bump_maint_seq(&mut *txn, &self.dbs, seq)?;
+        persist_schema(&mut *txn, &self.dbs, &mut schema, seq)?;
         let schema_epoch = schema.epoch;
         let receipt = txn.commit()?;
         self.publish_schema_monotonic(Arc::new(schema));
-        Ok((out, MaintReceipt { seq, schema_epoch, maint_seq, receipt }))
+        Ok((out, MaintReceipt { seq, schema_epoch, maint, receipt }))
     }
 
     /// Rebuilds an index into an invisible generation staging tree (`idx/<id>/<gen+1>`) in bounded
@@ -573,11 +617,11 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                         finish(&mut *txn, &self.dbs, index_id)?;
 
                         let seq = self.next_commit_seq(&*txn)?;
-                        let maint_seq = bump_maint_seq(&mut *txn, &self.dbs)?;
-                        persist_schema(&mut *txn, &self.dbs, &schema, seq)?;
+                        let maint = bump_maint_seq(&mut *txn, &self.dbs, seq)?;
+                        persist_schema(&mut *txn, &self.dbs, &mut schema, seq)?;
                         let schema_epoch = schema.epoch;
                         let receipt = txn.commit()?;
-                        Ok((MaintReceipt { seq, schema_epoch, maint_seq, receipt }, schema))
+                        Ok((MaintReceipt { seq, schema_epoch, maint, receipt }, schema))
                     })();
                     match finalize_res {
                         Ok((mr, next_schema)) => {
@@ -616,10 +660,11 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         let (mut txn, schema) = self.begin_write_with_fresh_schema()?;
         let out = f(&mut *txn, &schema, &self.dbs)?;
         let seq = read_commit_seq(&*txn, &self.dbs)?;
-        let maint_seq = bump_maint_seq(&mut *txn, &self.dbs)?;
+        let written_as = self.next_commit_seq(&*txn)?;
+        let maint = bump_maint_seq(&mut *txn, &self.dbs, written_as)?;
         let schema_epoch = schema.epoch;
         let receipt = txn.commit()?;
-        Ok((out, MaintReceipt { seq, schema_epoch, maint_seq, receipt }))
+        Ok((out, MaintReceipt { seq, schema_epoch, maint, receipt }))
     }
 
     /// Runs a conditional maintenance write transaction: if `f` returns `Ok(None)` (e.g. a concurrent
@@ -635,27 +680,11 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
             return Ok(None);
         };
         let seq = read_commit_seq(&*txn, &self.dbs)?;
-        let maint_seq = bump_maint_seq(&mut *txn, &self.dbs)?;
+        let written_as = self.next_commit_seq(&*txn)?;
+        let maint = bump_maint_seq(&mut *txn, &self.dbs, written_as)?;
         let schema_epoch = schema.epoch;
         let receipt = txn.commit()?;
-        Ok(Some((out, MaintReceipt { seq, schema_epoch, maint_seq, receipt })))
-    }
-}
-
-pub(super) fn kind_forbids_dangling_ref(kind: &FieldKind) -> bool {
-    match kind {
-        FieldKind::Ref { on_delete, .. } => matches!(on_delete, OnDeletePolicy::Restrict | OnDeletePolicy::SetNull),
-        FieldKind::List(inner) => kind_forbids_dangling_ref(inner),
-        _ => false,
-    }
-}
-
-pub(super) fn value_has_dangling_ref(val: &CanonicalValue) -> bool {
-    match val {
-        CanonicalValue::DanglingRef(_) => true,
-        CanonicalValue::Array(items) => items.iter().any(value_has_dangling_ref),
-        CanonicalValue::Object(entries) => entries.iter().any(|(_, v)| value_has_dangling_ref(v)),
-        _ => false,
+        Ok(Some((out, MaintReceipt { seq, schema_epoch, maint, receipt })))
     }
 }
 
@@ -683,10 +712,15 @@ pub(super) fn validate_schema_tightening<R: KvRead>(
         let mut checks: Vec<(&FieldDef, bool, bool, bool)> = Vec::new();
         for nf in nt.fields().iter().filter(|f| !f.archived) {
             let pf = pt.fields().iter().find(|f| f.id == nf.id);
-            let need_present = !nf.optional && (pt.archived || pf.is_none_or(|p| p.archived || p.optional));
-            let need_non_null = !nf.nullable && (pt.archived || pf.is_none_or(|p| p.archived || p.nullable));
-            let forbid_dangling = kind_forbids_dangling_ref(&nf.kind)
-                && (pt.archived || pf.is_none_or(|p| p.archived || !kind_forbids_dangling_ref(&p.kind)));
+            // Entities written before the field existed, or while it was archived, may lack it. Nothing writes
+            // to an archived type, and an adopted value has been validated already.
+            let need_present = !nf.optional && pf.is_none_or(|p| p.archived || p.optional);
+            let need_non_null = !nf.nullable && pf.is_some_and(|p| p.nullable);
+            // A stricter `onDelete` is a tightening. A type or field that returns with the policy it had
+            // is not: its references only dangle because nothing guarded them while it was archived, and
+            // refusing would make the pack impossible to reinstall. `check()` reports those references.
+            let forbid_dangling =
+                kind_forbids_dangling_ref(&nf.kind) && pf.is_some_and(|p| !kind_forbids_dangling_ref(&p.kind));
             if need_present || need_non_null || forbid_dangling {
                 checks.push((nf, need_present, need_non_null, forbid_dangling));
             }
@@ -699,42 +733,34 @@ pub(super) fn validate_schema_tightening<R: KvRead>(
             let Some(raw) = txn.get(dbs.entities, &key.to_ne_bytes())? else {
                 continue;
             };
-            let row =
-                decode_row(&raw, |fid| Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned)))?;
+            let row = PackedRowRef::parse(&raw)?;
             for &(nf, need_present, need_non_null, forbid_dangling) in &checks {
-                match row.fields.get(&nf.id) {
-                    None => {
-                        if need_present {
-                            return Err(ElmdbError::new(
-                                ErrorCode::ValidationFailed,
-                                format!(
-                                    "cannot tighten '{}.{}' to required: entity '{}' is missing the field",
-                                    nt.name, nf.name, row.header.ext_id
-                                ),
-                            ));
-                        }
+                let refuse = |change: &str, reason: &str| {
+                    ElmdbError::new(
+                        ErrorCode::ValidationFailed,
+                        format!(
+                            "cannot tighten '{}.{}' {change}: entity '{}' {reason}",
+                            nt.name,
+                            nf.name,
+                            row.header().ext_id
+                        ),
+                    )
+                };
+                if row.probe_field_dir(nf.id)?.is_none() {
+                    if need_present {
+                        return Err(refuse("to required", "is missing the field"));
                     }
-                    Some(CanonicalValue::Null) => {
-                        if need_non_null {
-                            return Err(ElmdbError::new(
-                                ErrorCode::ValidationFailed,
-                                format!(
-                                    "cannot tighten '{}.{}' to non-nullable: entity '{}' has null",
-                                    nt.name, nf.name, row.header.ext_id
-                                ),
-                            ));
+                } else if need_non_null || forbid_dangling {
+                    let value =
+                        row.get_field_ref(nf.id, |fid| txn.get(dbs.blobs, &blob_key(key, fid)).map_err(Into::into))?;
+                    match value.map(DecodedFieldRef::into_owned) {
+                        Some(CanonicalValue::Null) if need_non_null => {
+                            return Err(refuse("to non-nullable", "has null"));
                         }
-                    }
-                    Some(val) => {
-                        if forbid_dangling && value_has_dangling_ref(val) {
-                            return Err(ElmdbError::new(
-                                ErrorCode::ValidationFailed,
-                                format!(
-                                    "cannot tighten '{}.{}' onDelete: entity '{}' contains a dangling reference",
-                                    nt.name, nf.name, row.header.ext_id
-                                ),
-                            ));
+                        Some(value) if forbid_dangling && value_has_dangling_ref(&value) => {
+                            return Err(refuse("onDelete", "contains a dangling reference"));
                         }
+                        _ => {}
                     }
                 }
             }
@@ -821,42 +847,11 @@ pub(super) fn validate_schema_tightening<R: KvRead>(
                 }
             }
         }
-        if check_acyclic {
-            let mut adj: FxHashMap<EntityKey, Vec<EntityKey>> = FxHashMap::default();
-            let mut in_deg: FxHashMap<EntityKey, usize> = FxHashMap::default();
-            for e in &edges {
-                if e.src == e.dst {
-                    return Err(ElmdbError::new(
-                        ErrorCode::CycleDetected,
-                        format!("cannot mark relation '{}' acyclic: existing self-loop found", nr.name),
-                    ));
-                }
-                adj.entry(e.src).or_default().push(e.dst);
-                in_deg.entry(e.src).or_insert(0);
-                *in_deg.entry(e.dst).or_insert(0) += 1;
-            }
-            let mut queue: std::collections::VecDeque<EntityKey> =
-                in_deg.iter().filter_map(|(&k, &deg)| (deg == 0).then_some(k)).collect();
-            let mut visited = 0usize;
-            while let Some(node) = queue.pop_front() {
-                visited += 1;
-                if let Some(nbrs) = adj.get(&node) {
-                    for &nxt in nbrs {
-                        if let Some(deg) = in_deg.get_mut(&nxt) {
-                            *deg -= 1;
-                            if *deg == 0 {
-                                queue.push_back(nxt);
-                            }
-                        }
-                    }
-                }
-            }
-            if visited != in_deg.len() {
-                return Err(ElmdbError::new(
-                    ErrorCode::CycleDetected,
-                    format!("cannot mark relation '{}' acyclic: existing cycle found", nr.name),
-                ));
-            }
+        if check_acyclic && has_cycle(edges.iter().map(|edge| (edge.src, edge.dst))) {
+            return Err(ElmdbError::new(
+                ErrorCode::CycleDetected,
+                format!("cannot mark relation '{}' acyclic: existing cycle found", nr.name),
+            ));
         }
     }
     Ok(())

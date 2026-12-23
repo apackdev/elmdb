@@ -24,7 +24,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once, OnceLock};
 
-use crate::{Code, to_js};
+use crate::{Code, throw_details, to_js};
 
 thread_local! {
     /// Where this thread's last panic was raised, which its payload doesn't say
@@ -93,15 +93,16 @@ fn asked_for(export: &'static str) {
 
 /// `caught`, for an export that answers JavaScript itself and is of no database handle: its own failure, or the
 /// panic's
-pub fn guarded<T>(export: &'static str, work: impl FnOnce() -> napi::Result<T, Code>) -> napi::Result<T, Code> {
+pub fn guarded<T>(
+    env: &napi::Env,
+    export: &'static str,
+    work: impl FnOnce() -> napi::Result<T, Code>,
+) -> napi::Result<T, Code> {
     let ran = caught(export, || {
         asked_for(export);
         work()
     });
-    match ran {
-        Ok(answered) => answered,
-        Err(panicked) => Err(to_js(panicked)),
-    }
+    ran.unwrap_or_else(|panicked| Err(to_js(panicked))).map_err(|error| throw_details(env, error))
 }
 
 /// `caught`, for a handle-free export returning `napi::Result<T>` (allowing structured `to_js_error_raw` errors).
@@ -121,13 +122,28 @@ pub fn guarded_raw<T>(
 }
 
 /// Whether a database handle has panicked, and what the panic was: shared by the handle, its units and its promises
-#[derive(Clone, Default)]
-pub struct Health(Arc<OnceLock<String>>);
+#[derive(Clone)]
+pub struct Health {
+    first: Arc<OnceLock<String>>,
+    /// The `napi_env` the handle belongs to, to throw its errors in. An address, since a promise takes this to a thread
+    /// of the pool, where it is not used.
+    env: usize,
+}
 
 impl Health {
+    pub fn new(env: &napi::Env) -> Self {
+        Self { first: Arc::default(), env: env.raw() as usize }
+    }
+
+    /// What an export answers JavaScript, given what its work came to
+    fn answered<T>(&self, ran: Result<napi::Result<T, Code>, elmdb::Error>) -> napi::Result<T, Code> {
+        ran.unwrap_or_else(|panicked| Err(to_js(panicked)))
+            .map_err(|error| throw_details(&napi::Env::from_raw(self.env as napi::sys::napi_env), error))
+    }
+
     /// The refusal of a call made after a panic, or none while there has been none
     pub fn refusal(&self, export: &str) -> Option<elmdb::Error> {
-        self.0.get().map(|first| {
+        self.first.get().map(|first| {
             elmdb::Error::new(
                 elmdb::ErrorCode::Panicked,
                 format!(
@@ -154,7 +170,7 @@ impl Health {
             work()
         });
         ran.map_err(|panicked| {
-            let _ = self.0.set(panicked.message.clone());
+            let _ = self.first.set(panicked.message.clone());
             elmdb::Error::new(
                 panicked.code,
                 format!(
@@ -172,10 +188,7 @@ impl Health {
         export: &'static str,
         work: impl FnOnce() -> napi::Result<T, Code>,
     ) -> napi::Result<T, Code> {
-        match self.caught(export, work) {
-            Ok(answered) => answered,
-            Err(panicked) => Err(to_js(panicked)),
-        }
+        self.answered(self.caught(export, work))
     }
 
     /// `caught`, for an export returning `napi::Result<T>` so thrown JS errors pass through verbatim
@@ -187,7 +200,7 @@ impl Health {
     ) -> napi::Result<T> {
         match self.caught(export, work) {
             Ok(answered) => answered,
-            Err(panicked) => Err(napi::Error::from(napi::JsError::from(to_js(panicked)).into_unknown(*env))),
+            Err(panicked) => Err(crate::code_err_to_raw(env, to_js(panicked))),
         }
     }
 
@@ -197,14 +210,11 @@ impl Health {
         export: &'static str,
         work: impl FnOnce() -> napi::Result<T, Code>,
     ) -> napi::Result<T, Code> {
-        match self.always(export, work) {
-            Ok(answered) => answered,
-            Err(panicked) => Err(to_js(panicked)),
-        }
+        self.answered(self.always(export, work))
     }
 
     pub fn panicked(&self) -> bool {
-        self.0.get().is_some()
+        self.first.get().is_some()
     }
 }
 
@@ -286,7 +296,7 @@ mod tests {
 
     #[test]
     fn a_handle_that_panicked_refuses_what_it_is_asked_but_what_always_runs() {
-        let health = Health::default();
+        let health = Health { first: Arc::default(), env: 0 };
         assert_eq!(health.caught("Database.write", || 3).unwrap(), 3);
         assert!(!health.panicked() && health.refusal("Database.write").is_none());
         let first = health.caught("Database.write", || panic!("once")).unwrap_err();

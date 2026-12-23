@@ -8,6 +8,7 @@ export declare class BatchSlot {
 
 export type EntityTarget = string | BatchSlot
 
+/** A relation from `getEdges()` fits as it is, to copy its weight and info. */
 export interface LinkOptions {
   weight?: number
   info?: unknown
@@ -15,6 +16,9 @@ export interface LinkOptions {
 
 /**
  * Fluent builder encoding atomic `elmdb-wire` (`EWB2`) binary batch frames for `Database.executeWireBatch`.
+ *
+ * Each call encodes its values before it returns, so changing an object afterwards does not change the batch. A call
+ * that throws adds nothing.
  */
 export declare class WireBatchBuilder {
   constructor()
@@ -25,7 +29,12 @@ export declare class WireBatchBuilder {
   restore(target: EntityTarget): this
   destroy(target: EntityTarget): this
   link(source: EntityTarget, relKind: string, target: EntityTarget, opts?: LinkOptions): this
-  unlink(source: EntityTarget, relKind?: string, target?: EntityTarget): this
+  /** Removes the `relKind` relations from `source` to `target`. A missing or undefined argument throws; `unlinkAll` is the wide form. */
+  unlink(source: EntityTarget, relKind: string, target: EntityTarget): this
+  /** Removes every relation leaving `source`, of every kind. */
+  unlinkAll(source: EntityTarget): this
+  /** Removes every `relKind` relation leaving `source`. An undefined `relKind` throws. */
+  unlinkAll(source: EntityTarget, relKind: string): this
   upsert(typeName: string, row: { readonly id: string } & Record<string, unknown>): this
   readonly length: number
   encode(returnFlags?: number): Uint8Array

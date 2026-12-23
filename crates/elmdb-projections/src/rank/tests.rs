@@ -4,7 +4,7 @@ use std::sync::Arc;
 use elmdb_engine::{
     Cardinality, Engine, RawField, RawFieldKind, RawIndex, RawIndexKind, RawRelation, RawSchema, RawType,
 };
-use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
+use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimRng};
 use elmdb_storage::{KvRead, StorageError};
 use elmdb_wire::{CanonicalValue, EntityTarget, WireOp};
 
@@ -336,9 +336,13 @@ fn rebuild_in_txn_converges_weighted_graph_and_supports_deferred_mode() {
             let mismatches = check_rank(txn, dbs, Some(db), def.id, &def.name, spec)?;
             assert!(mismatches.is_empty(), "deferred check_rank failed: {mismatches:?}");
 
-            let top = scan_ranked(txn, db, false, None)?;
-            assert_eq!(top.len(), 3);
-            assert!(top.iter().all(|&(_, score)| score == 0.0), "converge_now=false must leave x=0: {top:?}");
+            // No score has been computed, so every way to read one refuses.
+            let live = scan_live_type_keys_in_range(txn, dbs, def.type_id, None, None, usize::MAX)?;
+            assert_eq!(live.len(), 3);
+            assert_eq!(load_node(txn, db, live[0])?.unwrap().x, 0.0);
+            assert_eq!(scan_ranked(txn, db, false, None).unwrap_err().code, ErrorCode::IndexNotReady);
+            assert_eq!(require_scores(txn, db).unwrap_err().code, ErrorCode::IndexNotReady);
+            assert_eq!(ordinal_rank_of(txn, db, live[0]).unwrap_err().code, ErrorCode::IndexNotReady);
 
             // Every live node must be dirty so background drain converges them.
             let mut cur = txn.cursor(db)?;
@@ -440,9 +444,9 @@ fn drain_pushes_epsilon_boundaries_and_bounded_refill() {
 
             // 1. Sub-epsilon (|r| < eps) and exact-epsilon (|r| == eps) stale TAG_DIRTY entries
             // must execute 0 pushes and be cleaned up from TAG_DIRTY.
-            save_legacy(txn, db, ek_a, RankNode { x: 0.0, r: 0.0, out_weight: 1.0 }, 0.25)?;
-            save_legacy(txn, db, ek_b, RankNode { x: 0.0, r: 0.125, out_weight: 0.0 }, 0.25)?;
-            save_legacy(txn, db, ek_c, RankNode { x: 0.0, r: 0.25, out_weight: 0.0 }, 0.25)?;
+            save_legacy(txn, db, ek_a, RankNode { x: 0.0, r: 0.0, out_weight: 1.0, weight_error: 0.0 }, 0.25)?;
+            save_legacy(txn, db, ek_b, RankNode { x: 0.0, r: 0.125, out_weight: 0.0, weight_error: 0.0 }, 0.25)?;
+            save_legacy(txn, db, ek_c, RankNode { x: 0.0, r: 0.25, out_weight: 0.0, weight_error: 0.0 }, 0.25)?;
             txn.put(db, &dirty_key(ek_b), &[])?;
             txn.put(db, &dirty_key(ek_c), &[])?;
 
@@ -454,8 +458,8 @@ fn drain_pushes_epsilon_boundaries_and_bounded_refill() {
 
             // 2. Pushing `a` (r = 0.5) sends mass = 0.5 * 0.5 = 0.25 == eps to `b` (r = 0.0):
             // `b` must NOT be enqueued (strictly > eps), so total pushes == 1.
-            save_legacy(txn, db, ek_a, RankNode { x: 0.0, r: 0.5, out_weight: 1.0 }, 0.25)?;
-            save_legacy(txn, db, ek_b, RankNode { x: 0.0, r: 0.0, out_weight: 0.0 }, 0.25)?;
+            save_legacy(txn, db, ek_a, RankNode { x: 0.0, r: 0.5, out_weight: 1.0, weight_error: 0.0 }, 0.25)?;
+            save_legacy(txn, db, ek_b, RankNode { x: 0.0, r: 0.0, out_weight: 0.0, weight_error: 0.0 }, 0.25)?;
             txn.put(db, &dirty_key(ek_c), &[])?;
 
             assert_eq!(drain_pushes_in_txn(txn, dbs, db, rel_ids, *weighted, 100)?, 1);
@@ -470,7 +474,7 @@ fn drain_pushes_epsilon_boundaries_and_bounded_refill() {
             // 3. Bounded `max_pushes = 1` refill across a stale dirty key (`ek_a`) into a live
             // dirty key (`ek_c` with r = 0.5) ensures the refill cursor advances cleanly.
             txn.put(db, &dirty_key(ek_a), &[])?;
-            save_legacy(txn, db, ek_c, RankNode { x: 0.0, r: 0.5, out_weight: 0.0 }, 0.25)?;
+            save_legacy(txn, db, ek_c, RankNode { x: 0.0, r: 0.5, out_weight: 0.0, weight_error: 0.0 }, 0.25)?;
             assert_eq!(drain_pushes_in_txn(txn, dbs, db, rel_ids, *weighted, 1)?, 1);
             assert_eq!(load_node(txn, db, ek_c)?.unwrap().x, 0.5);
             assert!(txn.get(db, &dirty_key(ek_a))?.is_none());
@@ -707,8 +711,8 @@ fn gauss_southwell_heap_ordering_and_residual_cancellation_clears_dirty_table() 
             txn.truncate(db)?;
             let meta = RankMeta { damping: 0.5, epsilon: 0.1, node_count: 2 };
             txn.put(db, &[TAG_META], &meta.encode())?;
-            save_legacy(txn, db, ek_a, RankNode { x: 0.0, r: 0.5, out_weight: 1.0 }, 0.1)?;
-            save_legacy(txn, db, ek_b, RankNode { x: 0.0, r: -0.25, out_weight: 0.0 }, 0.1)?;
+            save_legacy(txn, db, ek_a, RankNode { x: 0.0, r: 0.5, out_weight: 1.0, weight_error: 0.0 }, 0.1)?;
+            save_legacy(txn, db, ek_b, RankNode { x: 0.0, r: -0.25, out_weight: 0.0, weight_error: 0.0 }, 0.1)?;
 
             // `max_pushes = 1` seeds only `ek_a`, pushes `ek_a` (+0.25 to `ek_b`), cancelling `ek_b.r` to 0.0!
             assert_eq!(drain_pushes_in_txn(txn, dbs, db, rel_ids, *weighted, 1)?, 1);
@@ -723,8 +727,8 @@ fn gauss_southwell_heap_ordering_and_residual_cancellation_clears_dirty_table() 
             // `ek_b` before it can ever be popped (`pushes == 1`, `ek_b.x == 0.0`).
             txn.truncate(db)?;
             txn.put(db, &[TAG_META], &meta.encode())?;
-            save_legacy(txn, db, ek_a, RankNode { x: 0.0, r: 0.5, out_weight: 1.0 }, 0.1)?;
-            save_legacy(txn, db, ek_b, RankNode { x: 0.0, r: -0.25, out_weight: 0.0 }, 0.1)?;
+            save_legacy(txn, db, ek_a, RankNode { x: 0.0, r: 0.5, out_weight: 1.0, weight_error: 0.0 }, 0.1)?;
+            save_legacy(txn, db, ek_b, RankNode { x: 0.0, r: -0.25, out_weight: 0.0, weight_error: 0.0 }, 0.1)?;
             assert_eq!(drain_pushes_in_txn(txn, dbs, db, rel_ids, *weighted, 2)?, 1);
             let b_after = load_node(txn, db, ek_b)?.unwrap();
             assert_eq!(b_after.x, 0.0);
@@ -735,8 +739,8 @@ fn gauss_southwell_heap_ordering_and_residual_cancellation_clears_dirty_table() 
             // must have no initial dirty key and write `dirty_key(ek_b)` into TAG_DIRTY.
             txn.truncate(db)?;
             txn.put(db, &[TAG_META], &meta.encode())?;
-            save_legacy(txn, db, ek_a, RankNode { x: 0.0, r: 0.5, out_weight: 1.0 }, 0.1)?;
-            save_legacy(txn, db, ek_b, RankNode { x: 0.0, r: 0.1, out_weight: 0.0 }, 0.1)?;
+            save_legacy(txn, db, ek_a, RankNode { x: 0.0, r: 0.5, out_weight: 1.0, weight_error: 0.0 }, 0.1)?;
+            save_legacy(txn, db, ek_b, RankNode { x: 0.0, r: 0.1, out_weight: 0.0, weight_error: 0.0 }, 0.1)?;
             assert!(txn.get(db, &dirty_key(ek_b))?.is_none());
             assert_eq!(drain_pushes_in_txn(txn, dbs, db, rel_ids, *weighted, 1)?, 1);
             assert!(
@@ -745,7 +749,7 @@ fn gauss_southwell_heap_ordering_and_residual_cancellation_clears_dirty_table() 
             );
 
             // Overflowing `x + r` to infinity fails closed with Internal.
-            save_legacy(txn, db, ek_a, RankNode { x: f64::MAX, r: f64::MAX, out_weight: 0.0 }, 0.1)?;
+            save_legacy(txn, db, ek_a, RankNode { x: f64::MAX, r: f64::MAX, out_weight: 0.0, weight_error: 0.0 }, 0.1)?;
             assert_eq!(drain_pushes_in_txn(txn, dbs, db, rel_ids, *weighted, 1).unwrap_err().code, ErrorCode::Internal);
             Ok(())
         })
@@ -770,7 +774,7 @@ fn gauss_southwell_heap_ordering_and_residual_cancellation_clears_dirty_table() 
             txn.truncate(db)?;
             let meta = RankMeta { damping: 0.5, epsilon: 0.1, node_count: 1 };
             txn.put(db, &[TAG_META], &meta.encode())?;
-            save_legacy(txn, db, ek_b, RankNode { x: 0.0, r: 0.5, out_weight: 1.0 }, 0.1)?;
+            save_legacy(txn, db, ek_b, RankNode { x: 0.0, r: 0.5, out_weight: 1.0, weight_error: 0.0 }, 0.1)?;
             assert_eq!(drain_pushes_in_txn(txn, dbs, db, rel_ids, *weighted, 10)?, 3);
             let b_final = load_node(txn, db, ek_b)?.unwrap();
             assert!((b_final.x - 0.875).abs() < 1e-12);
@@ -1000,11 +1004,11 @@ fn drain_pushes_true_max_abs_r_order_partial_check_rank_eps_edges_and_writeback_
             txn.truncate(db)?;
             let meta = RankMeta { damping: 0.5, epsilon: 0.1, node_count: 5 };
             txn.put(db, &[TAG_META], &meta.encode())?;
-            save_legacy(txn, db, ek_a, RankNode { x: 0.0, r: 4.0, out_weight: 4.0 / 3.0 }, 0.1)?;
-            save_legacy(txn, db, ek_b, RankNode { x: 0.0, r: 0.2, out_weight: 1.0 }, 0.1)?;
-            save_legacy(txn, db, ek_c, RankNode { x: 0.0, r: 1.0, out_weight: 1.0 }, 0.1)?;
-            save_legacy(txn, db, ek_d, RankNode { x: 0.0, r: 0.0, out_weight: 0.0 }, 0.1)?;
-            save_legacy(txn, db, ek_z, RankNode { x: 0.0, r: 0.0, out_weight: 0.0 }, 0.1)?;
+            save_legacy(txn, db, ek_a, RankNode { x: 0.0, r: 4.0, out_weight: 4.0 / 3.0, weight_error: 0.0 }, 0.1)?;
+            save_legacy(txn, db, ek_b, RankNode { x: 0.0, r: 0.2, out_weight: 1.0, weight_error: 0.0 }, 0.1)?;
+            save_legacy(txn, db, ek_c, RankNode { x: 0.0, r: 1.0, out_weight: 1.0, weight_error: 0.0 }, 0.1)?;
+            save_legacy(txn, db, ek_d, RankNode { x: 0.0, r: 0.0, out_weight: 0.0, weight_error: 0.0 }, 0.1)?;
+            save_legacy(txn, db, ek_z, RankNode { x: 0.0, r: 0.0, out_weight: 0.0, weight_error: 0.0 }, 0.1)?;
 
             {
                 let mut counted = CountingKvMut {
@@ -1044,11 +1048,11 @@ fn drain_pushes_true_max_abs_r_order_partial_check_rank_eps_edges_and_writeback_
             // Push 3 MUST pop d (1.0) before b (0.5) -> b.x remains 0.0!
             txn.truncate(db)?;
             txn.put(db, &[TAG_META], &meta.encode())?;
-            save_legacy(txn, db, ek_a, RankNode { x: 0.0, r: -4.0, out_weight: 1.0 }, 0.1)?;
-            save_legacy(txn, db, ek_b, RankNode { x: 0.0, r: 2.5, out_weight: 1.0 }, 0.1)?;
-            save_legacy(txn, db, ek_c, RankNode { x: 0.0, r: 2.0, out_weight: 1.0 }, 0.1)?;
-            save_legacy(txn, db, ek_d, RankNode { x: 0.0, r: 0.0, out_weight: 0.0 }, 0.1)?;
-            save_legacy(txn, db, ek_z, RankNode { x: 0.0, r: 0.125, out_weight: 0.0 }, 0.1)?;
+            save_legacy(txn, db, ek_a, RankNode { x: 0.0, r: -4.0, out_weight: 1.0, weight_error: 0.0 }, 0.1)?;
+            save_legacy(txn, db, ek_b, RankNode { x: 0.0, r: 2.5, out_weight: 1.0, weight_error: 0.0 }, 0.1)?;
+            save_legacy(txn, db, ek_c, RankNode { x: 0.0, r: 2.0, out_weight: 1.0, weight_error: 0.0 }, 0.1)?;
+            save_legacy(txn, db, ek_d, RankNode { x: 0.0, r: 0.0, out_weight: 0.0, weight_error: 0.0 }, 0.1)?;
+            save_legacy(txn, db, ek_z, RankNode { x: 0.0, r: 0.125, out_weight: 0.0, weight_error: 0.0 }, 0.1)?;
             assert_eq!(drain_pushes_in_txn(txn, dbs, db, rel_ids, *weighted, 3)?, 3);
             assert_eq!(load_node(txn, db, ek_c)?.unwrap().x, 2.0, "c (2.0) must pop before lowered b (0.5)");
             assert_eq!(load_node(txn, db, ek_d)?.unwrap().x, 1.0, "d (1.0) must pop before lowered b (0.5)");
@@ -1058,12 +1062,12 @@ fn drain_pushes_true_max_abs_r_order_partial_check_rank_eps_edges_and_writeback_
             txn.truncate(db)?;
             txn.put(db, &[TAG_META], &meta.encode())?;
             // a pushes 0.5 * 0.2 = 0.1 == eps to b (clean -> stays clean, NOT dirty!).
-            save_legacy(txn, db, ek_a, RankNode { x: 0.0, r: 0.2, out_weight: 1.0 }, 0.1)?;
-            save_legacy(txn, db, ek_b, RankNode { x: 0.0, r: 0.0, out_weight: 1.0 }, 0.1)?;
+            save_legacy(txn, db, ek_a, RankNode { x: 0.0, r: 0.2, out_weight: 1.0, weight_error: 0.0 }, 0.1)?;
+            save_legacy(txn, db, ek_b, RankNode { x: 0.0, r: 0.0, out_weight: 1.0, weight_error: 0.0 }, 0.1)?;
             // c has exact r == eps with a stale TAG_DIRTY entry -> must NOT be pushed and must be cleaned!
-            save_legacy(txn, db, ek_c, RankNode { x: 0.0, r: 0.1, out_weight: 1.0 }, 0.1)?;
+            save_legacy(txn, db, ek_c, RankNode { x: 0.0, r: 0.1, out_weight: 1.0, weight_error: 0.0 }, 0.1)?;
             txn.put(db, &dirty_key(ek_c), &[])?;
-            save_legacy(txn, db, ek_d, RankNode { x: 0.0, r: 0.0, out_weight: 0.0 }, 0.1)?;
+            save_legacy(txn, db, ek_d, RankNode { x: 0.0, r: 0.0, out_weight: 0.0, weight_error: 0.0 }, 0.1)?;
             assert_eq!(drain_pushes_in_txn(txn, dbs, db, rel_ids, *weighted, 10)?, 1);
             assert!(txn.get(db, &dirty_key(ek_b))?.is_none(), "neighbor at exact ar == eps must not become dirty");
             assert!(txn.get(db, &dirty_key(ek_c))?.is_none(), "stale TAG_DIRTY at exact ar == eps must be removed");
@@ -1071,17 +1075,17 @@ fn drain_pushes_true_max_abs_r_order_partial_check_rank_eps_edges_and_writeback_
             // 4. Partial-budget drain making clean neighbor newly dirty -> persisted in TAG_DIRTY
             txn.truncate(db)?;
             txn.put(db, &[TAG_META], &meta.encode())?;
-            save_legacy(txn, db, ek_a, RankNode { x: 0.0, r: 1.0, out_weight: 1.0 }, 0.1)?;
-            save_legacy(txn, db, ek_b, RankNode { x: 0.0, r: 0.0, out_weight: 1.0 }, 0.1)?;
-            save_legacy(txn, db, ek_c, RankNode { x: 0.0, r: 0.0, out_weight: 1.0 }, 0.1)?;
-            save_legacy(txn, db, ek_d, RankNode { x: 0.0, r: 0.0, out_weight: 0.0 }, 0.1)?;
+            save_legacy(txn, db, ek_a, RankNode { x: 0.0, r: 1.0, out_weight: 1.0, weight_error: 0.0 }, 0.1)?;
+            save_legacy(txn, db, ek_b, RankNode { x: 0.0, r: 0.0, out_weight: 1.0, weight_error: 0.0 }, 0.1)?;
+            save_legacy(txn, db, ek_c, RankNode { x: 0.0, r: 0.0, out_weight: 1.0, weight_error: 0.0 }, 0.1)?;
+            save_legacy(txn, db, ek_d, RankNode { x: 0.0, r: 0.0, out_weight: 0.0, weight_error: 0.0 }, 0.1)?;
             assert_eq!(drain_pushes_in_txn(txn, dbs, db, rel_ids, *weighted, 1)?, 1);
             assert!(txn.get(db, &dirty_key(ek_b))?.is_some(), "newly dirty neighbor must be persisted to TAG_DIRTY");
 
             // A sign flip within a bucket only writes the node. Moving across
             // a bucket boundary replaces exactly one secondary entry.
             txn.truncate(db)?;
-            let initial = RankNode { x: 1.0, r: 1.0, out_weight: 0.0 };
+            let initial = RankNode { x: 1.0, r: 1.0, out_weight: 0.0, weight_error: 0.0 };
             let flipped = RankNode { r: -1.01, ..initial };
             let moved = RankNode { r: 1.03125, ..initial };
             let mut budget = RankBudget::new(RankMeta::default());
@@ -1161,23 +1165,35 @@ fn signed_sweep_defers_self_and_back_edges_and_updates_budget_across_removal() {
     engine
         .run_maintenance_write(|txn, _, dbs| {
             let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
-            txn.truncate(db)?;
             let meta = RankMeta { damping: 0.5, epsilon: 0.1, node_count: 3 };
             let mut budget = RankBudget::new(meta);
-            for (ek, r, out_weight) in [(a, 0.0, 0.0), (b, 6.0, 3.0), (c, -0.5, 0.0)] {
-                budget.replace(0.0, 0.0, 0.0, r)?;
-                save_node(txn, db, ek, None, RankNode { x: 0.0, r, out_weight }, meta.epsilon, &mut budget)?;
-            }
-            budget.save(txn, db, meta)?;
-            // B sends one unit to A, B and C. C (0.5) is ahead in this
-            // sweep. A and B (1.0 each) must wait until the next pass.
-            let mut ws = RankWorkingSet::new(meta.epsilon, budget, relations, *weighted);
-            assert_eq!(ws.seed_from_dirty(txn, db, &[TAG_DIRTY], 2, &mut Vec::new())?, (2, None));
-            let (source, delta, _) = ws.pop_max()?.unwrap();
-            ws.push_to_neighbors(txn, dbs, db, source, delta * meta.damping)?;
-            for expected in [c, a, b] {
-                let (idx, _, _) = ws.pop_max()?.unwrap();
-                assert_eq!(ws.nodes[idx.as_usize()].key, expected);
+            // B sends one unit to A, B and C. If all of them pass mass on, C (0.5) is ahead in this
+            // sweep, and A and B (1.0 each) must wait until the next pass. If A and C are sinks,
+            // they come after B, the larger one first.
+            for (others, order) in [(1.0, [c, a, b]), (0.0, [b, a, c])] {
+                txn.truncate(db)?;
+                budget = RankBudget::new(meta);
+                for (ek, r, out_weight) in [(a, 0.0, others), (b, 6.0, 3.0), (c, -0.5, others)] {
+                    budget.replace(0.0, 0.0, 0.0, r)?;
+                    save_node(
+                        txn,
+                        db,
+                        ek,
+                        None,
+                        RankNode { x: 0.0, r, out_weight, weight_error: 0.0 },
+                        meta.epsilon,
+                        &mut budget,
+                    )?;
+                }
+                budget.save(txn, db, meta)?;
+                let mut ws = RankWorkingSet::new(meta.epsilon, budget, relations, *weighted);
+                assert_eq!(ws.seed_from_dirty(txn, db, &[TAG_DIRTY], 2, &mut Vec::new())?, (2, None));
+                let (source, delta, _) = ws.pop_max()?.unwrap();
+                ws.push_to_neighbors(txn, dbs, db, source, delta * meta.damping)?;
+                for expected in order {
+                    let (idx, _, _) = ws.pop_max()?.unwrap();
+                    assert_eq!(ws.nodes[idx.as_usize()].key, expected);
+                }
             }
             // The same complete frontier with one sign uses maximum residual first.
             let old = load_node(txn, db, c)?.unwrap();
@@ -1213,7 +1229,7 @@ fn l1_budget_is_conservative_and_independent_of_update_order() {
         assert!(!boundary.settled());
     }
 
-    let mut a = RankNode { x: 2.0, r: rate, out_weight: 1.0 };
+    let mut a = RankNode { x: 2.0, r: rate, out_weight: 1.0, weight_error: 0.0 };
     budget.replace(0.0, 0.0, a.x, a.r).unwrap();
     assert!(budget.settled());
     budget.add_residual(&mut a, -4.0 * rate).unwrap();
@@ -1313,7 +1329,7 @@ fn check_legacy_rebuild(width: usize) {
             assert!(txn.get(db, &dirty_key(key))?.is_none());
             let mut raw = txn.get(db, &[TAG_META])?.unwrap().to_vec();
             assert_eq!(raw.len(), 49);
-            assert_eq!(raw[40], 3);
+            assert_eq!(raw[40], 4, "a deferred rebuild has computed no score yet");
             let mut preview = raw.clone();
             preview[40] = 2;
             assert!(RankMeta::decode(&preview).unwrap_err().message.contains("rebuild"));
@@ -1436,7 +1452,15 @@ fn refill_after_max_key_preserves_redirty_and_repairs_stale_buckets() {
                 let mut budget = RankBudget::new(meta);
                 for (ek, r, out_weight) in [(a, 1.0, 1.0), (b, br, 0.0), (c, cr, 1.0)] {
                     budget.replace(0.0, 0.0, 0.0, r)?;
-                    save_node(txn, db, ek, None, RankNode { x: 0.0, r, out_weight }, meta.epsilon, &mut budget)?;
+                    save_node(
+                        txn,
+                        db,
+                        ek,
+                        None,
+                        RankNode { x: 0.0, r, out_weight, weight_error: 0.0 },
+                        meta.epsilon,
+                        &mut budget,
+                    )?;
                 }
                 budget.save(txn, db, meta)
             };
@@ -1519,8 +1543,8 @@ fn canceled_neighbors_share_one_refill() {
 
 #[test]
 fn sink_only_frontier_absorbs_the_dominant_change_in_either_key_order() {
-    // Adding one edge moves ~1.18e-4 to the new target and removes ~1.09e-7
-    // from each old target. Only the new target needs a push to meet the bound.
+    // Adding one edge moves ~1.18e-4 to the new target and takes ~1.39e-4 from the source.
+    // Only these two need a push to meet the bound, not the other targets of the source.
     let n = 1_080;
     for new_target in [1, n + 1] {
         let engine = open_rank_test_sim("/sim-rank-sinks");
@@ -1545,7 +1569,7 @@ fn sink_only_frontier_absorbs_the_dominant_change_in_either_key_order() {
         let def = schema.indexes.iter().find(|i| i.name == "r").unwrap();
         flush_rank(&engine, def.id).unwrap();
         engine.execute_batch(&[link(new_target)]).unwrap();
-        assert_eq!(flush_rank(&engine, def.id).unwrap(), 1);
+        assert_eq!(flush_rank(&engine, def.id).unwrap(), 2);
 
         let key = engine.get_row(&new_target.to_string()).unwrap().unwrap().key;
         let (ro, _) = engine.begin_read_pinned().unwrap();
@@ -1857,8 +1881,10 @@ fn check_rank_detects_spurious_dangling_and_corrupt_tag_dirty_entries() {
 #[test]
 fn parallel_edges_coalesce_and_dense_drain_bounds_indexed_heap_and_refill() {
     // Verify normalized_transitions coalesces parallel edges to the same destination.
-    let (probs, ow) = normalized_transitions(&[(EntityKey(3), 1.0), (EntityKey(1), 2.0), (EntityKey(3), 3.0)]);
-    assert!((ow - 2.0).abs() < 1e-12); // max_w=3 => (1+2+3)/3 = 2.0
+    let probs = normalized_transitions(&[(EntityKey(3), 1.0), (EntityKey(1), 2.0), (EntityKey(3), 3.0)]);
+    for none in [&[][..], &[(EntityKey(1), 0.0)], &[(EntityKey(1), 1.0), (EntityKey(2), f64::INFINITY)]] {
+        assert_eq!(normalized_transitions(none), []);
+    }
     assert_eq!(probs.len(), 2);
     assert_eq!(probs[0].0, EntityKey(1));
     assert!((probs[0].1 - (2.0 / 6.0)).abs() < 1e-12);
@@ -2180,9 +2206,12 @@ fn decode_inv_sortable_f64_round_trips_and_scan_ranked_does_zero_node_gets() {
 
     // `ordinal_rank_of`: O(log N) 0-based descending rank via `KvRead::count_in` on `TAG_ORDER`.
     let mut rw2 = store.begin_write().unwrap();
-    save_legacy(&mut rw2, db, EntityKey(1), RankNode { x: 2.5, r: 0.0, out_weight: 0.0 }, 0.1).unwrap();
-    save_legacy(&mut rw2, db, EntityKey(2), RankNode { x: 0.15, r: 0.0, out_weight: 0.0 }, 0.1).unwrap();
-    save_legacy(&mut rw2, db, EntityKey(3), RankNode { x: -1.25, r: 0.0, out_weight: 0.0 }, 0.1).unwrap();
+    save_legacy(&mut rw2, db, EntityKey(1), RankNode { x: 2.5, r: 0.0, out_weight: 0.0, weight_error: 0.0 }, 0.1)
+        .unwrap();
+    save_legacy(&mut rw2, db, EntityKey(2), RankNode { x: 0.15, r: 0.0, out_weight: 0.0, weight_error: 0.0 }, 0.1)
+        .unwrap();
+    save_legacy(&mut rw2, db, EntityKey(3), RankNode { x: -1.25, r: 0.0, out_weight: 0.0, weight_error: 0.0 }, 0.1)
+        .unwrap();
     rw2.commit().unwrap();
 
     struct UncountedRankRead<'a, R: KvRead>(&'a R);
@@ -2255,7 +2284,7 @@ fn order_cells_match_full_sort_for_both_directions_ordinals_and_page_limits() {
             3..=79 => -1.0,
             _ => 1.0,
         };
-        let initial = RankNode { x: base, r: 0.0, out_weight: 0.0 };
+        let initial = RankNode { x: base, r: 0.0, out_weight: 0.0, weight_error: 0.0 };
         save_node(&mut txn, db, key, None, initial, 0.1, &mut budget).unwrap();
         let score = if i < 3 { base } else { base + ((37 * i % 41) as f64 - 20.0) * 1e-5 };
         for x in [(base + score) / 2.0, score] {
@@ -2316,7 +2345,7 @@ fn same_cell_moves_only_touch_nodes_and_crossings_remove_the_original_key() {
     let db = txn.open_subdb("rank-write-counts", DbFlags::DEFAULT).unwrap();
     let mut budget = RankBudget::new(RankMeta::default());
     let key = EntityKey(9);
-    let node = RankNode { x: 1.0, r: 0.0, out_weight: 0.0 };
+    let node = RankNode { x: 1.0, r: 0.0, out_weight: 0.0, weight_error: 0.0 };
     save_node(&mut txn, db, key, None, node, 0.1, &mut budget).unwrap();
     let mut counted = CountingKvMut { inner: &mut txn, gets: Default::default(), puts: vec![], dels: vec![] };
     for i in 1..=100 {
@@ -2355,7 +2384,7 @@ fn colliding_cells_release_their_shared_slot_only_after_the_last_correction() {
     let mut budget = RankBudget::new(RankMeta::default());
     let set = |txn: &mut _, budget: &mut RankBudget, key, x| {
         let old = load_node(txn, db, key).unwrap();
-        save_node(txn, db, key, old, RankNode { x, r: 0.0, out_weight: 0.0 }, 0.1, budget).unwrap();
+        save_node(txn, db, key, old, RankNode { x, r: 0.0, out_weight: 0.0, weight_error: 0.0 }, 0.1, budget).unwrap();
     };
     // Powers of two are in distinct cells sharing a mask slot.
     for (key, base) in [(EntityKey(1), 1.0), (EntityKey(2), 2.0)] {
@@ -2388,11 +2417,193 @@ fn order_cell_boundaries_and_invalid_extensions() {
     assert!(!cells::same(x, x + 1.0 / 512.0));
     assert!(!cells::same(x - 1.0 / 1024.0, x));
     assert!(!cells::same(f64::MIN, f64::MAX));
-    let node = RankNode { x, r: 0.0, out_weight: 1.0 };
+    let node = RankNode { x, r: 0.0, out_weight: 1.0, weight_error: 0.0 };
     for invalid in [x, 2.0, f64::INFINITY, f64::NAN] {
         let mut bytes = node.encode().to_vec();
         bytes.extend_from_slice(&invalid.to_le_bytes());
         assert_eq!(StoredNode::decode(&bytes).unwrap_err().code, ErrorCode::Corrupted);
     }
     assert_eq!(cells::parse(&[TAG_ORDER; 16]).unwrap_err().code, ErrorCode::Corrupted);
+}
+
+/// The bytes after the tag byte and key of a node value: its original score and the error of its out weight.
+fn extended(node: RankNode, tail: &[f64]) -> Vec<u8> {
+    node.encode().into_iter().chain(tail.iter().flat_map(|v| v.to_le_bytes())).collect()
+}
+
+#[test]
+fn a_node_takes_more_bytes_only_for_what_differs() {
+    let engine = Engine::open(SimKvStore::new(SimKvConfig::default()), SimClock::new(1)).unwrap();
+    let key = EntityKey(7);
+    engine
+        .run_maintenance_write(|txn, _, _| {
+            let db = txn.open_subdb("rank", elmdb_storage::DbFlags::DEFAULT)?;
+            let near = 1.0f64.next_up();
+            for (weight_error, indexed_x, len) in
+                [(0.0, 1.0, 24), (0.0, near, 32), (1e-17, 1.0, 40), (1e-17, near, 40), (f64::MAX, 1.0, 40)]
+            {
+                let node = RankNode { x: 1.0, r: -0.25, out_weight: 3.5, weight_error };
+                StoredNode { node, indexed_x }.save(txn, db, key)?;
+                assert_eq!(txn.get(db, &node_key(key))?.unwrap().len(), len);
+                let read = load_node(txn, db, key)?.unwrap();
+                assert_eq!((read.node, read.indexed_x), (node, indexed_x));
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let node = RankNode { x: 1.0, r: 0.0, out_weight: 1.0, weight_error: 0.0 };
+    for tail in [
+        &[1.0, 0.0][..],
+        &[1.0, -0.0],
+        &[1.0, -1e-17],
+        &[1.0, f64::INFINITY],
+        &[1.0, f64::NAN],
+        &[2.0, 1e-17],
+        &[f64::NAN, 1e-17],
+        &[1.0, 1e-17, 1e-17],
+    ] {
+        assert_eq!(StoredNode::decode(&extended(node, tail)).unwrap_err().code, ErrorCode::Corrupted, "{tail:?}");
+    }
+}
+
+/// `x` in units of 2^-72, of which it must be a multiple below 2^50.
+fn fixed(x: f64) -> i128 {
+    if x == 0.0 {
+        return 0;
+    }
+    let bits = x.abs().to_bits();
+    let (exponent, digits) = ((bits >> 52) as i32 - 1075 + 72, i128::from(bits & ((1 << 52) - 1) | 1 << 52));
+    let scaled = if exponent < 0 { digits >> -exponent } else { digits << exponent };
+    assert!(exponent >= 0 || scaled << -exponent == digits, "{x} is no multiple");
+    if x < 0.0 { -scaled } else { scaled }
+}
+
+#[test]
+fn a_weight_sum_is_never_further_off_than_it_says() {
+    let unit = 2f64.powi(72);
+    let mut rng = SimRng::seeded(3);
+    let mut inexact = 0;
+    for round in 0..400 {
+        let mut weights: Vec<f64> = Vec::new();
+        let mut node = RankNode { x: 0.0, r: 0.0, out_weight: 0.0, weight_error: 0.0 };
+        for _ in 0..60 {
+            let mut sum = WeightSum::after(&node);
+            for _ in 0..1 + rng.gen_range(3) {
+                if rng.gen_bool(2, 5) && !weights.is_empty() {
+                    sum.add(-weights.swap_remove(rng.gen_range(weights.len())));
+                } else {
+                    let digits = 1.0 + (rng.next_u64() >> 12) as f64 * f64::EPSILON;
+                    weights.push(digits * 2f64.powi(rng.gen_range(60) as i32 - 20));
+                    sum.add(weights[weights.len() - 1]);
+                }
+            }
+            (node.out_weight, node.weight_error) = sum.total();
+            let exact: i128 = weights.iter().map(|&w| fixed(w)).sum();
+            let off = (exact - fixed(node.out_weight)).unsigned_abs() as f64 / unit;
+            assert!(off <= node.weight_error, "round {round}: off by {off}, not {}", node.weight_error);
+            inexact += usize::from(off > 0.0);
+
+            // Read from the start, it is as close as a number of its size can be.
+            let (total, error) = WeightSum::of(weights.iter().copied());
+            let off = (exact - fixed(total)).unsigned_abs() as f64 / unit;
+            assert!(off <= error && error <= total * f64::EPSILON, "round {round}: off by {off}, not {error}");
+        }
+    }
+    assert!(inexact > 10_000, "only {inexact} sums had to be rounded");
+}
+
+#[test]
+fn whole_weights_add_up_exactly_and_a_sum_that_overflows_says_nothing() {
+    let weights = || (0..5_000u32).map(|i| f64::from(i * 7 % 1_000) * 1e6);
+    let (total, error) = WeightSum::of(weights());
+    assert_eq!((total, error), (weights().map(|w| w as u64).sum::<u64>() as f64, 0.0));
+    let mut sum = WeightSum::after(&RankNode { x: 0.0, r: 0.0, out_weight: total, weight_error: error });
+    weights().for_each(|w| sum.add(-w));
+    assert_eq!(sum.total(), (0.0, 0.0));
+
+    assert_eq!(WeightSum::of([]), (0.0, 0.0));
+    assert_eq!(WeightSum::of([f64::MAX]), (f64::MAX, 0.0));
+    assert_eq!(WeightSum::of([f64::MAX, f64::MAX]), (f64::MAX, f64::MAX));
+    assert_eq!(WeightSum::of([f64::MAX, f64::MAX, 1.0]), (f64::MAX, f64::MAX));
+    let unknown = RankNode { x: 0.0, r: 0.0, out_weight: f64::MAX, weight_error: f64::MAX };
+    assert!(Rescale::new(unknown, vec![(EntityKey(1), -f64::MAX / 4.0)]).is_none());
+}
+
+#[test]
+fn an_out_weight_is_kept_only_while_it_and_the_score_are_close_enough() {
+    let node = |x, r, out_weight, weight_error| RankNode { x, r, out_weight, weight_error };
+    let changed = |node, by: &[f64]| {
+        let changes = by.iter().map(|&w| (EntityKey(1), w)).collect();
+        Rescale::new(node, changes).map(|new| (new.changes.len(), new.x, new.out_weight, new.weight_error))
+    };
+    // Without a score only the sum counts, however much of it goes.
+    assert_eq!(changed(node(0.0, 0.15, 8.0, 0.0), &[-7.0]), Some((1, 0.0, 1.0, 0.0)));
+    assert_eq!(changed(node(0.0, 0.15, 8.0, 0.0), &[-8.0]), Some((1, 0.0, 0.0, 0.0)));
+    assert_eq!(changed(node(0.0, 0.15, 8.0, 0.0), &[-9.0]), None);
+    assert_eq!(changed(node(0.0, 0.15, 8.0, 0.0), &[f64::MAX, f64::MAX]), None);
+    let error = 8.0 * MAX_WEIGHT_ERROR;
+    assert_eq!(changed(node(0.0, 0.15, 10.0, error), &[-2.0]), Some((1, 0.0, 8.0, error)));
+    assert_eq!(changed(node(0.0, 0.15, 10.0, error), &[-3.0]), None);
+    assert_eq!(changed(node(0.0, 0.15, 10.0, error), &[-10.0]), None);
+    // The score of a node may move by a sixteenth.
+    assert_eq!(changed(node(16.0, 0.0, 16.0, 0.0), &[1.0]), Some((1, 17.0, 17.0, 0.0)));
+    assert_eq!(changed(node(18.0, 0.0, 18.0, 0.0), &[-1.0]), Some((1, 17.0, 17.0, 0.0)));
+    assert_eq!(changed(node(16.0, 0.0, 16.0, 0.0), &[2.0]), None);
+    assert_eq!(changed(node(16.0, 0.0, 16.0, 0.0), &[-16.0]), None);
+    assert_eq!(changed(node(16.0, 0.0, 0.0, 0.0), &[1.0]), None);
+    // Nothing that counts has changed.
+    let far = node(1.0, 9.0, 2.0, 1.0);
+    assert_eq!(changed(far, &[]), Some((0, 1.0, 2.0, 1.0)));
+    assert_eq!(changed(far, &[0.0]), Some((0, 1.0, 2.0, 1.0)));
+}
+
+#[test]
+fn reading_all_links_again_leaves_only_the_error_of_adding_them_up() {
+    let schema: RawSchema = serde_json::from_value(serde_json::json!({
+        "types": {"Doc": {
+            "fields": {},
+            "indexes": {"r": {"kind": "rank", "relations": ["refs"], "weighted": true}},
+        }},
+        "relations": {"refs": {"cardinality": "manyToMany", "weighted": true}},
+    }))
+    .unwrap();
+    let projections = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+    let store = SimKvStore::new(SimKvConfig::default());
+    let engine = Engine::open_with_options(store, SimClock::new(1), projections, false).unwrap();
+    engine.set_schema(&schema).unwrap();
+
+    let id = |name: &str| EntityTarget::ExternalId(name.into());
+    let weights = [("a", 0.1), ("b", 0.2), ("huge", 2f64.powi(60))];
+    let mut ops: Vec<WireOp> = ["hub", "a", "b", "huge"]
+        .map(|name| WireOp::Create { type_name: "Doc".into(), external_id: Some(name.into()), fields: vec![] })
+        .into();
+    ops.extend(weights.map(|(name, weight)| WireOp::Link {
+        source: id("hub"),
+        rel_kind: "refs".into(),
+        target: id(name),
+        weight: Some(weight.to_bits()),
+        info: None,
+    }));
+    let hub = || {
+        engine
+            .run_maintenance_write(|txn, schema, dbs| {
+                let db = txn.open_subdb(&schema.indexes[0].tree_name(), DbFlags::DEFAULT)?;
+                let key = txn.get(dbs.ext_id, b"hub")?.unwrap();
+                let key = EntityKey(u64::from_le_bytes(key.as_ref().try_into().unwrap()));
+                let node = load_node(txn, db, key)?.unwrap();
+                Ok((node.out_weight, node.weight_error))
+            })
+            .unwrap()
+            .0
+    };
+    engine.execute_batch(&ops).unwrap();
+    let (sum, error) = hub();
+    assert_eq!(sum, 2f64.powi(60));
+    assert!((0.3..0.31).contains(&error), "the small links are lost in the sum: {error}");
+
+    let unlink = WireOp::Unlink { source: id("hub"), rel_kind: Some("refs".into()), target: Some(id("huge")) };
+    engine.execute_batch(&[unlink]).unwrap();
+    assert_eq!(hub(), WeightSum::of([0.1, 0.2]));
+    assert!(hub().1 < 1e-16);
 }

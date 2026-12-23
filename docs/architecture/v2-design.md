@@ -308,7 +308,7 @@ Every query — structured filter, text search, regex, vector/hybrid search, gra
 ### 6.2 Optimizer Rewrites (Eliminating Every v1 `Cell` Side-Channel)
 A clean set of deterministic tree rewrites runs in `< 5 µs` on `LogicalPlan`:
 1. **Universal Filter Pushdown:** Push `Filter` conjuncts into `Source` (multi-index `Spread`-adaptive Leapfrog over `EntityKey` posting streams), into `Score(Bm25f)` (BMW candidate bitmap), into `Score(VectorNear/Hybrid)` (predicate-filtered HNSW or exact SIMD scan if `|candidates| <= 2048`), and into `Filter(Contains/Regex)` (rarest-first trigram bitmap intersection — works even *after* `where` filters, fixing v1's `before == 0` cliff!).
-2. **Drive-from-Smaller-Side for `LinkedWith` / `HasLink`:** When `Filter(HasLink { target: X })` sits above `Source(TypeSet)`, compare `X`'s adjacency degree (O(1) probe!) against `TypeSet` cardinality and drive from `adj_in(X)` when smaller!
+2. **Drive-from-Smaller-Side for `LinkedWith` / `HasLink`:** When `Filter(HasLink { target: X })` sits above `Source(TypeSet)`, count `X`'s links, up to a small bound, against the `TypeSet` cardinality and drive from `adj_in(X)` when smaller.
 3. **Top-K / Limit / Cursor Pushdown:** Fuse `OrderSlice(order, after, limit)` into:
    - `Score(Bm25f)` → BMW top-K heap (`k` entities, skipping pruned posting blocks!)
    - `Score(VectorNear)` → HNSW top-`k` beam search
@@ -393,7 +393,7 @@ sequenceDiagram
 
 ### 7.2 Single Unified, Sans-I/O Watch Scheduler (Owned by Rust, Clock-Driven by Host)
 
-**Decision:** Move the watch scheduler (`coalescing`, `gap = max(16ms, 4*costMs)`, `8ms` slice, `caughtUp({ soon })` used by `@apackdev/state`, `watchesSettled`, `stopWatches`, cross-process `commit_log` catch-up + background builder watermarks) into **one sans-I/O Rust `WatchScheduler`** (in `elmdb-invalidation`) with **zero OS `Instant` calls and zero background timer threads**.
+**Decision:** Move the watch scheduler (`coalescing`, `gap = max(16ms, 4*costMs)` from the start of one run to the next, so at most about 25% of a core for each watch, `8ms` slice, `caughtUp({ soon })` used by `@apackdev/state`, `watchesSettled`, `stopWatches`, cross-process `commit_log` catch-up + background builder watermarks) into **one sans-I/O Rust `WatchScheduler`** (in `elmdb-invalidation`) with **zero OS `Instant` calls and zero background timer threads**.
 
 - **Sans-I/O Clock Protocol:**
   - Rust `WatchScheduler::tick(now_ms: u64)` takes monotonic milliseconds from the host's injected `@apackdev/clock` (`clock.monotonic()`) and returns `{ due_ids, next_wake_delay_ms, settled }`.
@@ -407,7 +407,7 @@ sequenceDiagram
   2. **Coarse table-level invalidation (SQLite/PowerSync style):** Simple — *rejected* because high-frequency writes (e.g., streaming LLM tokens into `Message` or `FlowRun`) would trigger thundering-herd recomputation of every unrelated `Message` watch.
 - **Sharpest risk & architectural neutralization:**
   - *Risk:* `CommitRing` overflow if a very slow tracked query runs while > 1,024 commits land concurrently.
-  - *Neutralization:* Overflow fails strictly **safe** (marks `stale = true`, never drops an invalidation!), and `CommitRing` stores compact `CommitDeltaSummary` (~1–4 KB per commit, ~2–4 MB total cap) rather than cloning full `HashSet<Vec<u8>>` write-sets per waiting read as v1 did.
+  - *Neutralization:* Overflow fails strictly **safe** (marks `stale = true`, never drops an invalidation!), and `CommitRing` stores compact `CommitDeltaSummary` entries, at most 4 MiB in all, rather than cloning full `HashSet<Vec<u8>>` write-sets per waiting read as v1 did.
 
 ---
 

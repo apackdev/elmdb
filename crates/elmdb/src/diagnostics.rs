@@ -36,7 +36,7 @@ pub mod names {
     pub const ERROR: &str = "error";
     /// Microseconds elapsed from span start to span end.
     pub const ELAPSED_US: &str = "elapsed_us";
-    /// Legacy zero-growth counter name (hardwood auto-grows without LMDB map-full retries).
+    /// Legacy zero-growth counter name (the file grows on its own, so there is nothing to retry).
     pub const GROWTHS: &str = "growths";
 }
 

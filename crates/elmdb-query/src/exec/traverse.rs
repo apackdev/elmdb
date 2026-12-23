@@ -29,6 +29,7 @@ fn collect_unique_neighbors_budgeted<R: KvRead>(
             })?;
         }
     }
+    ctx.explain.links_scanned += nexts.len() as u64;
     nexts.sort_unstable();
     nexts.dedup();
     Ok((nexts, charged))

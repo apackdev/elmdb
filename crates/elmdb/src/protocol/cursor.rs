@@ -90,20 +90,11 @@ pub(super) fn plan_cursor_fingerprint(schema: &CompiledSchema, input: &LogicalNo
     fingerprint(schema, input, order, None)
 }
 
-fn fingerprint(
-    schema: &CompiledSchema,
-    input: &LogicalNode,
-    order: &OrderSpec,
-    identity: Option<&[u8; 32]>,
-) -> [u8; 16] {
+/// Every logical definition of the schema. `tree_gen` and `epoch` stay out: maintenance swaps
+/// (`rebuild`, vector compaction) change them in place and must not end a pagination, while any
+/// change to the definitions must.
+fn schema_digest(schema: &CompiledSchema) -> [u8; 32] {
     let mut w = Sha256FmtWriter(Sha256::new());
-    w.0.update(if identity.is_some() { b"elmdb-cursor-v2" } else { b"elmdb-cursor-v1" });
-    w.0.update(schema.dataset_id);
-    w.0.update(schema.cursor_epoch.to_le_bytes());
-    // Hash all logical schema definitions (`types`, `fields`, `relations`, and logical `indexes`)
-    // while omitting physical `idx.tree_gen` and `schema.epoch` so ping-pong maintenance swaps
-    // (`rebuild`, HNSW `compact_now`) preserve in-flight cursors while any logical schema mutation
-    // (`declare_schema` / `set_schema`) invalidates stale cursors immediately.
     for t in &schema.types {
         let _ = write!(
             &mut w,
@@ -122,6 +113,20 @@ fn fingerprint(
     for idx in &schema.indexes {
         let _ = write!(&mut w, "I({:?},{:?},{:?},{:?});", idx.id, idx.name, idx.type_id, idx.kind);
     }
+    w.0.finalize().into()
+}
+
+fn fingerprint(
+    schema: &CompiledSchema,
+    input: &LogicalNode,
+    order: &OrderSpec,
+    identity: Option<&[u8; 32]>,
+) -> [u8; 16] {
+    let mut w = Sha256FmtWriter(Sha256::new());
+    w.0.update(if identity.is_some() { b"elmdb-cursor-v2" } else { b"elmdb-cursor-v1" });
+    w.0.update(schema.dataset_id);
+    w.0.update(schema.cursor_epoch.to_le_bytes());
+    w.0.update(schema.logical_digest(schema_digest));
     w.0.update(b"\x00");
     if let Some(identity) = identity {
         let _ = write!(w, "Source(ResolvedIds({identity:?}))");

@@ -79,7 +79,8 @@ fn no_cursors_prunes_whole_commits_after_the_write_interval() {
     assert_eq!(first.destroyed, ["old-00000"]);
     assert_eq!(first.next.sequence, filled);
     let last = insert(&db, 256);
-    // These requests queue behind maintenance on the actor, with no polling.
+    // A sync queues behind maintenance on the actor, so what follows reads after it with no polling.
+    db.sync().unwrap();
     assert!(!db.changed_since(&["Doc"], &start, 1).unwrap().complete);
     assert!(!db.changed_since(&["Doc"], &first.next, 1).unwrap().complete);
     let retained = db.changed_since(&["Doc"], &ChangedPosition::at(filled), 256).unwrap();
@@ -151,6 +152,8 @@ fn opening_inside_any_transaction_defers_maintenance_until_the_first_write() {
     let deferred = open_while_writing(&other);
     assert!(deferred.changed_since(&["Doc"], &start, 1).unwrap().complete);
     deferred.next_counter("first-write").unwrap();
+    // The maintenance runs behind that write on the actor, and the sync behind both.
+    deferred.sync().unwrap();
     assert!(!deferred.changed_since(&["Doc"], &start, 1).unwrap().complete);
     deferred.close().unwrap();
     other.close().unwrap();
@@ -226,4 +229,42 @@ fn abandoned_cursor_keeps_the_exact_floor_and_its_continuations() {
     let resume = ChangedPosition { sequence: first, key: Some(format!("{tid:04x}:batch-1-00")) };
     assert_eq!(db.changed_since(&["Doc"], &resume, 1).unwrap().ids, ["batch-1-01"]);
     db.close().unwrap();
+}
+
+#[test]
+fn stats_tell_what_keeps_the_feed_from_being_pruned() {
+    let dir = tempfile::tempdir().unwrap();
+    create(dir.path());
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    assert_eq!(db.stats().unwrap().background_failures, Default::default());
+    // A feed at its cap, of rows that are none of elmdb's.
+    let raw = HardwoodStore::open_existing(db.dir()).unwrap();
+    raw.write(|tx| {
+        let mut load = tx.load();
+        for n in 0_u32..65_536 {
+            load.put(&[&[0], &n.to_be_bytes()[..]].concat(), b"")?;
+        }
+        let loaded = load.seal()?;
+        tx.plant(TREE_FEED, &loaded)?;
+        Ok::<_, HardwoodError>(())
+    })
+    .unwrap();
+
+    // The storage thread prunes once in 256 commits, and those succeed whatever becomes of it. It does so after the
+    // last of them has returned, and before it answers anything else.
+    let failures_after = |commits: std::ops::Range<_>| {
+        for i in commits {
+            insert(&db, i);
+        }
+        db.replaced_elsewhere().unwrap();
+        db.stats().unwrap().background_failures
+    };
+    let failures = failures_after(0..256);
+    assert!(failures.feed_prune.as_ref().is_some_and(|why| why.contains("feed key too short")), "{failures:?}");
+    assert_eq!((failures.checkpoint, failures.wake), (None, None));
+
+    let foreign = (std::ops::Bound::Unbounded, std::ops::Bound::Excluded(vec![1]));
+    raw.write(|tx| Ok::<_, HardwoodError>(tx.delete_range(TREE_FEED, &foreign)?)).unwrap();
+    raw.close();
+    assert_eq!(failures_after(256..512), Default::default());
 }

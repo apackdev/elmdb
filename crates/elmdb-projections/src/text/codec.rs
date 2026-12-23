@@ -12,6 +12,11 @@ pub struct TextStats {
 }
 
 impl TextStats {
+    /// Average weighted document length, at least 1.
+    pub(super) fn average_len(&self) -> f64 {
+        (self.total_weighted_len as f64 / self.doc_count.max(1) as f64).max(1.0)
+    }
+
     pub(super) fn empty(field_count: usize) -> Self {
         Self { doc_count: 0, total_weighted_len: 0, field_len_totals: vec![0; field_count] }
     }
@@ -50,26 +55,23 @@ impl TextStats {
 pub struct TermDictEntry {
     pub doc_freq: u32,
     pub max_weighted_tf: u32,
-    pub min_weighted_doc_len: u64,
 }
 
 impl TermDictEntry {
-    pub(super) fn encode(self) -> [u8; 16] {
-        let mut buf = [0u8; 16];
+    pub(super) fn encode(self) -> [u8; 8] {
+        let mut buf = [0u8; 8];
         buf[0..4].copy_from_slice(&self.doc_freq.to_le_bytes());
         buf[4..8].copy_from_slice(&self.max_weighted_tf.to_le_bytes());
-        buf[8..16].copy_from_slice(&self.min_weighted_doc_len.to_le_bytes());
         buf
     }
 
     pub(super) fn decode(raw: &[u8]) -> Result<Self> {
-        if raw.len() != 16 {
+        if raw.len() != 8 {
             return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt term dict entry"));
         }
         Ok(Self {
             doc_freq: u32::from_le_bytes(raw[0..4].try_into().expect("4")),
             max_weighted_tf: u32::from_le_bytes(raw[4..8].try_into().expect("4")),
-            min_weighted_doc_len: u64::from_le_bytes(raw[8..16].try_into().expect("8")),
         })
     }
 }
@@ -78,17 +80,15 @@ impl TermDictEntry {
 pub(super) struct Posting {
     pub(super) offset: u8, // 0..128 within bucket
     pub(super) weighted_tf: u32,
-    pub(super) weighted_doc_len: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PostingBlock {
     pub(super) max_weighted_tf: u32,
-    pub(super) min_weighted_doc_len: u64,
     pub(super) postings: Vec<Posting>,
 }
 
-pub(super) const BP128_HEADER_BYTES: usize = 18;
+pub(super) const BP128_HEADER_BYTES: usize = 9;
 
 #[inline]
 pub(super) fn bit_width(max_val: u64) -> u8 {
@@ -183,12 +183,7 @@ pub(super) fn unpack_bits_slice(src: &[u8], out: &mut [u64], width: u8) -> Resul
 
 impl PostingBlock {
     pub(super) fn recompute_bounds(&mut self) {
-        self.max_weighted_tf = 0;
-        self.min_weighted_doc_len = u64::MAX;
-        for p in &self.postings {
-            self.max_weighted_tf = self.max_weighted_tf.max(p.weighted_tf);
-            self.min_weighted_doc_len = self.min_weighted_doc_len.min(p.weighted_doc_len);
-        }
+        self.max_weighted_tf = self.postings.iter().map(|p| p.weighted_tf).max().unwrap_or(0);
     }
 
     pub(super) fn encode(&self) -> Vec<u8> {
@@ -199,10 +194,8 @@ impl PostingBlock {
 
         let mut deltas = [0u64; 128];
         let mut tfs = [0u64; 128];
-        let mut lens = [0u64; 128];
         let mut max_delta = 0u64;
         let mut max_tf = 0u64;
-        let mut max_len = 0u64;
 
         let mut prev_off = first_offset;
         for (i, p) in self.postings.iter().enumerate() {
@@ -215,75 +208,61 @@ impl PostingBlock {
             let tf = p.weighted_tf as u64;
             tfs[i] = tf;
             max_tf = max_tf.max(tf);
-            lens[i] = p.weighted_doc_len;
-            max_len = max_len.max(p.weighted_doc_len);
         }
 
         let bw_delta = if count > 1 { bit_width(max_delta) } else { 0 };
         let bw_tf = bit_width(max_tf);
-        let bw_len = bit_width(max_len);
 
-        let body_len =
-            packed_byte_len(count - 1, bw_delta) + packed_byte_len(count, bw_tf) + packed_byte_len(count, bw_len);
+        let body_len = packed_byte_len(count - 1, bw_delta) + packed_byte_len(count, bw_tf);
         let mut out = Vec::with_capacity(BP128_HEADER_BYTES + body_len);
         out.extend_from_slice(&self.max_weighted_tf.to_le_bytes());
-        out.extend_from_slice(&self.min_weighted_doc_len.to_le_bytes());
         out.push(max_doc_offset);
         out.push(count as u8);
         out.push(first_offset);
         out.push(bw_delta);
         out.push(bw_tf);
-        out.push(bw_len);
         pack_bits(&deltas[..count - 1], bw_delta, &mut out);
         pack_bits(&tfs[..count], bw_tf, &mut out);
-        pack_bits(&lens[..count], bw_len, &mut out);
         out
     }
 
-    /// Reads ONLY the fixed 18-byte BP128 block header `(max_weighted_tf, min_weighted_doc_len, max_doc_offset, count)`.
+    /// Reads ONLY the fixed 9-byte BP128 block header `(max_weighted_tf, max_doc_offset, count)`.
     #[inline]
-    pub(super) fn decode_header(raw: &[u8]) -> Result<(u32, u64, u8, u8)> {
+    pub(super) fn decode_header(raw: &[u8]) -> Result<(u32, u8, u8)> {
         if raw.len() < BP128_HEADER_BYTES {
             return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated BP128 posting block header"));
         }
         let max_tf = u32::from_le_bytes(raw[0..4].try_into().expect("4"));
-        let min_len = u64::from_le_bytes(raw[4..12].try_into().expect("8"));
-        let max_doc_offset = raw[12];
-        let count = raw[13];
+        let max_doc_offset = raw[4];
+        let count = raw[5];
         let max_per_block = 1usize << BLOCK_SHIFT;
         if count == 0 || (count as usize) > max_per_block || (max_doc_offset as usize) >= max_per_block {
             return Err(ElmdbError::new(ErrorCode::Corrupted, "BP128 posting block header out of bounds"));
         }
-        Ok((max_tf, min_len, max_doc_offset, count))
+        Ok((max_tf, max_doc_offset, count))
     }
 
     pub(super) fn decode(raw: &[u8]) -> Result<Self> {
         let mut postings = Vec::new();
-        let (max_weighted_tf, min_weighted_doc_len) = Self::decode_into(raw, &mut postings)?;
-        Ok(Self { max_weighted_tf, min_weighted_doc_len, postings })
+        let max_weighted_tf = Self::decode_into(raw, &mut postings)?;
+        Ok(Self { max_weighted_tf, postings })
     }
 
-    /// Zero-allocation BP128 block decode directly into a caller-reused `postings` buffer.
-    pub(super) fn decode_into(raw: &[u8], postings: &mut Vec<Posting>) -> Result<(u32, u64)> {
-        let (max_weighted_tf, min_weighted_doc_len, max_doc_offset, count_u8) = Self::decode_header(raw)?;
+    /// Zero-allocation BP128 block decode directly into a caller-reused `postings` buffer. Returns the
+    /// block's `max_weighted_tf`.
+    pub(super) fn decode_into(raw: &[u8], postings: &mut Vec<Posting>) -> Result<u32> {
+        let (max_weighted_tf, max_doc_offset, count_u8) = Self::decode_header(raw)?;
         let count = count_u8 as usize;
         let max_per_block = 1usize << BLOCK_SHIFT;
-        let first_offset = raw[14];
-        let bw_delta = raw[15];
-        let bw_tf = raw[16];
-        let bw_len = raw[17];
-        if (first_offset as usize) >= max_per_block
-            || first_offset > max_doc_offset
-            || bw_delta > 7
-            || bw_tf > 32
-            || bw_len > 64
-        {
+        let first_offset = raw[6];
+        let bw_delta = raw[7];
+        let bw_tf = raw[8];
+        if (first_offset as usize) >= max_per_block || first_offset > max_doc_offset || bw_delta > 7 || bw_tf > 32 {
             return Err(ElmdbError::new(ErrorCode::Corrupted, "invalid BP128 bit widths or offsets"));
         }
         let d_bytes = packed_byte_len(count - 1, bw_delta);
         let tf_bytes = packed_byte_len(count, bw_tf);
-        let len_bytes = packed_byte_len(count, bw_len);
-        let total = BP128_HEADER_BYTES + d_bytes + tf_bytes + len_bytes;
+        let total = BP128_HEADER_BYTES + d_bytes + tf_bytes;
         if raw.len() != total {
             return Err(ElmdbError::new(ErrorCode::Corrupted, "BP128 posting block byte length mismatch"));
         }
@@ -293,14 +272,11 @@ impl PostingBlock {
         pos += d_bytes;
         let mut tfs = [0u64; 128];
         unpack_bits_slice(&raw[pos..pos + tf_bytes], &mut tfs[..count], bw_tf)?;
-        pos += tf_bytes;
-        let mut lens = [0u64; 128];
-        unpack_bits_slice(&raw[pos..pos + len_bytes], &mut lens[..count], bw_len)?;
 
         postings.clear();
         postings.reserve(count);
         let mut cur_off = first_offset;
-        postings.push(Posting { offset: cur_off, weighted_tf: tfs[0] as u32, weighted_doc_len: lens[0] });
+        postings.push(Posting { offset: cur_off, weighted_tf: tfs[0] as u32 });
         for i in 1..count {
             let delta = deltas[i - 1];
             if delta == 0 {
@@ -312,12 +288,12 @@ impl PostingBlock {
             if (cur_off as usize) >= max_per_block {
                 return Err(ElmdbError::new(ErrorCode::Corrupted, "BP128 posting offset out of block bounds"));
             }
-            postings.push(Posting { offset: cur_off, weighted_tf: tfs[i] as u32, weighted_doc_len: lens[i] });
+            postings.push(Posting { offset: cur_off, weighted_tf: tfs[i] as u32 });
         }
         if cur_off != max_doc_offset {
             return Err(ElmdbError::new(ErrorCode::Corrupted, "BP128 max_doc_offset mismatch"));
         }
-        Ok((max_weighted_tf, min_weighted_doc_len))
+        Ok(max_weighted_tf)
     }
 }
 
@@ -341,12 +317,7 @@ impl PosBlock {
             write_varint(fpos.len() as u64, &mut payload);
             for (fi, positions) in fpos {
                 payload.push(*fi);
-                write_varint(positions.len() as u64, &mut payload);
-                let mut prev = 0u32;
-                for &p in positions {
-                    write_varint((p - prev) as u64, &mut payload);
-                    prev = p;
-                }
+                write_positions(positions, &mut payload);
             }
         }
         let mut out = Vec::with_capacity(1 + dir.len() + payload.len());
@@ -366,14 +337,7 @@ impl PosBlock {
             }
             let fi = slice[pos];
             pos += 1;
-            let pcount = read_varint(slice, &mut pos)? as usize;
-            let mut positions = Vec::with_capacity(pcount.min(256));
-            let mut cur = 0u32;
-            for _ in 0..pcount {
-                cur = cur.saturating_add(read_varint(slice, &mut pos)? as u32);
-                positions.push(cur);
-            }
-            fpos.push((fi, positions));
+            fpos.push((fi, read_positions(slice, &mut pos)?));
         }
         if pos != slice.len() {
             return Err(ElmdbError::new(ErrorCode::Corrupted, "trailing bytes in pos block entry"));
@@ -469,7 +433,51 @@ impl PosBlock {
     }
 }
 
-pub(super) type TermFieldPositions = Vec<(u8, Vec<u32>)>;
+/// Where a term stands in a field: `width` words from word `start`. Only `thr-12` and camelCase words
+/// kept whole cover more than one, and a term has one width at any given start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct WordSpan {
+    pub(super) start: u32,
+    pub(super) width: u32,
+}
+
+impl WordSpan {
+    /// Position of the word that follows.
+    pub(super) fn end(self) -> u32 {
+        self.start.saturating_add(self.width)
+    }
+}
+
+/// Spans per field index, in ascending order of field and start.
+pub(super) type TermFieldPositions = Vec<(u8, Vec<WordSpan>)>;
+
+/// Writes each span as `(distance from the previous start) * 2`, plus 1 if its width follows.
+fn write_positions(positions: &[WordSpan], out: &mut Vec<u8>) {
+    write_varint(positions.len() as u64, out);
+    let mut prev = 0u32;
+    for span in positions {
+        let is_wide = span.width != 1;
+        write_varint(u64::from(span.start - prev) * 2 + u64::from(is_wide), out);
+        if is_wide {
+            write_varint(u64::from(span.width), out);
+        }
+        prev = span.start;
+    }
+}
+
+fn read_positions(raw: &[u8], pos: &mut usize) -> Result<Vec<WordSpan>> {
+    let corrupt = || ElmdbError::new(ErrorCode::Corrupted, "text position out of range");
+    let count = read_varint(raw, pos)? as usize;
+    let mut positions = Vec::with_capacity(count.min(256));
+    let mut start = 0u32;
+    for _ in 0..count {
+        let head = read_varint(raw, pos)?;
+        start = u32::try_from(head / 2).ok().and_then(|delta| start.checked_add(delta)).ok_or_else(corrupt)?;
+        let width = if head % 2 == 1 { u32::try_from(read_varint(raw, pos)?).map_err(|_| corrupt())? } else { 1 };
+        positions.push(WordSpan { start, width });
+    }
+    Ok(positions)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct StoredDoc {
@@ -495,12 +503,7 @@ impl StoredDoc {
             write_varint(fpos.len() as u64, &mut raw);
             for (fi, positions) in fpos {
                 raw.push(*fi);
-                write_varint(positions.len() as u64, &mut raw);
-                let mut prev = 0u32;
-                for &p in positions {
-                    write_varint((p - prev) as u64, &mut raw);
-                    prev = p;
-                }
+                write_positions(positions, &mut raw);
             }
         }
         if raw.len() > MAX_DOC_BYTES {
@@ -587,14 +590,7 @@ impl StoredDoc {
                 }
                 let fi = raw[pos];
                 pos += 1;
-                let pcount = read_varint(raw, &mut pos)? as usize;
-                let mut positions = Vec::with_capacity(pcount.min(256));
-                let mut cur = 0u32;
-                for _ in 0..pcount {
-                    cur = cur.saturating_add(read_varint(raw, &mut pos)? as u32);
-                    positions.push(cur);
-                }
-                fpos.push((fi, positions));
+                fpos.push((fi, read_positions(raw, &mut pos)?));
             }
             if let Some((prev, _, _)) = terms.last()
                 && prev.as_str() >= term.as_str()
@@ -676,30 +672,29 @@ pub(super) fn length_key(bucket: u64) -> [u8; 9] {
     k
 }
 
+/// Encodes the lengths of a bucket's documents, in ascending order of offset, as
+/// `count(1B) || bit width(1B) || offsets || bitpacked lengths`.
 pub(super) fn encode_length_block(entries: &[(u8, u64)]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(2 + entries.len() * 9);
-    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-    for &(off, len) in entries {
-        out.push(off);
-        out.extend_from_slice(&len.to_le_bytes());
-    }
+    debug_assert!(!entries.is_empty() && entries.len() <= (1usize << BLOCK_SHIFT));
+    let lens: Vec<u64> = entries.iter().map(|&(_, len)| len).collect();
+    let width = bit_width(lens.iter().copied().max().unwrap_or(0));
+    let mut out = Vec::with_capacity(2 + entries.len() + packed_byte_len(entries.len(), width));
+    out.push(entries.len() as u8);
+    out.push(width);
+    out.extend(entries.iter().map(|&(offset, _)| offset));
+    pack_bits(&lens, width, &mut out);
     out
 }
 
 pub(super) fn decode_length_block(raw: &[u8]) -> Result<Vec<(u8, u64)>> {
-    if raw.len() < 2 {
-        return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated length block"));
+    let corrupt = || ElmdbError::new(ErrorCode::Corrupted, "corrupt text length block");
+    let (&[count, width], rest) = raw.split_first_chunk().ok_or_else(corrupt)?;
+    let (offsets, packed) = rest.split_at_checked(count as usize).ok_or_else(corrupt)?;
+    let in_order = offsets.windows(2).all(|w| w[0] < w[1]);
+    if !in_order || width > 64 || offsets.last().is_none_or(|&last| last >> BLOCK_SHIFT != 0) {
+        return Err(corrupt());
     }
-    let n = u16::from_le_bytes([raw[0], raw[1]]) as usize;
-    if raw.len() != 2 + n * 9 {
-        return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt length block"));
-    }
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let off = 2 + i * 9;
-        let k_off = raw[off];
-        let len = u64::from_le_bytes(raw[off + 1..off + 9].try_into().expect("8"));
-        out.push((k_off, len));
-    }
-    Ok(out)
+    let mut lens = vec![0u64; offsets.len()];
+    unpack_bits_slice(packed, &mut lens, width)?;
+    Ok(offsets.iter().copied().zip(lens).collect())
 }

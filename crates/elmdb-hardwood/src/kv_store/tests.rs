@@ -92,6 +92,7 @@ fn hardwood_kv_select_rank_integer_key_epoch_invalidation_and_sync_at_exit() {
         assert_eq!(sel.0.as_ref(), b"b");
         assert_eq!(sel.1.as_ref(), b"2");
         assert!(w.select(sdb, 9).unwrap().expect("select supported").is_none());
+        assert_eq!(w.rank(sdb, b"c").unwrap(), Some(2));
         assert!(w.open_subdb_existing("missing_tree", DbFlags::DEFAULT).unwrap().is_none());
         w.commit().unwrap();
         (sdb, idb)
@@ -2022,7 +2023,13 @@ fn a_tracked_cursor_can_be_checked_after_the_journal_is_trimmed() {
         pass: crate::CursorPassTarget::None,
         version: 1,
     };
-    raw.write(|tx| crate::cursors::advance_cursor_tx(tx, "observed", None, &spec)).unwrap();
+    let advance = |name, from: Option<&StoredCursorValue>| {
+        raw.write(|tx| {
+            crate::cursors::advance_cursor_tx(&mut Tx::new(tx, &mut ChangeLog::default()), name, from, &spec)
+        })
+        .unwrap();
+    };
+    advance("observed", None);
     let read = |ro: &HardwoodDirectReadTxn<'_>| ro.read_cursor("observed").map_err(StorageError::from);
     let (value, since, ranges) = store.with_read_tracked(read).unwrap();
     let pin = value.unwrap();
@@ -2030,7 +2037,7 @@ fn a_tracked_cursor_can_be_checked_after_the_journal_is_trimmed() {
     assert_eq!(store.ranges_changed_since(&ranges, since).unwrap(), (false, since));
 
     // A different pin changes both the native cursor tree and the envelope tree.
-    raw.write(|tx| crate::cursors::advance_cursor_tx(tx, "other", None, &spec)).unwrap();
+    advance("other", None);
     assert_eq!(store.ranges_changed_since(&ranges, since).unwrap(), (false, raw.committed()));
     // Capture again after the other pin moved. Only unrelated data changes from here to the trim.
     let (_, since, ranges) = store.with_read_tracked(read).unwrap();
@@ -2041,6 +2048,196 @@ fn a_tracked_cursor_can_be_checked_after_the_journal_is_trimmed() {
     assert!(store.changes(since).unwrap().is_none(), "the journal no longer covers the read");
     assert_eq!(store.with_read(read).unwrap().as_ref(), Some(&pin));
     assert_eq!(store.ranges_changed_since(&ranges, since).unwrap(), (false, raw.committed()));
-    raw.write(|tx| crate::cursors::advance_cursor_tx(tx, "observed", Some(&pin), &spec)).unwrap();
+    advance("observed", Some(&pin));
     assert!(store.ranges_changed_since(&ranges, since).unwrap().0);
+}
+
+/// Runs `test` on a transaction that has the writer from the start and on one that takes it with its first write.
+fn with_each_kind_of_write(test: impl Fn(&HardwoodKvStore, HardwoodActorWriteTxn, SubDbHandle)) {
+    for lazy in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HardwoodKvStore::open(dir.path(), false).unwrap();
+        let mut tx = store.begin_write().unwrap();
+        let items = tx.open_subdb("items", DbFlags::DEFAULT).unwrap();
+        tx.put(items, b"before", b"1").unwrap();
+        tx.commit().unwrap();
+        let tx = if lazy { store.begin_lazy_write() } else { store.begin_write() }.unwrap();
+        test(&store, tx, items);
+        store.close();
+    }
+}
+
+fn keys(store: &HardwoodKvStore, db: SubDbHandle) -> Vec<Vec<u8>> {
+    let all = |ro: &HardwoodDirectReadTxn<'_>| {
+        ro.scan_range_bounded(db, Bound::Unbounded, Bound::Unbounded, false, usize::MAX)
+    };
+    store.with_read(all).unwrap().unwrap().into_iter().map(|(key, _)| key).collect()
+}
+
+/// A write Hardwood refuses once the actor makes it. No caller can ask for one.
+fn write_that_fails() -> DeferredWrite {
+    DeferredWrite { tree: Arc::new(b"\0reserved".to_vec()), key: b"k".to_vec(), val: Some(b"v".to_vec()) }
+}
+
+#[test]
+fn reads_in_a_transaction_see_every_write_before_them_in_order() {
+    with_each_kind_of_write(|store, mut tx, items| {
+        // Several batches' worth, by count and then by size.
+        for n in 0..1500u32 {
+            tx.put(items, &n.to_be_bytes(), b"old").unwrap();
+            tx.put(items, &n.to_be_bytes(), &n.to_le_bytes()).unwrap();
+        }
+        assert_eq!(tx.entries(items).unwrap(), 1501);
+        for n in (0..1500u32).step_by(2) {
+            tx.remove(items, &n.to_be_bytes()).unwrap();
+            if n % 100 == 0 {
+                assert_eq!(tx.get(items, &n.to_be_bytes()).unwrap(), None);
+                let kept = tx.get(items, &(n + 1).to_be_bytes()).unwrap().map(Cow::into_owned);
+                assert_eq!(kept.as_deref(), Some(&(n + 1).to_le_bytes()[..]));
+            }
+        }
+        tx.remove(items, b"was never there").unwrap();
+        for n in 0..5u8 {
+            tx.put(items, &[b'L', n], &vec![n; 400 << 10]).unwrap();
+        }
+        assert!(!tx.del(items, &0u32.to_be_bytes()).unwrap(), "it was removed before");
+        tx.commit().unwrap();
+        assert_eq!(keys(store, items).len(), 1 + 750 + 5);
+    });
+}
+
+#[test]
+fn a_failed_write_is_told_by_whatever_comes_next_and_nothing_commits() {
+    type Next = fn(&mut HardwoodActorWriteTxn, SubDbHandle) -> Result<(), StorageError>;
+    let nexts: [Next; 7] = [
+        |tx, items| tx.get(items, b"before").map(drop),
+        |tx, items| tx.scan_range_bounded(items, Bound::Unbounded, Bound::Unbounded, false, 1).map(drop),
+        |tx, items| tx.del(items, b"before").map(drop),
+        |tx, _| tx.begin_savepoint().map(drop),
+        |tx, _| tx.open_subdb("more", DbFlags::DEFAULT).map(drop),
+        |tx, items| tx.replace_subdb_sorted(items, &mut std::iter::empty()),
+        |tx, _| tx.unit_poison_error().map_or(Ok(()), Err),
+    ];
+    with_each_kind_of_write(|store, tx, _| {
+        let mut tx = tx;
+        tx.ensure_write_upgraded().unwrap();
+        tx.defer(write_that_fails()).unwrap();
+        assert!(tx.commit().is_err());
+        assert!(store.begin_write().is_ok(), "the writer was let go");
+    });
+    with_each_kind_of_write(|store, mut tx, items| {
+        tx.put(items, b"good", b"1").unwrap();
+        tx.defer(write_that_fails()).unwrap();
+        for next in nexts {
+            let err = next(&mut tx, items).expect_err("the failure is told, and told again");
+            assert!(err.to_string().contains("0x00"), "{err}");
+        }
+        // A long run of writes with nothing between them hears of it too.
+        let run = (0..5000u32).try_for_each(|n| tx.put(items, &n.to_be_bytes(), b"v"));
+        assert!(run.is_err());
+        assert!(tx.commit().is_err());
+        assert_eq!(keys(store, items), [b"before".to_vec()]);
+    });
+}
+
+#[test]
+fn aborting_its_savepoint_takes_a_failed_write_back() {
+    with_each_kind_of_write(|store, mut tx, items| {
+        tx.put(items, b"outside", b"1").unwrap();
+        let depth = tx.begin_savepoint().unwrap();
+        tx.put(items, b"inside", b"1").unwrap();
+        tx.defer(write_that_fails()).unwrap();
+        assert!(tx.commit_savepoint(depth).is_err());
+        assert_eq!(tx.savepoint_depth(), depth, "it is still open, to be aborted");
+        tx.abort_savepoint(depth).unwrap();
+
+        let failed: Result<(), StorageError> = tx.with_savepoint(|tx| {
+            tx.put(items, b"inside", b"2")?;
+            tx.defer(write_that_fails())
+        });
+        assert!(failed.is_err(), "the savepoint itself reports it");
+
+        // Never sent: opening the savepoint sent what was before it, and the abort drops what was in it.
+        let depth = tx.begin_savepoint().unwrap();
+        tx.put(items, b"inside", b"3").unwrap();
+        tx.abort_savepoint(depth).unwrap();
+
+        tx.put(items, b"after", b"1").unwrap();
+        tx.commit().unwrap();
+        assert_eq!(keys(store, items), [b"after".to_vec(), b"before".to_vec(), b"outside".to_vec()]);
+    });
+}
+
+#[test]
+fn a_write_no_tree_could_take_is_refused_at_once_and_spoils_nothing() {
+    with_each_kind_of_write(|store, mut tx, items| {
+        let numbers = tx.open_subdb("numbers", DbFlags::INTEGER_KEY).unwrap();
+        assert!(matches!(tx.put(numbers, b"short", b"v"), Err(StorageError::BadValSize { len: 5 })));
+        assert!(matches!(tx.remove(numbers, b"short"), Err(StorageError::BadValSize { len: 5 })));
+        let long = vec![b'k'; crate::kv::MAX_KEY_BYTES + 1];
+        assert!(matches!(tx.put(items, &long, b"v"), Err(StorageError::BadValSize { len }) if len == long.len()));
+        assert!(matches!(tx.put_no_overwrite(items, &long, b"v"), Err(StorageError::BadValSize { .. })));
+
+        let depth = tx.begin_savepoint().unwrap();
+        let gone = tx.open_subdb("gone", DbFlags::DEFAULT).unwrap();
+        tx.put(gone, b"k", b"v").unwrap();
+        tx.abort_savepoint(depth).unwrap();
+        assert!(matches!(tx.put(gone, b"k", b"v"), Err(StorageError::InvalidSubDb { .. })));
+
+        // The longest key goes in with a value that lies in a page and with one that has to lie elsewhere.
+        tx.put(items, &long[1..], &[7; 2000]).unwrap();
+        tx.put(items, &long[2..], &[7; 100 << 10]).unwrap();
+        tx.put(numbers, &7u64.to_ne_bytes(), b"v").unwrap();
+        tx.commit().unwrap();
+        assert_eq!(keys(store, items).len(), 3);
+        assert_eq!(keys(store, numbers), [7u64.to_ne_bytes().to_vec()]);
+    });
+}
+
+#[test]
+fn a_callback_that_uses_its_own_transaction_gets_an_error_and_no_panic() {
+    use elmdb_storage::{KvCursor, USED_IN_ITS_OWN_CALLBACK};
+
+    fn check<T: KvRead>(txn: &T, db: SubDbHandle) {
+        let refused = |answer: Result<(), StorageError>| {
+            let err = answer.expect_err("the page is held");
+            assert!(matches!(&err, StorageError::InvalidArgument(msg) if msg == USED_IN_ITS_OWN_CALLBACK), "{err}");
+        };
+        let mut cursor = txn.cursor(db).unwrap();
+        refused(txn.get_with(db, b"a", |_| txn.get(db, b"b").map(drop)).map(drop));
+        refused(txn.get_with(db, b"a", |_| cursor.next().map(drop)).map(drop));
+        refused(txn.get_many_with(db, &[b"a"], |_, _| txn.entries(db).map(drop)));
+        refused(
+            txn.scan_with(db, Bound::Unbounded, Bound::Unbounded, false, |_, _| {
+                txn.get_with(db, b"b", |_| Ok::<_, StorageError>(()))?;
+                Ok::<_, StorageError>(ControlFlow::<()>::Continue(()))
+            })
+            .map(drop),
+        );
+        assert_eq!(txn.entries(db).unwrap(), 2, "the transaction goes on");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = HardwoodKvStore::open(dir.path(), false).unwrap();
+    let mut write = store.begin_write().unwrap();
+    let db = write.open_subdb("kv", DbFlags::DEFAULT).unwrap();
+    write.put(db, b"a", b"1").unwrap();
+    write.put(db, b"b", b"2").unwrap();
+    write.commit().unwrap();
+    store
+        .with_read(|txn| {
+            check(txn, db);
+            Ok::<_, StorageError>(())
+        })
+        .unwrap();
+    let direct = crate::store::HardwoodStore::open(dir.path()).unwrap();
+    direct
+        .write_kv(|txn| {
+            let db = txn.open_subdb("kv", DbFlags::DEFAULT)?;
+            check(txn, db);
+            Ok::<_, StorageError>(())
+        })
+        .unwrap();
+    direct.close();
+    store.close();
 }

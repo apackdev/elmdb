@@ -128,7 +128,18 @@ pub enum BoundedScanStop<B> {
     Break(B),
 }
 
+/// What a store says when a transaction is used from inside a callback of its own (see [`KvRead`]).
+pub const USED_IN_ITS_OWN_CALLBACK: &str = "a transaction cannot be read or written, nor a cursor of it moved, from \
+     inside a callback of its own get_with, get_many_with, scan_with or scan_bounded_with; collect what the callback \
+     needs and read it after the scan";
+
 /// Read interface shared by read-only and read-write transactions across Hardwood and Sim.
+///
+/// A callback given to [`Self::get_with`], [`Self::get_many_with`], [`Self::scan_with`] or
+/// [`Self::scan_bounded_with`] borrows bytes of a page the transaction is holding. It must not read or write that
+/// same transaction, nor move a cursor of it: collect the keys, then read them after the scan. A Hardwood snapshot
+/// refuses it with [`StorageError::InvalidArgument`], and the simulator panics. A Hardwood transaction that runs on
+/// another thread happens to allow it, so code tested on one of those alone is not known to follow the rule.
 pub trait KvRead {
     type Cursor<'a>: KvCursor<'a>
     where
@@ -137,7 +148,7 @@ pub trait KvRead {
     fn get(&self, db: SubDbHandle, key: &[u8]) -> Result<Option<KvBytes<'_>>, StorageError>;
     /// Invokes `f` on the borrowed bytes of `key` in `db` without allocating an intermediate
     /// `Vec<u8>` when natively supported by the backend (`HardwoodSnapTxn`, `HardwoodWriteTxn`,
-    /// `SimRoTxn`, `SimRwTxn`).
+    /// `SimRoTxn`, `SimRwTxn`). `f` must not use this transaction (see [`KvRead`]).
     fn get_with<R, E>(&self, db: SubDbHandle, key: &[u8], f: impl FnOnce(&[u8]) -> Result<R, E>) -> Result<Option<R>, E>
     where
         E: From<StorageError>,
@@ -153,7 +164,8 @@ pub trait KvRead {
     ///
     /// Duplicate adjacent keys are allowed and answered in order. Returns
     /// [`StorageError::InvalidArgument`] (without invoking `each`) if `keys` are out of order, and
-    /// [`StorageError::BadValSize`] if any key in an `INTEGER_KEY` tree is not 8 bytes.
+    /// [`StorageError::BadValSize`] if any key in an `INTEGER_KEY` tree is not 8 bytes. `each` must not use this
+    /// transaction (see [`KvRead`]).
     fn get_many_with<K, E>(
         &self,
         db: SubDbHandle,
@@ -200,7 +212,8 @@ pub trait KvRead {
     /// Stops immediately when `each` returns `Ok(ControlFlow::Break(b))` (returning `Ok(Some(b))`)
     /// or `Err(e)`. Returns `Ok(None)` when the range is exhausted. Callers scanning a prefix
     /// should pass an explicit upper/lower bound rather than `Bound::Unbounded` + manual `Break` so
-    /// tracked lazy write units record tight conflict intervals.
+    /// tracked lazy write units record tight conflict intervals. `each` must not use this transaction (see
+    /// [`KvRead`]).
     fn scan_with<B, E>(
         &self,
         db: SubDbHandle,
@@ -239,6 +252,8 @@ pub trait KvRead {
     /// Zero-copy bounded range scan visiting at most `limit` `(key, value)` entries in `(start, end)`:
     /// - Zero-copy in-place B-tree leaf traversal on direct readers/writers (`0` `Vec<u8>` allocations),
     /// - Single `ScanRangeBounded(..., limit)` message on actor readers/writers (`1` actor hop, `0` overshoot).
+    ///
+    /// `each` must not use this transaction (see [`KvRead`]).
     fn scan_bounded_with<B, E>(
         &self,
         db: SubDbHandle,
@@ -319,11 +334,19 @@ pub trait KvRead {
 /// overlays without exposing commit/abort controls.
 pub trait KvMut: KvRead {
     fn open_subdb(&mut self, name: &str, flags: DbFlags) -> Result<SubDbHandle, StorageError>;
+    /// Puts `val` under `key`. A store may hold this back and send several writes together. It refuses a key it could
+    /// never take at once. Any other failure may come from a later call instead: the next read, savepoint or commit
+    /// reports it, and so does every call after that until the savepoint it happened in is aborted.
     fn put(&mut self, db: SubDbHandle, key: &[u8], val: &[u8]) -> Result<(), StorageError>;
     /// Inserts `(key, val)` only if `key` does not already exist. Returns `true` if inserted.
     fn put_no_overwrite(&mut self, db: SubDbHandle, key: &[u8], val: &[u8]) -> Result<bool, StorageError>;
     /// Deletes `key`. Returns `true` if the key existed.
     fn del(&mut self, db: SubDbHandle, key: &[u8]) -> Result<bool, StorageError>;
+    /// Deletes `key` where it does not matter whether it existed. A store whose writes run on another thread need not
+    /// wait for the answer, as it need not for [`Self::put`].
+    fn remove(&mut self, db: SubDbHandle, key: &[u8]) -> Result<(), StorageError> {
+        self.del(db, key).map(drop)
+    }
     /// Empties all entries from `db`.
     fn truncate(&mut self, db: SubDbHandle) -> Result<(), StorageError>;
     /// Drops a named sub-DB/tree if it exists, returning `true` if removed.
@@ -576,6 +599,11 @@ pub trait KvStore: Send + Sync {
     type DirectRoTxn<'a>: KvRead;
     type RwTxn: KvWrite + 'static;
 
+    /// Opens a snapshot for the caller to hold.
+    ///
+    /// A store may take a snapshot away from a read that lasts too long, and find that out only when the read ends.
+    /// What was read of it is then not to be used. [`KvStore::with_read`] answers `SnapshotExpired` in that case, and
+    /// dropping this transaction says nothing: use `with_read` for whatever is handed on.
     fn begin_read(&self) -> Result<Self::RoTxn<'_>, StorageError>;
 
     /// Executes `f` inside a single read snapshot directly on the owner thread without per-call
@@ -940,6 +968,19 @@ mod kv_read_default_tests {
         fn page_size(&self) -> usize {
             4096
         }
+    }
+
+    #[test]
+    fn a_store_without_its_own_remove_deletes_the_key() {
+        let sub = SubDbHandle::from_raw(1);
+        let mut rw = MemRw::empty();
+        rw.put(sub, b"a", b"1").unwrap();
+        rw.put(sub, b"b", b"2").unwrap();
+        rw.remove(sub, b"a").unwrap();
+        assert!(rw.get(sub, b"a").unwrap().is_none());
+        // Unlike `del`, it does not tell whether the key was there.
+        rw.remove(sub, b"a").unwrap();
+        assert_eq!(rw.get(sub, b"b").unwrap().as_deref(), Some(&b"2"[..]));
     }
 
     #[test]

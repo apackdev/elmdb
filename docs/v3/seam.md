@@ -149,7 +149,7 @@ Elmdb v3 accepts **Hardwood format 8 and the 4 KiB creation default**. [Elmdb #3
 - `admin.stats()` reports the header page size. A writable handle samples reusable pages separately via `Db::stat`. A read-only handle reports `null` for this unavailable count. `Snap::read_counts` separates whole-page, partial and overflow copies. These counters cannot establish physical I/O.
 - Writable sources use `Db::read_kept` for backup. Read-only sources use `ReadOnly::read` and can expire during checkpoint turnover. Elmdb exports into a new database. There is no on-demand Hardwood vacuum.
 - Hardwood provides physical `verify`. Elmdb's `check()` continues to check logical rows and indexes. It gives no assurance about all pages of the file.
-- Hardwood format 8, elmdb database version 9 and dump version 3 are independent. See [Moving data to v3](api-decisions.md#moving-data-to-v3) for import and rollback.
+- Hardwood format 8, elmdb database version 10 and dump version 4 are independent. See [Moving data to v3](api-decisions.md#moving-data-to-v3) for import and rollback.
 
 **Upgrade check.** Keep `maintenance_heap_bounds` at 256 bytes per additional entity. Between Hardwood #460 and the fix in #475 the engine retained up to 8 MiB of page buffers after a write. The full rebuild at `ee89f428` grew by 296 bytes per entity. Recheck the release fixture on each pin.
 
@@ -174,6 +174,8 @@ An eager rebuild performs at most `min(500 × node_count, 1,000,000)` pushes. It
 The 24-byte `TAG_META` prefix holds damping, local threshold and node count. Indexes with a global budget append a signed 128-bit little-endian fixed-point balance with 48 fractional bits. Each node contributes its absolute residual rounded up minus its share of the allowed budget rounded down. Changes to nodes and the balance commit together. Integer differences prevent drift across drains and updates. The index checker independently recomputes the balance.
 
 Reads, updates and drains preserve the stored layout. A rebuild replaces the whole index. Every layout uses 17-byte order keys containing the indexed score and entity key. The three earlier supported layouts store an exact score and a 24-byte node.
+
+The out weight of a node is kept by adding and subtracting, so that a changed link does not cost a read of all the others. Sums of whole weights are exact. Where a sum had to be rounded, in any layout, the node takes 40 bytes and ends with its indexed score and a bound on that error. Once the bound passes `1e-10` of the out weight, the next change of a link reads all of them again.
 
 | Rank metadata | Dirty key (including tag) | When written | Reader compatibility |
 | --- | --- | --- | --- |

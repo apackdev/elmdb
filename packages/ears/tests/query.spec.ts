@@ -1,6 +1,7 @@
+import { getEventListeners } from 'node:events';
 import * as vm from 'node:vm';
 import { afterEach, describe, expect, it } from 'vitest';
-import { EarsError, createEarsEngine, isEarsError, type Schema } from '../src/index.ts';
+import { EarsError, createEarsEngine, isEarsError, type AsyncQueryOptions, type EntityRow, type QueryAnswer, type Schema } from '../src/index.ts';
 import { createTemporaryDatabases } from '../src/database/index.ts';
 
 const querySchema: Schema = {
@@ -40,6 +41,24 @@ afterEach(() => {
 });
 
 describe('@elmdb/ears algebraic QueryBuilder', () => {
+  it('refuses a filter operator that holds undefined, which would leave its condition out and match more', () => {
+    const { database } = temps.open({ schema: querySchema });
+    const docs = createEarsEngine({ database }).query.of('Doc');
+    const operators = ['eq', 'ne', 'in', 'gt', 'gte', 'lt', 'lte', 'startsWith', 'contains', 'regex', 'isNull', 'isPresent'];
+    for (const operator of operators) {
+      const beside = operator === 'lte' ? { gte: 1 } : { lte: 5 };
+      expect(() => docs.where('score', { [operator]: undefined, ...beside })).toThrowError(
+        expect.objectContaining({
+          code: 'INVALID_ARGUMENT',
+          message: `Filter '${operator}' for field 'score' is undefined; leave the key out to filter without it`,
+        }),
+      );
+    }
+    let reads = 0;
+    docs.where('score', { get lte() { reads++; return 5; } });
+    expect(reads).toBe(1);
+  });
+
   it('reads the in shorthand once and gives both spellings one aggregate node budget', () => {
     const { database } = temps.open({ schema: querySchema });
     const docs = createEarsEngine({ database }).query.of('Doc');
@@ -201,6 +220,18 @@ describe('@elmdb/ears algebraic QueryBuilder', () => {
     const likeHits = engine.query.of('Doc').like('vecIdx', 'd1', 2).hits();
     expect(likeHits).toHaveLength(2);
     expect(likeHits.map((h) => h.id)).not.toContain('d1');
+
+    // A Float32Array, as embedding models return it, finds what the same numbers find. The builder keeps its own copy.
+    const vector = new Float32Array([0, 0.99, 0.01]);
+    const nearVector = engine.query.of('Doc').near('vecIdx', vector, 2);
+    vector.fill(0);
+    expect(nearVector.hits()).toEqual(nearHits);
+    engine.setEmbeddings('vecIdx', 'd2', [new Float32Array([1, 0, 0])]);
+    expect(nearVector.hits()[0]?.score).toBeLessThan(nearHits[0]!.score);
+    engine.setEmbeddings('vecIdx', 'd2', [[0, 1, 0]]);
+    expect(() => engine.query.of('Doc').near('vecIdx', new Float64Array(3) as unknown as number[], 2)).toThrowError(
+      /near\(\) vector must be an array of numbers or a Float32Array/,
+    );
 
     // Fuzzy trigram + Levenshtein
     const fuzzyHits = engine.query.of('Doc').fuzzy('title', 'Vectro Search Guide', 2).hits();
@@ -890,5 +921,96 @@ it('slices literal and traversal results in their original order across pages', 
     const first = q.limit(1).page();
     expect(first.rows.map(row => row.id)).toEqual(ids.slice(0, 1));
     expect(q.afterCursor(first.nextCursor!).ids()).toEqual(ids.slice(1));
+  }
+});
+
+it('first() after filterLocal() stops at the first match, and reads all rows only when it must', async () => {
+  const { database } = temps.open({ schema: querySchema });
+  const engine = createEarsEngine({ database });
+  engine.batch(b => {
+    for (let i = 0; i < 300; i++) b.create('Doc', { title: `t${i}`, body: '', category: 'x', score: i }, `d${999 - i}`);
+  });
+  let fetched: number[] = [];
+  const count = (answer: QueryAnswer): QueryAnswer => {
+    if (answer.kind === 'rows') fetched.push(answer.rows.length);
+    return answer;
+  };
+  const { query, queryAsync } = database;
+  database.query = spec => count(query.call(database, spec));
+  database.queryAsync = async (spec, options) => count(await queryAsync.call(database, spec, options));
+
+  let tested = 0;
+  const from = (score: number) => (row: EntityRow): boolean => {
+    tested += 1;
+    return Number(row.fields['score']) >= score;
+  };
+  const docs = engine.query.of('Doc');
+  const cases = [
+    { query: docs.orderBy('score'), score: 10, id: 'd989', fetched: [64], tested: 11 },
+    { query: docs.orderBy('score').where('category', 'x'), score: 63, id: 'd936', fetched: [64], tested: 64 },
+    { query: docs.orderBy('score'), score: 100, id: 'd899', fetched: [64, 300], tested: 64 + 101 },
+    { query: docs.orderBy('score'), score: 300, id: undefined, fetched: [64, 300], tested: 64 + 300 },
+    { query: docs.orderBy('score', 'desc').where('score', { gte: 290 }), score: 300, id: undefined, fetched: [10], tested: 10 },
+    // Without an order the first row is the first that all() returns, which a limit would change.
+    { query: docs, score: 10, id: 'd989', fetched: [300], tested: 11 },
+  ];
+  for (const expected of cases) {
+    const filtered = expected.query.filterLocal(from(expected.score));
+    for (const run of [() => filtered.first(['title']), () => filtered.firstAsync(['title'])]) {
+      fetched = [];
+      tested = 0;
+      const row = await run();
+      expect({ id: row?.id, fetched, tested }).toEqual({ id: expected.id, fetched: expected.fetched, tested: expected.tested });
+      if (row) expect(Object.keys(row.fields)).toEqual(['title']);
+      expect(filtered.all()[0]?.id).toBe(expected.id);
+    }
+  }
+});
+
+it('stops any async query when its signal aborts, and leaves no listener on the signal', async () => {
+  const errorCodes: unknown[] = [];
+  const engine = createEarsEngine({
+    database: temps.open({ schema: querySchema }).database,
+    observer: { start: () => result => { errorCodes.push(result.errorCode); } },
+  });
+  engine.create('Doc', { title: 'a', body: 'a', category: 'x', score: 1 }, 'a');
+  const docs = engine.query.of('Doc');
+  const queries: Record<string, (opts?: AsyncQueryOptions) => Promise<unknown>> = {
+    all: opts => docs.allAsync(undefined, opts),
+    allFields: opts => docs.allAsync(['title'], opts),
+    allLocal: opts => docs.filterLocal(() => true).allAsync(undefined, opts),
+    page: opts => docs.limit(1).pageAsync(['title'], opts),
+    first: opts => docs.firstAsync(['title'], opts),
+    firstLocal: opts => docs.filterLocal(() => true).firstAsync(undefined, opts),
+    ids: opts => docs.idsAsync(opts),
+    hits: opts => docs.search('searchIdx', 'a').hitsAsync({ fields: ['title'], ...opts }),
+    count: opts => docs.countAsync(opts),
+    exists: opts => docs.existsAsync(opts),
+    sum: opts => docs.sumAsync('score', opts),
+    minMax: opts => docs.minMaxAsync('score', opts),
+    groupBy: opts => docs.groupByAsync('category', opts),
+    groupCounts: opts => docs.groupCountsAsync('category', opts),
+    degrees: opts => docs.degreesAsync({ dir: 'both', ...opts }),
+    graphGroups: opts => docs.leiden().graphGroupsAsync(opts),
+    graphTopo: opts => docs.topoSort().graphTopoAsync(opts),
+    graphPpr: opts => docs.ppr([['a', 1]]).graphPprAsync(opts),
+    raw: opts => engine.query.rawAsync(docs.toSpec({ kind: 'count' }), opts),
+  };
+  const reason = new Error('the user typed on');
+  for (const [name, run] of Object.entries(queries)) {
+    const { signal } = new AbortController();
+    expect([name, await run({ signal })]).toEqual([name, await run()]);
+    expect(getEventListeners(signal, 'abort')).toEqual([]);
+
+    errorCodes.length = 0;
+    const aborted = AbortSignal.abort(reason);
+    await expect(run({ signal: aborted }), name).rejects.toMatchObject({ name: 'EarsError', code: 'CANCELLED', cause: reason });
+    expect(errorCodes).toEqual(['CANCELLED']);
+    expect(getEventListeners(aborted, 'abort')).toEqual([]);
+
+    await expect(run({ singal: signal } as AsyncQueryOptions), name).rejects.toMatchObject({
+      code: 'INVALID_ARGUMENT',
+      message: expect.stringMatching(/unknown key 'singal' in .* did you mean 'signal'/) as string,
+    });
   }
 });

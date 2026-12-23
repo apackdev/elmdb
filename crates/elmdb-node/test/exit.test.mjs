@@ -119,6 +119,42 @@ test('a database opened via openAsync registers for exit cleanup and flushes gro
   }
 });
 
+test('process.exit() in a callback of a unit, a read or a hook ends at once, and keeps what was committed', (t) => {
+  const schema = { types: { Note: { fields: {} } } };
+  const calls = {
+    read: 'db.read(() => process.exit(0));',
+    transact: `db.transact(() => { create('lost'); process.exit(0); });`,
+    'nested transact': `db.transact(() => db.transact(() => { create('lost'); process.exit(0); }));`,
+    'hook of a batch': `db.registerBeforeCommit(null, () => process.exit(0)); create('lost');`,
+    'hook of a transact': `db.registerBeforeCommit(null, () => process.exit(0)); db.transact(() => create('lost'));`,
+  };
+  for (const [name, call] of Object.entries(calls)) {
+    const waits = [];
+    // Below the second that a close waits for others, on at least one of three runs: the machine may be busy.
+    while (waits.length < 3 && !(Math.min(...waits) < 900)) {
+      const dir = mkdtempSync(join(tmpdir(), 'elmdb-exit-inside-'));
+      t.after(() => rmSync(dir, { recursive: true, force: true }));
+      const exiting = Number(runChild(['-e', [
+        `const { Database } = require(${JSON.stringify(binding)});`,
+        `const { buildWireBatch } = require(${JSON.stringify(clientPath)});`,
+        `const db = Database.open(${JSON.stringify(dir)}, { schema: ${JSON.stringify(schema)} });`,
+        `const create = (id) => db.executeWireBatch(buildWireBatch((b) => { b.create('Note', {}, id); }));`,
+        `create('kept');`,
+        `process.on('exit', () => require('node:fs').writeSync(1, String(Date.now())));`,
+        call,
+      ].join('\n')]));
+      waits.push(Date.now() - exiting);
+      const db = Database.open(dir);
+      try {
+        assert.deepEqual([db.get('kept')?.id, db.get('lost')], ['kept', null], name);
+      } finally {
+        db.close();
+      }
+    }
+    assert.ok(Math.min(...waits) < 900, `${name}: exit took ${waits} ms`);
+  }
+});
+
 test('handles that ran async jobs are collected by V8 once dropped', (t) => {
   const said = {};
   const calls = {

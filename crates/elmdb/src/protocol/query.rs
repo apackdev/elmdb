@@ -6,7 +6,7 @@ use super::*;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(TS))]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum QuerySource {
     Type {
         type_name: String,
@@ -32,7 +32,7 @@ pub enum QuerySource {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(TS))]
-#[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum QueryFilter {
     Eq {
         field: String,
@@ -98,7 +98,7 @@ pub enum QueryFilter {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(TS))]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum QueryScore {
     Bm25f {
         index: String,
@@ -153,7 +153,7 @@ pub enum QueryScore {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(TS))]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum QueryStep {
     Filter {
         expr: QueryFilter,
@@ -177,6 +177,7 @@ pub enum QueryStep {
         target_id: String,
         max_hops: u32,
     },
+    #[serde(deserialize_with = "no_other_keys")]
     Distinct,
     OrderSlice {
         by: String,
@@ -264,8 +265,9 @@ pub enum QueryStep {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(TS))]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum QueryTerminal {
+    #[serde(deserialize_with = "no_other_keys")]
     Ids,
     Rows {
         #[serde(default)]
@@ -293,7 +295,9 @@ pub enum QueryTerminal {
         #[cfg_attr(feature = "codegen", ts(as = "Option<bool>", optional))]
         highlights: bool,
     },
+    #[serde(deserialize_with = "no_other_keys")]
     Count,
+    #[serde(deserialize_with = "no_other_keys")]
     Exists,
     Sum {
         field: String,
@@ -319,7 +323,7 @@ pub enum QueryTerminal {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(TS))]
 #[cfg_attr(feature = "codegen", ts(export))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct QuerySpec {
     pub source: QuerySource,
     #[serde(default)]

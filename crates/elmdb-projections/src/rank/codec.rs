@@ -32,7 +32,9 @@ impl RankMeta {
                     "unsupported preview rank layout v2, rebuild the rank index",
                 ));
             }
-            49.. if raw[40] == 3 => RankLayout::Cells(u64::from_le_bytes(raw[41..49].try_into().expect("8"))),
+            49.. if matches!(raw[40], CELLS_SCORED | CELLS_UNSCORED) => {
+                RankLayout::Cells(u64::from_le_bytes(raw[41..49].try_into().expect("8")))
+            }
             _ => return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt rank meta")),
         };
         let damping = f64::from_le_bytes(raw[0..8].try_into().expect("8"));
@@ -57,9 +59,14 @@ impl RankMeta {
                 bits &= bits - 1;
             }
         }
-        Ok((meta, RankBudget { rate: RankBudget::rate(damping), balance, layout, counts }))
+        let scored = raw.get(40) != Some(&CELLS_UNSCORED);
+        Ok((meta, RankBudget { rate: RankBudget::rate(damping), balance, layout, counts, scored }))
     }
 }
+
+/// Layout byte of an index with score cells, and whether it has been [`RankBudget::scored`].
+const CELLS_SCORED: u8 = 3;
+const CELLS_UNSCORED: u8 = 4;
 
 /// An unversioned index keeps its physical keys and metadata width until
 /// an explicit rebuild. No bounded mutation ever has to rewrite the tree.
@@ -91,6 +98,9 @@ pub(super) struct RankBudget {
     pub(super) layout: RankLayout,
     // Live exceptions per mask slot. Only occupied slots go on disk.
     pub(super) counts: [u64; 64],
+    /// A drain or an eager build has settled the scores of some nodes since the index was built. It stays set when
+    /// those nodes are gone, so that an app which deletes everything and starts over keeps its ranking.
+    pub(super) scored: bool,
 }
 
 impl RankBudget {
@@ -101,12 +111,23 @@ impl RankBudget {
     }
 
     pub(super) fn new(meta: RankMeta) -> Self {
-        Self { rate: Self::rate(meta.damping), balance: Some(0), layout: RankLayout::Cells(0), counts: [0; 64] }
+        Self {
+            rate: Self::rate(meta.damping),
+            balance: Some(0),
+            layout: RankLayout::Cells(0),
+            counts: [0; 64],
+            scored: false,
+        }
     }
 
     #[inline]
     pub(super) fn settled(&self) -> bool {
         self.balance.is_some_and(|balance| balance <= 0)
+    }
+
+    /// See [`is_unscored`]. An index within its error bound can be read whoever brought it there.
+    pub(super) fn unscored(&self, meta: RankMeta) -> bool {
+        meta.node_count > 0 && !self.scored && !self.settled()
     }
 
     #[inline]
@@ -149,7 +170,7 @@ impl RankBudget {
                     &raw[..41]
                 }
                 RankLayout::Cells(changed) => {
-                    raw[40] = 3;
+                    raw[40] = if self.scored { CELLS_SCORED } else { CELLS_UNSCORED };
                     raw[41..49].copy_from_slice(&changed.to_le_bytes());
                     let mut bits = changed;
                     let mut end = 49;
@@ -179,14 +200,24 @@ pub(super) fn load_rank_state<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<(Ra
     Ok(txn.get_with(db, &[TAG_META], RankMeta::decode)?.unwrap_or((meta, RankBudget::new(meta))))
 }
 
+/// Whether the index holds nodes whose scores have never been computed.
+pub(crate) fn is_unscored<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<bool> {
+    let (meta, budget) = load_rank_state(txn, db)?;
+    Ok(budget.unscored(meta))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RankNode {
     pub x: f64,
     pub r: f64,
+    /// Sum of the weights of all edges to live nodes, at most `f64::MAX`. 0 without such edges.
     pub out_weight: f64,
+    /// How far `out_weight` may be from the exact sum, at most. 0 if it is exact, as every count of edges is.
+    pub weight_error: f64,
 }
 
 impl RankNode {
+    /// All but `weight_error`. See [`StoredNode`].
     pub(super) fn encode(self) -> [u8; 24] {
         let mut buf = [0u8; 24];
         buf[0..8].copy_from_slice(&self.x.to_le_bytes());
@@ -205,7 +236,7 @@ impl RankNode {
         if !x.is_finite() || !r.is_finite() || !out_weight.is_finite() || out_weight < 0.0 {
             return Err(ElmdbError::new(ErrorCode::Corrupted, "non-finite rank node values"));
         }
-        Ok(Self { x, r, out_weight })
+        Ok(Self { x, r, out_weight, weight_error: 0.0 })
     }
 }
 
@@ -304,7 +335,7 @@ pub(super) fn update_dirty<W: KvMut>(
 ) -> Result<()> {
     if old != new || repair {
         if let Some(key) = old {
-            txn.del(db, key.bytes())?;
+            txn.remove(db, key.bytes())?;
         }
         if let Some(key) = new {
             txn.put(db, key.bytes(), &[])?;
@@ -330,6 +361,8 @@ pub(super) fn load_meta<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<RankMeta>
 
 /// The original score locates the physical key until a cell crossing.
 /// Keep this bookkeeping out of the public RankNode and the common 24-byte value.
+/// A value of 32 bytes ends with the original score where it differs, and one of 40 bytes with the original score
+/// and the error of an inexact out weight.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct StoredNode {
     pub(super) node: RankNode,
@@ -345,17 +378,85 @@ impl std::ops::Deref for StoredNode {
 
 impl StoredNode {
     pub(super) fn decode(raw: &[u8]) -> Result<Self> {
-        if raw.len() == 32 {
-            let node = RankNode::decode(&raw[..24])?;
-            let indexed_x = f64::from_le_bytes(raw[24..].try_into().expect("8"));
-            if !indexed_x.is_finite() || !cells::same(indexed_x, node.x) || indexed_x == node.x {
-                return Err(ElmdbError::new(ErrorCode::Corrupted, "invalid indexed rank score"));
-            }
-            return Ok(Self { node, indexed_x });
+        let inexact = raw.len() == 40;
+        if !inexact && raw.len() != 32 {
+            let node = RankNode::decode(raw)?;
+            return Ok(Self { node, indexed_x: node.x });
         }
-        let node = RankNode::decode(raw)?;
-        Ok(Self { node, indexed_x: node.x })
+        let mut node = RankNode::decode(&raw[..24])?;
+        let indexed_x = f64::from_le_bytes(raw[24..32].try_into().expect("8"));
+        if !indexed_x.is_finite() || !cells::same(indexed_x, node.x) || (indexed_x == node.x && !inexact) {
+            return Err(ElmdbError::new(ErrorCode::Corrupted, "invalid indexed rank score"));
+        }
+        if inexact {
+            node.weight_error = f64::from_le_bytes(raw[32..].try_into().expect("8"));
+            if !node.weight_error.is_finite() || node.weight_error <= 0.0 {
+                return Err(ElmdbError::new(ErrorCode::Corrupted, "invalid error of a rank node's out weight"));
+            }
+        }
+        Ok(Self { node, indexed_x })
     }
+
+    pub(super) fn save<W: KvMut>(self, txn: &mut W, db: SubDbHandle, key: EntityKey) -> Result<()> {
+        let mut raw = [0; 40];
+        raw[..24].copy_from_slice(&self.node.encode());
+        raw[24..32].copy_from_slice(&self.indexed_x.to_le_bytes());
+        raw[32..].copy_from_slice(&self.node.weight_error.to_le_bytes());
+        let len = match (self.node.weight_error == 0.0, self.indexed_x == self.node.x) {
+            (true, true) => 24,
+            (true, false) => 32,
+            (false, _) => 40,
+        };
+        Ok(txn.put(db, &node_key(key), &raw[..len])?)
+    }
+}
+
+/// Adds weights up and bounds how far the result is from their exact sum.
+///
+/// Sums of whole numbers are exact up to 2^53. For others the bound grows with every addition that has to round, and
+/// stays after most of the sum has been subtracted again.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct WeightSum {
+    sum: f64,
+    /// What rounding has taken from `sum`.
+    lost: f64,
+    error: f64,
+}
+
+impl WeightSum {
+    pub(super) fn of(weights: impl IntoIterator<Item = f64>) -> (f64, f64) {
+        let mut sum = Self::default();
+        weights.into_iter().for_each(|weight| sum.add(weight));
+        sum.total()
+    }
+
+    /// Goes on from the out weight of `node`.
+    pub(super) fn after(node: &RankNode) -> Self {
+        Self { sum: node.out_weight, lost: 0.0, error: node.weight_error }
+    }
+
+    pub(super) fn add(&mut self, weight: f64) {
+        let (sum, lost) = add_exactly(self.sum, weight);
+        self.sum = sum;
+        self.lost += lost;
+        // Adding `lost` up rounds by half of this at most.
+        self.error += self.lost.abs() * f64::EPSILON;
+    }
+
+    /// The sum and the most it may be off. One that overflows is `f64::MAX`, and may be off by as much.
+    pub(super) fn total(self) -> (f64, f64) {
+        let (total, lost) = add_exactly(self.sum, self.lost);
+        // Not finite either if the total is not.
+        let error = self.error + lost.abs();
+        if error.is_finite() { (total, error) } else { (f64::MAX, f64::MAX) }
+    }
+}
+
+/// `a + b` and what is missing from it to the exact sum (Knuth's TwoSum). The second is not finite if the sum overflows.
+fn add_exactly(a: f64, b: f64) -> (f64, f64) {
+    let sum = a + b;
+    let added = sum - a;
+    (sum, (a - (sum - added)) + (b - added))
 }
 
 pub(super) fn load_node<R: KvRead>(txn: &R, db: SubDbHandle, key: EntityKey) -> Result<Option<StoredNode>> {
@@ -380,13 +481,9 @@ pub(super) fn save_node<W: KvMut>(
 }
 
 /// Computes overflow- and underflow-proof normalized transition probabilities `(dst, prob)` summing to `1.0`,
-/// coalescing parallel edges to the same destination in deterministic ascending key order,
-/// plus the normalized out-weight sum (`0.0` if no edges, else in `[1.0, edges.len()]`).
-pub(super) fn normalized_transitions<K: Copy + Ord>(edges: &[(K, f64)]) -> (Vec<(K, f64)>, f64) {
+/// coalescing parallel edges to the same destination in deterministic ascending key order.
+pub(super) fn normalized_transitions<K: Copy + Ord>(edges: &[(K, f64)]) -> Vec<(K, f64)> {
     let max_w = edges.iter().map(|(_, w)| *w).fold(0.0f64, f64::max);
-    if max_w <= 0.0 || !max_w.is_finite() {
-        return (Vec::new(), 0.0);
-    }
     let mut scaled: Vec<(K, f64)> = Vec::with_capacity(edges.len());
     let mut norm_sum = 0.0f64;
     for &(dst, w) in edges {
@@ -394,11 +491,12 @@ pub(super) fn normalized_transitions<K: Copy + Ord>(edges: &[(K, f64)]) -> (Vec<
         norm_sum += sw;
         scaled.push((dst, sw));
     }
-    if norm_sum <= 0.0 || !norm_sum.is_finite() {
-        return (Vec::new(), 0.0);
+    // Not a number if all weights are 0 or one is infinite. No edges leave 0 here and nothing to divide by it.
+    if norm_sum.is_nan() {
+        return Vec::new();
     }
     // Coalesce parallel edges (e.g. multiple tracked relation kinds to the same `dst`) so each push
-    // updates every neighbor at most once. `norm_sum > 0.0` guarantees `scaled` is non-empty.
+    // updates every neighbor at most once.
     scaled.sort_unstable_by_key(|(dst, _)| *dst);
     let mut write = 0usize;
     for read in 1..scaled.len() {
@@ -413,7 +511,7 @@ pub(super) fn normalized_transitions<K: Copy + Ord>(edges: &[(K, f64)]) -> (Vec<
     for (_, sw) in &mut scaled {
         *sw /= norm_sum;
     }
-    (scaled, norm_sum)
+    scaled
 }
 
 pub(super) fn live_out_edges<R: KvRead>(

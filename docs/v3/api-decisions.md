@@ -43,6 +43,12 @@ Decisions for every consumer-facing API where `elmdb` v2 (`feat/elmdb-v2` @ `999
   - **Identical re-declaration:** Idempotent no-op.
   - **Compatible evolution of an existing type or relation:** Additive changes (adding optional fields, adding new indexes, adding relation endpoints, widening compatible constraints) evolve the existing definition in place using the same rules as `setSchema`, building newly added indexes according to `buildPolicy`.
   - **Incompatible re-declaration of an existing type or relation:** Changing an existing field's type, tightening an optional field to required without migration, changing a relation's cardinality/keys incompatibly, or conflicting index definitions with the same name is **refused atomically** with `EarsError('INVALID_SCHEMA')`, leaving the stored schema unchanged.
+- **What a schema change keeps:**
+  - Values of a field, type or relation that is no longer declared stay stored. They show again when it is declared with the same type. A type or field can return even when references to it dangle; `check()` then reports each one.
+  - Embeddings stay stored when their vector index is dropped or changes its dimensions. They come back when an index with the same type, name and dimensions is declared. `admin.retainedVectors()` lists them and `admin.purgeRetainedVectors(type, index)` deletes them for good.
+  - `purgeArchived(type)` makes two commits. The first destroys the entities. The second releases the definition of the type, so that a later schema may use its name and fields differently.
+  - Applying the current schema again writes nothing.
+- **Unknown keys are refused.** A schema, a query specification and every options object fail for a key that they do not know, a schema with `INVALID_SCHEMA` and the others with `INVALID_ARGUMENT`. The error names the key, where it is and the closest known one. They were ignored before, so a misspelled `unique` or `readOnly` had no effect.
 - **Reason:**
   - v2's schema language is strictly more expressive (typed fields, referential integrity, multi-field/unique/collated indexes, O(1) renames), and `apack`'s manifest-to-schema translation is already centralized in one file (`apack-host/src/database/schema.ts`'s `engineSchemaOf`).
   - `apack-host/src/database/open.ts` (`openDatabaseStore`) calls `declare` incrementally as packs register (`onRegistrationChanged`), so additive merging without archiving other packs' types is required.
@@ -70,6 +76,7 @@ Decisions for every consumer-facing API where `elmdb` v2 (`feat/elmdb-v2` @ `999
     6. **Caller handling.** A conflicting change, including maintenance that overlaps a tracked read, can refuse the first write. Elmdb reports `WRITE_CONFLICT`. Only the caller knows whether it can replay the whole operation. The [writer census](https://github.com/spankyed/apack-state/pull/165) and [failed-commit handling](https://github.com/spankyed/apack-state/blob/634de9ed/host/index.ts#L1476-L1498) give no general retry guarantee. A pure projection can reread its cursor and retry. A step whose in-memory state has advanced can stop. `DATA_REPLACED` requires adoption of the replacement (§16).
 
     7. **Drop `pendingCommitSeq()` (and provisional `CommitDelta.commitSeq`) in favor of `transactWithReceipt` + symbolic cursor placement:** Because a lazy `transact()` does not acquire the writer lock on entry, the eventual commit sequence is unknown until the first write upgrades the unit — and even after upgrade, if every write is subsequently rolled back via nested savepoints (or a later `beforeCommit` hook throws) and the empty commit is skipped (`Unit::abort`), the next commit by any process takes that sequence. Returning an in-unit provisional sequence invites callers to filter self-writes or call `admin.durable(seq)` against a sequence that another process can reuse, silently dropping a foreign change. Therefore **v3 removes `pendingCommitSeq()` from every public surface** (`EarsEngine`, `EarsDatabase`, `TypedEars`, and the native binding — replacing `watch.ts:431`'s active-unit guard with `database.inUnit()`, covering zero-write lazy `transact()` as required by `watch.spec.ts`, and migrating `engine.ts:756`'s observer sequence from `pendingCommitSeq()` to the native commit receipt) **and removes provisional `CommitDelta.commitSeq`** (§12):
+       - `setEmbeddings` joins the unit like any other write, so an entity and its embedding commit together. Write the source fields first: a later edit of one retires the embedding.
        - A batch inside a transaction returns its created IDs with `commitSeq: null` and `txnid: 0`. The write observer omits the sequence until the outer transaction commits. Use the outer receipt for durability checks.
        - **In-unit cursor placement** (`apack-sdk/src/runtime/projections.ts`'s `inWrite` hook, `chunk` `changed.done`, and chunk-0 full-pass start `pass`, which previously called `nextSequence()` inside a write) uses **symbolic cursor targets** on `admin.advanceCursor(token, value)` — `'thisCommit'` (resolved at unit commit finalization from `Tx::commit_seq()`) and `'readsFrom'` (resolved from `Tx::reads_from()`) on both `value.position` and `value.pass` (§14) — without ever exposing a provisional integer to JS.
        - **Post-commit exact sequences & durability gate (`spankyed/apack-state#187` §4):** `engine.transactWithReceipt<T>(fn, opts?: { readonly runBeforeCommit?: boolean }): { readonly value: T; readonly seq: number | null; readonly readSeq: number; readonly durable: boolean }`, where:
@@ -148,6 +155,8 @@ Decisions for every consumer-facing API where `elmdb` v2 (`feat/elmdb-v2` @ `999
 - **v1:** Chainable `engine.write(id).set(k, v).setMany(obj).append(...).merge(...).delete(k).link(...).unlink(...).trash().restore().destroy()`.
 - **v2:** Direct `engine.create` / `patch` / `unset` / `trash` / `restore` / `destroy` / `link` / `unlink` plus atomic `engine.batch((b) => ...)` compiling to a single zero-copy `EWB2` binary frame with intra-batch `BatchSlot` references.
 - **Decision:** **Keep v2's write surface (plus `upsert` from §3). Do not restore the chainable `write(id)` builder.**
+- **Removing links:** `unlink(source, relKind, target)` needs all three arguments. `unlinkAll(source, relKind)` removes every link of a kind. With a missing target, `unlink` used to remove them all.
+- **Writes that change nothing:** A patch to equal values, or an `unset` of a field without a value, makes no commit, runs no hook and adds no feed entry.
 - **Reason:** v1's chainable `write(id)` hid per-call FFI crossings and atomicity boundaries; v2's `batch(b => ...)` makes single-crossing atomic batches explicit and supports create-and-link via `BatchSlot`. Although `.write(` has `98` hits across `29` files, all pack calls funnel through `@apackdev/sdk/ears` / `#generated/ears` and translate mechanically.
 
 ### 8. Query Surface (`query(type)` + `pickOne` vs `query.of(type)` + `first(fields)`)
@@ -156,6 +165,9 @@ Decisions for every consumer-facing API where `elmdb` v2 (`feat/elmdb-v2` @ `999
 - **v2:** `engine.query.of('Note', { includeTrashed? })`, `.ofTypes(...)`, `.ids(...)`, `.allEntities(...)`, `.first(fields)` / `.all(fields)` returning `ProjectedEntityRow<TResult, TKey>`.
 - **Decision:** **Keep v2's `QueryRoot` and `QueryBuilder`.**
   - `orderById()` sorts external IDs lexicographically through the `externalId` wire order. The existing `entityKey` and `id` wire orders retain physical key order. Unfiltered queries can seek in the global `ext_id` tree and check type and trash visibility before applying the offset and limit. `EXPLAIN` reports `order_pushdown: ext_id` for this plan. A sparse type can be cheaper to scan and sort locally. Literal ID lists keep their multiplicity through the local sort.
+  - A filter value that the field can never hold, such as text for a number, fails with `INVALID_ARGUMENT` rather than finding nothing. So does an operator that holds `undefined`.
+  - `ranked()` and other uses of a rank index fail with `INDEX_NOT_READY` until its scores have been computed once. `flush()`, `rebuild()`, `driveBackgroundWork()` and `autoMaintain` compute them. A new index used to rank everything at zero.
+  - A text search with `prefix` finds every word that starts with a word of the query. One that is too broad for the heap budget fails with `RESOURCE_LIMIT`, and never leaves words out.
   - Implicit slices of literal IDs, hops and shortest paths preserve the input sequence. The wire order `input` uses an opaque positional continuation. Use `afterCursor()` with that continuation, or specify an explicit sort for manual keysets. Pin the read across pages when the underlying list can change.
   - Local predicates see the full values. Field selection and UTF-8 previews apply to accepted rows, including watch deliveries.
   - Mixed queries bind a field by name when an archived type stores it at a different slot. Live declarations determine literal coercion even if an archived kind differs. Conflicting live declarations and conflicting explicitly selected types still require a narrower scope.
@@ -177,7 +189,7 @@ Decisions for every consumer-facing API where `elmdb` v2 (`feat/elmdb-v2` @ `999
 - **v1:** `findRelations({ kind?, source?, target? })`, `getRelation(id)`, `updateRelation(id, patch)`, `removeRelation(id)`.
 - **v2:** `getEdges(id, { relKind?, dir? })`.
 - **Decision:** **Keep v2's `getEdges(id, opts)`, extended with optional `targetId?: string` in `GetEdgesOptions`.**
-- **Reason:** Only `6` files call `findRelations`. Adding optional `targetId?: string` lets callers like `apack-state/checks/store-elmdb.mts` check a specific `(source, kind, target)` edge directly in one lookup without scanning all outgoing edges or inviting unfiltered full-graph scans.
+- **Reason:** Only `6` files call `findRelations`. Adding optional `targetId?: string` lets callers like `apack-state/checks/store-elmdb.mts` check a specific `(source, kind, target)` edge without reading all outgoing edges. The lookup walks both ends at once and takes about as many steps as the shorter list has entries. It also does not invite unfiltered full-graph scans.
 
 ### 10. Catalog and Entity Counts (`catalog()` / `countEntities()` vs `stats().typeCounts`)
 
@@ -259,6 +271,7 @@ The database keeps the most recent catalog transition and at most 65,535 eligibl
        - **No cursor lease in `elmdb`:** Leases introduce wall-clock TTL/heartbeat failure modes (sleep/pause false expiry and crash zombies) into a crash-instant storage engine. Hardwood's `Tx::advance(name, after, seq)` CAS (`CURSOR_MOVED`) already guarantees crash-safe correctness even if two consumers race.
        - **Single-consumer ownership on the `apack` side:** Today `apack` has one production call site that installs projections (`createHostRuntime` in `apack-host/src/services/index.ts`, called by `openAppStore` in `monorepo/packages/server/src/runtime/index.ts`), and `_installProjections` in `apack-sdk/src/runtime/projections.ts` already enforces an in-process duplicate-install guard. Because the single-instance lock covers the server process only, nothing currently enforces that no other production code path installs projections; **owed `apack`-side rule:** add a spec or `check:specifiers`-style guard that fails if production code outside `createHostRuntime` installs projections.
        - **SDK catch-up retry and `OwnUnits`:** Today `pass()` in `apack-sdk/src/runtime/projections.ts` catches any non-`CLOSED` error, logs it, breaks out of that projection's loop, and tries again on the next catch-up trigger. Under v3, `pass()` retries `CURSOR_MOVED` and `WRITE_CONFLICT` at once, a bounded number of times and without logging an error, in a fresh unit that re-reads the cursor; every other error keeps today's behaviour. `OwnUnits` remains strictly an in-memory optimization, never a durability requirement.
+- **What the feed leaves out.** `setEmbeddings` adds no feed entry and runs no `beforeCommit` hook, inside a transaction or on its own. An embedding is computed from fields whose changes the feed already reports, and an entry would make a consumer that computes embeddings from the feed trigger itself. Live queries over the vector index do rerun.
 - **Journal budget.** Hardwood's production `FEED_CAP` is 64 MiB (four 16 MiB segments). Checkpointing trims at segment boundaries. The test-only `DatabaseOptions.unsafeTestFeedCapSegments` overrides this in segments. Production callers share the default, since any process can checkpoint. The separate elmdb feed tree needs its own pruning policy.
 
 
@@ -297,16 +310,16 @@ V3 has no in-place upgrade from LMDB. Keep the original directory, a backup and 
 3. **Verify before switching.** Run `elmdb inspect NEW_DIR` and `elmdb check NEW_DIR`. The latter compares derived indexes with primary state. Compare the schema, per-type counts and application queries against the source as well. A consistent index cannot tell you that an export omitted rows.
 4. **Switch writers together.** Point all readers and writers at the new directory. Keep the old copy for rollback. Once writes resume, account for any new changes before going back. For existing Hardwood databases, also review [rank index compatibility](seam.md#51-pagerank-convergence-and-compatibility) before rebuilding.
 
-For a **v3-to-v3** transfer, `elmdb dump SOURCE_DIR DUMP_FILE` creates a new JSON file outside the database. `elmdb load DUMP_FILE NEW_DIR` accepts only dump version 3. The loader uses temporary space for multi-pass restore of entities, relations and vectors. Use a new or empty directory separate from the source and dump file. The destination cannot be a symlink.
+For a **v3-to-v3** transfer, `elmdb dump SOURCE_DIR DUMP_FILE` creates a new JSON file outside the database. `elmdb load DUMP_FILE NEW_DIR` accepts only dump version 4. The loader uses temporary space for multi-pass restore of entities, relations and vectors. Use a new or empty directory separate from the source and dump file. The destination cannot be a symlink.
 
 The loader rebuilds derived indexes, flushes the staged database and publishes it atomically. It restores only projection cursors that had caught up at export. Consumers with a lagging cursor or an unfinished pass must start a fresh pass. Run the same verification steps after loading.
 
 | Identifier | V3 value | What it identifies |
 | --- | --- | --- |
 | Hardwood file format | `8` | Storage pages and journal |
-| `DB_FORMAT_VERSION` | `9` | elmdb's internal database layout |
+| `DB_FORMAT_VERSION` | `10` | elmdb's internal database layout |
 | `DATABASE_FORMAT` | `elmdb/3` | Database identifier exposed by `@elmdb/ears` |
-| `DUMP_FORMAT_VERSION` | `3` | Logical JSON export accepted by `load` |
+| `DUMP_FORMAT_VERSION` | `4` | Logical JSON export accepted by `load` |
 
 The [accepted Hardwood contract](seam.md#42-accepted-contract-for-v3) covers new and existing databases, page size, read-only opens and backup behavior.
 

@@ -140,7 +140,9 @@ impl<S: KvStore> ProjectionRegistry<S> {
 
     /// Computes the effective `BuildState` for `def` in snapshot `txn`, deriving
     /// `BuildState::Rebuilding` whenever an `Order` index's persisted ICU collator stamp no longer
-    /// matches the current binary's ICU/CLDR stamp (even on read-only handles!).
+    /// matches the current binary's ICU/CLDR stamp (even on read-only handles!), and
+    /// `BuildState::Building` for a `Rank` index whose scores have never been computed. Such an index
+    /// holds every node, so both of its bounds are the last key.
     pub fn effective_build_state<C: Clock, R: KvRead>(
         &self,
         txn: &R,
@@ -149,6 +151,14 @@ impl<S: KvStore> ProjectionRegistry<S> {
         def: &IndexDef,
     ) -> Result<BuildState> {
         let state = read_build_state(txn, dbs, def.id)?.unwrap_or(BuildState::Ready);
+        if matches!(def.kind, IndexKind::Rank { .. })
+            && state.is_ready()
+            && let Some(db) = txn.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT)?
+            && rank::is_unscored(txn, db)?
+        {
+            let end = max_type_key(txn, dbs, def.type_id)?.unwrap_or(EntityKey(0));
+            return Ok(BuildState::Building { built_up_to: end, high_water: end });
+        }
         if let IndexKind::Order { locale, .. } = &def.kind
             && matches!(state, BuildState::Ready | BuildState::Building { .. })
         {
@@ -408,6 +418,9 @@ impl<S: KvStore> ProjectionRegistry<S> {
             let (ro, schema) = engine.begin_read_pinned()?;
             let dbs = engine.dbs();
             for def in &schema.indexes {
+                if matches!(def.kind, IndexKind::Rank { .. }) {
+                    continue; // `rank::drain_rank_chunk` finishes these.
+                }
                 match self.effective_build_state(&ro, engine, &dbs, def)? {
                     BuildState::Rebuilding { .. } => rebuilding_ids.push(def.id),
                     BuildState::Building { .. } => {
@@ -550,13 +563,16 @@ impl<S: KvStore> ProjectionRegistry<S> {
         Ok(chunks)
     }
 
-    /// Rebuilds one index (or all indexes when `target == None`) from scratch into a fresh staging
-    /// `SubDbSlot` via atomic ping-pong `swap_index_slot` (leaving the live slot intact on failure!).
+    /// Rebuilds one index, or all of them without `target`, from scratch into a new tree that then replaces the old
+    /// one. After a failure the old tree is still in use.
+    ///
+    /// Value, order and trigram indexes are built in several commits. A text, rank or vector index is built in one,
+    /// which holds the write lock for as long as the build takes.
     pub fn rebuild<C: Clock>(&self, engine: &Engine<S, C>, target: Option<IndexId>) -> Result<usize> {
         Ok(self.rebuild_with_receipt(engine, target)?.0)
     }
 
-    /// Like `rebuild`, also returning the atomic `MaintReceipt` captured inside the final slot-swap txn.
+    /// Like `rebuild`, also returning the atomic `MaintReceipt` of the commit that swapped the last tree.
     pub fn rebuild_with_receipt<C: Clock>(
         &self,
         engine: &Engine<S, C>,
@@ -594,6 +610,10 @@ impl<S: KvStore> ProjectionRegistry<S> {
     }
 
     /// Differential verifier proving `derived == rebuild(primary)` byte-for-byte for every Ready index!
+    ///
+    /// Text, trigram, rank and vector entries depend on many rows. They are not compared with a replay of the code
+    /// that maintains them, which would repeat its mistakes, but with a computation over all rows. For a text index
+    /// it uses temporary files, as a rebuild does.
     pub fn check<C: Clock>(&self, engine: &Engine<S, C>, target: Option<IndexId>) -> Result<CheckReport> {
         let dbs = engine.dbs();
         engine.with_read_pinned_kept(|txn, schema| {
@@ -608,7 +628,8 @@ impl<S: KvStore> ProjectionRegistry<S> {
                 }
                 found_target = true;
                 let state = self.effective_build_state(txn, engine, &dbs, def)?;
-                if !state.is_ready() {
+                // A rank index that still waits for its scores can be verified like any other.
+                if !state.is_ready() && !matches!(def.kind, IndexKind::Rank { .. }) {
                     report.mismatches.push(IndexMismatch {
                         index_id: def.id,
                         index_name: def.name.clone(),
@@ -632,16 +653,6 @@ impl<S: KvStore> ProjectionRegistry<S> {
                     report.checked_indexes += 1;
                     continue;
                 }
-                if matches!(def.kind, IndexKind::Vector { .. }) {
-                    report.mismatches.push(IndexMismatch {
-                        index_id: def.id,
-                        index_name: def.name.clone(),
-                        detail: "vector index cannot be verified: no ExternalProjection registered for Vector".into(),
-                    });
-                    report.checked_indexes += 1;
-                    continue;
-                }
-
                 if matches!(def.kind, IndexKind::Value { .. } | IndexKind::Order { .. }) {
                     let mut m = self.check_per_entity_streaming(txn, &dbs, def, actual_db, 16)?;
                     if let IndexKind::Value { fields, unique: true, .. } = &def.kind
@@ -657,17 +668,21 @@ impl<S: KvStore> ProjectionRegistry<S> {
                     continue;
                 }
 
-                // Rebuild into an isolated in-memory overlay using the exact same projection apply code.
-                let synth_handle = SubDbHandle::from_raw(u32::MAX);
-                let mut overlay = MemCheckTxn::new(txn, synth_handle);
-                let keys = scan_type_keys(txn, &dbs, def.type_id)?;
-                for ek in keys {
-                    if let Some(row) = read_packed_row(txn, &dbs, ek)? {
-                        self.apply_builtin_delta(&mut overlay, &dbs, def, synth_handle, ek, (None, Some(&row)))?;
+                let mut m = match &def.kind {
+                    IndexKind::Text { fields } => {
+                        let expected = text::sorted_entries(txn, &dbs, def.type_id, fields)?;
+                        diff_subdb_against_expected(txn, actual_db, expected, def.id, &def.name, 16)?
                     }
-                }
-                let expected = overlay.into_map();
-                let mut m = diff_subdb_against_expected(txn, actual_db, &expected, def.id, &def.name, 16)?;
+                    IndexKind::Trigram { fields } => {
+                        let expected = trigram::expected_entries(txn, &dbs, def.type_id, fields)?.into_iter().map(Ok);
+                        diff_subdb_against_expected(txn, actual_db, expected, def.id, &def.name, 16)?
+                    }
+                    _ => vec![IndexMismatch {
+                        index_id: def.id,
+                        index_name: def.name.clone(),
+                        detail: "vector index cannot be verified: no ExternalProjection registered for Vector".into(),
+                    }],
+                };
                 report.mismatches.append(&mut m);
                 report.checked_indexes += 1;
             }
@@ -837,25 +852,32 @@ impl<S: KvStore> ProjectionRegistry<S> {
 
     /// Streaming sub-DB key/value byte statistics across every declared index (O(1) RAM!).
     pub fn stats<C: Clock>(&self, engine: &Engine<S, C>) -> Result<Vec<ProjectionStats>> {
-        let (txn, schema) = engine.begin_read_pinned()?;
-        let mut out = Vec::with_capacity(schema.indexes.len());
-        for def in &schema.indexes {
-            let mut entry_count = 0u64;
-            let mut key_bytes = 0u64;
-            let mut value_bytes = 0u64;
-            if let Some(db) = txn.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT)? {
-                let mut cur = txn.cursor(db)?;
-                let mut step = cur.first()?;
-                while let Some((k, v)) = step {
-                    entry_count += 1;
-                    key_bytes += k.len() as u64;
-                    value_bytes += v.len() as u64;
-                    step = cur.next()?;
+        engine.with_read_pinned(|txn, schema| {
+            let mut out = Vec::with_capacity(schema.indexes.len());
+            for def in &schema.indexes {
+                let mut entry_count = 0u64;
+                let mut key_bytes = 0u64;
+                let mut value_bytes = 0u64;
+                if let Some(db) = txn.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT)? {
+                    let mut cur = txn.cursor(db)?;
+                    let mut step = cur.first()?;
+                    while let Some((k, v)) = step {
+                        entry_count += 1;
+                        key_bytes += k.len() as u64;
+                        value_bytes += v.len() as u64;
+                        step = cur.next()?;
+                    }
                 }
+                out.push(ProjectionStats {
+                    index_id: def.id,
+                    name: def.name.clone(),
+                    entry_count,
+                    key_bytes,
+                    value_bytes,
+                });
             }
-            out.push(ProjectionStats { index_id: def.id, name: def.name.clone(), entry_count, key_bytes, value_bytes });
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 }
 
@@ -1487,6 +1509,44 @@ mod streaming_check_tests {
         .unwrap();
         let rep_capped = reg.check(&eng, Some(idx_def.id)).unwrap();
         assert_eq!(rep_capped.mismatches.len(), 16, "total mismatches must cap at 16: {:?}", rep_capped.mismatches);
+    }
+
+    #[test]
+    fn check_finds_a_miscount_that_the_write_code_makes_on_every_insert() {
+        use elmdb_engine::{Engine, RawSchema};
+        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
+        use elmdb_wire::{CanonicalValue, WireOp};
+
+        let registry = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+        let store = SimKvStore::new(SimKvConfig::default());
+        let engine = Engine::open_with_projections(store, SimClock::new(1), Arc::clone(&registry) as _).unwrap();
+        let schema: RawSchema = serde_json::from_value(serde_json::json!({
+            "types": {"Note": {"fields": {"text": {"type": "string"}}, "indexes": {
+                "words": {"kind": "text", "fields": [["text", 100]]},
+                "parts": {"kind": "trigram", "fields": ["text"]},
+            }}},
+            "relations": {},
+        }))
+        .unwrap();
+        engine.set_schema(&schema).unwrap();
+        let create = |name: &str| WireOp::Create {
+            type_name: "Note".into(),
+            external_id: Some(name.into()),
+            fields: vec![("text".into(), CanonicalValue::String("some words".into()))],
+        };
+        let mismatches = |index: &str| {
+            let id = engine.schema().indexes.iter().find(|def| def.name == index).unwrap().id;
+            registry.check(&engine, Some(id)).unwrap().mismatches
+        };
+        crate::state::MISCOUNT_WRITES.set(true);
+        engine.execute_batch(&[create("a"), create("b")]).unwrap();
+        let (words, parts) = (mismatches("words"), mismatches("parts"));
+        crate::state::MISCOUNT_WRITES.set(false);
+        assert!(!words.is_empty(), "the text index counts more documents than there are");
+        assert!(!parts.is_empty(), "the trigram index counts more documents than there are");
+
+        registry.rebuild(&engine, None).unwrap();
+        assert_eq!((mismatches("words"), mismatches("parts")), (vec![], vec![]));
     }
 
     #[test]

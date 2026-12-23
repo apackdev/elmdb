@@ -229,7 +229,14 @@ fn hnsw_generation_filter_prevents_stale_hits_on_update_trash_destroy() {
 fn live_lmdb_vec_pending_survives_reopen_and_ping_pong_compaction_reclaims_tombstones() {
     let dir = tempfile::tempdir().unwrap();
     let idx_id;
-    let query = vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    // Distinct directions, because equal vectors would share one graph node.
+    let vector = |i: usize, sign: f32| {
+        let mut v = vec![0.0f32; 8];
+        v[i % 8] = sign;
+        v[(i + 1) % 8] = sign * 0.25 * (i / 8) as f32;
+        v
+    };
+    let query = vector(16, 1.0);
 
     // Open #1: create entities and write embeddings WITHOUT flushing!
     {
@@ -250,9 +257,7 @@ fn live_lmdb_vec_pending_survives_reopen_and_ping_pong_compaction_reclaims_tombs
                 }])
                 .unwrap();
             let k = engine.get_row(&format!("p-{i}")).unwrap().unwrap().key;
-            let mut v = vec![0.0f32; 8];
-            v[i % 8] = 1.0;
-            set_entity_embeddings(&engine, idx_id, k, std::slice::from_ref(&v)).unwrap();
+            set_entity_embeddings(&engine, idx_id, k, &[vector(i, 1.0)]).unwrap();
         }
         assert_eq!(stats(&engine, idx_id).unwrap().pending_count, 20);
     }
@@ -277,9 +282,7 @@ fn live_lmdb_vec_pending_survives_reopen_and_ping_pong_compaction_reclaims_tombs
         // Overwrite 10 entities to generate 10 dead HNSW nodes.
         for i in 0..10 {
             let k = engine.get_row(&format!("p-{i}")).unwrap().unwrap().key;
-            let mut v = vec![0.0f32; 8];
-            v[(i + 1) % 8] = 1.0;
-            set_entity_embeddings(&engine, idx_id, k, std::slice::from_ref(&v)).unwrap();
+            set_entity_embeddings(&engine, idx_id, k, &[vector(i, -1.0)]).unwrap();
         }
         flush(&engine, idx_id).unwrap();
         assert_eq!(stats(&engine, idx_id).unwrap().dead_nodes, 10);
@@ -496,7 +499,7 @@ fn review_regression_rank_duplicate_rel_and_extreme_weights_and_wrong_index_kind
 }
 
 #[test]
-fn review_regression_vec_tombstone_dominance_trash_restore_and_drop_purge() {
+fn review_regression_vec_tombstone_dominance_trash_restore_and_drop_retention() {
     use elmdb_storage::KvRead;
 
     let (engine, reg) = open_sim(BuildPolicy::EagerInSchemaChange);
@@ -580,14 +583,20 @@ fn review_regression_vec_tombstone_dominance_trash_restore_and_drop_purge() {
         assert_eq!(hits.len(), 1, "restored entity must recover its primary embeddings!");
     }
 
-    // P0 #5: Dropping the vector index in set_schema must purge all entries from `dbs.embeddings`!
+    // Dropping the vector index keeps the 20 embeddings that callers supplied, and destroying their
+    // entities releases them.
     let mut dropped = vec_and_rank_schema("sq8", 8);
     dropped.types.get_mut("Doc").unwrap().indexes.remove("emb");
     engine.set_schema(&dropped).unwrap();
-    {
+    let stored = || {
         let (txn, _) = engine.begin_read_pinned().unwrap();
-        assert_eq!(txn.entries(engine.dbs().embeddings).unwrap(), 0, "dropped vector index leaked primary embeddings!");
-    }
+        txn.entries(engine.dbs().embeddings).unwrap()
+    };
+    assert_eq!(stored(), 20, "dropping a vector index must not delete caller data");
+    let dels: Vec<WireOp> =
+        (160..180).map(|i| WireOp::Destroy { target: EntityTarget::ExternalId(format!("v-{i}")) }).collect();
+    engine.execute_batch(&dels).unwrap();
+    assert_eq!(stored(), 0, "destroyed entities leaked retained embeddings");
 }
 
 #[test]

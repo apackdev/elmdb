@@ -9,7 +9,7 @@
 
 An embedded database for Node.js and Electron, with search, vectors, graphs and live queries built in. It runs inside your app with no server, so you don't need a separate search index or custom cache invalidation. Written in pure Rust on top of `hardwood` (zero LMDB, zero C database dependencies).
 
-- **Zero-dependency wire protocol:** Atomic `elmdb-wire` (`EWB2`) binary write batches in a single FFI crossing — no MsgPack or JSON serialization overhead on writes.
+- **Zero-dependency wire protocol:** A batch crosses into Rust once, as one compact binary frame (`EWB2`), and commits atomically.
 - **Unified search & ranking:** BM25F full-text search (with WAND/block-max), trigram/Levenshtein fuzzy & regex matching, covering `INCLUDE`/`previewField` value indexes, native Hardwood-backed HNSW vector search, and hybrid RRF / linear score fusion.
 - **Graphs:** Multi-hop BFS, shortest paths, Personalized PageRank, Leiden communities, SCC, topological sort, Jaccard & Adamic-Adar similarity.
 - **Sans-I/O live queries & closure watches:** Coarse-to-fine read-dependency tracking (`query.watch*`) plus `hardwood` tracked-read closure watches (`engine.watch(read, heard)`), 128-bit declarative deduplication, adaptive throttling, and native cross-process wakeups — with zero hidden background timer threads.
@@ -63,6 +63,9 @@ console.log(found.hits);
 db.close();
 ```
 
+The scores of a `rank` index are computed after the commit, by `db.flush()` or `db.driveBackgroundWork()`. Until one of
+them has done so once, a query that uses the index fails with `INDEX_NOT_READY`.
+
 ## Through `@elmdb/ears`
 
 `@elmdb/ears` is the zero-dependency, strongly-typed fluent TypeScript facade over `elmdb`: immutable algebraic `QueryBuilder`, atomic `batch(...)`, engine-native `beforeCommit` savepoint hooks, clock-driven sans-I/O live watches, and compile-time typed facades via `defineEars`.
@@ -105,6 +108,10 @@ const incoming = ears.query.ids(['note-1']).hops({ relKinds: ['refs'], dir: 'in'
 ears.admin.close();
 ```
 
+### Linking the same pair twice
+
+In a `manyToMany` relation, every `link` adds a link, even between two entities that are already linked, and one `unlink` removes them all. For at most one link per pair, call `getEdges(source, { relKind, targetId })` and then `link` inside one `transact`. The other cardinalities refuse the second link with `RELATION_ALREADY_EXISTS`.
+
 ## Status & Platform Support
 
 Both `elmdb` and `@elmdb/ears` are built from source in this workspace (not yet published to npm).
@@ -126,15 +133,17 @@ Keep read, transaction, batch, hook and watch-read callbacks synchronous. Start 
 
 A watch barrier requested inside a pinned read checks the published head once the outermost read returns. Direct and admin rebuilds notify every engine sharing the database handle when maintenance finishes.
 
-- **MVCC snapshots:** Readers never block writers; `read()` and `transact({ readOnly: true })` run zero-hop on the owner thread in one snapshot, while `queryAsync`, `checkAsync`, `rebuildAsync`, `backupAsync`, and `flushAsync` run on Node's worker pool without blocking the event loop.
+- **Snapshots:** Every read sees one consistent snapshot. `read()` and `transact({ readOnly: true })` run on the calling thread. `queryAsync`, `checkAsync` and `backupAsync` run on worker threads with their own readers, so they block neither the event loop nor your writes.
+- **One writer at a time:** `rebuildAsync` and `flushAsync` also run on worker threads, but they write. A synchronous write made meanwhile waits on the calling thread until the writer is free. A write in another process has the same effect.
 - **Decoupled crash-safe durability (`hardwood`):** Commits return deterministic receipts (`transactWithReceipt`), non-blocking durability queries (`admin.durable(seq)`), off-thread coalesced durability waits (`admin.waitDurable(seq)`), history-guarded transactions (`{ holds: seq }`), and automatic crash-tail reporting (`openReport.restored`).
-- **Deterministic Simulation Testing (DST):** The entire engine runs against `elmdb-sim`'s fault-injecting storage substrate and `hardwood` to prove linearizability, crash recovery, index equivalence, and zero-false-negative watch invalidation.
+- **Deterministic simulation testing:** The engine runs against `elmdb-sim`, an in-memory store that injects crashes, power loss and failed syncs, as well as against `hardwood`. Randomized tests compare its answers with a simple reference model, its indexes with a full scan, and its live watches with fresh queries. [Testing](docs/architecture/testing.md) says what each tier covers.
 
 ## Docs
 
 - [`docs/v3/api-decisions.md`](docs/v3/api-decisions.md) & [`docs/v3/seam.md`](docs/v3/seam.md): elmdb v3 consumer contract and `hardwood` storage seam.
 - [`docs/architecture/v2-design.md`](docs/architecture/v2-design.md): core architecture, algorithms, query IR, wire format, and verification strategy.
 - [`docs/README.md`](docs/README.md): full documentation map.
+- [`CONTRIBUTING.md`](CONTRIBUTING.md): how to make a change, and where to start reading.
 - [`CLAUDE.md`](CLAUDE.md): workspace layout, invariants, and developer checks.
 
 ## Develop

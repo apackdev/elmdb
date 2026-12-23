@@ -452,6 +452,27 @@ where
     Ok(LogicalPlan { root: node, cursor_identity })
 }
 
+/// Alternatives for the value of one field are a list of values, which an index can answer.
+fn any_of(alternatives: Vec<FilterExpr>) -> FilterExpr {
+    let field_of = |part: &FilterExpr| match part {
+        FilterExpr::Eq(field, _) | FilterExpr::In(field, _) | FilterExpr::IsNull(field) => Some(*field),
+        _ => None,
+    };
+    let Some(field) = alternatives.first().and_then(field_of) else { return FilterExpr::Or(alternatives) };
+    if alternatives.iter().any(|part| field_of(part) != Some(field)) {
+        return FilterExpr::Or(alternatives);
+    }
+    let mut values = Vec::with_capacity(alternatives.len());
+    for part in alternatives {
+        match part {
+            FilterExpr::Eq(_, value) => values.push(value),
+            FilterExpr::In(_, more) => values.extend(more),
+            _ => values.push(CanonicalValue::Null),
+        }
+    }
+    FilterExpr::In(field, values)
+}
+
 pub(super) fn compile_filter<F>(
     schema: &CompiledSchema,
     scope: TypeScope<'_>,
@@ -464,43 +485,50 @@ where
 {
     Ok(match expr {
         QueryFilter::Eq { field, value } => {
-            let (fid, fkind) = resolve_field_def(schema, scope, field)?;
-            FilterExpr::Eq(fid, lit.coerce(value, Some(fkind), resolve_ext_id)?)
+            let field = resolve_filter_field(schema, scope, field)?;
+            field.equal_to(value, lit, resolve_ext_id)?.into_filter(field.id)
         }
         QueryFilter::Ne { field, value } => {
-            let (fid, fkind) = resolve_field_def(schema, scope, field)?;
-            FilterExpr::Ne(fid, lit.coerce(value, Some(fkind), resolve_ext_id)?)
+            let field = resolve_filter_field(schema, scope, field)?;
+            match field.equal_to(value, lit, resolve_ext_id)?.into_filter(field.id) {
+                FilterExpr::Eq(field, value) => FilterExpr::Ne(field, value),
+                equal => FilterExpr::Not(Box::new(equal)),
+            }
         }
         QueryFilter::In { field, values } => {
-            let (fid, fkind) = resolve_field_def(schema, scope, field)?;
-            let mut vs = Vec::with_capacity(values.len());
+            let field = resolve_filter_field(schema, scope, field)?;
+            let mut listed = Vec::with_capacity(values.len());
+            let mut others = Vec::new();
             for v in values {
-                vs.push(lit.coerce(v, Some(fkind), resolve_ext_id)?);
+                match field.equal_to(v, lit, resolve_ext_id)? {
+                    StoredForms::Listed(forms) => listed.extend(forms),
+                    same_ids => others.push(same_ids.into_filter(field.id)),
+                }
             }
-            FilterExpr::In(fid, vs)
+            let listed = FilterExpr::In(field.id, listed);
+            if others.is_empty() {
+                listed
+            } else {
+                others.push(listed);
+                FilterExpr::Or(others)
+            }
         }
         QueryFilter::Range { field, low, high } => {
-            let (fid, fkind) = resolve_field_def(schema, scope, field)?;
-            FilterExpr::Range {
-                field: fid,
-                low: match low {
-                    Some((v, inc)) => Some((lit.coerce(v, Some(fkind), resolve_ext_id)?, *inc)),
-                    None => None,
-                },
-                high: match high {
-                    Some((v, inc)) => Some((lit.coerce(v, Some(fkind), resolve_ext_id)?, *inc)),
-                    None => None,
-                },
-            }
+            let field = resolve_filter_field(schema, scope, field)?;
+            let mut bound = |end: &Option<(serde_json::Value, bool)>| -> Result<Option<(CanonicalValue, bool)>> {
+                let Some((value, inclusive)) = end else { return Ok(None) };
+                Ok(Some((field.bound(value, lit, resolve_ext_id)?, *inclusive)))
+            };
+            FilterExpr::Range { field: field.id, low: bound(low)?, high: bound(high)? }
         }
         QueryFilter::StartsWith { field, prefix } => {
-            FilterExpr::StartsWith(resolve_field_id(schema, scope, field)?, prefix.clone())
+            FilterExpr::StartsWith(resolve_filter_field(schema, scope, field)?.has_text("startsWith")?, prefix.clone())
         }
         QueryFilter::Contains { field, needle } => {
-            FilterExpr::Contains(resolve_field_id(schema, scope, field)?, needle.clone())
+            FilterExpr::Contains(resolve_filter_field(schema, scope, field)?.has_text("contains")?, needle.clone())
         }
         QueryFilter::Regex { field, pattern } => {
-            FilterExpr::Regex(resolve_field_id(schema, scope, field)?, pattern.clone())
+            FilterExpr::Regex(resolve_filter_field(schema, scope, field)?.has_text("regex")?, pattern.clone())
         }
         QueryFilter::IsNull { field } => FilterExpr::IsNull(resolve_field_id(schema, scope, field)?),
         QueryFilter::IsPresent { field } => FilterExpr::IsPresent(resolve_field_id(schema, scope, field)?),
@@ -523,7 +551,7 @@ where
             for f in filters {
                 out.push(compile_filter(schema, scope, f, lit, resolve_ext_id)?);
             }
-            FilterExpr::Or(out)
+            any_of(out)
         }
         QueryFilter::Not { filter } => {
             FilterExpr::Not(Box::new(compile_filter(schema, scope, filter, lit, resolve_ext_id)?))

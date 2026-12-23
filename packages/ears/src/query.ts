@@ -8,6 +8,30 @@ import type { QueryTerminal } from 'elmdb/protocol/QueryTerminal.js';
 import type { EarsDatabase, EdgeDirection, FusionMethod, SortDirection } from './database.ts';
 import { EarsError, toEarsError } from './errors.ts';
 import type { EarsOperationObserver } from './observer.ts';
+import {
+  ASYNC_QUERY_KEYS,
+  checkOptions,
+  DEGREES_ASYNC_KEYS,
+  DEGREES_KEYS,
+  FUSE_KEYS,
+  HAS_LINK_KEYS,
+  HITS_ASYNC_KEYS,
+  HITS_KEYS,
+  HOPS_KEYS,
+  KEYSET_CURSOR_KEYS,
+  LEIDEN_KEYS,
+  ORDER_BY_KEYS,
+  PPR_KEYS,
+  RECENCY_KEYS,
+  RESULT_KEYS,
+  SEARCH_KEYS,
+  SHORTEST_PATH_KEYS,
+  SIMILARITY_KEYS,
+  SOURCE_KEYS,
+  WATCH_HITS_KEYS,
+  WATCH_KEYS,
+  WATCH_ROWS_KEYS,
+} from './options.ts';
 import type { WatchHandle, WatchOptions, WatchPump, UnindexedWalkWarning } from './watch.ts';
 
 const TYPED_ARRAY_PROTO = Object.getPrototypeOf(Uint8Array.prototype) as object;
@@ -16,9 +40,19 @@ const TYPED_ARRAY_BUFFER_GETTER = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PR
 const TYPED_ARRAY_BYTE_OFFSET_GETTER = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, 'byteOffset')?.get;
 const TYPED_ARRAY_BYTE_LENGTH_GETTER = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, 'byteLength')?.get;
 const DATE_GET_TIME = Date.prototype.getTime;
+/** Node's own type checks where there are any: they need no exception to say no, as the getters below do. */
+const NODE_TYPES = (globalThis as {
+  process?: { getBuiltinModule?(id: string): { types?: NodeTypeChecks } | undefined };
+}).process?.getBuiltinModule?.('node:util')?.types;
+
+interface NodeTypeChecks {
+  isDate(value: unknown): boolean;
+  isAnyArrayBuffer(value: unknown): boolean;
+}
 
 function asRealDateMs(value: unknown): number | null {
   if (value === null || typeof value !== 'object') return null;
+  if (NODE_TYPES && !NODE_TYPES.isDate(value)) return null;
   try {
     return DATE_GET_TIME.call(value);
   } catch {
@@ -26,7 +60,8 @@ function asRealDateMs(value: unknown): number | null {
   }
 }
 
-function asRealUint8Array(value: unknown): Uint8Array | null {
+/** The memory of `value` when it is a typed array of kind `tag`, whatever realm made it and whatever it pretends to be. */
+function typedArrayMemory(value: unknown, tag: string): [ArrayBufferLike, number, number] | null {
   if (
     value === null
     || typeof value !== 'object'
@@ -38,14 +73,19 @@ function asRealUint8Array(value: unknown): Uint8Array | null {
     return null;
   }
   try {
-    if (TYPED_ARRAY_TAG_GETTER.call(value) !== 'Uint8Array') return null;
+    if (TYPED_ARRAY_TAG_GETTER.call(value) !== tag) return null;
     const buffer = TYPED_ARRAY_BUFFER_GETTER.call(value) as ArrayBufferLike;
     const byteOffset = TYPED_ARRAY_BYTE_OFFSET_GETTER.call(value) as number;
     const byteLength = TYPED_ARRAY_BYTE_LENGTH_GETTER.call(value) as number;
-    return new Uint8Array(buffer, byteOffset, byteLength);
+    return [buffer, byteOffset, byteLength];
   } catch {
     return null;
   }
+}
+
+function asRealUint8Array(value: unknown): Uint8Array | null {
+  const memory = typedArrayMemory(value, 'Uint8Array');
+  return memory && new Uint8Array(...memory);
 }
 
 function hasLoneSurrogate(s: string): boolean {
@@ -142,30 +182,73 @@ export type PartialProjectedEntityRow<
     }
   : never;
 
+/** A scored entity returned by `QueryBuilder.hits()`. `row` is there when the options name `fields`. */
+export type EntityHit<TResult extends EntityRow = EntityRow> = TResult extends EntityRow
+  ? Omit<Hit, 'id' | 'row'> & {
+      id: TResult['id'];
+      row?: PartialProjectedEntityRow<TResult>;
+    }
+  : never;
+
+/** Type of the values that `field` holds in the entities of a query. */
+export type EntityFieldValue<
+  TResult extends EntityRow,
+  TField extends EntityFieldKey<TResult>,
+> = TResult extends EntityRow
+  ? TField extends keyof TResult['fields'] ? NonNullable<TResult['fields'][TField]> : never
+  : never;
+
+/** An embedding: one number for each of the vector index's `dims`. */
+export type EmbeddingVector = readonly number[] | Float32Array;
+
 /** Page result returned by `QueryBuilder.page()` and `QueryBuilder.pageAsync()`. */
 export interface QueryPage<TResult> {
+  /** The rows of this page, in order. */
   readonly rows: TResult[];
+  /**
+   * Where the next page starts, for `afterCursor()`. A page with rows of a query with a `limit()` has one, the last
+   * page too: the page after that is empty and has none.
+   */
   readonly nextCursor?: string;
 }
 
 /** Options for source selectors (`of`, `ofTypes`, `allEntities`). */
 export interface SourceOptions {
+  /** Whether trashed entities are included. Default: `false`. */
   readonly includeTrashed?: boolean;
 }
 
-/** Ergonomic field filter operator shorthand accepted by `QueryBuilder.where(field, predicate)`. */
+/**
+ * Ergonomic field filter operator shorthand accepted by `QueryBuilder.where(field, predicate)`. The operators given are
+ * all required to match, and one that holds `undefined` throws.
+ */
 export interface FieldPredicate {
+  /** Equal to this value. */
   readonly eq?: unknown;
+  /** Not equal to this value. */
   readonly ne?: unknown;
+  /** Equal to one of these values. */
   readonly in?: readonly unknown[];
+  /** Greater than this value. */
   readonly gt?: unknown;
+  /** Greater than or equal to this value. */
   readonly gte?: unknown;
+  /** Less than this value. */
   readonly lt?: unknown;
+  /** Less than or equal to this value. */
   readonly lte?: unknown;
+  /** A string that starts with this one. */
   readonly startsWith?: string;
+  /** A string that this one is part of, or a list with such a string. */
   readonly contains?: string;
+  /**
+   * A string that this regular expression matches, or a list with such a string. It can't look ahead or behind, nor
+   * refer back to a group.
+   */
   readonly regex?: string;
+  /** `true` for entities whose value is `null` or missing, `false` for the others. */
   readonly isNull?: boolean;
+  /** `true` for entities with a value that is not `null`, `false` for the others. */
   readonly isPresent?: boolean;
 }
 
@@ -182,15 +265,46 @@ export type WhereInput =
 
 /** Options for `QueryBuilder.search(...)` (BM25F full-text search). */
 export interface SearchOptions {
+  /** Whether an entity has to have every word of the query instead of any. Default: `false`. */
   readonly requireAll?: boolean;
+  /** Whether a word of the query also stands for the words that start with it. Default: `false`. */
   readonly prefix?: boolean;
+  /** Words that an entity also has to have, next to each other and in this order. */
   readonly phrase?: readonly string[];
+  /** Keeps the best `topK` matches. Default: all of them. */
   readonly topK?: number;
+}
+
+/** What a query asks of an `AbortSignal`. Named here, so that these types need neither the DOM's nor Node's. */
+export interface AbortSignalLike {
+  /** Whether the signal has aborted. */
+  readonly aborted: boolean;
+  /** What it was aborted with. */
+  readonly reason?: unknown;
+  /** Calls `listener` once the signal aborts. */
+  addEventListener(type: 'abort', listener: () => void): void;
+  /** Takes back `addEventListener` with the same `listener`. */
+  removeEventListener(type: 'abort', listener: () => void): void;
+}
+
+/** Options that every `*Async` query method takes. */
+export interface AsyncQueryOptions {
+  /**
+   * Stops the query when it aborts, as `AbortController.signal` or `AbortSignal.timeout(ms)` does. Once the query has
+   * stopped, its promise rejects with `CANCELLED`, whose `cause` is the signal's `reason`.
+   */
+  readonly signal?: AbortSignalLike | undefined;
 }
 
 /** Options for `QueryBuilder.hits(...)` and `QueryBuilder.hitsAsync(...)`. */
 export interface HitsOptions {
+  /** Gives each hit a `row` with these fields. Without it hits have no `row`. */
   readonly fields?: readonly string[];
+  /**
+   * Whether each hit says where the words of `search()` were found: for each field a list of `[element, start, end]`,
+   * with `start` and `end` in UTF-16 units as in `slice()`. `element` is the position in a field that is an array, or
+   * 0. Default: `false`.
+   */
   readonly highlights?: boolean;
 }
 
@@ -205,96 +319,135 @@ export interface WatchRowsOptions<TField extends string = string> extends WatchO
 
 /** Options for `QueryBuilder.recency(...)`. */
 export interface RecencyOptions {
+  /** The time to measure age from, in milliseconds since 1970. */
   readonly nowMs: number;
+  /** The age at which the score is a half, in milliseconds. */
   readonly halfLifeMs: number;
 }
 
 /** Options for `QueryBuilder.fuse(...)`. */
 export interface FuseOptions {
+  /** `'rrf'` adds up reciprocal ranks, `'linear'` normalized scores. Default: `'rrf'`. */
   readonly method?: FusionMethod;
+  /** The constant `k` of `'rrf'`: the higher, the less the first ranks stand out. Default: 60. */
   readonly rrfK?: number;
 }
 
 /** Options for `QueryBuilder.hops(...)`. */
 export interface HopsOptions {
+  /** The kinds of relation to follow. Default: every kind. */
   readonly relKinds?: readonly string[];
+  /** Which relations to follow, seen from the entity. Default: `'out'`. */
   readonly dir?: EdgeDirection;
+  /** The least number of relations between a result and a start. 0 includes the starts. Default: 1. */
   readonly minHops?: number;
+  /** The most relations to follow from a start. */
   readonly maxHops: number;
 }
 
 /** Options for `QueryBuilder.shortestPath(...)`. */
 export interface ShortestPathOptions {
+  /** The kinds of relation to follow. Default: every kind. */
   readonly relKinds?: readonly string[];
+  /** Which relations to follow, seen from the entity. Default: `'out'`. */
   readonly dir?: EdgeDirection;
+  /** The most relations that the path may have. Without a path that short there are no results. */
   readonly maxHops: number;
 }
 
 /** Options for `QueryBuilder.hasLink(...)`. */
 export interface HasLinkOptions {
+  /** The kinds of relation that count. Default: every kind. */
   readonly relKinds?: readonly string[];
+  /** Whether the relation leaves the entity, arrives at it, or either. Default: `'out'`. */
   readonly dir?: EdgeDirection;
+  /** The entity at the other end. Default: any. */
   readonly targetId?: string;
 }
 
 /** Options for `QueryBuilder.orderBy(...)`. */
 export interface OrderByOptions {
+  /** Sorts strings as this language does, such as `'de'` or `'sv'`. Default: by code point. */
   readonly locale?: string;
 }
 
 /** Keyset pagination cursor for `QueryBuilder.after(...)`. `id` is required as the tie-breaker key. */
 export interface KeysetCursor {
+  /** The ID of the last row that was seen. */
   readonly id: string;
+  /** Its score, when the order is by score. */
   readonly score?: number;
+  /** Its value of the field that the order is by. */
   readonly value?: unknown;
 }
 
 /** Options for `QueryBuilder.ppr(...)` (Personalized PageRank). */
 export interface PprOptions {
+  /** The kinds of relation to follow. Default: every kind. */
   readonly relKinds?: readonly string[];
+  /** Whether a relation counts for its `weight` instead of for 1. Default: `false`. */
   readonly weighted?: boolean;
+  /** The chance of following a relation instead of going back to a seed. Default: 0.85. */
   readonly damping?: number;
+  /** The most rounds to compute, at most 10,000. Default: 50. */
   readonly iterations?: number;
+  /** Stops once a round changes the scores by less than this in total. Default: 1e-6. */
   readonly tolerance?: number;
 }
 
 /** Options for `QueryBuilder.leiden(...)` community detection. */
 export interface LeidenOptions {
+  /** The kinds of relation to follow. Default: every kind. */
   readonly relKinds?: readonly string[];
+  /** Whether a relation counts for its `weight` instead of for 1. Default: `false`. */
   readonly weighted?: boolean;
+  /** Higher gives more and smaller groups. Default: 1. */
   readonly resolution?: number;
+  /** The start of the random choices. The same seed gives the same groups. Default: 42. */
   readonly seed?: number;
+  /** The most rounds to compute, at most 10,000. Default: 10. */
   readonly iterations?: number;
 }
 
 /** Options for `QueryBuilder.jaccard(...)` and `QueryBuilder.adamicAdar(...)`. */
 export interface SimilarityOptions {
+  /** The kinds of relation that count. Default: every kind. */
   readonly relKinds?: readonly string[];
+  /** Which relations count, seen from the entity. Default: `'both'`. */
   readonly dir?: EdgeDirection;
 }
 
 /** Options for `QueryBuilder.degrees(...)`. */
 export interface DegreesOptions {
+  /** The kinds of relation that count. Default: every kind. */
   readonly relKinds?: readonly string[];
+  /** Which relations count, seen from the entity. Default: `'both'`. */
   readonly dir?: EdgeDirection;
 }
 
-/** Result of `QueryBuilder.minMax(...)`. */
-export interface MinMaxResult {
-  readonly min: unknown | null;
-  readonly max: unknown | null;
+/** Result of `QueryBuilder.minMax(...)`. Both are `null` when no entity has a value. */
+export interface MinMaxResult<TValue = unknown> {
+  /** The least value. */
+  readonly min: TValue | null;
+  /** The greatest value. */
+  readonly max: TValue | null;
 }
 
 /** Result of `QueryBuilder.graphTopo()`. */
 export interface GraphTopoResult {
+  /** All entities, each before those it has relations to. The entities of a cycle are next to each other. */
   readonly order: string[];
+  /** The number of groups of entities that reach each other and so have no order. */
   readonly cycles: number;
 }
 
 /** Result of `QueryBuilder.graphPpr()`. */
 export interface GraphPprResult {
+  /** The entities with their scores, the highest first. */
   readonly scores: Hit[];
+  /** Whether the scores came to rest, within `tolerance`, before `iterations` ran out. */
   readonly converged: boolean;
+  /** How many rounds were computed. */
   readonly iterations: number;
 }
 
@@ -324,6 +477,8 @@ const GRAPH_ANALYZE_STEP_KINDS: Readonly<Record<string, true>> = Object.freeze({
 });
 
 const MAX_INPUT_ARRAY_LEN = 1_000_000;
+/** How many rows `first()` reads for `filterLocal()` to find one in, before it reads them all */
+const FIRST_LOCAL_ROWS = 64;
 
 const arrayBufferByteLengthGetter = Object.getOwnPropertyDescriptor(
   ArrayBuffer.prototype,
@@ -338,6 +493,7 @@ const sharedArrayBufferByteLengthGetter =
 function isRealBinaryBuffer(value: unknown): boolean {
   if (typeof value !== 'object' || value === null) return false;
   if (ArrayBuffer.isView(value)) return true;
+  if (NODE_TYPES) return NODE_TYPES.isAnyArrayBuffer(value);
   if (arrayBufferByteLengthGetter !== undefined) {
     try {
       arrayBufferByteLengthGetter.call(value);
@@ -372,6 +528,17 @@ function copyBoundedArray<T>(values: readonly T[], label: string): T[] {
     out[i] = values[i] as T;
   }
   return out;
+}
+
+/** A copy of an embedding as the plain numbers a `QuerySpec` holds, so its caller may reuse the array */
+function copyVector(vector: EmbeddingVector): number[] {
+  const memory = typedArrayMemory(vector, 'Float32Array');
+  if (memory === null && !Array.isArray(vector)) {
+    throw new EarsError('INVALID_ARGUMENT', 'near() vector must be an array of numbers or a Float32Array');
+  }
+  if (memory === null) return copyBoundedArray(vector as readonly number[], 'near() vector');
+  const [buffer, byteOffset, byteLength] = memory;
+  return copyBoundedArray(Array.from(new Float32Array(buffer, byteOffset, byteLength / 4)), 'near() vector');
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -519,7 +686,19 @@ function compileFieldPredicate(field: string, valueOrPredicate: WhereInput): Que
     );
   }
 
-  const pred = valueOrPredicate as FieldPredicate;
+  // Each operator is read once, so that what is checked here is what is compiled below.
+  const given: Record<string, unknown> = {};
+  for (const key of keys) {
+    const operand = valueOrPredicate[key];
+    if (operand === undefined) {
+      throw new EarsError(
+        'INVALID_ARGUMENT',
+        `Filter '${key}' for field '${field}' is undefined; leave the key out to filter without it`,
+      );
+    }
+    given[key] = operand;
+  }
+  const pred = given as FieldPredicate;
   if (pred.gt !== undefined && pred.gte !== undefined) {
     throw new EarsError(
       'INVALID_ARGUMENT',
@@ -614,6 +793,7 @@ function isGraphHitsStep(step: QueryStep | undefined): boolean {
 export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
   /** Adds a raw `QueryFilter` AST or a `where(field, valueOrPredicate)` filter step. */
   where(filter: QueryFilter): QueryBuilder<TResult>;
+  /** Keeps the entities whose `field` equals a value or fits a predicate such as `{ gte: 3, lt: 7 }`. */
   where(field: EntityFieldKey<TResult>, valueOrPredicate: WhereInput): QueryBuilder<TResult>;
   /** Adds a negated filter step (`NOT filter`). */
   whereNot(filter: QueryFilter): QueryBuilder<TResult>;
@@ -626,13 +806,20 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
 
   /** BM25F full-text search scoring step. */
   search(index: string, query: string, opts?: SearchOptions): QueryBuilder<TResult>;
-  /** HNSW approximate nearest-neighbor vector search scoring step. */
-  near(index: string, vector: readonly number[], topK: number): QueryBuilder<TResult>;
-  /** Vector similarity scoring seeded from an existing entity's embedding. */
+  /**
+   * Scores by how near an embedding is to `vector`, and keeps the best `topK`. Approximate up to a `topK` of 128, or
+   * 64 for an index with `sq4`. Above that every vector is compared.
+   */
+  near(index: string, vector: EmbeddingVector, topK: number): QueryBuilder<TResult>;
+  /** As `near()`, with the embedding of the entity `seedId`. */
   like(index: string, seedId: string, topK: number): QueryBuilder<TResult>;
-  /** Materialized rank projection scoring step. */
+  /**
+   * Scores by a rank index. Fails with `INDEX_NOT_READY` until its scores have been computed once, which `flush()`,
+   * `driveBackgroundWork()` and `autoMaintain` do. Later writes count from the next such run on, until which a new
+   * entity scores 0.
+   */
   ranked(index: string): QueryBuilder<TResult>;
-  /** Trigram + Levenshtein fuzzy label scoring step. */
+  /** Scores by how few edits, at most `maxDistance`, turn `query` into the field's text. A value index on the field helps. */
   fuzzy(field: EntityFieldKey<TResult>, query: string, maxDistance: 0 | 1 | 2): QueryBuilder<TResult>;
   /** Exponential recency decay scoring step over a timestamp/numeric field. */
   recency(field: EntityFieldKey<TResult>, opts: RecencyOptions): QueryBuilder<TResult>;
@@ -668,7 +855,10 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
   orderByScore(dir?: SortDirection): QueryBuilder<TResult>;
   /** Orders results by external ID (default `'asc'`). */
   orderById(dir?: SortDirection): QueryBuilder<TResult>;
-  /** Keyset pagination cursor applied to the current ordering. */
+  /**
+   * Keyset pagination cursor applied to the current ordering. The last hit of a page can be passed as it is, and so can
+   * its last row when the order is by ID.
+   */
   after(cursor: KeysetCursor): QueryBuilder<TResult>;
   /** Opaque keyset pagination cursor returned by `page().nextCursor` / `QueryAnswer.nextCursor`. */
   afterCursor(cursor: string): QueryBuilder<TResult>;
@@ -691,6 +881,7 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
    * Explicit single-snapshot JavaScript post-filter applied to materialized rows (`all`/`first`/`watch`).
    * Must be placed at the end of the pipeline and cannot be combined with `limit()` or `offset()`
    * (chaining further Rust steps or calling non-row terminals throws `INVALID_ARGUMENT`).
+   * The predicate should depend on the row alone: how often it is called for one row is not defined.
    */
   filterLocal(predicate: (row: TResult) => boolean): QueryBuilder<TResult>;
 
@@ -701,118 +892,177 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
 
   /** Materializes matching entity rows synchronously. */
   all(): TResult[];
+  /** As `all()`. Its rows have only the fields that `fields` names. */
   all<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
     fields: TKeys,
   ): ProjectedEntityRow<TResult, TKeys>[];
+  /**
+   * As `all()`. Its rows have only the fields that `fields` names. Which ones is not known here, so each is optional.
+   */
   all(fields?: readonly EntityFieldKey<TResult>[]): PartialProjectedEntityRow<TResult>[];
   /** Materializes matching entity rows asynchronously on Node's worker pool. */
-  allAsync(): Promise<TResult[]>;
+  allAsync(fields?: undefined, opts?: AsyncQueryOptions): Promise<TResult[]>;
+  /** As `allAsync()`. Its rows have only the fields that `fields` names. */
   allAsync<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
     fields: TKeys,
+    opts?: AsyncQueryOptions,
   ): Promise<ProjectedEntityRow<TResult, TKeys>[]>;
-  allAsync(fields?: readonly EntityFieldKey<TResult>[]): Promise<PartialProjectedEntityRow<TResult>[]>;
+  /**
+   * As `allAsync()`. Its rows have only the fields that `fields` names. Which ones is not known here, so each is
+   * optional.
+   */
+  allAsync(fields?: readonly EntityFieldKey<TResult>[], opts?: AsyncQueryOptions): Promise<PartialProjectedEntityRow<TResult>[]>;
   /** Materializes one page of rows alongside its opaque `nextCursor` (when available) synchronously. */
   page(): QueryPage<TResult>;
+  /** As `page()`. Its rows have only the fields that `fields` names. */
   page<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
     fields: TKeys,
   ): QueryPage<ProjectedEntityRow<TResult, TKeys>>;
+  /**
+   * As `page()`. Its rows have only the fields that `fields` names. Which ones is not known here, so each is optional.
+   */
   page(fields?: readonly EntityFieldKey<TResult>[]): QueryPage<PartialProjectedEntityRow<TResult>>;
   /** Materializes one page of rows alongside its opaque `nextCursor` (when available) asynchronously. */
-  pageAsync(): Promise<QueryPage<TResult>>;
+  pageAsync(fields?: undefined, opts?: AsyncQueryOptions): Promise<QueryPage<TResult>>;
+  /** As `pageAsync()`. Its rows have only the fields that `fields` names. */
   pageAsync<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
     fields: TKeys,
+    opts?: AsyncQueryOptions,
   ): Promise<QueryPage<ProjectedEntityRow<TResult, TKeys>>>;
-  pageAsync(fields?: readonly EntityFieldKey<TResult>[]): Promise<QueryPage<PartialProjectedEntityRow<TResult>>>;
+  /**
+   * As `pageAsync()`. Its rows have only the fields that `fields` names. Which ones is not known here, so each is
+   * optional.
+   */
+  pageAsync(fields?: readonly EntityFieldKey<TResult>[], opts?: AsyncQueryOptions): Promise<QueryPage<PartialProjectedEntityRow<TResult>>>;
   /** Materializes the first matching entity row (or `null`) synchronously. */
   first(): TResult | null;
+  /** As `first()`. Its rows have only the fields that `fields` names. */
   first<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
     fields: TKeys,
   ): ProjectedEntityRow<TResult, TKeys> | null;
+  /**
+   * As `first()`. Its rows have only the fields that `fields` names. Which ones is not known here, so each is optional.
+   */
   first(fields?: readonly EntityFieldKey<TResult>[]): PartialProjectedEntityRow<TResult> | null;
   /** Materializes the first matching entity row (or `null`) asynchronously. */
-  firstAsync(): Promise<TResult | null>;
+  firstAsync(fields?: undefined, opts?: AsyncQueryOptions): Promise<TResult | null>;
+  /** As `firstAsync()`. Its rows have only the fields that `fields` names. */
   firstAsync<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
     fields: TKeys,
+    opts?: AsyncQueryOptions,
   ): Promise<ProjectedEntityRow<TResult, TKeys> | null>;
-  firstAsync(fields?: readonly EntityFieldKey<TResult>[]): Promise<PartialProjectedEntityRow<TResult> | null>;
+  /**
+   * As `firstAsync()`. Its rows have only the fields that `fields` names. Which ones is not known here, so each is
+   * optional.
+   */
+  firstAsync(fields?: readonly EntityFieldKey<TResult>[], opts?: AsyncQueryOptions): Promise<PartialProjectedEntityRow<TResult> | null>;
   /** Returns matching entity IDs synchronously. */
-  ids(): string[];
+  ids(): Array<TResult['id']>;
   /** Returns matching entity IDs asynchronously. */
-  idsAsync(): Promise<string[]>;
+  idsAsync(opts?: AsyncQueryOptions): Promise<Array<TResult['id']>>;
   /** Returns scored `{ id, score, row?, highlights? }` hits synchronously (also consumes `jaccard` / `adamicAdar`). */
-  hits(opts?: HitsOptions): Hit[];
+  hits(opts?: HitsOptions): EntityHit<TResult>[];
   /** Returns scored `{ id, score, row?, highlights? }` hits asynchronously (also consumes `jaccard` / `adamicAdar`). */
-  hitsAsync(opts?: HitsOptions): Promise<Hit[]>;
+  hitsAsync(opts?: HitsOptions & AsyncQueryOptions): Promise<EntityHit<TResult>[]>;
   /** Returns count of matching entities synchronously. */
   count(): number;
   /** Returns count of matching entities asynchronously. */
-  countAsync(): Promise<number>;
+  countAsync(opts?: AsyncQueryOptions): Promise<number>;
   /** Returns whether any entity matches synchronously. */
   exists(): boolean;
   /** Returns whether any entity matches asynchronously. */
-  existsAsync(): Promise<boolean>;
+  existsAsync(opts?: AsyncQueryOptions): Promise<boolean>;
   /** Computes numeric sum of `field` synchronously. */
   sum(field: EntityFieldKey<TResult>): number;
   /** Computes numeric sum of `field` asynchronously. */
-  sumAsync(field: EntityFieldKey<TResult>): Promise<number>;
+  sumAsync(field: EntityFieldKey<TResult>, opts?: AsyncQueryOptions): Promise<number>;
   /** Computes `{ min, max }` of `field` synchronously. */
-  minMax(field: EntityFieldKey<TResult>): MinMaxResult;
+  minMax<TField extends EntityFieldKey<TResult>>(field: TField): MinMaxResult<EntityFieldValue<TResult, TField>>;
   /** Computes `{ min, max }` of `field` asynchronously. */
-  minMaxAsync(field: EntityFieldKey<TResult>): Promise<MinMaxResult>;
-  /** Groups matching entity IDs by `field` synchronously. */
-  groupBy(field: EntityFieldKey<TResult>): Array<[unknown, string[]]>;
+  minMaxAsync<TField extends EntityFieldKey<TResult>>(
+    field: TField,
+    opts?: AsyncQueryOptions,
+  ): Promise<MinMaxResult<EntityFieldValue<TResult, TField>>>;
+  /** Groups matching entity IDs by `field` synchronously. Entities with no value are in the group `null`. */
+  groupBy<TField extends EntityFieldKey<TResult>>(field: TField): Array<[EntityFieldValue<TResult, TField> | null, Array<TResult['id']>]>;
   /** Groups matching entity IDs by `field` asynchronously. */
-  groupByAsync(field: EntityFieldKey<TResult>): Promise<Array<[unknown, string[]]>>;
-  /** Counts matching entities grouped by `field` synchronously. */
-  groupCounts(field: EntityFieldKey<TResult>): Array<[unknown, number]>;
+  groupByAsync<TField extends EntityFieldKey<TResult>>(
+    field: TField,
+    opts?: AsyncQueryOptions,
+  ): Promise<Array<[EntityFieldValue<TResult, TField> | null, Array<TResult['id']>]>>;
+  /** Counts matching entities grouped by `field` synchronously. Entities with no value are counted under `null`. */
+  groupCounts<TField extends EntityFieldKey<TResult>>(field: TField): Array<[EntityFieldValue<TResult, TField> | null, number]>;
   /** Counts matching entities grouped by `field` asynchronously. */
-  groupCountsAsync(field: EntityFieldKey<TResult>): Promise<Array<[unknown, number]>>;
+  groupCountsAsync<TField extends EntityFieldKey<TResult>>(
+    field: TField,
+    opts?: AsyncQueryOptions,
+  ): Promise<Array<[EntityFieldValue<TResult, TField> | null, number]>>;
   /** Computes per-entity edge degrees synchronously. */
-  degrees(opts?: DegreesOptions): Array<[string, number]>;
+  degrees(opts?: DegreesOptions): Array<[TResult['id'], number]>;
   /** Computes per-entity edge degrees asynchronously. */
-  degreesAsync(opts?: DegreesOptions): Promise<Array<[string, number]>>;
+  degreesAsync(opts?: DegreesOptions & AsyncQueryOptions): Promise<Array<[TResult['id'], number]>>;
   /** Executes a community / component graph query (`leiden`, `scc`, `weakComponents`) synchronously. */
   graphGroups(): string[][];
   /** Executes a community / component graph query (`leiden`, `scc`, `weakComponents`) asynchronously. */
-  graphGroupsAsync(): Promise<string[][]>;
+  graphGroupsAsync(opts?: AsyncQueryOptions): Promise<string[][]>;
   /** Executes a `topoSort` graph query synchronously. */
   graphTopo(): GraphTopoResult;
   /** Executes a `topoSort` graph query asynchronously. */
-  graphTopoAsync(): Promise<GraphTopoResult>;
+  graphTopoAsync(opts?: AsyncQueryOptions): Promise<GraphTopoResult>;
   /** Executes a `ppr` graph query synchronously. */
   graphPpr(): GraphPprResult;
   /** Executes a `ppr` graph query asynchronously. */
-  graphPprAsync(): Promise<GraphPprResult>;
+  graphPprAsync(opts?: AsyncQueryOptions): Promise<GraphPprResult>;
 
-  /** Subscribes to live row updates driven by the engine's sans-I/O `WatchPump`. */
+  /**
+   * Subscribes to live row updates driven by the engine's sans-I/O `WatchPump`. The callback of this and the other
+   * `watch*` methods gets the watch's handle as its second argument.
+   */
   watch(
-    callback: (rows: TResult[]) => void,
+    callback: (rows: TResult[], watch: WatchHandle) => void,
     opts?: Omit<WatchRowsOptions<EntityFieldKey<TResult>>, 'fields'> & { readonly fields?: undefined },
   ): WatchHandle;
+  /** As `watch()`. Its rows have only the fields that `fields` names. */
   watch<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
-    callback: (rows: ProjectedEntityRow<TResult, TKeys>[]) => void,
+    callback: (rows: ProjectedEntityRow<TResult, TKeys>[], watch: WatchHandle) => void,
     opts: Omit<WatchRowsOptions<EntityFieldKey<TResult>>, 'fields'> & { readonly fields: TKeys },
   ): WatchHandle;
+  /**
+   * As `watch()`. Its rows have only the fields that `fields` names. Which ones is not known here, so each is optional.
+   */
   watch(
-    callback: (rows: PartialProjectedEntityRow<TResult>[]) => void,
+    callback: (rows: PartialProjectedEntityRow<TResult>[], watch: WatchHandle) => void,
     opts?: WatchRowsOptions<EntityFieldKey<TResult>>,
   ): WatchHandle;
   /** Subscribes to live ID list updates. */
-  watchIds(callback: (ids: string[]) => void, opts?: WatchOptions): WatchHandle;
+  watchIds(callback: (ids: Array<TResult['id']>, watch: WatchHandle) => void, opts?: WatchOptions): WatchHandle;
   /** Subscribes to live scored hit updates (with optional projected fields and UTF-16 highlights). */
-  watchHits(callback: (hits: Hit[]) => void, opts?: WatchHitsOptions): WatchHandle;
+  watchHits(callback: (hits: EntityHit<TResult>[], watch: WatchHandle) => void, opts?: WatchHitsOptions): WatchHandle;
   /** Subscribes to live count updates. */
-  watchCount(callback: (count: number) => void, opts?: WatchOptions): WatchHandle;
+  watchCount(callback: (count: number, watch: WatchHandle) => void, opts?: WatchOptions): WatchHandle;
 }
 
 /** Root query entrypoints bound to an `EarsEngine`. */
 export interface QueryRoot {
+  /** Starts a query for the entities of one type. */
   of(typeName: string, opts?: SourceOptions): QueryBuilder<EntityRow>;
+  /** Starts a query for the entities of any of these types. */
   ofTypes(typeNames: readonly string[], opts?: SourceOptions): QueryBuilder<EntityRow>;
+  /** Starts a query for the entities of every type. */
   allEntities(opts?: SourceOptions): QueryBuilder<EntityRow>;
+  /** Starts a query for these entities, in this order. An ID that no entity has is left out. */
   ids(ids: readonly string[]): QueryBuilder<EntityRow>;
+  /** Runs a `QuerySpec`, such as one from `toSpec()`. */
   raw(spec: QuerySpec): QueryAnswer;
-  rawAsync(spec: QuerySpec): Promise<QueryAnswer>;
+  /** Runs a `QuerySpec` on Node's worker pool. */
+  rawAsync(spec: QuerySpec, opts?: AsyncQueryOptions): Promise<QueryAnswer>;
+}
+
+/** The one place that calls the binding's `queryAsync` */
+function queryAsync(db: EarsDatabase, spec: QuerySpec, opts: AsyncQueryOptions | undefined): Promise<QueryAnswer> {
+  checkOptions(opts, ASYNC_QUERY_KEYS, 'async query options');
+  const signal = opts?.signal;
+  return signal === undefined ? db.queryAsync(spec) : db.queryAsync(spec, { signal });
 }
 
 class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResult> {
@@ -1039,10 +1289,16 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     return { terminal: { ...terminal, kind: 'rowsForLocalFilter' }, project };
   }
 
-  #applyLocalFilters(rows: Row[], project?: LocalProjection, watch?: Pick<WatchHandle, 'active'>): Row[] {
+  #applyLocalFilters(
+    rows: Row[],
+    project?: LocalProjection,
+    watch?: Pick<WatchHandle, 'active'>,
+    most = Infinity,
+  ): Row[] {
     if (this.#localFilters.length === 0) return rows.slice();
     const result: Row[] = [];
     rows: for (const row of rows) {
+      if (result.length === most) break;
       for (const predicate of this.#localFilters) {
         const keep = predicate(row as TResult);
         if (watch && !watch.active) return [];
@@ -1051,6 +1307,36 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
       result.push(project ? project(row) : row);
     }
     return result;
+  }
+
+  /**
+   * The queries that `first()` makes after `filterLocal()`, until one has a row to return: for the first rows in the
+   * order that was asked for, then for all rows. Each finds its row in one snapshot. Without an order there is only the
+   * second, since a limit would bring an order of its own.
+   */
+  #firstLocalQueries(): ReadonlyArray<{ readonly query: QueryBuilderImpl<TResult>; readonly limit: number }> {
+    const everything = { query: this, limit: Infinity };
+    const unfiltered = new QueryBuilderImpl<TResult>(
+      this.#db,
+      this.#pump,
+      this.#source,
+      this.#steps,
+      [],
+      this.#implicitOrderSlice,
+      this.#observer,
+      this.#inUnit,
+      this.#previewFields,
+      this.#warnUnindexedWalk,
+    );
+    const few = unfiltered.#withUpdatedOrderSlice({ limit: FIRST_LOCAL_ROWS });
+    return few.#implicitOrderSlice ? [everything] : [{ query: few, limit: FIRST_LOCAL_ROWS }, everything];
+  }
+
+  /** What `first()` returns for the answer to one of those queries, or `undefined` when it has to ask the next */
+  #firstLocalRow(answer: QueryAnswer, limit: number, project?: LocalProjection): Row | null | undefined {
+    if (answer.kind !== 'rows') throw new EarsError('INTERNAL', `Expected 'rows' query answer, got '${answer.kind}'`);
+    const [row] = this.#applyLocalFilters(answer.rows, project, undefined, 1);
+    return row ?? (answer.rows.length < limit ? null : undefined);
   }
 
   #existingZeroLimit(): boolean {
@@ -1079,6 +1365,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   hasLink(opts?: HasLinkOptions): QueryBuilder<TResult> {
+    checkOptions(opts, HAS_LINK_KEYS, 'hasLink() options');
     return this.#withStep({
       kind: 'filter',
       expr: {
@@ -1091,6 +1378,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   search(index: string, query: string, opts?: SearchOptions): QueryBuilder<TResult> {
+    checkOptions(opts, SEARCH_KEYS, 'search() options');
     return this.#withScore({
       kind: 'bm25f',
       index,
@@ -1102,8 +1390,8 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     });
   }
 
-  near(index: string, vector: readonly number[], topK: number): QueryBuilder<TResult> {
-    return this.#withScore({ kind: 'vectorNear', index, vector: copyBoundedArray(vector, 'near() vector'), topK });
+  near(index: string, vector: EmbeddingVector, topK: number): QueryBuilder<TResult> {
+    return this.#withScore({ kind: 'vectorNear', index, vector: copyVector(vector), topK });
   }
 
   like(index: string, seedId: string, topK: number): QueryBuilder<TResult> {
@@ -1119,6 +1407,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   recency(field: string, opts: RecencyOptions): QueryBuilder<TResult> {
+    checkOptions(opts, RECENCY_KEYS, 'recency() options');
     return this.#withScore({
       kind: 'recencyDecay',
       field,
@@ -1128,6 +1417,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   fuse(inputs: ReadonlyArray<readonly [QueryScore, number]>, opts?: FuseOptions): QueryBuilder<TResult> {
+    checkOptions(opts, FUSE_KEYS, 'fuse() options');
     const bounded = copyBoundedArray(inputs, 'fuse() inputs');
     return this.score({
       kind: 'fuse',
@@ -1146,6 +1436,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   hops(opts: HopsOptions): QueryBuilder<EntityRow> {
+    checkOptions(opts, HOPS_KEYS, 'hops() options');
     return this.#withUntypedStep({
       kind: 'hops',
       dir: opts.dir ?? 'out',
@@ -1156,6 +1447,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   shortestPath(targetId: string, opts: ShortestPathOptions): QueryBuilder<EntityRow> {
+    checkOptions(opts, SHORTEST_PATH_KEYS, 'shortestPath() options');
     return this.#withUntypedStep({
       kind: 'shortestPath',
       dir: opts.dir ?? 'out',
@@ -1170,6 +1462,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   ppr(seeds: ReadonlyArray<readonly [string, number]>, opts?: PprOptions): QueryBuilder<EntityRow> {
+    checkOptions(opts, PPR_KEYS, 'ppr() options');
     const bounded = copyBoundedArray(seeds, 'ppr() seeds');
     return this.#withUntypedStep({
       kind: 'graphPpr',
@@ -1204,6 +1497,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   leiden(opts?: LeidenOptions): QueryBuilder<EntityRow> {
+    checkOptions(opts, LEIDEN_KEYS, 'leiden() options');
     return this.#withUntypedStep({
       kind: 'graphLeiden',
       resolution: opts?.resolution ?? 1.0,
@@ -1215,6 +1509,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   jaccard(seedId: string, topK: number, opts?: SimilarityOptions): QueryBuilder<EntityRow> {
+    checkOptions(opts, SIMILARITY_KEYS, 'jaccard() options');
     return this.#withUntypedStep({
       kind: 'graphJaccard',
       dir: opts?.dir ?? 'both',
@@ -1225,6 +1520,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   adamicAdar(seedId: string, topK: number, opts?: SimilarityOptions): QueryBuilder<EntityRow> {
+    checkOptions(opts, SIMILARITY_KEYS, 'adamicAdar() options');
     return this.#withUntypedStep({
       kind: 'graphAdamicAdar',
       dir: opts?.dir ?? 'both',
@@ -1235,6 +1531,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   orderBy(field: string, dir: SortDirection = 'asc', opts?: OrderByOptions): QueryBuilder<TResult> {
+    checkOptions(opts, ORDER_BY_KEYS, 'orderBy() options');
     return this.#withOrderStep({
       kind: 'orderSlice',
       by: 'field',
@@ -1253,6 +1550,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   after(cursor: KeysetCursor): QueryBuilder<TResult> {
+    checkOptions(cursor, KEYSET_CURSOR_KEYS, 'after() cursor', { unread: RESULT_KEYS });
     if (typeof cursor.id !== 'string' || cursor.id.length === 0) {
       throw new EarsError('INVALID_ARGUMENT', 'Keyset cursor requires a non-empty string id');
     }
@@ -1422,13 +1720,12 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     return answer;
   }
 
-  async #runAsync(terminal?: QueryTerminal, explain?: boolean): Promise<QueryAnswer> {
+  async #runAsync(terminal: QueryTerminal | undefined, opts: AsyncQueryOptions | undefined): Promise<QueryAnswer> {
     const finish = this.#observer?.start({ kind: 'read', ops: 1, watch: false, inUnit: false });
-    const wantExplain = explain ?? (this.#canTriggerUnindexedWalk() ? true : undefined);
-    const spec = this.#spec(terminal, wantExplain);
+    const spec = this.#spec(terminal, this.#canTriggerUnindexedWalk() ? true : undefined);
     let answer: QueryAnswer;
     try {
-      answer = await this.#db.queryAsync(spec);
+      answer = await queryAsync(this.#db, spec, opts);
     } catch (error) {
       const earsErr = toEarsError(error);
       finish?.({ outcome: 'error', requestBytes: 0, responseBytes: 0, errorCode: earsErr.code });
@@ -1460,9 +1757,9 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     }
     // Explicit terminals belong to the caller. Snapshot before observer.start
     // can change the fields that native validation and local projection share.
-    const { fields, previewFields } = effectiveTerminal;
+    const { fields, previewFields, ...rest } = effectiveTerminal;
     const { terminal: full, project } = this.#prepareRows({
-      kind: 'rows',
+      ...rest,
       ...(fields !== undefined && { fields: copyBoundedArray(fields, 'explain() fields') }),
       ...(previewFields !== undefined && { previewFields: { ...previewFields } }),
     });
@@ -1485,14 +1782,15 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     return this.#applyLocalFilters(ans.rows, project) as TResult[];
   }
 
-  allAsync(): Promise<TResult[]>;
+  allAsync(fields?: undefined, opts?: AsyncQueryOptions): Promise<TResult[]>;
   allAsync<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
     fields: TKeys,
+    opts?: AsyncQueryOptions,
   ): Promise<ProjectedEntityRow<TResult, TKeys>[]>;
-  allAsync(fields?: readonly EntityFieldKey<TResult>[]): Promise<PartialProjectedEntityRow<TResult>[]>;
-  async allAsync(fields?: readonly string[]): Promise<TResult[] | PartialProjectedEntityRow<TResult>[]> {
+  allAsync(fields?: readonly EntityFieldKey<TResult>[], opts?: AsyncQueryOptions): Promise<PartialProjectedEntityRow<TResult>[]>;
+  async allAsync(fields?: readonly string[], opts?: AsyncQueryOptions): Promise<TResult[] | PartialProjectedEntityRow<TResult>[]> {
     const { terminal: term, project } = this.#prepareRows(this.#rowsTerminal(fields, 'allAsync()'));
-    const ans = await this.#runAsync(term);
+    const ans = await this.#runAsync(term, opts);
     if (ans.kind !== 'rows') {
       throw new EarsError('INTERNAL', `Expected 'rows' query answer, got '${ans.kind}'`);
     }
@@ -1518,17 +1816,19 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     };
   }
 
-  pageAsync(): Promise<QueryPage<TResult>>;
+  pageAsync(fields?: undefined, opts?: AsyncQueryOptions): Promise<QueryPage<TResult>>;
   pageAsync<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
     fields: TKeys,
+    opts?: AsyncQueryOptions,
   ): Promise<QueryPage<ProjectedEntityRow<TResult, TKeys>>>;
-  pageAsync(fields?: readonly EntityFieldKey<TResult>[]): Promise<QueryPage<PartialProjectedEntityRow<TResult>>>;
+  pageAsync(fields?: readonly EntityFieldKey<TResult>[], opts?: AsyncQueryOptions): Promise<QueryPage<PartialProjectedEntityRow<TResult>>>;
   async pageAsync(
     fields?: readonly string[],
+    opts?: AsyncQueryOptions,
   ): Promise<QueryPage<TResult> | QueryPage<PartialProjectedEntityRow<TResult>>> {
     this.#forbidLocalFilter('pageAsync');
     const term = this.#rowsTerminal(fields, 'pageAsync()');
-    const ans = await this.#runAsync(term);
+    const ans = await this.#runAsync(term, opts);
     if (ans.kind !== 'rows') {
       throw new EarsError('INTERNAL', `Expected 'rows' query answer, got '${ans.kind}'`);
     }
@@ -1546,61 +1846,72 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   first(fields?: readonly EntityFieldKey<TResult>[]): PartialProjectedEntityRow<TResult> | null;
   first(fields?: readonly string[]): TResult | PartialProjectedEntityRow<TResult> | null {
     const typedFields = fields as readonly EntityFieldKey<TResult>[] | undefined;
-    const rows =
-      this.#localFilters.length === 0 && !this.#existingZeroLimit()
-        ? this.limit(1).all(typedFields)
-        : this.all(typedFields);
-    return rows[0] ?? null;
+    if (this.#localFilters.length === 0) {
+      return (this.#existingZeroLimit() ? this : this.limit(1)).all(typedFields)[0] ?? null;
+    }
+    const { terminal, project } = this.#prepareRows(this.#rowsTerminal(fields, 'first()'));
+    for (const { query, limit } of this.#firstLocalQueries()) {
+      const row = this.#firstLocalRow(query.#run(terminal), limit, project);
+      if (row !== undefined) return row as TResult | null;
+    }
+    return null;
   }
 
-  firstAsync(): Promise<TResult | null>;
+  firstAsync(fields?: undefined, opts?: AsyncQueryOptions): Promise<TResult | null>;
   firstAsync<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
     fields: TKeys,
+    opts?: AsyncQueryOptions,
   ): Promise<ProjectedEntityRow<TResult, TKeys> | null>;
-  firstAsync(fields?: readonly EntityFieldKey<TResult>[]): Promise<PartialProjectedEntityRow<TResult> | null>;
-  async firstAsync(fields?: readonly string[]): Promise<TResult | PartialProjectedEntityRow<TResult> | null> {
+  firstAsync(fields?: readonly EntityFieldKey<TResult>[], opts?: AsyncQueryOptions): Promise<PartialProjectedEntityRow<TResult> | null>;
+  async firstAsync(fields?: readonly string[], opts?: AsyncQueryOptions): Promise<TResult | PartialProjectedEntityRow<TResult> | null> {
     const typedFields = fields as readonly EntityFieldKey<TResult>[] | undefined;
-    const rows =
-      this.#localFilters.length === 0 && !this.#existingZeroLimit()
-        ? await this.limit(1).allAsync(typedFields)
-        : await this.allAsync(typedFields);
-    return rows[0] ?? null;
+    if (this.#localFilters.length === 0) {
+      return (await (this.#existingZeroLimit() ? this : this.limit(1)).allAsync(typedFields, opts))[0] ?? null;
+    }
+    const { terminal, project } = this.#prepareRows(this.#rowsTerminal(fields, 'firstAsync()'));
+    for (const { query, limit } of this.#firstLocalQueries()) {
+      const row = this.#firstLocalRow(await query.#runAsync(terminal, opts), limit, project);
+      if (row !== undefined) return row as TResult | null;
+    }
+    return null;
   }
 
-  ids(): string[] {
+  ids(): Array<TResult['id']> {
     this.#forbidLocalFilter('ids');
     const ans = this.#run({ kind: 'ids' });
     if (ans.kind !== 'ids') {
       throw new EarsError('INTERNAL', `Expected 'ids' query answer, got '${ans.kind}'`);
     }
-    return ans.ids;
+    return ans.ids as Array<TResult['id']>;
   }
 
-  async idsAsync(): Promise<string[]> {
+  async idsAsync(opts?: AsyncQueryOptions): Promise<Array<TResult['id']>> {
     this.#forbidLocalFilter('idsAsync');
-    const ans = await this.#runAsync({ kind: 'ids' });
+    const ans = await this.#runAsync({ kind: 'ids' }, opts);
     if (ans.kind !== 'ids') {
       throw new EarsError('INTERNAL', `Expected 'ids' query answer, got '${ans.kind}'`);
     }
-    return ans.ids;
+    return ans.ids as Array<TResult['id']>;
   }
 
-  hits(opts?: HitsOptions): Hit[] {
+  hits(opts?: HitsOptions): EntityHit<TResult>[] {
+    checkOptions(opts, HITS_KEYS, 'hits() options');
     this.#forbidLocalFilter('hits');
     const ans = this.#run(this.#hitsTerminal(opts));
     if (ans.kind !== 'hits') {
       throw new EarsError('INTERNAL', `Expected 'hits' query answer, got '${ans.kind}'`);
     }
-    return ans.hits;
+    return ans.hits as unknown as EntityHit<TResult>[];
   }
 
-  async hitsAsync(opts?: HitsOptions): Promise<Hit[]> {
+  async hitsAsync(opts?: HitsOptions & AsyncQueryOptions): Promise<EntityHit<TResult>[]> {
+    checkOptions(opts, HITS_ASYNC_KEYS, 'hitsAsync() options');
     this.#forbidLocalFilter('hitsAsync');
-    const ans = await this.#runAsync(this.#hitsTerminal(opts));
+    const ans = await this.#runAsync(this.#hitsTerminal(opts), { signal: opts?.signal });
     if (ans.kind !== 'hits') {
       throw new EarsError('INTERNAL', `Expected 'hits' query answer, got '${ans.kind}'`);
     }
-    return ans.hits;
+    return ans.hits as unknown as EntityHit<TResult>[];
   }
 
   count(): number {
@@ -1612,9 +1923,9 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     return ans.count;
   }
 
-  async countAsync(): Promise<number> {
+  async countAsync(opts?: AsyncQueryOptions): Promise<number> {
     this.#forbidLocalFilter('countAsync');
-    const ans = await this.#runAsync({ kind: 'count' });
+    const ans = await this.#runAsync({ kind: 'count' }, opts);
     if (ans.kind !== 'count') {
       throw new EarsError('INTERNAL', `Expected 'count' query answer, got '${ans.kind}'`);
     }
@@ -1630,9 +1941,9 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     return ans.exists;
   }
 
-  async existsAsync(): Promise<boolean> {
+  async existsAsync(opts?: AsyncQueryOptions): Promise<boolean> {
     this.#forbidLocalFilter('existsAsync');
-    const ans = await this.#runAsync({ kind: 'exists' });
+    const ans = await this.#runAsync({ kind: 'exists' }, opts);
     if (ans.kind !== 'exists') {
       throw new EarsError('INTERNAL', `Expected 'exists' query answer, got '${ans.kind}'`);
     }
@@ -1648,70 +1959,80 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     return ans.sum;
   }
 
-  async sumAsync(field: string): Promise<number> {
+  async sumAsync(field: string, opts?: AsyncQueryOptions): Promise<number> {
     this.#forbidLocalFilter('sumAsync');
-    const ans = await this.#runAsync({ kind: 'sum', field });
+    const ans = await this.#runAsync({ kind: 'sum', field }, opts);
     if (ans.kind !== 'sum') {
       throw new EarsError('INTERNAL', `Expected 'sum' query answer, got '${ans.kind}'`);
     }
     return ans.sum;
   }
 
-  minMax(field: string): MinMaxResult {
+  minMax<TField extends EntityFieldKey<TResult>>(field: TField): MinMaxResult<EntityFieldValue<TResult, TField>> {
     this.#forbidLocalFilter('minMax');
     const ans = this.#run({ kind: 'minMax', field });
     if (ans.kind !== 'minMax') {
       throw new EarsError('INTERNAL', `Expected 'minMax' query answer, got '${ans.kind}'`);
     }
-    return { min: ans.min, max: ans.max };
+    return { min: ans.min, max: ans.max } as MinMaxResult<EntityFieldValue<TResult, TField>>;
   }
 
-  async minMaxAsync(field: string): Promise<MinMaxResult> {
+  async minMaxAsync<TField extends EntityFieldKey<TResult>>(
+    field: TField,
+    opts?: AsyncQueryOptions,
+  ): Promise<MinMaxResult<EntityFieldValue<TResult, TField>>> {
     this.#forbidLocalFilter('minMaxAsync');
-    const ans = await this.#runAsync({ kind: 'minMax', field });
+    const ans = await this.#runAsync({ kind: 'minMax', field }, opts);
     if (ans.kind !== 'minMax') {
       throw new EarsError('INTERNAL', `Expected 'minMax' query answer, got '${ans.kind}'`);
     }
-    return { min: ans.min, max: ans.max };
+    return { min: ans.min, max: ans.max } as MinMaxResult<EntityFieldValue<TResult, TField>>;
   }
 
-  groupBy(field: string): Array<[unknown, string[]]> {
+  groupBy<TField extends EntityFieldKey<TResult>>(field: TField): Array<[EntityFieldValue<TResult, TField> | null, Array<TResult['id']>]> {
     this.#forbidLocalFilter('groupBy');
     const ans = this.#run({ kind: 'groupBy', field, countsOnly: false });
     if (ans.kind !== 'groups') {
       throw new EarsError('INTERNAL', `Expected 'groups' query answer, got '${ans.kind}'`);
     }
-    return ans.groups;
+    return ans.groups as Array<[EntityFieldValue<TResult, TField> | null, Array<TResult['id']>]>;
   }
 
-  async groupByAsync(field: string): Promise<Array<[unknown, string[]]>> {
+  async groupByAsync<TField extends EntityFieldKey<TResult>>(
+    field: TField,
+    opts?: AsyncQueryOptions,
+  ): Promise<Array<[EntityFieldValue<TResult, TField> | null, Array<TResult['id']>]>> {
     this.#forbidLocalFilter('groupByAsync');
-    const ans = await this.#runAsync({ kind: 'groupBy', field, countsOnly: false });
+    const ans = await this.#runAsync({ kind: 'groupBy', field, countsOnly: false }, opts);
     if (ans.kind !== 'groups') {
       throw new EarsError('INTERNAL', `Expected 'groups' query answer, got '${ans.kind}'`);
     }
-    return ans.groups;
+    return ans.groups as Array<[EntityFieldValue<TResult, TField> | null, Array<TResult['id']>]>;
   }
 
-  groupCounts(field: string): Array<[unknown, number]> {
+  groupCounts<TField extends EntityFieldKey<TResult>>(field: TField): Array<[EntityFieldValue<TResult, TField> | null, number]> {
     this.#forbidLocalFilter('groupCounts');
     const ans = this.#run({ kind: 'groupBy', field, countsOnly: true });
     if (ans.kind !== 'groupCounts') {
       throw new EarsError('INTERNAL', `Expected 'groupCounts' query answer, got '${ans.kind}'`);
     }
-    return ans.groups;
+    return ans.groups as Array<[EntityFieldValue<TResult, TField> | null, number]>;
   }
 
-  async groupCountsAsync(field: string): Promise<Array<[unknown, number]>> {
+  async groupCountsAsync<TField extends EntityFieldKey<TResult>>(
+    field: TField,
+    opts?: AsyncQueryOptions,
+  ): Promise<Array<[EntityFieldValue<TResult, TField> | null, number]>> {
     this.#forbidLocalFilter('groupCountsAsync');
-    const ans = await this.#runAsync({ kind: 'groupBy', field, countsOnly: true });
+    const ans = await this.#runAsync({ kind: 'groupBy', field, countsOnly: true }, opts);
     if (ans.kind !== 'groupCounts') {
       throw new EarsError('INTERNAL', `Expected 'groupCounts' query answer, got '${ans.kind}'`);
     }
-    return ans.groups;
+    return ans.groups as Array<[EntityFieldValue<TResult, TField> | null, number]>;
   }
 
-  degrees(opts?: DegreesOptions): Array<[string, number]> {
+  degrees(opts?: DegreesOptions): Array<[TResult['id'], number]> {
+    checkOptions(opts, DEGREES_KEYS, 'degrees() options');
     this.#forbidLocalFilter('degrees');
     const ans = this.#run({
       kind: 'degrees',
@@ -1721,20 +2042,21 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     if (ans.kind !== 'degrees') {
       throw new EarsError('INTERNAL', `Expected 'degrees' query answer, got '${ans.kind}'`);
     }
-    return ans.degrees;
+    return ans.degrees as Array<[TResult['id'], number]>;
   }
 
-  async degreesAsync(opts?: DegreesOptions): Promise<Array<[string, number]>> {
+  async degreesAsync(opts?: DegreesOptions & AsyncQueryOptions): Promise<Array<[TResult['id'], number]>> {
+    checkOptions(opts, DEGREES_ASYNC_KEYS, 'degreesAsync() options');
     this.#forbidLocalFilter('degreesAsync');
     const ans = await this.#runAsync({
       kind: 'degrees',
       dir: opts?.dir ?? 'both',
       ...(opts?.relKinds !== undefined && { relKinds: copyBoundedArray(opts.relKinds, 'degreesAsync() relKinds') }),
-    });
+    }, { signal: opts?.signal });
     if (ans.kind !== 'degrees') {
       throw new EarsError('INTERNAL', `Expected 'degrees' query answer, got '${ans.kind}'`);
     }
-    return ans.degrees;
+    return ans.degrees as Array<[TResult['id'], number]>;
   }
 
   graphGroups(): string[][] {
@@ -1746,9 +2068,9 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     return ans.groups;
   }
 
-  async graphGroupsAsync(): Promise<string[][]> {
+  async graphGroupsAsync(opts?: AsyncQueryOptions): Promise<string[][]> {
     this.#forbidLocalFilter('graphGroupsAsync');
-    const ans = await this.#runAsync();
+    const ans = await this.#runAsync(undefined, opts);
     if (ans.kind !== 'graphGroups') {
       throw new EarsError('INTERNAL', `Expected 'graphGroups' query answer, got '${ans.kind}'`);
     }
@@ -1764,9 +2086,9 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     return { order: ans.order, cycles: ans.cycles };
   }
 
-  async graphTopoAsync(): Promise<GraphTopoResult> {
+  async graphTopoAsync(opts?: AsyncQueryOptions): Promise<GraphTopoResult> {
     this.#forbidLocalFilter('graphTopoAsync');
-    const ans = await this.#runAsync();
+    const ans = await this.#runAsync(undefined, opts);
     if (ans.kind !== 'graphTopo') {
       throw new EarsError('INTERNAL', `Expected 'graphTopo' query answer, got '${ans.kind}'`);
     }
@@ -1782,9 +2104,9 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     return { scores: ans.scores, converged: ans.converged, iterations: ans.iterations };
   }
 
-  async graphPprAsync(): Promise<GraphPprResult> {
+  async graphPprAsync(opts?: AsyncQueryOptions): Promise<GraphPprResult> {
     this.#forbidLocalFilter('graphPprAsync');
-    const ans = await this.#runAsync();
+    const ans = await this.#runAsync(undefined, opts);
     if (ans.kind !== 'graphPpr') {
       throw new EarsError('INTERNAL', `Expected 'graphPpr' query answer, got '${ans.kind}'`);
     }
@@ -1792,19 +2114,20 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   watch(
-    callback: (rows: TResult[]) => void,
+    callback: (rows: TResult[], watch: WatchHandle) => void,
     opts?: Omit<WatchRowsOptions<EntityFieldKey<TResult>>, 'fields'> & { readonly fields?: undefined },
   ): WatchHandle;
   watch<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
-    callback: (rows: ProjectedEntityRow<TResult, TKeys>[]) => void,
+    callback: (rows: ProjectedEntityRow<TResult, TKeys>[], watch: WatchHandle) => void,
     opts: Omit<WatchRowsOptions<EntityFieldKey<TResult>>, 'fields'> & { readonly fields: TKeys },
   ): WatchHandle;
   watch(
-    callback: (rows: PartialProjectedEntityRow<TResult>[]) => void,
+    callback: (rows: PartialProjectedEntityRow<TResult>[], watch: WatchHandle) => void,
     opts?: WatchRowsOptions<EntityFieldKey<TResult>>,
   ): WatchHandle;
-  watch(callback: (rows: never[]) => void, opts?: WatchRowsOptions): WatchHandle {
-    const deliver = callback as unknown as (rows: TResult[]) => void;
+  watch(callback: (rows: never[], watch: WatchHandle) => void, opts?: WatchRowsOptions): WatchHandle {
+    checkOptions(opts, WATCH_ROWS_KEYS, 'watch() options');
+    const deliver = callback as unknown as (rows: TResult[], watch: WatchHandle) => void;
     const { terminal: term, project } = this.#prepareRows(this.#rowsTerminal(opts?.fields, 'watch()'));
     const spec = this.toSpec(term);
     const dedupPostFilter = this.#localFilters.length > 0 && opts?.mode !== 'imperative';
@@ -1861,7 +2184,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
           if (serialized === lastFilteredJson) return;
           lastFilteredJson = serialized;
         }
-        if (watch.active) return deliver(filtered);
+        if (watch.active) return deliver(filtered, watch);
       },
       opts,
       dedupPostFilter
@@ -1872,43 +2195,46 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     );
   }
 
-  watchIds(callback: (ids: string[]) => void, opts?: WatchOptions): WatchHandle {
+  watchIds(callback: (ids: Array<TResult['id']>, watch: WatchHandle) => void, opts?: WatchOptions): WatchHandle {
+    checkOptions(opts, WATCH_KEYS, 'watchIds() options');
     this.#forbidLocalFilter('watchIds');
     return this.#pump.register(
       this.toSpec({ kind: 'ids' }),
-      (answer) => {
+      (answer, watch) => {
         if (answer.kind !== 'ids') {
           throw new EarsError('INTERNAL', `Expected 'ids' watch answer, got '${answer.kind}'`);
         }
-        return callback(answer.ids);
+        return callback(answer.ids, watch);
       },
       opts,
     );
   }
 
-  watchHits(callback: (hits: Hit[]) => void, opts?: WatchHitsOptions): WatchHandle {
+  watchHits(callback: (hits: EntityHit<TResult>[], watch: WatchHandle) => void, opts?: WatchHitsOptions): WatchHandle {
+    checkOptions(opts, WATCH_HITS_KEYS, 'watchHits() options');
     this.#forbidLocalFilter('watchHits');
     return this.#pump.register(
       this.toSpec(this.#hitsTerminal(opts)),
-      (answer) => {
+      (answer, watch) => {
         if (answer.kind !== 'hits') {
           throw new EarsError('INTERNAL', `Expected 'hits' watch answer, got '${answer.kind}'`);
         }
-        return callback(answer.hits);
+        return callback(answer.hits as unknown as EntityHit<TResult>[], watch);
       },
       opts,
     );
   }
 
-  watchCount(callback: (count: number) => void, opts?: WatchOptions): WatchHandle {
+  watchCount(callback: (count: number, watch: WatchHandle) => void, opts?: WatchOptions): WatchHandle {
+    checkOptions(opts, WATCH_KEYS, 'watchCount() options');
     this.#forbidLocalFilter('watchCount');
     return this.#pump.register(
       this.toSpec({ kind: 'count' }),
-      (answer) => {
+      (answer, watch) => {
         if (answer.kind !== 'count') {
           throw new EarsError('INTERNAL', `Expected 'count' watch answer, got '${answer.kind}'`);
         }
-        return callback(answer.count);
+        return callback(answer.count, watch);
       },
       opts,
     );
@@ -1925,6 +2251,7 @@ export function createQueryRoot(
 ): QueryRoot {
   return {
     of(typeName, opts) {
+      checkOptions(opts, SOURCE_KEYS, 'of() options');
       return new QueryBuilderImpl(
         db,
         pump,
@@ -1943,6 +2270,7 @@ export function createQueryRoot(
       );
     },
     ofTypes(typeNames, opts) {
+      checkOptions(opts, SOURCE_KEYS, 'ofTypes() options');
       return new QueryBuilderImpl(
         db,
         pump,
@@ -1961,6 +2289,7 @@ export function createQueryRoot(
       );
     },
     allEntities(opts) {
+      checkOptions(opts, SOURCE_KEYS, 'allEntities() options');
       return new QueryBuilderImpl(
         db,
         pump,
@@ -2004,11 +2333,11 @@ export function createQueryRoot(
       finish?.({ outcome: 'ok', requestBytes: 0, responseBytes: 0 });
       return answer;
     },
-    async rawAsync(spec) {
+    async rawAsync(spec, opts) {
       const finish = observer?.start({ kind: 'read', ops: 1, watch: false, inUnit: false });
       let answer: QueryAnswer;
       try {
-        answer = await db.queryAsync(spec);
+        answer = await queryAsync(db, spec, opts);
       } catch (error) {
         const earsErr = toEarsError(error);
         finish?.({ outcome: 'error', requestBytes: 0, responseBytes: 0, errorCode: earsErr.code });

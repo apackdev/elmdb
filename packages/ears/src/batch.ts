@@ -1,5 +1,6 @@
 import { BatchSlot, WireBatchBuilder, type EntityTarget, type LinkOptions } from 'elmdb/client';
 import { EarsError, toEarsError } from './errors.ts';
+import { checkOptions, LINK_KEYS, RELATION_ROW_KEYS } from './options.ts';
 
 export { BatchSlot };
 export type { EntityTarget, LinkOptions };
@@ -10,18 +11,49 @@ export type { EntityTarget, LinkOptions };
  * Every mutation inside a batch executes in a single Hardwood write transaction and a single FFI crossing.
  * Entities created in the batch return a `BatchSlot` that subsequent `patch`/`link`/`unlink` operations
  * in the same batch can target without waiting for a commit.
+ *
+ * Each call encodes its values before it returns, so changing an object afterwards does not change the batch. A call
+ * that throws adds nothing.
  */
 export interface BatchWriter {
+  /**
+   * Creates an entity, with a generated ID unless `externalId` gives one. The slot stands for it in later calls of this
+   * batch.
+   */
   create(typeName: string, fields: Record<string, unknown>, externalId?: string): BatchSlot;
+  /**
+   * Changes the fields that `fields` names. `null` is stored as a value, and a field that holds `undefined` is left as
+   * it is.
+   */
   patch(target: EntityTarget, fields: Record<string, unknown>): this;
+  /** Removes these fields. Only optional ones can be removed. */
   unset(target: EntityTarget, fields: readonly string[]): this;
+  /** Hides an entity from queries until `restore()`. `get()` still returns it, with `trashed: true`. */
   trash(target: EntityTarget): this;
+  /** Takes an entity out of the trash. */
   restore(target: EntityTarget): this;
+  /** Deletes an entity for good, together with its relations. */
   destroy(target: EntityTarget): this;
+  /**
+   * Adds a relation from `source` to `target`. With `manyToMany` each call adds one more. Otherwise a second one
+   * between the same two throws `RELATION_ALREADY_EXISTS`. A relation from `getEdges()` can be passed as `opts`, which
+   * copies its weight and info.
+   */
   link(source: EntityTarget, relKind: string, target: EntityTarget, opts?: LinkOptions): this;
-  unlink(source: EntityTarget, relKind?: string, target?: EntityTarget): this;
+  /** Removes the `relKind` relations from `source` to `target`. A missing or undefined argument throws; `unlinkAll` is the wide form. */
+  unlink(source: EntityTarget, relKind: string, target: EntityTarget): this;
+  /** Removes every relation leaving `source`, of every kind. */
+  unlinkAll(source: EntityTarget): this;
+  /** Removes every `relKind` relation leaving `source`. An undefined `relKind` throws. */
+  unlinkAll(source: EntityTarget, relKind: string): this;
+  /**
+   * Creates the entity `row.id` with the other fields of `row`, or changes those fields if it exists. Fields that `row`
+   * does not name stay as they are.
+   */
   upsert(typeName: string, row: { readonly id: string } & Record<string, unknown>): this;
+  /** The number of operations so far. */
   readonly length: number;
+  /** The batch as bytes for `executeWireBatch()`. `engine.batch()` does this itself. */
   encode(returnFlags?: number): Uint8Array;
 }
 
@@ -92,6 +124,7 @@ class WireBatchWriterImpl implements BatchWriter {
   }
 
   link(source: EntityTarget, relKind: string, target: EntityTarget, opts?: LinkOptions): this {
+    checkOptions(opts, LINK_KEYS, 'link() options', { unread: RELATION_ROW_KEYS });
     wrapBuilderOp(() => {
       if (opts === undefined) this.#inner.link(source, relKind, target);
       else this.#inner.link(source, relKind, target, opts);
@@ -99,11 +132,17 @@ class WireBatchWriterImpl implements BatchWriter {
     return this;
   }
 
-  unlink(source: EntityTarget, relKind?: string, target?: EntityTarget): this {
+  unlink(source: EntityTarget, relKind: string, target: EntityTarget): this {
     wrapBuilderOp(() => {
-      if (relKind === undefined && target === undefined) this.#inner.unlink(source);
-      else if (target === undefined) this.#inner.unlink(source, relKind);
-      else this.#inner.unlink(source, relKind, target);
+      this.#inner.unlink(source, relKind, target);
+    });
+    return this;
+  }
+
+  // The arguments are passed on as given: an undefined relation kind has to reach the encoder to be refused there.
+  unlinkAll(...args: [source: EntityTarget, relKind?: string]): this {
+    wrapBuilderOp(() => {
+      this.#inner.unlinkAll(...(args as [EntityTarget, string]));
     });
     return this;
   }

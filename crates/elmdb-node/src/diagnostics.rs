@@ -20,8 +20,8 @@ static COLLECTOR_INIT: Mutex<()> = Mutex::new(());
 /// Starts keeping elmdb's spans for `takeDiagnostics`, for the rest of the process. Refused when the process already
 /// has a collector of another kind
 #[napi(js_name = "collectDiagnostics")]
-pub fn collect_diagnostics() -> napi::Result<(), crate::Code> {
-    crate::panics::guarded("collectDiagnostics", || {
+pub fn collect_diagnostics(env: napi::Env) -> napi::Result<(), crate::Code> {
+    crate::panics::guarded(&env, "collectDiagnostics", || {
         let _init_guard = COLLECTOR_INIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if COLLECTOR.get().is_some() {
             return Ok(());
@@ -29,7 +29,7 @@ pub fn collect_diagnostics() -> napi::Result<(), crate::Code> {
         let collector = Arc::new(Collector::new(KEPT));
         tracing::subscriber::set_global_default(Arc::clone(&collector)).map_err(|e| {
             let reason = format!("This process already collects diagnostics: {e}");
-            napi::Error::new(crate::Code(elmdb_wire::ErrorCode::Internal.as_str()), reason)
+            napi::Error::new(crate::Code::from(elmdb_wire::ErrorCode::Internal), reason)
         })?;
         let _ = COLLECTOR.set(collector);
         Ok(())
@@ -47,8 +47,8 @@ pub struct Diagnostics {
 
 /// What `collectDiagnostics` kept since the last take
 #[napi(js_name = "takeDiagnostics")]
-pub fn take_diagnostics() -> napi::Result<Diagnostics, crate::Code> {
-    crate::panics::guarded("takeDiagnostics", || {
+pub fn take_diagnostics(env: napi::Env) -> napi::Result<Diagnostics, crate::Code> {
+    crate::panics::guarded(&env, "takeDiagnostics", || {
         let taken = COLLECTOR.get().map(|collector| collector.take()).unwrap_or_default();
         Ok(Diagnostics { spans: taken.spans, dropped: taken.dropped as f64 })
     })

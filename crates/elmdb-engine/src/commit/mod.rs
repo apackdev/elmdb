@@ -25,6 +25,8 @@ use crate::row::{
 #[cfg(test)]
 use crate::row::{encode_row_with_reuse, extra_maps_identical_repr};
 
+mod adopt;
+mod constraints;
 mod integrity;
 mod open;
 mod ops;
@@ -33,11 +35,14 @@ mod refs;
 mod restore;
 mod schema_ops;
 mod txn;
+mod vectors;
 
 #[cfg(test)]
 #[path = "tests.rs"]
 mod projected_read_tests;
 
+use self::adopt::adopt_undeclared_values;
+use self::constraints::*;
 pub use self::integrity::check_primary_integrity;
 pub use self::open::SYSTEM_DB_COUNT;
 use self::open::*;
@@ -59,6 +64,8 @@ use self::refs::*;
 use self::restore::*;
 pub use self::restore::{LoadedEntitySpec, LoadedRelationSpec, read_auto_id_hwms_in_txn, read_sequence_hwms_in_txn};
 use self::txn::*;
+use self::vectors::*;
+pub use self::vectors::{RetainedVectors, list_retained_vectors};
 
 /// Maximum cascade rounds for `beforeCommit` hooks before aborting with `HookCycleLimit`.
 pub const MAX_HOOK_ROUNDS: usize = 8;
@@ -69,9 +76,11 @@ pub const CROSS_PROC_ENTITY_CAP: usize = 64;
 /// Magic bytes stored in `meta["format_magic"]` identifying a native elmdb v2 database.
 pub const DB_FORMAT_MAGIC: &[u8; 8] = b"ELMDBV2\0";
 /// On-disk database format version stored in `meta["format_version"]`.
-/// Current on-disk database format version (format 9: single-partition total-ordered `TAG_MAIN`
-/// `Value` index with `240 B` zero-escaped `cut`-sentinel framing).
-pub const DB_FORMAT_VERSION: u32 = 9;
+///
+/// Format 10: the catalog names the vector indexes whose embeddings are retained, equal embeddings share an HNSW node,
+/// text postings no longer carry document lengths, camelCase words are indexed whole as well, and a rank index
+/// records whether its scores have been computed. Format 9 brought the single, totally ordered `TAG_MAIN` partition.
+pub const DB_FORMAT_VERSION: u32 = 10;
 
 const META_FORMAT_MAGIC_KEY: &[u8] = b"format_magic";
 const META_FORMAT_VERSION_KEY: &[u8] = b"format_version";
@@ -228,7 +237,8 @@ pub struct CommitDeltaSummary {
 pub struct MaintReceipt {
     pub seq: u64,
     pub schema_epoch: u64,
-    pub maint_seq: u64,
+    /// The maintenance sequence before and after the write. Numbers are left out between them.
+    pub maint: (u64, u64),
     pub receipt: CommitReceipt,
 }
 
@@ -545,6 +555,9 @@ pub struct TxnCtx<'a, S: KvStore, C: Clock> {
     saved_marks: Vec<SavepointMark>,
     /// True once any `beforeCommit` hook callback has actually been invoked in this attempt.
     hooks_invoked: bool,
+    /// Indexes written directly by [`TxnCtx::write_index_data`]. Row deltas don't cover them, so the
+    /// commit reports them separately and bumps `maint_seq`. A rolled-back savepoint truncates the list.
+    written_indexes: Vec<IndexId>,
 }
 
 /// Alias exposed to `beforeCommit` callbacks (same capabilities, inside a nested savepoint).
@@ -557,4 +570,15 @@ pub struct TxnCommitOutcome {
     pub receipt: CommitReceipt,
     pub durable: bool,
     pub summary: Option<CommitDeltaSummary>,
+    /// What the commit wrote outside row deltas, if anything.
+    pub index_writes: Option<IndexWrites>,
+}
+
+/// Index data that one commit wrote outside row deltas.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexWrites {
+    /// Sorted and without duplicates.
+    pub indexes: Vec<IndexId>,
+    /// The maintenance sequence before and after the commit, which raised it once for all of them.
+    pub maint: (u64, u64),
 }

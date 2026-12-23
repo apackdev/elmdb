@@ -56,8 +56,13 @@ export type {
   EarsOperationResult,
 } from '../observer.ts';
 export type {
+  AbortSignalLike,
+  AsyncQueryOptions,
   DegreesOptions,
+  EmbeddingVector,
   EntityFieldKey,
+  EntityFieldValue,
+  EntityHit,
   EntityRow,
   FieldPredicate,
   FuseOptions,
@@ -110,6 +115,7 @@ export type {
   QueryAnswer,
   QuerySpec,
   RelationRow,
+  RetainedVectors,
   Row,
   Schema,
   SchemaChange,

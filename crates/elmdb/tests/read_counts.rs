@@ -16,8 +16,8 @@
 use std::sync::Mutex;
 
 use elmdb::{
-    CanonicalValue, Database, DrainDueWatch, ExecBudgets, OpenOptions, QueryAnswerBody, QuerySpec, Schema,
-    TransactOptions, WatchPolicy, WireOp,
+    CanonicalValue, Database, DrainDueWatch, EntityTarget, ExecBudgets, OpenOptions, QueryAnswerBody, QuerySpec,
+    Schema, TransactOptions, WatchPolicy, WireOp,
 };
 use elmdb_hardwood::op_counts::{OpCounts, measure};
 use serde_json::json;
@@ -64,7 +64,7 @@ fn seed_fixture() -> (tempfile::TempDir, Database) {
             }
         },
         "relations": {
-            "CONTAINS": { "from": "Thread", "to": "Message" }
+            "CONTAINS": {}
         }
     }))
     .expect("schema");
@@ -575,7 +575,8 @@ fn v3_read_and_watch_operation_counts_hold_invariants() {
     );
 
     assert_eq!(c_stats.snapshots, 1, "stats snapshots: {c_stats:?}");
-    assert_eq!(c_stats.actor_hops, 0, "stats actor_hops: {c_stats:?}");
+    // The free page count needs the writer lock, so one hop asks for it off the calling thread.
+    assert_eq!(c_stats.actor_hops, 1, "stats actor_hops: {c_stats:?}");
     assert_eq!(c_stats.meta_gets, 0, "stats meta_gets: {c_stats:?}");
     assert_eq!(c_stats.hw_scans, 0, "stats must count types via O(log n) count_in, not full scans: {c_stats:?}");
     assert_eq!(
@@ -585,6 +586,102 @@ fn v3_read_and_watch_operation_counts_hold_invariants() {
     assert!(c_stats.pages_read <= 8, "stats pages_read: {c_stats:?}");
 
     db.close().expect("close");
+}
+
+#[test]
+fn any_number_of_closure_watches_read_the_journal_once_for_commits_from_elsewhere() {
+    let _serial = COUNT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (dir, db) = seed_fixture();
+    let items = spec(json!({
+        "source": { "kind": "type", "typeName": "Item" },
+        "steps": [],
+        "terminal": { "kind": "count" }
+    }));
+    let watch = |id| db.read_tracked_watch(id, |ro| ro.execute_query_spec(&items, ExecBudgets::default())).unwrap();
+    let write = |type_name: &str, ext_id: &str, fields: Vec<(String, CanonicalValue)>| {
+        db.execute_batch(&[WireOp::Create { type_name: type_name.into(), external_id: Some(ext_id.into()), fields }])
+            .unwrap();
+    };
+    let text = || CanonicalValue::String("x".into());
+    for id in 0..8 {
+        watch(id);
+    }
+    // One more is a commit behind the others.
+    write("Other", "o-late", vec![("note".into(), text())]);
+    watch(8);
+    write("Other", "o-later", vec![("note".into(), text())]);
+
+    let (changed, counts) = measure(|| (0..9).map(|id| db.tracked_watch_changed(id).unwrap()).collect::<Vec<_>>());
+    assert_eq!(changed, [false; 9], "no item changed");
+    assert_eq!(counts.journal_reads, 1, "{counts:?}");
+    let (_, counts) = measure(|| (0..9).for_each(|id| assert!(!db.tracked_watch_changed(id).unwrap())));
+    assert_eq!(counts.journal_reads, 0, "nothing was committed since: {counts:?}");
+
+    write(
+        "Item",
+        "i-new",
+        vec![("tag".into(), text()), ("score".into(), CanonicalValue::Int(1)), ("body".into(), text())],
+    );
+    let (changed, counts) = measure(|| (0..9).map(|id| db.tracked_watch_changed(id).unwrap()).collect::<Vec<_>>());
+    assert_eq!(changed, [true; 9]);
+    assert_eq!(counts.journal_reads, 0, "this process knows what it changed itself: {counts:?}");
+
+    for id in 0..9 {
+        watch(id);
+    }
+    let elsewhere = elmdb_hardwood::HardwoodStore::open_existing(dir.path()).unwrap();
+    elsewhere.write(|tx| tx.put(b"elsewhere", b"k", b"v").map_err(elmdb_hardwood::HardwoodError::from)).unwrap();
+    let (changed, counts) = measure(|| (0..9).map(|id| db.tracked_watch_changed(id).unwrap()).collect::<Vec<_>>());
+    assert_eq!(changed, [false; 9]);
+    assert_eq!(counts.journal_reads, 1, "only the journal tells of a commit from elsewhere: {counts:?}");
+    db.close().unwrap();
+}
+
+#[test]
+fn a_closure_watch_reads_no_journal_for_the_commits_of_its_own_process() {
+    let _serial = COUNT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_dir, db) = seed_fixture();
+    db.read_tracked_watch(1, |ro| ro.get_row("item-0007")).unwrap();
+    let patch = |id: &str, score| {
+        let fields = vec![("score".into(), CanonicalValue::Int(score))];
+        db.execute_batch(&[WireOp::Patch { target: EntityTarget::ExternalId(id.into()), fields }]).unwrap();
+    };
+    patch("item-0100", 1);
+    assert!(!db.tracked_watch_changed(1).unwrap());
+    let ((), counts) = measure(|| {
+        for n in 0..100 {
+            patch(&format!("item-{:04}", 200 + n), n);
+            assert!(!db.tracked_watch_changed(1).unwrap(), "commit {n}");
+        }
+    });
+    assert_eq!(counts.journal_reads, 0, "{counts:?}");
+    let (changed, counts) = measure(|| {
+        patch("item-0007", -1);
+        db.tracked_watch_changed(1).unwrap()
+    });
+    assert!(changed);
+    assert_eq!(counts.journal_reads, 0, "{counts:?}");
+    db.close().unwrap();
+}
+
+#[test]
+fn writes_that_need_no_answer_cross_to_the_storage_thread_in_batches() {
+    use elmdb_storage::{DbFlags, KvMut, KvRead, KvStore, KvWrite};
+    let _serial = COUNT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let store = elmdb_hardwood::HardwoodKvStore::open(dir.path(), false).unwrap();
+    let mut tx = store.begin_write().unwrap();
+    let items = tx.open_subdb("items", DbFlags::DEFAULT).unwrap();
+    let ((), counts) = measure(|| {
+        for n in 0..2000u32 {
+            tx.put(items, &n.to_be_bytes(), b"v").unwrap();
+            tx.remove(items, &n.wrapping_sub(7).to_be_bytes()).unwrap();
+        }
+        assert_eq!(tx.entries(items).unwrap(), 7);
+    });
+    assert!(counts.actor_hops <= 10, "4000 writes and a read: {counts:?}");
+    tx.commit().unwrap();
+    store.close();
 }
 
 #[test]
@@ -774,7 +871,7 @@ fn rank_select_and_second_thread_readers_are_zero_hop_o_log_n() {
     .expect("join worker");
     log_counts("worker_thread_get", worker_counts);
     assert_eq!(worker_counts.snapshots, 1);
-    assert!(worker_counts.actor_hops >= 1, "foreign thread must route through actor: {worker_counts:?}");
+    assert!(worker_counts.actor_hops >= 1, "foreign thread must route through a reader thread: {worker_counts:?}");
     assert_eq!(worker_counts.hw_gets, 1);
     assert!(worker_counts.pages_read <= 4);
 
@@ -802,7 +899,8 @@ fn rank_select_and_second_thread_readers_are_zero_hop_o_log_n() {
         .filter_map(|e| e.ok())
         .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("own-")))
         .count();
-    assert!(own_files <= 2, "foreign worker must not leak own-* session files (found {own_files})");
+    // The actor, the owner thread and the one reader thread that served the worker.
+    assert!(own_files <= 3, "foreign worker must not leak own-* session files (found {own_files})");
 
     store.close();
 }
@@ -841,9 +939,9 @@ fn whole_thread_open_three_queries_single_snapshot_zero_hops_baseline() {
             }
         },
         "relations": {
-            "CONTAINS": { "from": "Thread", "to": "Message" },
-            "has_block": { "from": "Message", "to": "Block" },
-            "has_message_text": { "from": "Message", "to": "MessageText" }
+            "CONTAINS": {},
+            "has_block": {},
+            "has_message_text": {}
         }
     }))
     .expect("schema");
@@ -1789,7 +1887,7 @@ fn stage3a_read_write_floor_count_assertions() {
             }
         },
         "relations": {
-            "CITES": { "from": "Node", "to": "Node" }
+            "CITES": {}
         }
     }))
     .expect("schema");
@@ -1958,7 +2056,7 @@ fn stage3a_read_write_floor_count_assertions() {
         let q_rank = spec(json!({
             "source": { "kind": "type", "typeName": "Node" },
             "steps": [
-                { "kind": "score", "spec": { "kind": "rankIndex", "index": "pr", "topK": 25 } },
+                { "kind": "score", "spec": { "kind": "rankIndex", "index": "pr" } },
                 { "kind": "orderSlice", "by": "score", "dir": "desc", "limit": 25 }
             ],
             "terminal": { "kind": "ids" }
@@ -2305,9 +2403,7 @@ fn stage3c_graph_pagination_writes_and_closure_watch_counts() {
         },
         "relations": {
             "LINKS": {
-                "cardinality": "manyToMany",
-                "from": ["Node"],
-                "to": ["Node"]
+                "cardinality": "manyToMany"
             }
         }
     }))
@@ -3168,8 +3264,8 @@ fn stage_d2_zerocopy_counts_bmw_and_budgets() {
             }
         },
         "relations": {
-            "LINKS": { "from": "Doc", "to": "Doc" },
-            "EDGES": { "from": "RankNode", "to": "RankNode" }
+            "LINKS": {},
+            "EDGES": {}
         }
     }))
     .expect("schema_v1");
@@ -3408,13 +3504,17 @@ fn stage_d2_zerocopy_counts_bmw_and_budgets() {
         ],
         "terminal": { "kind": "ids" }
     }));
+    // The rank index refuses to answer until its scores have been computed.
+    db.flush().unwrap();
     let (ans_fuse, c_fuse) = measure(|| db.execute_query_spec(&q_fuse, ExecBudgets::default()).expect("fuse rrf"));
     log_counts("stage_d2_fuse_rrf_limit5", c_fuse);
     let QueryAnswerBody::Ids { ids: fuse_ids } = ans_fuse.body else { panic!("expected Ids") };
     assert_eq!(fuse_ids.len(), 5);
     assert!(c_fuse.entity_gets <= 5, "Fuse(Bm25f, RankIndex) limit 5 must resolve <= 5 entity headers: {c_fuse:?}");
+    // The first 256 ranks do not settle the top 5, so the rank index is read once more, to its end at 320. Reading the
+    // type's 320 live IDs as well would come to about 900 rows.
     assert!(
-        c_fuse.hw_scan_rows < 300,
+        c_fuse.hw_scan_rows < 600,
         "Fuse over index-ID-backed legs must skip 320-row TAG_TYPE_LIVE cand_set scan: {c_fuse:?}"
     );
 
@@ -3520,12 +3620,15 @@ fn feed_names_and_continuation_share_one_snapshot() {
     let _guard = COUNT_TEST_LOCK.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(dir.path(), Default::default()).unwrap();
-    let (page, counts) = measure(|| db.changed_since(&["Note"], &ChangedPosition::at(Seq::NONE), 10).unwrap());
+    let declare =
+        |db: &Database, types| db.set_schema(&serde_json::from_value(json!({ "types": types })).unwrap()).unwrap();
+    declare(&db, json!({ "Page": {} }));
+    let (page, counts) = measure(|| db.changed_since(&["Page"], &ChangedPosition::at(Seq::NONE), 10).unwrap());
     assert!(page.ids.is_empty());
     assert_eq!(counts.snapshots, 1);
     assert!(counts.actor_hops > 0, "standalone reads must follow queued feed maintenance");
     let sibling = Database::open(dir.path(), Default::default()).unwrap();
-    sibling.set_schema(&serde_json::from_value(json!({"types":{"Note":{"fields":{}}}})).unwrap()).unwrap();
+    declare(&sibling, json!({ "Page": {}, "Note": {} }));
     sibling
         .execute_batch(&[WireOp::Create {
             type_name: "Note".into(),
@@ -3533,5 +3636,6 @@ fn feed_names_and_continuation_share_one_snapshot() {
             fields: vec![],
         }])
         .unwrap();
+    // `db` has not read the new schema yet: the name has to come from the same snapshot as the changes.
     assert_eq!(db.changed_since(&["Note"], &page.next, 10).unwrap().ids, ["first"]);
 }

@@ -125,7 +125,7 @@ pub fn write_build_state<W: KvMut>(txn: &mut W, dbs: &SystemDbs, id: IndexId, st
 }
 
 pub fn delete_build_state<W: KvMut>(txn: &mut W, dbs: &SystemDbs, id: IndexId) -> Result<()> {
-    let _ = txn.del(dbs.meta, &idx_state_key(id))?;
+    txn.remove(dbs.meta, &idx_state_key(id))?;
     Ok(())
 }
 
@@ -395,12 +395,21 @@ impl<'a, R: KvRead> KvMut for MemCheckTxn<'a, R> {
     }
 }
 
-/// Compares a live sub-DB cursor byte-for-byte against an expected rebuilt `BTreeMap` using
+/// An entry of an index tree that is computed from primary rows.
+pub(crate) type StoredEntry = std::result::Result<(Vec<u8>, Vec<u8>), StorageError>;
+
+#[cfg(test)]
+std::thread_local! {
+    /// Makes incremental text and trigram updates on this thread count one document too many.
+    pub(crate) static MISCOUNT_WRITES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Compares a live sub-DB cursor byte-for-byte against the expected entries, which come in key order, using
 /// constant-memory streaming merge-compare (never materializes the actual sub-DB into RAM!).
 pub(crate) fn diff_subdb_against_expected<R: KvRead>(
     txn: &R,
     db: Option<SubDbHandle>,
-    expected: &BTreeMap<Vec<u8>, Vec<u8>>,
+    expected: impl Iterator<Item = StoredEntry>,
     index_id: IndexId,
     index_name: &str,
     max_mismatches: usize,
@@ -414,10 +423,11 @@ pub(crate) fn diff_subdb_against_expected<R: KvRead>(
         Some(cur) => cur.first()?,
         None => None,
     };
-    let mut exp_iter = expected.iter().peekable();
+    let mut exp_iter = expected;
+    let mut exp_cur = exp_iter.next().transpose()?;
 
     while mismatches.len() < max_mismatches {
-        match (exp_iter.peek().copied(), act_cur.as_ref()) {
+        match (exp_cur.as_ref(), act_cur.as_ref()) {
             (None, None) => break,
             (Some((ek, _)), None) => {
                 mismatches.push(IndexMismatch {
@@ -429,7 +439,7 @@ pub(crate) fn diff_subdb_against_expected<R: KvRead>(
                         ek.first().copied().unwrap_or(0)
                     ),
                 });
-                exp_iter.next();
+                exp_cur = exp_iter.next().transpose()?;
             }
             (None, Some((ak, _))) => {
                 mismatches.push(IndexMismatch {
@@ -460,7 +470,7 @@ pub(crate) fn diff_subdb_against_expected<R: KvRead>(
                             ),
                         });
                     }
-                    exp_iter.next();
+                    exp_cur = exp_iter.next().transpose()?;
                     act_cur = match cur_opt.as_mut() {
                         Some(cur) => cur.next()?,
                         None => None,
@@ -476,7 +486,7 @@ pub(crate) fn diff_subdb_against_expected<R: KvRead>(
                             ek.first().copied().unwrap_or(0)
                         ),
                     });
-                    exp_iter.next();
+                    exp_cur = exp_iter.next().transpose()?;
                 }
                 std::cmp::Ordering::Greater => {
                     mismatches.push(IndexMismatch {

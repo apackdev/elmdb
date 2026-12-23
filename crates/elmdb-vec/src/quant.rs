@@ -63,7 +63,7 @@ pub enum QuantVec {
     F32(Vec<f32>),
 }
 
-/// Zero-copy borrowed view of an encoded `QuantVec` directly inside an LMDB mmap page.
+/// Zero-copy borrowed view of an encoded `QuantVec` directly inside a stored value.
 #[derive(Debug, Clone, Copy)]
 pub enum QuantVecRef<'a> {
     Sq8 { min: f32, scale: f32, data: &'a [u8] },
@@ -542,7 +542,7 @@ pub fn cosine_distance_f32(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// Zero-copy 8-lane unrolled cosine similarity between a `PreparedQuery` and a raw LE `f32` byte slice
-/// directly inside LMDB `dbs.embeddings`.
+/// directly inside a stored value of `dbs.embeddings`.
 #[inline]
 pub fn cosine_similarity_prepared_vs_f32_le(q: &PreparedQuery, raw_le: &[u8]) -> f32 {
     assert_eq!(

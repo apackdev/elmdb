@@ -20,11 +20,17 @@ impl<T> Queue<T> {
     }
 
     pub(super) fn try_send(&self, item: T) -> Result<(), (T, StorageError)> {
+        self.try_send_after(None, item)
+    }
+
+    /// Sends `before` and `item` together, so that the other thread wakes once for both.
+    fn try_send_after(&self, before: Option<T>, item: T) -> Result<(), (T, StorageError)> {
         {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if guard.closed {
                 return Err((item, StorageError::Closed));
             }
+            guard.items.extend(before);
             guard.items.push_back(item);
         }
         crate::op_counts::record_actor_hop();
@@ -40,9 +46,18 @@ impl<T> Queue<T> {
     /// deterministically enters `cv.wait` before the actor writes the reply, eliminating both
     /// reply-mutex contention and fast-path/slow-path scheduling jitter.
     pub(super) fn call<R>(&self, build: impl FnOnce(ReplyTx<R>) -> T) -> Result<R, StorageError> {
+        self.call_after(None, build)
+    }
+
+    /// [`Self::call`] with `before` sent ahead of it.
+    pub(super) fn call_after<R>(
+        &self,
+        before: Option<T>,
+        build: impl FnOnce(ReplyTx<R>) -> T,
+    ) -> Result<R, StorageError> {
         let (tx, rx) = oneshot();
         let mut rx_guard = rx.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err((unsent, err)) = self.try_send(build(tx)) {
+        if let Err((unsent, err)) = self.try_send_after(before, build(tx)) {
             drop(rx_guard);
             drop(unsent);
             return Err(err);
@@ -167,21 +182,26 @@ impl<T> ReplyRx<T> {
     }
 
     pub(super) fn recv_timeout(self, timeout: Duration) -> Result<T, StorageError> {
+        self.recv_within(timeout)?.ok_or(StorageError::Closed)
+    }
+
+    /// Waits at most `timeout`. `None` is no answer yet, and what is answered later goes nowhere.
+    pub(super) fn recv_within(self, timeout: Duration) -> Result<Option<T>, StorageError> {
         let deadline = Instant::now().checked_add(timeout);
         let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(val) = guard.value.take() {
-                return Ok(val);
+                return Ok(Some(val));
             }
             if guard.closed {
                 return Err(StorageError::Closed);
             }
             let Some(dl) = deadline else {
-                return Err(StorageError::Closed);
+                return Ok(None);
             };
             let now = Instant::now();
             if now >= dl {
-                return Err(StorageError::Closed);
+                return Ok(None);
             }
             let (next_guard, _) =
                 self.inner.cv.wait_timeout(guard, dl.saturating_duration_since(now)).unwrap_or_else(|e| e.into_inner());

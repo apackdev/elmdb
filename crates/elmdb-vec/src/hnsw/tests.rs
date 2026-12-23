@@ -5,11 +5,13 @@ use std::{cell::Cell, sync::atomic::AtomicBool};
 
 #[test]
 fn peek_node_entity_and_should_exact_scan_boundaries() {
-    assert_eq!(RANGE_ALL, (&[0x00u8][..], &[0x04u8][..]));
-    assert_eq!(peek_node_entity(&[0u8; 20]).unwrap_err().code, ErrorCode::Corrupted);
-    let mut raw = vec![0u8; 21];
+    assert_eq!(RANGE_ALL, (&[0x00u8][..], &[0x06u8][..]));
+    assert_eq!(peek_node_entity(&[0u8; NODE_HEADER_LEN - 1]).unwrap_err().code, ErrorCode::Corrupted);
+    let mut raw = vec![0u8; NODE_HEADER_LEN];
     raw[0..8].copy_from_slice(&0x1234_5678u64.to_le_bytes());
-    assert_eq!(peek_node_entity(&raw).unwrap(), EntityKey(0x1234_5678));
+    assert_eq!(peek_node_entity(&raw).unwrap(), Some(EntityKey(0x1234_5678)));
+    raw[21] = 1;
+    assert_eq!(peek_node_entity(&raw).unwrap(), None, "a shared node has no single entity");
 
     assert!(should_exact_scan(EXACT_SCAN_THRESHOLD, 100_000));
     assert!(should_exact_scan(4096, 100_000)); // 4.096% < 5%
@@ -53,6 +55,9 @@ fn short_vectors_round_trip_inside_a_packed_node() {
             chunk: 3,
             vec_gen: 7,
             level: 0,
+            shared: false,
+            parent: None,
+            children: 0,
             vec: QuantVec::from_f32(&values, mode),
             neighbors: vec![vec![4, 9]],
         };
@@ -72,6 +77,9 @@ fn borrowed_node_layers_multi_chunk_ties_and_insert_degree_caps() {
         chunk: 0,
         vec_gen: 1,
         level: 2,
+        shared: false,
+        parent: None,
+        children: 0,
         vec: QuantVec::from_f32(&[1.0, 0.0, 0.0, 0.0], Quantization::Sq8),
         neighbors: vec![vec![1, 2, 3], vec![4, 5], vec![6]],
     };
@@ -102,11 +110,14 @@ fn borrowed_node_layers_multi_chunk_ties_and_insert_degree_caps() {
             chunk: ch,
             vec_gen: 1,
             level: 0,
+            shared: false,
+            parent: None,
+            children: 0,
             vec: QuantVec::from_f32(&v, Quantization::F32),
             neighbors: nbrs,
         };
         rw.put(db, &node_key(nid), &n.encode()).unwrap();
-        rw.put(db, &live_map_key(ek, ch), &LiveMapping { vec_gen: 1, node_id: Some(nid) }.encode()).unwrap();
+        rw.put(db, &live_map_key(ek, ch), &LiveMapping::new(1, Some(nid)).encode()).unwrap();
     }
     rw.commit().unwrap();
 
@@ -139,13 +150,13 @@ fn borrowed_node_layers_multi_chunk_ties_and_insert_degree_caps() {
         let angle = (i as f32) * 0.13;
         let v = [angle.cos(), angle.sin(), (angle * 0.5).cos(), (angle * 0.5).sin()];
         let nid = insert_hnsw_node(&mut rw2, db2, &mut meta, EntityKey(i), 0, 1, &v).unwrap();
-        rw2.put(db2, &live_map_key(EntityKey(i), 0), &LiveMapping { vec_gen: 1, node_id: Some(nid) }.encode()).unwrap();
+        rw2.put(db2, &live_map_key(EntityKey(i), 0), &LiveMapping::new(1, Some(nid)).encode()).unwrap();
     }
     rw2.commit().unwrap();
-    assert!(meta.max_level >= 1, "45 nodes must create at least one upper HNSW layer");
+    assert!(meta.graph.max_level >= 1, "45 nodes must create at least one upper HNSW layer");
     let ro2 = store.begin_read().unwrap();
     let mut max_l0_deg = 0usize;
-    for nid in 0..meta.next_node_id {
+    for nid in 0..meta.graph.next_node_id {
         let n = load_node(&ro2, db2, nid, 4).unwrap();
         max_l0_deg = max_l0_deg.max(n.neighbors[0].len());
         assert!(n.neighbors[0].len() <= HNSW_M0, "layer 0 degree {} exceeded HNSW_M0={HNSW_M0}", n.neighbors[0].len());
@@ -159,14 +170,14 @@ fn borrowed_node_layers_multi_chunk_ties_and_insert_degree_caps() {
     );
     // The very last inserted node receives ZERO reciprocal back-links, so its outgoing layer-0 degree
     // directly proves Phase 2 uses `HNSW_M0` (32) rather than `HNSW_M` (16) (kills `l == 0 -> !=` at line 1357!).
-    let last_node = load_node(&ro2, db2, meta.next_node_id - 1, 4).unwrap();
+    let last_node = load_node(&ro2, db2, meta.graph.next_node_id - 1, 4).unwrap();
     assert!(
         last_node.neighbors[0].len() > HNSW_M,
         "last inserted node's own layer-0 outgoing degree ({}) must exceed HNSW_M={HNSW_M}",
         last_node.neighbors[0].len()
     );
     // Greedy descent on upper layer must move to a strictly closer node!
-    let ep = meta.entry_point.unwrap();
+    let ep = meta.graph.entry_point.unwrap();
     let target_v = [0.13f32.cos(), 0.13f32.sin(), 0.065f32.cos(), 0.065f32.sin()];
     let qt = PreparedQuery::new(&target_v);
     let ep_raw = load_node_raw(&ro2, db2, ep).unwrap();
@@ -198,11 +209,14 @@ fn acorn_two_hop_bridges_through_filtered_neighbor_when_beam_is_full() {
             chunk: 0,
             vec_gen: 1,
             level: 0,
+            shared: false,
+            parent: None,
+            children: 0,
             vec: QuantVec::from_f32(&v, Quantization::Sq4),
             neighbors: nbrs,
         };
         rw.put(db, &node_key(nid), &n.encode()).unwrap();
-        rw.put(db, &live_map_key(ek, 0), &LiveMapping { vec_gen: 1, node_id: Some(nid) }.encode()).unwrap();
+        rw.put(db, &live_map_key(ek, 0), &LiveMapping::new(1, Some(nid)).encode()).unwrap();
     }
     rw.commit().unwrap();
 
@@ -462,16 +476,16 @@ fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
         check_corrupt(&|t, db, _, k1, k2| {
             let lm1 = LiveMapping::decode(&t.get(db, &live_map_key(k1, 0)).unwrap().unwrap()).unwrap();
             let mut lm2 = LiveMapping::decode(&t.get(db, &live_map_key(k2, 0)).unwrap().unwrap()).unwrap();
-            lm2.node_id = lm1.node_id;
+            lm2.nodes[0] = lm1.nodes[0];
             t.put(db, &live_map_key(k2, 0), &lm2.encode()).unwrap();
         })
         .iter()
-        .any(|m| m.detail.contains("duplicate live_map"))
+        .any(|m| m.detail.contains("metadata mismatch"))
     );
     assert!(
         check_corrupt(&|t, db, _, k1, _| {
             let mut lm1 = LiveMapping::decode(&t.get(db, &live_map_key(k1, 0)).unwrap().unwrap()).unwrap();
-            lm1.node_id = Some(999);
+            lm1.nodes[0] = Some(999);
             t.put(db, &live_map_key(k1, 0), &lm1.encode()).unwrap();
         })
         .iter()
@@ -496,7 +510,7 @@ fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
     assert!(
         check_corrupt(&|t, db, def, _, _| {
             let mut m = load_meta_or_init(t, db, def).unwrap();
-            m.next_node_id = 1;
+            m.graph.next_node_id = 1;
             t.put(db, &[TAG_META], &m.encode()).unwrap();
         })
         .iter()
@@ -531,7 +545,7 @@ fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
         .any(|m| m.detail.contains("metadata mismatch"))
     );
 
-    // Degree cap exceeded, self-loop, duplicate neighbor, dangling neighbor, isolated node, entry_point corruptions
+    // Degree cap exceeded, self-loop, duplicate neighbor, dangling neighbor, node without edges, entry_point corruptions
     assert!(
         check_corrupt(&|t, db, _, _, _| {
             let mut n = load_node(t, db, 0, 4).unwrap();
@@ -557,12 +571,12 @@ fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
             t.put(db, &node_key(0), &n.encode()).unwrap();
         })
         .iter()
-        .any(|m| m.detail.contains("isolated"))
+        .any(|m| m.detail.contains("not linked both ways"))
     );
     assert!(
         check_corrupt(&|t, db, def, _, _| {
             let mut m = load_meta_or_init(t, db, def).unwrap();
-            m.entry_point = None;
+            m.graph.entry_point = None;
             t.put(db, &[TAG_META], &m.encode()).unwrap();
         })
         .iter()
@@ -571,7 +585,7 @@ fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
     assert!(
         check_corrupt(&|t, db, def, _, _| {
             let mut m = load_meta_or_init(t, db, def).unwrap();
-            m.entry_point = Some(999);
+            m.graph.entry_point = Some(999);
             t.put(db, &[TAG_META], &m.encode()).unwrap();
         })
         .iter()
@@ -580,7 +594,7 @@ fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
     assert!(
         check_corrupt(&|t, db, def, _, _| {
             let mut m = load_meta_or_init(t, db, def).unwrap();
-            m.max_level = 7;
+            m.graph.max_level = 7;
             t.put(db, &[TAG_META], &m.encode()).unwrap();
         })
         .iter()
@@ -605,7 +619,7 @@ fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
     assert!(
         check_corrupt(&|t, db, _, k1, _| {
             let mut lm = LiveMapping::decode(&t.get(db, &live_map_key(k1, 0)).unwrap().unwrap()).unwrap();
-            lm.node_id = None;
+            lm.nodes[0] = None;
             t.put(db, &live_map_key(k1, 0), &lm.encode()).unwrap();
         })
         .iter()
@@ -622,7 +636,7 @@ fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
     );
     // Duplicate `TAG_PENDING` for an already-drained `(ek, chunk)` with matching `vec_gen`
     // must be skipped by `drain_pending_in_txn` without allocating a duplicate HNSW node
-    // (kills `lm.vec_gen != gen_id || lm.node_id.is_some()` `|| -> &&`).
+    // (kills `lm.vec_gen != gen_id || lm.nodes[0].is_some()` `|| -> &&`).
     {
         let (eng_dup, _, _, k1, _, _) = make_vec_engine();
         eng_dup
@@ -630,7 +644,7 @@ fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
                 let def = &sc.indexes[0];
                 let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
                 let lm = LiveMapping::decode(&txn.get(db, &live_map_key(k1, 0))?.unwrap())?;
-                assert!(lm.node_id.is_some());
+                assert!(lm.nodes[0].is_some());
                 let meta_before = HnswMeta::decode(&txn.get(db, &[TAG_META])?.unwrap())?;
                 txn.put(db, &pending_key(k1, 0), &PendingUpsert(lm.vec_gen).encode())?;
                 let mut m_inc = meta_before;
@@ -641,7 +655,7 @@ fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
                 assert_eq!(dr.processed, 1);
                 let meta_after = HnswMeta::decode(&txn.get(db, &[TAG_META])?.unwrap())?;
                 assert_eq!(
-                    meta_after.next_node_id, meta_before.next_node_id,
+                    meta_after.graph.next_node_id, meta_before.graph.next_node_id,
                     "already-drained node with matching gen must not allocate a duplicate HNSW node"
                 );
                 Ok(())
@@ -719,8 +733,8 @@ fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
     assert!(
         check_corrupt(&|t, db, def, _, _| {
             let mut m = load_meta_or_init(t, db, def).unwrap();
-            m.max_level = 1;
-            m.entry_point = Some(0);
+            m.graph.max_level = 1;
+            m.graph.entry_point = Some(0);
             t.put(db, &[TAG_META], &m.encode()).unwrap();
             let mut n0 = load_node(t, db, 0, 4).unwrap();
             n0.level = 1;
@@ -734,7 +748,7 @@ fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
         .iter()
         .any(|m| m.detail.contains("with level 0"))
     );
-    // e) 2 isolated nodes (empty layer 0) return >= 2 mismatches (kills `>= -> <` at line 2338).
+    // e) Emptying the layer-0 lists of 2 nodes breaks each node's own tree edge: >= 2 mismatches.
     assert!(
         check_corrupt(&|t, db, _, _, _| {
             for nid in [0u32, 1u32] {
@@ -744,7 +758,7 @@ fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
             }
         })
         .iter()
-        .filter(|m| m.detail.contains("isolated"))
+        .filter(|m| m.detail.contains("not linked both ways"))
         .count()
             >= 2
     );
@@ -764,7 +778,7 @@ fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
         check_corrupt(&|t, db, _, k1, k2| {
             for k in [k1, k2] {
                 let mut lm = LiveMapping::decode(&t.get(db, &live_map_key(k, 0)).unwrap().unwrap()).unwrap();
-                lm.node_id = None;
+                lm.nodes[0] = None;
                 t.put(db, &live_map_key(k, 0), &lm.encode()).unwrap();
             }
         })
@@ -795,17 +809,16 @@ fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
         .iter()
         .any(|m| m.detail.contains("meta.next_vec_gen"))
     );
-    // j) Unknown table tag (> TAG_LIVE_MAP) MUST be caught.
+    // j) Unknown table tag (> TAG_MEMBERS) MUST be caught.
     assert!(
         check_corrupt(&|t, db, _, _, _| {
-            t.put(db, &[TAG_LIVE_MAP + 1, 0xAA], b"stray").unwrap();
+            t.put(db, &[TAG_MEMBERS + 1, 0xAA], b"stray").unwrap();
         })
         .iter()
-        .any(|m| m.detail.contains("unknown HNSW table tag 0x04"))
+        .any(|m| m.detail.contains("unknown HNSW table tag 0x06"))
     );
-    // k) Disconnected component (`{0 <-> 1}` with `entry_point = 0` and `{2 <-> 3}` unreachable) MUST be
-    //    caught with exact unreachable count, while valid asymmetric M0 pruning (`2 -> [1]`, `1 -> [0]`)
-    //    passes cleanly with 0 mismatches.
+    // k) Reachability follows edges the way search walks them: a node that only points into the graph is as lost to
+    //    a search as a disconnected one, and both MUST be caught with the exact unreachable count.
     {
         let (eng, _, idx_id, _, _, _) = make_vec_engine();
         // Add one more entity (node 3) and drain so we have a 4-node graph.
@@ -819,26 +832,28 @@ fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
         set_entity_embeddings(&eng, idx_id, k4, &[vec![0.0, 0.0, 0.0, 1.0]]).unwrap();
         crate::flush(&eng, idx_id).unwrap();
 
-        // Rewrite neighbor lists into a valid asymmetric graph: 0<->1, 2->[1], 3->[2] (weakly connected).
-        eng.run_maintenance_write(|txn, sc, _dbs| {
-            let db = txn.open_subdb(&sc.indexes[0].tree_name(), DbFlags::DEFAULT)?;
-            let mut m = load_meta_or_init(txn, db, &sc.indexes[0])?;
-            m.entry_point = Some(0);
-            m.max_level = 0;
-            txn.put(db, &[TAG_META], &m.encode())?;
-            for (nid, nb) in [(0u32, vec![1u32]), (1, vec![0]), (2, vec![1]), (3, vec![2])] {
-                let mut n = load_node(txn, db, nid, 4)?;
-                n.level = 0;
-                n.neighbors = vec![nb];
-                txn.put(db, &node_key(nid), &n.encode())?;
-            }
-            Ok(())
-        })
-        .unwrap();
-        {
+        let mismatches_with = |edges: [&[u32]; 4]| -> Vec<String> {
+            eng.run_maintenance_write(|txn, sc, _dbs| {
+                let db = txn.open_subdb(&sc.indexes[0].tree_name(), DbFlags::DEFAULT)?;
+                let mut m = load_meta_or_init(txn, db, &sc.indexes[0])?;
+                m.graph.entry_point = Some(0);
+                m.graph.max_level = 0;
+                txn.put(db, &[TAG_META], &m.encode())?;
+                // Spanning tree 0 - 1 - 2 - 3.
+                for (nid, nbs) in (0u32..).zip(edges) {
+                    let mut n = load_node(txn, db, nid, 4)?;
+                    n.level = 0;
+                    n.parent = nid.checked_sub(1);
+                    n.children = u8::from(nid < 3);
+                    n.neighbors = vec![nbs.to_vec()];
+                    txn.put(db, &node_key(nid), &n.encode())?;
+                }
+                Ok(())
+            })
+            .unwrap();
             let (ro, sc) = eng.begin_read_pinned().unwrap();
             let db = ro.open_subdb_existing(&sc.indexes[0].tree_name(), DbFlags::DEFAULT).unwrap();
-            let ok_mismatches = <VectorProjection as ExternalProjection<SimKvStore>>::check_index(
+            <VectorProjection as ExternalProjection<SimKvStore>>::check_index(
                 &VectorProjection,
                 &ro,
                 &sc,
@@ -846,37 +861,25 @@ fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
                 &sc.indexes[0],
                 db,
             )
-            .unwrap();
-            assert!(ok_mismatches.is_empty(), "valid asymmetric graph must pass check(): {ok_mismatches:?}");
-        }
-
-        // Split into two disconnected components: `{0 <-> 1}` and `{2 <-> 3}` (every node has degree >= 1!).
-        eng.run_maintenance_write(|txn, sc, _dbs| {
-            let db = txn.open_subdb(&sc.indexes[0].tree_name(), DbFlags::DEFAULT)?;
-            for (nid, nb) in [(0u32, vec![1u32]), (1, vec![0]), (2, vec![3]), (3, vec![2])] {
-                let mut n = load_node(txn, db, nid, 4)?;
-                n.level = 0;
-                n.neighbors = vec![nb];
-                txn.put(db, &node_key(nid), &n.encode())?;
-            }
-            Ok(())
-        })
-        .unwrap();
-        {
-            let (ro, sc) = eng.begin_read_pinned().unwrap();
-            let db = ro.open_subdb_existing(&sc.indexes[0].tree_name(), DbFlags::DEFAULT).unwrap();
-            let bad_mismatches = <VectorProjection as ExternalProjection<SimKvStore>>::check_index(
-                &VectorProjection,
-                &ro,
-                &sc,
-                &eng.dbs(),
-                &sc.indexes[0],
-                db,
-            )
-            .unwrap();
+            .unwrap()
+            .into_iter()
+            .map(|m| m.detail)
+            .collect()
+        };
+        assert_eq!(mismatches_with([&[1], &[0, 2], &[1, 3], &[2]]), Vec::<String>::new());
+        for (edges, unreachable, unlinked) in [
+            ([&[1][..], &[0], &[1, 3], &[2]], 2, 2), // 2 points at 1, nothing points at 2
+            ([&[1][..], &[0], &[3], &[2]], 2, 2),    // {0, 1} and {2, 3} apart
+            ([&[1][..], &[0, 2], &[1], &[2]], 1, 3), // 3 points at 2, nothing points at 3
+        ] {
+            let details = mismatches_with(edges);
             assert!(
-                bad_mismatches.iter().any(|m| m.detail.contains("2 node(s) unreachable from entry_point 0")),
-                "disconnected components must be flagged with exact count: {bad_mismatches:?}"
+                details.iter().any(|d| d.contains(&format!("{unreachable} node(s) unreachable from entry_point 0"))),
+                "{edges:?}: {details:?}"
+            );
+            assert!(
+                details.iter().any(|d| d.contains(&format!("node {unlinked} and its parent"))),
+                "{edges:?}: {details:?}"
             );
         }
     }
@@ -907,11 +910,14 @@ fn stack5_acorn_two_hop_caps_enforce_expansion_probe_and_visit_bounds() {
             chunk: 0,
             vec_gen: 1,
             level: 0,
+            shared: false,
+            parent: None,
+            children: 0,
             vec: QuantVec::F32(v.to_vec()),
             neighbors: vec![neighbors],
         };
         w.put(db, &node_key(nid), &node.encode()).unwrap();
-        let lm = LiveMapping { vec_gen: 1, node_id: Some(nid) };
+        let lm = LiveMapping::new(1, Some(nid));
         w.put(db, &live_map_key(EntityKey(ek), 0), &lm.encode()).unwrap();
     };
     put_node(&mut w, db, 0, 100, [0.6, 0.8, 0.0, 0.0], vec![1, 3]);
@@ -981,7 +987,7 @@ fn stack5_acorn_two_hop_caps_enforce_expansion_probe_and_visit_bounds() {
 
 #[test]
 fn mem_hnsw_txn_kv_mut_contract() {
-    let mut txn = MemHnswTxn { map: BTreeMap::new() };
+    let mut txn = MemHnswTxn::default();
     let db = SubDbHandle::from_raw(0);
     assert!(txn.open_subdb("x", DbFlags::DEFAULT).is_err());
     assert!(txn.cursor(db).is_err());
@@ -1223,26 +1229,26 @@ fn hnsw_boundary_mutants_killed() {
 
     // 1. `HnswMeta::should_compact` & `HnswMeta::decode` exact boundaries (codec.rs:35, 79).
     let mut meta = HnswMeta::new(16_384, Quantization::Sq8, 0x1234);
-    meta.max_level = HNSW_MAX_LEVEL;
+    meta.graph.max_level = HNSW_MAX_LEVEL;
     let decoded_meta = HnswMeta::decode(&meta.encode()).expect("dims=16384, max_level=HNSW_MAX_LEVEL valid");
     assert_eq!(decoded_meta.dims, 16_384);
-    assert_eq!(decoded_meta.max_level, HNSW_MAX_LEVEL);
+    assert_eq!(decoded_meta.graph.max_level, HNSW_MAX_LEVEL);
     let mut bad_meta = meta;
     bad_meta.dims = 16_385;
     assert!(HnswMeta::decode(&bad_meta.encode()).is_err());
     let mut bad_level_meta = meta;
-    bad_level_meta.max_level = HNSW_MAX_LEVEL + 1;
+    bad_level_meta.graph.max_level = HNSW_MAX_LEVEL + 1;
     assert!(HnswMeta::decode(&bad_level_meta.encode()).is_err());
 
     let mut cmp_meta = HnswMeta::new(4, Quantization::Sq8, 1);
-    cmp_meta.live_nodes = 0;
-    cmp_meta.dead_nodes = COMPACT_MIN_NODES; // total == COMPACT_MIN_NODES -> false
+    cmp_meta.graph.live_nodes = 0;
+    cmp_meta.graph.dead_nodes = COMPACT_MIN_NODES; // total == COMPACT_MIN_NODES -> false
     assert!(!cmp_meta.should_compact());
-    cmp_meta.live_nodes = 3 * COMPACT_MIN_NODES + 1;
-    cmp_meta.dead_nodes = COMPACT_MIN_NODES; // total = 4*MIN + 1, dead*4 = 4*MIN < total -> false
+    cmp_meta.graph.live_nodes = 3 * COMPACT_MIN_NODES + 1;
+    cmp_meta.graph.dead_nodes = COMPACT_MIN_NODES; // total = 4*MIN + 1, dead*4 = 4*MIN < total -> false
     assert!(!cmp_meta.should_compact());
-    cmp_meta.live_nodes = 3 * COMPACT_MIN_NODES;
-    cmp_meta.dead_nodes = COMPACT_MIN_NODES + 1; // total = 4*MIN + 1, dead*4 > total -> true
+    cmp_meta.graph.live_nodes = 3 * COMPACT_MIN_NODES;
+    cmp_meta.graph.dead_nodes = COMPACT_MIN_NODES + 1; // total = 4*MIN + 1, dead*4 > total -> true
     assert!(cmp_meta.should_compact());
 
     // 2. `BorrowedHnswNode::decode` at exact `level == HNSW_MAX_LEVEL` (codec.rs:170, 225).
@@ -1253,6 +1259,9 @@ fn hnsw_boundary_mutants_killed() {
         chunk: 0,
         vec_gen: 1,
         level: HNSW_MAX_LEVEL,
+        shared: false,
+        parent: None,
+        children: 0,
         vec: QuantVec::from_f32(&[1.0, 0.0, 0.0, 0.0], Quantization::Sq8),
         neighbors: max_neighbors,
     };
@@ -1284,8 +1293,8 @@ fn hnsw_boundary_mutants_killed() {
     let id1 = insert_hnsw_node(&mut txn, db, &mut m, lvl0_keys[0], 0, 1, &[1.0, 0.0, 0.0, 0.0]).unwrap();
     let id2 = insert_hnsw_node(&mut txn, db, &mut m, lvl0_keys[1], 0, 2, &[0.0, 1.0, 0.0, 0.0]).unwrap();
     assert_ne!(id1, id2);
-    assert_eq!(m.max_level, 0);
-    assert_eq!(m.entry_point, Some(id1), "equal-level insert must not overwrite entry_point");
+    assert_eq!(m.graph.max_level, 0);
+    assert_eq!(m.graph.entry_point, Some(id1), "equal-level insert must not overwrite entry_point");
 
     // Explicit 3-node layer-0 graph: 0 -> [1], 1 -> [2], 2 -> [].
     // Query = [1, 0, 0, 0]. Nodes 0 and 1 have identical vector [0, 1, 0, 0] (d == worst_now),
@@ -1298,6 +1307,9 @@ fn hnsw_boundary_mutants_killed() {
         chunk: 0,
         vec_gen: 1,
         level: 0,
+        shared: false,
+        parent: None,
+        children: 0,
         vec: QuantVec::from_f32(&[0.0, 1.0, 0.0, 0.0], Quantization::Sq8),
         neighbors: vec![vec![1]],
     };
@@ -1306,6 +1318,9 @@ fn hnsw_boundary_mutants_killed() {
         chunk: 0,
         vec_gen: 2,
         level: 0,
+        shared: false,
+        parent: None,
+        children: 0,
         vec: QuantVec::from_f32(&[0.0, 1.0, 0.0, 0.0], Quantization::Sq8),
         neighbors: vec![vec![2]],
     };
@@ -1314,6 +1329,9 @@ fn hnsw_boundary_mutants_killed() {
         chunk: 0,
         vec_gen: 3,
         level: 0,
+        shared: false,
+        parent: None,
+        children: 0,
         vec: QuantVec::from_f32(&[1.0, 0.0, 0.0, 0.0], Quantization::Sq8),
         neighbors: vec![vec![]],
     };
@@ -1478,15 +1496,30 @@ fn hnsw_comprehensive_mutant_killers() {
     use std::collections::BTreeMap;
 
     // --- A. codec.rs boundaries (163, 186, 213, 326, 328, 377, 386, 408, 427) ---
-    assert!(BorrowedHnswNode::decode(&[0u8; 20], 4).unwrap_err().message.contains("truncated hnsw node"));
-    assert!(!BorrowedHnswNode::decode(&[0u8; 21], 4).unwrap_err().message.contains("truncated hnsw node"));
-    assert!(BorrowedHnswNode::decode_vec_ref(&[0u8; 20], 4).unwrap_err().message.contains("truncated hnsw node"));
-    assert!(!BorrowedHnswNode::decode_vec_ref(&[0u8; 21], 4).unwrap_err().message.contains("truncated hnsw node"));
+    assert!(
+        BorrowedHnswNode::decode(&[0u8; NODE_HEADER_LEN - 1], 4).unwrap_err().message.contains("truncated hnsw node")
+    );
+    assert!(!BorrowedHnswNode::decode(&[0u8; NODE_HEADER_LEN], 4).unwrap_err().message.contains("truncated hnsw node"));
+    assert!(
+        BorrowedHnswNode::decode_vec_ref(&[0u8; NODE_HEADER_LEN - 1], 4)
+            .unwrap_err()
+            .message
+            .contains("truncated hnsw node")
+    );
+    assert!(
+        !BorrowedHnswNode::decode_vec_ref(&[0u8; NODE_HEADER_LEN], 4)
+            .unwrap_err()
+            .message
+            .contains("truncated hnsw node")
+    );
     let base_node = PackedHnswNode {
         entity: EntityKey(1),
         chunk: 0,
         vec_gen: 1,
         level: 0,
+        shared: false,
+        parent: None,
+        children: 0,
         vec: QuantVec::from_f32(&[1.0, 0.0, 0.0, 0.0], Quantization::Sq8),
         neighbors: vec![vec![]],
     };
@@ -1532,6 +1565,9 @@ fn hnsw_comprehensive_mutant_killers() {
             chunk: 0,
             vec_gen: 1,
             level,
+            shared: false,
+            parent: None,
+            children: 0,
             vec: QuantVec::from_f32(&v, Quantization::Sq8),
             neighbors,
         }
@@ -1559,7 +1595,7 @@ fn hnsw_comprehensive_mutant_killers() {
     w.put(db, &node_key(13), &mk_node(13, 23, [1.0, 0.0, 0.0, 0.0], vec![], None)).unwrap();
     // Live mappings for filtered beam on 10..=13 (10 is TOMBSTONED by omitting live_map!)
     for (nid, ek) in [(11u32, 21u64), (12, 22), (13, 23)] {
-        w.put(db, &live_map_key(EntityKey(ek), 0), &LiveMapping { node_id: Some(nid), vec_gen: 1 }.encode()).unwrap();
+        w.put(db, &live_map_key(EntityKey(ek), 0), &LiveMapping::new(1, Some(nid)).encode()).unwrap();
     }
     w.commit().unwrap();
 
@@ -1597,6 +1633,7 @@ fn hnsw_comprehensive_mutant_killers() {
         4,
         &[DistNode { dist: 0.1, id: 1 }, DistNode { dist: 0.3, id: 2 }, DistNode { dist: 0.5, id: 3 }],
         2,
+        &[],
     )
     .unwrap();
     assert_eq!(sel, vec![1, 3], "diversity heuristic must prune clustered node 2 in favor of orthogonal node 3");
@@ -1615,6 +1652,7 @@ fn hnsw_comprehensive_mutant_killers() {
         4,
         &[DistNode { dist: 0.0, id: 1 }, DistNode { dist: d12, id: 2 }, DistNode { dist: 0.5, id: 3 }],
         2,
+        &[],
     )
     .unwrap();
     assert_eq!(sel_eq, vec![1, 2], "exact dist(c,s) == cand.dist must NOT prune (strict <)");
@@ -1809,7 +1847,7 @@ fn hnsw_comprehensive_mutant_killers() {
         let db = txn.open_subdb(&d.tree_name(), DbFlags::DEFAULT)?;
         <VectorProjection as ExternalProjection<SimKvStore>>::rebuild_index(&vproj, txn, sc, dbs, d, db)?;
         let m = load_meta_or_init(txn, db, d)?;
-        assert_eq!(m.live_nodes, 1, "only live Doc ek2 rebuilt; trashed d1 skipped, wrong-type o1 deleted");
+        assert_eq!(m.graph.live_nodes, 1, "only live Doc ek2 rebuilt; trashed d1 skipped, wrong-type o1 deleted");
         assert!(txn.get(dbs.embeddings, &primary_emb_key(doc_idx.id, eko, 0))?.is_none());
         assert!(txn.get(dbs.embeddings, &primary_emb_key(other_idx.id, eko, 0))?.is_some());
         Ok(())
@@ -1947,7 +1985,7 @@ fn set_entity_embeddings_batch_by_ext_id_commits_atomically_and_rolls_back_on_er
     let (touched, mr) =
         set_entity_embeddings_batch_by_ext_id(&eng, &[("emb", "d1", &v1), ("Doc.emb", "d2", &v2)]).unwrap();
     assert_eq!(touched, vec![idx]);
-    assert!(mr.maint_seq > 0);
+    assert!(mr.maint.1 > mr.maint.0);
     assert_eq!(flush(&eng, idx).unwrap(), 2);
     let vproj = VectorProjection;
     let mismatches = eng
@@ -2342,11 +2380,11 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
     };
     let vec_db = w.open_subdb(&def.tree_name(), DbFlags::DEFAULT).unwrap();
     let mut meta = HnswMeta::new(4, Quantization::Sq8, 42);
-    meta.live_nodes = 0;
+    meta.graph.live_nodes = 0;
     meta.pending_count = 100_000;
     w.put(vec_db, &[TAG_META], &meta.encode()).unwrap();
     // Populate one real candidate `EntityKey(77)` in `TAG_LIVE_MAP` + `dbs.embeddings`, plus an unmatched pending entry.
-    w.put(vec_db, &live_map_key(EntityKey(77), 0), &LiveMapping { vec_gen: 1, node_id: None }.encode()).unwrap();
+    w.put(vec_db, &live_map_key(EntityKey(77), 0), &LiveMapping::new(1, None).encode()).unwrap();
     w.put(vec_db, &pending_key(EntityKey(77), 0), &PendingUpsert(1).encode()).unwrap();
     w.put(vec_db, &pending_key(EntityKey(999_999), 0), &PendingUpsert(1).encode()).unwrap();
     let emb_payload = encode_primary_emb(1, &[1.0f32, 0.0, 0.0, 0.0]);
@@ -2392,6 +2430,9 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
                 chunk: 0,
                 vec_gen: 1,
                 level: 0,
+                shared: false,
+                parent: None,
+                children: 0,
                 vec: QuantVec::Sq8 { min: 0.0, scale: 1.0, data: vec![255, 0, 0, 0] },
                 neighbors: vec![vec![]],
             }
@@ -2406,8 +2447,9 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
     let check_pending_scans = |ep: Option<u32>, live: u64, pend: u64, cands: Option<&FxHashSet<EntityKey>>| -> usize {
         let mut wm = store.begin_write().unwrap();
         let mut m = HnswMeta::new(4, Quantization::Sq8, 42);
-        m.entry_point = ep;
-        m.live_nodes = live;
+        m.graph.entry_point = ep;
+        m.graph.live_nodes = live;
+        m.graph.live_vectors = live;
         m.pending_count = pend;
         wm.put(vec_db, &[TAG_META], &m.encode()).unwrap();
         wm.commit().unwrap();
@@ -2459,12 +2501,14 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
                 chunk: 0,
                 vec_gen: 1,
                 level: 0,
+                shared: false,
+                parent: None,
+                children: 0,
                 vec: QuantVec::F32(v.to_vec()),
                 neighbors: vec![nbrs],
             };
             w.put(db2, &node_key(nid), &node.encode()).unwrap();
-            w.put(db2, &live_map_key(EntityKey(ek), 0), &LiveMapping { vec_gen: 1, node_id: Some(nid) }.encode())
-                .unwrap();
+            w.put(db2, &live_map_key(EntityKey(ek), 0), &LiveMapping::new(1, Some(nid)).encode()).unwrap();
         };
     // Entry `0` (dist 0.4, allowed, fills `ef = 1`) has 16 unmatched high-dist 1-hop neighbors `1..=16`.
     // Neighbors `1..=15` have no 2-hop children; neighbor `16` (evaluated 16th -> `0 / 16 < 35%`!) bridges
@@ -2503,12 +2547,14 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
                 chunk: 0,
                 vec_gen: 1,
                 level: 0,
+                shared: false,
+                parent: None,
+                children: 0,
                 vec: QuantVec::F32(v.to_vec()),
                 neighbors: vec![nbrs],
             };
             w.put(db3, &node_key(nid), &node.encode()).unwrap();
-            w.put(db3, &live_map_key(EntityKey(ek), 0), &LiveMapping { vec_gen: 1, node_id: Some(nid) }.encode())
-                .unwrap();
+            w.put(db3, &live_map_key(EntityKey(ek), 0), &LiveMapping::new(1, Some(nid)).encode()).unwrap();
         };
     put_n3(&mut w3, 0, 100, [0.6, 0.8, 0.0, 0.0], vec![1, 2]);
     put_n3(&mut w3, 1, 101, [0.0, 1.0, 0.0, 0.0], vec![10, 11]);
@@ -2541,12 +2587,14 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
                 chunk: 0,
                 vec_gen: 1,
                 level: 0,
+                shared: false,
+                parent: None,
+                children: 0,
                 vec: QuantVec::F32(v.to_vec()),
                 neighbors: vec![nbrs],
             };
             w.put(db4, &node_key(nid), &node.encode()).unwrap();
-            w.put(db4, &live_map_key(EntityKey(ek), 0), &LiveMapping { vec_gen: 1, node_id: Some(nid) }.encode())
-                .unwrap();
+            w.put(db4, &live_map_key(EntityKey(ek), 0), &LiveMapping::new(1, Some(nid)).encode()).unwrap();
         };
     let mut allowed_m1: FxHashSet<EntityKey> = FxHashSet::default();
     allowed_m1.insert(EntityKey(1_000_000)); // entry 0
@@ -2747,6 +2795,9 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
                     chunk: 0,
                     vec_gen: 1,
                     level: 0,
+                    shared: false,
+                    parent: None,
+                    children: 0,
                     vec: QuantVec::F32(vec![0.0, 1.0, 0.0, 0.0]),
                     neighbors: vec![n2],
                 }
@@ -2763,14 +2814,16 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
                 chunk: 0,
                 vec_gen: 1,
                 level: 0,
+                shared: false,
+                parent: None,
+                children: 0,
                 vec: QuantVec::F32(vec![0.6, 0.8, 0.0, 0.0]),
                 neighbors: vec![root_nbrs],
             }
             .encode(),
         )
         .unwrap();
-        wh.put(db_half, &live_map_key(EntityKey(10), 0), &LiveMapping { vec_gen: 1, node_id: Some(0) }.encode())
-            .unwrap();
+        wh.put(db_half, &live_map_key(EntityKey(10), 0), &LiveMapping::new(1, Some(0)).encode()).unwrap();
         for &(nid, ek, v) in &[(8888u32, 8888u64, [0.95f32, 0.312, 0.0, 0.0]), (9999, 9999, [1.0, 0.0, 0.0, 0.0])] {
             allowed_half.insert(EntityKey(ek));
             wh.put(
@@ -2781,14 +2834,16 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
                     chunk: 0,
                     vec_gen: 1,
                     level: 0,
+                    shared: false,
+                    parent: None,
+                    children: 0,
                     vec: QuantVec::F32(v.to_vec()),
                     neighbors: vec![vec![]],
                 }
                 .encode(),
             )
             .unwrap();
-            wh.put(db_half, &live_map_key(EntityKey(ek), 0), &LiveMapping { vec_gen: 1, node_id: Some(nid) }.encode())
-                .unwrap();
+            wh.put(db_half, &live_map_key(EntityKey(ek), 0), &LiveMapping::new(1, Some(nid)).encode()).unwrap();
         }
         wh.commit().unwrap();
         let roh = store.begin_read().unwrap();
@@ -2832,11 +2887,14 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
             chunk: 0,
             vec_gen: 1,
             level: 0,
+            shared: false,
+            parent: None,
+            children: 0,
             vec: QuantVec::F32(vec![0.0, 1.0, 0.0, 0.0]),
             neighbors: vec![n2],
         };
         w35.put(db35, &node_key(i), &node.encode()).unwrap();
-        w35.put(db35, &live_map_key(EntityKey(ek), 0), &LiveMapping { vec_gen: 1, node_id: Some(i) }.encode()).unwrap();
+        w35.put(db35, &live_map_key(EntityKey(ek), 0), &LiveMapping::new(1, Some(i)).encode()).unwrap();
         nbrs35.push(i);
     }
     w35.put(
@@ -2847,13 +2905,16 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
             chunk: 0,
             vec_gen: 1,
             level: 0,
+            shared: false,
+            parent: None,
+            children: 0,
             vec: QuantVec::F32(vec![0.0, 1.0, 0.0, 0.0]),
             neighbors: vec![nbrs35],
         }
         .encode(),
     )
     .unwrap();
-    w35.put(db35, &live_map_key(EntityKey(500), 0), &LiveMapping { vec_gen: 1, node_id: Some(0) }.encode()).unwrap();
+    w35.put(db35, &live_map_key(EntityKey(500), 0), &LiveMapping::new(1, Some(0)).encode()).unwrap();
     w35.put(
         db35,
         &node_key(7777),
@@ -2862,14 +2923,16 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
             chunk: 0,
             vec_gen: 1,
             level: 0,
+            shared: false,
+            parent: None,
+            children: 0,
             vec: QuantVec::F32(vec![1.0, 0.0, 0.0, 0.0]),
             neighbors: vec![vec![]],
         }
         .encode(),
     )
     .unwrap();
-    w35.put(db35, &live_map_key(EntityKey(7777), 0), &LiveMapping { vec_gen: 1, node_id: Some(7777) }.encode())
-        .unwrap();
+    w35.put(db35, &live_map_key(EntityKey(7777), 0), &LiveMapping::new(1, Some(7777)).encode()).unwrap();
     w35.commit().unwrap();
     let ro35 = store.begin_read().unwrap();
     let res35 = search_layer_beam_filtered(&ro35, db35, &q, 0, 1, 4096, Some(&allowed35), true, false, budget).unwrap();
@@ -2919,7 +2982,7 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
     );
 
     // (c) `MemHnswTxn::get_many_with` returns overlays and missing keys in exact index order.
-    let mut mem_tx = projection::MemHnswTxn { map: std::collections::BTreeMap::new() };
+    let mut mem_tx = projection::MemHnswTxn::default();
     let sub_h = elmdb_storage::SubDbHandle::from_raw(1);
     elmdb_storage::KvMut::put(&mut mem_tx, sub_h, b"a", b"va").unwrap();
     elmdb_storage::KvMut::put(&mut mem_tx, sub_h, b"c", b"vc").unwrap();
@@ -2958,10 +3021,10 @@ fn near_and_like_keep_requested_k_across_the_beam_limit() {
         let db = w.open_subdb(&def.tree_name(), DbFlags::DEFAULT).unwrap();
         let quant = Quantization::parse(mode).unwrap();
         let mut meta = HnswMeta::new(4, quant, 42);
-        meta.live_nodes = 540;
-        meta.next_node_id = 540;
+        meta.graph.live_nodes = 540;
+        meta.graph.next_node_id = 540;
         meta.pending_count = 1;
-        meta.entry_point = Some(0);
+        meta.graph.entry_point = Some(0);
         w.put(db, &[TAG_META], &meta.encode()).unwrap();
 
         // A connected chain, one pending entity and one stale primary. All
@@ -2975,6 +3038,9 @@ fn near_and_like_keep_requested_k_across_the_beam_limit() {
                     chunk: 0,
                     vec_gen: 1,
                     level: 0,
+                    shared: false,
+                    parent: None,
+                    children: 0,
                     vec: QuantVec::from_f32(&q, quant),
                     neighbors: vec![if id < 539 { vec![id + 1] } else { vec![] }],
                 };
@@ -2982,7 +3048,7 @@ fn near_and_like_keep_requested_k_across_the_beam_limit() {
             } else if id == 540 {
                 w.put(db, &pending_key(entity, 0), &PendingUpsert(1).encode()).unwrap();
             }
-            w.put(db, &live_map_key(entity, 0), &LiveMapping { vec_gen: 1, node_id }.encode()).unwrap();
+            w.put(db, &live_map_key(entity, 0), &LiveMapping::new(1, node_id).encode()).unwrap();
             let generation = if id == 541 { 2 } else { 1 };
             w.put(dbs.embeddings, &primary_emb_key(def.id, entity, 0), &encode_primary_emb(generation, &q)).unwrap();
         }
@@ -3022,7 +3088,7 @@ fn improving_chunks_use_bounded_batches_and_honor_cancel_before_and_after_drain(
     w.put(db, &[TAG_META], &meta.encode()).unwrap();
     let entity = EntityKey(77);
     for chunk in 0..=512u32 {
-        w.put(db, &live_map_key(entity, chunk), &LiveMapping { vec_gen: 1, node_id: None }.encode()).unwrap();
+        w.put(db, &live_map_key(entity, chunk), &LiveMapping::new(1, None).encode()).unwrap();
         w.put(db, &pending_key(entity, chunk), &PendingUpsert(1).encode()).unwrap();
         let v = [1.0, (512 - chunk) as f32 / 512.0, 0.0, 0.0];
         w.put(dbs.embeddings, &primary_emb_key(def.id, entity, chunk), &encode_primary_emb(1, &v)).unwrap();
@@ -3097,11 +3163,11 @@ fn mixed_search_charges_beam_peak_then_only_the_combined_result_capacity() {
     let db = w.open_subdb(&def.tree_name(), DbFlags::DEFAULT).unwrap();
     let q = [1.0, 0.0, 0.0, 0.0];
     let mut meta = HnswMeta::new(4, Quantization::F32, 42);
-    meta.live_nodes = 3;
-    meta.next_node_id = 3;
+    meta.graph.live_nodes = 3;
+    meta.graph.next_node_id = 3;
     meta.pending_count = 2;
-    meta.entry_point = Some(0);
-    meta.max_level = 1;
+    meta.graph.entry_point = Some(0);
+    meta.graph.max_level = 1;
     w.put(db, &[TAG_META], &meta.encode()).unwrap();
 
     // One upper-layer descent, three distinct beam visits and two pending
@@ -3115,6 +3181,9 @@ fn mixed_search_charges_beam_peak_then_only_the_combined_result_capacity() {
                 chunk: 0,
                 vec_gen: 1,
                 level: u8::from(id == 0),
+                shared: false,
+                parent: None,
+                children: 0,
                 vec: QuantVec::from_f32(&q, Quantization::F32),
                 neighbors: if id == 0 { vec![vec![1, 2], vec![]] } else { vec![vec![0]] },
             };
@@ -3122,7 +3191,7 @@ fn mixed_search_charges_beam_peak_then_only_the_combined_result_capacity() {
         } else {
             w.put(db, &pending_key(entity, 0), &PendingUpsert(1).encode()).unwrap();
         }
-        w.put(db, &live_map_key(entity, 0), &LiveMapping { vec_gen: 1, node_id }.encode()).unwrap();
+        w.put(db, &live_map_key(entity, 0), &LiveMapping::new(1, node_id).encode()).unwrap();
         w.put(dbs.embeddings, &primary_emb_key(def.id, entity, 0), &encode_primary_emb(1, &q)).unwrap();
     }
     w.commit().unwrap();
@@ -3187,4 +3256,135 @@ fn a_full_heap_breaks_score_ties_by_entity_then_chunk() {
     }
     assert_eq!(budget.used(), 2 * slot);
     assert_eq!(collector.into_vec(&mut budget).unwrap(), [hit(1, 1), hit(2, 6)]);
+}
+
+/// `count` documents with one vector each, all of them in the graph.
+fn indexed_docs(count: u32) -> (Engine<SimKvStore, elmdb_sim::SimClock>, IndexDef, Vec<EntityKey>) {
+    use elmdb_engine::{RawIndex, RawIndexKind, RawSchema, RawType};
+    use elmdb_wire::WireOp;
+
+    let engine = Engine::open(SimKvStore::new(SimKvConfig::default()), elmdb_sim::SimClock::new(1_000)).unwrap();
+    let title = elmdb_engine::RawField { kind: elmdb_engine::RawFieldKind::String, optional: true, nullable: false };
+    let kind = RawIndexKind::Vector { fields: vec!["title".into()], dims: 4, quantization: "sq8".into() };
+    let doc = RawType {
+        fields: BTreeMap::from([("title".into(), title)]),
+        indexes: BTreeMap::from([("emb".into(), RawIndex { kind })]),
+        ..Default::default()
+    };
+    let types = BTreeMap::from([("Doc".into(), doc)]);
+    engine.set_schema(&RawSchema { types, relations: BTreeMap::new() }).unwrap();
+    let def = engine.schema().indexes[0].clone();
+    let mut keys = Vec::new();
+    for i in 0..count {
+        let id = format!("d{i}");
+        let create = WireOp::Create { type_name: "Doc".into(), external_id: Some(id.clone()), fields: vec![] };
+        engine.execute_batch(&[create]).unwrap();
+        let key = engine.get_row(&id).unwrap().unwrap().key;
+        let angle = f64::from(i) / f64::from(count) * std::f64::consts::TAU;
+        let vector = vec![angle.cos() as f32, angle.sin() as f32, 0.0, 0.0];
+        set_entity_embeddings(&engine, def.id, key, &[vector]).unwrap();
+        keys.push(key);
+    }
+    while drain_pending_batch(&engine, def.id, 64).unwrap().processed > 0 {}
+    (engine, def, keys)
+}
+
+fn edit_index<T>(
+    engine: &Engine<SimKvStore, elmdb_sim::SimClock>,
+    def: &IndexDef,
+    edit: impl Fn(&mut <SimKvStore as KvStore>::RwTxn, SubDbHandle, &mut HnswMeta) -> Result<T>,
+) -> T {
+    let (edited, _) = engine
+        .run_maintenance_write(|txn, _, _| {
+            let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
+            let mut meta = load_meta_or_init(txn, db, def)?;
+            let edited = edit(txn, db, &mut meta)?;
+            txn.put(db, &[TAG_META], &meta.encode())?;
+            Ok(edited)
+        })
+        .unwrap();
+    edited
+}
+
+fn mismatches_in(engine: &Engine<SimKvStore, elmdb_sim::SimClock>, def: &IndexDef) -> Vec<String> {
+    let found = engine.with_read_pinned(|txn, schema| {
+        let db = txn.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT)?;
+        let vectors = VectorProjection;
+        <VectorProjection as ExternalProjection<SimKvStore>>::check_index(&vectors, txn, schema, &engine.dbs(), def, db)
+    });
+    found.unwrap().into_iter().map(|mismatch| mismatch.detail).collect()
+}
+
+#[test]
+fn an_index_is_clean_after_every_step_of_a_compaction() {
+    let (engine, def, keys) = indexed_docs(60);
+    let none: [String; 0] = [];
+    assert_eq!(mismatches_in(&engine, &def), none);
+    for round in 0..2 {
+        let end = (*keys.last().unwrap(), 0);
+        let before = edit_index(&engine, &def, |_, _, meta| {
+            let before = meta.graph;
+            meta.compaction = Compaction::Copying { graph: Graph::new(1 - before.half()), copied_to: None, end };
+            Ok(before)
+        });
+        assert!(before.max_level > 0, "some node must be on two levels");
+        let mut clearing = 0;
+        while compact_step(&engine, def.id, 1).unwrap().needs_compaction {
+            assert_eq!(mismatches_in(&engine, &def), none, "round {round}, clearing for {clearing} steps");
+            clearing += u32::from(edit_index(&engine, &def, |_, _, meta| Ok(meta.compaction == Compaction::Clearing)));
+        }
+        // 60 nodes and 60 vector keys, 16 at a time, so one check sees vector keys whose nodes are gone.
+        assert_eq!(clearing, 8);
+        assert_eq!(mismatches_in(&engine, &def), none);
+        let after = edit_index(&engine, &def, |_, _, meta| Ok(meta.graph));
+        assert_eq!((before.half(), after.half()), (round, 1 - round));
+        assert_eq!((after.live_nodes, after.live_vectors, after.dead_nodes), (60, 60, 0));
+    }
+}
+
+#[test]
+fn a_node_that_belongs_to_no_graph_is_a_mismatch() {
+    let (engine, def, _) = indexed_docs(3);
+    edit_index(&engine, &def, |txn, db, _| {
+        let node = txn.get(db, &node_key(0))?.unwrap().into_owned();
+        txn.put(db, &node_key(Graph::new(1).next_node_id), &node)?;
+        Ok(())
+    });
+    let found = mismatches_in(&engine, &def);
+    assert!(found.iter().any(|m| m == "HNSW node 2147483648 belongs to no graph"), "{found:?}");
+}
+
+#[test]
+fn a_node_above_the_top_level_is_a_mismatch() {
+    let (engine, def, _) = indexed_docs(60);
+    let top = edit_index(&engine, &def, |_, _, meta| {
+        meta.graph.max_level -= 1;
+        Ok(meta.graph.max_level)
+    });
+    let found = mismatches_in(&engine, &def);
+    let expected = format!("level {} > meta.max_level {top}", top + 1);
+    assert!(found.iter().any(|m| m.ends_with(&expected)), "{found:?}");
+}
+
+#[test]
+fn draining_a_vector_again_adds_no_second_node() {
+    let (engine, def, keys) = indexed_docs(3);
+    let before = edit_index(&engine, &def, |txn, db, meta| {
+        let stored = txn.get_with(db, &live_map_key(keys[1], 0), LiveMapping::decode)?.unwrap();
+        txn.put(db, &pending_key(keys[1], 0), &PendingUpsert(stored.vec_gen).encode())?;
+        meta.pending_count += 1;
+        Ok(meta.graph)
+    });
+    assert_eq!(drain_pending_batch(&engine, def.id, 16).unwrap().processed, 1);
+    assert_eq!(edit_index(&engine, &def, |_, _, meta| Ok((meta.graph, meta.pending_count))), (before, 0));
+    assert!(mismatches_in(&engine, &def).is_empty());
+}
+
+#[test]
+fn a_filter_is_measured_in_nodes_of_which_equal_vectors_share_one() {
+    let graph = |live_vectors, live_nodes| Graph { live_vectors, live_nodes, ..Graph::new(0) };
+    assert_eq!(nodes_holding(30, &graph(300, 100)), 10);
+    assert_eq!(nodes_holding(31, &graph(300, 100)), 11);
+    assert_eq!(nodes_holding(30, &graph(100, 100)), 30);
+    assert_eq!(nodes_holding(30, &graph(0, 0)), 30);
 }

@@ -387,9 +387,11 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
     ) -> Result<R> {
         enum Step<R> {
             Done(R),
-            Reload { schema: CompiledSchema, disk_epoch: u64 },
+            Reload { schema: Arc<CompiledSchema>, disk_epoch: u64 },
+            LookBack,
         }
         let mut f = Some(f);
+        let mut looked_back = false;
         loop {
             let (cached, verified_seq) = {
                 let st = self.schema_state.read();
@@ -413,21 +415,28 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                     let func = f.take().expect("with_read_pinned closure invoked once");
                     return Ok(Step::Done(func(ro, &cached)?));
                 }
+                if disk_epoch < cached.epoch && !looked_back {
+                    return Ok(Step::LookBack);
+                }
                 if disk_epoch < cached.epoch {
                     let historical = load_schema(ro, &self.dbs)?;
                     let func = f.take().expect("with_read_pinned closure invoked once");
                     return Ok(Step::Done(func(ro, &Arc::new(historical))?));
                 }
-                let schema = load_schema(ro, &self.dbs)?;
+                let schema = Arc::new(load_schema(ro, &self.dbs)?);
                 Ok(Step::Reload { schema, disk_epoch })
             };
             let step = if kept { self.store.with_read_kept(run_step)? } else { self.store.with_read(run_step)? };
             match step {
                 Step::Done(res) => return Ok(res),
+                Step::LookBack => {
+                    self.forget_lost_schema()?;
+                    looked_back = true;
+                }
                 Step::Reload { schema, disk_epoch } => {
                     let mut state = self.schema_state.write();
                     if disk_epoch > state.schema.epoch {
-                        state.schema = Arc::new(schema);
+                        state.schema = schema;
                         state.verified_seq = Arc::new(AtomicU64::new(0));
                     }
                 }
@@ -435,13 +444,27 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         }
     }
 
+    /// Goes back to the stored schema if a recovery lost the commit that made the one in use.
+    fn forget_lost_schema(&self) -> Result<()> {
+        let mut state = self.schema_state.write();
+        let stored = self.store.with_read(|ro| {
+            let lost = read_schema_epoch(ro, &self.dbs)? < state.schema.epoch;
+            lost.then(|| load_schema(ro, &self.dbs)).transpose()
+        })?;
+        // A replacement is for the caller to adopt.
+        if let Some(stored) = stored.filter(|stored| stored.replacement_epoch == state.schema.replacement_epoch) {
+            state.schema = Arc::new(stored);
+            state.verified_seq = Arc::new(AtomicU64::new(0));
+        }
+        Ok(())
+    }
+
     /// Opens a read-only transaction pinned to the exact `Arc<CompiledSchema>` for its MVCC snapshot.
     ///
-    /// Monotonicity invariant: only advances shared `schema_state` when `disk_epoch > cached.epoch`.
-    /// If a concurrent writer already advanced `schema_state` ahead of `ro`'s snapshot
-    /// (`disk_epoch < cached.epoch`), deserializes the snapshot's historical schema locally so
-    /// shared state never regresses backwards!
+    /// A snapshot newer than the shared schema brings that up to date. One that is older reads by its own, unless a
+    /// recovery lost the shared one: then the shared one goes back.
     pub fn begin_read_pinned(&self) -> Result<(S::RoTxn<'_>, Arc<CompiledSchema>)> {
+        let mut looked_back = false;
         loop {
             let (cached, verified_seq) = {
                 let st = self.schema_state.read();
@@ -461,6 +484,12 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                     verified_seq.store(seq, Ordering::Release);
                 }
                 return Ok((ro, cached));
+            }
+            if disk_epoch < cached.epoch && !looked_back {
+                drop(ro);
+                self.forget_lost_schema()?;
+                looked_back = true;
+                continue;
             }
             if disk_epoch < cached.epoch {
                 let historical = load_schema(&ro, &self.dbs)?;
@@ -746,7 +775,8 @@ pub fn read_relations_out_in_txn<R: KvRead>(
     read_relations_for_ext_id(txn, schema, dbs, TAG_ADJ_OUT, ext_id, rel_kind, None)
 }
 
-/// Lists outgoing relations for `ext_id` filtered in-scan by optional far endpoint `far_filter`.
+/// Lists outgoing relations for `ext_id`. With `far_filter`, only those to that entity: the cost then
+/// follows the shorter of the two edge lists, not the out-degree of `ext_id`.
 pub fn read_relations_out_filtered_in_txn<R: KvRead>(
     txn: &R,
     schema: &CompiledSchema,
@@ -769,7 +799,8 @@ pub fn read_relations_in_in_txn<R: KvRead>(
     read_relations_for_ext_id(txn, schema, dbs, TAG_ADJ_IN, ext_id, rel_kind, None)
 }
 
-/// Lists incoming relations for `ext_id` filtered in-scan by optional far endpoint `far_filter`.
+/// Lists incoming relations for `ext_id`. With `far_filter`, only those from that entity: the cost then
+/// follows the shorter of the two edge lists, not the in-degree of `ext_id`.
 pub fn read_relations_in_filtered_in_txn<R: KvRead>(
     txn: &R,
     schema: &CompiledSchema,
@@ -809,15 +840,18 @@ pub fn read_commit_seq<R: KvRead>(txn: &R, dbs: &SystemDbs) -> Result<u64> {
     Ok(txn.get_with(dbs.meta, META_COMMIT_SEQ_KEY, |b| decode_u64_le(b, "commit_seq"))?.unwrap_or(0))
 }
 
-/// Reads the monotonic maintenance sequence bumped exclusively by `Engine::run_maintenance_write`.
+/// Reads the maintenance sequence, which rises with every write to index data that no row delta covers.
 pub fn read_maint_seq<R: KvRead>(txn: &R, dbs: &SystemDbs) -> Result<u64> {
     Ok(txn.get_with(dbs.meta, META_MAINT_SEQ_KEY, |b| decode_u64_le(b, "maint_seq"))?.unwrap_or(0))
 }
 
-pub(super) fn bump_maint_seq<W: KvMut>(txn: &mut W, dbs: &SystemDbs) -> Result<u64> {
-    let next = read_maint_seq(txn, dbs)?.saturating_add(1);
+/// Raises the maintenance sequence in the write that commits as `commit_seq` (see [`persist_schema`]), and returns it
+/// from before and after.
+pub(super) fn bump_maint_seq<W: KvMut>(txn: &mut W, dbs: &SystemDbs, commit_seq: u64) -> Result<(u64, u64)> {
+    let last = read_maint_seq(txn, dbs)?;
+    let next = last.saturating_add(1).max(commit_seq);
     txn.put(dbs.meta, META_MAINT_SEQ_KEY, &next.to_le_bytes())?;
-    Ok(next)
+    Ok((last, next))
 }
 
 pub(super) fn read_generation<R: KvRead>(txn: &R, dbs: &SystemDbs, key: &[u8]) -> Result<u64> {
@@ -850,11 +884,13 @@ fn schema_after_reset<R: KvRead>(
     }
     let mut snapshot = load_schema(txn, dbs)?;
     let cursor_epoch = std::mem::replace(&mut snapshot.cursor_epoch, cached.cursor_epoch);
+    let epoch = std::mem::replace(&mut snapshot.epoch, cached.epoch);
     snapshot.replacement_epoch = cached.replacement_epoch;
     if &snapshot != cached {
         return Err(ElmdbError::new(ErrorCode::DataReplaced, "catalog replaced; adopt the replacement before reading"));
     }
     snapshot.replacement_epoch = generation;
+    snapshot.epoch = epoch;
     snapshot.cursor_epoch = cursor_epoch;
     Ok(Some(Arc::new(snapshot)))
 }
@@ -878,12 +914,17 @@ pub fn read_schema_epoch<R: KvRead>(txn: &R, dbs: &SystemDbs) -> Result<u64> {
     }
 }
 
+/// Stores `schema` in the write that commits as `commit_seq`, and raises its epoch to that.
+///
+/// A recovery after a failed sync can lose the commit that raised a counter, while this process still knows its value.
+/// Storage never gives out a commit's number twice, so a counter that follows it never stands for something else later.
 pub(super) fn persist_schema<W: KvMut>(
     txn: &mut W,
     dbs: &SystemDbs,
-    schema: &CompiledSchema,
+    schema: &mut CompiledSchema,
     commit_seq: u64,
 ) -> Result<()> {
+    schema.epoch = schema.epoch.max(commit_seq);
     let bytes = serde_json::to_vec(schema).map_err(|e| ElmdbError::new(ErrorCode::Internal, e.to_string()))?;
     txn.put(dbs.meta, META_SCHEMA_KEY, &bytes)?;
     txn.put(dbs.meta, META_SCHEMA_EPOCH_KEY, &schema.epoch.to_le_bytes())?;
@@ -892,8 +933,8 @@ pub(super) fn persist_schema<W: KvMut>(
 }
 
 /// Counts entities of `type_id` in O(log N) via `KvRead::count_in` on `TAG_TYPE_LIVE` (and
-/// `TAG_TYPE_TRASHED` when `include_trashed` is `true`). Returns `Ok(None)` on backends without
-/// counted B-trees (LMDB / SimKvStore).
+/// `TAG_TYPE_TRASHED` when `include_trashed` is `true`). Returns `Ok(None)` on a store without
+/// counted B-trees.
 pub fn count_type_keys<R: KvRead>(
     txn: &R,
     dbs: &SystemDbs,
@@ -1041,7 +1082,7 @@ pub fn scan_live_type_keys_directed<R: KvRead>(
 /// in ascending (`reverse = false`) or descending (`reverse = true`) order using O(log N)
 /// `KvRead::rank` + `KvRead::select` on `TAG_TYPE_LIVE`.
 ///
-/// Returns `Ok(None)` on backends that do not support counted B-trees (LMDB / SimKvStore).
+/// Returns `Ok(None)` on a store without counted B-trees.
 pub fn scan_live_type_keys_by_offset<R: KvRead>(
     txn: &R,
     dbs: &SystemDbs,
@@ -1644,8 +1685,8 @@ pub fn read_raw_stored_row<R: KvRead>(
 }
 
 /// Reads an entity row for lossless `dump()`, strictly separating declared fields (`packed.fields`,
-/// both active and archived) from all schemaless `additionalFields`. A later rename can
-/// make a currently shadowed extra visible again. Precedence belongs to materialized reads.
+/// both active and archived) from all schemaless `additionalFields`. Precedence between them belongs
+/// to materialized reads.
 pub fn read_raw_dump_row<R: KvRead>(
     txn: &R,
     schema: &CompiledSchema,
@@ -1819,29 +1860,8 @@ pub(super) fn read_adj_edges<R: KvRead>(
     kind_filter: Option<RelKindId>,
     far_filter: Option<EntityKey>,
 ) -> Result<Vec<StoredEdge>> {
-    let mut prefix = Vec::with_capacity(11);
-    prefix.push(tag);
-    prefix.extend_from_slice(&node.to_be_bytes());
-    if let Some(k) = kind_filter {
-        prefix.extend_from_slice(&k.0.to_be_bytes());
-    }
-    let far_bytes = far_filter.map(|fk| fk.to_be_bytes());
-    let mut cur = txn.cursor(dbs.adj)?;
     let mut out = Vec::new();
-    let mut entry = cur.seek_ge(&prefix)?;
-    while let Some((k, v)) = entry {
-        if !k.starts_with(&prefix) || k.len() != 19 {
-            break;
-        }
-        // Push `far_filter` directly onto the inline 8-byte far endpoint key in `dbs.adj`
-        // (`dst` for TAG_ADJ_OUT, `src` for TAG_ADJ_IN) before touching `dbs.relations` or decoding.
-        if let Some(ref fb) = far_bytes
-            && (v.len() < 8 || &v[0..8] != fb.as_slice())
-        {
-            entry = cur.next()?;
-            continue;
-        }
-        let rel_key = RelKey::from_be_bytes(k[11..19].try_into().expect("8"));
+    let mut read_edge = |rel_key: RelKey| -> Result<()> {
         if let Some(raw) = txn.get(dbs.relations, &rel_key.to_ne_bytes())? {
             let edge = PackedEdge::decode(rel_key, &raw)?;
             let kind_name =
@@ -1857,7 +1877,119 @@ pub(super) fn read_adj_edges<R: KvRead>(
                 info: edge.info,
             });
         }
+        Ok(())
+    };
+    if let Some(far) = far_filter {
+        visit_edge_keys_between(txn, dbs, tag, node, far, kind_filter, &mut read_edge)?;
+        return Ok(out);
+    }
+
+    let mut prefix = Vec::with_capacity(11);
+    prefix.push(tag);
+    prefix.extend_from_slice(&node.to_be_bytes());
+    if let Some(k) = kind_filter {
+        prefix.extend_from_slice(&k.0.to_be_bytes());
+    }
+    let mut cur = txn.cursor(dbs.adj)?;
+    let mut entry = cur.seek_ge(&prefix)?;
+    while let Some((k, _)) = entry {
+        if !k.starts_with(&prefix) || k.len() != 19 {
+            break;
+        }
+        read_edge(RelKey::from_be_bytes(k[11..19].try_into().expect("8")))?;
         entry = cur.next()?;
     }
     Ok(out)
+}
+
+/// Visits the edges that connect `node` and `far`, in the order of `node`'s own list. `tag` says
+/// which end `node` is.
+///
+/// An edge has the same `(kind, key)` in the outgoing list of its source and in the incoming list of
+/// its target. So this intersects the two lists, seeking in turn to the position that the other list
+/// has reached. It takes about as many steps as the shorter list has entries, however long the other is.
+fn visit_edge_keys_between<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    tag: u8,
+    node: EntityKey,
+    far: EntityKey,
+    kind_filter: Option<RelKindId>,
+    visit: &mut impl FnMut(RelKey) -> Result<()>,
+) -> Result<()> {
+    let far_tag = if tag == TAG_ADJ_OUT { TAG_ADJ_IN } else { TAG_ADJ_OUT };
+    let mut lists = [(tag, node, txn.cursor(dbs.adj)?), (far_tag, far, txn.cursor(dbs.adj)?)];
+    let mut wanted = (kind_filter.unwrap_or(RelKindId(0)), RelKey(0));
+    let mut lists_at_wanted = 0;
+    for turn in [0, 1].into_iter().cycle() {
+        let (list_tag, end, cur) = &mut lists[turn];
+        let start = adj_key(*list_tag, *end, wanted.0, wanted.1);
+        let Some((k, _)) = cur.seek_ge(&start)? else {
+            break;
+        };
+        if k.len() != 19 || k[..9] != start[..9] {
+            break;
+        }
+        let reached = (
+            RelKindId(u16::from_be_bytes(k[9..11].try_into().expect("2"))),
+            RelKey::from_be_bytes(k[11..19].try_into().expect("8")),
+        );
+        if kind_filter.is_some_and(|kind| kind != reached.0) {
+            break;
+        }
+        lists_at_wanted = if reached == wanted { lists_at_wanted + 1 } else { 1 };
+        wanted = reached;
+        if lists_at_wanted == 2 {
+            visit(reached.1)?;
+            let Some(next) = reached.1.0.checked_add(1) else {
+                break;
+            };
+            wanted.1 = RelKey(next);
+            lists_at_wanted = 0;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
+
+    #[test]
+    fn only_an_edge_in_both_lists_connects_two_entities() {
+        const KIND: RelKindId = RelKindId(1);
+        let engine = Engine::open(SimKvStore::new(SimKvConfig::default()), SimClock::new(1)).unwrap();
+        let dbs = engine.dbs();
+        let mut txn = engine.store.begin_write().unwrap();
+        let mut link = |key: u64, src: u64, dst: u64| {
+            let key = RelKey(key);
+            txn.put(dbs.adj, &adj_key(TAG_ADJ_OUT, EntityKey(src), KIND, key), &[0; 16]).unwrap();
+            txn.put(dbs.adj, &adj_key(TAG_ADJ_IN, EntityKey(dst), KIND, key), &[0; 16]).unwrap();
+        };
+        for (key, src, dst) in [(1, 10, 30), (3, 40, 20), (5, 10, 30), (6, 40, 50), (7, 40, 60), (8, 40, 50)] {
+            link(key, src, dst);
+        }
+        txn.commit().unwrap();
+        let ro = engine.store.begin_read().unwrap();
+        let between = |src: u64, dst: u64| {
+            [(TAG_ADJ_OUT, src, dst), (TAG_ADJ_IN, dst, src)].map(|(tag, node, far)| {
+                let mut seen = Vec::new();
+                let mut visit = |key: RelKey| {
+                    seen.push(key.0);
+                    assert!(seen.len() <= 6, "an edge is visited once, not {seen:?}");
+                    Ok(())
+                };
+                visit_edge_keys_between(&ro, &dbs, tag, EntityKey(node), EntityKey(far), Some(KIND), &mut visit)
+                    .unwrap();
+                seen
+            })
+        };
+        // The keys of the two lists alternate, and the lists of others follow both.
+        assert_eq!(between(10, 20), [[0u64; 0]; 2]);
+        assert_eq!(between(10, 30), [[1, 5]; 2]);
+        assert_eq!(between(40, 50), [[6, 8]; 2]);
+        assert_eq!(between(40, 60), [[7]; 2]);
+        assert_eq!(between(20, 10), [[0u64; 0]; 2]);
+    }
 }

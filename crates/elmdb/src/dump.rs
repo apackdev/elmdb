@@ -4,13 +4,14 @@
 //!   `Int(i64)` including `|i| > 2^53`, `Float(f64)`, `EntityRef(ext_id)`, `DanglingRef(ext_id)`).
 //! - Preserves trashed entities (including their embeddings & unique-index collisions with live rows),
 //!   forward/cyclic `EntityRef`s, and archived types.
+//! - Preserves the embeddings of vector indexes that are no longer declared.
 //! - Both `dump()` and `load()` write to a staging path beside target and atomically rename into place,
 //!   leaving zero partial files or half-loaded DB directories on error.
 
 use elmdb_storage::{KvCursor, KvRead, StorageError};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Seek, Write};
 use std::path::Path;
 mod stream;
 use stream::{Spool, dump_io};
@@ -27,7 +28,7 @@ use crate::protocol::{DumpReport, FieldDefinition, Schema, compiled_to_protocol_
 #[cfg(test)]
 use crate::protocol::{FieldSpec, ProtocolCardinality};
 
-const DUMP_FORMAT_VERSION: u32 = 3;
+const DUMP_FORMAT_VERSION: u32 = 4;
 
 /// Lossless tagged JSON representation of every `CanonicalValue` variant.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,7 +153,21 @@ struct DumpRelation {
 struct DumpEmbedding {
     index: String,
     id: String,
+    /// Position in `retainedVectors` when no declared index owns these vectors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retained: Option<usize>,
     vectors: Vec<Vec<f32>>,
+}
+
+/// A vector index that is no longer declared but whose embeddings are still stored.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DumpRetainedVectors {
+    type_name: String,
+    name: String,
+    dims: u32,
+    quantization: String,
+    fields: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -183,6 +198,8 @@ struct DumpPayload<E = Vec<DumpEntity>, R = Vec<DumpRelation>, V = Vec<DumpEmbed
     auto_id_hwms: BTreeMap<String, u64>,
     entities: E,
     relations: R,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retained_vectors: Vec<DumpRetainedVectors>,
     embeddings: V,
     #[serde(default)]
     counters: BTreeMap<String, u64>,
@@ -303,7 +320,9 @@ fn write_snapshot(
         Ok(())
     });
     let embeddings = Records::new(|emit: &mut dyn FnMut(DumpEmbedding) -> Result<()>| {
-        for def in &schema.indexes {
+        let declared = schema.indexes.iter().map(|def| (None, def));
+        let retained = schema.retained_vectors.iter().enumerate().map(|(position, def)| (Some(position), def));
+        for (retained, def) in declared.chain(retained) {
             let IndexKind::Vector { dims, .. } = &def.kind else { continue };
             let mut cur = ro.cursor(dbs.entities)?;
             let mut item = cur.first()?;
@@ -317,7 +336,7 @@ fn write_snapshot(
                     ));
                     let vectors = elmdb_vec::read_entity_embeddings(ro, dbs, def.id, key, *dims as usize)?;
                     if !vectors.is_empty() {
-                        emit(DumpEmbedding { index: def.name.clone(), id: hdr.ext_id.to_owned(), vectors })?;
+                        emit(DumpEmbedding { index: def.name.clone(), id: hdr.ext_id.to_owned(), retained, vectors })?;
                     }
                 }
                 item = cur.next()?;
@@ -325,6 +344,20 @@ fn write_snapshot(
         }
         Ok(())
     });
+    let mut retained_vectors = Vec::with_capacity(schema.retained_vectors.len());
+    for def in &schema.retained_vectors {
+        let IndexKind::Vector { fields, dims, quantization } = &def.kind else { continue };
+        let corrupt = || ElmdbError::new(ErrorCode::Corrupted, "retained vector index names a missing type or field");
+        let tdef = schema.type_by_id(def.type_id).ok_or_else(corrupt)?;
+        let field_name = |&id: &_| tdef.field_by_id(id).map(|f| f.name.clone()).ok_or_else(corrupt);
+        retained_vectors.push(DumpRetainedVectors {
+            type_name: tdef.name.clone(),
+            name: def.name.clone(),
+            dims: *dims,
+            quantization: quantization.clone(),
+            fields: fields.iter().map(field_name).collect::<Result<_>>()?,
+        });
+    }
     let (next_entity_key, next_rel_key) = elmdb_engine::read_sequence_hwms_in_txn(ro, dbs)?;
     let cursors = ro
         .list_cursors_for_dump()
@@ -344,6 +377,7 @@ fn write_snapshot(
         auto_id_hwms: elmdb_engine::read_auto_id_hwms_in_txn(ro, schema, dbs)?,
         entities,
         relations,
+        retained_vectors,
         embeddings,
         counters: elmdb_engine::list_counters_in_txn(ro, dbs)?,
         cursors,
@@ -376,7 +410,29 @@ fn check_dump_depth(raw: &[u8]) -> Result<()> {
 
 type StagedDump = DumpPayload<Spool<DumpEntity>, Spool<DumpRelation>, Spool<DumpEmbedding>>;
 
-fn stage_dump(file: fs::File) -> Result<StagedDump> {
+fn check_dump_version(version: u32) -> Result<()> {
+    if version == DUMP_FORMAT_VERSION {
+        return Ok(());
+    }
+    Err(ElmdbError::new(
+        ErrorCode::InvalidArgument,
+        format!("unsupported dump format version {version} (expected {DUMP_FORMAT_VERSION})"),
+    ))
+}
+
+/// Reads `file` again for its version alone, and returns the error when that is not the current one.
+fn unsupported_version(mut file: &fs::File) -> Option<ElmdbError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Version {
+        format_version: u32,
+    }
+    file.rewind().ok()?;
+    let dump: Version = serde_json::from_reader(std::io::BufReader::new(file)).ok()?;
+    check_dump_version(dump.format_version).err()
+}
+
+fn stage_dump(file: &fs::File) -> Result<StagedDump> {
     let checked = stream::CheckedReader(file, stream::Depth::default());
     let mut decoder = serde_json::Deserializer::from_reader(std::io::BufReader::new(checked));
     decoder.disable_recursion_limit();
@@ -394,8 +450,10 @@ fn parse_dump(raw: &[u8]) -> Result<DumpPayload> {
         .map_err(|e| ElmdbError::new(ErrorCode::InvalidArgument, format!("invalid dump file: {e}")))
 }
 
-/// Atomically loads a v3 dump file into a brand-new database at `target_dir` (staged beside `target_dir`
-/// so failures never leave a half-populated DB), rebuilding every derived index and verifying cleanliness.
+/// Atomically loads a dump file of the current format version into a brand-new database at `target_dir`,
+/// rebuilding every derived index. Every value, reference and relation is validated as it is written, but
+/// the result is not run through [`Database::check`]. The database is staged beside `target_dir`, so a
+/// failure never leaves a half-populated one.
 pub fn load(dump_file: impl AsRef<Path>, target_dir: impl AsRef<Path>) -> Result<DumpReport> {
     let dump_file = dump_file.as_ref();
     let target_dir = target_dir.as_ref();
@@ -418,13 +476,10 @@ pub fn load(dump_file: impl AsRef<Path>, target_dir: impl AsRef<Path>) -> Result
         }
     }
 
-    let mut payload = stage_dump(fs::File::open(dump_file).map_err(dump_io)?)?;
-    if payload.format_version != DUMP_FORMAT_VERSION {
-        return Err(ElmdbError::new(
-            ErrorCode::InvalidArgument,
-            format!("unsupported dump format version {} (expected {DUMP_FORMAT_VERSION})", payload.format_version),
-        ));
-    }
+    let file = fs::File::open(dump_file).map_err(dump_io)?;
+    // A dump of another version can have another shape, so its version explains why it does not parse.
+    let mut payload = stage_dump(&file).map_err(|err| unsupported_version(&file).unwrap_or(err))?;
+    check_dump_version(payload.format_version)?;
     {
         let mut seen_cursors = std::collections::HashSet::with_capacity(payload.cursors.len());
         for c in &payload.cursors {
@@ -467,13 +522,18 @@ pub fn load(dump_file: impl AsRef<Path>, target_dir: impl AsRef<Path>) -> Result
     }
     let active_raw = RawSchema::from(&payload.schema);
     let full_raw = RawSchema::from(&payload.full_schema);
-    let (compiled_schema, schema_diff) = CompiledSchema::compile_loaded_dump(
+    let (mut compiled_schema, schema_diff) = CompiledSchema::compile_loaded_dump(
         &active_raw,
         &full_raw,
         &payload.archived_types,
         &payload.archived_type_fields,
         &retired_defs,
     )?;
+    let retained_ids = payload
+        .retained_vectors
+        .iter()
+        .map(|r| compiled_schema.retain_loaded_vectors(&r.type_name, &r.name, r.dims, &r.quantization, &r.fields))
+        .collect::<Result<Vec<_>>>()?;
 
     let db = Database::open(staging.path(), OpenOptions::default())?;
     db.install_loaded_schema(compiled_schema, &schema_diff)?;
@@ -526,12 +586,30 @@ pub fn load(dump_file: impl AsRef<Path>, target_dir: impl AsRef<Path>) -> Result
     };
     payload.relations.batches(relation, |rows| db.restore_loaded_relations(rows, payload.next_rel_key))?;
 
-    // Pass 3: Restore primary embeddings (live entities enqueue `TAG_PENDING`; trashed entities
-    // write `dbs.embeddings` directly), per-type `SEQ_AUTO_ID_PREFIX` HWMs, and named counters.
+    // Pass 3: Restore primary embeddings (live entities enqueue `TAG_PENDING`; trashed entities and
+    // retained indexes write `dbs.embeddings` directly), per-type `SEQ_AUTO_ID_PREFIX` HWMs, and named counters.
     payload.embeddings.batches(Ok, |chunk| {
-        let batch: Vec<(&str, &str, &[Vec<f32>])> =
-            chunk.iter().map(|emb| (emb.index.as_str(), emb.id.as_str(), emb.vectors.as_slice())).collect();
-        db.restore_loaded_embeddings_batch(&batch)
+        let mut declared: Vec<(&str, &str, &[Vec<f32>])> = Vec::with_capacity(chunk.len());
+        let mut retained = Vec::new();
+        for emb in chunk {
+            match emb.retained {
+                None => declared.push((&emb.index, &emb.id, &emb.vectors)),
+                Some(position) => {
+                    let &index = retained_ids.get(position).ok_or_else(|| {
+                        ElmdbError::new(
+                            ErrorCode::ValidationFailed,
+                            format!(
+                                "embedding of '{}' names retained vector index {position}, which the dump lacks",
+                                emb.id
+                            ),
+                        )
+                    })?;
+                    retained.push((index, emb.id.as_str(), emb.vectors.as_slice()));
+                }
+            }
+        }
+        db.restore_loaded_embeddings_batch(&declared)?;
+        db.restore_retained_embeddings(&retained)
     })?;
     db.restore_loaded_auto_id_hwms(&payload.auto_id_hwms)?;
     if !payload.counters.is_empty() {
@@ -612,7 +690,7 @@ pub fn fuzz_parse_dump_payload(data: &[u8]) -> bool {
     let Ok(payload) = parse_dump(data) else {
         return false;
     };
-    if payload.format_version != DUMP_FORMAT_VERSION {
+    if check_dump_version(payload.format_version).is_err() {
         return false;
     }
     for ent in &payload.entities {
@@ -636,6 +714,28 @@ pub fn fuzz_parse_dump_payload(data: &[u8]) -> bool {
 mod stage1c2b_dump_tests {
     use super::*;
     use crate::protocol::{RelationDefinition, TypeDefinition};
+
+    #[test]
+    fn a_dump_of_another_version_is_refused_for_its_version_whatever_its_shape() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("dump.json");
+        let refusal = |json: &str| {
+            fs::write(&file, json).unwrap();
+            let err = load(&file, dir.path().join("loaded")).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidArgument);
+            err.message
+        };
+        let unsupported = format!("unsupported dump format version 99 (expected {DUMP_FORMAT_VERSION})");
+        assert_eq!(refusal(r#"{"formatVersion":99,"entities":{"Doc":[]}}"#), unsupported);
+        assert_eq!(refusal(r#"{"entities":{"Doc":[]},"formatVersion":99}"#), unsupported);
+        let too_deep = "[".repeat(2 * MAX_DUMP_DEPTH) + &"]".repeat(2 * MAX_DUMP_DEPTH);
+        assert_eq!(refusal(&format!(r#"{{"entities":{too_deep},"formatVersion":99}}"#)), unsupported);
+
+        let current = refusal(&format!(r#"{{"formatVersion":{DUMP_FORMAT_VERSION},"entities":{{"Doc":[]}}}}"#));
+        assert!(current.contains("expected an array of dump records"), "{current}");
+        assert!(refusal(r#"{"entities":[]}"#).contains("invalid dump file"));
+        assert!(refusal(r#"{"formatVersion":99,"#).contains("invalid dump file"));
+    }
 
     #[test]
     fn dump_round_trips_the_full_wire_depth() {
@@ -709,7 +809,7 @@ mod stage1c2b_dump_tests {
         // Prove these references really cross the boundary before doing
         // any database work. A per-row restore would also round-trip.
         let mut windows = Vec::new();
-        stage_dump(fs::File::open(&file).unwrap())
+        stage_dump(&fs::File::open(&file).unwrap())
             .unwrap()
             .entities
             .batches(
@@ -874,9 +974,9 @@ mod stage1c2b_dump_tests {
         dump(&db, &dump_file).unwrap();
         db.close().unwrap();
 
-        // Verify dump JSON has formatVersion == 3 and all 3 cursors recorded with exact caughtUp flags.
+        // Verify the dump JSON has the current format version and all 3 cursors recorded with exact caughtUp flags.
         let raw_json: serde_json::Value = serde_json::from_slice(&fs::read(&dump_file).unwrap()).unwrap();
-        assert_eq!(raw_json["formatVersion"], 3);
+        assert_eq!(raw_json["formatVersion"], DUMP_FORMAT_VERSION);
         let cursors_json = raw_json["cursors"].as_array().unwrap();
         assert_eq!(cursors_json.len(), 3);
 

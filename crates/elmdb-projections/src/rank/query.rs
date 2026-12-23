@@ -59,8 +59,19 @@ pub fn l1_error_bound<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<f64> {
     Ok(sum_abs_r / (1.0 - meta.damping))
 }
 
-fn order_layout<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<RankLayout> {
-    Ok(txn.get_with(db, &[TAG_META], RankMeta::decode)?.map_or(RankLayout::Legacy, |(_, budget)| budget.layout))
+/// Layout of an index whose scores can be read. Until they have been computed once they are zeros, or halfway
+/// to their values, and reading them fails.
+fn readable_layout<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<RankLayout> {
+    let Some((meta, budget)) = txn.get_with(db, &[TAG_META], RankMeta::decode)? else {
+        return Ok(RankLayout::Legacy);
+    };
+    if budget.unscored(meta) {
+        return Err(ElmdbError::new(
+            ErrorCode::IndexNotReady,
+            "rank scores have not been computed yet, a flush or background maintenance computes them",
+        ));
+    }
+    Ok(budget.layout)
 }
 
 /// Returns the exact top `k`, highest PageRank first unless reversed.
@@ -87,7 +98,7 @@ pub fn scan_ranked_budgeted<R: KvRead>(
         return Ok(Vec::new());
     }
     budget.check_cancel()?;
-    if let RankLayout::Cells(changed) = order_layout(txn, db)?
+    if let RankLayout::Cells(changed) = readable_layout(txn, db)?
         && changed != 0
     {
         return cells::ranked(txn, db, changed, reverse, cap, budget);
@@ -109,7 +120,15 @@ pub fn scan_ranked_budgeted<R: KvRead>(
     Ok(out)
 }
 
+/// Fails with `IndexNotReady` until the scores have been computed once. Call this once before a series of [`rank_of`].
+pub fn require_scores<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<()> {
+    readable_layout(txn, db).map(drop)
+}
+
 /// Returns a single entity's current PageRank score `x` (or `None` if not in the rank index).
+///
+/// The score is zero for a node that is waiting for its first one, and for every node of an index without scores, which
+/// [`require_scores`] tells apart.
 pub fn rank_of<R: KvRead>(txn: &R, db: SubDbHandle, key: EntityKey) -> Result<Option<f64>> {
     Ok(load_node(txn, db, key)?.map(|n| n.x))
 }
@@ -140,7 +159,7 @@ pub fn ordinal_ranks_budgeted<R: KvRead>(
 ) -> Result<()> {
     use std::ops::Bound;
     budget.check_cancel()?;
-    let layout = order_layout(txn, db)?;
+    let layout = readable_layout(txn, db)?;
     for batch in keys.chunks(ORDINAL_BATCH) {
         let mut marked = [(EntityKey(0), 0.0); ORDINAL_BATCH];
         let mut len = 0;
@@ -366,12 +385,13 @@ pub fn check_rank<R: KvRead>(
         );
     }
 
-    // 3. Recompute exact normalized `out_weight`, `TAG_DIRTY` coverage, and exact ZLG residual!
+    // 3. Recompute exact `out_weight`, `TAG_DIRTY` coverage, and exact ZLG residual!
     let mut incoming_mass: FxHashMap<EntityKey, f64> = FxHashMap::default();
     for (&u, unode) in &nodes {
         let edges = live_out_edges(txn, dbs, db, u, relations, weighted)?;
-        let (probs, ow) = normalized_transitions(&edges);
-        if (ow - unode.out_weight).abs() > 1e-9 * ow.max(1.0) {
+        let probs = normalized_transitions(&edges);
+        let (ow, _) = WeightSum::of(edges.iter().map(|&(_, w)| w));
+        if (ow - unode.out_weight).abs() > 1e-9 * ow {
             mismatches.push(IndexMismatch {
                 index_id,
                 index_name: index_name.to_owned(),

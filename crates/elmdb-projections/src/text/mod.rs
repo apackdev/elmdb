@@ -1,12 +1,14 @@
 //! Full-Text BM25F projection with Block-Max WAND (BMW) inside a single sub-DB.
 //!
-//! Table tags inside the index's pooled `SubDbSlot`:
+//! Table tags inside the index's tree:
 //! - `0x00` -> `TextStats { doc_count: u64, total_weighted_len: u64, field_len_totals: Vec<u64> }`
-//! - `0x01 || term_utf8` -> `TermDictEntry { doc_freq: u32, max_weighted_tf: u32, min_weighted_doc_len: u64 }`
-//! - `0x02 || term_utf8 || 0x00 || bucket(u64 BE)` -> BP128 fixed-128-doc bitpacked frame (`BlockMaxHeader(18B)` + bitpacked deltas, weighted TFs, weighted doc lengths)
+//! - `0x01 || term_utf8` -> `TermDictEntry { doc_freq: u32, max_weighted_tf: u32 }`
+//! - `0x02 || term_utf8 || 0x00 || bucket(u64 BE)` -> BP128 fixed-128-doc bitpacked frame (`BlockMaxHeader(9B)` + bitpacked deltas and weighted TFs)
 //! - `0x03 || EntityKey(8B BE)` -> bounded-zstd binary `StoredDoc` (exact incremental delta & exhaustive reference)
-//! - `0x04 || bucket(u64 BE)` -> compact `(offset: u8, weighted_doc_len: u64)` table for O(1) length lookup
-//! - `0x05 || term_utf8 || 0x00 || bucket(u64 BE)` -> `PosBlock` with O(log count) binary-searchable offset directory for zero-zstd phrase verification
+//! - `0x04 || bucket(u64 BE)` -> weighted length of every document in the bucket. Postings do not repeat it, so a
+//!   change of one word rewrites this record instead of a block for each word of the document
+//! - `0x05 || term_utf8 || 0x00 || bucket(u64 BE)` -> `PosBlock` with O(log count) binary-searchable offset directory for zero-zstd phrase verification.
+//!   A position carries the number of words the term covers there, when that is more than one
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BinaryHeap};
@@ -19,7 +21,7 @@ use elmdb_storage::{KvCursor, KvRead, KvWrite, StorageError, SubDbHandle};
 use elmdb_wire::{CanonicalValue, ElmdbError, ErrorCode, Result};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::state::KvMut;
+use crate::state::{KvMut, StoredEntry};
 
 mod codec;
 mod maintain;
@@ -50,7 +52,7 @@ const MAX_DOC_BYTES: usize = 32 * 1024 * 1024;
 
 /// Position gap inserted between elements of a list-of-string field so phrases never span elements.
 pub const ELEMENT_GAP: u32 = 64;
-/// Maximum UTF-8 byte length of an indexed term.
+/// Maximum UTF-8 byte length of an indexed term. A longer word is not indexed, so no search finds it.
 pub const MAX_TERM_BYTES: usize = 128;
 /// Entities per posting block (`EntityKey >> 7`, 128-entity aligned buckets).
 pub const BLOCK_SHIFT: u32 = 7;
@@ -62,54 +64,115 @@ const BM25_B: f64 = 0.75;
 pub struct AnalyzedToken {
     pub term: String,
     pub position: u32,
+    /// Word positions the token covers: 1 for a word, more for `thr-12` and for a camelCase word kept whole.
+    pub width: u32,
     pub byte_start: usize,
     pub byte_end: usize,
 }
 
-/// Tokenizes text using `charabia` (with camelCase / snake_case splitting and code preservation
-/// such as `THR-12` alongside its components).
-/// Analyzes `text` for indexing or querying, returning `(tokens, had_oversized)` where
-/// `had_oversized` is `true` if any word token exceeded `MAX_TERM_BYTES`.
-pub fn analyze_query_terms(text: &str) -> (Vec<AnalyzedToken>, bool) {
+/// A word the way the text writes it. `JavaScript` is one written word of two parts.
+struct WrittenWord {
+    token: AnalyzedToken,
+    /// The words charabia splits a camelCase word into. Empty for any other word.
+    parts: Vec<AnalyzedToken>,
+    /// `thr-12`, when this is the `THR` of `THR-12`.
+    code: Option<AnalyzedToken>,
+}
+
+/// Splits `text` into charabia's words, one position each, and joins the parts of a camelCase word again.
+///
+/// A joined word longer than `MAX_TERM_BYTES` cannot be indexed, so its parts are then words of their own.
+/// Only single words may be longer than that in the result.
+fn written_words(text: &str) -> Vec<WrittenWord> {
     let mut words: Vec<AnalyzedToken> = Vec::new();
     for token in text.tokenize() {
-        if !token.is_word() || token.lemma().is_empty() {
+        // The ellipsis character comes as the word `...`, which three typed dots are not.
+        if !token.is_word() || token.lemma().chars().all(|c| c == '.') {
             continue;
         }
         words.push(AnalyzedToken {
             term: crate::trigram::fold_case(token.lemma()),
             position: words.len() as u32,
+            width: 1,
             byte_start: token.byte_start,
             byte_end: token.byte_end,
         });
     }
-    let mut had_oversized = false;
     let mut out = Vec::with_capacity(words.len());
-    for (idx, w) in words.iter().enumerate() {
-        if w.term.len() <= MAX_TERM_BYTES {
-            out.push(AnalyzedToken {
-                term: w.term.clone(),
-                position: w.position,
-                byte_start: w.byte_start,
-                byte_end: w.byte_end,
-            });
+    let mut start = 0;
+    for run in words.chunk_by(|prev, next| is_camel_boundary(text, prev, next)) {
+        start += run.len();
+        let after = words.get(start);
+        if run.len() > 1 && run.iter().map(|w| w.term.len()).sum::<usize>() <= MAX_TERM_BYTES {
+            let token = AnalyzedToken {
+                term: run.iter().map(|w| w.term.as_str()).collect(),
+                position: run[0].position,
+                width: run.len() as u32,
+                byte_start: run[0].byte_start,
+                byte_end: run[run.len() - 1].byte_end,
+            };
+            let code = after.and_then(|next| code_token(text, &token, next));
+            out.push(WrittenWord { token, parts: run.to_vec(), code });
         } else {
-            had_oversized = true;
-        }
-        if let Some(next) = words.get(idx + 1)
-            && text.get(w.byte_end..next.byte_start) == Some("-")
-            && w.term.chars().all(char::is_alphabetic)
-            && next.term.chars().all(|c| c.is_ascii_digit())
-        {
-            let code = format!("{}-{}", w.term, next.term);
-            if code.len() <= MAX_TERM_BYTES {
-                out.push(AnalyzedToken {
-                    term: code,
-                    position: w.position,
-                    byte_start: w.byte_start,
-                    byte_end: next.byte_end,
-                });
+            for (idx, word) in run.iter().enumerate() {
+                let code = run.get(idx + 1).or(after).and_then(|next| code_token(text, word, next));
+                out.push(WrittenWord { token: word.clone(), parts: Vec::new(), code });
             }
+        }
+    }
+    out
+}
+
+/// Whether `next` continues the word `prev` belongs to, as `Script` does in `JavaScript`.
+fn is_camel_boundary(text: &str, prev: &AnalyzedToken, next: &AnalyzedToken) -> bool {
+    prev.byte_end == next.byte_start
+        && text[next.byte_start..next.byte_end].starts_with(char::is_uppercase)
+        && text[prev.byte_start..prev.byte_end]
+            .contains(|c: char| c.is_lowercase() || c.is_uppercase() || c.is_numeric())
+}
+
+/// The token for a code such as `THR-12`, if `word` and `next` are its two halves.
+fn code_token(text: &str, word: &AnalyzedToken, next: &AnalyzedToken) -> Option<AnalyzedToken> {
+    let is_code = text.get(word.byte_end..next.byte_start) == Some("-")
+        && word.term.chars().all(char::is_alphabetic)
+        && next.term.chars().all(|c| c.is_ascii_digit());
+    let term = format!("{}-{}", word.term, next.term);
+    (is_code && term.len() <= MAX_TERM_BYTES).then_some(AnalyzedToken {
+        term,
+        position: word.position,
+        width: word.width + 1,
+        byte_start: word.byte_start,
+        byte_end: next.byte_end,
+    })
+}
+
+/// Lists every term a text index stores for `text`, and whether a word was longer than `MAX_TERM_BYTES`
+/// and so has none.
+///
+/// Terms are charabia's words with case and accents folded. Two kinds of word are stored a second time:
+/// - `JavaScript` is `java`, `script` and `javascript`, so it is found by its parts and in any casing.
+/// - `THR-12` is `thr`, `12` and `thr-12`.
+pub fn analyze_query_terms(text: &str) -> (Vec<AnalyzedToken>, bool) {
+    let mut had_oversized = false;
+    let mut out = Vec::new();
+    let words = written_words(text);
+    for (idx, WrittenWord { token, parts, code }) in words.iter().enumerate() {
+        if token.term.len() > MAX_TERM_BYTES {
+            had_oversized = true;
+            continue;
+        }
+        let Some((first, others)) = parts.split_first() else {
+            out.push(token.clone());
+            out.extend(code.clone());
+            continue;
+        };
+        out.push(first.clone());
+        out.push(token.clone());
+        out.extend(code.clone());
+        out.extend(others.iter().cloned());
+        // `Part-12` also finds `otherPart-12`.
+        if let (Some(last), Some(next)) = (others.last(), words.get(idx + 1)) {
+            out.extend(code_token(text, last, next.parts.first().unwrap_or(&next.token)));
         }
     }
     (out, had_oversized)
@@ -117,6 +180,42 @@ pub fn analyze_query_terms(text: &str) -> (Vec<AnalyzedToken>, bool) {
 
 pub fn analyze_text(text: &str) -> Vec<AnalyzedToken> {
     analyze_query_terms(text).0
+}
+
+/// One word of a search. Equal words count once.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum QueryWord {
+    Term(String),
+    /// A camelCase word. It matches as written, in any casing, and by its parts: all of them when every word
+    /// is required, any of them otherwise. Its score is the better of the two, with `whole` counted once per
+    /// part, so that `JavaScript` and `javascript` in a document weigh about the same.
+    Compound {
+        whole: String,
+        parts: Vec<String>,
+    },
+}
+
+/// The words of a search in a fixed order, and whether one was too long to be indexed.
+fn query_words(text: &str) -> (Vec<QueryWord>, bool) {
+    let mut had_oversized = false;
+    let mut out = Vec::new();
+    for WrittenWord { token, parts, code } in written_words(text) {
+        if token.term.len() > MAX_TERM_BYTES {
+            had_oversized = true;
+        } else if parts.is_empty() {
+            out.push(QueryWord::Term(token.term));
+        } else {
+            let mut parts: Vec<String> = parts.into_iter().map(|part| part.term).collect();
+            parts.sort();
+            parts.dedup();
+            out.push(QueryWord::Compound { whole: token.term, parts });
+        }
+        out.extend(code.map(|code| QueryWord::Term(code.term)));
+    }
+    // A fixed order makes BM25F's floating-point sum the same for every order of the query's words.
+    out.sort();
+    out.dedup();
+    (out, had_oversized)
 }
 
 /// Single-pass `O(L + S log S)` UTF-8 byte-span to UTF-16 code-unit span mapper for highlights.

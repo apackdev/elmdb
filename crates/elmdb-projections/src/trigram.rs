@@ -1,14 +1,14 @@
 //! Rarest-First Trigram projection (1 sub-DB per index, 1-byte table tags).
 //!
-//! Layout inside the index's pooled `SubDbSlot`:
+//! Layout inside the index's tree:
 //! - `0x01 || trigram_utf8 || 0x00 || block(u64 BE)` -> serialized `RoaringBitmap` of `u16` offsets
 //!   where `block = entity_key.0 >> 16` and `offset = (entity_key.0 & 0xFFFF) as u32`
 //! - `0x02 || trigram_utf8` -> `u32 LE` exact document frequency (`trig_df`, O(1) rarest-first planning!)
 //! - `0x03 || EntityKey(8B BE)` -> sorted compact list of the entity's indexed trigrams
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use elmdb_engine::{EntityKey, FieldId, PackedRow};
+use elmdb_engine::{EntityKey, FieldId, PackedRow, SystemDbs, TypeId, read_packed_row, scan_type_keys};
 use elmdb_storage::{KvRead, SubDbHandle};
 use elmdb_wire::{CanonicalValue, ElmdbError, ErrorCode, Result};
 use roaring::RoaringBitmap;
@@ -208,6 +208,8 @@ fn add_trigram<W: KvMut>(txn: &mut W, db: SubDbHandle, trig: &str, key: EntityKe
             Some(_) => return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt trig_df")),
             None => 0,
         };
+        #[cfg(test)]
+        let cur_df = cur_df + u32::from(crate::state::MISCOUNT_WRITES.get());
         txn.put(db, &dk, &cur_df.saturating_add(1).to_le_bytes())?;
     }
     Ok(())
@@ -223,7 +225,7 @@ fn remove_trigram<W: KvMut>(txn: &mut W, db: SubDbHandle, trig: &str, key: Entit
     let mut bm = decode_bitmap(&raw)?;
     if bm.remove(offset) {
         if bm.is_empty() {
-            txn.del(db, &tk)?;
+            txn.remove(db, &tk)?;
         } else {
             txn.put(db, &tk, &encode_bitmap(&bm)?)?;
         }
@@ -235,7 +237,7 @@ fn remove_trigram<W: KvMut>(txn: &mut W, db: SubDbHandle, trig: &str, key: Entit
             let cur_df = u32::from_le_bytes(raw_df.as_ref().try_into().expect("4"));
             let next_df = cur_df.saturating_sub(1);
             if next_df == 0 {
-                txn.del(db, &dk)?;
+                txn.remove(db, &dk)?;
             } else {
                 txn.put(db, &dk, &next_df.to_le_bytes())?;
             }
@@ -268,7 +270,7 @@ pub fn apply_delta<W: KvMut>(
         if new_overflowed {
             txn.put(db, &ovk, &[])?;
         } else {
-            txn.del(db, &ovk)?;
+            txn.remove(db, &ovk)?;
         }
     }
     if old_trigs == new_trigs {
@@ -304,11 +306,44 @@ pub fn apply_delta<W: KvMut>(
     }
 
     if new_trigs.is_empty() {
-        txn.del(db, &dtk)?;
+        txn.remove(db, &dtk)?;
     } else {
         txn.put(db, &dtk, &encode_doc_trigs(&new_trigs))?;
     }
     Ok(())
+}
+
+/// All entries that an index over the live rows of `type_id` must hold. Computed from the rows as a whole, not
+/// with [`apply_delta`], so that `check()` also finds mistakes that a single change makes.
+pub(crate) fn expected_entries<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    type_id: TypeId,
+    fields: &[FieldId],
+) -> Result<BTreeMap<Vec<u8>, Vec<u8>>> {
+    let mut entries = BTreeMap::new();
+    let mut documents: BTreeMap<String, BTreeMap<u64, RoaringBitmap>> = BTreeMap::new();
+    for key in scan_type_keys(txn, dbs, type_id)? {
+        let Some(row) = read_packed_row(txn, dbs, key)?.filter(|row| !row.header.is_trashed()) else { continue };
+        let (trigrams, overflowed) = extract_row_trigrams(&row, fields);
+        if overflowed {
+            entries.insert(overflow_key(key).to_vec(), Vec::new());
+        }
+        if !trigrams.is_empty() {
+            entries.insert(doc_trigs_key(key).to_vec(), encode_doc_trigs(&trigrams));
+        }
+        for trigram in trigrams {
+            documents.entry(trigram).or_default().entry(key.0 >> 16).or_default().insert((key.0 & 0xFFFF) as u32);
+        }
+    }
+    for (trigram, blocks) in documents {
+        let count: u64 = blocks.values().map(RoaringBitmap::len).sum();
+        entries.insert(df_key(&trigram), u32::try_from(count).unwrap_or(u32::MAX).to_le_bytes().to_vec());
+        for (block, offsets) in blocks {
+            entries.insert(trigram_key(&trigram, block), encode_bitmap(&offsets)?);
+        }
+    }
+    Ok(entries)
 }
 
 // ---------------------------------------------------------------------------

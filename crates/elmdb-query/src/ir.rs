@@ -38,13 +38,29 @@ pub enum FilterExpr {
     Eq(FieldId, CanonicalValue),
     Ne(FieldId, CanonicalValue),
     In(FieldId, Vec<CanonicalValue>),
-    Range { field: FieldId, low: Option<(CanonicalValue, bool)>, high: Option<(CanonicalValue, bool)> },
+    /// The field holds a list that shows the same IDs as `live`, a list of references. Each reference may be
+    /// stored as the bare ID that `bare` has in its place. No index answers this, so a list of a few references
+    /// is written as an `In` of every mix instead.
+    SameIds {
+        field: FieldId,
+        live: CanonicalValue,
+        bare: CanonicalValue,
+    },
+    Range {
+        field: FieldId,
+        low: Option<(CanonicalValue, bool)>,
+        high: Option<(CanonicalValue, bool)>,
+    },
     StartsWith(FieldId, String),
     Contains(FieldId, String),
     Regex(FieldId, String),
     IsNull(FieldId),
     IsPresent(FieldId),
-    HasLink { rel_kinds: Vec<RelKindId>, dir: EdgeDir, target: Option<EntityKey> },
+    HasLink {
+        rel_kinds: Vec<RelKindId>,
+        dir: EdgeDir,
+        target: Option<EntityKey>,
+    },
     And(Vec<FilterExpr>),
     Or(Vec<FilterExpr>),
     Not(Box<FilterExpr>),

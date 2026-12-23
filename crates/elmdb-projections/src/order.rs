@@ -1,6 +1,6 @@
 //! ICU Collation Order projection (1 sub-DB per index, 1-byte table tags).
 //!
-//! Layout inside the index's pooled `SubDbSlot`:
+//! Layout inside the index's tree:
 //! - `0x00` -> 32-byte `CollatorStamp` (SHA-256 of locale, layout, sort-key cap, and 24 probe sort keys)
 //! - `0x01 || escaped_sort_key_prefix || 0x00 0x00 || cut(1B: 0|1) || EntityKey(8B BE)` -> `ext_id_utf8` (when `store_ext_id`) or `""`
 //! - `0x02 || EntityKey(8B BE)` -> `ext_id_utf8` (when `store_ext_id`) or `""` (missing / null / non-string)
@@ -26,7 +26,7 @@ pub const TAG_MISSING: u8 = 0x02;
 /// Single-sourced sub-DB half-open byte range covering all Order index data entries (`TAG_ORDER..=TAG_MISSING`).
 pub const RANGE_DATA: (&[u8], &[u8]) = (&[TAG_ORDER], &[TAG_MISSING + 1]);
 
-/// Sort-key byte cap leaving ample headroom under LMDB's 511-byte key limit even if every byte escaped.
+/// Sort-key byte cap. A longer key is cut, and rows with equal cut keys are compared by their full text when read.
 pub const MAX_SORT_KEY_BYTES: usize = 240;
 
 const LAYOUT_VERSION: u32 = 2;
@@ -223,10 +223,10 @@ pub fn apply_delta<W: KvMut>(
     if before.is_some() {
         match old_s {
             Some(s) => {
-                txn.del(db, &order_key(&cached.collator, s, key))?;
+                txn.remove(db, &order_key(&cached.collator, s, key))?;
             }
             None => {
-                txn.del(db, &missing_key(key))?;
+                txn.remove(db, &missing_key(key))?;
             }
         }
     }

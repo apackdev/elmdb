@@ -240,7 +240,7 @@ pub(super) fn validate_meta_format<R: KvRead>(txn: &R, meta_db: SubDbHandle) -> 
     let ver = u32::from_le_bytes(ver_arr);
     if ver != DB_FORMAT_VERSION {
         return Err(ElmdbError::new(
-            ErrorCode::Corrupted,
+            ErrorCode::WrongFormat,
             format!("unsupported elmdb database format_version {ver} (expected {DB_FORMAT_VERSION})"),
         ));
     }
@@ -369,6 +369,7 @@ pub(super) fn load_schema<R: KvRead>(txn: &R, dbs: &SystemDbs) -> Result<Compile
         schema.dataset_id =
             id.as_ref().try_into().map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid dataset ID"))?;
     }
+    schema.epoch = read_schema_epoch(txn, dbs)?;
     schema.replacement_epoch = read_generation(txn, dbs, b"replacement_epoch")?;
     if schema.replacement_epoch != 0
         && let Some(catalog) = txn.get(dbs.meta, elmdb_storage::hook_catalog::META_HOOK_CATALOG)?
@@ -393,7 +394,7 @@ pub(super) fn read_staging_trees<R: KvRead>(txn: &R, dbs: &SystemDbs) -> Result<
 
 pub(super) fn write_staging_trees<W: KvMut>(txn: &mut W, dbs: &SystemDbs, trees: &[String]) -> Result<()> {
     if trees.is_empty() {
-        let _ = txn.del(dbs.meta, META_STAGING_TREES_KEY)?;
+        txn.remove(dbs.meta, META_STAGING_TREES_KEY)?;
     } else {
         let bytes = serde_json::to_vec(trees).map_err(|e| ElmdbError::new(ErrorCode::Internal, e.to_string()))?;
         txn.put(dbs.meta, META_STAGING_TREES_KEY, &bytes)?;
@@ -415,6 +416,6 @@ pub(super) fn reclaim_staging_trees<W: KvMut>(
             let _ = txn.drop_subdb(tree)?;
         }
     }
-    let _ = txn.del(dbs.meta, META_STAGING_TREES_KEY)?;
+    txn.remove(dbs.meta, META_STAGING_TREES_KEY)?;
     Ok(())
 }

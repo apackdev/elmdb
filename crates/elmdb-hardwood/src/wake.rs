@@ -22,6 +22,7 @@ use elmdb_storage::locks::sync::{Arc, Condvar, Mutex};
 use hardwood::{Ranges, Seq};
 
 use crate::error::HardwoodError;
+use crate::journal::{After, LastReading};
 use crate::store::HardwoodStore;
 
 /// Maximum local commits remembered for out-of-order self-write filtering (pruned whenever
@@ -32,6 +33,9 @@ const MAX_TRACKED_LOCAL_COMMITS: usize = 4096;
 /// Bounded timeout passed to hardwood's native `Db::wait_for_commit(after, within)` so external
 /// commits wake immediately while `close()` joins promptly without blocking indefinitely.
 const DEFAULT_WAKE_WAIT_TIMEOUT: Duration = Duration::from_millis(25);
+
+/// The longest the wake thread waits before it tries again after failures in a row. Each wait is twice the last.
+const MAX_WAKE_RETRY: Duration = Duration::from_secs(1);
 
 /// Hardwood's internal kernel epoch-tracking tree name (`crates/kernel/src/tree.rs`, `EPOCHS`).
 const HARDWOOD_EPOCHS_TREE: &[u8] = b"\0epochs";
@@ -49,8 +53,20 @@ pub struct ExternalPollOutcome {
     /// Newest committed sequence observed across the database.
     pub head_seq: Seq,
     /// Journal change ranges between the previous observed sequence and `head_seq`, or `None` if
-    /// the previous sequence fell behind `hardwood`'s retained journal.
+    /// the previous sequence fell behind `hardwood`'s retained journal or a recovery lost it.
     pub changes: Option<Vec<(Seq, Ranges)>>,
+}
+
+/// What a handle's background work last failed with, and has not succeeded at since. That work goes on trying, and no
+/// commit is lost by it, so no call of its own answers with these.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BackgroundFailures {
+    /// Taking a checkpoint. Until one is taken the journal keeps every segment and grows.
+    pub checkpoint: Option<String>,
+    /// Pruning the change feed. Until it is pruned it keeps rows that nobody can ask for.
+    pub feed_prune: Option<String>,
+    /// Watching for other processes' commits. Until it works listeners hear of none, and a poll still finds them.
+    pub wake: Option<String>,
 }
 
 /// Returns `true` if a catalog range touches only a single `0x00`-prefixed hardwood kernel tree
@@ -84,6 +100,11 @@ enum AdvanceOutcome {
 
 struct WakeState {
     last_observed: Seq,
+    /// The head's epoch when this handle opened. A session begins its own epoch with its first write, so what the
+    /// head says then may be of the session before.
+    epoch_at_open: u32,
+    /// The newest epoch this session is known to have written in, or 0 before anything shows one.
+    session_epoch: u32,
     /// Sequence of an in-flight local write on this handle (set inside the write closure under the
     /// writer lock right before commit, cleared BEFORE releasing the writer lock on abort, and
     /// moved into `local_set` on commit) so neither false positives nor swallowed external commits
@@ -102,6 +123,8 @@ impl WakeState {
     fn new(initial_head: Seq) -> Self {
         Self {
             last_observed: initial_head,
+            epoch_at_open: initial_head.epoch(),
+            session_epoch: 0,
             in_flight_local: None,
             local_set: HashSet::new(),
             local_order: VecDeque::new(),
@@ -180,9 +203,43 @@ impl WakeState {
 pub(crate) struct WakeShared {
     state: Mutex<WakeState>,
     cv: Condvar,
+    /// Lives here because the owner, its actor and the wake thread all ask what the same commits changed.
+    pub(crate) journal: Arc<LastReading>,
+    failures: Mutex<BackgroundFailures>,
 }
 
 impl WakeShared {
+    pub(crate) fn background_failures(&self) -> BackgroundFailures {
+        self.failures.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub(crate) fn note_checkpoint(&self, failed: Option<HardwoodError>) {
+        self.failures.lock().unwrap_or_else(|e| e.into_inner()).checkpoint = failed.map(|err| err.to_string());
+    }
+
+    pub(crate) fn note_feed_prune<T>(&self, pruned: &Result<T, HardwoodError>) {
+        self.failures.lock().unwrap_or_else(|e| e.into_inner()).feed_prune =
+            pruned.as_ref().err().map(ToString::to_string);
+    }
+
+    fn note_wake(&self, failed: Option<&HardwoodError>) {
+        self.failures.lock().unwrap_or_else(|e| e.into_inner()).wake = failed.map(ToString::to_string);
+    }
+
+    /// What the commits after `prev` changed. The answer is that they are lost if a recovery took back any commit this
+    /// handle has seen, which may be one of its own after `prev`.
+    fn changes_since(&self, store: &HardwoodStore, prev: Seq) -> Result<After<Vec<(Seq, Ranges)>>, HardwoodError> {
+        let newest_local = self.state.lock().unwrap_or_else(|e| e.into_inner()).local_order.back().copied();
+        let db = store.journal_db()?;
+        if let Some(local) = newest_local
+            && local > prev
+            && !self.journal.holds(db, local)?
+        {
+            return Ok(After::Lost);
+        }
+        self.journal.changes(db, prev)
+    }
+
     /// Refresh outside the tracker lock. A failed refresh leaves the event available,
     /// and a later observation cannot be acknowledged by an older refresh.
     pub(crate) fn acknowledge_with<E>(&self, refresh: impl FnOnce() -> Result<(), E>) -> Result<bool, E> {
@@ -198,6 +255,19 @@ impl WakeShared {
             state.pending_changed_elsewhere = None;
         }
         Ok(true)
+    }
+
+    /// Whether `seq` is of the epoch the session now writes in, with `head` the newest commit.
+    ///
+    /// Hardwood answers for such a commit from shared memory. For one of an earlier epoch it takes the writer lock,
+    /// which a write in any process may hold for as long as it runs. When nothing yet shows which epoch is the
+    /// session's, the answer is no.
+    pub(crate) fn is_of_session_epoch(&self, seq: Seq, head: Seq) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if head.epoch() > state.epoch_at_open {
+            state.session_epoch = state.session_epoch.max(head.epoch());
+        }
+        seq.epoch() == head.epoch() && seq.epoch() == state.session_epoch
     }
 
     pub(crate) fn unsubscribe(&self, id: u64) -> bool {
@@ -244,6 +314,7 @@ impl LocalCommitGuard {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         state.in_flight_local = None;
         if seq > reads_from {
+            state.session_epoch = state.session_epoch.max(seq.epoch());
             if state.last_observed == reads_from {
                 state.last_observed = seq;
                 state.prune_local_through(seq);
@@ -273,9 +344,14 @@ pub(crate) struct ExternalChangePump {
 }
 
 impl ExternalChangePump {
-    pub(crate) fn new(initial_head: Seq) -> Self {
+    pub(crate) fn new(initial_head: Seq, journal: Arc<LastReading>) -> Self {
         Self {
-            shared: Arc::new(WakeShared { state: Mutex::new(WakeState::new(initial_head)), cv: Condvar::new() }),
+            shared: Arc::new(WakeShared {
+                state: Mutex::new(WakeState::new(initial_head)),
+                cv: Condvar::new(),
+                journal,
+                failures: Mutex::default(),
+            }),
             thread: None,
         }
     }
@@ -398,10 +474,11 @@ pub(crate) fn poll_shared(shared: &Arc<WakeShared>, store: &HardwoodStore) -> Re
                 Vec::new(),
             ));
         }
-        let changes = store.changes(prev)?;
-        if changes.is_none() {
+        let changes = shared.changes_since(store, prev)?;
+        if matches!(changes, After::Trimmed) {
             store.record_trimmed_through(prev);
         }
+        let changes = changes.known();
         let effective_head = match &changes {
             Some(list) => list.last().map_or(head_seq, |(last_seq, _)| head_seq.max(*last_seq)),
             None => store.committed()?.max(head_seq),
@@ -495,6 +572,7 @@ fn run_wake_loop(
         }
     };
     let _death_guard = WorkerDeathGuard(Arc::clone(&shared));
+    let mut retry_after = poll_interval;
 
     loop {
         let (should_stop, has_listeners, prev) = {
@@ -518,33 +596,27 @@ fn run_wake_loop(
         }
         // Native bounded `Db::wait_for_commit`: wakes immediately when another process commits
         // while still returning within `poll_interval` so `close()` joins promptly.
-        let backoff = |shared: &WakeShared| -> bool {
-            let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.closing {
-                return true;
+        let found = worker_store.wait_for_commit(prev, poll_interval).and_then(|head| match head {
+            Some(head) if head != prev => Ok(Some((head, shared.changes_since(&worker_store, prev)?.known()))),
+            _ => Ok(None),
+        });
+        shared.note_wake(found.as_ref().err());
+        let (head_seq, changes) = match found {
+            Ok(Some(found)) => {
+                retry_after = poll_interval;
+                found
             }
-            let _ = shared.cv.wait_timeout(state, poll_interval);
-            false
-        };
-        let head_seq = match worker_store.wait_for_commit(prev, poll_interval) {
-            Ok(Some(seq)) => seq,
-            Ok(None) => continue,
-            Err(_) => {
-                if backoff(&shared) {
-                    return;
-                }
+            Ok(None) => {
+                retry_after = poll_interval;
                 continue;
             }
-        };
-        if head_seq == prev {
-            continue;
-        }
-        let changes = match worker_store.changes(prev) {
-            Ok(c) => c,
             Err(_) => {
-                if backoff(&shared) {
+                let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.closing {
                     return;
                 }
+                let _ = shared.cv.wait_timeout(state, retry_after);
+                retry_after = MAX_WAKE_RETRY.min(retry_after * 2);
                 continue;
             }
         };
@@ -578,7 +650,7 @@ mod local_commit_guard_tests {
     fn trimmed_interval_ending_in_local_commit_is_reported_once() {
         let start = Seq::new(1, 1);
         let local = Seq::new(1, 3);
-        let pump = ExternalChangePump::new(start);
+        let pump = ExternalChangePump::new(start, Arc::default());
         let shared = pump.shared_handle();
         LocalCommitGuard::new(Arc::clone(&shared)).commit(Seq::new(1, 2), local);
         let mut state = shared.state.lock().unwrap();
@@ -595,7 +667,7 @@ mod local_commit_guard_tests {
 
     #[test]
     fn local_commit_guard_clears_in_flight_on_clear_drop_and_commit() {
-        let pump = ExternalChangePump::new(Seq::new(1, 1));
+        let pump = ExternalChangePump::new(Seq::new(1, 1), Arc::default());
         let shared = pump.shared_handle();
 
         // 1. `clear_in_flight()` clears `in_flight_local` BEFORE the guard drops.

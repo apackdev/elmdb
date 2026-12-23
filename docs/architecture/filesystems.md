@@ -51,6 +51,8 @@ and [marker lease](../../crates/elmdb-hardwood/src/backup.rs) govern this operat
 - Use an absent or empty target for a new backup. The CLI also permits replacement of a marked backup.
   The Rust API distinguishes `BackupInto::New` and `BackupInto::Backups`. Close readers of the old backup
   before replacement. Avoid the reserved `.elmdb-backup-run-` prefix for target names.
+- Opening a backup for writing makes it a database of its own. It is no longer a marked backup then, so
+  a later run refuses to replace it.
 - Each run creates a private sibling directory named `.elmdb-backup-run-<random>`. Its locked ownership
   record identifies the run and the exact destination name. The copy is staged inside this directory.
 - When replacing a backup, elmdb exchanges directories atomically where supported. The fallback moves

@@ -6,6 +6,8 @@
 //! - Kernel-enforced single-binary-per-process claim (`process.rs`) and clean env/process exit teardown (`exit.rs`).
 //! - Zero MsgPack: binary write batches speak `elmdb-wire` directly via `executeWireBatch`.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -15,7 +17,7 @@ use std::thread::ThreadId;
 
 use elmdb::protocol::{
     CanonicalHit, CanonicalQueryAnswer, CanonicalQueryAnswerBody, CanonicalQuerySpec, CanonicalRelationRow,
-    CanonicalRow, QuerySpec, Schema,
+    CanonicalRow, Schema,
 };
 use elmdb::{
     BackupInto, BuildPolicy, ChangedPosition, CursorAdvanceSpec, CursorPassTarget, CursorPositionTarget, Durability,
@@ -27,6 +29,7 @@ use napi::bindgen_prelude::*;
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
 
+mod cancel;
 mod codec;
 mod database;
 #[cfg(feature = "diagnostics")]
@@ -40,6 +43,7 @@ mod process;
 mod query_parse;
 mod read_view;
 
+pub use cancel::QueryAsyncOptions;
 pub(crate) use codec::{canonical_answer_to_js, json_value_to_js};
 use codec::{raw_utf8_str, set_own_prop_utf8};
 pub use database::{Database, OpenTask};
@@ -49,44 +53,78 @@ pub use options::{NextDueWatch, OpenOptions, TransactOptions, WatchPolicyOptions
 use jobs::Job;
 use panics::{Health, Held, guarded};
 
-/// An elmdb error code exposed as `error.code` in JavaScript.
-pub struct Code(&'static str);
+/// An elmdb error code exposed as `error.code` in JavaScript, with what else elmdb knows about the error: the part of an
+/// argument that is wrong (`error.path`) and who declared the type it is about (`error.declaredBy`).
+pub struct Code {
+    code: &'static str,
+    path: Option<String>,
+    declared_by: Option<String>,
+}
 
 impl AsRef<str> for Code {
     fn as_ref(&self) -> &str {
-        self.0
+        self.code
+    }
+}
+
+impl From<&'static str> for Code {
+    fn from(code: &'static str) -> Self {
+        Self { code, path: None, declared_by: None }
+    }
+}
+
+impl From<ErrorCode> for Code {
+    fn from(code: ErrorCode) -> Self {
+        Self::from(code.as_str())
     }
 }
 
 pub(crate) fn to_js(error: elmdb::Error) -> napi::Error<Code> {
-    napi::Error::new(Code(error.code.as_str()), error.message)
+    let cause = (error.code == ErrorCode::HookAborted).then(|| hooks::take_hook_cause(&error.message)).flatten();
+    let code = Code { code: error.code.as_str(), path: error.path, declared_by: error.declared_by };
+    let mut error = napi::Error::new(code, error.message);
+    if let Some(cause) = cause {
+        error.set_cause(cause);
+    }
+    error
 }
 
 pub(crate) fn to_js_error_raw(env: &Env, error: elmdb::Error) -> napi::Error {
-    let path = error.path.clone();
-    let declared_by = error.declared_by.clone();
-    let js_err = JsError::from(to_js(error)).into_unknown(*env);
-    let raw_env = env.raw();
-    let raw_val = js_err.raw();
-    if let Some(p) = path
-        && let Ok(v) = raw_utf8_str(raw_env, &p)
-    {
-        let _ = set_own_prop_utf8(raw_env, raw_val, "path", v);
-    }
-    if let Some(d) = declared_by
-        && let Ok(v) = raw_utf8_str(raw_env, &d)
-    {
-        let _ = set_own_prop_utf8(raw_env, raw_val, "declaredBy", v);
-    }
-    napi::Error::from(js_err)
+    code_err_to_raw(env, to_js(error))
 }
 
 pub(crate) fn code_err_to_raw(env: &Env, err: napi::Error<Code>) -> napi::Error {
-    napi::Error::from(JsError::from(err).into_unknown(*env))
+    napi::Error::from(error_object(env, err))
+}
+
+/// `err` as the error JavaScript catches, `path` and `declaredBy` included
+fn error_object<'env>(env: &'env Env, mut err: napi::Error<Code>) -> Unknown<'env> {
+    let details = [("path", err.status.path.take()), ("declaredBy", err.status.declared_by.take())];
+    let object = JsError::from(err).into_unknown(*env);
+    for (name, detail) in details {
+        if let Some(detail) = detail
+            && let Ok(value) = raw_utf8_str(env.raw(), &detail)
+        {
+            let _ = set_own_prop_utf8(env.raw(), object.raw(), name, value);
+        }
+    }
+    object
+}
+
+/// napi-rs throws an error's code and message and nothing else. An error that carries more is thrown here instead, and
+/// the one returned tells napi-rs that an exception is already pending.
+pub(crate) fn throw_details(env: &Env, err: napi::Error<Code>) -> napi::Error<Code> {
+    if err.status.path.is_none() && err.status.declared_by.is_none() {
+        return err;
+    }
+    let object = error_object(env, err);
+    // SAFETY: `object` was made just above in `env`, whose JavaScript thread this is.
+    unsafe { napi::sys::napi_throw(env.raw(), object.raw()) };
+    napi::Error::new(Code::from("PendingException"), String::new())
 }
 
 pub(crate) fn bad_arg(msg: impl Into<String>) -> napi::Error<Code> {
-    napi::Error::new(Code(ErrorCode::InvalidArgument.as_str()), msg.into())
+    napi::Error::new(Code::from(ErrorCode::InvalidArgument), msg.into())
 }
 
 pub(crate) fn strict_str(s: napi::JsString<'_>) -> Result<String, Code> {

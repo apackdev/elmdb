@@ -7,6 +7,7 @@ import type {
   IndexStatus,
   OpenReport,
   RelationRow,
+  RetainedVectors,
   Schema,
   SchemaChange,
   TransactOptions,
@@ -22,9 +23,18 @@ import {
   type SettledDurability,
 } from './cursors.ts';
 import type { CommitDelta, EarsDatabase, EdgeDirection, TransactReceipt } from './database.ts';
-import { EarsError, isEarsError, isFatalHandleError, toEarsError } from './errors.ts';
+import { EarsError, isEarsError, isFatalHandleError, reportUnhandled, toEarsError } from './errors.ts';
 import type { EarsOperationObserver } from './observer.ts';
-import { createQueryRoot, type EntityRow, type QueryRoot } from './query.ts';
+import {
+  AUTO_MAINTAIN_KEYS,
+  CAUGHT_UP_KEYS,
+  checkOptions,
+  ENGINE_KEYS,
+  GET_EDGES_KEYS,
+  TRANSACT_KEYS,
+  WARN_KEYS,
+} from './options.ts';
+import { createQueryRoot, type EmbeddingVector, type EntityRow, type QueryRoot } from './query.ts';
 import { TimerSlot } from './timer.ts';
 import {
   createSystemClock,
@@ -51,8 +61,11 @@ export type BeforeCommitHook = (
 
 /** Options for `EarsEngine.getEdges`. */
 export interface GetEdgesOptions {
+  /** The kind of relation. Default: every kind. */
   readonly relKind?: string;
+  /** Whether the relations leave the entity, arrive at it, or either. Default: `'out'`. */
   readonly dir?: EdgeDirection;
+  /** The entity at the other end. Default: any. */
   readonly targetId?: string;
 }
 
@@ -60,19 +73,24 @@ export interface GetEdgesOptions {
 export interface AutoMaintainOptions {
   /** Cooperative delay (ms) between consecutive active maintenance slices (default `16`). */
   readonly activeDelayMs?: number;
-  /** Optional periodic idle polling interval (ms); defaults to `0` (purely mutation-driven, zero idle timers). */
+  /**
+   * Optional periodic idle polling interval (ms); defaults to `0` (purely mutation-driven, zero idle timers).
+   * This timer does not keep the process alive.
+   */
   readonly idleIntervalMs?: number;
   /** Maximum entities / items processed per `driveBackgroundWork` slice (default `64`). */
   readonly maxEntities?: number;
-  /** Optional callback invoked if a background maintenance tick fails. */
+  /** Called when a background maintenance tick fails. Defaults to `console.error`. */
   readonly onError?: (error: EarsError) => void;
 }
 
 /** Options for `createEarsEngine`. */
 export interface CreateEarsEngineOptions {
+  /** The open database, such as from `openDatabase()`. */
   readonly database: EarsDatabase;
+  /** Time and timers for watches and maintenance. Default: the system's. */
   readonly clock?: EarsClock | AfterClock;
-  /** Optional fallback handler for errors thrown inside watch callbacks or reruns. */
+  /** Called with the error of a watch that has no `onError` of its own. Defaults to `console.error`. */
   readonly onWatchError?: (error: EarsError) => void;
   /** Optional synchronous operation observer (zero overhead when omitted). */
   readonly observer?: EarsOperationObserver;
@@ -80,8 +98,12 @@ export interface CreateEarsEngineOptions {
   readonly watchTurnSliceMs?: number;
   /** Optional cooperative background maintenance scheduler (disabled by default; stops cleanly on `close()`). */
   readonly autoMaintain?: AutoMaintainOptions;
-  /** Optional cross-process change notification source subscribed lazily while watches are active. */
-  readonly crossProcessWake?: CrossProcessWakeSource;
+  /**
+   * What wakes this engine's watches when another process commits, subscribed to only while there are watches. Defaults to
+   * the database's own notification; `false` turns it off, and `watches.catchUpCrossProcess()` then asks for
+   * them. A read-only database has a default only if it was opened by `openDatabase` or `openEngine`.
+   */
+  readonly crossProcessWake?: CrossProcessWakeSource | false;
   /** Optional diagnostic warning sinks (`unindexedWalk`, `slowWatch`; zero overhead when omitted). */
   readonly warn?: EarsWarnOptions;
 }
@@ -95,34 +117,79 @@ export interface ClosureWatchHandle {
    * A failed read rejects the barrier. Stopping or closing releases it. Pass `{ soon: true }` to run sooner.
    */
   caughtUp(options?: { readonly soon?: boolean }): Promise<void>;
+  /** As `stop()`. */
   [Symbol.dispose](): void;
 }
 
 /** Administrative, schema evolution, and maintenance operations on an `EarsEngine`. */
 export interface EarsAdmin {
+  /** The directory of the database. */
   readonly path: string;
+  /** Whether it was opened with `readOnly: true`. */
   readonly readOnly: boolean;
+  /**
+   * Has `restored` when a crash had cut a write short: `restored.sequence` is the commit that the database came back to.
+   */
   readonly openReport: OpenReport;
+  /** Makes `schema` the whole schema. Types, fields and relations it leaves out are archived, with their data. */
   setSchema(schema: Schema): SchemaChange;
+  /** Adds what `partial` names to the schema, and archives nothing. */
   declare(partial: Schema): SchemaChange;
+  /** The current schema. */
   getSchema(): Schema;
+  /**
+   * Renames a type and keeps its data. With `rewriteIds`, the ID `Old-1` becomes `New-1` as well. Returns the new
+   * `schemaEpoch` of `stats()`.
+   */
   renameType(oldType: string, newType: string, rewriteIds?: boolean): number;
+  /** Renames a field and keeps its data. Returns the new `schemaEpoch` of `stats()`. */
   renameField(typeName: string, oldField: string, newField: string): number;
+  /** Renames a relation and keeps its data. Returns the new `schemaEpoch` of `stats()`. */
   renameRelation(oldRel: string, newRel: string): number;
+  /** Deletes the entities of an archived type for good. Returns how many there were. */
   purgeArchived(typeName: string): number;
+  /**
+   * Embeddings kept for vector indexes that are no longer declared. They come back when an index with the same type,
+   * name and dimensions is declared again, and take up space until then.
+   */
+  retainedVectors(): RetainedVectors[];
+  /**
+   * Permanently deletes the embeddings that `retainedVectors()` lists for one index, and returns how many there were.
+   * The embeddings of a declared index are never touched.
+   */
+  purgeRetainedVectors(typeName: string, indexName: string): number;
+  /**
+   * Does a slice of the pending index work, on up to `maxEntities` entities. Returns whether there is more.
+   * `autoMaintain` calls this for you.
+   */
   driveBackgroundWork(maxEntities?: number): boolean;
+  /** Makes every commit so far durable, without doing pending index work. */
   sync(): void;
+  /** As `sync()`, off the calling thread. */
   syncAsync(): Promise<void>;
+  /** Does all pending index work, and makes every commit so far durable. */
   flush(): void;
+  /** As `flush()`, off the calling thread. */
   flushAsync(): Promise<void>;
+  /** Compares an index, or every one, with the entities it is built from. */
   check(indexName?: string): CheckReport;
+  /** As `check()`, on Node's worker pool. */
   checkAsync(indexName?: string): Promise<CheckReport>;
+  /** Builds an index, or every one, again from the entities. */
   rebuild(indexName?: string): void;
+  /** As `rebuild()`, on Node's worker pool. It writes, so other writes wait for it. */
   rebuildAsync(indexName?: string): Promise<void>;
+  /** Counts and sizes of the database, and in `backgroundFailures` what its background work keeps failing with. */
   stats(): DatabaseStats;
+  /** The state of every index. */
   indexStatus(): IndexStatus[];
+  /**
+   * Copies the database, as of now, to a new directory. With `overwriteBackup` it replaces the backup that is there.
+   */
   backup(targetDir: string, overwriteBackup?: boolean): void;
+  /** As `backup()`, on Node's worker pool. */
   backupAsync(targetDir: string, overwriteBackup?: boolean): Promise<void>;
+  /** Writes the whole database to a JSON file, which `loadDump()` reads. */
   dump(targetFile: string): DumpReport;
   /** Non-syncing read-only durability query (`'durable' | 'not_yet' | 'lost'`). */
   durable(seq: number): DurabilityState;
@@ -156,6 +223,7 @@ export interface EarsAdmin {
    * may still be registered afterward while the database remains open.
    */
   stopWatches(): void;
+  /** Closes the database, for every engine on it. */
   close(): void;
 }
 
@@ -165,24 +233,53 @@ export interface EarsAdmin {
  * Holds zero module-level state: every write, query, hook, and watch is scoped strictly to this instance.
  */
 export interface EarsEngine {
+  /** Queries, starting from `query.of(typeName)`. */
   readonly query: QueryRoot;
+  /** Drives and inspects the engine's watches. */
   readonly watches: WatchController;
+  /** The schema, maintenance, backups, the change feed and `close()`. */
   readonly admin: EarsAdmin;
 
+  /** The entity with this ID, trashed or not, or `null`. */
   get(id: string): EntityRow | null;
+  /** One field of an entity: `null` if that is its value, `undefined` if there is no such entity or value. */
   getField(id: string, field: string): unknown;
+  /** The relations of an entity. Default: those that leave it. */
   getEdges(id: string, opts?: GetEdgesOptions): RelationRow[];
 
+  /** Creates an entity and returns its ID, which is generated unless `externalId` gives one. */
   create(typeName: string, fields: Record<string, unknown>, externalId?: string): string;
+  /**
+   * Changes the fields that `fields` names. `null` is stored as a value, and a field that holds `undefined` is left as
+   * it is.
+   */
   patch(id: string, fields: Record<string, unknown>): BatchResult;
+  /**
+   * Creates the entity `row.id` with the other fields of `row`, or changes those fields if it exists. Fields that `row`
+   * does not name stay as they are.
+   */
   upsert(typeName: string, row: { readonly id: string } & Record<string, unknown>): BatchResult;
+  /** Removes these fields. Only optional ones can be removed. */
   unset(id: string, fields: readonly string[]): BatchResult;
+  /** Hides an entity from queries until `restore()`. `get()` still returns it, with `trashed: true`. */
   trash(id: string): BatchResult;
+  /** Takes an entity out of the trash. */
   restore(id: string): BatchResult;
+  /** Deletes an entity for good, together with its relations. */
   destroy(id: string): BatchResult;
+  /**
+   * Adds a relation from `sourceId` to `targetId`. With `manyToMany` each call adds one more. Otherwise a second one
+   * between the same two throws `RELATION_ALREADY_EXISTS`.
+   */
   link(sourceId: string, relKind: string, targetId: string, opts?: LinkOptions): BatchResult;
-  unlink(sourceId: string, relKind?: string, targetId?: string): BatchResult;
-  setEmbeddings(indexName: string, id: string, vectors: ReadonlyArray<ReadonlyArray<number>>): void;
+  /** Removes the `relKind` relations from `sourceId` to `targetId`. A missing or undefined argument throws; `unlinkAll` is the wide form. */
+  unlink(sourceId: string, relKind: string, targetId: string): BatchResult;
+  /** Removes every relation leaving `sourceId`, of every kind. Relations that point at it stay. */
+  unlinkAll(sourceId: string): BatchResult;
+  /** Removes every `relKind` relation leaving `sourceId`. An undefined `relKind` throws. */
+  unlinkAll(sourceId: string, relKind: string): BatchResult;
+  /** Sets the vectors of an entity in a vector index, in place of those it had. */
+  setEmbeddings(indexName: string, id: string, vectors: ReadonlyArray<EmbeddingVector>): void;
 
   /** Executes a synchronous multi-operation atomic batch in a single `elmdb-wire` FFI crossing. */
   batch(fn: (batch: BatchWriter) => void): BatchResult;
@@ -302,6 +399,8 @@ interface DatabaseState {
   scopeDepth: number;
   afterScope?: Array<() => void> | undefined;
   maintenanceOwner?: EarsDatabase;
+  /** What tells the handle's engines of other processes' writes, where the handle cannot itself */
+  wake?: CrossProcessWakeSource | undefined;
 }
 
 function stateFor(database: object & { [databaseState]?: DatabaseState }): DatabaseState {
@@ -325,6 +424,7 @@ function stateFor(database: object & { [databaseState]?: DatabaseState }): Datab
 // exactly once, while those accesses still belong to the caller's scope.
 function normalizeTransactOptions(opts?: TransactOptions | null): TransactOptions | undefined {
   if (opts == null) return undefined;
+  checkOptions(opts, TRANSACT_KEYS, 'transact() options');
   const { runBeforeCommit, readOnly, holds } = opts;
   const normalized: TransactOptions = {};
   if (runBeforeCommit !== undefined) normalized.runBeforeCommit = runBeforeCommit;
@@ -349,11 +449,39 @@ function inScope<T>(state: DatabaseState, run: () => T): T {
 }
 
 /**
+ * The wake source of an engine that is given none: the handle's own notification of other processes' writes, or what was
+ * left with the handle because it has none.
+ */
+function defaultWake(db: EarsDatabase): CrossProcessWakeSource {
+  return {
+    subscribe(onWake) {
+      const { wake } = stateFor(db);
+      if (wake !== undefined) return wake.subscribe(onWake);
+      let active = true;
+      const subId = db.registerFoundElsewhere(() => {
+        if (active) onWake();
+      });
+      return () => {
+        if (!active) return;
+        active = false;
+        try {
+          db.unregisterFoundElsewhere(subId);
+        } catch {
+          // Best-effort if database was already closed.
+        }
+      };
+    },
+  };
+}
+
+/**
  * Observe committed native writes once per handle. A nested savepoint has
  * no commit sequence and must leave notification to the enclosing unit.
+ * `wake` is for a handle with no notification of its own of other processes' writes.
  */
-export function prepareNativeDatabase(db: EarsDatabase): EarsDatabase {
+export function prepareNativeDatabase(db: EarsDatabase, wake?: CrossProcessWakeSource): EarsDatabase {
   const state = stateFor(db);
+  if (wake !== undefined) state.wake = wake;
   if (state.tracksTransactions) return db;
   const { read, readTrackedWatch, transact, transactWithReceipt, executeWireBatch, purgeArchived, stopWatches, close } = db;
   db.read = fn => inScope(state, () => read.call(db, fn));
@@ -400,11 +528,10 @@ export function prepareNativeDatabase(db: EarsDatabase): EarsDatabase {
   db.replaceWith = standalone(db.replaceWith);
   db.setSchema = standalone(db.setSchema);
   db.declareSchema = standalone(db.declareSchema);
-  // A nonempty purge runs commit hooks, just like a standalone batch.
-  db.purgeArchived = standalone(
-    (typeName: string) => inScope(state, () => purgeArchived.call(db, typeName)),
-    removed => removed > 0,
-  );
+  // A nonempty purge runs commit hooks, just like a standalone batch. An empty one can still change the schema, since it
+  // releases the definition of the type.
+  db.purgeArchived = standalone((typeName: string) => inScope(state, () => purgeArchived.call(db, typeName)));
+  db.purgeRetainedVectors = standalone(db.purgeRetainedVectors);
   // Maintenance can dirty native watches before failing. Preserve the
   // existing finally notification, including calls through the raw handle.
   function maintenance<Args extends unknown[], Result>(
@@ -451,6 +578,9 @@ export function prepareNativeDatabase(db: EarsDatabase): EarsDatabase {
 
 /** Creates an instance-scoped EARS v3 engine over an open `EarsDatabase`. */
 export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
+  checkOptions(options, ENGINE_KEYS, 'createEarsEngine() options');
+  checkOptions(options.autoMaintain, AUTO_MAINTAIN_KEYS, 'autoMaintain', { path: 'autoMaintain' });
+  checkOptions(options.warn, WARN_KEYS, 'warn', { path: 'warn' });
   const db = options.database;
   const clock = options.clock ?? createSystemClock();
   const observer = options.observer;
@@ -518,42 +648,46 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
   };
 
   /**
-   * Returns the pre-check head commit sequence when `entry`'s tracked read ranges are confirmed
-   * unchanged through that sequence, or `null` if the watch must re-run (or cannot be checked
-   * safely, e.g. while inside a write transaction).
+   * Asks with one native call which of `entries` would read the same as before, and gives those the commit that this
+   * holds for as their `lastCommit`. Returns the others, which have to read again. So do all of them where it cannot
+   * ask, as inside a write transaction.
    */
-  const checkTrackedCleanHead = (entry: ClosureWatchEntry): number | null => {
-    if (!entry.hasTracked || db.readOnly || isInWriteTxn()) return null;
+  const withoutClean = (entries: readonly ClosureWatchEntry[]): readonly ClosureWatchEntry[] => {
+    if (entries.length === 0) return entries;
     try {
-      // Capture `headBefore` BEFORE checking ranges so a concurrent cross-process commit landing
-      // after `trackedWatchChanged` can never be marked as already observed.
-      const headBefore = db.lastCommit();
-      return db.trackedWatchChanged(entry.watchId) ? null : headBefore;
+      let isChanged: (entry: ClosureWatchEntry) => boolean;
+      let commit: number;
+      if (db.readOnly) {
+        // A read-only refresh can replay the journal, so only an unchanged snapshot counts as clean.
+        const head = commit = db.lastCommit();
+        isChanged = entry => entry.lastCommit !== head;
+      } else {
+        if (isInWriteTxn()) return entries;
+        const checked = db.trackedWatchesChanged(entries.map(entry => entry.watchId));
+        const changed = new Set(checked.changed);
+        commit = checked.commit;
+        isChanged = entry => changed.has(entry.watchId);
+      }
+      const others: ClosureWatchEntry[] = [];
+      for (const entry of entries) {
+        if (!entry.hasTracked || isChanged(entry)) others.push(entry);
+        else entry.lastCommit = commit;
+      }
+      return others;
     } catch {
-      return null;
+      return entries;
     }
   };
 
   const notifyClosureWatches = (): void => {
     if (closureWatchesClosed || closureWatches.size === 0) return;
-    // A read-only refresh can replay the journal. Sample once per wake,
-    // regardless of subscriber count, and skip unchanged snapshots.
-    let readOnlyHead: number | undefined;
-    if (db.readOnly) {
-      try { readOnlyHead = db.lastCommit(); } catch { /* Retry through the watch read. */ }
-    }
-    for (const entry of closureWatches) {
-      if (entry.stopped) continue;
-      if (entry.hasTracked && !entry.dirty && !entry.running) {
-        const cleanHead = db.readOnly
-          ? (readOnlyHead === entry.lastCommit ? entry.lastCommit : null)
-          : checkTrackedCleanHead(entry);
-        if (cleanHead !== null) {
-          entry.lastCommit = cleanHead;
-          settleBarriers(entry);
-          continue;
-        }
-      }
+    const idle = [...closureWatches].filter(entry => entry.hasTracked && !entry.dirty && !entry.running);
+    const clean = new Set(idle);
+    for (const entry of withoutClean(idle)) clean.delete(entry);
+    for (const entry of clean) settleBarriers(entry);
+    // A clock may run a watch at once, and so call this again: only the entries found clean above are skipped.
+    for (const entry of [...closureWatches]) {
+      if (entry.stopped || clean.has(entry)) continue;
       entry.dirty = true;
       if (!entry.running) {
         scheduleClosureWatch(entry, 1);
@@ -586,7 +720,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     observer,
     options.watchTurnSliceMs,
     isInWriteTxn,
-    options.crossProcessWake,
+    options.crossProcessWake === false ? undefined : (options.crossProcessWake ?? defaultWake(db)),
     {
       activeCount: () => closureWatches.size,
       isSettled: () => {
@@ -687,7 +821,8 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       if (err.code === 'CLOSED' || err.code === 'READ_ONLY') return;
     }
     try {
-      autoCfg?.onError?.(err);
+      if (autoCfg?.onError === undefined) reportUnhandled('autoMaintain failed (its onError would get this instead):', err);
+      else autoCfg.onError(err);
     } catch {
       // Isolate the optional error sink from committed writes and future slices.
     }
@@ -754,7 +889,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       } else if (idleIntervalMs > 0) {
         scheduleMaintSlice('idle');
       }
-    });
+    }, 0, kind === 'idle');
   };
 
   const notifyMaintenanceWork = (): void => {
@@ -914,6 +1049,22 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
           notifyStandalone();
           notifyMaintenanceWork();
         }
+      }
+    },
+    retainedVectors(): RetainedVectors[] {
+      try {
+        return db.retainedVectors();
+      } catch (error) {
+        throw toEarsError(error);
+      }
+    },
+    purgeRetainedVectors(typeName: string, indexName: string): number {
+      try {
+        return db.purgeRetainedVectors(typeName, indexName);
+      } catch (error) {
+        throw toEarsError(error);
+      } finally {
+        notifyStandalone();
       }
     },
     driveBackgroundWork(maxEntities?: number): boolean {
@@ -1283,6 +1434,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       return value;
     },
     getEdges(id: string, opts?: GetEdgesOptions): RelationRow[] {
+      checkOptions(opts, GET_EDGES_KEYS, 'getEdges() options');
       const finish = observer?.start({ kind: 'read', ops: 1, watch: false, inUnit: isInWriteTxn() });
       let edges: RelationRow[];
       try {
@@ -1340,17 +1492,22 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         b.link(sourceId, relKind, targetId, opts);
       });
     },
-    unlink(sourceId: string, relKind?: string, targetId?: string): BatchResult {
+    unlink(sourceId: string, relKind: string, targetId: string): BatchResult {
       return batch((b) => {
         b.unlink(sourceId, relKind, targetId);
       });
     },
-    setEmbeddings(indexName: string, id: string, vectors: ReadonlyArray<ReadonlyArray<number>>): void {
+    unlinkAll(...args: [sourceId: string, relKind?: string]): BatchResult {
+      return batch((b) => {
+        b.unlinkAll(...(args as [string, string]));
+      });
+    },
+    setEmbeddings(indexName: string, id: string, vectors: ReadonlyArray<EmbeddingVector>): void {
       const finish = observeMutation?.('write', 1, isInWriteTxn());
       try {
         // Pass `vectors` directly into the binding's bounded array extractor without allocating
         // intermediate JS copies (defeating sparse `new Array(0xffffffff)` V8 OOM attacks).
-        db.setEmbeddings(indexName, id, vectors as Array<Array<number>>);
+        db.setEmbeddings(indexName, id, vectors);
       } catch (error) {
         const earsErr = toEarsError(error);
         finish?.({ outcome: 'error', requestBytes: 0, responseBytes: 0, errorCode: earsErr.code });
@@ -1494,10 +1651,8 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
             });
             return;
           }
-          const cleanHead = checkTrackedCleanHead(entry);
-          if (cleanHead !== null) {
+          if (entry.hasTracked && !db.readOnly && withoutClean([entry]).length === 0) {
             entry.dirty = false;
-            entry.lastCommit = cleanHead;
             settleBarriers(entry);
             pump.notifyClosureSettled();
             return;
@@ -1611,6 +1766,8 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         pump.notifyClosureSettled();
       };
       const caughtUp = (opts?: { readonly soon?: boolean }): Promise<void> => {
+        try { checkOptions(opts, CAUGHT_UP_KEYS, 'caughtUp() options'); }
+        catch (error) { return Promise.reject(error); }
         if (entry.stopped || closureWatchesClosed) {
           return Promise.resolve();
         }
@@ -1635,9 +1792,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
           return Promise.resolve();
         }
         if (!entry.dirty && !entry.running && !isInWriteTxn()) {
-          const cleanHead = checkTrackedCleanHead(entry);
-          if (cleanHead !== null && cleanHead === head) {
-            entry.lastCommit = cleanHead;
+          if (entry.hasTracked && !db.readOnly && withoutClean([entry]).length === 0 && entry.lastCommit >= head) {
             return Promise.resolve();
           }
         }

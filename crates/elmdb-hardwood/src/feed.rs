@@ -13,14 +13,16 @@ use std::collections::BTreeMap;
 use std::ops::Bound;
 
 use elmdb_storage::locks::sync::Mutex;
-use hardwood::{Db, Seq, Snap, Tx};
+use hardwood::{Db, Seq, Snap};
 
 use crate::cursors::cursor_env_range;
 use crate::error::HardwoodError;
+use crate::journal::LastReading;
 use crate::layout::{
     META_FEED_DELETED_THROUGH, TREE_FEED, TREE_META, seq_from_be_bytes, seq_to_be_bytes, seq_to_u64, u64_to_seq,
 };
 use crate::store::HardwoodStore;
+use crate::tx::Tx;
 
 const FLAG_DESTROYED: u8 = 0x01;
 const FLAG_CHANGED: u8 = 0x02;
@@ -99,7 +101,9 @@ pub struct ChangedEntities {
     pub done: bool,
     /// Position to pass to the next `changed_since` call.
     pub next: ChangedPosition,
-    /// `false` if history at/after `position` was pruned or fell behind `hardwood`'s journal.
+    /// `false` if history at/after `position` was pruned or fell behind `hardwood`'s journal, or if a recovery lost
+    /// the commit of `position`: what the reader took from it was taken back. A read-only mount has no journal and
+    /// cannot tell the last.
     pub complete: bool,
 }
 
@@ -159,7 +163,7 @@ pub(crate) fn parse_continuation_key(key: &str) -> Result<(u16, &str), HardwoodE
 /// last-write-wins (so update-then-destroy records `destroyed = true`, destroy-then-recreate of the
 /// same type records `destroyed = false`, and cross-type destroy+create keeps both entries).
 pub fn write_feed_entries_tx(
-    tx: &mut Tx<'_>,
+    tx: &mut Tx<'_, '_>,
     commit_seq: Seq,
     entries: &[FeedDeltaEntry],
 ) -> Result<usize, HardwoodError> {
@@ -203,7 +207,7 @@ pub fn has_feed_entries_after_snap(snap: &mut Snap<'_>, after: Seq) -> Result<bo
 }
 
 /// Reads `meta["feed_deleted_through"]` from a `Tx` (`Seq::NONE` when absent).
-pub fn read_feed_deleted_through_tx(tx: &mut Tx<'_>) -> Result<Seq, HardwoodError> {
+pub fn read_feed_deleted_through_tx(tx: &mut Tx<'_, '_>) -> Result<Seq, HardwoodError> {
     match tx.get(TREE_META, META_FEED_DELETED_THROUGH)? {
         Some(bytes) => decode_seq_meta(&bytes, "feed_deleted_through"),
         None => Ok(Seq::NONE),
@@ -292,9 +296,9 @@ pub fn changed_since_snap(
 /// Runs a bounded `changed_since` scan over `TREE_FEED` inside an open `Tx` (`<= BE(upper_seq)`).
 ///
 /// Never calls `Db::changes()` (avoids `RefCell<Hold>` double-borrow inside `Db::write`), relying
-/// on `meta["feed_deleted_through"]` and the store's monotonic cached `known_trimmed_through`.
+/// on `meta["feed_deleted_through"]`, the store's monotonic cached `known_trimmed_through` and `Tx::holds`.
 pub fn changed_since_tx(
-    tx: &mut Tx<'_>,
+    tx: &mut Tx<'_, '_>,
     type_ids: &[u16],
     position: &ChangedPosition,
     upper_seq: Seq,
@@ -310,6 +314,7 @@ pub fn changed_since_tx(
     let deleted_through = read_feed_deleted_through_tx(tx)?;
     if position_is_pruned(position, deleted_through)
         || known_trimmed_through.is_some_and(|trimmed| position.sequence <= trimmed)
+        || !tx.holds(position.sequence)?
     {
         return Ok(ChangedEntities {
             ids: Vec::new(),
@@ -421,7 +426,7 @@ fn scan_feed_bounded(
 /// deleted (no-op if no entries exist below `cursor_floor`).
 ///
 /// Preserves any in-commit continuation entries at `cursor_floor` itself.
-pub fn prune_feed_below_tx(tx: &mut Tx<'_>, cursor_floor: Seq) -> Result<Option<Seq>, HardwoodError> {
+pub fn prune_feed_below_tx(tx: &mut Tx<'_, '_>, cursor_floor: Seq) -> Result<Option<Seq>, HardwoodError> {
     if cursor_floor == Seq::NONE {
         return Ok(None);
     }
@@ -467,6 +472,7 @@ impl From<hardwood::Error> for MaintTxErr {
 pub(crate) struct FeedJournal<'a> {
     pub(crate) db: &'a Db,
     pub(crate) trimmed: &'a Mutex<Option<Seq>>,
+    pub(crate) last: &'a LastReading,
 }
 
 impl FeedJournal<'_> {
@@ -480,21 +486,28 @@ impl FeedJournal<'_> {
         Ok(floor)
     }
 
-    pub(crate) fn trimmed_through(self, since: Seq) -> Result<Option<Seq>, HardwoodError> {
+    /// The newest position no reader can go on from, `since` among them if it is one: the journal no longer holds the
+    /// commits after it, or a recovery lost the commit it names. What the reader took from a lost commit was taken
+    /// back, and no later commit tells it so.
+    pub(crate) fn unreadable_through(self, since: Seq) -> Result<Option<Seq>, HardwoodError> {
         let known = *self.trimmed.lock().unwrap_or_else(|e| e.into_inner());
         if known.is_some_and(|t| since <= t) || since == self.db.committed() {
             return Ok(known);
         }
         self.floor()?;
-        Ok(*self.trimmed.lock().unwrap_or_else(|e| e.into_inner()))
+        let known = *self.trimmed.lock().unwrap_or_else(|e| e.into_inner());
+        if known.is_some_and(|t| since <= t) || self.last.holds(self.db, since)? {
+            return Ok(known);
+        }
+        Ok(Some(since))
     }
 }
 
 impl HardwoodStore {
     /// Read-only media have no journal. They rely on the durable feed watermark.
-    pub(crate) fn feed_trimmed_through(&self, since: Seq) -> Result<Option<Seq>, HardwoodError> {
+    pub(crate) fn feed_unreadable_through(&self, since: Seq) -> Result<Option<Seq>, HardwoodError> {
         match self.feed_journal()? {
-            Some(journal) => journal.trimmed_through(since),
+            Some(journal) => journal.unreadable_through(since),
             None => Ok(None),
         }
     }
@@ -515,8 +528,8 @@ impl HardwoodStore {
             let _ = parse_continuation_key(k)?;
         }
         // Check retention outside the writer, including the initial position after a trim.
-        let trimmed = self.feed_trimmed_through(position.sequence)?;
-        if trimmed.is_some_and(|seq| position.sequence <= seq) {
+        let unreadable = self.feed_unreadable_through(position.sequence)?;
+        if unreadable.is_some_and(|seq| position.sequence <= seq) {
             return Ok(ChangedEntities {
                 ids: Vec::new(),
                 sequences: Vec::new(),
@@ -529,7 +542,7 @@ impl HardwoodStore {
         let (mut page, snap_seq) = self.read(|snap| {
             // `snap` is snapshot-isolated at `snap_seq`, so scanning up to `u64::MAX` never
             // observes rows beyond `snap_seq`; we validate `position.sequence <= snap_seq` below.
-            changed_since_snap(snap, type_ids, position, u64_to_seq(u64::MAX), limit, trimmed)
+            changed_since_snap(snap, type_ids, position, u64_to_seq(u64::MAX), limit, unreadable)
         })?;
         // If `position.sequence` is ahead of `snap_seq` (e.g., rolled back by crash recovery or
         // fabricated from a lost epoch), signal `complete: false` instead of rewinding `next`.
@@ -666,8 +679,8 @@ mod tests {
             store.start_feed_maintenance(true).unwrap();
             let deleted_through = || {
                 // The actor replies to a commit before it runs maintenance. Queue
-                // a snapshot behind it so the watermark check cannot race the pass.
-                drop(store.begin_read().unwrap());
+                // a command behind it so the watermark check cannot race the pass.
+                store.replaced_elsewhere().unwrap();
                 raw.read(read_feed_deleted_through_snap).unwrap().0
             };
             let empty = begin(&store).unwrap().commit().unwrap();

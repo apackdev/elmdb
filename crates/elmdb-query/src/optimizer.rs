@@ -1,6 +1,7 @@
 //! Rule & cost optimizer, regex-HIR trigram literal extraction, `Spread`-adaptive
 //! multi-index Leapfrog intersection, and structured `ExplainPlan` telemetry.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use elmdb_engine::{
@@ -121,11 +122,14 @@ pub(crate) fn is_index_ready_cached<R: KvRead>(
 use crate::cache::{CachedStrategy, OrderPlan, PlanCache, PlanShapeKey, TOP_K_HEAP_THRESHOLD};
 use crate::ir::{Cursor, FilterExpr, LogicalNode, LogicalPlan, OrderDir, OrderSpec, SourceSpec, TerminalSpec};
 
-/// Structured `EXPLAIN` output showing chosen physical access paths, pushed predicates,
-/// plan-cache hit status, and execution counters.
+/// Structured `EXPLAIN` output. It describes what the query did, not what the planner expected.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExplainPlan {
+    /// Where the first rows came from: `PrimaryScan`, `TypeCount`, `ExternalIds`, `Ids` (the caller's
+    /// list), `Links` (the links of one entity), `GraphCache`, an index such as `ValueIndex(name)`,
+    /// or `Empty` when nothing had to be read.
     pub access_path: String,
+    /// The indexes that supplied rows, values or scores, in the order of first use.
     pub chosen_indexes: Vec<String>,
     pub pushed_filters: Vec<String>,
     pub residual_filters: usize,
@@ -133,7 +137,11 @@ pub struct ExplainPlan {
     pub order_pushdown: Option<String>,
     pub plan_cache_hit: bool,
     pub batches_pulled: u64,
+    /// Entity rows looked at, for their header or their fields. A row that two steps look at
+    /// counts twice. Entries of indexes do not count.
     pub rows_scanned: u64,
+    /// Links read from the adjacency lists of entities.
+    pub links_scanned: u64,
     pub rows_returned: u64,
 }
 
@@ -312,6 +320,7 @@ pub(crate) fn match_compound_value_index_def(
                 FilterExpr::Eq(..)
                 | FilterExpr::Ne(..)
                 | FilterExpr::In(..)
+                | FilterExpr::SameIds { .. }
                 | FilterExpr::Range { .. }
                 | FilterExpr::IsPresent(..)
                 | FilterExpr::IsNull(..)
@@ -501,126 +510,132 @@ pub(crate) fn find_ready_trigram_index_with_meta<'a, R: KvRead>(
     Ok(None)
 }
 
-/// Extracts required lowercase 3-char trigrams from a `regex` pattern via a single `regex_syntax::hir` parse
-/// (including small `HirKind::Class` expansions up to 8 chars, matching v2 spec §5.2!).
-pub fn extract_regex_trigrams(pattern: &str) -> Vec<String> {
-    let Ok(hir) = regex_syntax::parse(pattern) else {
+/// Most alternatives that a pattern is split into for a trigram index.
+const MAX_REGEX_ALTERNATIVES: usize = 16;
+/// Most characters of a class that are tried one by one, before and after folding their case.
+const MAX_CLASS_CHARS: (usize, usize) = (24, 8);
+/// Longest text in bytes that `x{n}` is written out for.
+const MAX_REPEATED_LEN: usize = 64;
+
+/// The trigrams that a text matching `pattern` must contain, as alternatives. A match contains all trigrams of at
+/// least one of them, with case folded as in the index. Empty if the index cannot narrow the search down, as for
+/// `.*` or `error|ab`.
+pub fn extract_regex_trigrams(pattern: &str) -> Vec<Vec<String>> {
+    let Ok(hir) = regex_syntax::parse(pattern) else { return Vec::new() };
+    let mut paths = follow_regex(&hir, vec![RegexPath::default()]);
+    end_runs(&mut paths);
+    if paths.iter().any(|path| path.trigrams.is_empty()) {
         return Vec::new();
-    };
-    let mut literals = Vec::new();
-    collect_required_literals(&hir, &mut literals);
-    let mut out = Vec::new();
-    for lit in literals {
-        out.extend(trigram::extract_trigrams(&lit));
     }
-    out.sort();
-    out.dedup();
-    out
+    paths.into_iter().map(|path| path.trigrams.into_iter().collect()).collect()
 }
 
-fn collect_required_literals(hir: &Hir, out: &mut Vec<String>) {
+/// One way through a pattern.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct RegexPath {
+    /// Text that certainly comes right before the next part of the pattern.
+    run: String,
+    /// Trigrams of the runs that have ended.
+    trigrams: BTreeSet<String>,
+}
+
+/// After something that can stand for any text, the next part of the pattern starts a new run.
+fn end_runs(paths: &mut Vec<RegexPath>) {
+    for path in paths.iter_mut() {
+        path.trigrams.extend(trigram::extract_trigrams(&std::mem::take(&mut path.run)));
+    }
+    paths.sort_unstable();
+    paths.dedup();
+}
+
+/// Continues every path through `hir`.
+fn follow_regex(hir: &Hir, mut paths: Vec<RegexPath>) -> Vec<RegexPath> {
     match hir.kind() {
-        HirKind::Literal(lit) => {
-            if let Ok(s) = std::str::from_utf8(&lit.0) {
-                out.push(s.to_owned());
+        // Anchors and word boundaries match between characters, so the text goes on.
+        HirKind::Empty | HirKind::Look(_) => return paths,
+        HirKind::Literal(literal) => {
+            if let Ok(text) = std::str::from_utf8(&literal.0) {
+                paths.iter_mut().for_each(|path| path.run.push_str(text));
+                return paths;
             }
         }
-        HirKind::Capture(cap) => collect_required_literals(&cap.sub, out),
-        HirKind::Concat(subs) => {
-            // Merge adjacent literal / small single-char class pieces into contiguous substrings!
-            let mut runs: Vec<String> = vec![String::new()];
-            for sub in subs {
-                match sub.kind() {
-                    HirKind::Literal(lit) => {
-                        if let Ok(s) = std::str::from_utf8(&lit.0) {
-                            for r in &mut runs {
-                                r.push_str(s);
-                            }
-                        } else {
-                            flush_runs(&mut runs, out);
-                        }
-                    }
-                    HirKind::Class(cls) => {
-                        if let Some(chars) = expand_small_class(cls, 8)
-                            && runs.len().saturating_mul(chars.len()) <= 8
-                        {
-                            let mut next = Vec::with_capacity(runs.len() * chars.len());
-                            for r in &runs {
-                                for &c in &chars {
-                                    let mut nr = r.clone();
-                                    nr.push(c);
-                                    next.push(nr);
-                                }
-                            }
-                            runs = next;
-                        } else {
-                            flush_runs(&mut runs, out);
-                        }
-                    }
-                    HirKind::Capture(cap) => {
-                        flush_runs(&mut runs, out);
-                        collect_required_literals(&cap.sub, out);
-                    }
-                    _ => flush_runs(&mut runs, out),
-                }
+        HirKind::Class(class) => {
+            if let Some(chars) = expand_small_class(class)
+                && paths.len() * chars.len() <= MAX_REGEX_ALTERNATIVES
+            {
+                let with = |path: &RegexPath, char| RegexPath {
+                    run: format!("{}{char}", path.run),
+                    trigrams: path.trigrams.clone(),
+                };
+                return paths.iter().flat_map(|path| chars.iter().map(move |char| with(path, char))).collect();
             }
-            flush_runs(&mut runs, out);
         }
-        HirKind::Repetition(rep) if rep.min >= 1 => {
-            collect_required_literals(&rep.sub, out);
+        HirKind::Capture(capture) => return follow_regex(&capture.sub, paths),
+        HirKind::Concat(parts) => return parts.iter().fold(paths, |paths, part| follow_regex(part, paths)),
+        HirKind::Alternation(options) => {
+            if let Some(all) = follow_any(options.iter(), &paths) {
+                return all;
+            }
         }
-        _ => {}
+        HirKind::Repetition(repeat) if (repeat.min, repeat.max) == (0, Some(1)) => {
+            if let Some(all) = follow_any([&Hir::empty(), &*repeat.sub].into_iter(), &paths) {
+                return all;
+            }
+        }
+        HirKind::Repetition(repeat) if repeat.min >= 1 => {
+            let short = hir.properties().maximum_len().is_some_and(|len| len <= MAX_REPEATED_LEN);
+            for _ in 0..if short { repeat.min } else { 1 } {
+                paths = follow_regex(&repeat.sub, paths);
+            }
+            if short && repeat.max == Some(repeat.min) {
+                return paths;
+            }
+        }
+        HirKind::Repetition(_) => {}
     }
+    end_runs(&mut paths);
+    paths
 }
 
-fn flush_runs(runs: &mut Vec<String>, out: &mut Vec<String>) {
-    if runs.len() == 1 {
-        if runs[0].chars().count() >= 3 {
-            out.push(std::mem::take(&mut runs[0]));
-        } else {
-            runs[0].clear();
+/// The paths through each of `options`, unless there are too many.
+fn follow_any<'h>(options: impl Iterator<Item = &'h Hir>, paths: &[RegexPath]) -> Option<Vec<RegexPath>> {
+    let mut all = Vec::new();
+    for option in options {
+        all.extend(follow_regex(option, paths.to_vec()));
+        all.sort_unstable();
+        all.dedup();
+        if all.len() > MAX_REGEX_ALTERNATIVES {
+            return None;
         }
-    } else if runs.len() > 1 {
-        // Take trigrams common to ALL expanded branches!
-        let mut common = trigram::extract_trigrams(&runs[0]);
-        for r in &runs[1..] {
-            let other = trigram::extract_trigrams(r);
-            common.retain(|t| other.binary_search(t).is_ok());
-        }
-        out.extend(common);
-        runs.clear();
-        runs.push(String::new());
     }
+    Some(all)
 }
 
-fn expand_small_class(cls: &regex_syntax::hir::Class, max_chars: usize) -> Option<Vec<char>> {
-    let mut out = Vec::new();
-    match cls {
-        regex_syntax::hir::Class::Unicode(u) => {
-            for r in u.ranges() {
-                for c in r.start()..=r.end() {
-                    out.push(c);
-                    if out.len() > max_chars {
-                        return None;
-                    }
-                }
-            }
+/// The members of a class with their case folded as in the index. With `(?i)`, every letter is such a class.
+fn expand_small_class(class: &regex_syntax::hir::Class) -> Option<BTreeSet<String>> {
+    let (max_chars, max_folded) = MAX_CLASS_CHARS;
+    let mut chars: Vec<char> = Vec::new();
+    match class {
+        regex_syntax::hir::Class::Unicode(class) => {
+            let members = class.ranges().iter().flat_map(|range| range.start()..=range.end());
+            chars.extend(members.take(max_chars + 1));
         }
-        regex_syntax::hir::Class::Bytes(b) => {
-            for r in b.ranges() {
-                for byte in r.start()..=r.end() {
-                    if !byte.is_ascii() {
-                        return None;
-                    }
-                    out.push(byte as char);
-                    if out.len() > max_chars {
-                        return None;
-                    }
+        regex_syntax::hir::Class::Bytes(class) => {
+            let members = class.ranges().iter().flat_map(|range| range.start()..=range.end());
+            for byte in members.take(max_chars + 1) {
+                // A lone byte above 127 is no character.
+                if !byte.is_ascii() {
+                    return None;
                 }
+                chars.push(char::from(byte));
             }
         }
     }
-    (!out.is_empty()).then_some(out)
+    if chars.is_empty() || chars.len() > max_chars {
+        return None;
+    }
+    let folded: BTreeSet<String> = chars.iter().map(|char| trigram::fold_case(char.encode_utf8(&mut [0; 4]))).collect();
+    (folded.len() <= max_folded).then_some(folded)
 }
 
 /// `Spread`-adaptive multi-list Leapfrog sorted `EntityKey` intersection.
@@ -827,6 +842,15 @@ pub(crate) fn is_no_after(after: Option<&Cursor>) -> bool {
     after.is_none() || matches!(after, Some(Cursor::Offset(0)))
 }
 
+/// Whether a scan of `source` can yield its rows in entity-key order, in this direction.
+pub(crate) fn source_has_key_order(source: &SourceSpec, dir: OrderDir) -> bool {
+    match source {
+        SourceSpec::Type { .. } | SourceSpec::Types { .. } => true,
+        SourceSpec::AllEntities { .. } => dir == OrderDir::Asc,
+        SourceSpec::LiteralKeys(_) => false,
+    }
+}
+
 /// Single authoritative ordering planner shared by `compute_strategy` (`PlanCache`) and
 /// `exec::order_slice::eval_order_slice` (for nested or uncached `OrderSlice` nodes).
 #[allow(clippy::too_many_arguments)]
@@ -871,6 +895,15 @@ pub(crate) fn plan_order_slice<R: KvRead>(
         && (after.is_none() || matches!(after, Some(Cursor::EntityKey(_))))
     {
         return Ok((OrderPlan::TypeKeyOrder, None));
+    }
+
+    if let LogicalNode::Filter { input, .. } = input
+        && let LogicalNode::Source(source) = input.as_ref()
+        && let OrderSpec::EntityKey(dir) = order
+        && supports_entity_key_after
+        && source_has_key_order(source, *dir)
+    {
+        return Ok((OrderPlan::FilteredKeyOrder, None));
     }
 
     // 2. Direct Order/Value index scan or keyset seek on unfiltered live `Source(Type)`.
@@ -966,7 +999,6 @@ fn compute_strategy<R: KvRead>(
     let mut chosen_index: Option<IndexId> = None;
     let mut order_plan: Option<OrderPlan> = None;
     let mut use_trigram_index: Option<IndexId> = None;
-    let mut access_label = "PrimaryScan".to_owned();
 
     // Find source type first.
     let mut cur = root;
@@ -999,7 +1031,6 @@ fn compute_strategy<R: KvRead>(
                     order_plan = Some(op);
                     if let Some(m) = comp_match {
                         chosen_index = Some(m.index_id);
-                        access_label = format!("ValueIndex({})", m.index_name);
                     }
                 }
                 walk = input.as_ref();
@@ -1018,7 +1049,6 @@ fn compute_strategy<R: KvRead>(
                             find_best_compound_value_index_with_meta(txn, dbs, meta, schema, tid, &conjuncts, None)?
                     {
                         chosen_index = Some(m.index_id);
-                        access_label = format!("ValueIndex({})", m.index_name);
                     }
                     for c in &conjuncts {
                         match c {
@@ -1032,7 +1062,6 @@ fn compute_strategy<R: KvRead>(
                                         find_ready_value_index_with_meta(txn, dbs, meta, schema, tid, *f)?
                                 {
                                     chosen_index = Some(idx.id);
-                                    access_label = format!("ValueIndex({})", idx.name);
                                 }
                             }
                             FilterExpr::Contains(f, _) | FilterExpr::Regex(f, _) => {
@@ -1041,12 +1070,10 @@ fn compute_strategy<R: KvRead>(
                                         find_ready_trigram_index_with_meta(txn, dbs, meta, schema, tid, *f)?
                                 {
                                     use_trigram_index = Some(idx.id);
-                                    if chosen_index.is_none() {
-                                        access_label = format!("TrigramIndex({})", idx.name);
-                                    }
                                 }
                             }
                             FilterExpr::Ne(..)
+                            | FilterExpr::SameIds { .. }
                             | FilterExpr::IsPresent(..)
                             | FilterExpr::HasLink { .. }
                             | FilterExpr::And(..)
@@ -1071,7 +1098,13 @@ fn compute_strategy<R: KvRead>(
         None => false,
     };
     Ok((
-        CachedStrategy { access_label, chosen_index, use_count_pushdown: false, order_plan, use_trigram_index },
+        CachedStrategy {
+            access_label: "PrimaryScan".into(),
+            chosen_index,
+            use_count_pushdown: false,
+            order_plan,
+            use_trigram_index,
+        },
         any_not_ready,
     ))
 }
@@ -1096,8 +1129,74 @@ mod phase2_optimizer_tests {
 
     #[test]
     fn regex_trigrams_keep_captures_and_case_folded_byte_classes() {
-        assert_eq!(extract_regex_trigrams("x(abc)y"), ["abc"]);
-        assert_eq!(extract_regex_trigrams("(?-u:[Aa]bc)"), ["abc"]);
+        assert_eq!(extract_regex_trigrams("x(abc)y"), [["abc", "bcy", "xab"]]);
+        assert_eq!(extract_regex_trigrams("(?-u:[Aa]bc)"), [["abc"]]);
+    }
+
+    #[test]
+    fn regex_trigrams_cover_case_insensitive_patterns_and_alternatives() {
+        assert_eq!(extract_regex_trigrams("(?i)Tokio"), [["kio", "oki", "tok"]]);
+        // The old letter long s also matches s without regard to case.
+        assert_eq!(extract_regex_trigrams("(?i)rust"), [["rus", "ust"], ["ru\u{17f}", "u\u{17f}t"]]);
+        assert_eq!(extract_regex_trigrams("error|warning").len(), 2);
+        // The parser turns this into t(?:ask|okio).
+        assert_eq!(extract_regex_trigrams("task|tokio"), [vec!["ask", "tas"], vec!["kio", "oki", "tok"]]);
+        assert_eq!(extract_regex_trigrams("colou?r"), [vec!["col", "lor", "olo"], vec!["col", "lou", "olo", "our"]]);
+        assert_eq!(extract_regex_trigrams("(ab){2}c"), [["aba", "abc", "bab"]]);
+        assert_eq!(extract_regex_trigrams("a+bcd"), [["bcd"]]);
+        assert_eq!(extract_regex_trigrams("^foo\\b.*bar$"), [["bar", "foo"]]);
+        // Nested counts multiply, but are not written out in full.
+        assert_eq!(extract_regex_trigrams("((((((abcd){9}){9}){9}){9}){9}){9}")[0].len(), 4);
+        for unbounded in [".*", "error|ab", "error|.*", "ab", "[a-z]{5}", "(?:abc)*", "(", ""] {
+            assert!(extract_regex_trigrams(unbounded).is_empty(), "{unbounded}");
+        }
+    }
+
+    #[test]
+    fn texts_that_match_a_regex_contain_the_trigrams_of_an_alternative() {
+        let patterns = [
+            "(?i)task|tokio|disk|rust",
+            "foo|bar",
+            "error|warning",
+            "(?i)MASSE",
+            "a(b|cd?)e+f",
+            "x{2,3}yz",
+            "[abc][abc]d",
+            "(?:ab|ba){2}",
+            "(a|b|c)(a|b|c)(a|b|c)(a|b|c)",
+            "\\bab.?c",
+            "(?i)straße|σίγμας",
+            "ab|abc|bcd",
+            "a?b?c?d",
+        ];
+        // Every pattern on every short text over a small alphabet, and on some longer words.
+        let mut texts: Vec<String> = vec![String::new()];
+        for length in 1..=6 {
+            let shorter: Vec<String> = texts.iter().filter(|text| text.len() == length - 1).cloned().collect();
+            texts.extend(shorter.iter().flat_map(|text| ["a", "b", "c", "d"].map(|char| format!("{text}{char}"))));
+        }
+        for text in
+            ["TASK", "ta\u{17f}k", "di\u{17f}\u{212a}", "Tokio RUST", "foobar", "WARNING error", "ma\u{17f}SE", "abeef"]
+        {
+            texts.push(text.into());
+        }
+        for text in ["acdef", "xxyz", "xxxyz", "xyz", "STRAßE", "STRAẞE", "ΣΊΓΜΑΣ", "σίγμας", "acef", "a c"]
+        {
+            texts.push(text.into());
+        }
+        let mut narrowed = 0;
+        for pattern in patterns {
+            let regex = regex::Regex::new(pattern).unwrap();
+            let alternatives = extract_regex_trigrams(pattern);
+            for text in &texts {
+                let held = trigram::extract_trigrams(text);
+                let found = alternatives.iter().any(|all| all.iter().all(|trigram| held.contains(trigram)));
+                let matches = regex.is_match(text);
+                assert!(!matches || found || alternatives.is_empty(), "{pattern} matches {text}: {alternatives:?}");
+                narrowed += usize::from(!matches && !found && !alternatives.is_empty());
+            }
+        }
+        assert!(narrowed > 10_000, "{narrowed}");
     }
 
     #[test]

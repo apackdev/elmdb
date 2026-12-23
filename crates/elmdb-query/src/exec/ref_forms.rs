@@ -357,6 +357,10 @@ mod tests {
         // Without the role, the index cannot tell.
         assert_eq!(bind(both()), None);
         assert_eq!(bind(not_both()), None);
+        // Notes without a role are together in the index too, but those of another role are not.
+        let without_role = |filter| FilterExpr::And(vec![FilterExpr::IsNull(role), filter]);
+        assert_eq!(bind(without_role(both())), Some(keys(without_role(FilterExpr::Eq(chat, live(current))))));
+        assert_eq!(bind(FilterExpr::And(vec![FilterExpr::IsNull(chats), both()])), None);
         // Other lists are not two forms of one ID.
         for values in [vec![live(current)], vec![bare("c"), live(current)], vec![live(current), bare("c"), bare("d")]] {
             assert_eq!(bind(with_role("bot", FilterExpr::In(chat, values))), None);

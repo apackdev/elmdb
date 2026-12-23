@@ -1037,6 +1037,17 @@ fn bm25_gives_the_scores_of_its_formula() {
 }
 
 #[test]
+fn the_average_length_counts_each_text_and_is_at_least_one_word() {
+    let average = |doc_count, total_weighted_len| {
+        TextStats { doc_count, total_weighted_len, field_len_totals: vec![total_weighted_len] }.average_len()
+    };
+    assert_eq!(average(4, 10), 2.5);
+    assert_eq!(average(1, 7), 7.0);
+    assert_eq!(average(4, 3), 1.0);
+    assert_eq!(average(0, 0), 1.0);
+}
+
+#[test]
 fn two_hits_are_equal_only_if_neither_ranks_before_the_other() {
     let hit = |score, key| HeapHit { score, key: EntityKey(key) };
     let first = hit(2.0, 1);

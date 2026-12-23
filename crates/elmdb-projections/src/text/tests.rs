@@ -177,6 +177,7 @@ fn malformed_stored_doc_and_posting_block_fail_closed_without_panic() {
         [&good[..], &[0]].concat(),    // trailing byte
         vec![2, 65, 3, 9, 0b11_0101],  // impossible width
         vec![2, 3, 9, 3, 0b11_0101],   // offsets out of order
+        vec![2, 3, 3, 3, 0b11_0101],   // the same offset twice
         vec![2, 3, 3, 128, 0b11_0101], // offset outside the bucket
     ] {
         assert_eq!(decode_length_block(&bad).unwrap_err().code, ErrorCode::Corrupted, "{bad:?}");

@@ -92,6 +92,7 @@ fn hardwood_kv_select_rank_integer_key_epoch_invalidation_and_sync_at_exit() {
         assert_eq!(sel.0.as_ref(), b"b");
         assert_eq!(sel.1.as_ref(), b"2");
         assert!(w.select(sdb, 9).unwrap().expect("select supported").is_none());
+        assert_eq!(w.rank(sdb, b"c").unwrap(), Some(2));
         assert!(w.open_subdb_existing("missing_tree", DbFlags::DEFAULT).unwrap().is_none());
         w.commit().unwrap();
         (sdb, idb)

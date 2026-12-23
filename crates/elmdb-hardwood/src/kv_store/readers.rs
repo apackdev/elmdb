@@ -335,3 +335,117 @@ pub(super) fn serve_read(
         }
     }
 }
+
+#[cfg(all(test, not(any(loom, shuttle))))]
+mod tests {
+    use super::*;
+
+    fn source(store: &HardwoodStore) -> ReaderSource {
+        ReaderSource {
+            dir: store.dir().to_path_buf(),
+            feed_cap_segments: None,
+            test_no_sync: false,
+            registry: Arc::clone(store.registry()),
+            known_trimmed_through: store.known_trimmed_through_handle(),
+            last_reading: Arc::clone(store.last_reading()),
+            epoch_gen: Arc::default(),
+        }
+    }
+
+    /// The answer, asked again while a slow machine takes longer over it than a caller waits.
+    fn answered<T>(ask: impl Fn() -> Result<Option<T>, HardwoodError>) -> T {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(answer) = ask().unwrap() {
+                return answer;
+            }
+            assert!(Instant::now() < until, "nobody holds the writer lock, so there is an answer");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn what_is_settled_of_one_commit_answers_for_those_on_its_side() {
+        let settled = SettledEpochs::default();
+        let at = |place| Seq::new(3, place);
+        let answers = |settled: &SettledEpochs| [1, 4, 5, 6, 8, 9, 10].map(|place| settled.answer(at(place)));
+        const D: Option<Durability> = Some(Durability::Durable);
+        const L: Option<Durability> = Some(Durability::Lost);
+        settled.record(at(4), Durability::NotYet);
+        assert_eq!(answers(&settled), [None; 7]);
+        settled.record(at(5), Durability::Durable);
+        settled.record(at(4), Durability::Durable);
+        assert_eq!(answers(&settled), [D, D, D, None, None, None, None]);
+        settled.record(at(9), Durability::Lost);
+        settled.record(at(10), Durability::Lost);
+        assert_eq!(answers(&settled), [D, D, D, None, None, L, L]);
+        assert_eq!(settled.answer(Seq::new(2, 4)), None, "another epoch");
+    }
+
+    #[test]
+    fn a_question_is_answered_by_the_database_and_what_is_settled_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HardwoodStore::open(dir.path()).unwrap();
+        let large = vec![7u8; 512 << 10];
+        store.write(|tx| tx.put(b"items", b"k", &large).map_err(HardwoodError::from)).unwrap();
+        let (_, commit) = store.write(|tx| tx.delete(b"items", b"k").map_err(HardwoodError::from)).unwrap();
+        store.wait_durable(commit.seq).unwrap();
+        store.close();
+
+        // What a new epoch says of the one before it counts once it is durable itself, and the pages of the deleted
+        // value are free to be written again in the epoch after that.
+        let next_epoch = || {
+            let store = HardwoodStore::open(dir.path()).unwrap();
+            let (_, first) = store.write(|tx| tx.put(b"items", b"k", b"v").map_err(HardwoodError::from)).unwrap();
+            store.wait_durable(first.seq).unwrap();
+            store
+        };
+        next_epoch().close();
+        let store = next_epoch();
+        let questions = LockedQuestions::new(source(&store));
+        let never = Seq::new(commit.seq.epoch(), commit.seq.place() + 100);
+        for (seq, answer) in [(commit.seq, Durability::Durable), (never, Durability::Lost)] {
+            assert_eq!(questions.settled(seq), None);
+            assert_eq!(answered(|| questions.durable(seq)), answer);
+            assert_eq!(questions.settled(seq), Some(answer));
+        }
+
+        let free = store.free_pages().unwrap();
+        assert!(free.is_some_and(|pages| pages > 1), "the deleted value left {free:?} pages");
+        assert_eq!(Some(answered(|| questions.free_pages())), free);
+        questions.shutdown();
+        assert!(matches!(questions.free_pages(), Err(HardwoodError::Closed)));
+    }
+
+    #[test]
+    fn only_a_question_that_was_given_up_is_left_behind_at_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HardwoodStore::open(dir.path()).unwrap();
+        for gave_up in [false, true] {
+            let questions = LockedQuestions::new(source(&store));
+            // A snapshot that nobody ends yet keeps the thread busy, as a writer elsewhere would.
+            let snapshot: Arc<Queue<RoCmd>> = Queue::new();
+            let (reply, begun) = oneshot();
+            let read = ReaderCmd::Read { ro_queue: Arc::clone(&snapshot), reply };
+            ReaderPool::submit(&questions.thread, read).unwrap();
+            begun.recv().unwrap().unwrap();
+            questions.gave_up.store(gave_up, Ordering::Release);
+
+            std::thread::scope(|scope| {
+                let ending = scope.spawn(|| questions.shutdown());
+                if gave_up {
+                    ending.join().unwrap();
+                    assert!(!questions.thread.is_idle(), "the end does not wait for that thread");
+                } else {
+                    std::thread::sleep(Duration::from_millis(100));
+                    assert!(!ending.is_finished(), "the end waits for a thread that will answer");
+                }
+                let (reply, ended) = oneshot();
+                snapshot.send(RoCmd::EndRead { reply: Some(reply) }).unwrap();
+                ended.recv().unwrap().unwrap();
+            });
+            // A caller that comes later finds the pool closed, whichever way it ended.
+            assert!(matches!(questions.free_pages(), Ok(None) | Err(HardwoodError::Closed)));
+        }
+    }
+}

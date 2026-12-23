@@ -336,6 +336,23 @@ fn a_linked_value_is_noted_by_its_key() {
 }
 
 #[test]
+fn a_noted_change_takes_its_own_room_and_that_of_its_keys() {
+    let start = || Bound::Included(vec![7; 3]);
+    let end = || Bound::Excluded(vec![7; 4]);
+    for (change, keys) in [
+        (Change::Key(0, vec![7; 5]), 5),
+        (Change::Range(0, (start(), end())), 7),
+        (Change::Range(0, (start(), Bound::Unbounded)), 3),
+        (Change::Range(0, (Bound::Unbounded, end())), 4),
+        (Change::Range(0, (Bound::Unbounded, Bound::Unbounded)), 0),
+        (Change::Name(0), 0),
+        (Change::Maintains, 0),
+    ] {
+        assert_eq!(change.size(), size_of::<Change>() + keys);
+    }
+}
+
+#[test]
 fn a_write_too_large_to_note_is_left_to_the_journal() {
     let large = vec![7; NOTED_BYTES * 2 / 3];
     let mut log = ChangeLog::noting();

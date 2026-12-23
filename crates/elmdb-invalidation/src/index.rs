@@ -3677,6 +3677,15 @@ mod wake_tests {
             let note = self.ty("Note");
             self.add_read("which notes exist", |read| read.record_type_scan(note));
             self.add_read("what exists", |read| read.record_all_entities());
+            let title = self.schema.type_by_name("Note").unwrap().field_by_name("title").unwrap().id;
+            let mut only_title = FieldMask::empty();
+            only_title.insert(title);
+            self.add_read("the title of a", |read| read.record_point_entity(A, &only_title));
+            self.add_read("all of a", |read| read.record_point_entity_all_fields(A));
+            self.add_read("all of b", |read| read.record_point_entity_all_fields(B));
+            self.add_read("titles up to m", |read| {
+                read.record_topk_watermark(note, title, OrderDir::Asc, &text("m"), B);
+            });
         }
 
         fn add_read(&mut self, name: &'static str, record: impl FnOnce(&mut ReadSet)) {
@@ -3799,17 +3808,34 @@ mod wake_tests {
             (
                 "finish a note",
                 f.commit(vec![f.patch("status", Some("open"), "done")], vec![]),
-                &["status is open", "status is done", "statuses"],
+                &["status is open", "status is done", "statuses", "all of a"],
             ),
-            ("rename a note", f.commit(vec![f.patch("title", Some("alpha"), "beta")], vec![]), &["titles"]),
+            (
+                "rename a note",
+                f.commit(vec![f.patch("title", Some("alpha"), "beta")], vec![]),
+                &["titles", "the title of a", "all of a", "titles up to m"],
+            ),
+            (
+                "rename a note that comes later",
+                f.commit(vec![f.patch("title", Some("nu"), "omega")], vec![]),
+                &["titles", "the title of a", "all of a"],
+            ),
             (
                 "name a note that had no title",
                 f.commit(vec![f.patch("title", None, "alpha")], vec![]),
-                &["titles", "notes without a title"],
+                &["titles", "notes without a title", "the title of a", "all of a", "titles up to m"],
             ),
-            ("write a body", f.commit(vec![f.patch("body", Some("words"), "more")], vec![]), &["words of bodies"]),
-            ("tag a note", f.commit(vec![f.patch("tag", Some("rust"), "sql")], vec![]), &["trigrams of tags"]),
-            ("embed a note", f.commit(vec![f.patch("vec", Some("v"), "w")], vec![]), &["vectors"]),
+            (
+                "write a body",
+                f.commit(vec![f.patch("body", Some("words"), "more")], vec![]),
+                &["words of bodies", "all of a"],
+            ),
+            (
+                "tag a note",
+                f.commit(vec![f.patch("tag", Some("rust"), "sql")], vec![]),
+                &["trigrams of tags", "all of a"],
+            ),
+            ("embed a note", f.commit(vec![f.patch("vec", Some("v"), "w")], vec![]), &["vectors", "all of a"]),
             (
                 "trash a note",
                 f.commit(vec![trash], vec![]),
@@ -3824,6 +3850,9 @@ mod wake_tests {
                     "rank by links and cites",
                     "which notes exist",
                     "what exists",
+                    "the title of a",
+                    "all of a",
+                    "titles up to m",
                 ],
             ),
             ("create another thing", f.commit(vec![new_other()], vec![]), &["k is open", "ks", "what exists"]),
@@ -3831,7 +3860,7 @@ mod wake_tests {
             (
                 "finish a note and create another thing",
                 f.commit(vec![f.patch("status", Some("open"), "done"), new_other()], vec![]),
-                &["status is open", "status is done", "k is open", "statuses", "ks", "what exists"],
+                &["status is open", "status is done", "k is open", "statuses", "ks", "what exists", "all of a"],
             ),
         ] {
             let mut live = InvalidationIndex::new(0, f.schema.epoch);
@@ -3865,6 +3894,7 @@ mod wake_tests {
                     "rank by links and cites",
                     "which notes exist",
                     "what exists",
+                    "titles up to m",
                 ][..],
             ),
             ("another thing", vec![f.ty("Other")], vec![], &["k is open", "ks", "what exists"]),

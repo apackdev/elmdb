@@ -281,10 +281,8 @@ pub(super) fn eval_shortest_path_bidir<R: KvRead>(
                 ctx.heap_used = ctx.heap_used.saturating_sub(nexts_charged);
                 for v in nexts {
                     if bwd_dist.get(&v) == Some(&d_bwd) {
-                        let candidate = (rank[&u], v, u);
-                        if meeting.is_none_or(|best| candidate < best) {
-                            meeting = Some(candidate);
-                        }
+                        // The frontier is in rank order and the neighbors ascend, so the first is the least.
+                        meeting.get_or_insert((rank[&u], v, u));
                         continue;
                     }
                     if fwd_dist.contains_key(&v) || hidden.contains(&v) {

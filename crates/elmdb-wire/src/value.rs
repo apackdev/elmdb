@@ -309,6 +309,8 @@ pub enum ValueRef<'a> {
 fn sortable_f64_bytes(f: f64) -> [u8; 8] {
     let norm = if f == 0.0 { 0.0f64 } else { f };
     let bits = norm.to_bits();
+    // mutant-skip: replace \^ with \| in sortable_f64_bytes
+    // The sign bit is clear in this branch, so flipping it and setting it are the same.
     let ordered = if (bits >> 63) != 0 { !bits } else { bits ^ (1u64 << 63) };
     ordered.to_be_bytes()
 }
@@ -380,6 +382,8 @@ pub fn encode_numeric_index_key(val: &CanonicalValue) -> Option<[u8; NUMERIC_IND
             let f_exact = f as i128;
             let delta = (i128::from(i) - f_exact) as i32;
             debug_assert!((-512..=512).contains(&delta));
+            // mutant-skip: replace \+ with - in encode_numeric_index_key
+            // `as u16` keeps the sum modulo 0x10000, and adding 0x8000 or subtracting it differ by exactly that.
             let biased = (delta + 0x8000) as u16;
             out[8..10].copy_from_slice(&biased.to_be_bytes());
             Some(out)
@@ -1247,5 +1251,70 @@ mod tests {
         let neg_zero_wire = [ValueTag::Float as u8, 0, 0, 0, 0, 0, 0, 0, 0x80];
         assert_eq!(decode_value(&neg_zero_wire).unwrap_err().code, ErrorCode::InvalidWireFrame);
         assert_eq!(decode_value_ref(&neg_zero_wire).unwrap_err().code, ErrorCode::InvalidWireFrame);
+    }
+
+    #[test]
+    fn values_nest_64_levels_deep_and_no_deeper() {
+        let array = |inner| CanonicalValue::Array(vec![CanonicalValue::Null, inner]);
+        let object = |inner| CanonicalValue::Object(vec![("a".into(), CanonicalValue::Null), ("b".into(), inner)]);
+        let wraps: [&dyn Fn(usize, CanonicalValue) -> CanonicalValue; 3] =
+            [&|_, inner| array(inner), &|_, inner| object(inner), &|level, inner| {
+                if level % 2 == 0 { array(inner) } else { object(inner) }
+            }];
+        for wrap in wraps {
+            let deepest = (0..64).fold(CanonicalValue::Int(1), |inner, level| wrap(level, inner));
+            let mut bytes = Vec::new();
+            encode_value(&deepest, &mut bytes);
+            deepest.validate_canonical().unwrap();
+            assert_eq!(decode_value(&bytes).unwrap(), (deepest.clone(), bytes.len()));
+
+            let too_deep = wrap(64, deepest);
+            bytes.clear();
+            encode_value(&too_deep, &mut bytes);
+            assert_eq!(too_deep.validate_canonical().unwrap_err().code, ErrorCode::ValidationFailed);
+            assert_eq!(decode_value(&bytes).unwrap_err().code, ErrorCode::InvalidWireFrame);
+        }
+    }
+
+    #[test]
+    fn every_float_has_a_total_key_with_nan_above_infinity() {
+        use CanonicalValue::{Float, Int};
+        let key = |v: &CanonicalValue| encode_numeric_index_key_total(v).unwrap();
+        let ascending = [
+            Float(f64::NEG_INFINITY),
+            Float(f64::MIN),
+            Int(i64::MIN),
+            Int(0),
+            Int(i64::MAX),
+            Float(f64::MAX),
+            Float(f64::INFINITY),
+            Float(f64::NAN),
+        ];
+        assert!(ascending.windows(2).all(|pair| key(&pair[0]) < key(&pair[1])));
+        // One key for every NaN, whatever its sign.
+        assert_eq!(key(&Float(-f64::NAN)), key(&Float(f64::NAN)));
+        assert_eq!(key(&Float(f64::NAN)), [0xFF, 0xF8, 0, 0, 0, 0, 0, 0, 0x80, 0]);
+        // A finite number keeps the key it has in an index.
+        assert_eq!(Some(key(&Int(7))), encode_numeric_index_key(&Int(7)));
+    }
+
+    #[test]
+    fn a_collection_that_claims_more_items_than_its_bytes_could_hold_is_refused() {
+        // The smallest items there are: a null, and a null under a name without letters.
+        let array = CanonicalValue::Array(vec![CanonicalValue::Null; 3]);
+        let object = CanonicalValue::Object(vec![(String::new(), CanonicalValue::Null)]);
+        for (value, payload, most, what) in [(array, 7, 7, "array count"), (object, 9, 9 / 5 + 1, "object count")] {
+            let mut bytes = Vec::new();
+            encode_value(&value, &mut bytes);
+            assert_eq!(bytes[1..5], u32::to_le_bytes(payload));
+            assert_eq!(decode_value(&bytes).unwrap().0, value);
+            // A count that is only a little too high shows when the bytes run out, any other at once.
+            for (count, reason) in [(most, "EOF"), (most + 1, what), (u32::MAX, what)] {
+                bytes[5..9].copy_from_slice(&count.to_le_bytes());
+                let refused = decode_value(&bytes).unwrap_err();
+                assert_eq!(refused.code, ErrorCode::InvalidWireFrame);
+                assert!(refused.message.contains(reason), "{count}: {refused}");
+            }
+        }
     }
 }

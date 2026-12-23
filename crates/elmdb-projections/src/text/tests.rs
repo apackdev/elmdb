@@ -1017,3 +1017,150 @@ fn a_camel_case_word_is_scored_as_the_exhaustive_search_does() {
     assert_eq!(search("only bar", true).0, [5]);
     assert_eq!(search("only bar", false).0, [1, 3, 4, 5, 300]);
 }
+
+#[test]
+fn bm25_gives_the_scores_of_its_formula() {
+    let close = |score: f64, expected: f64| assert!((score - expected).abs() < 1e-12, "{score} is not {expected}");
+
+    // ln((docs - found + 0.5) / (found + 0.5) + 1): the rarer a word, the more it says.
+    close(bm25_idf(10, 2), 4.4f64.ln());
+    close(bm25_idf(10, 10), (0.5 / 10.5 + 1.0f64).ln());
+    close(bm25_idf(1, 0), 4.0f64.ln());
+
+    // idf * tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * length / average length))
+    close(bm25_term_score(2.0, 3, 10, 10.0), 13.2 / 4.2);
+    close(bm25_term_score(2.0, 3, 20, 10.0), 13.2 / 5.1);
+    close(bm25_term_score(2.0, 3, 0, 10.0), 13.2 / 3.3);
+    close(bm25_term_score(1.0, 1, 1, 1.0), 1.0);
+    // An average below one word counts as one.
+    close(bm25_term_score(2.0, 3, 2, 0.5), 13.2 / 5.1);
+}
+
+#[test]
+fn two_hits_are_equal_only_if_neither_ranks_before_the_other() {
+    let hit = |score, key| HeapHit { score, key: EntityKey(key) };
+    let first = hit(2.0, 1);
+    for (other, order) in [
+        (hit(2.0, 1), Ordering::Equal),
+        (hit(2.0, 2), Ordering::Less),
+        (hit(1.0, 1), Ordering::Less),
+        (hit(3.0, 1), Ordering::Greater),
+        (hit(1.0, 2), Ordering::Less),
+    ] {
+        assert_eq!(first.cmp(&other), order, "{other:?}");
+        assert_eq!(first == other, order == Ordering::Equal, "{other:?}");
+    }
+    // Zeros of either sign are apart in both, and a score that is no number equals itself.
+    assert!(hit(0.0, 1) != hit(-0.0, 1) && hit(0.0, 1).cmp(&hit(-0.0, 1)) != Ordering::Equal);
+    assert!(hit(f64::NAN, 1) == hit(f64::NAN, 1));
+}
+
+#[test]
+fn the_range_that_a_search_reads_holds_every_entry_of_the_index() {
+    use elmdb_storage::KvStore;
+
+    let (store, db) = index_notes(&[(1, "alpha beta".into()), (300, "beta gamma".into())]);
+    let ro = store.begin_read().unwrap();
+    let mut tags = std::collections::BTreeSet::new();
+    let mut cursor = ro.cursor(db).unwrap();
+    let mut entry = cursor.first().unwrap();
+    while let Some((key, _)) = entry {
+        assert!(&key[..] >= RANGE_ALL.0 && &key[..] < RANGE_ALL.1, "{key:?}");
+        tags.insert(key[0]);
+        entry = cursor.next().unwrap();
+    }
+    assert_eq!(tags, [TAG_STATS, TAG_DICT, TAG_BLOCK, TAG_DOCS, TAG_LENGTHS, TAG_POS].into(), "one of each kind");
+}
+
+#[test]
+fn a_stored_text_may_take_32_mib_and_no_more() {
+    let doc = |bytes: usize| StoredDoc {
+        weighted_doc_len: 1,
+        field_lens: vec![],
+        terms: vec![("a".repeat(bytes), 1, TermFieldPositions::default())],
+    };
+    // Around the one long word: two lengths, a count, the length of the word in four bytes, and two numbers.
+    let longest = 32 * 1024 * 1024 - 9;
+    let stored = doc(longest).encode().unwrap();
+    assert_eq!(stored[1..5], (32u32 * 1024 * 1024).to_le_bytes(), "the size before compression");
+    assert!(StoredDoc::decode(&stored).unwrap() == doc(longest));
+    assert_eq!(doc(longest + 1).encode().unwrap_err().code, ErrorCode::ResourceLimit);
+
+    // One that claims more is refused before anything is unpacked.
+    let mut claims_more = stored;
+    claims_more[1..5].copy_from_slice(&(32u32 * 1024 * 1024 + 1).to_le_bytes());
+    let refused = StoredDoc::decode(&claims_more).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Corrupted);
+    assert!(refused.message.contains("cap"), "{refused:?}");
+}
+
+#[test]
+fn a_rebuild_reads_its_files_by_the_page_and_fails_if_it_cannot() {
+    let page = 4096;
+    let mut writer = BufWriter::new(tempfile::tempfile().unwrap());
+    writer.write_all(&vec![7; 4 * page]).unwrap();
+    let mut reader = finish_kv_file(writer).unwrap();
+    reader.read_exact(&mut [0]).unwrap();
+    assert!(reader.get_mut().stream_position().unwrap() >= page as u64, "the first byte brings its page along");
+
+    // The end of a run ends it. An error is not an end, as the words after it would be missing from the index.
+    let run = tempfile::NamedTempFile::new().unwrap();
+    assert!(read_hit_record(&mut BufReader::new(run.reopen().unwrap())).unwrap().is_none());
+    let unreadable = File::options().write(true).open(run.path()).unwrap();
+    let Err(failed) = read_hit_record(&mut BufReader::new(unreadable)) else { panic!("read a file open for writing") };
+    assert_eq!(failed.code, ErrorCode::Io);
+}
+
+#[test]
+fn a_word_tells_how_far_the_bound_of_its_block_reaches() {
+    use elmdb_storage::KvStore;
+
+    // Blocks 1, 3 and 6 of 128 keys, the last documents of which are 135, 390 and 770.
+    let notes = [130, 135, 388, 390, 770].map(|key| (key, "word".to_owned()));
+    let (store, db) = index_notes(&notes);
+    let ro = store.begin_read().unwrap();
+    let dict = ro.get_with(db, &dict_key("word"), TermDictEntry::decode).unwrap().unwrap();
+    let stats = ro.get_with(db, &[TAG_STATS], TextStats::decode).unwrap().unwrap();
+    let open = || query::BmwTermCursor::open_from_dict(&ro, db, "word", dict, &stats, EntityKey(0)).unwrap().0.unwrap();
+
+    for (target, end) in [
+        // Up to the block that the cursor stands on, there is nothing to score.
+        (5, 127),
+        (128, 135),
+        (135, 135),
+        (136, 3 * 128 - 1),
+        (300, 3 * 128 - 1),
+        (384, 390),
+        (390, 390),
+        (391, 6 * 128 - 1),
+        (770, 770),
+        (771, u64::MAX),
+        (2000, u64::MAX),
+    ] {
+        let mut cursor = open();
+        assert_eq!(cursor.cur_doc, Some(EntityKey(130)));
+        assert_eq!(cursor.block_end_covering(&ro, db, EntityKey(target)).unwrap(), end, "from {target}");
+        assert_eq!(cursor.probe.is_none(), target <= 135, "the block at hand answers for {target} without a lookup");
+    }
+}
+
+#[test]
+fn a_posting_key_with_bytes_to_spare_is_corrupt() {
+    use elmdb_storage::KvStore;
+
+    let (store, db) = index_notes(&[(1, "word".into())]);
+    let mut txn = store.begin_write().unwrap();
+    let head = [&[TAG_BLOCK][..], b"word\0"].concat();
+    let block = txn.get(db, &[&head[..], &0u64.to_be_bytes()].concat()).unwrap().unwrap().into_owned();
+    txn.put(db, &[&head[..], &2u64.to_be_bytes(), &[0]].concat(), &block).unwrap();
+    txn.commit().unwrap();
+
+    let ro = store.begin_read().unwrap();
+    let dict = ro.get_with(db, &dict_key("word"), TermDictEntry::decode).unwrap().unwrap();
+    let mut cursor = query::BmwTermCursor::open_from_dict(&ro, db, "word", dict, &TextStats::empty(1), EntityKey(0))
+        .unwrap()
+        .0
+        .unwrap();
+    let refused = cursor.block_end_covering(&ro, db, EntityKey(2 * 128)).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Corrupted);
+}

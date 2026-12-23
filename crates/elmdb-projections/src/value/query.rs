@@ -1387,6 +1387,9 @@ where
                     seek_key.push(0x00);
                     seek_key.push(0x01);
                 }
+                // mutant-skip: replace > with >= in scan_string_keys_guided_with_ext_ids
+                // The two are never equal. In `k` the terminator of the string is followed by the eight bytes of the
+                // entity key. A seek key has no terminator (a NUL in the target becomes `00 FF`), or ends with it.
                 if seek_key.as_slice() > k.as_ref() {
                     step = cur.seek_ge(&seek_key)?;
                 } else {

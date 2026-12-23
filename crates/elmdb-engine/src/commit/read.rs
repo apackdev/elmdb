@@ -1126,9 +1126,6 @@ pub fn scan_live_type_keys_by_offset<R: KvRead>(
     let Some((sel_k, _)) = sel_opt else {
         return Ok(Some(Vec::new()));
     };
-    if sel_k.len() != 11 || sel_k[0..3] != prefix {
-        return Ok(Some(Vec::new()));
-    }
     let mut cur = txn.cursor(dbs.adj)?;
     let mut step = cur.seek_ge(&sel_k)?;
     let mut keys = Vec::with_capacity(limit.min(4096));

@@ -154,4 +154,10 @@ test('a misspelled link option is refused when the link is added to a batch', ()
     { name: 'TypeError', message: "unknown key 'wieght' in link options (known keys: weight, info)" },
   );
   buildWireBatch((b) => { b.link('a', 'cites', 'b', { weight: 2, wieght: undefined }); });
+  // A relation from getEdges() fits as it is.
+  const relation = { relKind: 'cites', sourceId: 'a', targetId: 'b', weight: 2, info: { page: 7 } };
+  assert.deepEqual(
+    buildWireBatch((b) => { b.link('b', 'cites', 'a', relation); }),
+    buildWireBatch((b) => { b.link('b', 'cites', 'a', { weight: 2, info: { page: 7 } }); }),
+  );
 });

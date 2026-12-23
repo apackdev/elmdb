@@ -579,8 +579,8 @@ export function prepareNativeDatabase(db: EarsDatabase, wake?: CrossProcessWakeS
 /** Creates an instance-scoped EARS v3 engine over an open `EarsDatabase`. */
 export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
   checkOptions(options, ENGINE_KEYS, 'createEarsEngine() options');
-  checkOptions(options.autoMaintain, AUTO_MAINTAIN_KEYS, 'autoMaintain', 'autoMaintain');
-  checkOptions(options.warn, WARN_KEYS, 'warn', 'warn');
+  checkOptions(options.autoMaintain, AUTO_MAINTAIN_KEYS, 'autoMaintain', { path: 'autoMaintain' });
+  checkOptions(options.warn, WARN_KEYS, 'warn', { path: 'warn' });
   const db = options.database;
   const clock = options.clock ?? createSystemClock();
   const observer = options.observer;

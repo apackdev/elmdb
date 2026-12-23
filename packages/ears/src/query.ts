@@ -23,6 +23,7 @@ import {
   ORDER_BY_KEYS,
   PPR_KEYS,
   RECENCY_KEYS,
+  RESULT_KEYS,
   SEARCH_KEYS,
   SHORTEST_PATH_KEYS,
   SIMILARITY_KEYS,
@@ -854,7 +855,10 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
   orderByScore(dir?: SortDirection): QueryBuilder<TResult>;
   /** Orders results by external ID (default `'asc'`). */
   orderById(dir?: SortDirection): QueryBuilder<TResult>;
-  /** Keyset pagination cursor applied to the current ordering. */
+  /**
+   * Keyset pagination cursor applied to the current ordering. The last hit of a page can be passed as it is, and so can
+   * its last row when the order is by ID.
+   */
   after(cursor: KeysetCursor): QueryBuilder<TResult>;
   /** Opaque keyset pagination cursor returned by `page().nextCursor` / `QueryAnswer.nextCursor`. */
   afterCursor(cursor: string): QueryBuilder<TResult>;
@@ -1546,7 +1550,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   after(cursor: KeysetCursor): QueryBuilder<TResult> {
-    checkOptions(cursor, KEYSET_CURSOR_KEYS, 'after() cursor');
+    checkOptions(cursor, KEYSET_CURSOR_KEYS, 'after() cursor', { unread: RESULT_KEYS });
     if (typeof cursor.id !== 'string' || cursor.id.length === 0) {
       throw new EarsError('INVALID_ARGUMENT', 'Keyset cursor requires a non-empty string id');
     }

@@ -19,7 +19,7 @@ const schema: Schema = {
       indexes: { words: { kind: 'text', fields: [['title', 1]] } },
     },
   },
-  relations: { cites: { weighted: true } },
+  relations: { cites: { weighted: true }, seeAlso: {} },
 };
 
 const temps = createTemporaryDatabases();
@@ -97,6 +97,43 @@ describe('@elmdb/ears options', () => {
     // Nothing above ran in part.
     expect(engine.getEdges('a')).toEqual([]);
     expect(engine.watches.activeCount).toBe(0);
+  });
+
+  it('takes the last result of a page as the cursor of the next one, whatever else it holds', () => {
+    const engine = opened();
+    for (const id of ['c', 'd', 'e']) engine.create('Doc', { title: `a ${id}`, at: 1 }, id);
+    const pages = <T extends { readonly id: string }>(page: (last: T | undefined) => readonly T[]): string[][] => {
+      const seen: string[][] = [];
+      for (let last: T | undefined; ;) {
+        const results = page(last);
+        if (results.length === 0) return seen;
+        seen.push(results.map((result) => result.id));
+        last = results.at(-1);
+      }
+    };
+    const found = engine.query.of('Doc').search('words', 'a').orderByScore();
+    const everyHit = found.ids();
+    expect(everyHit).toHaveLength(4);
+    for (const options of [{}, { fields: ['title'] }, { fields: ['title'], highlights: true }]) {
+      expect(pages((last) => (last === undefined ? found : found.after(last)).limit(3).hits(options)))
+        .toEqual([everyHit.slice(0, 3), everyHit.slice(3)]);
+    }
+    const byId = engine.query.of('Doc').orderById();
+    expect(pages((last) => (last === undefined ? byId : byId.after(last)).limit(2).all()))
+      .toEqual([['a', 'b'], ['c', 'd'], ['e']]);
+  });
+
+  it('copies a relation with the weight and info of one that getEdges() returned', () => {
+    const engine = opened();
+    engine.link('a', 'cites', 'b', { weight: 3, info: { page: 7 } });
+    engine.link('b', 'seeAlso', 'a');
+    const [cited, seen] = [engine.getEdges('a', { dir: 'out' })[0]!, engine.getEdges('b', { dir: 'out' })[0]!];
+    engine.link('b', 'cites', 'a', cited);
+    engine.batch((b) => { b.link('a', 'seeAlso', 'b', seen); });
+    expect(engine.getEdges('b', { relKind: 'cites', dir: 'out' }))
+      .toEqual([{ relKind: 'cites', sourceId: 'b', targetId: 'a', weight: 3, info: { page: 7 } }]);
+    expect(engine.getEdges('a', { relKind: 'seeAlso', dir: 'out' }))
+      .toEqual([{ relKind: 'seeAlso', sourceId: 'a', targetId: 'b', weight: 1, info: null }]);
   });
 
   it('says where a nested option is, and lists the known keys when none is close', async () => {

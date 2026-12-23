@@ -558,7 +558,7 @@ class WireBatchBuilder {
    * @param {string | BatchSlot} source
    * @param {string} relKind
    * @param {string | BatchSlot} target
-   * @param {{ weight?: number, info?: unknown }} [opts]
+   * @param {{ weight?: number, info?: unknown }} [opts] A relation from `getEdges()` fits as it is.
    */
   link(source, relKind, target, opts) {
     return this._op(7, (w) => {
@@ -567,6 +567,7 @@ class WireBatchBuilder {
       w.target(target, this);
       const given = /** @type {Record<string, unknown>} */ (opts ?? {});
       for (const key of Object.keys(given)) {
+        if (key === 'relKind' || key === 'sourceId' || key === 'targetId') continue;
         if (key !== 'weight' && key !== 'info' && given[key] !== undefined) {
           throw new TypeError(`unknown key '${key}' in link options (known keys: weight, info)`);
         }

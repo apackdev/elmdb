@@ -1,5 +1,6 @@
-import type { TransactOptions } from 'elmdb';
+import type { RelationRow, Row, TransactOptions } from 'elmdb';
 import type { LinkOptions } from 'elmdb/client';
+import type { Hit } from 'elmdb/protocol/Hit.js';
 import type { AutoMaintainOptions, CreateEarsEngineOptions, GetEdgesOptions } from './engine.ts';
 import { EarsError } from './errors.ts';
 import type {
@@ -38,6 +39,12 @@ const HITS: KeysOf<HitsOptions> = Object.freeze({ fields: true, highlights: true
 
 export const TRANSACT_KEYS: KeysOf<TransactOptions> = Object.freeze({ runBeforeCommit: true, readOnly: true, holds: true });
 export const LINK_KEYS: KeysOf<LinkOptions> = Object.freeze({ weight: true, info: true });
+/** The other keys of a relation from `getEdges()`, which fits `LinkOptions` as it is */
+export const RELATION_ROW_KEYS: KeysOf<Omit<RelationRow, keyof LinkOptions>> = Object.freeze({
+  relKind: true,
+  sourceId: true,
+  targetId: true,
+});
 export const GET_EDGES_KEYS: KeysOf<GetEdgesOptions> = Object.freeze({ relKind: true, dir: true, targetId: true });
 export const AUTO_MAINTAIN_KEYS: KeysOf<AutoMaintainOptions> = Object.freeze({
   activeDelayMs: true,
@@ -87,6 +94,14 @@ export const DEGREES_KEYS: KeysOf<DegreesOptions> = RELATIONS;
 export const DEGREES_ASYNC_KEYS: KeysOf<DegreesOptions & AsyncQueryOptions> = Object.freeze({ ...RELATIONS, signal: true });
 export const ORDER_BY_KEYS: KeysOf<OrderByOptions> = Object.freeze({ locale: true });
 export const KEYSET_CURSOR_KEYS: KeysOf<KeysetCursor> = Object.freeze({ id: true, score: true, value: true });
+/** The other keys of a hit and of a row, which fit `KeysetCursor` as they are */
+export const RESULT_KEYS: KeysOf<Omit<Hit & Row, keyof KeysetCursor>> = Object.freeze({
+  row: true,
+  highlights: true,
+  typeName: true,
+  trashed: true,
+  fields: true,
+});
 export const HITS_KEYS: KeysOf<HitsOptions> = HITS;
 export const HITS_ASYNC_KEYS: KeysOf<HitsOptions & AsyncQueryOptions> = Object.freeze({ ...HITS, signal: true });
 export const ASYNC_QUERY_KEYS: KeysOf<AsyncQueryOptions> = Object.freeze({ signal: true });
@@ -126,20 +141,21 @@ function hint(key: string, known: readonly string[]): string {
 /**
  * Throws `INVALID_ARGUMENT` when `options` has a key that nothing would read, since a misspelled option otherwise does
  * nothing and says nothing. An unknown key holding `undefined` passes, as an omitted one does. `of` names the options in
- * the message, and `path` is where they are when they are part of others.
+ * the message, and `path` is where they are when they are part of others. `unread` has the keys that pass although
+ * nothing reads them, since a caller may give a result of the library as the options.
  */
 export function checkOptions<T extends object>(
   options: T | null | undefined,
   keys: KeysOf<T>,
   of: string,
-  path?: string,
+  { path, unread = {} }: { readonly path?: string; readonly unread?: Readonly<Record<string, true>> } = {},
 ): void {
   if (options === undefined || options === null) return;
   if (typeof options !== 'object') {
     throw new EarsError('INVALID_ARGUMENT', `${of} must be an object, got ${typeof options}`);
   }
   for (const key of Object.keys(options)) {
-    if (Object.prototype.hasOwnProperty.call(keys, key)) continue;
+    if (Object.prototype.hasOwnProperty.call(keys, key) || Object.prototype.hasOwnProperty.call(unread, key)) continue;
     if ((options as Record<string, unknown>)[key] === undefined) continue;
     throw new EarsError('INVALID_ARGUMENT', `unknown key '${key}' in ${of}${hint(key, Object.keys(keys))}`, {
       path: path === undefined ? key : `${path}.${key}`,

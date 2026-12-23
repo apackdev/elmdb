@@ -8,6 +8,7 @@ export declare class BatchSlot {
 
 export type EntityTarget = string | BatchSlot
 
+/** A relation from `getEdges()` fits as it is, to copy its weight and info. */
 export interface LinkOptions {
   weight?: number
   info?: unknown

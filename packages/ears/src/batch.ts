@@ -1,6 +1,6 @@
 import { BatchSlot, WireBatchBuilder, type EntityTarget, type LinkOptions } from 'elmdb/client';
 import { EarsError, toEarsError } from './errors.ts';
-import { checkOptions, LINK_KEYS } from './options.ts';
+import { checkOptions, LINK_KEYS, RELATION_ROW_KEYS } from './options.ts';
 
 export { BatchSlot };
 export type { EntityTarget, LinkOptions };
@@ -36,7 +36,8 @@ export interface BatchWriter {
   destroy(target: EntityTarget): this;
   /**
    * Adds a relation from `source` to `target`. With `manyToMany` each call adds one more. Otherwise a second one
-   * between the same two throws `RELATION_ALREADY_EXISTS`.
+   * between the same two throws `RELATION_ALREADY_EXISTS`. A relation from `getEdges()` can be passed as `opts`, which
+   * copies its weight and info.
    */
   link(source: EntityTarget, relKind: string, target: EntityTarget, opts?: LinkOptions): this;
   /** Removes the `relKind` relations from `source` to `target`. A missing or undefined argument throws; `unlinkAll` is the wide form. */
@@ -123,7 +124,7 @@ class WireBatchWriterImpl implements BatchWriter {
   }
 
   link(source: EntityTarget, relKind: string, target: EntityTarget, opts?: LinkOptions): this {
-    checkOptions(opts, LINK_KEYS, 'link() options');
+    checkOptions(opts, LINK_KEYS, 'link() options', { unread: RELATION_ROW_KEYS });
     wrapBuilderOp(() => {
       if (opts === undefined) this.#inner.link(source, relKind, target);
       else this.#inner.link(source, relKind, target, opts);

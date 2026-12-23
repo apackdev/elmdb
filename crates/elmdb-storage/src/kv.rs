@@ -971,6 +971,19 @@ mod kv_read_default_tests {
     }
 
     #[test]
+    fn a_store_without_its_own_remove_deletes_the_key() {
+        let sub = SubDbHandle::from_raw(1);
+        let mut rw = MemRw::empty();
+        rw.put(sub, b"a", b"1").unwrap();
+        rw.put(sub, b"b", b"2").unwrap();
+        rw.remove(sub, b"a").unwrap();
+        assert!(rw.get(sub, b"a").unwrap().is_none());
+        // Unlike `del`, it does not tell whether the key was there.
+        rw.remove(sub, b"a").unwrap();
+        assert_eq!(rw.get(sub, b"b").unwrap().as_deref(), Some(&b"2"[..]));
+    }
+
+    #[test]
     fn kv_trait_defaults_savepoints_and_range_delete_boundaries() {
         let sub = SubDbHandle::from_raw(1);
 

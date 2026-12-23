@@ -118,6 +118,9 @@ pub(super) fn eval_traverse<R: KvRead>(
                     if nd >= *min_hops {
                         results.push((v, nd as f64));
                     }
+                    // mutant-skip: replace < with <= in eval_traverse
+                    // A node at the last hop would be taken from the queue and passed over, its links unread. The
+                    // queue isn't charged, so only its size would differ.
                     if nd < *max_hops {
                         queue.push_back((v, nd));
                     }
@@ -314,6 +317,8 @@ pub(super) fn eval_shortest_path_bidir<R: KvRead>(
                     if fwd_dist.get(&v) == Some(&d_fwd) {
                         // In forward graph direction, edge is `v -> u`.
                         let candidate = (rank[&v], u, v);
+                        // mutant-skip: replace < with <= in eval_shortest_path_bidir
+                        // Equal candidates are the same link, so taking the later one changes nothing.
                         if meeting.is_none_or(|best| candidate < best) {
                             meeting = Some(candidate);
                         }

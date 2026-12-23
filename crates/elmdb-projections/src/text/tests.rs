@@ -28,6 +28,26 @@ fn utf16_highlight_mapper_handles_ascii_bmp_and_surrogate_pairs_in_one_pass() {
 }
 
 #[test]
+fn a_posting_block_holds_up_to_128_texts_and_the_largest_frequency() {
+    let mut block = PostingBlock {
+        max_weighted_tf: 0,
+        postings: vec![Posting { offset: 0, weighted_tf: 1 }, Posting { offset: 127, weighted_tf: u32::MAX }],
+    };
+    block.recompute_bounds();
+    let mut raw = block.encode();
+    assert_eq!(PostingBlock::decode(&raw).unwrap(), block);
+
+    // The header is the first nine bytes.
+    assert!(PostingBlock::decode_header(&raw[..9]).is_ok());
+    assert_eq!(PostingBlock::decode_header(&raw[..8]).unwrap_err().code, ErrorCode::Corrupted);
+    for (last, count, fits) in [(127, 128, true), (127, 129, false), (128, 128, false), (127, 1, true), (127, 0, false)]
+    {
+        (raw[4], raw[5]) = (last, count);
+        assert_eq!(PostingBlock::decode_header(&raw).is_ok(), fits, "{count} postings up to {last}");
+    }
+}
+
+#[test]
 fn malformed_stored_doc_and_posting_block_fail_closed_without_panic() {
     // 1. StoredDoc with tlen = u64::MAX must not overflow `pos + tlen`!
     let mut bad_doc = vec![DOC_RAW];

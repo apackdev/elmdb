@@ -659,6 +659,8 @@ impl<T> std::fmt::Debug for CompiledSchemaCache<T> {
 impl<T> Clone for CompiledSchemaCache<T> {
     fn clone(&self) -> Self {
         // Fresh empty cache on clone so mutating `pub` fields on a cloned schema can never serve stale values.
+        // mutant-skip: replace <impl Clone for CompiledSchemaCache<T>>::clone -> Self with Default::default\(\)
+        // The replacement is what the code does already.
         Self::default()
     }
 }
@@ -2456,6 +2458,14 @@ mod capability_tests {
         assert_eq!(copy, schema);
         copy.invalidate_lookup();
         assert_eq!(copy.logical_digest(|_| [4; 32]), &[4; 32]);
+    }
+
+    #[test]
+    fn a_printed_schema_names_what_it_derives_without_its_contents() {
+        let schema = CompiledSchema::empty();
+        assert_eq!(schema.query_field("title"), None);
+        let printed = format!("{schema:?}");
+        assert!(printed.ends_with("lookup: CompiledSchemaCache(..), digest: CompiledSchemaCache(..) }"), "{printed}");
     }
 
     #[test]

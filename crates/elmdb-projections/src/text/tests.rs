@@ -882,3 +882,110 @@ fn bmw_uncounted_read_and_prefix_group_initial_target_pruning_account_exact_bloc
     assert_eq!(cur_w2.block_end_covering(&spy, db_adj, EntityKey(260)).unwrap(), (3u64 << BLOCK_SHIFT) - 1);
     assert_eq!(spy.scans.get(), 2, "probe_ge cache hit must do 0 extra scans");
 }
+
+/// A store with one text index over notes at the given entity keys.
+fn index_notes(notes: &[(u64, String)]) -> (elmdb_sim::SimKvStore, SubDbHandle) {
+    use elmdb_engine::RowHeader;
+    use elmdb_storage::{DbFlags, KvStore};
+
+    let store = elmdb_sim::SimKvStore::new(elmdb_sim::SimKvConfig::default());
+    let mut txn = store.begin_write().unwrap();
+    let db = txn.open_subdb("notes", DbFlags::DEFAULT).unwrap();
+    for (key, text) in notes {
+        let row = PackedRow {
+            header: RowHeader::new(TypeId(1), 1, key.to_string(), 1, 0, 0, 0),
+            fields: BTreeMap::from([(FieldId(1), CanonicalValue::String(text.clone()))]),
+            extra: BTreeMap::new(),
+        };
+        apply_delta(&mut txn, db, &[(FieldId(1), 1)], EntityKey(*key), None, Some(&row)).unwrap();
+    }
+    txn.commit().unwrap();
+    (store, db)
+}
+
+fn found_keys(hits: &[TextHit]) -> Vec<u64> {
+    let mut keys: Vec<u64> = hits.iter().map(|hit| hit.key.0).collect();
+    keys.sort_unstable();
+    keys
+}
+
+#[test]
+fn a_prefix_of_many_words_scores_each_note_by_the_best_of_them() {
+    use elmdb_storage::KvStore;
+
+    // More words than there are cursors for, in the first and the third bucket of 128 keys.
+    let words: Vec<String> = ('a'..='z').flat_map(|a| ['k', 'm', 'q'].map(|b| format!("wo{a}{b}"))).collect();
+    let mut notes: Vec<(u64, String)> = Vec::new();
+    for (n, word) in words.iter().enumerate() {
+        let key = if n < 40 { 3 * n as u64 } else { 256 + n as u64 };
+        let other = &words[(n * 7) % words.len()];
+        notes.push((key, format!("{word} {other} {other}{}", " filler".repeat(n % 5))));
+    }
+    notes.push((130, "neither of them".into()));
+    notes.extend([200, 380].map(|key| (key, format!("rare {}", words[0]))));
+    let (store, db) = index_notes(&notes);
+    let ro = store.begin_read().unwrap();
+
+    // What one word scores in each note is known from the exhaustive search.
+    let mut best: BTreeMap<EntityKey, f64> = BTreeMap::new();
+    for word in &words {
+        for hit in search_exhaustive_reference(&ro, db, word, notes.len(), false, None).unwrap() {
+            let score = best.entry(hit.key).or_insert(hit.score);
+            *score = score.max(hit.score);
+        }
+    }
+    let mut expected: Vec<TextHit> = best.iter().map(|(&key, &score)| TextHit { key, score }).collect();
+    expected.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.key.cmp(&b.key)));
+    assert_eq!(expected.len(), notes.len() - 1);
+
+    // The rare word moves the prefix from the first bucket to the second, and from there to the third.
+    let both = search_bmw_full(&ro, db, "rare wo", 5, true, true, None, None).unwrap().0;
+    assert_eq!(found_keys(&both), [200, 380]);
+    let rare = search_exhaustive_reference(&ro, db, "rare", 5, true, None).unwrap();
+    let sum = |hit: &TextHit| TextHit { key: hit.key, score: hit.score + best[&hit.key] };
+    assert_eq!(both, rare.iter().map(sum).collect::<Vec<_>>());
+
+    for top_k in [1, 10, notes.len()] {
+        let hits = search_bmw_full(&ro, db, "wo", top_k, false, true, None, None).unwrap().0;
+        assert_eq!(hits, expected[..top_k.min(expected.len())], "the best {top_k}");
+    }
+}
+
+#[test]
+fn a_camel_case_word_is_scored_as_the_exhaustive_search_does() {
+    use elmdb_storage::KvStore;
+
+    let mut notes: Vec<(u64, String)> = [
+        (1, "fooBar here"),
+        (2, "foobar in one word and more words after it"),
+        (3, "foo and bar apart"),
+        (4, "only foo"),
+        (5, "only bar bar"),
+        (6, "nothing of it"),
+        (300, "fooBar foobar foo"),
+    ]
+    .map(|(key, text)| (key, text.to_owned()))
+    .to_vec();
+    // The word "foo" goes on through three more buckets, which hold no "bar".
+    notes.extend([400, 520, 650].map(|key| (key, "foo again".to_owned())));
+    let (store, db) = index_notes(&notes);
+    let ro = store.begin_read().unwrap();
+    let search = |query: &str, require_all: bool| {
+        let (hits, stats) = search_bmw_full(&ro, db, query, 20, require_all, false, None, None).unwrap();
+        assert_eq!(hits, search_exhaustive_reference(&ro, db, query, 20, require_all, None).unwrap(), "{query}");
+        (found_keys(&hits), stats)
+    };
+
+    let (every_part, stats) = search("fooBar", true);
+    assert_eq!(every_part, [1, 2, 3, 300]);
+    // Past the last "bar" no note can have both, so the blocks of "foo" at 400, 520 and 650 are not read.
+    // Finding that out reads the first of them.
+    assert_eq!(stats.blocks_pruned, 2, "{stats:?}");
+    assert_eq!(search("fooBar", false).0, [1, 2, 3, 4, 5, 300, 400, 520, 650]);
+    // A part that no note has leaves only those with the whole word, of which there are none.
+    assert_eq!(search("fooZed", true).0, [0u64; 0]);
+    assert_eq!(search("fooZed", false).0, [1, 3, 4, 300, 400, 520, 650]);
+    assert_eq!(search("zedYak", false).0, [0u64; 0]);
+    assert_eq!(search("only bar", true).0, [5]);
+    assert_eq!(search("only bar", false).0, [1, 3, 4, 5, 300]);
+}

@@ -3544,3 +3544,401 @@ mod ring_budget_tests {
         assert!(!idx.register_after_read(WatchId(4), 1, schema.epoch, &unrelated, &schema).0);
     }
 }
+
+/// Every kind of read against every kind of commit, on both paths that decide whether a watch wakes: a commit that
+/// arrives while the watch is registered, and one that is replayed because it landed while the watch was being read.
+#[cfg(test)]
+mod wake_tests {
+    use std::collections::BTreeMap;
+
+    use elmdb_engine::{
+        FieldMask, RawEndpoint, RawField, RawFieldKind, RawIndex, RawIndexKind, RawRelation, RawSchema, RawType,
+        RelKey, RowHeader,
+    };
+    use elmdb_projections::order::{TAG_MISSING, TAG_ORDER};
+    use elmdb_query::QueryReadRecorder;
+
+    use super::*;
+
+    const A: EntityKey = EntityKey(1);
+    const B: EntityKey = EntityKey(2);
+    const X: EntityKey = EntityKey(3);
+
+    fn text(s: &str) -> CanonicalValue {
+        CanonicalValue::String(s.into())
+    }
+
+    /// Notes with an index of every kind and one field for each, a second type, and two relations between notes.
+    struct Fixture {
+        schema: CompiledSchema,
+        reads: Vec<(&'static str, ReadSet)>,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let value = |field: &str| RawIndexKind::Value {
+                fields: vec![field.into()],
+                unique: false,
+                store_ext_id: true,
+                include: Vec::new(),
+                preview_field: None,
+            };
+            let rank = |relations: &[&str]| RawIndexKind::Rank {
+                relations: relations.iter().map(|r| (*r).into()).collect(),
+                weighted: false,
+            };
+            let ty = |fields: &[&str], indexes: Vec<(&str, RawIndexKind)>| RawType {
+                fields: fields
+                    .iter()
+                    .map(|f| ((*f).into(), RawField { kind: RawFieldKind::String, optional: true, nullable: false }))
+                    .collect(),
+                indexes: indexes.into_iter().map(|(name, kind)| (name.into(), RawIndex { kind })).collect(),
+                ..Default::default()
+            };
+            let notes = ty(
+                &["status", "title", "body", "tag", "vec"],
+                vec![
+                    ("by_status", value("status")),
+                    (
+                        "by_title",
+                        RawIndexKind::Order { field: "title".into(), locale: "en".into(), store_ext_id: true },
+                    ),
+                    ("by_body", RawIndexKind::Text { fields: vec![("body".into(), 1)] }),
+                    ("by_tag", RawIndexKind::Trigram { fields: vec!["tag".into()] }),
+                    (
+                        "by_vec",
+                        RawIndexKind::Vector { fields: vec!["vec".into()], dims: 2, quantization: "sq8".into() },
+                    ),
+                    ("by_links", rank(&["LINK"])),
+                    ("by_links_and_cites", rank(&["LINK", "CITE"])),
+                ],
+            );
+            let between_notes = || RawRelation {
+                endpoints: vec![RawEndpoint { source: "Note".into(), target: "Note".into() }],
+                ..Default::default()
+            };
+            let raw = RawSchema {
+                types: [("Note".into(), notes), ("Other".into(), ty(&["k"], vec![("by_k", value("k"))]))].into(),
+                relations: [("LINK".into(), between_notes()), ("CITE".into(), between_notes())].into(),
+            };
+            let schema = CompiledSchema::compile(&raw, None).unwrap().0;
+            let mut fixture = Self { schema, reads: Vec::new() };
+            fixture.add_reads();
+            fixture
+        }
+
+        fn ty(&self, name: &str) -> TypeId {
+            self.schema.type_by_name(name).unwrap().id
+        }
+
+        fn relation(&self, name: &str) -> RelKindId {
+            self.schema.relation_by_name(name).unwrap().id
+        }
+
+        fn index(&self, name: &str) -> IndexId {
+            self.schema.indexes.iter().find(|i| i.name == name).unwrap().id
+        }
+
+        fn add_reads(&mut self) {
+            let (link, cite) = (self.relation("LINK"), self.relation("CITE"));
+            for (name, entity, kinds, dir) in [
+                ("links out of a", A, vec![link], EdgeDir::Out),
+                ("links into a", A, vec![link], EdgeDir::In),
+                ("links out of b", B, vec![link], EdgeDir::Out),
+                ("links into b", B, vec![link], EdgeDir::In),
+                ("cites out of a", A, vec![cite], EdgeDir::Out),
+                ("anything out of b", B, vec![], EdgeDir::Out),
+                ("anything around b", B, vec![], EdgeDir::Both),
+            ] {
+                self.add_read(name, |read| read.record_edge_adj(entity, &kinds, dir));
+            }
+            for (name, index, value) in [
+                ("status is open", "by_status", "open"),
+                ("status is done", "by_status", "done"),
+                ("k is open", "by_k", "open"),
+            ] {
+                let index = self.index(index);
+                self.add_read(name, |read| read.record_indexed_eq(index, hash_canonical_value(&text(value))));
+            }
+            for (name, index, low, high) in [
+                ("statuses", "by_status", 0x00, 0xFF),
+                ("titles", "by_title", TAG_ORDER, TAG_ORDER + 1),
+                ("notes without a title", "by_title", TAG_MISSING, TAG_MISSING + 1),
+                ("words of bodies", "by_body", 0x00, 0xFF),
+                ("trigrams of tags", "by_tag", 0x00, 0xFF),
+                ("vectors", "by_vec", 0x00, 0xFF),
+                ("rank by links", "by_links", 0x00, 0xFF),
+                ("rank by links and cites", "by_links_and_cites", 0x00, 0xFF),
+                ("ks", "by_k", 0x00, 0xFF),
+            ] {
+                let index = self.index(index);
+                self.add_read(name, |read| read.record_subdb_range(index, &[low], &[high]));
+            }
+            let note = self.ty("Note");
+            self.add_read("which notes exist", |read| read.record_type_scan(note));
+            self.add_read("what exists", |read| read.record_all_entities());
+        }
+
+        fn add_read(&mut self, name: &'static str, record: impl FnOnce(&mut ReadSet)) {
+            let mut read = ReadSet::new();
+            record(&mut read);
+            self.reads.push((name, read));
+        }
+
+        fn register_all(&self, idx: &mut InvalidationIndex, seq: u64) {
+            for (i, (name, read)) in self.reads.iter().enumerate() {
+                let (stale, others) =
+                    idx.register_after_read(WatchId(i as u64), seq, self.schema.epoch, read, &self.schema);
+                assert!(!stale && others.is_empty(), "{name}");
+            }
+        }
+
+        /// The reads that `woken` names, in the order they were declared. A watch must not be named twice.
+        fn names(&self, mut woken: Vec<WatchId>) -> Vec<&'static str> {
+            woken.sort_unstable();
+            woken.into_iter().map(|id| self.reads[id.0 as usize].0).collect()
+        }
+
+        /// The reads that are stale if the one commit in `idx` landed after them.
+        fn stale(&self, idx: &mut InvalidationIndex) -> Vec<&'static str> {
+            let epoch = self.schema.epoch;
+            self.reads
+                .iter()
+                .filter(|(_, read)| idx.register_after_read(WatchId(0), 0, epoch, read, &self.schema).0)
+                .map(|(name, _)| *name)
+                .collect()
+        }
+
+        /// A row with these fields. They all exist in the type, so an index must look at which ones changed.
+        fn row(&self, ty: &str, fields: &[(&str, &str)]) -> PackedRow {
+            let ty = self.schema.type_by_name(ty).unwrap();
+            let fields: BTreeMap<_, _> =
+                fields.iter().map(|(f, v)| (ty.field_by_name(f).unwrap().id, text(v))).collect();
+            PackedRow {
+                header: RowHeader::new(ty.id, fields.len() as u16, "e".into(), 1, 0, 0, 0),
+                fields,
+                extra: BTreeMap::new(),
+            }
+        }
+
+        fn commit(&self, entity_deltas: Vec<EntityDelta>, edge_deltas: Vec<EdgeDelta>) -> CommitDeltaSummary {
+            let mut touched_types = TypeMask::empty();
+            for delta in &entity_deltas {
+                touched_types.insert(delta.type_id);
+            }
+            CommitDeltaSummary {
+                seq: 1,
+                prev_seq: 0,
+                maint_seq: 0,
+                schema_epoch: self.schema.epoch,
+                touched_types,
+                touched_rel_kinds: edge_deltas.iter().map(|d| d.kind).collect(),
+                entity_deltas,
+                edge_deltas,
+            }
+        }
+
+        /// Note `a` before and after one field took a new value.
+        fn patch(&self, field: &str, before: Option<&str>, after: &str) -> EntityDelta {
+            let full = [("status", "open"), ("title", "alpha"), ("body", "words"), ("tag", "rust"), ("vec", "v")];
+            let row = |value: Option<&str>| {
+                let fields: Vec<_> = full
+                    .iter()
+                    .filter_map(|&(f, v)| if f == field { value.map(|v| (f, v)) } else { Some((f, v)) })
+                    .collect();
+                self.row("Note", &fields)
+            };
+            let mut changed_fields = FieldMask::empty();
+            changed_fields.insert(self.schema.type_by_name("Note").unwrap().field_by_name(field).unwrap().id);
+            EntityDelta {
+                key: A,
+                type_id: self.ty("Note"),
+                before: Some(row(before)),
+                after: Some(row(Some(after))),
+                changed_fields,
+                liveness_changed: false,
+            }
+        }
+
+        /// An edge from `a` to `b` that is new, or gone.
+        fn edge(&self, relation: &str, exists: bool) -> EdgeDelta {
+            let kind = self.relation(relation);
+            let edge = PackedEdge { key: RelKey(1), kind, src: A, dst: B, weight: 1.0, created_at_ms: 0, info: None };
+            let (before, after) = if exists { (None, Some(edge)) } else { (Some(edge), None) };
+            EdgeDelta { key: RelKey(1), kind, before, after }
+        }
+    }
+
+    #[test]
+    fn a_watch_wakes_for_the_commits_that_touch_what_it_read_and_no_others() {
+        let f = Fixture::new();
+        // Trashing changes no field, so what it touches follows from the row alone.
+        let mut trash = f.patch("status", Some("open"), "open");
+        trash.changed_fields = FieldMask::empty();
+        trash.liveness_changed = true;
+        trash.after.as_mut().unwrap().header.set_trashed(true);
+        let new_other = || EntityDelta {
+            key: X,
+            type_id: f.ty("Other"),
+            before: None,
+            after: Some(f.row("Other", &[("k", "open")])),
+            changed_fields: FieldMask::empty(),
+            liveness_changed: true,
+        };
+        let around_a_link: &[&str] =
+            &["links out of a", "links into b", "anything around b", "rank by links", "rank by links and cites"];
+
+        for (what, summary, expected) in [
+            ("link a to b", f.commit(vec![], vec![f.edge("LINK", true)]), around_a_link),
+            ("unlink a from b", f.commit(vec![], vec![f.edge("LINK", false)]), around_a_link),
+            (
+                "cite b in a",
+                f.commit(vec![], vec![f.edge("CITE", true)]),
+                &["cites out of a", "anything around b", "rank by links and cites"],
+            ),
+            (
+                "finish a note",
+                f.commit(vec![f.patch("status", Some("open"), "done")], vec![]),
+                &["status is open", "status is done", "statuses"],
+            ),
+            ("rename a note", f.commit(vec![f.patch("title", Some("alpha"), "beta")], vec![]), &["titles"]),
+            (
+                "name a note that had no title",
+                f.commit(vec![f.patch("title", None, "alpha")], vec![]),
+                &["titles", "notes without a title"],
+            ),
+            ("write a body", f.commit(vec![f.patch("body", Some("words"), "more")], vec![]), &["words of bodies"]),
+            ("tag a note", f.commit(vec![f.patch("tag", Some("rust"), "sql")], vec![]), &["trigrams of tags"]),
+            ("embed a note", f.commit(vec![f.patch("vec", Some("v"), "w")], vec![]), &["vectors"]),
+            (
+                "trash a note",
+                f.commit(vec![trash], vec![]),
+                &[
+                    "status is open",
+                    "statuses",
+                    "titles",
+                    "words of bodies",
+                    "trigrams of tags",
+                    "vectors",
+                    "rank by links",
+                    "rank by links and cites",
+                    "which notes exist",
+                    "what exists",
+                ],
+            ),
+            ("create another thing", f.commit(vec![new_other()], vec![]), &["k is open", "ks", "what exists"]),
+            // Each half says something that is true of the other type only.
+            (
+                "finish a note and create another thing",
+                f.commit(vec![f.patch("status", Some("open"), "done"), new_other()], vec![]),
+                &["status is open", "status is done", "k is open", "statuses", "ks", "what exists"],
+            ),
+        ] {
+            let mut live = InvalidationIndex::new(0, f.schema.epoch);
+            f.register_all(&mut live, 0);
+            assert_eq!(f.names(live.notify_commit(&f.schema, &summary)), expected, "live: {what}");
+
+            let mut late = InvalidationIndex::new(0, f.schema.epoch);
+            assert!(late.notify_commit(&f.schema, &summary).is_empty());
+            assert_eq!(f.stale(&mut late), expected, "replayed: {what}");
+        }
+    }
+
+    #[test]
+    fn a_commit_of_another_process_wakes_all_that_read_the_types_and_relations_it_names() {
+        let f = Fixture::new();
+        for (what, types, relations, expected) in [
+            (
+                "a note",
+                vec![f.ty("Note")],
+                vec![],
+                &[
+                    "status is open",
+                    "status is done",
+                    "statuses",
+                    "titles",
+                    "notes without a title",
+                    "words of bodies",
+                    "trigrams of tags",
+                    "vectors",
+                    "rank by links",
+                    "rank by links and cites",
+                    "which notes exist",
+                    "what exists",
+                ][..],
+            ),
+            ("another thing", vec![f.ty("Other")], vec![], &["k is open", "ks", "what exists"]),
+            (
+                "a cite",
+                vec![],
+                vec![f.relation("CITE")],
+                &["cites out of a", "anything out of b", "anything around b", "rank by links and cites", "what exists"],
+            ),
+            ("nothing", vec![], vec![], &[]),
+        ] {
+            let summary = CrossProcCommitSummary {
+                seq: 1,
+                prev_seq: 0,
+                schema_epoch: f.schema.epoch,
+                touched_types: types,
+                touched_rel_kinds: relations,
+                touched_entities: Some(vec![]),
+            };
+            let mut live = InvalidationIndex::new(0, f.schema.epoch);
+            f.register_all(&mut live, 0);
+            assert_eq!(f.names(live.apply_cross_proc_summary(&f.schema, &summary)), expected, "live: {what}");
+
+            let mut late = InvalidationIndex::new(0, f.schema.epoch);
+            assert!(late.apply_cross_proc_summary(&f.schema, &summary).is_empty());
+            assert_eq!(f.stale(&mut late), expected, "replayed: {what}");
+        }
+    }
+
+    #[test]
+    fn a_range_holds_its_low_key_and_not_its_high_one() {
+        let schema = CompiledSchema::empty();
+        let index = IndexId(1);
+        let read = |low: &[u8], high: &[u8]| {
+            let mut read = ReadSet::new();
+            read.record_subdb_range(index, low, high);
+            read
+        };
+        // The last range has no upper bound.
+        let reads = [read(b"b", b"d"), read(b"b", b"b\0"), read(b"d", b"")];
+        for (key, expected) in [
+            (&b"a"[..], [false, false, false]),
+            (b"b", [true, true, false]),
+            (b"b\0", [true, false, false]),
+            (b"c\xFF", [true, false, false]),
+            (b"d", [false, false, true]),
+            (b"\xFF\xFF", [false, false, true]),
+        ] {
+            for (read, expected) in reads.iter().zip(expected) {
+                let mut live = InvalidationIndex::new(0, schema.epoch);
+                assert!(!live.register_after_read(WatchId(1), 0, schema.epoch, read, &schema).0);
+                assert_eq!(!live.notify_subdb_write(0, schema.epoch, index, key).is_empty(), expected, "{key:?}");
+
+                let mut late = InvalidationIndex::new(0, schema.epoch);
+                assert!(late.notify_subdb_write(0, schema.epoch, index, key).is_empty());
+                assert_eq!(late.register_after_read(WatchId(1), 0, schema.epoch, read, &schema).0, expected, "{key:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_ring_counts_an_edge_and_what_is_written_on_it() {
+        let f = Fixture::new();
+        let mut idx = InvalidationIndex::new(0, f.schema.epoch);
+        let mut edge = f.edge("LINK", true);
+        idx.notify_commit(&f.schema, &f.commit(vec![], vec![edge.clone(), edge.clone()]));
+        assert_eq!(idx.stats().ring_bytes, 2 * size_of::<EdgeDelta>());
+
+        // An edge whose note grew from 10 to 100 bytes keeps both of them.
+        edge.before = edge.after.clone();
+        edge.before.as_mut().unwrap().info = Some(text(&"x".repeat(10)));
+        edge.after.as_mut().unwrap().info = Some(text(&"x".repeat(100)));
+        let summary = CommitDeltaSummary { seq: 2, prev_seq: 1, ..f.commit(vec![], vec![edge]) };
+        idx.notify_commit(&f.schema, &summary);
+        assert_eq!(idx.stats().ring_bytes, 3 * size_of::<EdgeDelta>() + 110);
+    }
+}

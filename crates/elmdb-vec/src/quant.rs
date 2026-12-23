@@ -1108,6 +1108,52 @@ mod tests {
     }
 
     #[test]
+    fn a_vector_of_any_length_is_scaled_to_one() {
+        // The least and nearly the greatest `f32`, where neither the squares nor the length fit in one.
+        let least = f32::from_bits(1);
+        for scale in [least, 1e-30, 1.0, 1e30, f32::MAX / 4.0] {
+            let unit = normalize_f64(&[3.0 * scale, 0.0, -4.0 * scale]);
+            for (x, expected) in unit.iter().zip([0.6, 0.0, -0.8]) {
+                assert!((x - expected).abs() < 1e-7, "{scale:e}: {unit:?}");
+            }
+            assert!((unit.iter().map(|x| x * x).sum::<f64>() - 1.0).abs() < 1e-12, "{scale:e}: {unit:?}");
+        }
+        assert_eq!(normalize_f64(&[least]), [1.0]);
+        assert!(normalize_f64(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_vector_without_a_direction_becomes_zeros() {
+        assert_eq!(l2_norm(&[]), 0.0);
+        assert_eq!(l2_norm(&[0.0, -0.0]), 0.0);
+        assert_eq!(l2_norm(&[1.0, f32::NEG_INFINITY]), 0.0);
+        for vec in [[0.0, -0.0], [f32::NAN, 1.0], [f32::INFINITY, 1.0], [1.0, f32::NEG_INFINITY], [f32::NAN; 2]] {
+            assert_eq!(normalize_f64(&vec), [0.0, 0.0], "{vec:?}");
+            assert!(!PreparedQuery::new(&vec).valid, "{vec:?}");
+            for mode in [Quantization::Sq8, Quantization::Sq4, Quantization::F16, Quantization::F32] {
+                assert_eq!(QuantVec::from_f32(&vec, mode).to_f32(), [0.0, 0.0], "{vec:?} {mode:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_stored_scale_must_be_a_finite_number_of_zero_or_more() {
+        for mode in [Quantization::Sq8, Quantization::Sq4] {
+            let mut bytes = Vec::new();
+            QuantVec::from_f32(&[-1.0, 1.0], mode).encode(&mut bytes);
+            let mut decode = |scale: f32| {
+                bytes[5..9].copy_from_slice(&scale.to_le_bytes());
+                QuantVecRef::decode(&bytes, &mut 0, 2).map(QuantVecRef::to_f32).map_err(|e| e.code)
+            };
+            for scale in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0, -f32::MIN_POSITIVE] {
+                assert_eq!(decode(scale), Err(ErrorCode::Corrupted), "{mode:?} {scale}");
+            }
+            // All elements are the least one then, which is -1 / sqrt(2).
+            assert_eq!(decode(0.0).unwrap(), [-std::f32::consts::FRAC_1_SQRT_2; 2], "{mode:?}");
+        }
+    }
+
+    #[test]
     fn sq8_rejects_dimension_mismatch_and_nonfinite_minimum_independently() {
         let mut bytes = Vec::new();
         QuantVec::from_f32(&[-1.0, 1.0], Quantization::Sq8).encode(&mut bytes);

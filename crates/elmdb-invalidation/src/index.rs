@@ -38,13 +38,8 @@ struct BitSet {
 
 impl BitSet {
     fn reset(&mut self, num_bits: usize) {
-        let needed = num_bits.div_ceil(64);
-        if self.words.len() < needed {
-            self.words.resize(needed, 0);
-        }
-        for w in &mut self.words[..needed] {
-            *w = 0;
-        }
+        self.words.clear();
+        self.words.resize(num_bits.div_ceil(64), 0);
     }
 
     #[inline]

@@ -463,9 +463,7 @@ impl WatchScheduler {
             if wait == 0 {
                 due_count += 1;
                 let key = (slot.dirty_since_ms.unwrap_or(0), id);
-                if best_due.is_none_or(|cur| key < cur) {
-                    best_due = Some(key);
-                }
+                best_due = Some(best_due.map_or(key, |cur| cur.min(key)));
             } else {
                 min_delay = Some(min_delay.map_or(wait, |cur| cur.min(wait)));
             }

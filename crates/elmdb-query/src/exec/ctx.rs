@@ -517,6 +517,7 @@ pub(super) fn precompile_filter_regexes(expr: &FilterExpr, cache: &mut FxHashMap
         FilterExpr::Eq(..)
         | FilterExpr::Ne(..)
         | FilterExpr::In(..)
+        | FilterExpr::SameIds { .. }
         | FilterExpr::Range { .. }
         | FilterExpr::IsPresent(..)
         | FilterExpr::IsNull(..)

@@ -320,6 +320,7 @@ pub(crate) fn match_compound_value_index_def(
                 FilterExpr::Eq(..)
                 | FilterExpr::Ne(..)
                 | FilterExpr::In(..)
+                | FilterExpr::SameIds { .. }
                 | FilterExpr::Range { .. }
                 | FilterExpr::IsPresent(..)
                 | FilterExpr::IsNull(..)
@@ -1072,6 +1073,7 @@ fn compute_strategy<R: KvRead>(
                                 }
                             }
                             FilterExpr::Ne(..)
+                            | FilterExpr::SameIds { .. }
                             | FilterExpr::IsPresent(..)
                             | FilterExpr::HasLink { .. }
                             | FilterExpr::And(..)

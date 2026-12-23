@@ -1465,3 +1465,117 @@ fn resume_reserves_scratch_and_retains_only_the_decoded_key() {
         assert_eq!(run(scratch + retained).unwrap(), (expected, retained));
     }
 }
+
+#[test]
+fn an_equality_on_references_asks_for_each_stored_form_of_the_ids() {
+    let list = |of: serde_json::Value| serde_json::json!({ "type": "list", "of": of });
+    let owner = serde_json::json!({ "type": "ref", "to": ["User"], "onDelete": "restrict" });
+    let raw = serde_json::from_value(serde_json::json!({
+        "types": {
+            "User": {},
+            "Doc": { "fields": {
+                "name": { "type": "string", "optional": true },
+                "owner": owner,
+                "owners": list(owner.clone()),
+                "teams": list(list(owner.clone())),
+            } },
+        },
+        "relations": {},
+    }))
+    .unwrap();
+    let (schema, _) = elmdb_engine::CompiledSchema::compile(&raw, None).unwrap();
+    let scope = schema.type_by_name("Doc").unwrap();
+    let id_of = |name: &str| scope.field_by_name(name).unwrap().id;
+    let (name, owner, owners, teams) = (id_of("name"), id_of("owner"), id_of("owners"), id_of("teams"));
+    // The IDs a to e exist, with the keys 1 to 5.
+    let compile = |filter: serde_json::Value, literals: &[CanonicalValue]| {
+        let filter: QueryFilter = serde_json::from_value(filter).unwrap();
+        let mut find = |id: &str| Ok("abcde".find(id).map(|at| EntityKey(at as u64 + 1)));
+        compile::compile_filter(
+            &schema,
+            TypeScope::One(scope.id),
+            &filter,
+            &mut LiteralCursor::new(literals),
+            &mut find,
+        )
+    };
+    let equal = |field: &str, value: serde_json::Value| {
+        let filter = |op: &str| serde_json::json!({ "op": op, "field": field, "value": value });
+        // The opposite must exclude exactly what the equality matches.
+        let (equal, not_equal) = (compile(filter("eq"), &[]).unwrap(), compile(filter("ne"), &[]).unwrap());
+        let opposite = match equal.clone() {
+            FilterExpr::Eq(field, value) => FilterExpr::Ne(field, value),
+            equal => FilterExpr::Not(Box::new(equal)),
+        };
+        assert_eq!(not_equal, opposite);
+        // A caller of the binary protocol sends the same value outside the JSON.
+        assert_eq!(compile(filter("eq"), &[json_to_canonical(&value).unwrap()]).unwrap(), equal);
+        equal
+    };
+    let live = |key| CanonicalValue::EntityRef(key);
+    let bare = |id: &str| CanonicalValue::DanglingRef(id.into());
+    let array = |items: &[CanonicalValue]| CanonicalValue::Array(items.to_vec());
+
+    assert_eq!(equal("name", serde_json::json!("a")), FilterExpr::Eq(name, CanonicalValue::String("a".into())));
+    assert_eq!(equal("owner", serde_json::Value::Null), FilterExpr::Eq(owner, CanonicalValue::Null));
+    assert_eq!(equal("owner", serde_json::json!("gone")), FilterExpr::Eq(owner, bare("gone")));
+    assert_eq!(equal("owner", serde_json::json!("b")), FilterExpr::In(owner, vec![live(2), bare("b")]));
+    assert_eq!(equal("owners", serde_json::json!([])), FilterExpr::Eq(owners, array(&[])));
+    assert_eq!(equal("owners", serde_json::json!(["gone"])), FilterExpr::Eq(owners, array(&[bare("gone")])));
+    assert_eq!(
+        equal("owners", serde_json::json!(["a", "gone", "b"])),
+        FilterExpr::In(
+            owners,
+            vec![
+                array(&[live(1), bare("gone"), live(2)]),
+                array(&[bare("a"), bare("gone"), live(2)]),
+                array(&[live(1), bare("gone"), bare("b")]),
+                array(&[bare("a"), bare("gone"), bare("b")]),
+            ]
+        )
+    );
+    assert_eq!(
+        equal("teams", serde_json::json!([["a"], [], ["b"]])),
+        FilterExpr::In(
+            teams,
+            vec![
+                array(&[array(&[live(1)]), array(&[]), array(&[live(2)])]),
+                array(&[array(&[bare("a")]), array(&[]), array(&[live(2)])]),
+                array(&[array(&[live(1)]), array(&[]), array(&[bare("b")])]),
+                array(&[array(&[bare("a")]), array(&[]), array(&[bare("b")])]),
+            ]
+        )
+    );
+
+    // Four references make 16 lists. A fifth would double them, and so does the same one twice.
+    let four = serde_json::json!(["a", "b", "gone", "c", "a"]);
+    let FilterExpr::In(_, forms) = equal("owners", four.clone()) else { panic!("four references are listed") };
+    assert_eq!(forms.iter().map(|form| format!("{form:?}")).collect::<std::collections::BTreeSet<_>>().len(), 16);
+    let five = [live(1), live(2), live(3), live(4), live(5)];
+    let same_ids = |field, live, bare| FilterExpr::SameIds { field, live, bare };
+    let five_owners = same_ids(owners, array(&five), array(&["a", "b", "c", "d", "e"].map(bare)));
+    assert_eq!(equal("owners", serde_json::json!(["a", "b", "c", "d", "e"])), five_owners);
+    assert_eq!(
+        equal("teams", serde_json::json!([["a", "b", "c"], ["d", "e"]])),
+        same_ids(
+            teams,
+            array(&[array(&five[..3]), array(&five[3..])]),
+            array(&[array(&["a", "b", "c"].map(bare)), array(&["d", "e"].map(bare))]),
+        )
+    );
+
+    let any_of = |field: &str, values: serde_json::Value| {
+        compile(serde_json::json!({ "op": "in", "field": field, "values": values }), &[]).unwrap()
+    };
+    assert_eq!(
+        any_of("owner", serde_json::json!(["a", "gone", "b"])),
+        FilterExpr::In(owner, vec![live(1), bare("a"), bare("gone"), live(2), bare("b")])
+    );
+    assert_eq!(
+        any_of("owners", serde_json::json!([["a"], ["a", "b", "c", "d", "e"], ["gone"]])),
+        FilterExpr::Or(vec![
+            five_owners,
+            FilterExpr::In(owners, vec![array(&[live(1)]), array(&[bare("a")]), array(&[bare("gone")])]),
+        ])
+    );
+}

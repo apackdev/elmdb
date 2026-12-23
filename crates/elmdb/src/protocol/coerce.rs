@@ -235,8 +235,71 @@ pub(super) struct FilterField<'a> {
     kind: &'a FieldKind,
     /// Kinds of other types in scope that differ from `kind`, such as an enum with other members.
     others: Vec<&'a FieldKind>,
-    /// Whether a row in scope can keep the bare ID of a destroyed target.
-    may_dangle: bool,
+}
+
+/// How a field may store a value that it is compared with.
+///
+/// An ID in it has two forms. A reference holds its target's key. When the target is destroyed, a row may
+/// keep the bare ID, and it keeps it even if a new entity takes that ID. Both read as the same ID. This can
+/// happen under every `onDelete`: nothing guards the references of a type or field while it is archived, and
+/// it may return with them.
+pub(super) enum StoredForms {
+    /// Every form, first the one in which each existing ID is a reference.
+    Listed(Vec<CanonicalValue>),
+    /// A list of too many references to write out every mix of the two forms.
+    SameIds { live: CanonicalValue, bare: CanonicalValue },
+}
+
+impl StoredForms {
+    /// Up to this many references are written out, as 16 values at most.
+    const MAX_LISTED_REFS: usize = 4;
+
+    /// `live` has a reference for each existing ID, and `bare` has the IDs themselves.
+    fn new(live: CanonicalValue, bare: CanonicalValue) -> Self {
+        if ids_in_two_forms(&live, &bare) > Self::MAX_LISTED_REFS {
+            return Self::SameIds { live, bare };
+        }
+        Self::Listed(every_form(&live, &bare))
+    }
+
+    /// The filter for rows that store any of the forms.
+    pub(super) fn into_filter(self, field: FieldId) -> FilterExpr {
+        match self {
+            Self::Listed(mut forms) if forms.len() == 1 => FilterExpr::Eq(field, forms.remove(0)),
+            Self::Listed(forms) => FilterExpr::In(field, forms),
+            Self::SameIds { live, bare } => FilterExpr::SameIds { field, live, bare },
+        }
+    }
+}
+
+fn ids_in_two_forms(live: &CanonicalValue, bare: &CanonicalValue) -> usize {
+    match (live, bare) {
+        (CanonicalValue::Array(live), CanonicalValue::Array(bare)) => {
+            live.iter().zip(bare).map(|(live, bare)| ids_in_two_forms(live, bare)).sum()
+        }
+        _ => usize::from(live != bare),
+    }
+}
+
+fn every_form(live: &CanonicalValue, bare: &CanonicalValue) -> Vec<CanonicalValue> {
+    match (live, bare) {
+        (CanonicalValue::Array(live), CanonicalValue::Array(bare)) => {
+            let mut lists = vec![Vec::with_capacity(live.len())];
+            for (live, bare) in live.iter().zip(bare) {
+                let mut forms = every_form(live, bare);
+                let first = forms.remove(0);
+                let mut others = Vec::new();
+                for form in forms {
+                    others.extend(lists.iter().map(|list| [list.as_slice(), std::slice::from_ref(&form)].concat()));
+                }
+                lists.iter_mut().for_each(|list| list.push(first.clone()));
+                lists.append(&mut others);
+            }
+            lists.into_iter().map(CanonicalValue::Array).collect()
+        }
+        _ if live == bare => vec![live.clone()],
+        _ => vec![live.clone(), bare.clone()],
+    }
 }
 
 pub(super) fn resolve_filter_field<'a>(
@@ -246,50 +309,38 @@ pub(super) fn resolve_filter_field<'a>(
 ) -> Result<FilterField<'a>> {
     let (id, kind) = resolve_field_def(schema, scope, name)?;
     let mut others: Vec<&FieldKind> = Vec::new();
-    let mut may_dangle = false;
     for tdef in schema.types.iter().filter(|t| scope.includes(t.id)) {
         let Some(other) = tdef.field_by_name(name).map(|f| &f.kind) else { continue };
         if other != kind && !others.contains(&other) {
             others.push(other);
         }
-        // Destroying a target always leaves its ID in rows of an archived type.
-        may_dangle |= matches!(other, FieldKind::Ref { on_delete, .. }
-            if tdef.archived || *on_delete == elmdb_engine::OnDeletePolicy::AllowDangling);
     }
-    Ok(FilterField { id, name, kind, others, may_dangle })
+    Ok(FilterField { id, name, kind, others })
 }
 
 impl FilterField<'_> {
     /// Reads a value that the field is compared with for equality. A value that no type in scope can
     /// store is a mistake in the query, so it fails instead of matching nothing. Null stands for an
     /// absent value of any kind.
-    ///
-    /// The second value is another stored form of the same ID: when a new entity takes the ID of a
-    /// destroyed one, a row that referred to the old entity keeps the bare ID. Both read as that ID.
     pub(super) fn equal_to<F>(
         &self,
         json: &serde_json::Value,
         lit: &mut LiteralCursor<'_>,
         resolve_ext_id: &mut F,
-    ) -> Result<(CanonicalValue, Option<CanonicalValue>)>
+    ) -> Result<StoredForms>
     where
         F: FnMut(&str) -> Result<Option<EntityKey>>,
     {
         let given = lit.next_literal(json);
         let value = self.coerce(json, lit, resolve_ext_id)?;
-        if matches!(value, CanonicalValue::Null) || self.kinds().any(|kind| can_store(kind, &value)) {
-            let bare = match (&value, given) {
-                (CanonicalValue::EntityRef(_), Literal::Json(serde_json::Value::String(id)))
-                | (CanonicalValue::EntityRef(_), Literal::Canonical(CanonicalValue::String(id)))
-                    if self.may_dangle =>
-                {
-                    Some(CanonicalValue::DanglingRef(id.clone()))
-                }
-                _ => None,
-            };
-            return Ok((value, bare));
+        if !matches!(value, CanonicalValue::Null) && !self.kinds().any(|kind| can_store(kind, &value)) {
+            return Err(self.unexpected(ErrorCode::InvalidArgument, given, ""));
         }
-        Err(self.unexpected(ErrorCode::InvalidArgument, given, ""))
+        if !self.kind.contains_ref() {
+            return Ok(StoredForms::Listed(vec![value]));
+        }
+        let bare = given.coerce(self.kind, &mut |_| Ok(None))?;
+        Ok(StoredForms::new(value, bare))
     }
 
     /// Reads one end of a range. It only has to compare with stored values, so `2.5` may bound an
@@ -677,6 +728,18 @@ where
 pub(super) enum Literal<'a> {
     Json(&'a serde_json::Value),
     Canonical(&'a CanonicalValue),
+}
+
+impl Literal<'_> {
+    fn coerce<F>(self, kind: &FieldKind, resolve_ext_id: &mut F) -> Result<CanonicalValue>
+    where
+        F: FnMut(&str) -> Result<Option<EntityKey>>,
+    {
+        match self {
+            Self::Json(value) => coerce_json_for_field(value, kind, resolve_ext_id),
+            Self::Canonical(value) => coerce_canonical_for_field(value, kind, resolve_ext_id),
+        }
+    }
 }
 
 pub(super) struct LiteralCursor<'a> {

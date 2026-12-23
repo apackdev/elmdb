@@ -192,6 +192,7 @@ pub(super) fn estimate_conjunct_cost<R: KvRead>(
         }
         FilterExpr::Contains(_, _) | FilterExpr::Regex(_, _) => Ok(RESIDUAL_COST),
         FilterExpr::Range { .. }
+        | FilterExpr::SameIds { .. }
         | FilterExpr::HasLink { target: None, .. }
         | FilterExpr::And(..)
         | FilterExpr::Or(..)
@@ -368,7 +369,7 @@ pub(super) fn eval_filter<R: KvRead>(
                     Range { field, .. } | StartsWith(field, _) => (3, *field),
                     Ne(field, _) | IsPresent(field) => (4, *field),
                     Contains(field, _) | Regex(field, _) => (5, *field),
-                    HasLink { .. } | And(_) | Or(_) | Not(_) => (6, FieldId(0)),
+                    SameIds { .. } | HasLink { .. } | And(_) | Or(_) | Not(_) => (6, FieldId(0)),
                 }
             });
         }
@@ -867,6 +868,7 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
             Ok(Some((keys, false, format!("ValueIsPresent({})", idx.name))))
         }
         FilterExpr::Ne(..)
+        | FilterExpr::SameIds { .. }
         | FilterExpr::HasLink { target: None, .. }
         | FilterExpr::And(..)
         | FilterExpr::Or(..)
@@ -1003,6 +1005,7 @@ impl RowFilter {
                 FilterExpr::Not(inner) => prepare(inner),
                 FilterExpr::Eq(..)
                 | FilterExpr::Ne(..)
+                | FilterExpr::SameIds { .. }
                 | FilterExpr::Range { .. }
                 | FilterExpr::IsPresent(..)
                 | FilterExpr::IsNull(..)
@@ -1068,6 +1071,12 @@ fn eval_prepared<'a, R: KvRead>(
             Ok(sorted_values_contain(targets, val))
         })?
         .unwrap_or(false)),
+        FilterExpr::SameIds { field, live, bare } => {
+            Ok(eval_predicate_field(ctx, key, *field, lazy_row, |val_opt, _| {
+                Ok(matches!(val_opt, Some(ValueView::Canon(stored)) if shows_same_ids(stored, live, bare)))
+            })?
+            .unwrap_or(false))
+        }
         FilterExpr::Range { field, low, high } => {
             Ok(eval_predicate_field(ctx, key, *field, lazy_row, |val_opt, _| {
                 let Some(val) = val_opt else { return Ok(false) };

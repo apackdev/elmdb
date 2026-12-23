@@ -253,3 +253,187 @@ fn a_watch_follows_an_id_through_removal_and_reuse() {
         }
     }
 }
+
+/// Every list of these IDs with up to `max` items.
+fn lists_of(ids: &[&str], max: usize) -> Vec<Vec<String>> {
+    let mut lists = vec![vec![]];
+    let mut longest = lists.clone();
+    for _ in 0..max {
+        longest = longest
+            .iter()
+            .flat_map(|list: &Vec<String>| ids.iter().map(|id| [list.as_slice(), &[(*id).to_owned()]].concat()))
+            .collect();
+        lists.extend(longest.iter().cloned());
+    }
+    lists
+}
+
+fn fields_of(db: &Database, field: &str) -> BTreeMap<String, Value> {
+    let QueryAnswerBody::Rows { rows } = run(db, json!([]), json!({"kind":"rows"})).body else { panic!("rows") };
+    rows.into_iter().map(|row| (row.id, row.fields.get(field).cloned().unwrap_or(Value::Null))).collect()
+}
+
+/// Checks `eq`, `ne`, `in` and their counts for a value against what the rows show.
+fn check_filters_on(db: &Database, field: &str, value: &Value, context: &str) {
+    let rows = fields_of(db, field);
+    let shows = |equal: bool| -> Vec<String> {
+        rows.iter().filter(|(_, shown)| (*shown == value) == equal).map(|(id, _)| id.clone()).collect()
+    };
+    let eq = json!({"op":"eq","field":field,"value":value});
+    let filters = [
+        (eq.clone(), true),
+        (json!({"op":"in","field":field,"values":[value]}), true),
+        (json!({"op":"or","filters":[eq, eq]}), true),
+        (json!({"op":"ne","field":field,"value":value}), false),
+        (json!({"op":"not","filter":eq}), false),
+    ];
+    for (filter, equal) in filters {
+        assert_eq!(matching(db, &filter), shows(equal), "{context}: {filter}");
+        let count = run(db, json!([{"kind":"filter","expr":filter}]), json!({"kind":"count"})).body;
+        assert_eq!(count, QueryAnswerBody::Count { count: shows(equal).len() as u64 }, "{context}: {filter}");
+    }
+}
+
+#[test]
+fn a_filter_on_a_list_of_references_matches_every_row_that_shows_the_list() {
+    let also = json!({"kind":"value","fields":["also"]});
+    let by_role = json!({"kind":"value","fields":["role","also"]});
+    for indexes in [json!({}), json!({"also":also}), json!({"by_role":by_role})] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path(), indexes.clone());
+        let list = |ids: &[String]| CanonicalValue::Array(ids.iter().map(|id| text(id)).collect());
+        let rows = lists_of(&["a", "b"], 3);
+        let write = |prefix: &str| {
+            let ops: Vec<_> = rows
+                .iter()
+                .enumerate()
+                .map(|(i, ids)| WireOp::Create {
+                    type_name: "Message".into(),
+                    external_id: Some(format!("{prefix}{i:02}")),
+                    fields: vec![("also".into(), list(ids)), ("role".into(), text("user"))],
+                })
+                .collect();
+            db.execute_batch(&ops).unwrap();
+        };
+        db.execute_batch(&[chat("a"), chat("b"), chat("c")]).unwrap();
+        write("before");
+        // Rows with the bare form of `a` beside a reference to `b`, and then with the bare form of both.
+        for reused in ["a", "b"] {
+            db.execute_batch(&[WireOp::Destroy { target: ext(reused) }]).unwrap();
+            db.execute_batch(&[chat(reused)]).unwrap();
+            write(&format!("since_{reused}"));
+        }
+        for ids in lists_of(&["a", "b", "c", "gone"], 3) {
+            check_filters_on(&db, "also", &json!(ids), &indexes.to_string());
+        }
+    }
+}
+
+#[test]
+fn a_filter_on_a_long_list_of_references_matches_every_row_that_shows_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path(), json!({"also":{"kind":"value","fields":["also"]}}));
+    let ids: Vec<String> = (0..12).map(|i| format!("c{i:02}")).collect();
+    db.execute_batch(&ids.iter().map(|id| chat(id)).collect::<Vec<_>>()).unwrap();
+    let list = |ids: &[String]| CanonicalValue::Array(ids.iter().map(|id| text(id)).collect());
+    let write = |id: String, ids: &[String]| {
+        let fields = vec![("also".into(), list(ids))];
+        db.execute_batch(&[WireOp::Create { type_name: "Message".into(), external_id: Some(id), fields }]).unwrap();
+    };
+    let mut other = ids.clone();
+    other.swap(0, 11);
+    for (i, id) in ids.iter().enumerate() {
+        write(format!("same{i:02}"), &ids);
+        write(format!("short{i:02}"), &ids[..11]);
+        write(format!("other{i:02}"), &other);
+        if i % 3 == 0 {
+            db.execute_batch(&[WireOp::Destroy { target: ext(id) }]).unwrap();
+            db.execute_batch(&[chat(id)]).unwrap();
+        }
+    }
+    for shown in [&ids[..], &ids[..11], &ids[..5], &ids[..4], &other[..], &ids[1..]] {
+        check_filters_on(&db, "also", &json!(shown), "long");
+    }
+    let either = json!({"op":"in","field":"also","values":[ids, ids[..2], other]});
+    assert_eq!(matching(&db, &either).len(), 24);
+}
+
+#[test]
+fn a_filter_matches_the_references_that_a_type_or_field_returned_with() {
+    let owner = |policy: &str| json!({"type":"ref","to":["Person"],"onDelete":policy});
+    let ready = || OpenOptions {
+        build_policy: BuildPolicy::EagerInSchemaChange,
+        unsafe_test_no_sync: true,
+        ..Default::default()
+    };
+    let person = |id: &str| WireOp::Create { type_name: "Person".into(), external_id: Some(id.into()), fields: vec![] };
+    for policy in ["restrict", "setNull", "allowDangling"] {
+        for indexed in [false, true] {
+            for removed in ["type", "field"] {
+                let context = format!("{policy}, indexed: {indexed}, removed: {removed}");
+                let schema = |with_type: bool, with_fields: bool| {
+                    let mut message = json!({"fields": {"title": {"type":"string","optional":true}}});
+                    if with_fields {
+                        message["fields"]["owner"] = owner(policy);
+                        message["fields"]["owner"]["optional"] = json!(true);
+                        message["fields"]["owners"] = json!({"type":"list","of":owner(policy),"optional":true});
+                        if indexed {
+                            message["indexes"] = json!({
+                                "owner": {"kind":"value","fields":["owner"]},
+                                "owners": {"kind":"value","fields":["owners"]}
+                            });
+                        }
+                    }
+                    let mut types = json!({"Person": {"fields": {}}});
+                    if with_type {
+                        types["Message"] = message;
+                    }
+                    serde_json::from_value(json!({"types": types, "relations": {}})).unwrap()
+                };
+                let dir = tempfile::tempdir().unwrap();
+                let db = Database::open(dir.path(), ready()).unwrap();
+                db.set_schema(&schema(true, true)).unwrap();
+                let write = |id: &str, owner: &str| {
+                    let list = CanonicalValue::Array(vec![text(owner), text("q")]);
+                    let fields = vec![("owner".into(), text(owner)), ("owners".into(), list)];
+                    let external_id = Some(id.into());
+                    db.execute_batch(&[WireOp::Create { type_name: "Message".into(), external_id, fields }]).unwrap();
+                };
+                db.execute_batch(&[person("p"), person("q")]).unwrap();
+                write("old", "p");
+                write("other", "q");
+                db.set_schema(&if removed == "type" { schema(false, false) } else { schema(true, false) }).unwrap();
+                db.execute_batch(&[WireOp::Destroy { target: ext("p") }]).unwrap();
+                db.set_schema(&schema(true, true)).unwrap();
+                db.execute_batch(&[person("p")]).unwrap();
+                write("new", "p");
+
+                assert_eq!(matching(&db, &json!({"op":"eq","field":"owner","value":"p"})), ["new", "old"], "{context}");
+                for id in ["p", "q", "gone"] {
+                    check_filters_on(&db, "owner", &json!(id), &context);
+                    check_filters_on(&db, "owners", &json!([id, "q"]), &context);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_count_of_other_references_needs_no_rows_while_no_row_has_the_bare_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path(), json!({"chat":{"kind":"value","fields":["chat"]}}));
+    db.execute_batch(&[chat("a"), chat("b")]).unwrap();
+    for i in 0..10 {
+        db.execute_batch(&[message(&format!("m{i}"), if i < 3 { "a" } else { "b" }, i)]).unwrap();
+    }
+    let count = || {
+        let steps = json!([{"kind":"filter","expr":{"op":"ne","field":"chat","value":"a"}}]);
+        let answer = run(&db, steps, json!({"kind":"count"}));
+        let explain = answer.explain.unwrap();
+        (answer.body, explain["rows_scanned"].as_u64().unwrap())
+    };
+    assert_eq!(count(), (QueryAnswerBody::Count { count: 7 }, 0));
+    db.execute_batch(&[WireOp::Destroy { target: ext("a") }]).unwrap();
+    db.execute_batch(&[chat("a"), message("new", "b", 11)]).unwrap();
+    assert_eq!(count().0, QueryAnswerBody::Count { count: 8 });
+}

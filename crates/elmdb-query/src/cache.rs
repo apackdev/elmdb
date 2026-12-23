@@ -106,6 +106,7 @@ pub enum FilterShape {
         field: FieldId,
         bucket: InBucket,
     },
+    SameIds(FieldId),
     Range {
         field: FieldId,
         has_low: bool,
@@ -237,6 +238,7 @@ fn shape_filter(expr: &FilterExpr) -> FilterShape {
         },
         FilterExpr::Ne(field, val) => FilterShape::Ne { field: *field, is_null: matches!(val, CanonicalValue::Null) },
         FilterExpr::In(field, vals) => FilterShape::In { field: *field, bucket: bucket_len(vals.len()) },
+        FilterExpr::SameIds { field, .. } => FilterShape::SameIds(*field),
         FilterExpr::Range { field, low, high } => FilterShape::Range {
             field: *field,
             has_low: low.is_some(),

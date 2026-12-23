@@ -225,6 +225,12 @@ fn oracle_eval_expr<R: KvRead>(
         FilterExpr::Eq(f, v) => row_fields.get(f).is_some_and(|rv| oracle_eq(rv, v)),
         FilterExpr::Ne(f, v) => row_fields.get(f).is_none_or(|rv| !oracle_eq(rv, v)),
         FilterExpr::In(f, vs) => row_fields.get(f).is_some_and(|rv| vs.iter().any(|v| oracle_eq(rv, v))),
+        FilterExpr::SameIds { field, live, bare } => match (row_fields.get(field), live, bare) {
+            (Some(CanonicalValue::Array(row)), CanonicalValue::Array(live), CanonicalValue::Array(bare)) => {
+                row.len() == live.len() && (0..row.len()).all(|i| row[i] == live[i] || row[i] == bare[i])
+            }
+            _ => false,
+        },
         FilterExpr::Range { field, low, high } => {
             let Some(rv) = row_fields.get(field) else { return false };
             if let Some((lv, inc)) = low {

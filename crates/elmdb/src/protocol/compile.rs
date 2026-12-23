@@ -486,29 +486,32 @@ where
     Ok(match expr {
         QueryFilter::Eq { field, value } => {
             let field = resolve_filter_field(schema, scope, field)?;
-            match field.equal_to(value, lit, resolve_ext_id)? {
-                (value, None) => FilterExpr::Eq(field.id, value),
-                (value, Some(bare)) => FilterExpr::In(field.id, vec![value, bare]),
-            }
+            field.equal_to(value, lit, resolve_ext_id)?.into_filter(field.id)
         }
         QueryFilter::Ne { field, value } => {
             let field = resolve_filter_field(schema, scope, field)?;
-            match field.equal_to(value, lit, resolve_ext_id)? {
-                (value, None) => FilterExpr::Ne(field.id, value),
-                (value, Some(bare)) => {
-                    FilterExpr::And(vec![FilterExpr::Ne(field.id, value), FilterExpr::Ne(field.id, bare)])
-                }
+            match field.equal_to(value, lit, resolve_ext_id)?.into_filter(field.id) {
+                FilterExpr::Eq(field, value) => FilterExpr::Ne(field, value),
+                equal => FilterExpr::Not(Box::new(equal)),
             }
         }
         QueryFilter::In { field, values } => {
             let field = resolve_filter_field(schema, scope, field)?;
-            let mut vs = Vec::with_capacity(values.len());
+            let mut listed = Vec::with_capacity(values.len());
+            let mut others = Vec::new();
             for v in values {
-                let (value, bare) = field.equal_to(v, lit, resolve_ext_id)?;
-                vs.push(value);
-                vs.extend(bare);
+                match field.equal_to(v, lit, resolve_ext_id)? {
+                    StoredForms::Listed(forms) => listed.extend(forms),
+                    same_ids => others.push(same_ids.into_filter(field.id)),
+                }
             }
-            FilterExpr::In(field.id, vs)
+            let listed = FilterExpr::In(field.id, listed);
+            if others.is_empty() {
+                listed
+            } else {
+                others.push(listed);
+                FilterExpr::Or(others)
+            }
         }
         QueryFilter::Range { field, low, high } => {
             let field = resolve_filter_field(schema, scope, field)?;

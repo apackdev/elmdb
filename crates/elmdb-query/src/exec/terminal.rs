@@ -971,7 +971,8 @@ fn expr_has_only_finite_floats(expr: &FilterExpr) -> bool {
             low.as_ref().is_none_or(|(v, _)| value_has_only_finite_floats(v))
                 && high.as_ref().is_none_or(|(v, _)| value_has_only_finite_floats(v))
         }
-        FilterExpr::IsNull(_)
+        FilterExpr::SameIds { .. }
+        | FilterExpr::IsNull(_)
         | FilterExpr::IsPresent(_)
         | FilterExpr::StartsWith(_, _)
         | FilterExpr::Contains(_, _)

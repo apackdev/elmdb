@@ -2072,6 +2072,43 @@ mod ring_budget_tests {
     }
 
     #[test]
+    fn a_commit_elsewhere_that_only_changed_links_wakes_watches_on_all_entities_and_missing_ids() {
+        let schema = empty_schema();
+        let epoch = schema.epoch;
+        let summary = |touched_rel_kinds| CrossProcCommitSummary {
+            seq: 1,
+            prev_seq: 0,
+            schema_epoch: epoch,
+            touched_types: vec![],
+            touched_rel_kinds,
+            touched_entities: None,
+        };
+        let mut all = ReadSet::new();
+        all.record_all_entities();
+        let mut missing = ReadSet::new();
+        missing.record_absent_id();
+        let reads = [(WatchId(1), &all), (WatchId(2), &missing)];
+
+        // The journal does not say what a commit created, so every one that wrote something counts.
+        for (touched, stale) in [(vec![RelKindId(1)], true), (vec![], false)] {
+            let mut live = InvalidationIndex::new(0, epoch);
+            for (id, read) in reads {
+                assert!(!live.register_after_read(id, 0, epoch, read, &schema).0);
+            }
+            let mut woken = live.apply_cross_proc_summary(&schema, &summary(touched.clone()));
+            woken.sort_unstable();
+            assert_eq!(woken, if stale { vec![WatchId(1), WatchId(2)] } else { vec![] });
+
+            // The same for reads that started before the commit and are registered after it.
+            let mut late = InvalidationIndex::new(0, epoch);
+            assert!(late.apply_cross_proc_summary(&schema, &summary(touched)).is_empty());
+            for (id, read) in reads {
+                assert_eq!(late.register_after_read(id, 0, epoch, read, &schema).0, stale, "{id:?}");
+            }
+        }
+    }
+
+    #[test]
     fn cross_proc_summary_accounts_for_touched_entities_and_oversized_barrier() {
         let schema = empty_schema();
         let epoch = schema.epoch;

@@ -281,8 +281,7 @@ impl LastReading {
                 // An epoch began since the head was read, perhaps with a recovery.
                 continue;
             }
-            // Where the journal begins is either a commit or before every commit of its epoch.
-            reading.history.learn(from, from != before || before == after, &commits);
+            reading.history.learn(from, begins_at_a_commit(from, before, after), &commits);
             if commits.is_empty() {
                 // Nothing followed `after`, which Hardwood can tell without the journal. What follows is added to this,
                 // unless what is kept goes further back.
@@ -325,6 +324,13 @@ impl LastReading {
             None => Ok(self.window(db, seq)?.known().is_some()),
         }
     }
+}
+
+/// Whether the history holds `from`, after which a reading began that was asked for the commits after `after`. It would
+/// have begun after `before`, which is `after` itself or the number right before it, which no commit may have.
+fn begins_at_a_commit(from: Seq, before: Seq, after: Seq) -> bool {
+    // Where the journal begins is either a commit or before every commit of its epoch.
+    from != before || before == after
 }
 
 /// Every commit after `after`, oldest first, or `None` if the journal no longer holds them all.
@@ -396,6 +402,31 @@ mod tests {
     }
 
     #[test]
+    fn what_ranges_take_counts_the_room_of_every_map_and_list() {
+        let mut ranges = Ranges::new();
+        let commit = size_of::<CommitChange>();
+        assert_eq!(size_of_ranges(&ranges), commit);
+        ranges.names((Bound::Included(b"made".to_vec()), Bound::Unbounded));
+        let catalog = 4 * size_of::<KeyRange>() + 4;
+        assert_eq!(size_of_ranges(&ranges), commit + catalog);
+
+        let entry = size_of::<(Vec<u8>, Vec<KeyRange>)>();
+        // Each tree has a name of one byte and one range with two ends of two bytes.
+        let tree = 1 + 4 * size_of::<KeyRange>() + 4;
+        for (trees, room) in (1u8..=12).zip([11; 11].into_iter().chain([22])) {
+            ranges.range(&[trees], (Bound::Included(b"ab".to_vec()), Bound::Excluded(b"cd".to_vec())));
+            let expected = commit + catalog + room * entry + usize::from(trees) * tree;
+            assert_eq!(size_of_ranges(&ranges), expected, "{trees} trees");
+        }
+        // A list of five has outgrown the room for four.
+        for n in 1..5u8 {
+            ranges.range(&[1], (Bound::Included(vec![b'd', n]), Bound::Excluded(vec![b'd', n, 0])));
+        }
+        let expected = commit + catalog + 22 * entry + 12 * tree + size_of::<KeyRange>() + 4 * 5;
+        assert_eq!(size_of_ranges(&ranges), expected);
+    }
+
+    #[test]
     fn a_reading_serves_until_the_head_moves_and_remembers_what_was_trimmed() {
         let window = Arc::new(ChangeWindow::new(seq(2), seq(4), vec![(seq(4), key(b"a", b"4"))], KEPT_BYTES));
         let mut reading = Reading { window: Some(window), trimmed_through: Some(seq(1)), ..Reading::default() };
@@ -461,6 +492,14 @@ mod tests {
         for place in 2..50u32 {
             assert!(window.meets(seq(place - 1), &key(b"a", &place.to_be_bytes())));
         }
+    }
+
+    #[test]
+    fn a_reading_begins_at_a_commit_unless_it_begins_right_before_the_one_asked_about() {
+        assert!(begins_at_a_commit(seq(5), seq(5), seq(5)), "a commit of the newest epoch");
+        assert!(!begins_at_a_commit(seq(4), seq(4), seq(5)), "nothing says that there is a commit 4");
+        assert!(begins_at_a_commit(seq(5), seq(4), seq(5)), "the journal begins right after the one asked about");
+        assert!(begins_at_a_commit(seq(2), seq(4), seq(5)), "it is read from where it begins");
     }
 
     #[test]

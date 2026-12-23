@@ -1234,6 +1234,63 @@ mod phase2_optimizer_tests {
     }
 
     #[test]
+    fn a_snapshot_cache_serves_only_its_own_store_snapshot_and_schema() {
+        let [scope, other] = [LockScopeId::fresh(), LockScopeId::fresh()];
+        let cache = SnapshotMetaCache::new(scope, 7, 3, 0);
+        assert!(cache.matches(scope, 7, 3));
+        for (scope, txnid, schema_epoch) in [(other, 7, 3), (scope, 6, 3), (scope, 8, 3), (scope, 7, 2), (scope, 7, 4)]
+        {
+            assert!(!cache.matches(scope, txnid, schema_epoch));
+        }
+    }
+
+    #[test]
+    fn documents_without_a_value_are_counted_in_its_index() {
+        use elmdb_engine::{Engine, RawField, RawFieldKind, RawIndex, RawIndexKind, RawSchema, RawType};
+        use elmdb_projections::{BuildPolicy, ProjectionRegistry};
+        use elmdb_sim::{SimClock, SimKvStore};
+        use elmdb_wire::WireOp;
+
+        let projections = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+        let eng = Engine::open_with_projections(SimKvStore::default(), SimClock::new(1), projections as _).unwrap();
+        let kind = RawIndexKind::Value {
+            fields: vec!["due".into()],
+            unique: false,
+            store_ext_id: true,
+            include: vec![],
+            preview_field: None,
+        };
+        let due = RawField { kind: RawFieldKind::Integer, optional: true, nullable: false };
+        let task = RawType {
+            fields: [("due".to_owned(), due)].into(),
+            indexes: [("dues".to_owned(), RawIndex { kind })].into(),
+            ..Default::default()
+        };
+        let types = [("Task".to_owned(), task)].into();
+        let (schema, _) = eng.set_schema(&RawSchema { types, relations: Default::default() }).unwrap();
+        let creates = [None, Some(1), None].map(|due| WireOp::Create {
+            type_name: "Task".into(),
+            external_id: None,
+            fields: due.map(|due| ("due".to_owned(), CanonicalValue::Int(due))).into_iter().collect(),
+        });
+        eng.execute_batch(&creates).unwrap();
+
+        let task = schema.type_by_name("Task").unwrap();
+        let due = task.field_by_name("due").unwrap().id;
+        let source = LogicalNode::Source(SourceSpec::Type { type_id: task.id, include_trashed: false });
+        for (expr, count) in [(FilterExpr::IsNull(due), 2), (FilterExpr::Eq(due, CanonicalValue::Int(1)), 1)] {
+            let filtered = LogicalNode::Filter { input: Box::new(source.clone()), expr };
+            let plan =
+                LogicalPlan::new(LogicalNode::Terminal { input: Box::new(filtered), terminal: TerminalSpec::Count });
+            let output = crate::exec::QueryEngine::default().execute(&eng, &plan, Default::default()).unwrap();
+            assert_eq!(output.result, crate::exec::QueryResult::Count(count));
+            assert_eq!(output.explain.access_path, "O1CountPushdown(dues)");
+            assert!(output.explain.count_pushdown);
+            assert_eq!(output.explain.rows_scanned, 0);
+        }
+    }
+
+    #[test]
     fn snapshot_meta_cache_order_index_and_not_ready_type_filter() {
         use elmdb_engine::catalog::{RawField, RawFieldKind, RawIndex, RawIndexKind, RawSchema, RawType};
         use elmdb_engine::{Engine, EntityKey};

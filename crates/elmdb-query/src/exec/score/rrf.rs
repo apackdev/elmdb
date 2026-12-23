@@ -320,9 +320,12 @@ pub(in crate::exec) fn assert_rank_windows<R: KvRead>(
         assert_eq!((c.known, c.upper), expected);
     }
 
-    // Never look up a key already present in the window or in the point cache.
+    // Never look up a key already present in the window or in the point cache,
+    // or one that can no longer reach the floor. A tie with the floor still can.
     let before_points = ctx.heap_used;
-    assert!(leg.resolve(ctx, &contenders, 0.0, 60.0)?);
+    assert!(!leg.resolve(ctx, &contenders, unseen.next_up(), 60.0)?);
+    assert_eq!(ctx.heap_used, before_points);
+    assert!(leg.resolve(ctx, &contenders, unseen, 60.0)?);
     assert_eq!(leg.points.len(), 1);
     assert_eq!(leg.points[0].0, outside);
     assert!(leg.points[0].1 > 0.0 && leg.points[0].1 <= unseen);

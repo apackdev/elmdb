@@ -2212,6 +2212,77 @@ mod phase2_graph_tests {
         }
     }
 
+    /// A sum of terms `m * 2^e` that fits an `i128` is also the nearest double to the exact one.
+    #[test]
+    fn an_exact_sum_is_rounded_once_at_the_end() {
+        fn check(terms: &[i128]) {
+            // `as f64` rounds to the nearest double, and to the even one of two that are as near.
+            let expected = terms.iter().sum::<i128>() as f64;
+            let mut sum = ExactSum::default();
+            assert!(terms.iter().all(|&term| term as f64 as i128 == term && sum.add(term as f64)));
+            assert_eq!(sum.try_total().map(f64::to_bits), Some(expected.to_bits()), "{terms:?}");
+        }
+        // The first two terms are halfway between two doubles, so the third decides.
+        let odd = (1 << 53) - 1;
+        for sign in [1, -1] {
+            for terms in [
+                [1 << 54, 2, 0],
+                [1 << 54, 6, 0],
+                [1 << 54, 2, 1],
+                [1 << 54, 2, -1],
+                [1 << 54, -2, 1],
+                [1 << 54, 6, -1],
+                [1 << 100, 1 << 47, 1],
+                [1 << 100, 1 << 47, -1],
+                [1 << 100, 3 << 47, 1],
+                [1 << 100, 3 << 47, -1],
+                [odd << 1, 1, 0],
+                [odd << 2, 2, 1],
+                [odd << 2, 2, -1],
+            ] {
+                check(&terms.map(|term| sign * term));
+            }
+        }
+        // This is held as 2^54, -8 and 2, which add up without a loss.
+        check(&[36028797018963968, -6, 27021597764222976, 27021597764222976, -72057594037927936]);
+        // This is held as -9 * 2^52, 4 and 1, where 4 is halfway between two doubles.
+        check(&[13510798882111488, 1, 4, -54043195528445952]);
+
+        let mut rng = elmdb_sim::SimRng::seeded(1);
+        for _ in 0..20_000 {
+            let len = 1 + rng.gen_range(5);
+            let term = |_| {
+                let digits = match rng.gen_range(3) {
+                    0 => 1 + rng.gen_range(7),
+                    1 => (1 << 52) + rng.gen_range(1 << 52),
+                    _ => 1 << rng.gen_range(53),
+                };
+                let shift = [0, 1, 2, 30, 52, 53, 54, 55, 60][rng.gen_range(9)];
+                let sign = [1, -1][rng.gen_range(2)];
+                sign * ((digits as i128) << shift)
+            };
+            check(&(0..len).map(term).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn leiden_ignores_links_without_weight() {
+        let graph = |offsets: [u32; 5], targets: &[u32], weights: &[f64]| CsrGraph {
+            keys: (1..=4).map(EntityKey).collect(),
+            offsets: offsets.into(),
+            targets: targets.into(),
+            weights: Some(weights.into()),
+        };
+        // The second links to itself and to the last, which links to the third. Its link to the first has no weight.
+        let without = graph([0, 0, 2, 2, 3], &[1, 3, 2], &[2.0, 2.0, 1.0]);
+        let with = graph([0, 0, 3, 3, 4], &[0, 1, 3, 2], &[0.0, 2.0, 2.0, 1.0]);
+        for seed in 0..20 {
+            let groups = leiden_communities(&with, 1.0, seed, 3, None).unwrap();
+            assert!(groups.contains(&vec![EntityKey(1)]), "seed {seed}: {groups:?}");
+            assert_eq!(groups, leiden_communities(&without, 1.0, seed, 3, None).unwrap(), "seed {seed}");
+        }
+    }
+
     #[test]
     fn similarity_any_include_trashed_skips_missing_entity_and_enforces_meta_cache_budget() {
         use elmdb_engine::{PackedRow, RelKey, RowHeader};
@@ -2264,6 +2335,7 @@ mod phase2_graph_tests {
         let ro = store.begin_read().unwrap();
         // With `SimilarityCandidates::Any` + `include_trashed: true`, dangling entity 99 must be excluded.
         let opts_inc = GraphBuildOpts { include_trashed: true, ..GraphBuildOpts::default() };
+        let mut entities_read = Vec::new();
         let j = jaccard_similar_tracked(
             &ro,
             &dbs,
@@ -2274,10 +2346,13 @@ mod phase2_graph_tests {
             10,
             &opts_inc,
             &mut |_, _| {},
-            &mut |_| {},
+            &mut |key| entities_read.push(key),
         )
         .unwrap();
         assert_eq!(j.iter().map(|&(k, _)| k).collect::<Vec<_>>(), vec![EntityKey(3)]);
+        // 99 is reported too, since the answer changes once it exists.
+        entities_read.sort_unstable();
+        assert_eq!(std::mem::take(&mut entities_read), [EntityKey(3), EntityKey(99)]);
         let aa = adamic_adar_similar_tracked(
             &ro,
             &dbs,
@@ -2288,10 +2363,12 @@ mod phase2_graph_tests {
             10,
             &opts_inc,
             &mut |_, _| {},
-            &mut |_| {},
+            &mut |key| entities_read.push(key),
         )
         .unwrap();
         assert_eq!(aa.iter().map(|&(k, _)| k).collect::<Vec<_>>(), vec![EntityKey(3)]);
+        entities_read.sort_unstable();
+        assert_eq!(entities_read, [EntityKey(3), EntityKey(99)]);
 
         // Exact boundary checks for `entity_meta_cached` (32 B), neighborhood (16 B), and candidate maps (32/48 B):
         // Isolated seed 4 (0 outgoing edges) inserts exactly 1 meta_cache entry = 32 B.

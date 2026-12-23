@@ -639,6 +639,35 @@ mod stage1c_plan_cache_tests {
         }
     }
 
+    /// Plans that differ only in how many values they look for, or in a prefix, share a strategy unless
+    /// the difference matters to it: none, one and several values, and a prefix too long for an index.
+    #[test]
+    fn plans_share_a_key_when_the_same_strategy_serves_them() {
+        let scope = LockScopeId::fresh();
+        let key = |input| {
+            let terminal = LogicalNode::Terminal { input: Box::new(input), terminal: TerminalSpec::Count };
+            PlanShapeKey::from_plan(scope, 1, 0, &LogicalPlan::new(terminal))
+        };
+        let filtered = |expr| {
+            let source = LogicalNode::Source(SourceSpec::Type { type_id: TypeId(1), include_trashed: false });
+            key(LogicalNode::Filter { input: Box::new(source), expr })
+        };
+        let any_of = |len: usize| filtered(FilterExpr::In(FieldId(1), vec![CanonicalValue::Int(7); len]));
+        let given =
+            |len: usize| key(LogicalNode::Source(SourceSpec::LiteralKeys(vec![elmdb_engine::EntityKey(7); len])));
+        for keys in [[0, 1, 2, 3].map(any_of), [0, 1, 2, 3].map(given)] {
+            let [none, one, two, three] = keys;
+            assert_eq!(two, three);
+            assert!(none != one && one != two && two != none);
+        }
+
+        let longest = elmdb_projections::MAX_VALUE_PART_BYTES;
+        let starts_with = |len: usize| filtered(FilterExpr::StartsWith(FieldId(1), "x".repeat(len)));
+        assert_eq!(starts_with(1), starts_with(longest));
+        assert_ne!(starts_with(longest), starts_with(longest + 1));
+        assert_eq!(starts_with(longest + 1), starts_with(longest + 2));
+    }
+
     #[test]
     fn plan_cache_isolates_scopes_evicts_per_scope_and_resets_versions_on_clear() {
         let cache = PlanCache::new(32);

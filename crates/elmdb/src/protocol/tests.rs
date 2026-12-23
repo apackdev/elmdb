@@ -1579,3 +1579,83 @@ fn an_equality_on_references_asks_for_each_stored_form_of_the_ids() {
         ])
     );
 }
+
+#[test]
+fn a_filter_that_no_stored_value_could_match_says_what_the_field_holds() {
+    let raw = serde_json::from_value(serde_json::json!({
+        "types": { "Doc": { "fields": {
+            "name": { "type": "string" },
+            "size": { "type": "integer" },
+            "state": { "type": "enum", "values": ["open", "closed"] },
+            "tags": { "type": "list", "of": { "type": "string" } },
+        } } },
+        "relations": {},
+    }))
+    .unwrap();
+    let (schema, _) = elmdb_engine::CompiledSchema::compile(&raw, None).unwrap();
+    let scope = schema.type_by_name("Doc").unwrap();
+    let id_of = |name: &str| scope.field_by_name(name).unwrap().id;
+    let (name, size, state, tags) = (id_of("name"), id_of("size"), id_of("state"), id_of("tags"));
+    let text = |value: &str| CanonicalValue::String(value.into());
+    let compile = |filter: serde_json::Value| {
+        let filter: QueryFilter = serde_json::from_value(filter).unwrap();
+        let literals = &mut LiteralCursor::new(&[]);
+        compile::compile_filter(&schema, TypeScope::One(scope.id), &filter, literals, &mut |_| Ok(None))
+    };
+    let refusal = |filter: serde_json::Value| {
+        let error = compile(filter).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidArgument, "{error}");
+        error.message
+    };
+
+    // A part of a text is looked for in the items of a list, but a prefix is not.
+    let contains = serde_json::json!({ "op": "contains", "field": "tags", "needle": "x" });
+    assert_eq!(compile(contains).unwrap(), FilterExpr::Contains(tags, "x".into()));
+    let regex = serde_json::json!({ "op": "regex", "field": "tags", "pattern": "x" });
+    assert_eq!(compile(regex).unwrap(), FilterExpr::Regex(tags, "x".into()));
+    let starts = |field: &str| serde_json::json!({ "op": "startsWith", "field": field, "prefix": "x" });
+    assert_eq!(compile(starts("name")).unwrap(), FilterExpr::StartsWith(name, "x".into()));
+    assert!(refusal(starts("tags")).starts_with("filter 'startsWith' on field 'tags' needs text, and the field is "));
+
+    let equal =
+        |field: &str, value: serde_json::Value| serde_json::json!({ "op": "eq", "field": field, "value": value });
+    assert_eq!(compile(equal("state", "open".into())).unwrap(), FilterExpr::Eq(state, text("open")));
+    let unknown_member = refusal(equal("state", "opened".into()));
+    assert!(unknown_member.starts_with("filter on field 'state' expects "), "{unknown_member}");
+    assert!(unknown_member.ends_with(", got \"opened\""), "{unknown_member}");
+
+    // A list equals a list of what it may hold.
+    let list = |item: serde_json::Value| equal("tags", vec![item].into());
+    assert_eq!(compile(list("x".into())).unwrap(), FilterExpr::Eq(tags, CanonicalValue::Array(vec![text("x")])));
+    assert!(refusal(list(3.into())).starts_with("filter on field 'tags' expects "));
+
+    // The value is shown in quotes, whole up to 80 bytes and never cut inside a character.
+    let shown = |value: String| {
+        let message = refusal(equal("state", value.into()));
+        message.split_once(", got ").unwrap().1.to_owned()
+    };
+    let quoted = |len: usize| "x".repeat(len - 2);
+    assert_eq!(shown(quoted(80)), format!("\"{}\"", quoted(80)));
+    assert_eq!(shown(quoted(81)), format!("\"{}…", "x".repeat(79)));
+    assert_eq!(shown(quoted(200)), format!("\"{}…", "x".repeat(79)));
+    assert_eq!(shown(format!("{}é{}", "x".repeat(78), "x".repeat(9))), format!("\"{}…", "x".repeat(78)));
+
+    // Alternatives for one field become a list of values. Those for several fields stay apart.
+    let any_of =
+        |filters: &[serde_json::Value]| compile(serde_json::json!({ "op": "or", "filters": filters })).unwrap();
+    let (named, sized) = (equal("name", "a".into()), equal("size", 3.into()));
+    let no_name = serde_json::json!({ "op": "isNull", "field": "name" });
+    let two_names = serde_json::json!({ "op": "in", "field": "name", "values": ["b", "c"] });
+    assert_eq!(
+        any_of(&[named.clone(), two_names, no_name]),
+        FilterExpr::In(name, vec![text("a"), text("b"), text("c"), CanonicalValue::Null])
+    );
+    assert_eq!(
+        any_of(&[named.clone(), sized]),
+        FilterExpr::Or(vec![FilterExpr::Eq(name, text("a")), FilterExpr::Eq(size, CanonicalValue::Int(3))])
+    );
+    assert_eq!(
+        any_of(&[named, starts("name")]),
+        FilterExpr::Or(vec![FilterExpr::Eq(name, text("a")), FilterExpr::StartsWith(name, "x".into())])
+    );
+}

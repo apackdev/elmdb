@@ -1950,3 +1950,46 @@ fn visit_edge_keys_between<R: KvRead>(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
+
+    #[test]
+    fn only_an_edge_in_both_lists_connects_two_entities() {
+        const KIND: RelKindId = RelKindId(1);
+        let engine = Engine::open(SimKvStore::new(SimKvConfig::default()), SimClock::new(1)).unwrap();
+        let dbs = engine.dbs();
+        let mut txn = engine.store.begin_write().unwrap();
+        let mut link = |key: u64, src: u64, dst: u64| {
+            let key = RelKey(key);
+            txn.put(dbs.adj, &adj_key(TAG_ADJ_OUT, EntityKey(src), KIND, key), &[0; 16]).unwrap();
+            txn.put(dbs.adj, &adj_key(TAG_ADJ_IN, EntityKey(dst), KIND, key), &[0; 16]).unwrap();
+        };
+        for (key, src, dst) in [(1, 10, 30), (3, 40, 20), (5, 10, 30), (6, 40, 50), (7, 40, 60), (8, 40, 50)] {
+            link(key, src, dst);
+        }
+        txn.commit().unwrap();
+        let ro = engine.store.begin_read().unwrap();
+        let between = |src: u64, dst: u64| {
+            [(TAG_ADJ_OUT, src, dst), (TAG_ADJ_IN, dst, src)].map(|(tag, node, far)| {
+                let mut seen = Vec::new();
+                let mut visit = |key: RelKey| {
+                    seen.push(key.0);
+                    assert!(seen.len() <= 6, "an edge is visited once, not {seen:?}");
+                    Ok(())
+                };
+                visit_edge_keys_between(&ro, &dbs, tag, EntityKey(node), EntityKey(far), Some(KIND), &mut visit)
+                    .unwrap();
+                seen
+            })
+        };
+        // The keys of the two lists alternate, and the lists of others follow both.
+        assert_eq!(between(10, 20), [[0u64; 0]; 2]);
+        assert_eq!(between(10, 30), [[1, 5]; 2]);
+        assert_eq!(between(40, 50), [[6, 8]; 2]);
+        assert_eq!(between(40, 60), [[7]; 2]);
+        assert_eq!(between(20, 10), [[0u64; 0]; 2]);
+    }
+}

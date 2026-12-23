@@ -2774,3 +2774,16 @@ fn an_embedding_written_after_its_source_field_survives_the_unit() {
     .unwrap();
     assert!(near_ids(&db, "titleEmb").is_empty(), "a later edit of the source field retires the embedding");
 }
+
+#[test]
+fn purging_an_archived_type_tells_how_many_entities_it_destroyed() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_two_vector_indexes(dir.path());
+    db.execute_batch(&["a", "b", "c"].map(create_doc)).unwrap();
+    db.execute_batch(&[WireOp::Trash { target: EntityTarget::ExternalId("c".into()) }]).unwrap();
+    let without = serde_json::from_value(serde_json::json!({ "types": { "Other": {} } })).unwrap();
+    db.set_schema(&without).unwrap();
+    assert_eq!(db.purge_archived("Doc").unwrap(), 3, "one in the trash counts too");
+    assert!(db.get_row("a").unwrap().is_none());
+    assert_eq!(db.purge_archived("Doc").unwrap(), 0, "nothing is left to destroy");
+}

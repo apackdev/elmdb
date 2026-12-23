@@ -4850,3 +4850,79 @@ fn check_reports_stored_data_that_the_schema_does_not_allow() {
     relation(&[("PARENT", 1, 2, 1.0), ("PARENT", 2, 1, 1.0)], "acyclic relation 'PARENT' contains a cycle");
     relation(&[("PARENT", 1, 1, 1.0)], "acyclic relation 'PARENT' contains a cycle");
 }
+
+/// `Item` accepts undeclared fields; `fields` are its declared ones, all of them optional.
+fn items_with(fields: &[(&str, RawFieldKind)], indexes: BTreeMap<String, crate::catalog::RawIndex>) -> RawSchema {
+    let fields = fields
+        .iter()
+        .map(|(name, kind)| ((*name).into(), RawField { kind: kind.clone(), optional: true, nullable: false }))
+        .collect();
+    let item = RawType { fields, indexes, additional_fields: true, ..Default::default() };
+    RawSchema { types: BTreeMap::from([("Item".into(), item)]), relations: BTreeMap::new() }
+}
+
+fn create_item(id: &str, fields: &[(&str, &str)]) -> WireOp {
+    let fields = fields.iter().map(|(name, text)| ((*name).into(), CanonicalValue::String((*text).into()))).collect();
+    WireOp::Create { type_name: "Item".into(), external_id: Some(id.into()), fields }
+}
+
+#[test]
+fn a_field_that_returns_adopts_what_was_stored_under_its_name_meanwhile() {
+    let engine = Engine::open(SimKvStore::new(SimKvConfig::default()), SimClock::new(1)).unwrap();
+    let titled = items_with(&[("title", RawFieldKind::String)], BTreeMap::new());
+    engine.set_schema(&titled).unwrap();
+    engine.set_schema(&items_with(&[], BTreeMap::new())).unwrap();
+    engine.execute_batch(&[create_item("one", &[("title", "undeclared"), ("other", "kept")])]).unwrap();
+
+    engine.set_schema(&titled).unwrap();
+    let schema = engine.schema();
+    let title = schema.type_by_name("Item").unwrap().field_by_name("title").unwrap().id;
+    let key = engine.get_row("one").unwrap().unwrap().key;
+    let row = read_packed_row(&engine.store.begin_read().unwrap(), &engine.dbs, key).unwrap().unwrap();
+    assert_eq!(row.fields, BTreeMap::from([(title, CanonicalValue::String("undeclared".into()))]));
+    assert_eq!(row.extra, BTreeMap::from([("other".into(), CanonicalValue::String("kept".into()))]));
+}
+
+#[test]
+fn a_stored_value_that_does_not_fit_a_new_field_is_named_in_the_refusal() {
+    let engine = Engine::open(SimKvStore::new(SimKvConfig::default()), SimClock::new(1)).unwrap();
+    engine.set_schema(&items_with(&[], BTreeMap::new())).unwrap();
+    engine.execute_batch(&[create_item("one", &[("mood", "happy")])]).unwrap();
+    let to_item = RawFieldKind::Ref { to: vec!["Item".into()], on_delete: Default::default() };
+    for kind in [RawFieldKind::Integer, RawFieldKind::Enum { values: vec!["sad".into()] }, to_item] {
+        let error = engine.set_schema(&items_with(&[("mood", kind)], BTreeMap::new())).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ValidationFailed, "{error}");
+        let refusal = "cannot declare 'Item.mood': entity 'one' stores an undeclared value under that name, and ";
+        assert!(error.message.starts_with(refusal), "{error}");
+    }
+}
+
+#[test]
+fn a_new_source_text_retires_the_embedding_kept_for_it() {
+    let engine = Engine::open(SimKvStore::new(SimKvConfig::default()), SimClock::new(1)).unwrap();
+    let kind =
+        crate::catalog::RawIndexKind::Vector { fields: vec!["body".into()], dims: 2, quantization: "sq8".into() };
+    let texts = [("body", RawFieldKind::String), ("title", RawFieldKind::String)];
+    let index = BTreeMap::from([("v".into(), crate::catalog::RawIndex { kind })]);
+    engine.set_schema(&items_with(&texts, index)).unwrap();
+    engine.execute_batch(&["one", "two", "three"].map(|id| create_item(id, &[("body", "old")]))).unwrap();
+    let index = engine.schema().indexes[0].id;
+    let key_of = |id: &str| engine.get_row(id).unwrap().unwrap().key;
+    let mut txn = engine.store.begin_write().unwrap();
+    for id in ["one", "two", "three"] {
+        let key = [&index.0.to_be_bytes()[..], &key_of(id).to_be_bytes(), &[0; 4]].concat();
+        txn.put(engine.dbs.embeddings, &key, b"embedding").unwrap();
+    }
+    txn.commit().unwrap();
+    engine.set_schema(&items_with(&texts, BTreeMap::new())).unwrap();
+
+    let patch = |id: &str, field: &str| WireOp::Patch {
+        target: EntityTarget::ExternalId(id.into()),
+        fields: vec![(field.into(), CanonicalValue::String("new".into()))],
+    };
+    engine.execute_batch(&[patch("one", "body"), patch("two", "title")]).unwrap();
+    let ro = engine.store.begin_read().unwrap();
+    let retained = list_retained_vectors(&ro, &engine.schema(), &engine.dbs).unwrap();
+    let [of_body] = &retained[..] else { panic!("one index is retained, not {retained:?}") };
+    assert_eq!((of_body.index_name.as_str(), of_body.embeddings), ("v", 2));
+}

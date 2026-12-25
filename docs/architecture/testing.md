@@ -497,7 +497,7 @@ Windows, whose libuv checks, aborts there (`Assertion failed: !(handle->flags & 
 external buffer's memory so that it is never transferred to another thread. `exit.test.mjs` ends twenty processes while
 V8 is still freeing answers they dropped, which only Windows can fail: with external buffers 24 of 200 such processes
 and 19 of 200 runs of the Windows job's benchmark command died, and with copies none of either (Node 24.22.2 on
-`windows-latest`, 2026-11-11, [run 42989017095](https://github.com/spankyed/elmdb/actions/runs/42989017095)).
+`windows-latest`, 2026-11-11, [run 42989017095](https://github.com/apackdev/elmdb/actions/runs/42989017095)).
 
 `offthread.test.mjs` holds the four operations that run on the pool, `…Async`, beside their blocking forms. A
 `readAsync` answers what `read` would have answered at its call, whatever is written before the pool runs it; a
@@ -711,8 +711,8 @@ among them, depends on a commit's packages by URL rather than building elmdb fro
 and EARS' URLs alone, which bring the machine's platform package with them:
 
 ```bash
-npm install https://github.com/spankyed/elmdb/releases/download/pkg-<commit>/elmdb-0.1.0.tgz \
-  https://github.com/spankyed/elmdb/releases/download/pkg-<commit>/elmdb-ears-0.1.0.tgz
+npm install https://github.com/apackdev/elmdb/releases/download/pkg-<commit>/elmdb-0.1.0.tgz \
+  https://github.com/apackdev/elmdb/releases/download/pkg-<commit>/elmdb-ears-0.1.0.tgz
 ```
 
 EARS' peer names the binding's version exactly, which the binding installed from its URL beside it holds, so npm's

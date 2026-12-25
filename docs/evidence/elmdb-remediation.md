@@ -67,7 +67,7 @@ merge or remediation merge-out is allowed. It does not wait for future goal-elmd
 ### Checkpoint and remote verification
 
 Local Phase 1 checkpoint: `2414390` (`fix: preserve process exclusion and reader registration`). The requested
-`git push -u origin session/elmdb-remediation` to https://github.com/spankyed/elmdb was rejected by automatic approval
+`git push -u origin session/elmdb-remediation` to https://github.com/apackdev/elmdb was rejected by automatic approval
 review before execution: the external destination and exact branch were not established as explicitly authorized by
 trusted user content. A user approval request naming both repository destinations, both remediation branches, and
 required CI is pending. No alternate transport, push, workflow dispatch, merge or release was attempted.
@@ -149,10 +149,10 @@ Focused passing log: `/private/tmp/elmdb-remediation-phase3-tracked.log`. Broade
 contention measurement are in progress; no Phase 3 checkpoint or closure is claimed yet. The measurement machine
 currently has concurrent external Node workloads, so results must carry that condition rather than be called idle.
 
-Phase 1–2 remote checkpoints: elmdb PR https://github.com/spankyed/elmdb/pull/1, CI
-https://github.com/spankyed/elmdb/actions/runs/40419287426; monorepo PR
-https://github.com/spankyed/apack/pull/283, strict chain
-https://github.com/spankyed/apack/actions/runs/40419289605. At the latest observation both runs were active; Linux
+Phase 1–2 remote checkpoints: elmdb PR https://github.com/apackdev/elmdb/pull/1, CI
+https://github.com/apackdev/elmdb/actions/runs/40419287426; monorepo PR
+https://github.com/apackdev/apack/pull/283, strict chain
+https://github.com/apackdev/apack/actions/runs/40419289605. At the latest observation both runs were active; Linux
 x64 checks, Linux x64/Node 22 and Linux arm64/glibc jobs had passed. These runs test the Phase 1–2 commits, not
 the uncommitted Phase 3 changes. No workflow was restarted.
 
@@ -314,7 +314,7 @@ index construction. Remote platform evidence on this checkpoint and final integr
 ### Phase 3 checkpoint and integration follow-up
 
 Phase 3 checkpoint `5146508d7372d284ab43651693e91062edb704e6` was committed and pushed. Its platform run is
-https://github.com/spankyed/elmdb/actions/runs/40421138412. This checkpoint is not yet accepted in the monorepo.
+https://github.com/apackdev/elmdb/actions/runs/40421138412. This checkpoint is not yet accepted in the monorepo.
 The attempted pin ran 198 EARS tests with passing API/type checks, but inspection found fatal TLS-destruction
 panics during each worker's teardown despite Vitest reporting success. Treat that run as failed integration, not
 clean evidence. Log: `/private/tmp/elmdb-remediation-phase3-ears.log`. No pin commit/push was made.
@@ -363,7 +363,7 @@ No app launch or live-data access is involved.
 ### TLS checkpoint and start of constraint remediation
 
 TLS correction committed/pushed as `27c76ae646c19a44c6fdd6715ca8d652a8080a84`; its platform matrix is
-https://github.com/spankyed/elmdb/actions/runs/40421747228. The monorepo now provisionally pins this correction.
+https://github.com/apackdev/elmdb/actions/runs/40421747228. The monorepo now provisionally pins this correction.
 EARS 198 tests passed without fatal diagnostics; CLI typecheck passed. The default-setup prerequisite built once,
 and two permission tests passed. The full CLI database suite then passed 70 and failed a second fixture still
 chmodding the lock file read-only during dry runs. That fixture now protects only data.mdb too; the new lock-access
@@ -510,7 +510,7 @@ module-lifetime changes are separate logical checkpoints; the latter still requi
 
 Audit/builder checkpoint `42423dbd121c80d7eaa4cdfe52b509e52195e2c3` and separate Windows module-lifetime
 checkpoint `6b839bd5e0309450570c256568cfb49064725f32` were reviewed, committed and pushed. The platform matrix
-on their combined source is https://github.com/spankyed/elmdb/actions/runs/40424293465; Windows is not yet verified.
+on their combined source is https://github.com/apackdev/elmdb/actions/runs/40424293465; Windows is not yet verified.
 Monorepo validation against the rebuilt binding passed 198 EARS tests, eight host backup tests and EARS typecheck.
 The passing logs were explicitly checked for fatal/panic/TLS teardown diagnostics; none appeared. Logs:
 `/private/tmp/elmdb-remediation-phase4-ears.log`, `-backup.log`, `-ears-types.log`. Session 13615 is terminal.
@@ -664,7 +664,7 @@ Load still retains all decoded loads and rebuild still collects all derived rows
 close R08 or establish a final supported envelope. Bounded load/publication, cross-process schema pairing,
 large-value/vector profiles and final combined-source validation remain outstanding.
 
-Platform run [40424293465](https://github.com/spankyed/elmdb/actions/runs/40424293465), at `6b839bd`,
+Platform run [40424293465](https://github.com/apackdev/elmdb/actions/runs/40424293465), at `6b839bd`,
 is terminal success: all eight jobs, including Windows, passed. This verifies the committed Windows
 module-pin correction; it does not verify the uncommitted Phase 5 changes. Monorepo final strict CI is
 still required. The isolated monorepo remains clean at `7c59b97310`.
@@ -782,7 +782,7 @@ workspace tests (246 engine tests passed, two measurements ignored), generated p
 rebuilt binding/typecheck and all 34 Node tests. The two recovery source checkpoints are `97e2675`
 (private bounded loader) and `bce836a` (bounded deletion/rebuild, streamed replacement). The exercised
 vector workload extension is `9c18fdc`; node --check and the 20-row seed/check smoke run pass.
-The prior checkpoint matrix [40429674942](https://github.com/spankyed/elmdb/actions/runs/40429674942)
+The prior checkpoint matrix [40429674942](https://github.com/apackdev/elmdb/actions/runs/40429674942)
 is terminal success across all eight jobs at e15b027. The newer recovery source still needs platform CI.
 
 Additional production-shaped synthetic profiles retain the same slug/state/text indexes and two backward
@@ -886,7 +886,7 @@ combined-source gates pass in session 72904: formatting, workspace clippy/tests 
 two measurements ignored), generated protocol/single-LMDB, rebuilt binding/typecheck and all 35 Node tests.
 Logs: `/private/tmp/elmdb-remediation-phase5-schema-final-{fmt,clippy,rust,generated,lmdb,binding,types,node}.log`.
 No source checkpoint commit or platform result for this H01 change is claimed yet. The prior recovery
-matrix [40431420372](https://github.com/spankyed/elmdb/actions/runs/40431420372) is terminal success, all
+matrix [40431420372](https://github.com/apackdev/elmdb/actions/runs/40431420372) is terminal success, all
 eight jobs, on 1e8245b. Final operating bounds, upstream/app integration and strict CI remain required.
 
 
@@ -1122,7 +1122,7 @@ still decide final combined acceptance. Upstream hashes were freshly fetched and
 ## Final platform diagnosis — Windows read-only mapping, 2026-10-26
 
 Source/evidence checkpoint 5169f72 and app 9ae643be01 were committed/pushed; PR descriptions were reconciled.
-Final elmdb matrix [40442259745](https://github.com/spankyed/elmdb/actions/runs/40442259745) is terminal:
+Final elmdb matrix [40442259745](https://github.com/apackdev/elmdb/actions/runs/40442259745) is terminal:
 seven jobs pass (both macOS, both GNU Linux, both musl targets and Linux checks), Windows Rust exits with
 0xc0000005 / STATUS_ACCESS_VIOLATION during the new stale-handle cases. The reset regressions and the first
 schema child cases passed before that crash; Node tests on that job were not reached. Exact log retained at
@@ -1145,7 +1145,7 @@ Logs `-phase6-windows-map-{schema,policy,mutation}.log`, `-phase6-read-only-grow
 67083/6622/97143 are terminal. Required converged host gates 91294 run serially under `-phase6-map-final-*`.
 Windows-specific positive validation remains the final supported matrix; no success is inferred from host tests.
 
-App strict run [40442311920](https://github.com/spankyed/apack/actions/runs/40442311920) was deliberately cancelled
+App strict run [40442311920](https://github.com/apackdev/apack/actions/runs/40442311920) was deliberately cancelled
 as superseded when its elmdb pin required this safety correction. Its producer job passed; remaining shards were
 building the old pin. Cancellation is due to changed input, not expired observation, and is not passing acceptance.
 A final strict dispatch on the replacement pin is still required. The approved VM was previously inaccessible; no
@@ -1163,17 +1163,17 @@ pinned into a fresh final app strict dispatch; the failed/superseded runs are no
 
 Mapping repair is committed/pushed as `9aea4c18093dc0ec49e848079d0a46ccd3d3a02a`; app pin checkpoint is
 `20de66e19ff6ff6607b7a753b94c0f6175612348`. Final engine matrix
-[40443984290](https://github.com/spankyed/elmdb/actions/runs/40443984290) is terminal SUCCESS: all eight jobs
+[40443984290](https://github.com/apackdev/elmdb/actions/runs/40443984290) is terminal SUCCESS: all eight jobs
 pass, including Windows Rust/Node, both macOS architectures, x64/arm GNU Linux, x64/arm musl and Linux checks.
 The original stale-handle fault is therefore followed by a real positive Windows result, not inferred from host policy
 tests. Exact receipt: `/private/tmp/elmdb-remediation-final-platform-results.json`.
-App strict [40444016830](https://github.com/spankyed/apack/actions/runs/40444016830) runs on the exact 20de66e19f /
+App strict [40444016830](https://github.com/apackdev/apack/actions/runs/40444016830) runs on the exact 20de66e19f /
 9aea4c1 pair and is still pending; its producer checks completed and outputs are being packaged for the shards.
 This is not yet final integrated acceptance or goal closure. No source changes are planned while acceptance runs.
 
 ## Final integrated acceptance — 2026-10-27
 
-App strict [40444016830](https://github.com/spankyed/apack/actions/runs/40444016830) is terminal SUCCESS on
+App strict [40444016830](https://github.com/apackdev/apack/actions/runs/40444016830) is terminal SUCCESS on
 `20de66e19ff6ff6607b7a753b94c0f6175612348`, pinning engine `9aea4c18093dc0ec49e848079d0a46ccd3d3a02a`.
 All six strict jobs pass: producers, integration-1, integration-2, native-1, native-2 and app-and-rest. This includes
 the integration shard whose earlier permission assumptions failed. Other optional workflow selections are skipped by
@@ -1253,8 +1253,8 @@ Engine correction `6566b8544bb05d406a206110692dff076e95afbd` is pinned by app
 repository typecheck pass against the rebuilt release binding. Logs: `/private/tmp/elmdb-pr-review-ears-final.log`,
 `/private/tmp/elmdb-pr-review-backup-final.log`, `/private/tmp/elmdb-pr-review-app-types-final.log`.
 
-Fresh engine matrix: [40500102740](https://github.com/spankyed/elmdb/actions/runs/40500102740), exact engine 6566b85.
-Fresh app strict chain: [40500269286](https://github.com/spankyed/apack/actions/runs/40500269286), exact app cf08775b02
+Fresh engine matrix: [40500102740](https://github.com/apackdev/elmdb/actions/runs/40500102740), exact engine 6566b85.
+Fresh app strict chain: [40500269286](https://github.com/apackdev/apack/actions/runs/40500269286), exact app cf08775b02
 and engine 6566b85, dispatched with `strict_chain=true`. At this documentation checkpoint Windows, arm macOS,
 both GNU Linux targets and Linux checks have passed; the full runs are still in progress. Terminal status is available
 at those immutable run links and in the updated PR descriptions. This checkpoint changes documentation only;

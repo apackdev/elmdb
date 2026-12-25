@@ -93,7 +93,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           path-to-signatures: signatures/version1/cla.json
-          path-to-document: https://github.com/spankyed/elmdb/blob/main/CLA.md
+          path-to-document: https://github.com/apackdev/elmdb/blob/main/CLA.md
           branch: cla-signatures
           # The maintainer, who holds the copyright; bots, which can't sign; and the accounts a corporate agreement covers
           allowlist: spankyed,*[bot]${{ steps.corporate.outputs.accounts && format(',{0}', steps.corporate.outputs.accounts) || '' }}

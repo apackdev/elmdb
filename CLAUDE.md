@@ -113,5 +113,5 @@ The toolchain is pinned in `rust-toolchain.toml`, which is also the minimum supp
 - **Commits:** conventional messages, no attribution lines, one logical change each. Stage only your own files and read
   `git diff --cached` first. Never tag, publish to npm or crates.io, or create releases: that is the owner's, and the
   rule binds every person and agent working here. CI alone makes releases on its own: `release.yml` publishes each
-  `main` commit's packages as the prerelease `pkg-<commit>` (`testing.md`, Each commit's packages), and drafts a
-  release for a `v<version>` tag the owner pushes.
+  `main` commit's packages, and those of a `legacy` commit it is dispatched for, as the prerelease `pkg-<commit>`
+  (`testing.md`, Each commit's packages), and drafts a release for a `v<version>` tag the owner pushes.

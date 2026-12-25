@@ -726,8 +726,8 @@ the install, and the binding would then load nothing. CI makes these prereleases
 tags or creates releases (`CLAUDE.md`) is for people and agents, and a `v<version>` release is still the owner's. A
 `pkg-<commit>` is a prerelease and never the latest release, so it isn't taken for one. A run again for the same
 commit replaces its files and removes any it no longer makes. A dispatch with `commit` set to a commit on `main`, such
-as one from before this, builds that commit and publishes its prerelease the same way; one naming a commit `main`
-doesn't hold fails. Nothing goes to npm.
+as one from before this, or on `legacy`, which no push publishes, builds that commit and publishes its prerelease the
+same way; one naming a commit neither holds fails. Nothing goes to npm.
 
 A pull request that changes the workflow, its smoke, the binding's package or loader, EARS' manifest or build, a
 crate's manifest or build script, the workspace's manifest, lockfile or Cargo configuration, the root package's tooling

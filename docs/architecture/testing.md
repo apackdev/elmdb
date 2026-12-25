@@ -198,8 +198,8 @@ The Linux `repo` job also runs two independent controls.
   the new pin, before its optional context. The replacement must be a required case in the current diff.
   Exclusions live in `.cargo/mutants.toml` or inline `// mutant-skip: PATTERN`
   comments checked by `cargo xtask check-mutant-exclusions`.
-- **Scheduling.** The Linux estimates in `COSTS` come from [run 50501939013](https://github.com/spankyed/elmdb/actions/runs/50501939013)
-  and [run 50593420349](https://github.com/spankyed/elmdb/actions/runs/50593420349). Charge the owning crate’s
+- **Scheduling.** The Linux estimates in `COSTS` come from [run 50501939013](https://github.com/apackdev/elmdb/actions/runs/50501939013)
+  and [run 50593420349](https://github.com/apackdev/elmdb/actions/runs/50593420349). Charge the owning crate’s
   mean baseline once per shard. Divide the remaining time, including second stages, by the first-stage cases.
   The query estimate includes an allowance for an interrupted second stage. Budget 205 seconds per distinct
   failure observed in the latest run, the mean of the two observed second-stage survivor costs. Older failures
@@ -225,7 +225,7 @@ The Linux `repo` job also runs two independent controls.
   Shuttle model alone (200,000 schedules, re-tested at 2,000,000 schedules if missed). `cargo xtask check-model-parity`
   enforces exact model-list parity across `ci.yml`, `models.yml`, `model-mutants.yml`, and `scripts/mutants-models.py`.
 
-For [#327](https://github.com/spankyed/elmdb/issues/327), the v3 models are `locks::model` for writer
+For [#327](https://github.com/apackdev/elmdb/issues/327), the v3 models are `locks::model` for writer
 exclusion and `lifecycle::model` for the replacement claim and drain.
 
 ```sh

@@ -1418,8 +1418,8 @@ SOFTWARE.
 
 ================================================================================
 MIT License (MIT), covering:
-  elmdb 0.1.0, from https://github.com/spankyed/elmdb
-  elmdb-node 0.1.0, from https://github.com/spankyed/elmdb
+  elmdb 0.1.0, from https://github.com/apackdev/elmdb
+  elmdb-node 0.1.0, from https://github.com/apackdev/elmdb
 
 MIT License
 
@@ -1450,15 +1450,15 @@ MIT License (MIT), covering:
   hardwood-format 0.0.0
   hardwood-kernel 0.0.0
   hardwood-sys 0.0.0
-  elmdb-engine 0.1.0, from https://github.com/spankyed/elmdb
-  elmdb-hardwood 0.1.0, from https://github.com/spankyed/elmdb
-  elmdb-invalidation 0.1.0, from https://github.com/spankyed/elmdb
-  elmdb-os 0.1.0, from https://github.com/spankyed/elmdb
-  elmdb-projections 0.1.0, from https://github.com/spankyed/elmdb
-  elmdb-query 0.1.0, from https://github.com/spankyed/elmdb
-  elmdb-storage 0.1.0, from https://github.com/spankyed/elmdb
-  elmdb-vec 0.1.0, from https://github.com/spankyed/elmdb
-  elmdb-wire 0.1.0, from https://github.com/spankyed/elmdb
+  elmdb-engine 0.1.0, from https://github.com/apackdev/elmdb
+  elmdb-hardwood 0.1.0, from https://github.com/apackdev/elmdb
+  elmdb-invalidation 0.1.0, from https://github.com/apackdev/elmdb
+  elmdb-os 0.1.0, from https://github.com/apackdev/elmdb
+  elmdb-projections 0.1.0, from https://github.com/apackdev/elmdb
+  elmdb-query 0.1.0, from https://github.com/apackdev/elmdb
+  elmdb-storage 0.1.0, from https://github.com/apackdev/elmdb
+  elmdb-vec 0.1.0, from https://github.com/apackdev/elmdb
+  elmdb-wire 0.1.0, from https://github.com/apackdev/elmdb
   charabia 0.10.0, by Many <many@meilisearch.com>
   irg-kvariants 0.1.1, from https://github.com/meilisearch/charabia
   napi-derive-backend 6.1.6, from https://github.com/napi-rs/napi-rs

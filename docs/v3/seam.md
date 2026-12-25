@@ -2,7 +2,7 @@
 
 For the current API and file format, start with the [accepted storage contract](#42-accepted-contract-for-v3). For upgrades from LMDB, see [Moving data to v3](api-decisions.md#moving-data-to-v3).
 
-Elmdb pins [Hardwood `09977a8c`](https://github.com/spankyed/hardwood/commit/09977a8ce4cc904d90e2844c8da438832fa29daf) with [#482](https://github.com/spankyed/hardwood/pull/482) and [#483](https://github.com/spankyed/hardwood/pull/483). Keep [Cargo.toml](../../Cargo.toml) and both lockfiles in sync.
+Elmdb pins [Hardwood `09977a8c`](https://github.com/apackdev/hardwood/commit/09977a8ce4cc904d90e2844c8da438832fa29daf) with [#482](https://github.com/apackdev/hardwood/pull/482) and [#483](https://github.com/apackdev/hardwood/pull/483). Keep [Cargo.toml](../../Cargo.toml) and both lockfiles in sync.
 
 ## 1. From LMDB to Hardwood
 
@@ -29,7 +29,7 @@ Hardwood reserves tree names beginning with `0x00`. Elmdb owns its [named tree l
 ### 2.2 Transactions, Savepoints, and Durability
 - **Write transactions:** `Db::write(|tx| ...)` returns `Result<(T, Commit), E>` (with `Commit { seq }`).
 - **Nested savepoints:** `Tx::unit(|tx| ...)` replaces `SavepointGuard` / `with_savepoint` (nested `transact()` and `beforeCommit` hook rollback).
-- **Durability outside the writer lock (`spankyed/apack-state#187` §4):** `Db::durable(seq) -> Result<Durability, Error>` (`Durable` / `NotYet` / `Lost`) and `Db::wait_durable(seq) -> Result<Durability, Error>` replace `DurabilityMode::{Strict, Grouped, Unsafe}`, `GroupCommitQueue`, and the `synced.v2` sidecar.
+- **Durability outside the writer lock (`apackdev/apack-state#187` §4):** `Db::durable(seq) -> Result<Durability, Error>` (`Durable` / `NotYet` / `Lost`) and `Db::wait_durable(seq) -> Result<Durability, Error>` replace `DurabilityMode::{Strict, Grouped, Unsafe}`, `GroupCommitQueue`, and the `synced.v2` sidecar.
   - `Database` surfaces `{ value, seq, readSeq, durable }` on `transactWithReceipt` (with `readSeq` = exact snapshot root sequence per `hardwood/docs/design.md:116`, JS safe-integer guard `epoch < 2^21`, blocking `waitDurable` kept in Rust only and removed from JS `TransactOptions`), exposes read-only `admin.durable(seq): 'durable' | 'not_yet' | 'lost'` (re-attaches on `Expired` only; returns `'not_yet'` on `Poisoned` without syncing), and exposes async `admin.waitDurable(seq): Promise<{ state: 'durable'; durableSeq: number } | { state: 'lost' }>` backed by a lazy per-database coalescing `DurabilityWorker` in `crates/elmdb-hardwood` (≤ 2 syncs per waiter, `durableSeq` in `seq`'s epoch, rejects on unknown/refusal, clean-close final sync then `CLOSED` for leftovers) ([api-decisions.md](api-decisions.md) §2).
   - `Db::checkpoint_failed()` surfaces background checkpoint errors to health/diagnostics.
 
@@ -72,9 +72,9 @@ Hardwood reserves tree names beginning with `0x00`. Elmdb owns its [named tree l
 
 Section 4.1 preserves the original requests and the decisions made at the time. [Section 4.2](#42-accepted-contract-for-v3) records what v3 uses today.
 
-### 4.1 Decided in `spankyed/hardwood#202` (in `hardwood/docs/plan.md` on `master` `82f2845`)
+### 4.1 Decided in `apackdev/hardwood#202` (in `hardwood/docs/plan.md` on `master` `82f2845`)
 
-Each item below records the `hardwood` session's decision in [spankyed/hardwood#202](https://github.com/spankyed/hardwood/pull/202) (merged; *"What v3 asks of the door"* and *"What v3's write path asks besides"* in `hardwood/docs/plan.md`, Owed; all stage 5 unless noted).
+Each item below records the `hardwood` session's decision in [apackdev/hardwood#202](https://github.com/apackdev/hardwood/pull/202) (merged; *"What v3 asks of the door"* and *"What v3's write path asks besides"* in `hardwood/docs/plan.md`, Owed; all stage 5 unless noted).
 
 #### Ask 1 — Lazy Read-to-Write Unit Upgrade with Range-Precise Conflict Check (`api-decisions.md` §2)
 - **What `82f2845` provides:** `Db::read_tracked(|snap| ...)` returns `Result<(T, Seq, Ranges), E>` inside a closure, `Db::changes(after)` returns `Result<Option<Vec<(Seq, Ranges)>>, Error>` per commit since `after`, `Snap::changed_since` checks stamps when behind the journal, and `Db::write(|tx| ...)` takes the writer lock.
@@ -82,28 +82,28 @@ Each item below records the `hardwood` session's decision in [spankyed/hardwood#
   1. A way for a scoped imperative unit (`transact(fn)`) — whose body re-enters across the Rust/N-API/JS boundary — to hold one tracked snapshot `S` across multiple reads (including reads of absent keys and range scans) **without** taking the writer lock, so a read-only unit never blocks on or acquires the writer.
   2. When that unit issues its first write, an atomic upgrade to the writer lock at head `W` that checks **only** whether any commit in `(S, W]` modified a range intersecting the unit's tracked read `Ranges` (including absent keys and scanned gaps, and falling back to stamps once `(S, W]` is past what the journal holds). If no tracked range changed, the write proceeds under the writer lock; if any tracked range changed, the upgrade refuses with a distinct conflict error so `elmdb` throws `WRITE_CONFLICT` and poisons the unit.
 - **Same-process second handle (already answered by `hardwood`, enforced by `elmdb`):** `hardwood/docs/design.md` (`Db::open`, and *"One environment per file per process"*) already specifies that a second open of the same directory in the same process is handed the same database. Because a second `openDatabase()` handle reaches the same `Db`, keeping reads inside `transact()` bound to the active unit's snapshot — or refusing reads through a second handle — is `elmdb`'s own responsibility under [api-decisions.md](api-decisions.md) §2 item 4 (not a `hardwood` ask).
-- **Decided in `spankyed/hardwood#202` (merged, stage 5):** The read that upgrades to a write is built in the door via an owned `Db::begin` unit (with imperative savepoint/release/rollback, commit, abort, empty-write skip, `Ranges::maintains` skip for index-answer readers, and catalog-based stamp fallback for absent/empty trees and `Ranges::of_catalog()`), refusing stale upgrades with a distinct error variant.
+- **Decided in `apackdev/hardwood#202` (merged, stage 5):** The read that upgrades to a write is built in the door via an owned `Db::begin` unit (with imperative savepoint/release/rollback, commit, abort, empty-write skip, `Ranges::maintains` skip for index-answer readers, and catalog-based stamp fallback for absent/empty trees and `Ranges::of_catalog()`), refusing stale upgrades with a distinct error variant.
 
 #### Ask 2 — Multi-Thread Concurrency & Bounded `wait_for_commit` (`api-decisions.md` §2, §13, §15)
 - **What `82f2845` provides:** `Db` is currently single-threaded (`!Send`, `Rc<RefCell<...>>`), and `Db::wait_for_commit(after)` blocks until `committed() != after` with no deadline.
 - **What `elmdb` needs:**
   1. **Multi-thread access (already owed in `hardwood`):** `hardwood/docs/plan.md`'s decision row *"A door database is one thread's"* already names the code index's worker thread at stage 5 as what changes this. `elmdb`'s worker threads (`queryAsync`, `checkAsync`, background HNSW/Rank/build maintenance, and cross-process watch wake) are a second consumer of that same stage 5 change.
   2. **Bounded `wait_for_commit`:** A deadline on `wait_for_commit` so `Database::close()` can stop its cross-process wake thread promptly without leaking a permanently blocked OS thread.
-- **Decided in `spankyed/hardwood#202` (merged, stage 5):** `elmdb` v3 is recorded as a second consumer of *"A door database is one thread's"*. `wait_for_commit` gets a deadline; an immediate interrupt is declined because it would require a second wake mechanism.
+- **Decided in `apackdev/hardwood#202` (merged, stage 5):** `elmdb` v3 is recorded as a second consumer of *"A door database is one thread's"*. `wait_for_commit` gets a deadline; an immediate interrupt is declined because it would require a second wake mechanism.
 
 #### Ask 3 — Closure/Visitor Reads Without Per-Row `Vec<u8>` Cloning (Step 4 & Step 5 Performance)
 - **What `82f2845` provides:** `Snap::get` and `Tx::get` allocate and return `Result<Option<Vec<u8>>, Error>`; `Snap::scan` and `Tx::scan` allocate and return `Result<Vec<Row>, Error>`.
 - **What `elmdb` needs:**
-  1. A closure/visitor read path on `Snap` and `Tx` that hands `&[u8]` (borrowed from `hardwood`'s page copy for the duration of the call, never outliving the call — fitting `hardwood/docs/plan.md`, Decisions, *"A read is answered from a page's bytes"*, and [spankyed/hardwood#192](https://github.com/spankyed/hardwood/pull/192)) for point lookups and forward/reverse range scans with early stop and a seek.
+  1. A closure/visitor read path on `Snap` and `Tx` that hands `&[u8]` (borrowed from `hardwood`'s page copy for the duration of the call, never outliving the call — fitting `hardwood/docs/plan.md`, Decisions, *"A read is answered from a page's bytes"*, and [apackdev/hardwood#192](https://github.com/apackdev/hardwood/pull/192)) for point lookups and forward/reverse range scans with early stop and a seek.
   2. Preserves the pre-cutover allocation & latency wins (`field`: 2,700 B / 100 reads; `page_projected`: 9.81 MB / 100 reads; `graph/similar` & `similarAdamicAdar`: 0 B/entity heap, 86 / 59 µs under load; `pageByNumberNearEnd`: ~0.05 ms; `openLowestTen`: 1.69 ms; see PRs `#301`, `#302`, `#304`, `#305`, `#312`, `#314`, `#315`, `#316` and [v1-vs-v2-remeasurement.md](v1-vs-v2-remeasurement.md) §8).
-- **Decided in `spankyed/hardwood#202` (merged, stage 5):** Closure reads are in — the page copy is borrowed for the length of the call, with early stop and a seek. A borrow that outlives the call is declined (`spankyed/hardwood#192`).
+- **Decided in `apackdev/hardwood#202` (merged, stage 5):** Closure reads are in — the page copy is borrowed for the length of the call, with early stop and a seek. A borrow that outlives the call is declined (`apackdev/hardwood#192`).
 
 #### Ask 4 — Cursor Lifecycle & Change-Feed Retention Semantics (`api-decisions.md` §14)
 - **What `eb8bb89` provides:** `Snap::cursor(name) -> Result<Option<Seq>, Error>` (reads one cursor name), `Tx::advance(name, after: Option<Seq>, seq: Seq) -> Result<(), Error>` (returning `Error::CursorMoved` or `Error::NotInHistory`), `Tx::reads_from() -> Result<Seq, Error>`, `Tx::holds(seq) -> Result<bool, Error>`, and `Db::changes(after) -> Result<Option<Vec<(Seq, Ranges)>>, Error>`.
 - **What `elmdb` needs:**
   1. Explicit cursor deletion/reset support for `admin.resetCursor(name)` alongside normal CAS advance (`after = Some(read_seq)`).
   2. Clarity on journal payload scope so `elmdb` knows whether to store compact entity/relation delta records in its own `feed` tree.
-- **Decided in `spankyed/hardwood#202` (merged, stage 5):** Cursor delete is in, `Tx::cursor(name)` and `cursors()` / `trees()` listing (excluding `0x00` kernel trees) are in, and `Tx::seq()` + `Seq::to_be_bytes` / `Seq::from_be_bytes` are in. The journal keeps `(Seq, Ranges)` only, and a payload hook is declined; `elmdb` keeps its own `feed` tree written in the same commit as the change it records (pruned on `elmdb`'s side against `min(cursors())` and a background maintenance cap; see `api-decisions.md` §14).
+- **Decided in `apackdev/hardwood#202` (merged, stage 5):** Cursor delete is in, `Tx::cursor(name)` and `cursors()` / `trees()` listing (excluding `0x00` kernel trees) are in, and `Tx::seq()` + `Seq::to_be_bytes` / `Seq::from_be_bytes` are in. The journal keeps `(Seq, Ranges)` only, and a payload hook is declined; `elmdb` keeps its own `feed` tree written in the same commit as the change it records (pruned on `elmdb`'s side against `min(cursors())` and a background maintenance cap; see `api-decisions.md` §14).
 
 #### Ask 5 — Read-Only Open, Storage Telemetry, Vacuum, and Hot Backup (`api-decisions.md` §5, §10, §16)
 - **What `eb8bb89` provides:** `Db::open(path)`, `Db::restored() -> Option<Commit>`, `Db::read_kept` (non-expiring snapshot suitable for backup reads), `Db::load()` + `Tx::load()` + `Tx::plant()` (atomic tree replacement, exercised in `#212` and `#219`), `ReadOnly::open` (`#263`), and `Db::checkpoint_failed()`.
@@ -111,14 +111,14 @@ Each item below records the `hardwood` session's decision in [spankyed/hardwood#
   1. **Read-only open mode** (`open({ readOnly: true })`) that refuses writes cleanly, refuses when no database exists (`NO_DATABASE`), and works on both writable and unwritable/read-only mounts (`read_only_mount.rs`).
   2. **Physical storage telemetry** for `admin.stats()`.
   3. **On-demand space reclamation / vacuum trigger** (for future `Db::vacuum` wiring) and a documented **hot-backup contract**.
-- **Decided in `spankyed/hardwood#202` (merged, stage 5 unless noted):**
+- **Decided in `apackdev/hardwood#202` (merged, stage 5 unless noted):**
   - Read-only open: refused where there is no database (`NO_DATABASE`); on a writable directory it attaches, refuses writes, and writes only reader slots; on an unwritable directory it recovers into memory with no slot.
   - `stat` provides the numbers for `admin.stats()`: **file length, pages kept, free and waiting, journal length, and readers**.
   - The proposed `Db::vacuum` was left out of the [accepted contract](#42-accepted-contract-for-v3).
   - Hot backup is `Db::read_kept` + export.
 
-#### Ask 6 — Write-Path Spike Additions (`spankyed/hardwood#204`, all 10 points decided in `#202`)
-- **Decided in `spankyed/hardwood#202` (stage 5; `hardwood/docs/plan.md`, *"What v3's write path asks besides"*):**
+#### Ask 6 — Write-Path Spike Additions (`apackdev/hardwood#204`, all 10 points decided in `#202`)
+- **Decided in `apackdev/hardwood#202` (stage 5; `hardwood/docs/plan.md`, *"What v3's write path asks besides"*):**
   - Owned `Db::begin` unit (read snapshot -> first-write upgrade, imperative savepoints, commit/abort, empty-write skip, double-write refusal).
   - Concurrent read snapshot beside an open write, `Tx::cursor(name)` + `cursors()` / `trees()` (filtering `0x00` kernel trees).
   - `Tx::seq()` and order-preserving `Seq::to_be_bytes` / `Seq::from_be_bytes`.
@@ -129,18 +129,18 @@ Each item below records the `hardwood` session's decision in [spankyed/hardwood#
 
 ### 4.2 Accepted contract for v3
 
-Elmdb v3 accepts **Hardwood format 8 and the 4 KiB creation default**. [Elmdb #382](https://github.com/spankyed/elmdb/pull/382) recorded the design decision. The integration revision above adds the exact catalog check needed to implement it. Elmdb needs no further API or file-format change for this scope. Hardwood's owner decides stage 5 separately. The format freezes when v3 ships.
+Elmdb v3 accepts **Hardwood format 8 and the 4 KiB creation default**. [Elmdb #382](https://github.com/apackdev/elmdb/pull/382) recorded the design decision. The integration revision above adds the exact catalog check needed to implement it. Elmdb needs no further API or file-format change for this scope. Hardwood's owner decides stage 5 separately. The format freezes when v3 ships.
 
 **Opening a database.** Read the elmdb metadata. If it is missing, `Snap::has_user_trees` distinguishes a fresh store from a foreign catalog. Before creating anything, reread the metadata under the writer. If another opener initialized the store, use the existing metadata checks. Otherwise require `Tx::started_with_user_trees` to return false. Only the kernel's epoch history is exempt. Empty named trees and cursor state count. A conservative change query cannot establish emptiness. Read-only opens include journal replay and never initialize.
 
-**Page size.** Existing databases keep the size in the header. Elmdb exposes no creation knob and keeps the [900-byte covering limit](clustering-and-covering.md). The [Hardwood comparison](https://github.com/spankyed/hardwood/blob/7a893f7d/docs/track.md#L4541-L4569) found that 16 KiB saved one level at two million short keys but increased a cold point read from 20 to 64 KiB and a single-key commit from 24 to 80 KiB. Test 8 KiB first if a representative workload larger than memory demonstrates a branch-read bottleneck. A separate branch-page size would need new allocator and recovery support.
+**Page size.** Existing databases keep the size in the header. Elmdb exposes no creation knob and keeps the [900-byte covering limit](clustering-and-covering.md). The [Hardwood comparison](https://github.com/apackdev/hardwood/blob/7a893f7d/docs/track.md#L4541-L4569) found that 16 KiB saved one level at two million short keys but increased a cold point read from 20 to 64 KiB and a single-key commit from 24 to 80 KiB. Test 8 KiB first if a representative workload larger than memory demonstrates a branch-read bottleneck. A separate branch-page size would need new allocator and recovery support.
 
 **Read and write behavior**
 
 - Hardwood validates a lazy upgrade after acquiring the writer and checking the original reader. An unchanged head skips the history scan while preserving savepoints. A tracked native cursor lookup depends on the requested pin and its elmdb envelope. The adapter never opens a reserved tree.
 - Read-only verification distinguishes the checkpoint walked (`Verified.seq`) from the replayed snapshot (`Verified.visible`). A report's page count belongs to the checkpoint.
 - Sorted `get_many_with` batches share descents (#273). Direct `get_with` and `scan_with` callbacks can borrow inline bytes (#274). Overflow assembly and actor transfers can still allocate. The opening thread has a reader. Worker threads queue on a single actor.
-- A tracked read overlapping a maintenance change can receive `WRITE_CONFLICT` on upgrade. A maintenance marker does not remove a dependency. Retry only where the entire operation is safe to replay. The [apack-state commit path](https://github.com/spankyed/apack-state/blob/634de9ed/host/index.ts#L1476-L1498) can stop on a failed commit.
+- A tracked read overlapping a maintenance change can receive `WRITE_CONFLICT` on upgrade. A maintenance marker does not remove a dependency. Retry only where the entire operation is safe to replay. The [apack-state commit path](https://github.com/apackdev/apack-state/blob/634de9ed/host/index.ts#L1476-L1498) can stop on a failed commit.
 - Elmdb owns the tree manifest and cursor envelopes, checks native cursors with `Snap::cursor` and uses `Db::changes_floor` for feed maintenance. [API decisions §14](api-decisions.md) describes the deletion watermark and retention policy.
 - `Db::restored` reports recovery. `Tx::load`, `drop_tree` and `plant` support atomic replacement. Durability receipts use `Db::durable` and `Db::wait_durable`.
 
@@ -157,11 +157,11 @@ Elmdb v3 accepts **Hardwood format 8 and the 4 KiB creation default**. [Elmdb #3
 
 ## 5. Summary of Cross-Repo Decisions Referenced
 
-- **§2 (`WRITE_CONFLICT` census & caller contract):** Closed in [spankyed/apack-state#165](https://github.com/spankyed/apack-state/pull/165) (historical caller census).
+- **§2 (`WRITE_CONFLICT` census & caller contract):** Closed in [apackdev/apack-state#165](https://github.com/apackdev/apack-state/pull/165) (historical caller census).
 - **§14 (projection cursor ownership):** Closed in [api-decisions.md](api-decisions.md) §14 (no lease in `elmdb`; `Tx::advance` CAS + same-unit read requirement + direct `Tx::reads_from()` + rename to `cursor(name)`; single-consumer enforcement and bounded silent retry in `apack-host`/`apack-sdk`).
-- [Filtered Top-K #303](https://github.com/spankyed/elmdb/issues/303). [#378](https://github.com/spankyed/elmdb/pull/378) added snapshot counts and a bounded fallback for skew to the planner introduced in #316. See section 2.5.
-- [PageRank convergence and order writes #306](https://github.com/spankyed/elmdb/issues/306). [#375](https://github.com/spankyed/elmdb/pull/375) added the global L1 budget. [#380](https://github.com/spankyed/elmdb/pull/380) added score cells for `TAG_ORDER`. Both apply to new and rebuilt indexes.
-- [PageRank queue ordering #313](https://github.com/spankyed/elmdb/issues/313). [#379](https://github.com/spankyed/elmdb/pull/379) prioritizes large residuals during partial drains. `TAG_DIRTY` sorts by decreasing magnitude (32 buckets per octave), then entity key. These buckets affect work order only.
+- [Filtered Top-K #303](https://github.com/apackdev/elmdb/issues/303). [#378](https://github.com/apackdev/elmdb/pull/378) added snapshot counts and a bounded fallback for skew to the planner introduced in #316. See section 2.5.
+- [PageRank convergence and order writes #306](https://github.com/apackdev/elmdb/issues/306). [#375](https://github.com/apackdev/elmdb/pull/375) added the global L1 budget. [#380](https://github.com/apackdev/elmdb/pull/380) added score cells for `TAG_ORDER`. Both apply to new and rebuilt indexes.
+- [PageRank queue ordering #313](https://github.com/apackdev/elmdb/issues/313). [#379](https://github.com/apackdev/elmdb/pull/379) prioritizes large residuals during partial drains. `TAG_DIRTY` sorts by decreasing magnitude (32 buckets per octave), then entity key. These buckets affect work order only.
 
 ### 5.1 PageRank convergence and compatibility
 

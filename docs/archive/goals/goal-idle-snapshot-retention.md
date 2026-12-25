@@ -52,7 +52,7 @@ acceptance tradeoff before evaluating production candidates; do not select a fav
 - Required local Rust/binding gates and six final lifetime regressions passed. Disposable mutation
   proof fails on retained snapshots as intended. Source-hashed evidence is under
   `docs/evidence/idle-snapshot-retention/`; the narrative records limitations and provenance.
-- PR: https://github.com/spankyed/elmdb/pull/32, ready for review. The first final-tip CI pass
+- PR: https://github.com/apackdev/elmdb/pull/32, ready for review. The first final-tip CI pass
   cleared every functional/platform/runtime/concurrency/instruction job. Linux mutations completed;
   Windows mutations were still live when this handoff was written. Inspect their actual state.
 - Linux mutation survivors justified two more focused tests: hot-cache reuse and worker-state

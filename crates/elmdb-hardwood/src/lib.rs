@@ -2,7 +2,7 @@
 
 //! Hardwood storage backend for elmdb v3.
 //!
-//! Pins `spankyed/hardwood` (`master` @ `82f2845`) and adapts its public door
+//! Pins `apackdev/hardwood` (`master` @ `82f2845`) and adapts its public door
 //! (`Db`, `Snap`, `Tx`, `TxLoading`, `Ranges`, `Seq`, `Durability`) to `elmdb`'s
 //! v3 storage seam (`docs/v3/seam.md`).
 

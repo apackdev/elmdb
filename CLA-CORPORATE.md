@@ -16,7 +16,7 @@ doesn't transfer ownership.
   shares or beneficial ownership.
 - **"Maintainer"** means Angel Santiago, the copyright holder of elmdb named in its license files, and any person or
   entity to whom the Maintainer transfers elmdb or the rights under this agreement.
-- **"elmdb"** means the software in the repository at https://github.com/spankyed/elmdb and any work derived from it.
+- **"elmdb"** means the software in the repository at https://github.com/apackdev/elmdb and any work derived from it.
 - **"Designated Employee"** means an employee or contractor of the Corporation listed in Schedule A, as amended under
   section 6.
 - **"Contribution"** means any work of authorship, including code, documentation and changes to existing works, that a

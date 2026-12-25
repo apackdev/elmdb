@@ -1,7 +1,7 @@
 # Design Note: Covering Indexes for Clustering, Selective `ext_id` in Postings, and Watch Strategy (`v3`)
 
 - **Status:** Implemented & verified on `feat/elmdb-v3` (inline-capped `INCLUDE` + `previewField` + `storeExtId` + `QueryBuilder.preview()`, count-asserted in `crates/elmdb/tests/read_counts.rs`; original measurements taken on `hardwood` `34e1336`)
-- **Tracking:** `spankyed/elmdb#299`
+- **Tracking:** `apackdev/elmdb#299`
 - **Aligned Decisions:**
   - Keep `EntityKey(u64)` as the primary key in `dbs.entities`; achieve thread/parent clustering via **inline-capped covering (`INCLUDE`) indexes** across all thread-open entity types (`Message`, `Block`, `BlockText`, `ToolEntry`, `MessageText`).
   - Keep every covering entry strictly under `hardwood`'s inline leaf-cell limit (`page_size / 4 = 1,024 B` at 4 KiB pages; cap = **`900 B`**), so covering scans never spill into overflow pages.
@@ -221,8 +221,8 @@ Extracted from `apack` `default-setup`'s `apack.json`, `@apackdev/sdk`'s `sdk-en
 
 ## 4. Hardwood integration
 
-1. **Sorted batches** ([Hardwood #273](https://github.com/spankyed/hardwood/issues/273)). [Row materialization](../../crates/elmdb-query/src/exec/terminal.rs) sorts and deduplicates uncached entity keys before calling `KvRead::get_many_with` for each batch.
-2. **Borrowed reads** ([Hardwood #274](https://github.com/spankyed/hardwood/issues/274)). `KvRead::{get_with, scan_with}` can borrow inline bytes on the direct path. Assembling overflow values and transferring rows through the actor can require allocations.
-3. **Page size** ([Hardwood #275](https://github.com/spankyed/hardwood/issues/275)). The [accepted storage contract](seam.md#42-accepted-contract-for-v3) keeps 4 KiB as the creation default. Existing databases keep the page size recorded in the header.
-4. **Read-only open** ([Hardwood #263](https://github.com/spankyed/hardwood/issues/263)). Elmdb uses `ReadOnly::open` with in-memory journal replay. The [read-only mount fixture](../../crates/elmdb/tests/read_only_mount.rs) checks that reads succeed without creating lock files and writes are refused.
+1. **Sorted batches** ([Hardwood #273](https://github.com/apackdev/hardwood/issues/273)). [Row materialization](../../crates/elmdb-query/src/exec/terminal.rs) sorts and deduplicates uncached entity keys before calling `KvRead::get_many_with` for each batch.
+2. **Borrowed reads** ([Hardwood #274](https://github.com/apackdev/hardwood/issues/274)). `KvRead::{get_with, scan_with}` can borrow inline bytes on the direct path. Assembling overflow values and transferring rows through the actor can require allocations.
+3. **Page size** ([Hardwood #275](https://github.com/apackdev/hardwood/issues/275)). The [accepted storage contract](seam.md#42-accepted-contract-for-v3) keeps 4 KiB as the creation default. Existing databases keep the page size recorded in the header.
+4. **Read-only open** ([Hardwood #263](https://github.com/apackdev/hardwood/issues/263)). Elmdb uses `ReadOnly::open` with in-memory journal replay. The [read-only mount fixture](../../crates/elmdb/tests/read_only_mount.rs) checks that reads succeed without creating lock files and writes are refused.
 5. **Read accounting.** `Snap::pages_read()` counts whole-page copies. `Snap::read_counts()` also reports partial and overflow copies. Elmdb exposes all three through the `op-counts` feature.

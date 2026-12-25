@@ -1,7 +1,7 @@
 # Design Note: Trash State in Key Layout (`v3`)
 
 - **Status:** Implemented (landed at `DB_FORMAT_VERSION = 4`; current `DB_FORMAT_VERSION = 10`, verified by `crates/elmdb/tests/trash_in_key.rs` and `crates/elmdb/tests/oracle_state_machine.rs`)
-- **Tracking:** `spankyed/elmdb#299`
+- **Tracking:** `apackdev/elmdb#299`
 - **Prerequisite:** None (uses `hardwood::Snap::count_in`, already wired through `KvRead::count_in`)
 - **Scope:** Key layout for `dbs.adj` type-membership lists (`TAG_TYPE_LIVE = 0x05` / `TAG_TYPE_TRASHED = 0x06`) and query/engine operators that count or scan live vs. trashed entities.
 

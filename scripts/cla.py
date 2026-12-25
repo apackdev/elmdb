@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 
-REPO = os.environ.get("GITHUB_REPOSITORY", "spankyed/elmdb")
+REPO = os.environ.get("GITHUB_REPOSITORY", "apackdev/elmdb")
 ROOT = f"repos/{REPO}"
 BRANCH = "cla-signatures"
 LEDGER = f"{ROOT}/contents/signatures/version1/cla.json"

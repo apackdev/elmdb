@@ -36,4 +36,4 @@ multiple-versions = "warn"
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-allow-git = ["https://github.com/spankyed/hardwood"]
+allow-git = ["https://github.com/apackdev/hardwood"]

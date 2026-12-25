@@ -117,7 +117,7 @@ In a `manyToMany` relation, every `link` adds a link, even between two entities 
 Both `elmdb` and `@elmdb/ears` are built from source in this workspace (not yet published to npm).
 
 ```sh
-git clone https://github.com/spankyed/elmdb.git && cd elmdb
+git clone https://github.com/apackdev/elmdb.git && cd elmdb
 npm ci && npm run build
 ```
 

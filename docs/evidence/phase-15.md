@@ -6,7 +6,7 @@
 ## elmdb's CI
 
 The full matrix by dispatch, at `2bfe5e9` (the pinned `fd0c0d7` and two commits of docs):
-[run 40202507275](https://github.com/spankyed/elmdb/actions/runs/40202507275) passed — checks on Linux x64, and the
+[run 40202507275](https://github.com/apackdev/elmdb/actions/runs/40202507275) passed — checks on Linux x64, and the
 binding built and every suite run, the model and crash harnesses included, on macOS arm64 and x64, Linux x64 and arm64
 with glibc and musl, and Windows x64.
 
@@ -55,9 +55,9 @@ restart (2026-10-25). `ipcs` showed the System V sets on the machine to be lmdb-
   `test/exit.test.mjs` rebuilds a database's semaphore names from its lock file's hash, checks them against an open
   database, and checks that a process ending by `process.exit`, by running out of work, and by a terminated worker
   thread leaves neither. A cleanup hook alone didn't run at `process.exit`
-  ([run 40239309627](https://github.com/spankyed/elmdb/actions/runs/40239309627) failed that case).
-- **CI:** the fix passed the full matrix ([run 40240131963](https://github.com/spankyed/elmdb/actions/runs/40240131963)).
-  A mutant whose close closes nothing ([run 40240133958](https://github.com/spankyed/elmdb/actions/runs/40240133958))
+  ([run 40239309627](https://github.com/apackdev/elmdb/actions/runs/40239309627) failed that case).
+- **CI:** the fix passed the full matrix ([run 40240131963](https://github.com/apackdev/elmdb/actions/runs/40240131963)).
+  A mutant whose close closes nothing ([run 40240133958](https://github.com/apackdev/elmdb/actions/runs/40240133958))
   fails the `process.exit` case on macOS, both semaphores still there; its natural-end and worker cases pass, Node's
   teardown having released those already, so the exit case is the one that guards the fix. Locally after the restart:
   `cargo test --workspace` 170 pass, the binding's 23 tests pass.
@@ -69,12 +69,12 @@ restart (2026-10-25). `ipcs` showed the System V sets on the machine to be lmdb-
   Before it, two repo checks needed the worker change accounted for: the `process.exit` rule now covers scripts that
   import `bounded-spawn` rather than name it, and the subprocess inventory records the guard's second fork
   (`d5cba302b`); the guard moved into `@apackdev/testing` with `master`'s `a833e9568`, and kept its SIGTERM handling.
-- **Draft PR** [#276](https://github.com/spankyed/apack/pull/276) against `master` (D16).
-- **macOS compiler cases**: [run 40244728980](https://github.com/spankyed/apack/actions/runs/40244728980) passed, on
+- **Draft PR** [#276](https://github.com/apackdev/apack/pull/276) against `master` (D16).
+- **macOS compiler cases**: [run 40244728980](https://github.com/apackdev/apack/actions/runs/40244728980) passed, on
   `6100f8d64`.
-- **Strict chain**: [run 40244727535](https://github.com/spankyed/apack/actions/runs/40244727535) failed one case,
+- **Strict chain**: [run 40244727535](https://github.com/apackdev/apack/actions/runs/40244727535) failed one case,
   `dep-files.integration.spec.ts`: in CI `vendor/elmdb` is a clone inside the repo (D21), so the typecheck legs' reads
   of elmdb's declarations under it were reads no leg declared, where locally the link resolves outside the repo. Those
   reads are a pinned dependency, as `node_modules`' are under the lockfile, and `readsOf` drops them on the same
-  ground (`63bad6b9e`). [Run 40247866928](https://github.com/spankyed/apack/actions/runs/40247866928) passed on
+  ground (`63bad6b9e`). [Run 40247866928](https://github.com/apackdev/apack/actions/runs/40247866928) passed on
   `63bad6b9e`: producers, both integration shards, both native shards, and the app half.

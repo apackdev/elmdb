@@ -1,6 +1,6 @@
 # @elmdb/ears
 
-A TypeScript API for [elmdb](https://github.com/spankyed/elmdb), an embedded database for Node.js and Electron. It has
+A TypeScript API for [elmdb](https://github.com/apackdev/elmdb), an embedded database for Node.js and Electron. It has
 query and write builders, live queries, and types for your own entities. It has no dependencies but `elmdb` itself.
 
 ```ts

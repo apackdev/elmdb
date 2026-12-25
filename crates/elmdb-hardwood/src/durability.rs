@@ -642,7 +642,7 @@ mod tests {
         assert_eq!(durable_watermark_for(e1_s2, None), e1_s2);
 
         // `effective_sync_target`: earlier-epoch waiter syncs current-epoch epoch-begin `Seq(head.epoch(), 1)`
-        // (matching `hardwood` `Hold::answered_by`, spankyed/hardwood#370); same-epoch (or newer) waiter syncs `target`.
+        // (matching `hardwood` `Hold::answered_by`, apackdev/hardwood#370); same-epoch (or newer) waiter syncs `target`.
         assert_eq!(effective_sync_target(e1_s2, e2_s9), Seq::new(2, 1));
         assert_eq!(effective_sync_target(e1_s2, e1_s5), e1_s2);
         assert_eq!(effective_sync_target(e1_s5, e1_s5), e1_s5);

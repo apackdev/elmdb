@@ -6,7 +6,7 @@
   "license": "MIT OR Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/spankyed/elmdb.git",
+    "url": "git+https://github.com/apackdev/elmdb.git",
     "directory": "crates/elmdb-node"
   },
   "type": "commonjs",

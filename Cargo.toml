@@ -23,7 +23,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.99.1"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/spankyed/elmdb"
+repository = "https://github.com/apackdev/elmdb"
 
 [workspace.dependencies]
 libc = "0.2.191"
@@ -39,7 +39,7 @@ elmdb-projections = { path = "crates/elmdb-projections" }
 elmdb-vec = { path = "crates/elmdb-vec" }
 elmdb-query = { path = "crates/elmdb-query" }
 elmdb-invalidation = { path = "crates/elmdb-invalidation" }
-hardwood = { git = "https://github.com/spankyed/hardwood", rev = "09977a8ce4cc904d90e2844c8da438832fa29daf" }
+hardwood = { git = "https://github.com/apackdev/hardwood", rev = "09977a8ce4cc904d90e2844c8da438832fa29daf" }
 serde = { version = "1.0.229", features = ["derive"] }
 getrandom = "0.4.3"
 serde_json = { version = "1.0.154", features = ["preserve_order", "float_roundtrip"] }

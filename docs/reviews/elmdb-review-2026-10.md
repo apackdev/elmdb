@@ -314,8 +314,8 @@ This addition preserves the assessment above. Implementation is on the isolated 
 [implementation evidence](../evidence/elmdb-remediation.md) records source checkpoints, exact inputs, measurements,
 fault injection and firing mutations. Local engine gates pass (254 tests, two measurements ignored; 35 Node tests;
 workspace lint, generated protocol, single-LMDB and rebuilt binding checks). Final engine
-[platform CI](https://github.com/spankyed/elmdb/actions/runs/40443984290) passes all eight jobs at 9aea4c1.
-Final [apack strict-chain CI](https://github.com/spankyed/apack/actions/runs/40444016830) passes all six strict jobs
+[platform CI](https://github.com/apackdev/elmdb/actions/runs/40443984290) passes all eight jobs at 9aea4c1.
+Final [apack strict-chain CI](https://github.com/apackdev/apack/actions/runs/40444016830) passes all six strict jobs
 at 20de66e19f, pinning exact engine source 9aea4c1. Final acceptance is recorded on 2026-10-27 in the archived goal;
 the table below records the accepted finding dispositions.
 

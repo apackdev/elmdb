@@ -13,7 +13,7 @@ from zipfile import BadZipFile, ZipFile
 import mutant_history as history
 
 
-REPO = "spankyed/elmdb"
+REPO = "apackdev/elmdb"
 ROOT = f"repos/{REPO}/actions"
 EVENT = {
     "number": 299, "repository": {"id": 10},

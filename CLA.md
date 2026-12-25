@@ -11,7 +11,7 @@ You keep the copyright in what you contribute: this agreement grants licenses, i
 - **"You"** means the individual who signs this agreement by submitting a Contribution.
 - **"Maintainer"** means Angel Santiago, the copyright holder of elmdb named in its license files, and any person or
   entity to whom the Maintainer transfers elmdb or the rights under this agreement.
-- **"elmdb"** means the software in the repository at https://github.com/spankyed/elmdb and any work derived from it.
+- **"elmdb"** means the software in the repository at https://github.com/apackdev/elmdb and any work derived from it.
 - **"Contribution"** means any work of authorship, including code, documentation and changes to existing works, that
   You intentionally submit to the Maintainer for inclusion in elmdb, by a pull request, a patch, an issue or any other
   communication sent to the Maintainer or elmdb's repository, that You haven't conspicuously marked as

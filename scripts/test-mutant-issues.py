@@ -15,7 +15,7 @@ import mutant_issues as issues
 
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/mutants-main.yml"
-ROOT = "repos/spankyed/elmdb"
+ROOT = "repos/apackdev/elmdb"
 LIST = ["gh", "api", f"{ROOT}/issues?state=open&labels=mutants&per_page=100", "--paginate", "--slurp"]
 HEAD = "a" * 40
 FIRST = "crates/a/src/lib.rs:2:1: delete ! in f"
@@ -41,7 +41,7 @@ class IssueTests(unittest.TestCase):
         self.enterContext(redirect_stdout(StringIO()))
         self.enterContext(patch.dict(
             os.environ, clear=True, GITHUB_REF="refs/heads/main", GITHUB_SHA=HEAD,
-            GH_REPO="spankyed/elmdb", RUN="first-run", GITHUB_RUN_ATTEMPT="1", RUNNER_TEMP=str(directory),
+            GH_REPO="apackdev/elmdb", RUN="first-run", GITHUB_RUN_ATTEMPT="1", RUNNER_TEMP=str(directory),
             GITHUB_OUTPUT="output", BASE="base", SHARD_COUNT="1", HAS_WINDOWS="false",
             PLAN_RESULT="success", LINUX_RESULT="failure", WIN_RESULT="skipped",
         ))

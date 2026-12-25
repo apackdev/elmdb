@@ -4,7 +4,7 @@ An embedded database for Node.js and Electron, with search, vectors, graphs and 
 app, with no server, and keeps its data in a directory.
 
 This package is the native binding. Most apps are better off with
-[`@elmdb/ears`](https://github.com/spankyed/elmdb/tree/main/packages/ears), which has query and write builders on top of it.
+[`@elmdb/ears`](https://github.com/apackdev/elmdb/tree/main/packages/ears), which has query and write builders on top of it.
 
 ```js
 import { Database } from 'elmdb';

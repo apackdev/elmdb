@@ -8,7 +8,7 @@ import sys
 import tarfile
 import tempfile
 
-# Zero-write read-only open landed in spankyed/hardwood#263 (`hardwood::ReadOnly`).
+# Zero-write read-only open landed in apackdev/hardwood#263 (`hardwood::ReadOnly`).
 SKIP_REASON = None
 
 if SKIP_REASON is not None:

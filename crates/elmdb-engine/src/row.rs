@@ -2741,6 +2741,7 @@ mod tests {
         assert_eq!(borrowed, expected);
         assert_eq!(owned, expected);
         assert_eq!(emit_count, expected.len());
+        assert_eq!(resolve_row_fields(&tdef, &make_row("item", fields, extra)), expected);
     }
 
     #[test]
@@ -3853,5 +3854,115 @@ mod tests {
             .code,
             ErrorCode::InvalidArgument
         );
+    }
+
+    #[test]
+    fn a_value_of_megabytes_comes_back_whole() {
+        let text = CanonicalValue::String("one line of a long document\n".repeat(80_000));
+        let row = make_row("doc", BTreeMap::from([(FieldId(1), text)]), BTreeMap::new());
+        let encoded = encode_row(&row).unwrap();
+        let [(field, blob)] = encoded.blobs.as_slice() else { panic!("expected one spill") };
+        assert!(spilled_blob_len(blob).unwrap() > 2 * 1024 * 1024);
+        let decoded = decode_row(&encoded.row_bytes, |fid| Ok((fid == *field).then(|| blob.clone()))).unwrap();
+        assert_eq!(decoded.fields, row.fields);
+    }
+
+    #[test]
+    fn a_kept_layout_reads_the_row_as_a_fresh_parse_does() {
+        let text = |text: &str| CanonicalValue::String(text.into());
+        let fields = BTreeMap::from([(FieldId(1), text("first")), (FieldId(4), CanonicalValue::Int(-3))]);
+        let plain = BTreeMap::from([("a".into(), text("short")), ("b".into(), CanonicalValue::Bool(true))]);
+        // Long and repetitive enough to be stored compressed.
+        let packed = BTreeMap::from([("a".into(), text(&"again ".repeat(200))), ("b".into(), CanonicalValue::Int(5))]);
+        for (extra, compressed) in [(BTreeMap::new(), false), (plain, false), (packed, true)] {
+            let bytes = encode_row(&make_row("doc-1", fields.clone(), extra.clone())).unwrap().row_bytes;
+            let bound = PackedRowLayout::parse(&bytes).unwrap().bind(&bytes).unwrap();
+            assert_eq!((bound.header().ext_id, bound.header().extra_zstd()), ("doc-1", compressed));
+            for name in ["a", "b", "c"] {
+                assert_eq!(bound.get_inline_extra_field(name).unwrap(), extra.get(name).cloned(), "{name}");
+            }
+            let load = |_| -> Result<Option<Vec<u8>>> { panic!("nothing is spilled") };
+            let (row, skipped) = bound.decode_filtered(true, true, |_| true, |_, _| false, load).unwrap();
+            assert_eq!((&row.fields, &row.extra), (&fields, &extra));
+            assert!(skipped.is_empty());
+            assert_eq!(row, decode_row(&bytes, load).unwrap());
+        }
+    }
+
+    #[test]
+    fn a_header_tells_whether_the_row_has_undeclared_values() {
+        // The other flags are set and clear in turn, so none of them can answer for this one.
+        let short = CanonicalValue::Int(1);
+        let long = CanonicalValue::Bytes(incompressible_bytes(INLINE_BLOB_THRESHOLD + 1, 1));
+        for (field, extra, has_extra) in [
+            (&short, None, false),
+            (&long, None, false),
+            (&short, Some(&short), true),
+            (&long, Some(&short), true),
+            (&short, Some(&long), true),
+        ] {
+            for trashed in [false, true] {
+                let extra = extra.map(|value| ("more".to_owned(), value.clone())).into_iter().collect();
+                let mut row = make_row("doc", BTreeMap::from([(FieldId(1), field.clone())]), extra);
+                row.header.set_trashed(trashed);
+                let encoded = encode_row(&row).unwrap();
+                let blobs: BTreeMap<_, _> = encoded.blobs.into_iter().collect();
+                let decoded = decode_row(&encoded.row_bytes, |fid| Ok(blobs.get(&fid).cloned())).unwrap();
+                assert_eq!(decoded.header.has_extra(), has_extra);
+                assert_eq!(decoded.header.is_trashed(), trashed);
+            }
+        }
+    }
+
+    #[test]
+    fn an_external_id_has_1_to_256_bytes() {
+        for (len, valid) in [(0, false), (1, true), (255, true), (256, true), (257, false)] {
+            let row = make_row(&"i".repeat(len), BTreeMap::new(), BTreeMap::new());
+            match encode_row(&row) {
+                Ok(encoded) => {
+                    assert!(valid, "{len} bytes");
+                    assert_eq!(PackedRowRef::parse(&encoded.row_bytes).unwrap().header().ext_id, row.header.ext_id);
+                }
+                Err(err) => assert!(!valid && err.code == ErrorCode::InvalidArgument, "{len} bytes: {err}"),
+            }
+        }
+    }
+
+    #[test]
+    fn undeclared_values_are_charged_with_their_names() {
+        let extra =
+            BTreeMap::from([("a".into(), CanonicalValue::Int(1)), ("longer name".into(), CanonicalValue::Int(2))]);
+        let bytes = encode_row(&make_row("doc", BTreeMap::new(), extra.clone())).unwrap().row_bytes;
+        let slice = PackedRowRef::parse(&bytes).unwrap().inline_extra.unwrap();
+        // An integer owns nothing beyond the entry it sits in.
+        let needed = 2 * size_of::<(String, CanonicalValue)>() + "a".len() + "longer name".len();
+        for (limit, fits) in [(needed - 1, false), (needed, true)] {
+            let (mut used, mut out) = (0, BTreeMap::new());
+            let mut budget = ScanBudget::new(&mut used, limit, None);
+            match decode_extra_slice(slice, &mut out, &mut budget) {
+                Ok(()) => assert!(fits && out == extra && budget.used() == needed),
+                Err(err) => assert!(!fits && err.code == ErrorCode::ResourceLimit, "{err}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_blob_is_stored_in_its_shorter_form_and_plain_on_a_tie() {
+        // Each zero after the noise saves one more byte, so the lengths pass through the tie one at a time.
+        let mut seen = std::collections::BTreeSet::new();
+        for zeros in 0..64 {
+            let mut raw = incompressible_bytes(300, 7);
+            raw.resize(300 + zeros, 0);
+            let (plain, packed) = (1 + raw.len(), 1 + 4 + compress_zstd_level1(&raw).unwrap().len());
+            let stored = compress_blob(&raw).unwrap();
+            assert_eq!(
+                (stored[0], stored.len()),
+                if packed < plain { (1, packed) } else { (0, plain) },
+                "{zeros} zeros"
+            );
+            assert_eq!(*decompress_blob(&stored).unwrap(), raw);
+            seen.insert(packed as i64 - plain as i64);
+        }
+        assert!([-1, 0, 1].iter().all(|difference| seen.contains(difference)), "{seen:?}");
     }
 }

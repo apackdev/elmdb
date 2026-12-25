@@ -538,8 +538,8 @@ pub struct HardwoodActorWriteTxn {
 }
 
 /// How many writes, or how many bytes of them, a transaction holds before it sends them on.
-const DEFERRED_WRITES: usize = 512;
-const DEFERRED_BYTES: usize = 1 << 20;
+pub(super) const DEFERRED_WRITES: usize = 512;
+pub(super) const DEFERRED_BYTES: usize = 1 << 20;
 
 /// Puts and removals the actor has not been sent yet, or has not answered.
 #[derive(Default)]
@@ -1019,9 +1019,7 @@ impl KvWrite for HardwoodActorWriteTxn {
         Ok(receipt)
     }
 
-    fn abort(mut self) {
-        let _ = self.unit_queue.send(WriteCmd::AbortRoot);
-        self.finished = true;
-        self.unit_queue.close();
+    fn abort(self) {
+        // Dropping it aborts.
     }
 }

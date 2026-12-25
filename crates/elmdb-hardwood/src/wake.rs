@@ -37,6 +37,11 @@ const DEFAULT_WAKE_WAIT_TIMEOUT: Duration = Duration::from_millis(25);
 /// The longest the wake thread waits before it tries again after failures in a row. Each wait is twice the last.
 const MAX_WAKE_RETRY: Duration = Duration::from_secs(1);
 
+/// How long to wait before the try after one that failed `waited` after the last.
+fn next_retry(waited: Duration) -> Duration {
+    MAX_WAKE_RETRY.min(waited * 2)
+}
+
 /// Hardwood's internal kernel epoch-tracking tree name (`crates/kernel/src/tree.rs`, `EPOCHS`).
 const HARDWOOD_EPOCHS_TREE: &[u8] = b"\0epochs";
 
@@ -181,6 +186,8 @@ impl WakeState {
             return AdvanceOutcome::DeferredInFlight;
         }
         let external = match changes {
+            // mutant-skip: replace > with >= in WakeState::classify_and_advance
+            // A head equal to the last observed one was answered above.
             Some(list) if head_seq > self.last_observed => list.iter().any(|(seq, ranges)| {
                 *seq > self.last_observed && !is_ignored_commit_ranges(ranges) && !self.local_set.contains(seq)
             }),
@@ -616,7 +623,7 @@ fn run_wake_loop(
                     return;
                 }
                 let _ = shared.cv.wait_timeout(state, retry_after);
-                retry_after = MAX_WAKE_RETRY.min(retry_after * 2);
+                retry_after = next_retry(retry_after);
                 continue;
             }
         };
@@ -693,5 +700,117 @@ mod local_commit_guard_tests {
         let st = shared.state.lock().unwrap();
         assert_eq!(st.in_flight_local, None);
         assert_eq!(st.last_observed, Seq::new(1, 4));
+    }
+
+    fn data(key: &[u8]) -> Ranges {
+        let mut ranges = Ranges::new();
+        ranges.key(b"entities", key);
+        ranges
+    }
+
+    fn found_elsewhere(state: &mut WakeState, prev: Seq, head: Seq, changes: &[(Seq, Ranges)]) -> bool {
+        match state.classify_and_advance(prev, head, Some(changes)) {
+            AdvanceOutcome::Advanced { found_elsewhere, .. } => {
+                assert_eq!(state.last_observed, head);
+                found_elsewhere
+            }
+            AdvanceOutcome::StalePrev | AdvanceOutcome::DeferredInFlight => panic!("nothing is in the way"),
+        }
+    }
+
+    #[test]
+    fn only_a_commit_after_the_last_observed_one_was_found_elsewhere() {
+        let [old, observed, local, foreign] = [1, 2, 3, 4].map(|place| Seq::new(1, place));
+        let after_a_local_commit = || {
+            let mut state = WakeState::new(observed);
+            state.record_local(local);
+            state
+        };
+        let seen = [(old, data(b"a")), (observed, data(b"b")), (local, data(b"c"))];
+        assert!(!found_elsewhere(&mut after_a_local_commit(), observed, local, &seen));
+        let more = [(local, data(b"c")), (foreign, data(b"d"))];
+        assert!(found_elsewhere(&mut after_a_local_commit(), observed, foreign, &more));
+
+        // A head that went back lost commits, which no list of changes tells of.
+        assert!(found_elsewhere(&mut WakeState::new(observed), observed, old, &[]));
+    }
+
+    #[test]
+    fn each_listener_is_taken_back_by_its_own_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HardwoodStore::open(dir.path()).unwrap();
+        let mut pump = ExternalChangePump::new(store.committed().unwrap(), Arc::default());
+        let ids = [(); 4].map(|()| pump.subscribe(dir.path().to_path_buf(), false, Arc::new(|_| {})).unwrap());
+        let shared = pump.shared_handle();
+        let listening = || shared.state.lock().unwrap().listeners.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        assert!(pump.unsubscribe(ids[1]));
+        assert_eq!(listening(), [ids[0], ids[2], ids[3]]);
+        assert!(!pump.unsubscribe(ids[1]), "it is gone");
+        assert!(pump.unsubscribe(ids[3]));
+        assert_eq!(listening(), [ids[0], ids[2]]);
+    }
+
+    #[test]
+    fn the_wake_thread_ends_with_its_pump() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HardwoodStore::open(dir.path()).unwrap();
+        let start =
+            |pump: &mut ExternalChangePump| pump.subscribe(dir.path().to_path_buf(), false, Arc::new(|_| {})).map(drop);
+        for shut_down_first in [true, false] {
+            let mut pump = ExternalChangePump::new(store.committed().unwrap(), Arc::default());
+            let shared = pump.shared_handle();
+            start(&mut pump).unwrap();
+            assert!(Arc::strong_count(&shared) > 2, "the thread has it besides the pump and this test");
+            if shut_down_first {
+                pump.shutdown();
+                assert_eq!(Arc::strong_count(&shared), 2, "the thread was waited for");
+                assert!(shared.state.lock().unwrap().listeners.is_empty());
+                assert!(matches!(start(&mut pump), Err(HardwoodError::Closed)));
+            }
+            drop(pump);
+            assert_eq!(Arc::strong_count(&shared), 1);
+            assert!(shared.state.lock().unwrap().closing);
+        }
+    }
+
+    #[test]
+    fn a_wake_thread_that_died_is_replaced_for_the_next_listener() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HardwoodStore::open(dir.path()).unwrap();
+        let mut pump = ExternalChangePump::new(store.committed().unwrap(), Arc::default());
+        let guard = WorkerDeathGuard(pump.shared_handle());
+        let died = std::thread::spawn(move || {
+            let _guard = guard;
+            std::panic::resume_unwind(Box::new("died"));
+        });
+        while !died.is_finished() {
+            std::thread::yield_now();
+        }
+        pump.thread = Some(died);
+        assert!(pump.shared.state.lock().unwrap().worker_dead);
+        pump.subscribe(dir.path().to_path_buf(), false, Arc::new(|_| {})).unwrap();
+        assert!(!pump.shared.state.lock().unwrap().worker_dead);
+        assert!(!pump.thread.as_ref().unwrap().is_finished());
+    }
+
+    #[test]
+    fn a_start_that_ends_without_an_answer_counts_as_failed() {
+        let answer = |end: fn(StartupGuard)| {
+            let signal = StartupSignal::default();
+            end(StartupGuard::new(Arc::clone(&signal)));
+            signal.0.lock().unwrap().take()
+        };
+        assert!(matches!(answer(drop), Some(Err(HardwoodError::Io(_)))));
+        assert!(matches!(answer(|guard| guard.finish(Ok(()))), Some(Ok(()))));
+        assert!(matches!(answer(|guard| guard.finish(Err(HardwoodError::Closed))), Some(Err(HardwoodError::Closed))));
+    }
+
+    #[test]
+    fn each_wait_after_a_failure_is_twice_the_last_up_to_a_second() {
+        let mut waits = vec![DEFAULT_WAKE_WAIT_TIMEOUT];
+        for _ in 0..7 {
+            waits.push(next_retry(waits[waits.len() - 1]));
+        }
+        assert_eq!(waits.iter().map(Duration::as_millis).collect::<Vec<_>>(), [25, 50, 100, 200, 400, 800, 1000, 1000]);
     }
 }

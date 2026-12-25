@@ -1879,6 +1879,47 @@ fn check_rank_detects_spurious_dangling_and_corrupt_tag_dirty_entries() {
 }
 
 #[test]
+fn check_rank_names_each_node_with_a_wrong_residual_up_to_sixteen_findings() {
+    let engine = open_rank_test_sim("/sim-rank-residuals");
+    let create = |i| WireOp::Create {
+        type_name: "Doc".into(),
+        external_id: Some(format!("d{i}")),
+        fields: vec![("name".into(), CanonicalValue::String("d".into()))],
+    };
+    engine.execute_batch(&(0..20).map(create).collect::<Vec<_>>()).unwrap();
+    let rank_id = engine.schema().indexes.iter().find(|i| i.name == "r").unwrap().id;
+    flush_rank(&engine, rank_id).unwrap();
+    let keys: Vec<EntityKey> = (0..20).map(|i| engine.get_row(&format!("d{i}")).unwrap().unwrap().key).collect();
+
+    for (wrong, found) in [(0, 0), (3, 3), (20, 15)] {
+        let (findings, _) = engine
+            .run_maintenance_write(|txn, schema, dbs| {
+                let def = schema.index_by_id(rank_id).unwrap();
+                let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
+                // Small enough for the node to need no drain, and more than rounding explains.
+                let off_by = load_meta(txn, db)?.epsilon / 2.0;
+                for &key in &keys[..wrong] {
+                    let mut node = load_node(txn, db, key)?.expect("a node").node;
+                    node.r = off_by;
+                    txn.put(db, &node_key(key), &node.encode())?;
+                }
+                let IndexKind::Rank { relations, weighted } = &def.kind else { unreachable!() };
+                let spec = RankSpec { type_id: def.type_id, relations, weighted: *weighted };
+                check_rank(txn, dbs, Some(db), rank_id, &def.name, spec)
+            })
+            .unwrap();
+        let residuals: Vec<&str> =
+            findings.iter().map(|m| m.detail.as_str()).filter(|d| d.contains("ZLG residual")).collect();
+        assert_eq!(residuals.len(), found, "{findings:?}");
+        for key in keys[..wrong].iter().take_while(|_| wrong == found) {
+            assert_eq!(residuals.iter().filter(|d| d.contains(&format!("on {key:?}:"))).count(), 1, "{residuals:?}");
+        }
+        // The sum of all residuals no longer adds up either, which is a finding of its own.
+        assert_eq!(findings.len(), if wrong == 0 { 0 } else { found + 1 }, "{findings:?}");
+    }
+}
+
+#[test]
 fn parallel_edges_coalesce_and_dense_drain_bounds_indexed_heap_and_refill() {
     // Verify normalized_transitions coalesces parallel edges to the same destination.
     let probs = normalized_transitions(&[(EntityKey(3), 1.0), (EntityKey(1), 2.0), (EntityKey(3), 3.0)]);

@@ -104,26 +104,15 @@ impl PreparedQuery {
 }
 
 /// Unit-normalizes a finite `f32` slice in `f64` (immune to `f32` norm overflow/underflow).
+/// Gives zeros for a vector without a direction: one of length zero, or with an element that is not finite.
 fn normalize_f64(vec: &[f32]) -> Vec<f64> {
-    let max_abs = vec.iter().map(|&x| (x as f64).abs()).fold(0.0f64, f64::max);
-    if max_abs <= 0.0 || !max_abs.is_finite() {
+    let norm = l2_norm(vec);
+    if norm <= 0.0 || !norm.is_finite() {
         return vec![0.0; vec.len()];
     }
-    let mut sum_sq = 0.0f64;
-    for &x in vec {
-        let s = (x as f64) / max_abs;
-        sum_sq += s * s;
-    }
-    let scaled_norm = sum_sq.sqrt();
-    if scaled_norm <= 0.0 || !scaled_norm.is_finite() {
-        return vec![0.0; vec.len()];
-    }
-    let inv = 1.0 / (scaled_norm * max_abs);
-    if inv.is_finite() {
-        vec.iter().map(|&x| (x as f64) * inv).collect()
-    } else {
-        vec.iter().map(|&x| ((x as f64) / max_abs) / scaled_norm).collect()
-    }
+    // The shortest vector has one element of about 1.4e-45, the least `f32`, so this is finite.
+    let inv = 1.0 / norm;
+    vec.iter().map(|&x| (x as f64) * inv).collect()
 }
 
 impl QuantVec {
@@ -1115,6 +1104,52 @@ mod tests {
         // Powers of two keep the 3-4-5 triangle exact even when squaring in f32 would overflow or underflow.
         for scale in [2.0f32.powi(-100), 1.0, 2.0f32.powi(100)] {
             assert_eq!(l2_norm(&[-3.0 * scale, 4.0 * scale]), 5.0 * f64::from(scale));
+        }
+    }
+
+    #[test]
+    fn a_vector_of_any_length_is_scaled_to_one() {
+        // The least and nearly the greatest `f32`, where neither the squares nor the length fit in one.
+        let least = f32::from_bits(1);
+        for scale in [least, 1e-30, 1.0, 1e30, f32::MAX / 4.0] {
+            let unit = normalize_f64(&[3.0 * scale, 0.0, -4.0 * scale]);
+            for (x, expected) in unit.iter().zip([0.6, 0.0, -0.8]) {
+                assert!((x - expected).abs() < 1e-7, "{scale:e}: {unit:?}");
+            }
+            assert!((unit.iter().map(|x| x * x).sum::<f64>() - 1.0).abs() < 1e-12, "{scale:e}: {unit:?}");
+        }
+        assert_eq!(normalize_f64(&[least]), [1.0]);
+        assert!(normalize_f64(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_vector_without_a_direction_becomes_zeros() {
+        assert_eq!(l2_norm(&[]), 0.0);
+        assert_eq!(l2_norm(&[0.0, -0.0]), 0.0);
+        assert_eq!(l2_norm(&[1.0, f32::NEG_INFINITY]), 0.0);
+        for vec in [[0.0, -0.0], [f32::NAN, 1.0], [f32::INFINITY, 1.0], [1.0, f32::NEG_INFINITY], [f32::NAN; 2]] {
+            assert_eq!(normalize_f64(&vec), [0.0, 0.0], "{vec:?}");
+            assert!(!PreparedQuery::new(&vec).valid, "{vec:?}");
+            for mode in [Quantization::Sq8, Quantization::Sq4, Quantization::F16, Quantization::F32] {
+                assert_eq!(QuantVec::from_f32(&vec, mode).to_f32(), [0.0, 0.0], "{vec:?} {mode:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_stored_scale_must_be_a_finite_number_of_zero_or_more() {
+        for mode in [Quantization::Sq8, Quantization::Sq4] {
+            let mut bytes = Vec::new();
+            QuantVec::from_f32(&[-1.0, 1.0], mode).encode(&mut bytes);
+            let mut decode = |scale: f32| {
+                bytes[5..9].copy_from_slice(&scale.to_le_bytes());
+                QuantVecRef::decode(&bytes, &mut 0, 2).map(QuantVecRef::to_f32).map_err(|e| e.code)
+            };
+            for scale in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0, -f32::MIN_POSITIVE] {
+                assert_eq!(decode(scale), Err(ErrorCode::Corrupted), "{mode:?} {scale}");
+            }
+            // All elements are the least one then, which is -1 / sqrt(2).
+            assert_eq!(decode(0.0).unwrap(), [-std::f32::consts::FRAC_1_SQRT_2; 2], "{mode:?}");
         }
     }
 

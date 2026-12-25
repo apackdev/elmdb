@@ -1516,123 +1516,181 @@ fn resolve_ext_id_returns_exact_id_and_none_when_missing() {
     assert_eq!(eng.resolve_ext_id(EntityKey(u64::MAX - 1)).unwrap(), None);
 }
 
+type BeforeRead = Box<dyn FnOnce() + Send>;
+
+/// A `SimKvStore` that counts the point reads of one watched table in every transaction, and that can run something
+/// just before its next read transaction begins.
+struct MetaSpyStore {
+    inner: SimKvStore,
+    before_read: Arc<elmdb_storage::locks::sync::Mutex<Option<BeforeRead>>>,
+    meta_gets: Arc<std::sync::atomic::AtomicUsize>,
+    watched_db: Arc<std::sync::Mutex<Option<SubDbHandle>>>,
+}
+
+impl MetaSpyStore {
+    fn new() -> Self {
+        Self {
+            inner: SimKvStore::default(),
+            before_read: Default::default(),
+            meta_gets: Default::default(),
+            watched_db: Default::default(),
+        }
+    }
+
+    fn spy<T>(&self, inner: T) -> Spy<T> {
+        Spy { inner, meta_gets: Arc::clone(&self.meta_gets), watched_db: *self.watched_db.lock().unwrap() }
+    }
+
+    /// How many point reads `f` makes.
+    fn gets_of<R>(&self, f: impl FnOnce() -> R) -> (R, usize) {
+        self.meta_gets.store(0, std::sync::atomic::Ordering::Relaxed);
+        let out = f();
+        (out, self.meta_gets.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+struct Spy<T> {
+    inner: T,
+    meta_gets: Arc<std::sync::atomic::AtomicUsize>,
+    watched_db: Option<SubDbHandle>,
+}
+
+impl<T: KvRead> KvRead for Spy<T> {
+    type Cursor<'c>
+        = T::Cursor<'c>
+    where
+        Self: 'c;
+    fn get(
+        &self,
+        db: SubDbHandle,
+        key: &[u8],
+    ) -> std::result::Result<Option<std::borrow::Cow<'_, [u8]>>, StorageError> {
+        if self.watched_db == Some(db) {
+            self.meta_gets.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.inner.get(db, key)
+    }
+    fn cursor(&self, db: SubDbHandle) -> std::result::Result<Self::Cursor<'_>, StorageError> {
+        self.inner.cursor(db)
+    }
+    fn txnid(&self) -> u64 {
+        self.inner.txnid()
+    }
+    fn entries(&self, db: SubDbHandle) -> std::result::Result<u64, StorageError> {
+        self.inner.entries(db)
+    }
+    fn open_subdb_existing(
+        &self,
+        name: &str,
+        flags: DbFlags,
+    ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
+        self.inner.open_subdb_existing(name, flags)
+    }
+    fn is_integer_key(&self, db: SubDbHandle) -> std::result::Result<bool, StorageError> {
+        self.inner.is_integer_key(db)
+    }
+}
+
+impl<T: KvMut> KvMut for Spy<T> {
+    fn open_subdb(&mut self, name: &str, flags: DbFlags) -> std::result::Result<SubDbHandle, StorageError> {
+        self.inner.open_subdb(name, flags)
+    }
+    fn put(&mut self, db: SubDbHandle, key: &[u8], val: &[u8]) -> std::result::Result<(), StorageError> {
+        self.inner.put(db, key, val)
+    }
+    fn put_no_overwrite(&mut self, db: SubDbHandle, key: &[u8], val: &[u8]) -> std::result::Result<bool, StorageError> {
+        self.inner.put_no_overwrite(db, key, val)
+    }
+    fn del(&mut self, db: SubDbHandle, key: &[u8]) -> std::result::Result<bool, StorageError> {
+        self.inner.del(db, key)
+    }
+    fn truncate(&mut self, db: SubDbHandle) -> std::result::Result<(), StorageError> {
+        self.inner.truncate(db)
+    }
+}
+
+impl<T: KvWrite> KvWrite for Spy<T> {
+    fn started_non_empty(&mut self) -> std::result::Result<bool, StorageError> {
+        self.inner.started_non_empty()
+    }
+    fn begin_savepoint(&mut self) -> std::result::Result<u32, StorageError> {
+        self.inner.begin_savepoint()
+    }
+    fn commit_savepoint(&mut self, depth: u32) -> std::result::Result<(), StorageError> {
+        self.inner.commit_savepoint(depth)
+    }
+    fn abort_savepoint(&mut self, depth: u32) -> std::result::Result<(), StorageError> {
+        self.inner.abort_savepoint(depth)
+    }
+    fn savepoint_depth(&self) -> u32 {
+        self.inner.savepoint_depth()
+    }
+    fn reads_from_seq(&self) -> Option<u64> {
+        self.inner.reads_from_seq()
+    }
+    fn commit_seq_override(&self) -> Option<u64> {
+        self.inner.commit_seq_override()
+    }
+    fn commit(self) -> std::result::Result<CommitReceipt, StorageError> {
+        self.inner.commit()
+    }
+    fn abort(self) {
+        self.inner.abort();
+    }
+}
+
+impl KvStore for MetaSpyStore {
+    type RoTxn<'a> = Spy<<SimKvStore as KvStore>::RoTxn<'a>>;
+    type DirectRoTxn<'a> = Spy<<SimKvStore as KvStore>::RoTxn<'a>>;
+    type RwTxn = Spy<<SimKvStore as KvStore>::RwTxn>;
+
+    fn begin_read(&self) -> std::result::Result<Self::RoTxn<'_>, StorageError> {
+        let before_read = self.before_read.lock().unwrap().take();
+        if let Some(publish) = before_read {
+            publish();
+        }
+        Ok(self.spy(self.inner.begin_read()?))
+    }
+    fn with_read<R, E, F>(&self, f: F) -> std::result::Result<R, E>
+    where
+        E: From<StorageError>,
+        F: for<'a> FnOnce(&Self::DirectRoTxn<'a>) -> std::result::Result<R, E>,
+    {
+        let ro = self.begin_read()?;
+        f(&ro)
+    }
+    fn staging_lease(&self) -> std::result::Result<impl Sized + '_, StorageError> {
+        self.inner.staging_lease()
+    }
+    fn try_staging_reclaim(&self) -> std::result::Result<Option<impl Sized + '_>, StorageError> {
+        self.inner.try_staging_reclaim()
+    }
+    fn begin_write(&self) -> std::result::Result<Self::RwTxn, StorageError> {
+        Ok(self.spy(self.inner.begin_write()?))
+    }
+    fn sync(&self) -> std::result::Result<(), StorageError> {
+        self.inner.sync()
+    }
+    fn lock_scope_id(&self) -> LockScopeId {
+        self.inner.lock_scope_id()
+    }
+    fn last_txnid(&self) -> std::result::Result<u64, StorageError> {
+        self.inner.last_txnid()
+    }
+    fn page_size(&self) -> usize {
+        self.inner.page_size()
+    }
+    fn has_user_trees(&self, ro: &Self::DirectRoTxn<'_>) -> std::result::Result<bool, StorageError> {
+        self.inner.has_user_trees(&ro.inner)
+    }
+}
+
 #[test]
 fn with_read_pinned_caches_verified_seq_for_nonzero_txnid() {
-    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::sync::atomic::Ordering as AtomicOrdering;
 
-    type BeforeRead = Box<dyn FnOnce() + Send>;
-
-    /// `KvStore` wrapper over `SimKvStore` counting `get()` calls on a watched `SubDbHandle` (`dbs.meta`).
-    struct MetaSpyStore {
-        inner: SimKvStore,
-        before_read: elmdb_storage::locks::sync::Mutex<Option<BeforeRead>>,
-        meta_gets: Arc<AtomicUsize>,
-        watched_db: Arc<std::sync::Mutex<Option<SubDbHandle>>>,
-    }
-
-    struct SpyRoTxn<'a> {
-        inner: <SimKvStore as KvStore>::RoTxn<'a>,
-        meta_gets: Arc<AtomicUsize>,
-        watched_db: Option<SubDbHandle>,
-    }
-
-    impl<'a> KvRead for SpyRoTxn<'a> {
-        type Cursor<'c>
-            = <<SimKvStore as KvStore>::RoTxn<'a> as KvRead>::Cursor<'c>
-        where
-            Self: 'c;
-        fn get(
-            &self,
-            db: SubDbHandle,
-            key: &[u8],
-        ) -> std::result::Result<Option<std::borrow::Cow<'_, [u8]>>, StorageError> {
-            if self.watched_db == Some(db) {
-                self.meta_gets.fetch_add(1, AtomicOrdering::Relaxed);
-            }
-            self.inner.get(db, key)
-        }
-        fn cursor(&self, db: SubDbHandle) -> std::result::Result<Self::Cursor<'_>, StorageError> {
-            self.inner.cursor(db)
-        }
-        fn txnid(&self) -> u64 {
-            self.inner.txnid()
-        }
-        fn entries(&self, db: SubDbHandle) -> std::result::Result<u64, StorageError> {
-            self.inner.entries(db)
-        }
-        fn open_subdb_existing(
-            &self,
-            name: &str,
-            flags: DbFlags,
-        ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
-            self.inner.open_subdb_existing(name, flags)
-        }
-        fn is_integer_key(&self, db: SubDbHandle) -> std::result::Result<bool, StorageError> {
-            self.inner.is_integer_key(db)
-        }
-    }
-
-    impl KvStore for MetaSpyStore {
-        type RoTxn<'a>
-            = SpyRoTxn<'a>
-        where
-            Self: 'a;
-        type DirectRoTxn<'a>
-            = SpyRoTxn<'a>
-        where
-            Self: 'a;
-        type RwTxn = <SimKvStore as KvStore>::RwTxn;
-
-        fn begin_read(&self) -> std::result::Result<Self::RoTxn<'_>, StorageError> {
-            let before_read = self.before_read.lock().unwrap().take();
-            if let Some(publish) = before_read {
-                publish();
-            }
-            let watched_db = *self.watched_db.lock().unwrap();
-            Ok(SpyRoTxn { inner: self.inner.begin_read()?, meta_gets: Arc::clone(&self.meta_gets), watched_db })
-        }
-        fn with_read<R, E, F>(&self, f: F) -> std::result::Result<R, E>
-        where
-            E: From<StorageError>,
-            F: for<'a> FnOnce(&Self::DirectRoTxn<'a>) -> std::result::Result<R, E>,
-        {
-            let ro = self.begin_read()?;
-            f(&ro)
-        }
-        fn staging_lease(&self) -> std::result::Result<impl Sized + '_, StorageError> {
-            self.inner.staging_lease()
-        }
-        fn try_staging_reclaim(&self) -> std::result::Result<Option<impl Sized + '_>, StorageError> {
-            self.inner.try_staging_reclaim()
-        }
-        fn begin_write(&self) -> std::result::Result<Self::RwTxn, StorageError> {
-            self.inner.begin_write()
-        }
-        fn sync(&self) -> std::result::Result<(), StorageError> {
-            self.inner.sync()
-        }
-        fn lock_scope_id(&self) -> LockScopeId {
-            self.inner.lock_scope_id()
-        }
-        fn last_txnid(&self) -> std::result::Result<u64, StorageError> {
-            self.inner.last_txnid()
-        }
-        fn page_size(&self) -> usize {
-            self.inner.page_size()
-        }
-        fn has_user_trees(&self, ro: &Self::DirectRoTxn<'_>) -> std::result::Result<bool, StorageError> {
-            self.inner.has_user_trees(&ro.inner)
-        }
-    }
-
-    let meta_gets = Arc::new(AtomicUsize::new(0));
-    let watched_db = Arc::new(std::sync::Mutex::new(None));
-    let store = MetaSpyStore {
-        inner: SimKvStore::new(SimKvConfig::default()),
-        before_read: Default::default(),
-        meta_gets: Arc::clone(&meta_gets),
-        watched_db: Arc::clone(&watched_db),
-    };
+    let store = MetaSpyStore::new();
+    let (meta_gets, watched_db) = (Arc::clone(&store.meta_gets), Arc::clone(&store.watched_db));
     let eng = Engine::open(store, SimClock::new(1_000)).unwrap();
     let mut raw = RawSchema::default();
     raw.types.insert("Doc".into(), RawType::default());
@@ -4925,4 +4983,656 @@ fn a_new_source_text_retires_the_embedding_kept_for_it() {
     let retained = list_retained_vectors(&ro, &engine.schema(), &engine.dbs).unwrap();
     let [of_body] = &retained[..] else { panic!("one index is retained, not {retained:?}") };
     assert_eq!((of_body.index_name.as_str(), of_body.embeddings), ("v", 2));
+}
+
+fn raw_schema(json: serde_json::Value) -> RawSchema {
+    serde_json::from_value(json).unwrap()
+}
+
+fn engine_with(schema: serde_json::Value) -> Engine<SimKvStore, SimClock> {
+    let engine = Engine::open(SimKvStore::default(), SimClock::new(1_000)).unwrap();
+    engine.set_schema(&raw_schema(schema)).unwrap();
+    engine
+}
+
+fn ext(id: &str) -> EntityTarget {
+    EntityTarget::ExternalId(id.into())
+}
+
+fn create(type_name: &str, id: &str, fields: &[(&str, CanonicalValue)]) -> WireOp {
+    let fields = fields.iter().map(|(name, value)| ((*name).into(), value.clone())).collect();
+    WireOp::Create { type_name: type_name.into(), external_id: Some(id.into()), fields }
+}
+
+fn link(source: &str, rel_kind: &str, target: &str) -> WireOp {
+    WireOp::Link { source: ext(source), rel_kind: rel_kind.into(), target: ext(target), weight: None, info: None }
+}
+
+/// Changes stored data behind the engine's back.
+fn write_raw(engine: &Engine<SimKvStore, SimClock>, edit: impl FnOnce(&mut <SimKvStore as KvStore>::RwTxn)) {
+    let mut txn = engine.store.begin_write().unwrap();
+    edit(&mut txn);
+    txn.commit().unwrap();
+}
+
+/// The external ID of every changed entity, before and after.
+type ChangedIds = Vec<(Option<String>, Option<String>)>;
+
+/// Keeps what the indexes are told, call by call.
+#[derive(Default)]
+struct RecordingSink(std::sync::Mutex<Vec<ChangedIds>>);
+
+impl RecordingSink {
+    fn take(&self) -> Vec<ChangedIds> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
+impl<S: KvStore> ProjectionSink<S> for RecordingSink {
+    fn apply_deltas(
+        &self,
+        _txn: &mut S::RwTxn,
+        _schema: &CompiledSchema,
+        _dbs: &SystemDbs,
+        entity_deltas: &[EntityDelta],
+        _edge_deltas: &[EdgeDelta],
+    ) -> Result<()> {
+        let id = |row: &Option<PackedRow>| row.as_ref().map(|row| row.header.ext_id.clone());
+        self.0.lock().unwrap().push(entity_deltas.iter().map(|d| (id(&d.before), id(&d.after))).collect());
+        Ok(())
+    }
+
+    fn on_schema_change(
+        &self,
+        _txn: &mut S::RwTxn,
+        _schema: &CompiledSchema,
+        _dbs: &SystemDbs,
+        _diff: &SchemaDiff,
+    ) -> Result<()> {
+        Ok(())
+    }
+}
+
+fn recording_engine(schema: serde_json::Value) -> (Arc<Engine<SimKvStore, SimClock>>, Arc<RecordingSink>) {
+    let sink = Arc::new(RecordingSink::default());
+    let engine =
+        Engine::open_with_options(SimKvStore::default(), SimClock::new(1_000), Arc::clone(&sink) as _, false).unwrap();
+    engine.set_schema(&raw_schema(schema)).unwrap();
+    (Arc::new(engine), sink)
+}
+
+#[test]
+fn an_engine_shares_the_lock_scope_of_its_store() {
+    let store = SimKvStore::default();
+    let engine = Engine::open(store.clone(), SimClock::new(1)).unwrap();
+    assert_eq!(engine.store_lock_scope_id(), store.lock_scope_id());
+    assert_ne!(
+        engine.store_lock_scope_id(),
+        Engine::open(SimKvStore::default(), SimClock::new(1)).unwrap().store_lock_scope_id()
+    );
+}
+
+#[test]
+fn nothing_is_written_to_an_archived_type() {
+    let engine = engine_with(serde_json::json!({ "types": { "Old": {}, "New": {} } }));
+    engine.execute_batch(&[create("Old", "old", &[]), create("New", "new", &[])]).unwrap();
+    engine.set_schema(&raw_schema(serde_json::json!({ "types": { "New": {} } }))).unwrap();
+
+    let upsert = |id: &str| WireOp::Upsert { type_name: "Old".into(), external_id: id.into(), fields: vec![] };
+    // The type is refused before the entity is looked at: `new` has another type, `missing` does not exist.
+    for op in [create("Old", "missing", &[]), upsert("missing"), upsert("old"), upsert("new")] {
+        let err = engine.execute_batch(std::slice::from_ref(&op)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::TypeArchived, "{op:?}: {err}");
+    }
+    assert!(engine.get_row("missing").unwrap().is_none());
+}
+
+#[test]
+fn an_edge_needs_two_ends_that_are_not_trashed() {
+    let engine = engine_with(serde_json::json!({ "types": { "Node": {} }, "relations": { "TO": {} } }));
+    let nodes = ["live", "other", "trash", "bin"].map(|id| create("Node", id, &[]));
+    engine.execute_batch(&nodes).unwrap();
+    engine.execute_batch(&["trash", "bin"].map(|id| WireOp::Trash { target: ext(id) })).unwrap();
+    for (source, target) in [("live", "trash"), ("trash", "live"), ("trash", "bin")] {
+        let err = engine.execute_batch(&[link(source, "TO", target)]).unwrap_err();
+        assert_eq!(err.code, ErrorCode::EntityTrashed, "{source} -> {target}");
+    }
+    engine.execute_batch(&[link("live", "TO", "other")]).unwrap();
+}
+
+#[test]
+fn a_page_of_live_keys_is_that_slice_of_the_whole_list() {
+    let engine = Engine::open(SimKvStore::default(), SimClock::new(1)).unwrap();
+    let dbs = engine.dbs();
+    let live = BTreeMap::from([
+        (6u16, vec![4u64, 9]),
+        (7, vec![1, 2, 3, 5, 8, 13]),
+        (8, vec![6]),
+        (9, vec![]),
+        // Nothing sorts after the last type but the tables with a higher tag.
+        (u16::MAX, vec![7, 10, u64::MAX]),
+    ]);
+    write_raw(&engine, |txn| {
+        for (&ty, keys) in &live {
+            for &key in keys {
+                txn.put(dbs.adj, &type_membership_key(TypeId(ty), EntityKey(key), false), &[]).unwrap();
+            }
+            txn.put(dbs.adj, &type_membership_key(TypeId(ty), EntityKey(11), true), &[]).unwrap();
+        }
+        txn.put(dbs.adj, &ref_in_key(EntityKey(1), EntityKey(2), FieldId(1)), &[]).unwrap();
+    });
+    let ro = engine.store.begin_read().unwrap();
+    for (&ty, keys) in &live {
+        for reverse in [false, true] {
+            let mut all: Vec<EntityKey> = keys.iter().copied().map(EntityKey).collect();
+            if reverse {
+                all.reverse();
+            }
+            for offset in 0..=all.len() + 1 {
+                for limit in [0, 1, 2, all.len(), usize::MAX] {
+                    let page = scan_live_type_keys_by_offset(&ro, &dbs, TypeId(ty), reverse, offset as u64, limit);
+                    let expected: Vec<EntityKey> = all.iter().copied().skip(offset).take(limit).collect();
+                    let case = format!("type {ty}, reverse {reverse}, offset {offset}, limit {limit}");
+                    assert_eq!(page.unwrap(), Some(expected), "{case}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_highest_key_of_a_type_counts_live_and_trashed_entities() {
+    let engine = Engine::open(SimKvStore::default(), SimClock::new(1)).unwrap();
+    let dbs = engine.dbs();
+    let highest = |ty: u16| {
+        let ro = engine.store.begin_read().unwrap();
+        let of_tag = |tag| max_type_key_for_tag(&ro, &dbs, tag, TypeId(ty)).unwrap().map(|key| key.0);
+        let both = max_type_key(&ro, &dbs, TypeId(ty)).unwrap().map(|key| key.0);
+        (of_tag(TAG_TYPE_LIVE), of_tag(TAG_TYPE_TRASHED), both)
+    };
+    assert_eq!(highest(7), (None, None, None));
+
+    let members: [(u16, bool, &[u64]); 6] = [
+        (6, false, &[40, 50]),
+        (7, false, &[1, 20]),
+        (7, true, &[30]),
+        (8, true, &[3, 9]),
+        (9, false, &[5, u64::MAX]),
+        (10, false, &[2]),
+    ];
+    write_raw(&engine, |txn| {
+        for (ty, trashed, keys) in members {
+            for &key in keys {
+                txn.put(dbs.adj, &type_membership_key(TypeId(ty), EntityKey(key), trashed), &[]).unwrap();
+            }
+        }
+    });
+    assert_eq!(highest(6), (Some(50), None, Some(50)));
+    assert_eq!(highest(7), (Some(20), Some(30), Some(30)));
+    assert_eq!(highest(8), (None, Some(9), Some(9)));
+    assert_eq!(highest(9), (Some(u64::MAX), None, Some(u64::MAX)));
+    assert_eq!(highest(10), (Some(2), None, Some(2)));
+    // Neither the entries of the types before it nor those of the types after it are its own.
+    assert_eq!(highest(5), (None, None, None));
+    assert_eq!(highest(11), (None, None, None));
+}
+
+#[test]
+fn edges_are_found_by_their_target_and_by_their_kind_alone() {
+    let relations = serde_json::json!({ "A": {}, "B": {}, "C": {} });
+    let engine = engine_with(serde_json::json!({ "types": { "Node": {} }, "relations": relations }));
+    engine.execute_batch(&["n1", "n2", "n3", "n4"].map(|id| create("Node", id, &[]))).unwrap();
+    engine.execute_batch(&[link("n1", "A", "n2"), link("n3", "B", "n2"), link("n2", "A", "n4")]).unwrap();
+
+    let dbs = engine.dbs();
+    let (ro, schema) = engine.begin_read_pinned().unwrap();
+    let mut cursor = ro.cursor(dbs.adj).unwrap();
+    let incoming = [1, 2, 3, 4, 5].map(|node| has_incoming_edges(&mut cursor, EntityKey(node)).unwrap());
+    assert_eq!(incoming, [false, true, false, true, false]);
+
+    let of_kind = |name: &str| -> Vec<(u64, u64)> {
+        let kind = schema.relation_by_name(name).unwrap().id;
+        scan_edges_by_kind(&ro, &dbs, kind).unwrap().iter().map(|edge| (edge.src.0, edge.dst.0)).collect()
+    };
+    assert_eq!(["A", "B", "C"].map(of_kind), [vec![(1, 2), (2, 4)], vec![(3, 2)], vec![]]);
+}
+
+#[test]
+fn a_row_is_the_same_by_its_key_and_by_its_id() {
+    let engine = engine_with(serde_json::json!({ "types": { "Doc": { "fields": { "n": { "type": "integer" } } } } }));
+    engine.execute_batch(&[create("Doc", "one", &[("n", CanonicalValue::Int(1))])]).unwrap();
+    let row = engine.get_row("one").unwrap().unwrap();
+    assert_eq!(row.fields, BTreeMap::from([("n".into(), CanonicalValue::Int(1))]));
+    assert_eq!(engine.get_row_by_key(row.key).unwrap(), Some(row.clone()));
+    assert_eq!(engine.get_row_by_key(EntityKey(row.key.0 + 1)).unwrap(), None);
+}
+
+#[test]
+fn a_counter_name_has_1_to_128_bytes_and_no_nul() {
+    let engine = Engine::open(SimKvStore::default(), SimClock::new(1)).unwrap();
+    for (name, valid) in [
+        (String::new(), false),
+        ("c".into(), true),
+        ("c".repeat(127), true),
+        ("c".repeat(128), true),
+        ("c".repeat(129), false),
+        ("a\0b".into(), false),
+    ] {
+        for (what, outcome) in [("set", engine.set_counter(&name, 7)), ("next", engine.next_counter(&name).map(|_| ()))]
+        {
+            match outcome {
+                Ok(()) => assert!(valid, "{what} {name:?}"),
+                Err(err) => assert!(!valid && err.code == ErrorCode::InvalidArgument, "{what} {name:?}: {err}"),
+            }
+        }
+    }
+    assert_eq!(engine.list_counters().unwrap().into_values().collect::<Vec<_>>(), [8, 8, 8]);
+}
+
+#[test]
+fn a_journal_key_of_unknown_shape_asks_for_a_full_refresh() {
+    let engine = Engine::open(SimKvStore::default(), SimClock::new(1)).unwrap();
+    let dbs = engine.dbs();
+    let shapes = [
+        (TAG_TYPE_LIVE, 11),
+        (TAG_TYPE_TRASHED, 11),
+        (TAG_ADJ_BY_KIND, 11),
+        (TAG_ADJ_OUT, 19),
+        (TAG_ADJ_IN, 19),
+        (TAG_REF_IN, 19),
+    ];
+    for (tag, right) in shapes {
+        for len in right - 1..=right + 1 {
+            let since = engine.store.last_txnid().unwrap();
+            write_raw(&engine, |txn| {
+                let seq = txn.commit_seq_override().unwrap();
+                txn.put(dbs.meta, META_COMMIT_SEQ_KEY, &seq.to_le_bytes()).unwrap();
+                let mut key = vec![0; len];
+                (key[0], key[2]) = (tag, 7);
+                txn.put(dbs.adj, &key, &[]).unwrap();
+            });
+            let summaries = engine.read_commit_summaries_since(since).unwrap();
+            assert_eq!(summaries.is_some(), len == right, "tag {tag}, {len} bytes: {summaries:?}");
+        }
+    }
+}
+
+#[test]
+fn a_read_after_a_recovery_puts_the_stored_schema_back_in_use() {
+    type Read = fn(&Engine<SimKvStore, SimClock>) -> u64;
+    let with_read: Read = |engine| engine.with_read_pinned(|_, schema| Ok(schema.epoch)).unwrap();
+    let begin_read: Read = |engine| engine.begin_read_pinned().unwrap().1.epoch;
+    for read in [with_read, begin_read] {
+        let engine = engine_with(serde_json::json!({ "types": { "Doc": {} } }));
+        engine.sync().unwrap();
+        let stored = engine.schema();
+        engine.set_schema(&raw_schema(serde_json::json!({ "types": { "Doc": {}, "Lost": {} } }))).unwrap();
+        assert!(engine.schema().epoch > stored.epoch);
+        engine.store.crash_power_loss();
+
+        assert_eq!(read(&engine), stored.epoch);
+        assert_eq!(engine.schema(), stored);
+    }
+}
+
+fn meta_spy_engine() -> Engine<MetaSpyStore, SimClock> {
+    let engine = Engine::open(MetaSpyStore::new(), SimClock::new(1_000)).unwrap();
+    engine.set_schema(&raw_schema(serde_json::json!({ "types": { "Doc": {} } }))).unwrap();
+    *engine.store.watched_db.lock().unwrap() = Some(engine.dbs().meta);
+    engine
+}
+
+#[test]
+fn a_snapshot_older_than_the_shared_schema_is_read_by_its_own() {
+    type Read = fn(&Engine<MetaSpyStore, SimClock>) -> Arc<CompiledSchema>;
+    let with_read: Read = |engine| engine.with_read_pinned(|_, schema| Ok(Arc::clone(schema))).unwrap();
+    let begin_read: Read = |engine| engine.begin_read_pinned().unwrap().1;
+    for read in [with_read, begin_read] {
+        let engine = meta_spy_engine();
+        let store = engine.store.inner.clone();
+        store.sync().unwrap();
+        let old = engine.schema();
+        let more = raw_schema(serde_json::json!({ "types": { "Doc": {}, "More": {} } }));
+        engine.set_schema(&more).unwrap();
+        let shared = engine.schema();
+        store.crash_power_loss();
+
+        // The reader sees the loss, and while it looks into it another thread stores the schema again. So the shared
+        // one stays, although the reader's next snapshot is an old one once more.
+        let before_read = Arc::clone(&engine.store.before_read);
+        let then = {
+            let before_read = Arc::clone(&before_read);
+            move |hook: BeforeRead| *before_read.lock().unwrap() = Some(hook)
+        };
+        let lose_again = {
+            let (store, then) = (store.clone(), then.clone());
+            move || {
+                store.crash_power_loss();
+                then(Box::new(|| panic!("the snapshot at hand can be read")));
+            }
+        };
+        let store_again = {
+            let then = then.clone();
+            move || {
+                let commit = || Engine::open(store, SimClock::new(1_001)).unwrap().set_schema(&more).unwrap();
+                std::thread::scope(|scope| scope.spawn(commit).join()).unwrap();
+                then(Box::new(lose_again));
+            }
+        };
+        then.clone()(Box::new(move || then(Box::new(store_again))));
+        assert_eq!(read(&engine), old);
+        assert!(Arc::ptr_eq(&engine.schema(), &shared));
+        *before_read.lock().unwrap() = None;
+    }
+}
+
+#[test]
+fn a_snapshot_is_checked_against_the_schema_once() {
+    let engine = Arc::new(meta_spy_engine());
+    let read = || engine.store.gets_of(|| drop(engine.begin_read_pinned().unwrap())).1;
+    // The schema epoch and the replacement epoch.
+    assert_eq!((read(), read()), (2, 0));
+
+    // A commit knows the schema that it was made under.
+    let mut txn = engine.begin_owned_txn().unwrap();
+    txn.set_counter("n", 1).unwrap();
+    txn.finish_and_commit(false).unwrap().unwrap();
+    assert_eq!(read(), 0);
+
+    // So does its successor, which reads the schema epoch only to depend on it.
+    let write = || engine.store.gets_of(|| drop(engine.begin_write_with_fresh_schema().unwrap())).1;
+    assert_eq!(write(), 1);
+
+    // Someone else's commit can have changed both.
+    let sibling = Engine::open(engine.store.inner.clone(), SimClock::new(1_001)).unwrap();
+    sibling.set_counter("n", 2).unwrap();
+    assert_eq!(write(), 2);
+    engine.record_verified_schema_seq(engine.schema().epoch + 1, engine.store.last_txnid().unwrap());
+    assert_eq!((read(), read()), (2, 0));
+}
+
+#[test]
+fn a_reader_keeps_the_schema_that_another_thread_loaded_first() {
+    let engine = Arc::new(meta_spy_engine());
+    let sibling = Engine::open(engine.store.inner.clone(), SimClock::new(1_001)).unwrap();
+    let newer = sibling.rename_type("Doc", "Note", false).unwrap();
+    let (reader, winner) = (Arc::downgrade(&engine), Arc::clone(&newer));
+    *engine.store.before_read.lock().unwrap() =
+        Some(Box::new(move || reader.upgrade().unwrap().publish_schema_monotonic(winner)));
+    let used = engine.with_read_pinned(|_, schema| Ok(Arc::clone(schema))).unwrap();
+    assert!(Arc::ptr_eq(&used, &newer));
+}
+
+#[test]
+fn only_a_later_schema_replaces_the_one_in_use() {
+    let engine = engine_with(serde_json::json!({ "types": { "Doc": {} } }));
+    let current = engine.schema();
+    for (epoch, replaces) in [(current.epoch - 1, false), (current.epoch, false), (current.epoch + 1, true)] {
+        let mut other = CompiledSchema::clone(&current);
+        other.epoch = epoch;
+        let other = Arc::new(other);
+        engine.publish_schema_monotonic(Arc::clone(&other));
+        let used = engine.schema();
+        assert!(Arc::ptr_eq(&used, if replaces { &other } else { &current }), "epoch {epoch}");
+    }
+}
+
+#[test]
+fn removing_a_reference_from_a_list_reports_whether_it_was_there() {
+    use CanonicalValue::{Array, EntityRef, Null};
+
+    for (before, after, removed) in [
+        (Array(vec![EntityRef(7), EntityRef(8), EntityRef(7)]), Array(vec![EntityRef(8)]), true),
+        (Array(vec![EntityRef(7), Array(vec![EntityRef(8)])]), Array(vec![Array(vec![EntityRef(8)])]), true),
+        (Array(vec![Array(vec![EntityRef(7), Null]), Null]), Array(vec![Array(vec![Null]), Null]), true),
+        (Array(vec![EntityRef(8), Array(vec![]), Null]), Array(vec![EntityRef(8), Array(vec![]), Null]), false),
+        // The caller decides what becomes of a field that is one reference.
+        (EntityRef(7), EntityRef(7), false),
+        (Null, Null, false),
+    ] {
+        let mut value = before.clone();
+        assert_eq!(remove_ref_from_value(&mut value, 7), removed, "{before:?}");
+        assert_eq!(value, after, "{before:?}");
+    }
+}
+
+#[test]
+fn destroying_a_target_takes_it_out_of_set_null_lists() {
+    let to_doc = serde_json::json!({ "type": "ref", "to": ["Doc"], "on_delete": "setNull" });
+    let engine = engine_with(serde_json::json!({ "types": { "Doc": { "fields": {
+        "peers": { "type": "list", "of": to_doc, "optional": true },
+        "groups": { "type": "list", "of": { "type": "list", "of": to_doc }, "optional": true },
+    } } } }));
+    let list =
+        |ids: &[&str]| CanonicalValue::Array(ids.iter().map(|id| CanonicalValue::String((*id).into())).collect());
+    let groups = CanonicalValue::Array(vec![list(&["gone"]), list(&["kept", "gone"])]);
+    engine
+        .execute_batch(&[
+            create("Doc", "gone", &[]),
+            create("Doc", "kept", &[]),
+            create("Doc", "both", &[("peers", list(&["gone", "kept", "gone"])), ("groups", groups)]),
+        ])
+        .unwrap();
+
+    let gone = engine.get_row("gone").unwrap().unwrap().key;
+    let outcome = engine.execute_batch(&[WireOp::Destroy { target: ext("gone") }]).unwrap();
+    let both = engine.get_row("both").unwrap().unwrap();
+    let groups = CanonicalValue::Array(vec![list(&[]), list(&["kept"])]);
+    assert_eq!(both.fields, BTreeMap::from([("peers".into(), list(&["kept"])), ("groups".into(), groups)]));
+    // Watches and indexes hear about the entity that lost the reference too.
+    let deltas = outcome.summary.unwrap().entity_deltas;
+    let changed = deltas.iter().find(|delta| delta.key == both.key).unwrap();
+    assert_eq!(changed.changed_fields.iter().len(), 2);
+    let ro = engine.store.begin_read().unwrap();
+    let mut refs = Vec::new();
+    visit_referrers_with_cursor(&mut ro.cursor(engine.dbs.adj).unwrap(), gone, |r, f| refs.push((r, f))).unwrap();
+    assert_eq!(refs, []);
+}
+
+#[test]
+fn a_rewritten_id_may_have_256_bytes() {
+    let engine = engine_with(serde_json::json!({ "types": { "T": {} } }));
+    // `T-` becomes `Type-`, so an ID grows by three bytes.
+    let id = |len: usize| format!("T-{}", "x".repeat(len - 2));
+    engine.execute_batch(&[create("T", &id(254), &[])]).unwrap();
+    let err = engine.rename_type("T", "Type", true).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidArgument);
+    assert!(engine.schema().type_by_name("T").is_some());
+    assert!(engine.get_row(&id(254)).unwrap().is_some());
+
+    engine.execute_batch(&[WireOp::Destroy { target: ext(&id(254)) }, create("T", &id(253), &[])]).unwrap();
+    engine.rename_type("T", "Type", true).unwrap();
+    let renamed = format!("Type-{}", "x".repeat(251));
+    assert_eq!(renamed.len(), 256);
+    assert_eq!(engine.get_row(&renamed).unwrap().unwrap().id, renamed);
+}
+
+#[test]
+fn indexes_hear_of_exactly_the_ids_that_a_rename_rewrites() {
+    let (engine, sink) = recording_engine(serde_json::json!({ "types": { "Doc": {} } }));
+    engine.execute_batch(&[create("Doc", "own", &[]), create("Doc", "Doc-7", &[])]).unwrap();
+    sink.take();
+    engine.rename_type("Doc", "Note", true).unwrap();
+    assert_eq!(sink.take(), [[(Some("Doc-7".into()), Some("Note-7".into()))]]);
+    engine.execute_batch(&[WireOp::Destroy { target: ext("Note-7") }]).unwrap();
+    sink.take();
+    engine.rename_type("Note", "Memo", true).unwrap();
+    assert!(sink.take().is_empty());
+}
+
+#[test]
+fn a_relation_that_gets_no_new_limit_is_not_read() {
+    let schema = |cardinality: &str, more: bool| {
+        let mut types = serde_json::json!({ "Node": {} });
+        if more {
+            types["More"] = serde_json::json!({});
+        }
+        serde_json::json!({ "types": types, "relations": { "TO": { "cardinality": cardinality } } })
+    };
+    for cardinality in ["oneToOne", "oneToMany", "manyToOne", "manyToMany"] {
+        let engine = engine_with(schema(cardinality, false));
+        engine.execute_batch(&[create("Node", "a", &[]), create("Node", "b", &[]), link("a", "TO", "b")]).unwrap();
+        write_raw(&engine, |txn| txn.put(engine.dbs.relations, &1u64.to_ne_bytes(), b"unreadable").unwrap());
+        // The same limits, and then none.
+        engine.set_schema(&raw_schema(schema(cardinality, true))).unwrap();
+        engine.set_schema(&raw_schema(schema("manyToMany", true))).unwrap();
+        // Every limit is new to a relation without one.
+        for limited in ["oneToOne", "oneToMany", "manyToOne"] {
+            let err = engine.set_schema(&raw_schema(schema(limited, true))).unwrap_err();
+            assert_eq!(err.code, ErrorCode::Corrupted, "{limited}");
+        }
+    }
+}
+
+#[test]
+fn other_endpoints_are_refused_while_an_edge_has_the_old_ones() {
+    let schema = |endpoints: serde_json::Value| {
+        let types = serde_json::json!({ "A": {}, "B": {} });
+        serde_json::json!({ "types": types, "relations": { "TO": { "endpoints": endpoints } } })
+    };
+    let pair = |source: &str, target: &str| serde_json::json!({ "source": source, "target": target });
+    let any = serde_json::json!([]);
+    let a_to_b = serde_json::json!([pair("A", "B")]);
+    let b_to_a = serde_json::json!([pair("B", "A")]);
+    let both = serde_json::json!([pair("A", "B"), pair("B", "A")]);
+    for (before, after, fits) in [
+        (&a_to_b, &a_to_b, true),
+        (&a_to_b, &both, true),
+        (&a_to_b, &any, true),
+        (&a_to_b, &b_to_a, false),
+        (&both, &a_to_b, true),
+        (&both, &b_to_a, false),
+        (&any, &a_to_b, true),
+        (&any, &b_to_a, false),
+    ] {
+        let engine = engine_with(schema(before.clone()));
+        engine.execute_batch(&[create("A", "a", &[]), create("B", "b", &[]), link("a", "TO", "b")]).unwrap();
+        match engine.set_schema(&raw_schema(schema(after.clone()))) {
+            Ok(_) => assert!(fits, "{before} -> {after}"),
+            Err(err) => assert!(!fits && err.code == ErrorCode::EndpointMismatch, "{before} -> {after}: {err}"),
+        }
+    }
+}
+
+#[test]
+fn a_transaction_reads_the_ids_and_edges_it_wrote() {
+    let engine = engine_with(serde_json::json!({ "types": { "Node": {} }, "relations": { "TO": {}, "BY": {} } }));
+    engine
+        .transact(|txn| {
+            for op in [create("Node", "a", &[]), create("Node", "b", &[]), link("a", "TO", "b"), link("a", "BY", "b")] {
+                txn.exec(&op)?;
+            }
+            let [a, b] = ["a", "b"].map(|id| txn.get_row(id).unwrap().unwrap().key);
+            assert_eq!(txn.resolve_ext_id(a)?.as_deref(), Some("a"));
+            assert_eq!(txn.resolve_ext_id(b)?.as_deref(), Some("b"));
+            assert_eq!(txn.resolve_ext_id(EntityKey(b.0 + 1))?, None);
+
+            let names = |edges: Vec<StoredEdge>| -> Vec<String> {
+                assert!(edges.iter().all(|edge| (edge.src, edge.dst) == (a, b)));
+                edges.into_iter().map(|edge| edge.kind_name).collect()
+            };
+            let mut all = [names(txn.relations_out("a", None)?), names(txn.relations_in("b", None)?)];
+            all.iter_mut().for_each(|names| names.sort());
+            assert_eq!(all, [["BY", "TO"], ["BY", "TO"]]);
+            assert_eq!(names(txn.relations_out("a", Some("TO"))?), ["TO"]);
+            assert_eq!(names(txn.relations_in("b", Some("BY"))?), ["BY"]);
+            assert!(txn.relations_in("a", None)?.is_empty() && txn.relations_out("b", None)?.is_empty());
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_transaction_knows_its_sequence_number_from_its_first_write() {
+    let engine = Arc::new(engine_with(serde_json::json!({ "types": { "Node": {} } })));
+    let mut txn = engine.begin_owned_txn().unwrap();
+    assert_eq!(txn.pending_commit_seq(), None);
+    assert!(!txn.is_dirty());
+    txn.exec_batch(&[create("Node", "a", &[])]).unwrap();
+    let pending = txn.pending_commit_seq();
+    assert_eq!(pending, Some(txn.commit_seq()));
+    // A change counts although no index has heard of it yet.
+    assert!(txn.is_dirty());
+    let (seq, ..) = txn.finish_and_commit(false).unwrap().unwrap();
+    assert_eq!(pending, Some(seq));
+}
+
+#[test]
+fn one_delta_remembers_whether_an_entity_came_or_went() {
+    let engine = engine_with(serde_json::json!({ "types": { "Doc": { "fields": { "n": { "type": "integer" } } } } }));
+    let set = |n| WireOp::Patch { target: ext("one"), fields: vec![("n".into(), CanonicalValue::Int(n))] };
+    for (ops, came_or_went) in [
+        (vec![create("Doc", "one", &[("n", CanonicalValue::Int(1))]), set(2)], true),
+        (vec![set(3), set(4)], false),
+        (vec![set(5), WireOp::Trash { target: ext("one") }], true),
+        (vec![WireOp::Restore { target: ext("one") }, set(6)], true),
+    ] {
+        let deltas = engine.execute_batch(&ops).unwrap().summary.unwrap().entity_deltas;
+        let [delta] = &deltas[..] else { panic!("one entity changed, not {deltas:?}") };
+        assert_eq!(delta.liveness_changed, came_or_went, "{ops:?}");
+    }
+}
+
+#[test]
+fn an_edge_leaves_a_batch_only_if_the_batch_made_it() {
+    let edge = |weight| PackedEdge {
+        key: RelKey(1),
+        kind: RelKindId(1),
+        src: EntityKey(1),
+        dst: EntityKey(2),
+        weight,
+        created_at_ms: 0,
+        info: None,
+    };
+    let record = |changes: Vec<(Option<PackedEdge>, Option<PackedEdge>)>| {
+        let mut batch = DeltaBatch::default();
+        for (before, after) in changes {
+            batch.record_edge(RelKey(1), RelKindId(1), before, after, (None, None));
+        }
+        batch.edges.into_values().map(|delta| (delta.before, delta.after)).collect::<Vec<_>>()
+    };
+    let (old, new) = (Some(edge(1.0)), Some(edge(2.0)));
+    assert_eq!(record(vec![(None, new.clone()), (new.clone(), None)]), []);
+    assert_eq!(record(vec![(None, old.clone()), (old.clone(), new.clone())]), [(None, new.clone())]);
+    assert_eq!(record(vec![(old.clone(), new.clone()), (new, None)]), [(old, None)]);
+}
+
+#[test]
+fn committing_any_but_the_innermost_savepoint_changes_nothing() {
+    let (engine, sink) = recording_engine(serde_json::json!({ "types": { "Node": {} } }));
+    let mut txn = engine.begin_owned_txn().unwrap();
+    let outer = txn.push_savepoint().unwrap();
+    txn.exec_batch(&[create("Node", "a", &[])]).unwrap();
+    let inner = txn.push_savepoint().unwrap();
+    txn.exec_batch(&[create("Node", "b", &[])]).unwrap();
+    for wrong in [0, outer, inner + 1] {
+        assert_eq!(txn.commit_savepoint(wrong).unwrap_err().code, ErrorCode::Internal, "{wrong}");
+        assert_eq!(txn.commit_savepoint_no_flush(wrong).unwrap_err().code, ErrorCode::Internal, "{wrong}");
+        assert_eq!(txn.txn().savepoint_depth(), inner);
+        assert!(sink.take().is_empty(), "{wrong}");
+    }
+    txn.commit_savepoint(inner).unwrap();
+    assert_eq!(sink.take(), [[(None, Some("a".into())), (None, Some("b".into()))]]);
+    txn.commit_savepoint(outer).unwrap();
+    assert_eq!(txn.commit_savepoint(0).unwrap_err().code, ErrorCode::Internal);
+    txn.finish_and_commit(false).unwrap().unwrap();
+    assert!(sink.take().is_empty());
+    assert!(["a", "b"].iter().all(|id| engine.get_row(id).unwrap().is_some()));
+}
+
+#[test]
+fn after_a_hook_round_the_whole_transaction_is_in_view_again() {
+    let (engine, sink) = recording_engine(serde_json::json!({ "types": { "Node": {} } }));
+    let mut txn = engine.begin_owned_txn().unwrap();
+    txn.exec(&create("Node", "first", &[])).unwrap();
+    assert!(txn.take_hook_round().unwrap().is_some());
+    txn.exec_batch(&[create("Node", "by-hook", &[])]).unwrap();
+    let ids = |txn: &TxnCtx<'_, SimKvStore, SimClock>| -> Vec<String> {
+        txn.entity_deltas().iter().map(|delta| delta.after.as_ref().unwrap().header.ext_id.clone()).collect()
+    };
+    assert_eq!(ids(&txn), ["first"]);
+    sink.take();
+    txn.finish_hook_round().unwrap();
+    assert_eq!(sink.take(), [[(None, Some("by-hook".into()))]]);
+    assert_eq!(ids(&txn), ["first", "by-hook"]);
 }

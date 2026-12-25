@@ -4,6 +4,8 @@ use std::collections::hash_map::Entry;
 mod rrf;
 #[cfg(test)]
 pub(super) use rrf::assert_rank_windows;
+#[cfg(test)]
+pub(super) mod tests;
 
 pub(super) fn score_index_id(spec: &ScoreSpec) -> Option<IndexId> {
     match spec {
@@ -588,9 +590,7 @@ pub(super) fn eval_score_signal<R: KvRead>(
             let builder = cached_levenshtein_builder(dist_cap);
             let dfa = builder.build_dfa(&q_low);
             let actual_dfa_bytes = dfa.num_states().saturating_mul(1024);
-            if actual_dfa_bytes > est_dfa_bytes {
-                ctx.charge_heap(actual_dfa_bytes - est_dfa_bytes)?;
-            }
+            ctx.charge_heap(actual_dfa_bytes.saturating_sub(est_dfa_bytes))?;
 
             // Fast path: DFA-guided B+Tree seek over a Ready single-field `Value` index!
             // Skips entire dead subtrees in O(seeks) without touching primary entity rows, collecting
@@ -752,9 +752,7 @@ pub(super) fn eval_score_signal<R: KvRead>(
                         let mut sub_hits = eval_score_signal(ctx, input, sub_spec, candidates, None)?;
                         sub_hits.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                         for (rank_0, (ek, _)) in sub_hits.into_iter().enumerate() {
-                            if rank_0 & 255 == 0 {
-                                ctx.check_cancel()?;
-                            }
+                            ctx.check_cancel()?;
                             let contrib = *weight / (k + (rank_0 as f64) + 1.0);
                             let prev_len = fused.len();
                             *fused.entry(ek).or_insert(0.0) += contrib;
@@ -782,25 +780,17 @@ pub(super) fn eval_score_signal<R: KvRead>(
                                 max_s = max_s.max(s);
                             }
                         }
-                        if !min_s.is_finite() || !max_s.is_finite() {
-                            continue;
-                        }
+                        // No score is far below 0 (a similarity is at least -1), so the span of
+                        // finite scores is finite.
                         let span = max_s - min_s;
-                        let overflow_span = !span.is_finite();
-                        let half_min = min_s * 0.5;
-                        let half_span = (max_s * 0.5) - half_min;
-                        for (idx, (ek, s)) in sub_hits.into_iter().enumerate() {
-                            if idx & 255 == 0 {
-                                ctx.check_cancel()?;
-                            }
+                        for (ek, s) in sub_hits {
+                            ctx.check_cancel()?;
                             if !s.is_finite() {
                                 continue;
                             }
-                            // Guard `max == min` (never divides by zero!) AND `max - min == Inf` overflow!
+                            // Equal scores have no span to divide by.
                             let norm = if min_s == max_s {
                                 if s > 0.0 { 1.0 } else { 0.0 }
-                            } else if overflow_span {
-                                (((s * 0.5) - half_min) / half_span).clamp(0.0, 1.0)
                             } else {
                                 ((s - min_s) / span).clamp(0.0, 1.0)
                             };

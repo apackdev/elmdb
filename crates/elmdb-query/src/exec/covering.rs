@@ -432,9 +432,7 @@ pub(super) fn try_covering_rows<R: KvRead>(
     } else {
         ValueIndexChunkCursor::new(start_inc, end_exc, reverse)
     };
-    if offset > 0 {
-        cur.skip_offset(ctx.txn, db, offset)?;
-    }
+    cur.skip_offset(ctx.txn, db, offset)?;
     let mut wanted_slots = vec![false; include_len];
     for &(_, src) in &col_plan {
         if let CoveringColSource::Include { inc_idx } = src {
@@ -638,9 +636,7 @@ pub(super) fn try_covering_rows<R: KvRead>(
                     }
                     rows[row_idx].extra = prow.extra;
                 }
-                if extra_bytes > 0 {
-                    ctx.charge_heap(extra_bytes)?;
-                }
+                ctx.charge_heap(extra_bytes)?;
             }
         }
     }
@@ -660,9 +656,10 @@ pub(super) fn try_covering_rows<R: KvRead>(
         if rows.len() == cap
             && let (Some(of), Some(dir), Some(last)) = (order_field, order_dir, rows.last())
         {
+            // Only the step above can have kept a boundary, and it keeps this row's.
             let boundary_val = match &ctx.last_cursor_field_value {
-                Some((k, f, v)) if *k == last.key && *f == of => v.clone(),
-                _ => ctx.read_field(last.key, of)?.flatten().unwrap_or(CanonicalValue::Null),
+                Some((_, _, v)) => v.clone(),
+                None => ctx.read_field(last.key, of)?.flatten().unwrap_or(CanonicalValue::Null),
             };
             ctx.recorder.record_topk_watermark(type_id, of, dir, &boundary_val, last.key);
         } else {

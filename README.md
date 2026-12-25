@@ -96,7 +96,7 @@ client.db.close();
 
 EARS, the entity-attribute-relation system, is the fluent TypeScript API over a database: query and write builders
 that compile to those plans and batches, watches, and typed facades over your own entity shapes. It is
-[`@elmdb/ears`](packages/ears), in this repository, and [apack](https://github.com/spankyed/apack), elmdb's first
+[`@elmdb/ears`](packages/ears), in this repository, and [apack](https://github.com/apackdev/apack), elmdb's first
 user, runs on it.
 
 ```js
@@ -141,7 +141,7 @@ target, but no release is tagged. The storage format stays at 1, edited in place
 until a release has users, so nothing here is a stable API yet.
 
 ```sh
-git clone https://github.com/spankyed/elmdb.git && cd elmdb
+git clone https://github.com/apackdev/elmdb.git && cd elmdb
 npm ci && npm run build
 npm install /path/to/elmdb/crates/elmdb-node msgpackr   # from your app, for the binding
 npm install /path/to/elmdb/packages/ears                 # and for EARS beside it

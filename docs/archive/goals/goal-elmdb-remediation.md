@@ -49,9 +49,9 @@ Acceptance is complete. The isolated worktrees remain available for review:
 | elmdb source | `9aea4c18093dc0ec49e848079d0a46ccd3d3a02a`; `/Users/spankyed/Develop/Projects/apack/elmdb-worktrees.noindex/elmdb-remediation` |
 | apack | `20de66e19ff6ff6607b7a753b94c0f6175612348`, pinning that exact elmdb revision; `/Users/spankyed/Develop/Projects/apack/monorepo-worktrees.noindex/elmdb-remediation` |
 | Current upstream | elmdb main `3afdf3700db041d08bcec9f0c7e13d66275ebe1a`; apack master `5574f84ceaee30392e3430b8a4981f0ba55dd9d9`; both ancestral, freshly revalidated at acceptance |
-| Engine CI | [40443984290](https://github.com/spankyed/elmdb/actions/runs/40443984290), all eight jobs passed |
-| App strict CI | [40444016830](https://github.com/spankyed/apack/actions/runs/40444016830), all six strict jobs passed |
-| Review | [elmdb #1](https://github.com/spankyed/elmdb/pull/1), [apack #283](https://github.com/spankyed/apack/pull/283) |
+| Engine CI | [40443984290](https://github.com/apackdev/elmdb/actions/runs/40443984290), all eight jobs passed |
+| App strict CI | [40444016830](https://github.com/apackdev/apack/actions/runs/40444016830), all six strict jobs passed |
+| Review | [elmdb #1](https://github.com/apackdev/elmdb/pull/1), [apack #283](https://github.com/apackdev/apack/pull/283) |
 
 The closure commit changes documentation only; apack retains the exact validated source pin. Source checkouts and
 live data were untouched. Dependencies and build outputs stayed isolated, with the original 11 GB target seed

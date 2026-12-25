@@ -30,7 +30,7 @@ boundary with apack `../../architecture/design.md`.
 
 EARS, the entity-attribute-relation system, is the fluent TypeScript API over an elmdb database: what a program
 holds (`createEarsEngine({ database })`), its query and write builders, which compile to plans and batches, its
-watches, and its typed facades. It is apack's `@apackdev/ears` today: `packages/apack-ears` in `spankyed/apack`,
+watches, and its typed facades. It is apack's `@apackdev/ears` today: `packages/apack-ears` in `apackdev/apack`,
 3,873 lines under `src/` and 4,521 under `tests/` in 20 spec files (`wc -l` and `grep -c '\.spec\.ts$'` over
 `git ls-files` at apack's `3d5f18867a`). This plan moves all of it here, as a package of its own beside the binding,
 and says what apack keeps.
@@ -291,7 +291,7 @@ Opened by having both halves in one repository, each to be decided on a reading,
 
 ## Phases
 
-0. **In apack, before anything moves** (`spankyed/apack`; each step checked by apack's suites, and each worth having
+0. **In apack, before anything moves** (`apackdev/apack`; each step checked by apack's suites, and each worth having
    if the rest never follows).
    - **The pin moves to this repository's `main`.** Done (Status, at the top); what follows is what that move met,
      kept for the moves after it. Since `4f134df`, to `643ec60` (2026-11-20), the binding's declarations and protocol

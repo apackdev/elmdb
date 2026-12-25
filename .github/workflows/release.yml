@@ -37,7 +37,8 @@ name: release
 #      and fails unless the platform package came with them, which npm skips without failing when it can't fetch it.
 #      CI makes these itself, as the owner agreed (2026-11-21); they are prereleases, never the latest release, and a
 #      run for the same commit again replaces their files. A dispatch naming a commit on main, such as one whose run
-#      failed, builds that commit and publishes its prerelease the same way, from the platform packages' commit on.
+#      failed, or one on legacy, which no push publishes, builds that commit and publishes its prerelease the same way,
+#      from the platform packages' commit on.
 #
 # A pull request that changes this workflow, its smoke, the binding's package or loader, EARS' manifest or build
 # script, a crate's manifest or build
@@ -80,7 +81,7 @@ on:
   workflow_dispatch:
     inputs:
       commit:
-        description: A commit on main to build and publish as the prerelease pkg-<commit>; empty builds the branch alone
+        description: A commit on main or legacy to build and publish as the prerelease pkg-<commit>; empty builds the branch alone
         required: false
         default: ''
 
@@ -445,10 +446,11 @@ jobs:
           gh release create "$GITHUB_REF_NAME" out/* --verify-tag --draft "${prerelease[@]}" --title "elmdb $VERSION" \
             --notes "elmdb $VERSION for Node.js and Electron. \`elmdb-$VERSION.tgz\` is the npm package of the binding, and each \`elmdb-binding-<platform>-$VERSION.tgz\` the package of its prebuilt binary for one platform, macOS (arm64, x64), Linux (x64, arm64; glibc 2.28 and later, and musl) or Windows x64, which the binding names as optional dependencies at its version, so that npm installs the one the machine needs once all are published, and \`elmdb-ears-$VERSION.tgz\` is EARS, \`@elmdb/ears\`, the fluent TypeScript API over it, which installs beside that binding alone. Each \`elmdb.<platform>.cdx.json\` is the CycloneDX SBOM of that platform's binary. \`SHA256SUMS\` holds every file's hash."
 
-  # **Each commit on main as packages a consumer installs by URL**: the two that were packed and installed on every
-  # target above, and their `SHA256SUMS`, on a prerelease `pkg-<commit>` at that commit. Its files are what the smoke
-  # installed, so a consumer's lockfile pins the bytes CI tested. A rerun for the commit replaces them; the release
-  # stays a prerelease and never becomes the latest, which only a `v<version>` the owner publishes is
+  # **Each commit on main, and one on legacy that a dispatch names, as packages a consumer installs by URL**: the two
+  # that were packed and installed on every target above, and their `SHA256SUMS`, on a prerelease `pkg-<commit>` at that
+  # commit. Its files are what the smoke installed, so a consumer's lockfile pins the bytes CI tested. A rerun for the
+  # commit replaces them; the release stays a prerelease and never becomes the latest, which only a `v<version>` the
+  # owner publishes is
   commit-packages:
     name: publish pkg-<commit>
     if: >-
@@ -484,14 +486,19 @@ jobs:
           COMMIT: ${{ needs.version.outputs.commit }}
           VERSION: ${{ needs.version.outputs.version }}
         run: |
-          # A dispatch publishes a commit main holds and no other: one only a branch holds is no package of elmdb's
-          status=$(gh api "repos/$GH_REPO/compare/$COMMIT...main" --jq .status)
-          if [ "$status" != ahead ] && [ "$status" != identical ]; then
-            echo "::error::$COMMIT is not on main (main is $status of it); only main's commits are published"
+          # A dispatch publishes a commit main or legacy holds and no other: one only another branch holds is no package
+          # of elmdb's
+          on=
+          for branch in main legacy; do
+            status=$(gh api "repos/$GH_REPO/compare/$COMMIT...$branch" --jq .status)
+            if [ "$status" = ahead ] || [ "$status" = identical ]; then on=$branch; break; fi
+          done
+          if [ -z "$on" ]; then
+            echo "::error::$COMMIT is on neither main nor legacy; only their commits are published"
             exit 1
           fi
           tag="pkg-$COMMIT"
-          notes="elmdb $VERSION as built from $COMMIT on main, for a consumer to install by URL: \`elmdb-$VERSION.tgz\` is the binding, which installs the prebuilt binary of the machine it is installed on from its platform package here, \`elmdb-binding-<platform>-$VERSION.tgz\`, and \`elmdb-ears-$VERSION.tgz\` is EARS, \`@elmdb/ears\`, which installs beside it: \`npm install https://github.com/$GH_REPO/releases/download/$tag/elmdb-$VERSION.tgz https://github.com/$GH_REPO/releases/download/$tag/elmdb-ears-$VERSION.tgz\`. \`SHA256SUMS\` holds every file's hash. Made by CI for each commit on main; not a release of elmdb."
+          notes="elmdb $VERSION as built from $COMMIT on $on, for a consumer to install by URL: \`elmdb-$VERSION.tgz\` is the binding, which installs the prebuilt binary of the machine it is installed on from its platform package here, \`elmdb-binding-<platform>-$VERSION.tgz\`, and \`elmdb-ears-$VERSION.tgz\` is EARS, \`@elmdb/ears\`, which installs beside it: \`npm install https://github.com/$GH_REPO/releases/download/$tag/elmdb-$VERSION.tgz https://github.com/$GH_REPO/releases/download/$tag/elmdb-ears-$VERSION.tgz\`. \`SHA256SUMS\` holds every file's hash. Made by CI for each commit on main; not a release of elmdb."
           # A release that can't be read is not one that isn't there: only gh's `release not found` is taken as none
           if gh release view "$tag" --json tagName > /dev/null 2> view.err; then
             gh release upload "$tag" out/* --clobber

@@ -2137,8 +2137,8 @@ SOFTWARE.
 
 ================================================================================
 MIT License (MIT), covering:
-  elmdb 0.1.0, from https://github.com/spankyed/elmdb
-  elmdb-node 0.1.0, from https://github.com/spankyed/elmdb
+  elmdb 0.1.0, from https://github.com/apackdev/elmdb
+  elmdb-node 0.1.0, from https://github.com/apackdev/elmdb
 
 MIT License
 
@@ -2294,7 +2294,7 @@ MIT License (MIT), covering:
   serde_bytes 0.11.19, by David Tolnay <dtolnay@gmail.com>
   serde_core 1.0.229, by Erick Tryzelaar <erick.tryzelaar@gmail.com>; David Tolnay <dtolnay@gmail.com>
   serde_derive 1.0.229, by Erick Tryzelaar <erick.tryzelaar@gmail.com>; David Tolnay <dtolnay@gmail.com>
-  serde_json 1.0.154, from https://github.com/serde-rs/json
+  serde_json 1.0.157, from https://github.com/serde-rs/json
   syn 2.0.119, by David Tolnay <dtolnay@gmail.com>
   syn 3.0.9, by David Tolnay <dtolnay@gmail.com>
   thiserror-impl 2.0.21, by David Tolnay <dtolnay@gmail.com>

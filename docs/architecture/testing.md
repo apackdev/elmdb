@@ -497,7 +497,7 @@ Windows, whose libuv checks, aborts there (`Assertion failed: !(handle->flags & 
 external buffer's memory so that it is never transferred to another thread. `exit.test.mjs` ends twenty processes while
 V8 is still freeing answers they dropped, which only Windows can fail: with external buffers 24 of 200 such processes
 and 19 of 200 runs of the Windows job's benchmark command died, and with copies none of either (Node 24.22.2 on
-`windows-latest`, 2026-11-11, [run 42989017095](https://github.com/spankyed/elmdb/actions/runs/42989017095)).
+`windows-latest`, 2026-11-11, [run 42989017095](https://github.com/apackdev/elmdb/actions/runs/42989017095)).
 
 `offthread.test.mjs` holds the four operations that run on the pool, `…Async`, beside their blocking forms. A
 `readAsync` answers what `read` would have answered at its call, whatever is written before the pool runs it; a
@@ -711,8 +711,8 @@ among them, depends on a commit's packages by URL rather than building elmdb fro
 and EARS' URLs alone, which bring the machine's platform package with them:
 
 ```bash
-npm install https://github.com/spankyed/elmdb/releases/download/pkg-<commit>/elmdb-0.1.0.tgz \
-  https://github.com/spankyed/elmdb/releases/download/pkg-<commit>/elmdb-ears-0.1.0.tgz
+npm install https://github.com/apackdev/elmdb/releases/download/pkg-<commit>/elmdb-0.1.0.tgz \
+  https://github.com/apackdev/elmdb/releases/download/pkg-<commit>/elmdb-ears-0.1.0.tgz
 ```
 
 EARS' peer names the binding's version exactly, which the binding installed from its URL beside it holds, so npm's
@@ -726,8 +726,8 @@ the install, and the binding would then load nothing. CI makes these prereleases
 tags or creates releases (`CLAUDE.md`) is for people and agents, and a `v<version>` release is still the owner's. A
 `pkg-<commit>` is a prerelease and never the latest release, so it isn't taken for one. A run again for the same
 commit replaces its files and removes any it no longer makes. A dispatch with `commit` set to a commit on `main`, such
-as one from before this, builds that commit and publishes its prerelease the same way; one naming a commit `main`
-doesn't hold fails. Nothing goes to npm.
+as one from before this, or on `legacy`, which no push publishes, builds that commit and publishes its prerelease the
+same way; one naming a commit neither holds fails. Nothing goes to npm.
 
 A pull request that changes the workflow, its smoke, the binding's package or loader, EARS' manifest or build, a
 crate's manifest or build script, the workspace's manifest, lockfile or Cargo configuration, the root package's tooling

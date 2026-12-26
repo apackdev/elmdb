@@ -2408,6 +2408,71 @@ fn a_cursor_reads_no_more_ahead_than_a_large_value_or_two() {
 }
 
 #[test]
+fn the_handle_of_a_dropped_tree_is_good_for_nothing_but_older_snapshots() {
+    let refused = |answer: Result<(), StorageError>| matches!(answer, Err(StorageError::InvalidSubDb { .. }));
+    for lazy in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HardwoodKvStore::open(dir.path(), false).unwrap();
+        let begin = || if lazy { store.begin_lazy_write() } else { store.begin_write() }.unwrap();
+        let mut write = begin();
+        let old = write.open_subdb("idx/1/0", DbFlags::DEFAULT).unwrap();
+        write.put(old, b"k", b"old").unwrap();
+        write.commit().unwrap();
+
+        // What a savepoint that is taken back dropped is still there.
+        let mut write = begin();
+        write.put(old, b"l", b"old").unwrap();
+        let depth = write.begin_savepoint().unwrap();
+        assert!(write.drop_subdb("idx/1/0").unwrap());
+        assert!(refused(write.put(old, b"m", b"lost")));
+        write.abort_savepoint(depth).unwrap();
+        write.put(old, b"m", b"old").unwrap();
+        write.commit().unwrap();
+
+        let (began, begun) = std::sync::mpsc::channel();
+        let (dropped, wait) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let store = &store;
+            let reader = scope.spawn(move || {
+                store.with_read(|txn| {
+                    began.send(()).unwrap();
+                    wait.recv().unwrap();
+                    txn.entries(old)
+                })
+            });
+            begun.recv().unwrap();
+            let mut write = begin();
+            write.put(old, b"n", b"old").unwrap();
+            assert!(write.drop_subdb("idx/1/0").unwrap());
+            for answer in [
+                write.put(old, b"k", b"lost"),
+                write.remove(old, b"k"),
+                write.put_no_overwrite(old, b"k", b"lost").map(drop),
+                write.get(old, b"k").map(drop),
+                write.truncate(old),
+            ] {
+                assert!(refused(answer), "{lazy}");
+            }
+            // It can come back as a tree of another kind.
+            let new = write.open_subdb("idx/1/0", DbFlags::INTEGER_KEY).unwrap();
+            assert_ne!(new, old);
+            write.put(new, &7u64.to_ne_bytes(), b"new").unwrap();
+            assert!(refused(write.put(old, b"k", b"lost")));
+            write.commit().unwrap();
+            dropped.send(()).unwrap();
+            assert_eq!(reader.join().unwrap().unwrap(), 3, "it began before the tree was dropped");
+
+            let mut write = begin();
+            assert!(refused(write.put(old, b"k", b"lost")));
+            assert_eq!(write.open_subdb("idx/1/0", DbFlags::INTEGER_KEY).unwrap(), new);
+            assert_eq!(write.entries(new).unwrap(), 1);
+            write.abort();
+        });
+        store.close();
+    }
+}
+
+#[test]
 fn an_empty_or_an_overlong_key_is_refused_wherever_it_is_put() {
     let dir = tempfile::tempdir().unwrap();
     let store = HardwoodKvStore::open(dir.path(), false).unwrap();

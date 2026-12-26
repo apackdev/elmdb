@@ -8,7 +8,7 @@
 
 use std::borrow::Cow;
 use std::cell::{RefCell, RefMut};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::{Bound, ControlFlow};
 
 use elmdb_storage::locks::sync::{Arc, RwLock};
@@ -39,6 +39,14 @@ const CURSOR_PREFETCH_BYTES: usize = 1 << 20;
 pub(crate) struct SubDbEntry {
     pub(crate) tree: Arc<Vec<u8>>,
     pub(crate) flags: DbFlags,
+    /// A commit dropped the tree. Older snapshots still have it, and no write may.
+    dropped: bool,
+}
+
+impl SubDbEntry {
+    fn new(name: &str, flags: DbFlags) -> Self {
+        Self { tree: Arc::new(name.as_bytes().to_vec()), flags, dropped: false }
+    }
 }
 
 /// Append-only committed `(name <-> SubDbHandle, DbFlags)` table for a `HardwoodStore` handle.
@@ -114,8 +122,7 @@ impl SubDbRegistry {
             return Ok(existing);
         }
         let handle = self.alloc_handle()?;
-        let entry = SubDbEntry { tree: Arc::new(name.as_bytes().to_vec()), flags };
-        self.entries.insert(handle.raw(), entry);
+        self.entries.insert(handle.raw(), SubDbEntry::new(name, flags));
         self.by_name.insert(name.to_owned(), handle);
         Ok(handle)
     }
@@ -128,9 +135,19 @@ impl SubDbRegistry {
         {
             return;
         }
-        for (handle, name, entry) in overlay.added {
-            self.entries.insert(handle.raw(), entry);
-            self.by_name.entry(name).or_insert(handle);
+        for change in overlay.changes {
+            match change {
+                SubDbChange::Added(handle, name, entry) => {
+                    self.entries.insert(handle.raw(), entry);
+                    self.by_name.entry(name).or_insert(handle);
+                }
+                SubDbChange::Dropped(name) => {
+                    self.by_name.remove(&name);
+                    for entry in self.entries.values_mut().filter(|entry| *entry.tree == name.as_bytes()) {
+                        entry.dropped = true;
+                    }
+                }
+            }
         }
     }
 
@@ -141,6 +158,14 @@ impl SubDbRegistry {
         Ok((Arc::clone(&entry.tree), entry.flags))
     }
 
+    /// [`Self::resolve_arc`] for a write, which sees the newest snapshot.
+    pub(crate) fn resolve_for_write(&self, handle: SubDbHandle) -> Result<(Arc<Vec<u8>>, DbFlags), StorageError> {
+        if self.entries.get(&handle.raw()).is_some_and(|entry| entry.dropped) {
+            return Err(StorageError::InvalidSubDb { handle: handle.raw() });
+        }
+        self.resolve_arc(handle)
+    }
+
     /// Resolves `handle` to owned `(tree_name, flags)`.
     pub(crate) fn resolve(&self, handle: SubDbHandle) -> Result<(Vec<u8>, DbFlags), StorageError> {
         let (tree, flags) = self.resolve_arc(handle)?;
@@ -148,16 +173,46 @@ impl SubDbRegistry {
     }
 }
 
-/// Write-transaction-private overlay for uncommitted `open_subdb` registrations.
+/// Write-transaction-private overlay for uncommitted `open_subdb` registrations and dropped trees.
 ///
 /// Savepoint and transaction rollbacks truncate ONLY this overlay — never the shared
 /// [`SubDbRegistry`] — eliminating concurrent-reader handle invalidation and slot aliasing.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct WriteSubDbOverlay {
     generation: Option<u64>,
-    added: Vec<(SubDbHandle, String, SubDbEntry)>,
+    changes: Vec<SubDbChange>,
+    /// What `changes` come to.
+    names: OverlayNames,
+}
+
+#[derive(Debug, Clone)]
+enum SubDbChange {
+    Added(SubDbHandle, String, SubDbEntry),
+    Dropped(String),
+}
+
+#[derive(Debug, Default, Clone)]
+struct OverlayNames {
     by_name: HashMap<String, SubDbHandle>,
     by_handle: HashMap<u32, SubDbEntry>,
+    /// Trees that were dropped. The handles that were committed for them are no longer good here.
+    dropped: HashSet<Vec<u8>>,
+}
+
+impl OverlayNames {
+    fn apply(&mut self, change: &SubDbChange) {
+        match change {
+            SubDbChange::Added(handle, name, entry) => {
+                self.by_handle.insert(handle.raw(), entry.clone());
+                self.by_name.insert(name.clone(), *handle);
+            }
+            SubDbChange::Dropped(name) => {
+                self.by_name.remove(name);
+                self.by_handle.retain(|_, entry| *entry.tree != name.as_bytes());
+                self.dropped.insert(name.as_bytes().to_vec());
+            }
+        }
+    }
 }
 
 impl WriteSubDbOverlay {
@@ -166,25 +221,45 @@ impl WriteSubDbOverlay {
     }
 
     pub(crate) fn checkpoint(&self) -> usize {
-        self.added.len()
+        self.changes.len()
     }
 
     pub(crate) fn rollback_to(&mut self, mark: usize) {
-        if mark >= self.added.len() {
+        if mark >= self.changes.len() {
             return;
         }
-        for (handle, name, _) in self.added.drain(mark..) {
-            self.by_handle.remove(&handle.raw());
-            self.by_name.remove(&name);
+        self.changes.truncate(mark);
+        self.names = OverlayNames::default();
+        for change in &self.changes {
+            self.names.apply(change);
         }
     }
 
-    pub(crate) fn check_flags(&self, name: &str, flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {
+    fn push(&mut self, change: SubDbChange) {
+        self.names.apply(&change);
+        self.changes.push(change);
+    }
+
+    /// Records that this write dropped the tree `name`. Only opening it again gives a handle that can be used.
+    pub(crate) fn drop_tree(&mut self, name: &str) {
+        self.push(SubDbChange::Dropped(name.to_owned()));
+    }
+
+    /// The handle of `name` if this write or an earlier commit has one, which must have been opened with `flags`.
+    pub(crate) fn find(
+        &self,
+        registry: &RwLock<SubDbRegistry>,
+        name: &str,
+        flags: DbFlags,
+    ) -> Result<Option<SubDbHandle>, StorageError> {
         validate_tree_name(name.as_bytes()).map_err(StorageError::from)?;
-        let Some(&handle) = self.by_name.get(name) else {
-            return Ok(None);
+        let Some(&handle) = self.names.by_name.get(name) else {
+            if self.names.dropped.contains(name.as_bytes()) {
+                return Ok(None);
+            }
+            return registry.read().unwrap_or_else(|e| e.into_inner()).check_flags(name, flags);
         };
-        let Some(entry) = self.by_handle.get(&handle.raw()) else {
+        let Some(entry) = self.names.by_handle.get(&handle.raw()) else {
             return Ok(None);
         };
         if entry.flags != flags {
@@ -196,19 +271,19 @@ impl WriteSubDbOverlay {
         Ok(Some(handle))
     }
 
-    pub(crate) fn resolve_arc(&self, handle: SubDbHandle) -> Option<(Arc<Vec<u8>>, DbFlags)> {
-        self.by_handle.get(&handle.raw()).map(|e| (Arc::clone(&e.tree), e.flags))
-    }
-
     pub(crate) fn resolve_arc_with_registry(
         &self,
         registry: &RwLock<SubDbRegistry>,
         handle: SubDbHandle,
     ) -> Result<(Arc<Vec<u8>>, DbFlags), StorageError> {
-        if let Some(found) = self.resolve_arc(handle) {
-            return Ok(found);
+        if let Some(entry) = self.names.by_handle.get(&handle.raw()) {
+            return Ok((Arc::clone(&entry.tree), entry.flags));
         }
-        registry.read().unwrap_or_else(|e| e.into_inner()).resolve_arc(handle)
+        let (tree, flags) = registry.read().unwrap_or_else(|e| e.into_inner()).resolve_for_write(handle)?;
+        if self.names.dropped.contains(&*tree) {
+            return Err(StorageError::InvalidSubDb { handle: handle.raw() });
+        }
+        Ok((tree, flags))
     }
 
     pub(crate) fn insert_or_get(
@@ -217,15 +292,14 @@ impl WriteSubDbOverlay {
         name: &str,
         flags: DbFlags,
     ) -> Result<SubDbHandle, StorageError> {
-        if let Some(existing) = self.check_flags(name, flags)? {
-            return Ok(existing);
-        }
-        if let Some(committed) = registry.read().unwrap_or_else(|e| e.into_inner()).check_flags(name, flags)? {
-            return Ok(committed);
+        if let Some(known) = self.find(registry, name, flags)? {
+            return Ok(known);
         }
         let (handle, reg_gen) = {
             let mut reg = registry.write().unwrap_or_else(|e| e.into_inner());
-            if let Some(committed) = reg.check_flags(name, flags)? {
+            if !self.names.dropped.contains(name.as_bytes())
+                && let Some(committed) = reg.check_flags(name, flags)?
+            {
                 return Ok(committed);
             }
             (reg.alloc_handle()?, reg.generation())
@@ -233,15 +307,12 @@ impl WriteSubDbOverlay {
         if self.generation.is_none() {
             self.generation = Some(reg_gen);
         }
-        let entry = SubDbEntry { tree: Arc::new(name.as_bytes().to_vec()), flags };
-        self.by_handle.insert(handle.raw(), entry.clone());
-        self.by_name.insert(name.to_owned(), handle);
-        self.added.push((handle, name.to_owned(), entry));
+        self.push(SubDbChange::Added(handle, name.to_owned(), SubDbEntry::new(name, flags)));
         Ok(handle)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.added.is_empty()
+        self.changes.is_empty()
     }
 }
 
@@ -1400,8 +1471,7 @@ impl KvRead for HardwoodWriteTxn<'_, '_> {
 impl KvMut for HardwoodWriteTxn<'_, '_> {
     fn open_subdb(&mut self, name: &str, flags: DbFlags) -> Result<SubDbHandle, StorageError> {
         // Validate name and flag compatibility BEFORE mutating hardwood or overlay.
-        let _ = self.overlay.get_mut().check_flags(name, flags)?;
-        let _ = self.registry.read().unwrap_or_else(|e| e.into_inner()).check_flags(name, flags)?;
+        let _ = self.overlay.get_mut().find(self.registry, name, flags)?;
 
         let tx = self.tx.get_mut();
         // Wrap empty-tree materialization + dynamic manifest registration in an atomic unit so a
@@ -1456,14 +1526,19 @@ impl KvMut for HardwoodWriteTxn<'_, '_> {
     fn drop_subdb(&mut self, name: &str) -> Result<bool, StorageError> {
         validate_tree_name(name.as_bytes()).map_err(StorageError::from)?;
         let tx = self.tx.get_mut();
-        tx.unit(|sub_tx| -> Result<bool, UnitErrAdapter<HardwoodError>> {
-            let dropped = sub_tx.drop_tree(name.as_bytes())?;
-            if !PRIMARY_TREES.contains(&name.as_bytes()) {
-                unregister_dynamic_trees_tx(sub_tx, &[name.as_bytes()]).map_err(UnitErrAdapter)?;
-            }
-            Ok(dropped)
-        })
-        .map_err(|e| StorageError::from(e.0))
+        let dropped = tx
+            .unit(|sub_tx| -> Result<bool, UnitErrAdapter<HardwoodError>> {
+                let dropped = sub_tx.drop_tree(name.as_bytes())?;
+                if !PRIMARY_TREES.contains(&name.as_bytes()) {
+                    unregister_dynamic_trees_tx(sub_tx, &[name.as_bytes()]).map_err(UnitErrAdapter)?;
+                }
+                Ok(dropped)
+            })
+            .map_err(|e| StorageError::from(e.0))?;
+        if dropped {
+            self.overlay.get_mut().drop_tree(name);
+        }
+        Ok(dropped)
     }
 
     fn delete_range(&mut self, db: SubDbHandle, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<u64, StorageError> {
@@ -1723,6 +1798,24 @@ mod borrowed_read_expiry_tests {
         assert_eq!(read(64, part, 0), 8, "keys count too");
         assert_eq!(read(64, part, part), 4);
         assert_eq!(read(64, 1, 2 * CURSOR_PREFETCH_BYTES), 1, "a large row comes by itself");
+    }
+
+    #[test]
+    fn a_dropped_tree_takes_only_its_own_handles_with_it() {
+        let registry = RwLock::new(SubDbRegistry::new());
+        let mut overlay = WriteSubDbOverlay::new();
+        let [kept, gone] =
+            ["kept", "gone"].map(|name| overlay.insert_or_get(&registry, name, DbFlags::DEFAULT).unwrap());
+        overlay.drop_tree("gone");
+        let refused = overlay.resolve_arc_with_registry(&registry, gone);
+        assert!(matches!(refused, Err(StorageError::InvalidSubDb { .. })), "{refused:?}");
+        assert_eq!(*overlay.resolve_arc_with_registry(&registry, kept).unwrap().0, b"kept");
+        assert_eq!(overlay.find(&registry, "kept", DbFlags::DEFAULT).unwrap(), Some(kept));
+        // The same name again is another tree.
+        assert_eq!(overlay.find(&registry, "gone", DbFlags::DEFAULT).unwrap(), None);
+        let again = overlay.insert_or_get(&registry, "gone", DbFlags::DEFAULT).unwrap();
+        assert_ne!(again, gone);
+        assert_eq!(*overlay.resolve_arc_with_registry(&registry, again).unwrap().0, b"gone");
     }
 
     #[test]

@@ -1153,6 +1153,7 @@ impl KvStore for HardwoodKvStore {
             finished: false,
             registry: Arc::clone(&self.actor.registry),
             deferred: std::cell::RefCell::default(),
+            dropped_a_tree: false,
             _not_send: std::marker::PhantomData,
         })
     }
@@ -1175,6 +1176,7 @@ impl KvStore for HardwoodKvStore {
             finished: false,
             registry: Arc::clone(&self.actor.registry),
             deferred: std::cell::RefCell::default(),
+            dropped_a_tree: false,
             _not_send: std::marker::PhantomData,
         })
     }

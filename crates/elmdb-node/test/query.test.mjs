@@ -172,3 +172,36 @@ test('an embedding can be a Float32Array, which reads the same as the numbers in
   }
   assert.equal(near([0.1, 0.2, 0.3]).a, scores.a);
 });
+
+test('pages in the order of a field go on after a row without a value', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'elmdb-v2-q-pages-'));
+  const fields = { score: { type: 'integer', optional: true } };
+  for (const [name, indexes] of Object.entries({ indexed: { byScore: { kind: 'value', fields: ['score'] } }, sorted: {} })) {
+    const db = Database.open(join(dir, name), { schema: { types: { Doc: { fields, indexes } } }, buildPolicy: 'eager', unsafeTestNoSync: true });
+    t.after(() => {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    db.executeWireBatch(buildWireBatch((b) => {
+      for (const id of ['a', 'b', 'c']) b.create('Doc', {}, id);
+      for (const score of [1, 2]) b.create('Doc', { score }, `d${score}`);
+    }));
+    const page = (order) => db.query({
+      source: { kind: 'type', typeName: 'Doc' },
+      steps: [{ kind: 'orderSlice', by: 'field', field: 'score', limit: 1, ...order }],
+      terminal: { kind: 'hits', fields: ['score'] },
+    }).hits;
+    for (const [dir, all] of Object.entries({ asc: ['a', 'b', 'c', 'd1', 'd2'], desc: ['d2', 'd1'] })) {
+      const seen = [];
+      let after = {};
+      for (let hits; (hits = page({ dir, ...after })).length > 0 && seen.length < 9;) {
+        const { id, fields } = hits[0].row;
+        seen.push(id);
+        after = { afterId: id, afterValue: fields.score ?? null };
+      }
+      assert.deepEqual(seen.slice(0, all.length), all, `${name}, ${dir}`);
+      assert.deepEqual(seen.toSorted(), ['a', 'b', 'c', 'd1', 'd2'], `${name}, ${dir}`);
+    }
+    assert.throws(() => page({ dir: 'asc', afterId: 'a' }), (error) => error.code === 'INVALID_ARGUMENT' && /requires afterValue/.test(error.message));
+  }
+});

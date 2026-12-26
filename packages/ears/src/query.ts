@@ -890,7 +890,10 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
    */
   filterLocal(predicate: (row: TResult) => boolean): QueryBuilder<TResult>;
 
-  /** Compiles this builder into the wire `QuerySpec` without executing it. */
+  /**
+   * Compiles this builder into the wire `QuerySpec` without executing it. A query with a `filterLocal()` throws
+   * `INVALID_ARGUMENT`: a spec can't hold a function, and without it the query would match more.
+   */
   toSpec(terminal?: QueryTerminal, explain?: boolean): QuerySpec;
   /** Executes this query with `explain: true` and returns the full `QueryAnswer` including its plan. */
   explain(terminal?: QueryTerminal): QueryAnswer;
@@ -1707,6 +1710,13 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   toSpec(terminal?: QueryTerminal, explain?: boolean): QuerySpec {
+    if (this.#localFilters.length > 0) {
+      throw new EarsError('INVALID_ARGUMENT', 'toSpec() cannot be called after filterLocal(): a spec cannot hold its function');
+    }
+    return this.#ownSpec(terminal, explain);
+  }
+
+  #ownSpec(terminal?: QueryTerminal, explain?: boolean): QuerySpec {
     return structuredClone(this.#spec(terminal, explain));
   }
 
@@ -2147,7 +2157,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     checkOptions(opts, WATCH_ROWS_KEYS, 'watch() options');
     const deliver = callback as unknown as (rows: TResult[], watch: WatchHandle) => void;
     const { terminal: term, project } = this.#prepareRows(this.#rowsTerminal(opts?.fields, 'watch()'));
-    const spec = this.toSpec(term);
+    const spec = this.#ownSpec(term);
     const dedupPostFilter = this.#localFilters.length > 0 && opts?.mode !== 'imperative';
     let lastFilteredJson: string | undefined;
     const computeFiltered = (answer: QueryAnswer, watch: Pick<WatchHandle, 'active'>): TResult[] => {

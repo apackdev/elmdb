@@ -880,6 +880,26 @@ it('local predicates read complete rows before projection, explanation and watch
   expect(seen).toEqual([projected, [], projected]);
 });
 
+it('refuses toSpec() after filterLocal(), whose spec would match more than the query', () => {
+  const { database } = temps.open({ schema: querySchema });
+  const engine = createEarsEngine({ database });
+  for (const id of ['a', 'b']) engine.create('Doc', { title: id, category: 'eng', score: 1, body: '' }, id);
+  const docs = engine.query.of('Doc').orderById();
+  const local = docs.filterLocal((row) => row.id === 'b');
+  const refused = expect.objectContaining({
+    code: 'INVALID_ARGUMENT',
+    message: 'toSpec() cannot be called after filterLocal(): a spec cannot hold its function',
+  });
+  expect(() => local.toSpec()).toThrowError(refused);
+  expect(() => local.toSpec({ kind: 'rows' }, true)).toThrowError(refused);
+
+  // The query before the filter still has a spec, and a watch of the filtered one its rows.
+  expect(engine.query.raw(docs.toSpec({ kind: 'ids' }))).toMatchObject({ ids: ['a', 'b'] });
+  const seen: string[][] = [];
+  using _watch = local.watch((rows) => { seen.push(rows.map((row) => row.id)); });
+  expect(seen).toEqual([['b']]);
+});
+
 it('snapshots an explicit local projection before a read observer can change it', () => {
   const { database } = temps.open({ schema: querySchema });
   const fields = ['typo'];

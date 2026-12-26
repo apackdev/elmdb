@@ -197,7 +197,7 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
     expect(snapshots).toHaveLength(3); // rows changed (title changed)
     expect(counts).toEqual([0, 1]); // count stayed 1 -> deduplicated!
 
-    // Real cross-process commit caught up via persisted commit_log
+    // Real cross-process commit caught up from the storage journal
     execFileSync(
       process.execPath,
       [

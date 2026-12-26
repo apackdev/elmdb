@@ -269,8 +269,6 @@ fn stack3_protocol_cursor_codec_index_status_and_bounds() {
 #[test]
 fn stack4_canonical_coercion_literal_cursor_and_watch_hash_all_variants() {
     use elmdb_engine::FieldKind;
-    // Keep compile test free of SubDbPool.
-
     // 1. `coerce_canonical_for_field_depth` covers every FieldKind, bounds, depth limit, and ref lookup:
     let mut res_id =
         |ext: &str| -> Result<Option<EntityKey>> { Ok(if ext == "known" { Some(EntityKey(77)) } else { None }) };

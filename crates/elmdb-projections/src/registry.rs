@@ -1100,9 +1100,9 @@ impl<S: KvStore> ProjectionSink<S> for ProjectionRegistry<S> {
 }
 
 /// Allowlist of deterministic data/schema errors that genuinely fail an index build.
-/// Infrastructure and transient errors (`StorageFull`/`MapFull`, `Io`, `ResourceLimit`,
-/// `DurabilityFailed`, `Cancelled`, `Poisoned`, etc.) are NOT in this allowlist and propagate
-/// so `retry_on_map_full()` can auto-grow and transient failures never poison healthy indexes.
+/// Infrastructure and transient errors (`StorageFull`, `Io`, `ResourceLimit`, `DurabilityFailed`,
+/// `Cancelled`, `Poisoned`, etc.) are NOT in this allowlist and propagate, so that a transient
+/// failure never poisons a healthy index.
 fn is_deterministic_build_failure(code: ErrorCode) -> bool {
     matches!(
         code,

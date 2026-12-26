@@ -1464,7 +1464,7 @@ fn budgets_enforce_heap_traversal_and_cancellation() {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Live LMDB End-to-End Verification
+// 6. End-to-End Verification on Real Storage
 // ---------------------------------------------------------------------------
 
 #[test]

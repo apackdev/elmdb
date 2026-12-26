@@ -455,7 +455,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
     }
 
     /// Restores primary relations with their exact `RelKey`s, `SEQ_REL_KEY` high-water mark,
-    /// `adj` out/in/by_kind entries, and timestamps inside `retry_on_map_full`.
+    /// `adj` out/in/by_kind entries, and timestamps.
     pub fn restore_loaded_relations(&self, relations: &[LoadedRelationSpec], next_rel_key_hwm: u64) -> Result<()> {
         for r in relations {
             if r.key.0 == 0 {
@@ -556,8 +556,8 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
     }
 
     /// Restores retired `__archived_*` declared field definitions, their per-entity values, and
-    /// per-field `archived: true` flags on archived types during lossless `dump::load` inside
-    /// `retry_on_map_full` with fresh on-disk schema reads and monotonic schema publication.
+    /// per-field `archived: true` flags on archived types during lossless `dump::load`, with fresh
+    /// on-disk schema reads and monotonic schema publication.
     pub fn restore_loaded_retired_fields(
         &self,
         retired_defs: &[(String, String, crate::catalog::RawField)],

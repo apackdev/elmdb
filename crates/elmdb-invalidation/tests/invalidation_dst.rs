@@ -710,7 +710,7 @@ fn tier2_range_coalescing_compaction_and_commit_ring_catchup_plus_overflow() {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Real Cross-Process `commit_log` Catch-Up on Two OS Processes
+// 4. Real Cross-Process Journal Catch-Up on Two OS Processes
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -800,7 +800,7 @@ fn cross_process_lmdb_selective_catchup_schema_bump_and_window_overflow() {
     // Real child process B mutates ONLY a Note!
     run_xproc_child(&db_dir, "create_note");
 
-    // Process A catches up via persisted `commit_log` -> ONLY `w_note` invalidated, `w_author` untouched!
+    // Process A catches up from the storage journal -> ONLY `w_note` invalidated, `w_author` untouched!
     let dirty_selective = hub_a.catch_up_cross_process(&eng_a, 100).unwrap();
     assert!(dirty_selective.contains(&w_note), "cross-process Note create MUST invalidate Note watch");
     assert!(!dirty_selective.contains(&w_author), "cross-process Note create must NOT invalidate Author watch");
@@ -1165,7 +1165,7 @@ fn batch3_out_of_order_notify_commit_and_subdb_seq_gap_monotonicity() {
     let (s2, m2, e2, _o2, rs2) = run_tracked_snapshot(&engine, &qe, &note_plan, ExecBudgets::default()).unwrap();
     assert!(!idx.register_after_read_with_maint(WatchId(1), s2, m2, e2, &rs2, &engine.schema()).0);
 
-    // Standalone counter writes advance LMDB txnid without bumping commit_seq or maint_seq:
+    // Standalone counter writes advance the storage txnid without bumping commit_seq or maint_seq:
     // neither catch_up_cross_process nor a subsequent unrelated Author commit may falsely invalidate WatchId(1)!
     assert_eq!(engine.next_counter("TICKET").unwrap(), 1);
     engine.set_counter("TICKET", 50).unwrap();

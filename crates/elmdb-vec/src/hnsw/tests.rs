@@ -895,7 +895,7 @@ fn stack5_acorn_two_hop_caps_enforce_expansion_probe_and_visit_bounds() {
     assert_eq!(acorn_two_hop_caps(200, 100), (6400, 3200, 12800));
     assert_eq!(acorn_two_hop_caps(1, 10_000), (10_000, 5000, 20_000));
 
-    // 2. Build a small deterministic Layer-0 graph via `DurabilityGate` where `ef = 1` and
+    // 2. Build a small deterministic Layer-0 graph where `ef = 1` and
     //    entry node 0 (allowed, `d = 0.4`) fills the beam so neither filtered bridge (`d = 1.0 > 0.4`)
     //    enters `candidates` — targets 2 (`d = 0.05`) and 4 (`d = 0.0`) are ONLY reachable via ACORN 2-hop!
     let store = SimKvStore::new(SimKvConfig::default());

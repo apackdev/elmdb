@@ -531,7 +531,7 @@ test('transact() and beforeCommit direct writes auto-grow map on STORAGE_FULL ac
     return bytes;
   };
 
-  // 1. Spoofed STORAGE_FULL thrown from a JS beforeCommit hook (without hitting real MDB_MAP_FULL on this DB)
+  // 1. Spoofed STORAGE_FULL thrown from a JS beforeCommit hook (with room left on the disk)
   //    must fail with HOOK_ABORTED and must NOT grow mapSizeBytes.
   const beforeSize = db.stats().mapSizeBytes;
   const hSpoof = db.registerBeforeCommit(['Blob'], () => {
@@ -546,8 +546,8 @@ test('transact() and beforeCommit direct writes auto-grow map on STORAGE_FULL ac
   assert.equal(db.stats().mapSizeBytes, beforeSize);
   db.unregisterBeforeCommit(hSpoof);
 
-  // 2. Hardwood grows dynamically without fixed LMDB mapSize limits, so large blobs commit on the
-  //    first attempt without throwing STORAGE_FULL.
+  // 2. The data file grows as it needs to, so large blobs commit on the first attempt without throwing
+  //    STORAGE_FULL.
   const bigLen = 600 * 1024;
   const bigPayload = incompressibleBytes(bigLen, 1);
   const bigWire = buildWireBatch((b) => {
@@ -675,7 +675,7 @@ test('PR #273 review: strict UTF-16 surrogates, large bytes round-trip, Proxy th
     assert.equal(row.fields.payload[0], 0x12);
     assert.equal(row.fields.payload[bigBytes.length - 1], 0x34);
 
-    // 3b. Stack 2: nextCounter at MAX_SAFE_INTEGER fails BEFORE mutating/committing LMDB (standalone & in transact)
+    // 3b. Stack 2: nextCounter at MAX_SAFE_INTEGER fails BEFORE writing or committing (standalone & in transact)
     db.setCounter('safe_cap', Number.MAX_SAFE_INTEGER);
     assert.throws(
       () => db.nextCounter('safe_cap'),

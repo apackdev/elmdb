@@ -59,6 +59,60 @@ describe('@elmdb/ears algebraic QueryBuilder', () => {
     expect(reads).toBe(1);
   });
 
+  it('refuses a cursor without what its order reads, and one with a value that the order does not read', () => {
+    const { database } = temps.open({ schema: querySchema });
+    const engine = createEarsEngine({ database });
+    const scores: Array<[id: string, score: number, publishedAt?: number]> = [['d1', 10, 7], ['d2', 20], ['d3', 30, 8], ['d4', 40], ['d5', 50, 9]];
+    for (const [id, score, publishedAt] of scores) {
+      engine.create('Doc', { title: `guide ${id}`, body: '', category: 'eng', score, ...(publishedAt !== undefined && { publishedAt }) }, id);
+    }
+    const docs = engine.query.of('Doc');
+    const refused = (message: string) => expect.objectContaining({ code: 'INVALID_ARGUMENT', message });
+    const needsValue = (field: string) => refused(
+      `after() in the order by field '${field}' needs { id, value }: the last row's ID and its value of '${field}', or null when it has none`,
+    );
+    const takesNoValue = refused('after() takes a value only in the order by a field: call orderBy(field) before it, or leave the value out');
+    const needsScore = refused('after() in the order by score needs { id, score }, which the last hit has');
+
+    // A row and a hit hold the fields under `fields` and `row`, so the order by one of them can't take either as it is.
+    const row = docs.orderBy('score').limit(2).all().at(-1)!;
+    const found = docs.search('searchIdx', 'guide');
+    const hit = found.hits().at(-1)!;
+    for (const cursor of [{ id: 'd2' }, { id: 'd2', score: 20 }, row, hit]) {
+      for (const ordered of [
+        docs.orderBy('score'),
+        docs.orderBy('score', 'desc'),
+        docs.orderBy('score').limit(2),
+        docs.orderBy('score').where('category', 'eng'),
+        found.orderBy('score'),
+      ]) {
+        expect(() => ordered.after(cursor)).toThrowError(needsValue('score'));
+      }
+    }
+    // An order by a field has to come first, and then its value is taken.
+    expect(() => docs.after({ id: 'd2', value: 20 })).toThrowError(takesNoValue);
+    expect(() => docs.orderById().after({ id: 'd2', value: null })).toThrowError(takesNoValue);
+    expect(() => docs.after({ id: 'd2' }).orderBy('score')).toThrowError(expect.objectContaining({ code: 'INVALID_ARGUMENT' }));
+    expect(() => found.after({ id: hit.id, score: hit.score, value: 20 })).toThrowError(takesNoValue);
+    expect(() => found.after(row)).toThrowError(needsScore);
+    expect(() => docs.orderBy('score').search('searchIdx', 'guide').after({ id: 'd2', value: 20 })).toThrowError(takesNoValue);
+
+    // What the order reads is enough, before and after limit().
+    expect(docs.orderBy('score').limit(2).after({ id: row.id, value: row.fields['score'] }).ids()).toEqual(['d3', 'd4']);
+    expect(docs.orderBy('score', 'desc').after({ id: 'd2', value: 20 }).limit(2).ids()).toEqual(['d1']);
+    expect(docs.after({ ...row }).ids()).toEqual(['d3', 'd4', 'd5']);
+    expect(docs.orderById('desc').after(docs.orderById('desc').hits()[1]!).ids()).toEqual(['d3', 'd2', 'd1']);
+    expect(found.after(found.hits()[1]!).ids()).toEqual(found.ids().slice(2));
+
+    // Rows without the field sort as null does, so each way to say so goes on from them.
+    const byDate = docs.orderBy('publishedAt');
+    expect(byDate.ids()).toEqual(['d2', 'd4', 'd1', 'd3', 'd5']);
+    const undated = byDate.limit(2).all();
+    expect(undated[1]!.fields['publishedAt']).toBeUndefined();
+    expect(byDate.after({ id: 'd4', value: undated[1]!.fields['publishedAt'] }).ids()).toEqual(['d1', 'd3', 'd5']);
+    expect(byDate.after({ id: 'd2', value: null }).ids()).toEqual(['d4', 'd1', 'd3', 'd5']);
+  });
+
   it('reads the in shorthand once and gives both spellings one aggregate node budget', () => {
     const { database } = temps.open({ schema: querySchema });
     const docs = createEarsEngine({ database }).query.of('Doc');

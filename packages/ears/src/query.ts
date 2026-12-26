@@ -371,13 +371,16 @@ export interface OrderByOptions {
   readonly locale?: string;
 }
 
-/** Keyset pagination cursor for `QueryBuilder.after(...)`. `id` is required as the tie-breaker key. */
+/** Keyset pagination cursor for `QueryBuilder.after(...)`: what the order reads of the last row that was seen. */
 export interface KeysetCursor {
-  /** The ID of the last row that was seen. */
+  /** Its ID, which every order needs. */
   readonly id: string;
-  /** Its score, when the order is by score. */
+  /** Its score. An order by score needs it, and the others ignore it. */
   readonly score?: number;
-  /** Its value of the field that the order is by. */
+  /**
+   * Its value of the field that the order is by. An order by a field needs this key, with `null` or `undefined` for a row
+   * that has no value. The others refuse a value.
+   */
   readonly value?: unknown;
 }
 
@@ -856,8 +859,9 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
   /** Orders results by external ID (default `'asc'`). */
   orderById(dir?: SortDirection): QueryBuilder<TResult>;
   /**
-   * Keyset pagination cursor applied to the current ordering. The last hit of a page can be passed as it is, and so can
-   * its last row when the order is by ID.
+   * Starts after the last row that was seen, in the order that the query has at this point. By score, the last hit of a
+   * page can be passed as it is. By ID, its last row or hit can. By a field, neither holds what the order reads: pass
+   * `{ id, value }`, where `value` is what the row has in that field.
    */
   after(cursor: KeysetCursor): QueryBuilder<TResult>;
   /** Opaque keyset pagination cursor returned by `page().nextCursor` / `QueryAnswer.nextCursor`. */
@@ -1153,6 +1157,18 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     return this.#withStep(step, false);
   }
 
+  // The order at this point, and the step that chose it, if one did. A traversal defines a new order. Filters preserve
+  // the upstream one, including a user sort, literal list, or score order.
+  #currentOrder(): { readonly by: string; readonly step?: Extract<QueryStep, { kind: 'orderSlice' }> } {
+    for (let i = this.#steps.length - 1; i >= 0; i--) {
+      const s = this.#steps[i];
+      if (s?.kind === 'score') return { by: 'score' };
+      if (s?.kind === 'orderSlice') return { by: s.by, step: s };
+      if (s?.kind === 'hops' || s?.kind === 'shortestPath') return { by: 'input' };
+    }
+    return { by: this.#source.kind === 'ids' ? 'input' : 'id' };
+  }
+
   #withUpdatedOrderSlice(
     patch: {
       readonly resetCursor?: boolean;
@@ -1214,30 +1230,11 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
         this.#warnUnindexedWalk,
       );
     }
-    // A traversal defines a new order. Filters preserve the upstream one,
-    // including a user sort, literal list, or score order.
-    let priorOrder: Extract<QueryStep, { kind: 'orderSlice' }> | undefined;
-    let order = this.#source.kind === 'ids' ? 'input' : 'id';
-    for (let i = this.#steps.length - 1; i >= 0; i--) {
-      const s = this.#steps[i];
-      if (!s) continue;
-      if (s.kind === 'score') {
-        order = 'score';
-        break;
-      }
-      if (s.kind === 'orderSlice') {
-        priorOrder = s;
-        break;
-      }
-      if (s.kind === 'hops' || s.kind === 'shortestPath') {
-        order = 'input';
-        break;
-      }
-    }
+    const { step: priorOrder, by } = this.#currentOrder();
     const created: Extract<QueryStep, { kind: 'orderSlice' }> = {
       kind: 'orderSlice',
-      by: priorOrder?.by ?? order,
-      dir: priorOrder?.dir ?? (order === 'score' ? 'desc' : 'asc'),
+      by,
+      dir: priorOrder?.dir ?? (by === 'score' ? 'desc' : 'asc'),
       ...(priorOrder?.field !== undefined && { field: priorOrder.field }),
       ...(priorOrder?.locale !== undefined && { locale: priorOrder.locale }),
       ...(patch.afterId !== undefined && { afterId: patch.afterId }),
@@ -1557,11 +1554,30 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     if (cursor.score !== undefined && !Number.isFinite(cursor.score)) {
       throw new EarsError('INVALID_ARGUMENT', 'Keyset cursor score must be a finite number');
     }
+    const { by, step } = this.#currentOrder();
+    const value: unknown = cursor.value;
+    if (by === 'field') {
+      const field = `'${step?.field ?? ''}'`;
+      if (!('value' in cursor)) {
+        throw new EarsError(
+          'INVALID_ARGUMENT',
+          `after() in the order by field ${field} needs { id, value }: the last row's ID and its value of ${field}, or null when it has none`,
+        );
+      }
+    } else if (value !== undefined) {
+      throw new EarsError(
+        'INVALID_ARGUMENT',
+        'after() takes a value only in the order by a field: call orderBy(field) before it, or leave the value out',
+      );
+    }
+    if (by === 'score' && cursor.score === undefined) {
+      throw new EarsError('INVALID_ARGUMENT', 'after() in the order by score needs { id, score }, which the last hit has');
+    }
     return this.#withUpdatedOrderSlice({
       resetCursor: true,
       afterId: cursor.id,
       ...(cursor.score !== undefined && { afterScore: cursor.score }),
-      ...(cursor.value !== undefined && { afterValue: normalizeQueryValue(cursor.value) }),
+      ...(by === 'field' && { afterValue: value === undefined ? null : normalizeQueryValue(value) }),
     });
   }
 

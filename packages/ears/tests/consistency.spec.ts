@@ -384,8 +384,11 @@ test('repeated IDs continue from a manual keyset, including across changes befor
   const { engine } = fixture(t);
   for (const id of ['a', 'b', 'c']) engine.create('Doc', { title: id }, id);
   const source = engine.query.ids(['a', 'b', 'b', 'b', 'c']);
-  for (const ordered of [source.orderById(), source.orderBy('title')]) {
-    const page1 = ordered.after({ id: 'a', value: 'a' }).limit(2).page();
+  for (const [ordered, start] of [
+    [source.orderById(), { id: 'a' }],
+    [source.orderBy('title'), { id: 'a', value: 'a' }],
+  ] as const) {
+    const page1 = ordered.after(start).limit(2).page();
     assert.deepEqual(page1.rows.map(r => r.id), ['b', 'b']);
     assert.deepEqual(ordered.afterCursor(page1.nextCursor!).limit(2).ids(), ['b', 'c']);
     const offset = ordered.offset(2).limit(1).page();

@@ -125,19 +125,19 @@ fn borrowed_node_layers_multi_chunk_ties_and_insert_degree_caps() {
     let q = PreparedQuery::new(&[1.0, 0.0, 0.0, 0.0]);
     // `best_chunk_per_entity = true`:
     // - Starting from node 0 (chunk 2, dist 0.0) visits node 1 (chunk 1, dist 0.0) -> picks smaller chunk 1!
-    let res_best = search_layer_beam_filtered(&ro, db, &q, 0, 2, 4096, None, true, false, budget).unwrap();
+    let res_best = search_layer_beam_filtered(&ro, db, &q, 0, 2, 4096, None, true, false, budget).unwrap().hits;
     let e10 = res_best.iter().find(|(ek, _, _)| *ek == EntityKey(10)).unwrap();
     assert_eq!(e10.1, 1, "equal-distance multi-chunk tie must pick smaller chunk id (1 < 2)");
     // - Starting from node 1 (chunk 1, dist 0.0) visits node 0 (chunk 2, dist 0.0): MUST keep chunk 1 (kills `< -> <=` on `d < prev_dist`)!
-    let res_keep_smaller = search_layer_beam_filtered(&ro, db, &q, 1, 2, 4096, None, true, false, budget).unwrap();
+    let res_keep_smaller = search_layer_beam_filtered(&ro, db, &q, 1, 2, 4096, None, true, false, budget).unwrap().hits;
     let e10_k = res_keep_smaller.iter().find(|(ek, _, _)| *ek == EntityKey(10)).unwrap();
     assert_eq!(e10_k.1, 1, "higher equal-distance chunk must NOT replace smaller chunk");
     // - Starting from node 2 (chunk 0, dist 0.2) visits node 0 (chunk 2, dist 0.0 < 0.2): MUST replace worse chunk 0 (kills `< -> ==` on `d < prev_dist`)!
-    let res_upgrade = search_layer_beam_filtered(&ro, db, &q, 2, 2, 4096, None, true, false, budget).unwrap();
+    let res_upgrade = search_layer_beam_filtered(&ro, db, &q, 2, 2, 4096, None, true, false, budget).unwrap().hits;
     let e10_u = res_upgrade.iter().find(|(ek, _, _)| *ek == EntityKey(10)).unwrap();
     assert_eq!(e10_u.1, 1, "strictly closer chunk must replace worse chunk 0");
     // `best_chunk_per_entity = false`, `ef = 2`: MUST cap at exactly 2 chunks (evicting worse chunks when `results.len() > ef`)!
-    let res_all = search_layer_beam_filtered(&ro, db, &q, 0, 2, 4096, None, false, false, budget).unwrap();
+    let res_all = search_layer_beam_filtered(&ro, db, &q, 0, 2, 4096, None, false, false, budget).unwrap().hits;
     assert_eq!(res_all.len(), 2, "best_chunk_per_entity=false must enforce exact ef cap");
     drop(ro);
 
@@ -223,9 +223,11 @@ fn acorn_two_hop_bridges_through_filtered_neighbor_when_beam_is_full() {
     let ro = store.begin_read().unwrap();
     let q = PreparedQuery::new(&[1.0, 0.0, 0.0, 0.0]);
     let allowed: FxHashSet<EntityKey> = [EntityKey(10), EntityKey(30)].into_iter().collect();
-    let res_1hop = search_layer_beam_filtered(&ro, db, &q, 0, 1, 4096, Some(&allowed), true, false, budget).unwrap();
+    let res_1hop =
+        search_layer_beam_filtered(&ro, db, &q, 0, 1, 4096, Some(&allowed), true, false, budget).unwrap().hits;
     assert_eq!(res_1hop[0].0, EntityKey(10), "1-hop alone must be trapped behind high-dist filtered bridge");
-    let res_2hop = search_layer_beam_filtered(&ro, db, &q, 0, 1, 4096, Some(&allowed), true, true, budget).unwrap();
+    let res_2hop =
+        search_layer_beam_filtered(&ro, db, &q, 0, 1, 4096, Some(&allowed), true, true, budget).unwrap().hits;
     assert_eq!(res_2hop[0].0, EntityKey(30), "ACORN 2-hop must bridge past filtered node to exact target");
 }
 
@@ -938,14 +940,16 @@ fn stack5_acorn_two_hop_caps_enforce_expansion_probe_and_visit_bounds() {
 
     // Generous caps: both bridges expand and the strictly best 2-hop target `EntityKey(4)` wins.
     let all = search_layer_beam_filtered_with_caps(&ro, db, &q, 0, 1, 100, 10, 100, Some(&allowed), true, true, budget)
-        .unwrap();
+        .unwrap()
+        .hits;
     assert_eq!(all[0].0, EntityKey(4), "generous caps must find best 2-hop target EntityKey(4): {all:?}");
 
     // (a) `max_two_hop = 1`: ONLY bridge 1 expands (winner is EntityKey(2), NOT EntityKey(4)).
     //     Kills `two_hop_expansions < max_two_hop` (`< -> <=`) AND `two_hop_expansions += 1` (`+= -> *=`)!
     let cap_exp =
         search_layer_beam_filtered_with_caps(&ro, db, &q, 0, 1, 100, 1, 100, Some(&allowed), true, true, budget)
-            .unwrap();
+            .unwrap()
+            .hits;
     assert_eq!(cap_exp[0].0, EntityKey(2), "max_two_hop=1 must stop after bridge 1: {cap_exp:?}");
 
     // (b) `max_two_hop_probes = 2` (with generous `max_visits = 100`): bridge 1 probes 10 & 11 and stops
@@ -953,19 +957,22 @@ fn stack5_acorn_two_hop_caps_enforce_expansion_probe_and_visit_bounds() {
     //     Kills `two_hop_probes < max_two_hop_probes` (`< -> <=`), `|| -> &&` (probe side), and `two_hop_probes += 1` (`+= -> *=`)!
     let cap_probes =
         search_layer_beam_filtered_with_caps(&ro, db, &q, 0, 1, 100, 10, 2, Some(&allowed), true, true, budget)
-            .unwrap();
+            .unwrap()
+            .hits;
     assert_eq!(cap_probes[0].0, EntityKey(100), "max_two_hop_probes=2 must stop before 3rd neighbor: {cap_probes:?}");
     // At `max_two_hop_probes = 3`, bridge 1 reaches EntityKey(2) on probe #3, then bridge 3 cannot expand (`3 < 3` false)!
     let cap_probes3 =
         search_layer_beam_filtered_with_caps(&ro, db, &q, 0, 1, 100, 10, 3, Some(&allowed), true, true, budget)
-            .unwrap();
+            .unwrap()
+            .hits;
     assert_eq!(cap_probes3[0].0, EntityKey(2), "max_two_hop_probes=3 must stop after EntityKey(2): {cap_probes3:?}");
 
     // (c) `max_visits = 2`: visited = {0, 1} (len 2 == max_visits) -> bridge 1 cannot start 2-hop!
     //     Kills `visited.len() < max_visits` (`< -> <=`)!
     let cap_vis2 =
         search_layer_beam_filtered_with_caps(&ro, db, &q, 0, 1, 2, 10, 100, Some(&allowed), true, true, budget)
-            .unwrap();
+            .unwrap()
+            .hits;
     assert_eq!(cap_vis2[0].0, EntityKey(100), "max_visits=2 must stop 2-hop when visited.len()==2: {cap_vis2:?}");
     drop(ro);
 
@@ -981,7 +988,8 @@ fn stack5_acorn_two_hop_caps_enforce_expansion_probe_and_visit_bounds() {
     // visited = {0} -> 1-hop adds 1 (len=2 < 3) -> inner 2-hop adds 2 (len=3 >= 3) -> inner break stops before 4!
     let cap_vis3 =
         search_layer_beam_filtered_with_caps(&ro2, db2, &q, 0, 1, 3, 10, 100, Some(&allowed), true, true, budget)
-            .unwrap();
+            .unwrap()
+            .hits;
     assert_eq!(cap_vis3[0].0, EntityKey(2), "inner visited.len() >= max_visits must break before 4: {cap_vis3:?}");
 }
 
@@ -1611,7 +1619,8 @@ fn hnsw_comprehensive_mutant_killers() {
     assert_eq!(b2.iter().map(|r| r.id).collect::<Vec<_>>(), vec![13, 12], "ef=2 must keep exact 2 closest");
 
     // Filtered beam: entry 10 is tombstoned (kills query.rs:289 `&& -> ||`), ef=1 early-stops before 11 (kills 308)!
-    let fb1 = search_layer_beam_filtered_with_caps(&ro, db, &q, 10, 1, 64, 0, 0, None, false, false, budget).unwrap();
+    let fb1 =
+        search_layer_beam_filtered_with_caps(&ro, db, &q, 10, 1, 64, 0, 0, None, false, false, budget).unwrap().hits;
     assert_eq!(fb1.len(), 1);
     assert_eq!(fb1[0].0, EntityKey(22), "tombstoned entry 10 excluded and ef=1 early-stops at 12");
 
@@ -2527,7 +2536,7 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
     let q = PreparedQuery::new(&[1.0, 0.0, 0.0, 0.0]);
     let allowed_dyn: FxHashSet<EntityKey> = [EntityKey(1000), EntityKey(99)].into_iter().collect();
     let dyn_res =
-        search_layer_beam_filtered(&ro2, db2, &q, 0, 1, 4096, Some(&allowed_dyn), true, false, budget).unwrap();
+        search_layer_beam_filtered(&ro2, db2, &q, 0, 1, 4096, Some(&allowed_dyn), true, false, budget).unwrap().hits;
     assert_eq!(
         dyn_res[0].0,
         EntityKey(99),
@@ -2568,7 +2577,8 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
     let allowed_dedup: FxHashSet<EntityKey> = [EntityKey(100), EntityKey(4)].into_iter().collect();
     let dedup_res =
         search_layer_beam_filtered_with_caps(&ro3, db3, &q, 0, 1, 100, 10, 3, Some(&allowed_dedup), true, true, budget)
-            .unwrap();
+            .unwrap()
+            .hits;
     assert_eq!(
         dedup_res[0].0,
         EntityKey(4),
@@ -2670,7 +2680,8 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
         false,
         budget,
     )
-    .unwrap();
+    .unwrap()
+    .hits;
     assert_eq!(
         m1_res[0].0,
         EntityKey(9999),
@@ -2691,7 +2702,8 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
         false,
         budget,
     )
-    .unwrap();
+    .unwrap()
+    .hits;
     assert_eq!(zero_vis.len(), 1);
     assert_eq!(zero_vis[0].0, EntityKey(1_000_000));
 
@@ -2716,7 +2728,8 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
         false,
         budget,
     )
-    .unwrap();
+    .unwrap()
+    .hits;
     assert!(cap_scaled.iter().any(|&(ek, _, _)| ek == EntityKey(99)));
     let cap_4097 = query::search_layer_beam_filtered_with_caps(
         &ro2_b,
@@ -2732,7 +2745,8 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
         false,
         budget,
     )
-    .unwrap();
+    .unwrap()
+    .hits;
     assert!(cap_4097.iter().any(|&(ek, _, _)| ek == EntityKey(99)));
     let cap_unscaled = query::search_layer_beam_filtered_with_caps(
         &ro2_b,
@@ -2748,7 +2762,8 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
         false,
         budget,
     )
-    .unwrap();
+    .unwrap()
+    .hits;
     assert!(!cap_unscaled.iter().any(|&(ek, _, _)| ek == EntityKey(99)));
     let cap_static_zero = query::search_layer_beam_filtered_with_caps(
         &ro2_b,
@@ -2764,7 +2779,8 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
         true,
         budget,
     )
-    .unwrap();
+    .unwrap()
+    .hits;
     assert!(!cap_static_zero.iter().any(|&(ek, _, _)| ek == EntityKey(99)));
 
     // Exact `effective_max_visits / 2 = 2048` dynamic `effective_max_two_hop` cap:
@@ -2861,7 +2877,8 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
             false,
             budget,
         )
-        .unwrap();
+        .unwrap()
+        .hits;
         assert!(res_half.iter().any(|&(ek, _, _)| ek == EntityKey(8888)), "2048th 2-hop expansion must succeed");
         assert!(
             !res_half.iter().any(|&(ek, _, _)| ek == EntityKey(9999)),
@@ -2935,7 +2952,8 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
     w35.put(db35, &live_map_key(EntityKey(7777), 0), &LiveMapping::new(1, Some(7777)).encode()).unwrap();
     w35.commit().unwrap();
     let ro35 = store.begin_read().unwrap();
-    let res35 = search_layer_beam_filtered(&ro35, db35, &q, 0, 1, 4096, Some(&allowed35), true, false, budget).unwrap();
+    let res35 =
+        search_layer_beam_filtered(&ro35, db35, &q, 0, 1, 4096, Some(&allowed35), true, false, budget).unwrap().hits;
     assert!(!res35.iter().any(|&(ek, _, _)| ek == EntityKey(7777)), "exact 7/20 (35%) must NOT trigger < 35% 2-hop");
 
     // (b) `WorstFirstHit::eq` and best-chunk selection across consecutive hits.
@@ -3394,4 +3412,95 @@ fn a_level_follows_from_the_mixed_bits_next_to_its_edge() {
     // Level 3 begins at 16^-3. The last step of the mixing takes this key just below that, by one part in 2^31. Bits
     // that are set instead of flipped there would put it on the edge, which rounding counts to level 2.
     assert_eq!(deterministic_level(0, EntityKey(0x8F1F_E9AF_41BF_0C86), 0), 3);
+}
+
+/// Writes a graph in which every node is linked to those next to it in `vectors`, and a search enters at the first.
+/// A vector that is not live has only its node left.
+fn write_chain(store: &SimKvStore, vectors: &[(EntityKey, u32, [f32; 4], bool)]) -> (SystemDbs, IndexDef, SubDbHandle) {
+    let mut w = store.begin_write().unwrap();
+    let dbs = SystemDbs::open_or_create(&mut w).unwrap();
+    let def = search_test_def("f32");
+    let db = w.open_subdb(&def.tree_name(), DbFlags::DEFAULT).unwrap();
+    let count = vectors.len() as u32;
+    let mut meta = HnswMeta::new(4, Quantization::F32, 42);
+    meta.graph.next_node_id = count;
+    meta.graph.entry_point = Some(0);
+    for (id, &(entity, chunk, vector, live)) in (0u32..).zip(vectors) {
+        let node = PackedHnswNode {
+            entity,
+            chunk,
+            vec_gen: 1,
+            level: 0,
+            shared: false,
+            parent: None,
+            children: 0,
+            vec: QuantVec::from_f32(&vector, Quantization::F32),
+            neighbors: vec![(id.saturating_sub(8)..(id + 9).min(count)).filter(|&other| other != id).collect()],
+        };
+        w.put(db, &node_key(id), &node.encode()).unwrap();
+        if live {
+            meta.graph.live_nodes += 1;
+            meta.graph.live_vectors += 1;
+            w.put(db, &live_map_key(entity, chunk), &LiveMapping::new(1, Some(id)).encode()).unwrap();
+            let primary = primary_emb_key(def.id, entity, chunk);
+            w.put(dbs.embeddings, &primary, &encode_primary_emb(1, &vector)).unwrap();
+        } else {
+            meta.graph.dead_nodes += 1;
+        }
+    }
+    w.put(db, &[TAG_META], &meta.encode()).unwrap();
+    w.commit().unwrap();
+    (dbs, def, db)
+}
+
+/// Between the query and what it asks for lie more nodes than a search visits: entities that the filter rejects,
+/// destroyed ones, or the chunks of one entity.
+#[test]
+fn a_search_finds_what_lies_beyond_a_crowd_it_can_not_return() {
+    let near = |i: u32| [1.0, i as f32 * 1e-5, 0.0, 0.0];
+    let far = |i: u32| [0.2, 1.0, i as f32 * 1e-4, 0.0];
+    let entity = |i: u32| EntityKey(u64::from(i) + 1);
+    let filter: FxHashSet<EntityKey> = (4500..6600).map(entity).collect();
+    let cases = [
+        ("rejected", 4500, 2100, Some(&filter), true, false),
+        ("destroyed", 9000, 900, None, false, false),
+        ("one entity", 4500, 500, None, true, true),
+    ];
+    for (crowd, size, others, candidates, live, one_entity) in cases {
+        let mut vectors: Vec<_> = (0..size)
+            .map(|i| if one_entity { (entity(0), i, near(i), live) } else { (entity(i), 0, near(i), live) })
+            .collect();
+        vectors.extend((size..size + others).map(|i| (entity(i), 0, far(i - size), true)));
+        let store = SimKvStore::new(SimKvConfig::default());
+        let (dbs, def, db) = write_chain(&store, &vectors);
+        let ro = store.begin_read().unwrap();
+        let opts = SearchNearOpts { top_k: 10, candidates, best_chunk_per_entity: true };
+        let hits = search_near(&ro, &dbs, &def, db, &[1.0, 0.0, 0.0, 0.0], opts).unwrap();
+        let found: Vec<EntityKey> = hits.iter().map(|hit| hit.key).collect();
+        let nearest: Vec<EntityKey> =
+            one_entity.then(|| entity(0)).into_iter().chain((size..).map(entity)).take(10).collect();
+        assert_eq!(found, nearest, "{crowd}");
+    }
+}
+
+/// A search that has all it asked for stops at the limit with what it has, and compares nothing else.
+#[test]
+fn a_full_beam_is_the_answer_at_the_visit_limit() {
+    let store = SimKvStore::new(SimKvConfig::default());
+    // Every node is nearer than the one before, so a search would go on to the last one.
+    let vectors: Vec<_> = (0..400).map(|i| (EntityKey(i + 1), 0, [i as f32, 400.0, 0.0, 0.0], true)).collect();
+    let (_, _, db) = write_chain(&store, &vectors);
+    let ro = store.begin_read().unwrap();
+    let q = PreparedQuery::new(&[1.0, 0.0, 0.0, 0.0]);
+    let mut budget = ScanBudget::unbounded();
+    let mut search = |ef, max_visits| {
+        search_layer_beam_filtered_with_caps(&ro, db, &q, 0, ef, max_visits, 0, 0, None, true, false, &mut budget)
+            .unwrap()
+    };
+    let full = search(4, 60);
+    assert_eq!((full.hits.len(), full.gave_up), (4, false));
+    let short = search(100, 60);
+    assert_eq!((short.hits.len(), short.gave_up), (60, true));
+    let all = search(500, 500);
+    assert_eq!((all.hits.len(), all.gave_up), (400, false));
 }

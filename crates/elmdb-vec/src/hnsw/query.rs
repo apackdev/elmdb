@@ -327,6 +327,16 @@ pub(super) fn acorn_two_hop_caps(ef: usize, max_visits: usize) -> (usize, usize,
     (max_visits, max_two_hop, max_two_hop_probes)
 }
 
+/// What a beam found.
+#[derive(Debug)]
+pub(super) struct Beam {
+    /// `(entity, chunk, distance)`, nearest first.
+    pub(super) hits: Vec<(EntityKey, u32, f32)>,
+    /// It reached its limit of visited nodes with fewer than `ef` hits. The nodes around the query were dead,
+    /// filtered out or chunks of a few entities, and any number of nearer vectors may be missing.
+    pub(super) gave_up: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn search_layer_beam_filtered<R: KvRead>(
     txn: &R,
@@ -339,7 +349,7 @@ pub(super) fn search_layer_beam_filtered<R: KvRead>(
     best_chunk_per_entity: bool,
     enable_two_hop: bool,
     budget: &mut ScanBudget<'_>,
-) -> Result<Vec<(EntityKey, u32, f32)>> {
+) -> Result<Beam> {
     let ef = ef.max(1);
     let (max_visits, max_two_hop, max_two_hop_probes) = acorn_two_hop_caps(ef, max_visits);
     search_layer_beam_filtered_with_caps(
@@ -372,7 +382,7 @@ pub(super) fn search_layer_beam_filtered_with_caps<R: KvRead>(
     best_chunk_per_entity: bool,
     enable_two_hop: bool,
     budget: &mut ScanBudget<'_>,
-) -> Result<Vec<(EntityKey, u32, f32)>> {
+) -> Result<Beam> {
     let dims = q.dims();
     let ef = ef.max(1);
 
@@ -432,12 +442,14 @@ pub(super) fn search_layer_beam_filtered_with_caps<R: KvRead>(
     }
 
     let mut raw_nbrs: Vec<u32> = Vec::with_capacity(HNSW_M0);
+    let mut gave_up = false;
     while let Some(MinDistNode(curr)) = candidates.pop() {
         budget.check_cancel()?;
         if hits.len() >= ef && curr.dist > hits.worst() {
             break;
         }
         if visited.len() >= effective_max_visits {
+            gave_up = hits.len() < ef;
             break;
         }
         raw_nbrs.clear();
@@ -646,7 +658,7 @@ pub(super) fn search_layer_beam_filtered_with_caps<R: KvRead>(
             }
         }
     }
-    Ok(hits.into_sorted())
+    Ok(Beam { hits: hits.into_sorted(), gave_up })
 }
 
 // ---------------------------------------------------------------------------
@@ -903,6 +915,7 @@ fn scan_exact<R: KvRead>(
 ///    predicate-unmatched / tombstoned nodes) + pre-rerank generation & tombstone filter via `TAG_LIVE_MAP`
 /// 3. Exact zero-copy F32 scan over `TAG_PENDING` for 100% read-your-writes freshness before drain
 /// 4. Exact zero-copy F32 cosine rerank of top candidates directly from `dbs.embeddings`
+/// 5. Exact F32 scan when the beam gives up at its visit limit with too few hits
 pub fn search_near<R: KvRead>(
     txn: &R,
     dbs: &SystemDbs,
@@ -1014,9 +1027,13 @@ fn search_near_inner<R: KvRead>(
             budget,
         )?;
         budget.release(budget.used() - before_beam);
+        if beam.gave_up {
+            let source = if candidates.is_some() { ExactScan::Allowed } else { ExactScan::Live };
+            return scan_exact(txn, dbs, db, def.id, &q, opts, source, budget, |_, _| {});
+        }
         // Account for the beam, its deduplication table and reranking keys.
-        budget.charge(beam.capacity().saturating_mul(128))?;
-        for (entity, chunk, dist) in beam {
+        budget.charge(beam.hits.capacity().saturating_mul(128))?;
+        for (entity, chunk, dist) in beam.hits {
             pool.entry((entity, chunk)).and_modify(|d| *d = d.min(dist)).or_insert(dist);
         }
     }

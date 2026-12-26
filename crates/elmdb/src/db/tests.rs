@@ -2787,3 +2787,41 @@ fn purging_an_archived_type_tells_how_many_entities_it_destroyed() {
     assert!(db.get_row("a").unwrap().is_none());
     assert_eq!(db.purge_archived("Doc").unwrap(), 0, "nothing is left to destroy");
 }
+
+// `tests/vector_maintenance_bound.rs` sees a whole compaction through, which takes more vectors than fit here.
+#[test]
+fn a_compaction_step_wakes_the_watches_of_its_index_if_it_gives_searches_another_graph() {
+    for (switched_graph, committed) in [(true, true), (false, true), (true, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_two_vector_indexes(dir.path());
+        db.execute_batch(&[create_doc("d")]).unwrap();
+        db.set_embeddings("titleEmb", "d", &[vec![1.0, 0.0]]).unwrap();
+        let watch =
+            |index| db.register_query_watch(&near(index), WatchPolicy::default(), db.watch_clock_ms()).unwrap().0;
+        let (title_watch, _) = (watch("titleEmb"), watch("bodyEmb"));
+        // The commit of a step, here one that only drains, which nobody is told of yet.
+        let eng = db.enter_op().unwrap();
+        let index = eng.schema().indexes.iter().find(|index| index.name == "titleEmb").unwrap().id;
+        let (_, receipt) = elmdb_vec::drain_pending_batch_with_receipt(&eng, index, 1).unwrap();
+        drop(eng);
+        assert!(receipt.is_some());
+        let step = elmdb_vec::CompactStep { switched_graph, needs_compaction: false };
+        db.notify_compact_step(index, step, receipt.filter(|_| committed), db.watch_clock_ms());
+        let expected = if switched_graph && committed { vec![title_watch] } else { vec![] };
+        assert_eq!(due_watches(&db), expected, "{switched_graph} {committed}");
+    }
+}
+
+#[test]
+fn a_wire_batch_has_a_commit_of_its_own_only_outside_a_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_two_vector_indexes(dir.path());
+    let batch = |id: &str| elmdb_wire::encode_batch(Default::default(), &[create_doc(id)]);
+    let alone = db.execute_wire_batch(&batch("a")).unwrap();
+    assert_eq!(alone.created_ids, ["a"]);
+    let first = alone.commit_seq.expect("it committed");
+    let within = db.transact_scoped(TransactOptions::default(), || db.execute_wire_batch(&batch("b"))).unwrap();
+    assert_eq!(within.created_ids, ["b"]);
+    assert_eq!(within.commit_seq, None, "the transaction may still be given up");
+    assert_eq!(db.execute_wire_batch(&batch("c")).unwrap().commit_seq, Some(first + 2));
+}

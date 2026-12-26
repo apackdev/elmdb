@@ -431,6 +431,30 @@ impl PartialOrd for RebuildTermHit {
     }
 }
 
+/// The term hits of a rebuild that are in memory, and about how many bytes they take.
+#[derive(Default)]
+pub(super) struct HitBuffer {
+    pub(super) hits: Vec<RebuildTermHit>,
+    bytes: usize,
+}
+
+impl HitBuffer {
+    pub(super) fn push(&mut self, hit: RebuildTermHit) {
+        let positions = hit.fpos.iter().map(|(_, words)| 24 + words.len() * size_of::<WordSpan>()).sum::<usize>();
+        self.bytes = self.bytes.saturating_add(64 + hit.term.len() + positions);
+        self.hits.push(hit);
+    }
+
+    /// Moves the hits to a sorted run on disk if they take `limit` bytes or more.
+    pub(super) fn spill_at(&mut self, limit: usize) -> Result<Option<File>> {
+        if self.bytes < limit {
+            return Ok(None);
+        }
+        self.bytes = 0;
+        spill_hit_run(&mut self.hits).map(Some)
+    }
+}
+
 pub(super) fn io_err(err: std::io::Error) -> ElmdbError {
     ElmdbError::new(ErrorCode::Io, format!("text index rebuild scratch I/O failed: {err}"))
 }
@@ -667,8 +691,7 @@ fn sorted_entries_with_limits<R: KvRead>(
 
     let mut cur_len_bucket: Option<u64> = None;
     let mut cur_lengths: Vec<(u8, u64)> = Vec::new();
-    let mut hit_buf: Vec<RebuildTermHit> = Vec::new();
-    let mut hit_buf_bytes = 0usize;
+    let mut buffer = HitBuffer::default();
     let mut run_levels: Vec<Vec<File>> = vec![Vec::new()];
 
     // Pass 1: stream primary rows in ascending `EntityKey` order.
@@ -710,15 +733,11 @@ fn sorted_entries_with_limits<R: KvRead>(
             write_kv_record(&mut docs_w, &doc_key(ek), &doc.encode()?)?;
 
             for (term, wtf, fpos) in doc.terms {
-                let est =
-                    64 + term.len() + fpos.iter().map(|(_, p)| 24 + p.len() * size_of::<WordSpan>()).sum::<usize>();
-                hit_buf_bytes = hit_buf_bytes.saturating_add(est);
-                hit_buf.push(RebuildTermHit { term, key: ek, wtf, fpos });
+                buffer.push(RebuildTermHit { term, key: ek, wtf, fpos });
             }
-            if hit_buf_bytes >= spill_bytes {
-                run_levels[0].push(spill_hit_run(&mut hit_buf)?);
+            if let Some(run) = buffer.spill_at(spill_bytes)? {
+                run_levels[0].push(run);
                 compact_run_levels(&mut run_levels, max_fanin)?;
-                hit_buf_bytes = 0;
             }
         }
     }
@@ -786,14 +805,12 @@ fn sorted_entries_with_limits<R: KvRead>(
 
     let mut run_files: Vec<File> = run_levels.into_iter().flatten().collect();
     if run_files.is_empty() {
-        hit_buf.sort_unstable();
-        for hit in hit_buf.drain(..) {
+        buffer.hits.sort_unstable();
+        for hit in buffer.hits {
             consume_hit(hit)?;
         }
     } else {
-        if !hit_buf.is_empty() {
-            run_files.push(spill_hit_run(&mut hit_buf)?);
-        }
+        run_files.extend(buffer.spill_at(1)?);
         reduce_run_fanin(&mut run_files, max_fanin)?;
         let mut readers: Vec<BufReader<File>> =
             run_files.into_iter().map(|f| BufReader::with_capacity(REBUILD_IO_BUF_BYTES, f)).collect();

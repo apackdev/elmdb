@@ -583,4 +583,40 @@ mod tests {
         assert_eq!(next.pass, Some(commit.seq));
         assert_eq!(next.position, cursor.position);
     }
+
+    #[test]
+    fn a_cursor_name_has_a_length_and_no_nul() {
+        let longest = "n".repeat(MAX_CURSOR_NAME_BYTES);
+        for name in ["n", "with space/and:signs", "\u{1f332}", longest.as_str()] {
+            validate_cursor_name(name).unwrap();
+        }
+        let too_long = format!("{longest}n");
+        // The limit is on bytes: this one has fewer characters than it allows.
+        let too_long_in_bytes = "\u{1f332}".repeat(MAX_CURSOR_NAME_BYTES / 4 + 1);
+        for name in ["", "\0", "a\0b", too_long.as_str(), too_long_in_bytes.as_str()] {
+            let refused = validate_cursor_name(name);
+            assert!(matches!(refused, Err(HardwoodError::InvalidArgument(_))), "{} bytes: {refused:?}", name.len());
+        }
+    }
+
+    #[test]
+    fn an_envelope_cut_short_anywhere_is_corrupt() {
+        let position = ChangedPosition::at(Seq::new(2, 5));
+        let least = CursorEnvelope { rev: 1, version: 7, position, pass: None, native_pin: None };
+        let most = CursorEnvelope {
+            position: ChangedPosition { sequence: Seq::new(2, 5), key: Some("0001:note".to_owned()) },
+            pass: Some(Seq::new(2, 4)),
+            native_pin: Some(Seq::new(2, 3)),
+            ..least.clone()
+        };
+        for (envelope, len) in [(least, 22), (most, 22 + 4 + 9 + 8 + 8)] {
+            let whole = encode_envelope(&envelope).unwrap();
+            assert_eq!(whole.len(), len);
+            assert_eq!(decode_envelope(&whole).unwrap(), envelope);
+            for kept in 0..len {
+                let cut = decode_envelope(&whole[..kept]);
+                assert!(matches!(cut, Err(HardwoodError::Corrupted(_))), "{kept} of {len} bytes: {cut:?}");
+            }
+        }
+    }
 }

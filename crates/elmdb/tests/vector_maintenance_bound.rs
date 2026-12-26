@@ -2,7 +2,7 @@
 use std::collections::BTreeMap;
 
 use elmdb::protocol::*;
-use elmdb::{CanonicalValue, Database, EntityTarget, ExecBudgets, OpenOptions, WireOp};
+use elmdb::{CanonicalValue, Database, EntityTarget, ExecBudgets, OpenOptions, WatchPolicy, WireOp};
 
 const NOTES: usize = 1_100;
 
@@ -42,18 +42,30 @@ fn health(db: &Database) -> (u64, f64) {
     (status.pending_count.unwrap(), status.tombstone_ratio.unwrap())
 }
 
-fn nearest(db: &Database, i: usize) -> String {
+fn near(i: usize) -> QuerySpec {
     let near = QueryScore::VectorNear { index: "emb".into(), vector: vector(i), top_k: 1 };
-    let query = QuerySpec {
+    QuerySpec {
         source: QuerySource::Type { type_name: "Note".into(), include_trashed: false },
         steps: vec![QueryStep::Score { spec: near }],
         terminal: Some(QueryTerminal::Hits { fields: None, highlights: false }),
         explain: false,
-    };
-    match db.execute_query_spec(&query, ExecBudgets::default()).unwrap().body {
+    }
+}
+
+fn nearest(db: &Database, i: usize) -> String {
+    match db.execute_query_spec(&near(i), ExecBudgets::default()).unwrap().body {
         QueryAnswerBody::Hits { hits } => hits[0].id.clone(),
         other => panic!("expected hits, got {other:?}"),
     }
+}
+
+fn now_ms() -> u64 {
+    std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64
+}
+
+fn is_due(db: &Database) -> bool {
+    // Long after the least time between two runs of a watch.
+    db.next_due_watch(now_ms() + 60_000, 0).watch_id.is_some()
 }
 
 #[test]
@@ -79,15 +91,21 @@ fn background_work_drains_and_compacts_vectors_within_its_bound() {
 
     // 20 vectors per call. The dead nodes stay until all live vectors are in the new graph.
     let mut calls = 0;
+    let watch = |db: &Database| db.register_query_watch(&near(500), WatchPolicy::default(), now_ms()).unwrap();
+    let _ = watch(&db);
     while health(&db).1 > 0.0 {
+        assert!(!is_due(&db), "searches still use the old graph after {calls} calls");
         assert!(db.drive_background_work(20).unwrap());
         calls += 1;
         if calls == 10 {
             assert_eq!(nearest(&db, 500), "n500");
+            assert!(!is_due(&db));
             db.close().unwrap();
             db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+            let _ = watch(&db);
         }
     }
+    assert!(is_due(&db), "searches use the new graph");
     assert_eq!(calls, live / 20 + 1, "a restart keeps the progress");
     assert_eq!(nearest(&db, 500), "n500");
     while db.drive_background_work(20).unwrap() {}

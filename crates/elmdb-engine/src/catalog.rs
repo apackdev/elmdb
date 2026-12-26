@@ -659,6 +659,8 @@ impl<T> std::fmt::Debug for CompiledSchemaCache<T> {
 impl<T> Clone for CompiledSchemaCache<T> {
     fn clone(&self) -> Self {
         // Fresh empty cache on clone so mutating `pub` fields on a cloned schema can never serve stale values.
+        // mutant-skip: replace <impl Clone for CompiledSchemaCache<T>>::clone -> Self with Default::default\(\)
+        // The replacement is what the code does already.
         Self::default()
     }
 }
@@ -858,6 +860,9 @@ impl CompiledSchema {
 
     pub fn projects_field(&self, ty: TypeId, mask: &FieldMask, slot: FieldId) -> bool {
         mask.contains(slot)
+            // mutant-skip: replace > with >= in CompiledSchema::projects_field
+            // A schema of one type has no shared bindings, so `query_field` finds none and the answer stays false. The count
+            // only saves the lookups.
             || (self.types.len() > 1
                 && self
                     .type_by_id(ty)
@@ -2456,6 +2461,14 @@ mod capability_tests {
         assert_eq!(copy, schema);
         copy.invalidate_lookup();
         assert_eq!(copy.logical_digest(|_| [4; 32]), &[4; 32]);
+    }
+
+    #[test]
+    fn a_printed_schema_names_what_it_derives_without_its_contents() {
+        let schema = CompiledSchema::empty();
+        assert_eq!(schema.query_field("title"), None);
+        let printed = format!("{schema:?}");
+        assert!(printed.ends_with("lookup: CompiledSchemaCache(..), digest: CompiledSchemaCache(..) }"), "{printed}");
     }
 
     #[test]
@@ -4131,5 +4144,250 @@ mod capability_tests {
             .code,
             ErrorCode::InvalidSchema
         );
+    }
+
+    fn raw_schema(json: serde_json::Value) -> RawSchema {
+        serde_json::from_value(json).unwrap()
+    }
+
+    fn field_def(id: u16, name: &str, kind: FieldKind, archived: bool) -> FieldDef {
+        FieldDef { id: FieldId(id), name: name.into(), kind, optional: true, nullable: false, archived }
+    }
+
+    fn type_def(id: u16, name: &str, fields: Vec<FieldDef>) -> TypeDef {
+        let next = fields.iter().map(|f| f.id.0).max().unwrap_or(0).saturating_add(1);
+        TypeDef::new(TypeId(id), name.into(), false, false, None, false, None, next, fields)
+    }
+
+    fn schema_of(types: Vec<TypeDef>) -> CompiledSchema {
+        CompiledSchema::from_parts(1, types.len() as u16 + 1, 1, 1, types, Vec::new(), Vec::new())
+    }
+
+    #[test]
+    fn an_index_definition_may_leave_out_what_has_a_default() {
+        let index = |json: serde_json::Value| serde_json::from_value::<RawIndex>(json).unwrap().kind;
+        let RawIndexKind::Vector { quantization, .. } =
+            index(serde_json::json!({ "kind": "vector", "fields": ["body"], "dims": 4 }))
+        else {
+            panic!("a vector index");
+        };
+        assert_eq!(quantization, "sq8");
+
+        for (given, stores_ids) in [(None, true), (Some(true), true), (Some(false), false)] {
+            let mut value = serde_json::json!({ "kind": "value", "fields": ["title"] });
+            let mut order = serde_json::json!({ "kind": "order", "field": "title", "locale": "en" });
+            if let Some(given) = given {
+                value["store_ext_id"] = given.into();
+                order["store_ext_id"] = given.into();
+            }
+            assert!(matches!(index(value), RawIndexKind::Value { store_ext_id, .. } if store_ext_id == stores_ids));
+            assert!(matches!(index(order), RawIndexKind::Order { store_ext_id, .. } if store_ext_id == stores_ids));
+        }
+    }
+
+    #[test]
+    fn only_several_types_need_a_shared_binding_for_a_field_name() {
+        let doc = type_def(1, "Doc", vec![field_def(1, "title", FieldKind::String, false)]);
+        let alone = schema_of(vec![doc.clone()]);
+        assert_eq!(alone.query_field("title"), None);
+
+        let task =
+            vec![field_def(1, "due", FieldKind::Integer, false), field_def(2, "title", FieldKind::String, false)];
+        let both = schema_of(vec![doc, type_def(2, "Task", task)]);
+        let title = both.query_field("title").unwrap();
+        assert!(both.is_query_binding(title));
+        assert_eq!(both.physical_field(TypeId(1), title), Some(FieldId(1)));
+        assert_eq!(both.physical_field(TypeId(2), title), Some(FieldId(2)));
+    }
+
+    #[test]
+    fn shared_bindings_never_reach_down_to_a_stored_field_id() {
+        // Two IDs are free above the highest stored one, so the third name gets none.
+        let highest = u16::MAX - 3;
+        let wide = type_def(1, "Wide", vec![field_def(highest, "a", FieldKind::String, false)]);
+        let rest = ["b", "c"].iter().enumerate().map(|(i, n)| field_def(i as u16 + 1, n, FieldKind::String, false));
+        let schema = schema_of(vec![wide, type_def(2, "Rest", rest.collect())]);
+        assert_eq!(
+            ["a", "b", "c"].map(|n| schema.query_field(n)),
+            [Some(FieldId(65_534)), Some(FieldId(65_533)), None]
+        );
+        assert!(!schema.is_query_binding(FieldId(highest)));
+        assert_eq!(schema.physical_field(TypeId(1), FieldId(highest)), Some(FieldId(highest)));
+    }
+
+    #[test]
+    fn a_shared_binding_projects_the_live_field_of_that_name_in_each_type() {
+        let text = || FieldKind::String;
+        let doc = vec![field_def(1, "title", text(), false), field_def(2, "note", text(), true)];
+        let task = vec![field_def(1, "note", text(), false), field_def(2, "title", text(), false)];
+        let (doc, task) = (type_def(1, "Doc", doc), type_def(2, "Task", task));
+        let schema = schema_of(vec![doc.clone(), task]);
+        let projected = |schema: &CompiledSchema, field: FieldId| {
+            let mut mask = FieldMask::empty();
+            mask.insert(field);
+            [(1, 1), (1, 2), (2, 1), (2, 2)].map(|(ty, slot)| schema.projects_field(TypeId(ty), &mask, FieldId(slot)))
+        };
+        assert_eq!(projected(&schema, schema.query_field("title").unwrap()), [true, false, false, true]);
+        // Doc's own `note` is archived, so the name means only Task's.
+        assert_eq!(projected(&schema, schema.query_field("note").unwrap()), [false, false, true, false]);
+        // A stored ID selects itself, whatever the type calls it.
+        assert_eq!(projected(&schema, FieldId(2)), [false, true, false, true]);
+        assert_eq!(projected(&schema_of(vec![doc]), FieldId(2)), [false, true, false, true]);
+    }
+
+    #[test]
+    fn set_null_needs_a_field_that_may_be_absent_or_null() {
+        for (optional, nullable) in [(false, false), (true, false), (false, true), (true, true)] {
+            let raw = raw_schema(serde_json::json!({ "types": { "Doc": { "fields": { "parent": {
+                "type": "ref", "to": ["Doc"], "on_delete": "setNull", "optional": optional, "nullable": nullable,
+            } } } } }));
+            let compiled = CompiledSchema::compile(&raw, None);
+            assert_eq!(compiled.is_ok(), optional || nullable, "optional {optional}, nullable {nullable}");
+        }
+    }
+
+    #[test]
+    fn a_live_field_is_found_before_an_archived_one_of_the_same_name() {
+        let kinds = [FieldKind::String, FieldKind::Integer, FieldKind::String];
+        let fields = kinds.into_iter().zip(1..).map(|(kind, id)| field_def(id, "note", kind, id != 2)).collect();
+        let prev = schema_of(vec![type_def(1, "Doc", fields)]);
+        let raw = raw_schema(serde_json::json!({
+            "types": { "Doc": { "fields": { "note": { "type": "integer", "optional": true } } } }
+        }));
+        let (next, _) = CompiledSchema::compile(&raw, Some(&prev)).unwrap();
+        assert_eq!(next.types[0].fields(), prev.types[0].fields());
+    }
+
+    #[test]
+    fn a_retired_field_gets_a_name_that_no_restored_one_has() {
+        // Loading a dump numbers the fields anew, so a name with another field's old ID in it can already be there.
+        let doc = |kind: Option<&str>| {
+            let fields = kind.map(|kind| ("x", serde_json::json!({ "type": kind, "optional": true })));
+            raw_schema(serde_json::json!({ "types": { "Doc": { "fields": BTreeMap::from_iter(fields) } } }))
+        };
+        let integer = doc(Some("integer"));
+        let retired = RawField { kind: RawFieldKind::String, optional: true, nullable: false };
+        let retired = [("Doc".into(), "__archived_1_x".into(), retired)];
+        let (loaded, _) =
+            CompiledSchema::compile_loaded_dump(&integer, &integer, &[], &BTreeMap::new(), &retired).unwrap();
+        let (dropped, _) = CompiledSchema::compile(&doc(None), Some(&loaded)).unwrap();
+        let (returned, _) = CompiledSchema::compile(&doc(Some("boolean")), Some(&dropped)).unwrap();
+        let fields: Vec<_> =
+            returned.types[0].fields().iter().map(|f| (f.id.0, f.name.as_str(), f.kind.clone(), f.archived)).collect();
+        assert_eq!(
+            fields,
+            [
+                (1, "__archived_1_1_x", FieldKind::Integer, true),
+                (2, "__archived_1_x", FieldKind::String, true),
+                (3, "x", FieldKind::Boolean, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn index_limits_hold_at_below_and_above_the_boundary() {
+        let names: Vec<String> = (0..MAX_COVERING_INCLUDE_FIELDS + 1).map(|i| format!("f{i:02}")).collect();
+        let mut fields = serde_json::Map::from_iter([("key".into(), serde_json::json!({ "type": "string" }))]);
+        fields.extend(names.iter().map(|name| (name.clone(), serde_json::json!({ "type": "string" }))));
+        let compile = |index: serde_json::Value| {
+            let types = serde_json::json!({ "Doc": { "fields": fields, "indexes": { "i": index } } });
+            CompiledSchema::compile(&raw_schema(serde_json::json!({ "types": types })), None)
+        };
+        let accepts = |index: serde_json::Value, reason: &str| match compile(index) {
+            Ok(_) => true,
+            Err(err) => {
+                assert_eq!(err.code, ErrorCode::InvalidSchema);
+                assert!(err.message.contains(reason), "{err}");
+                false
+            }
+        };
+
+        for (count, fits) in [(0, true), (1, true), (63, true), (64, true), (65, false)] {
+            let index = serde_json::json!({ "kind": "value", "fields": ["key"], "include": names[..count] });
+            assert_eq!(accepts(index, "covering include list length"), fits, "{count} included fields");
+        }
+        // Included values are read together with the ID, and an index without them may leave the ID out.
+        for (count, fits) in [(0, true), (1, false)] {
+            let index = serde_json::json!({
+                "kind": "value", "fields": ["key"], "include": names[..count], "store_ext_id": false,
+            });
+            assert_eq!(accepts(index, "requires storeExtId: true"), fits, "{count} included fields without the ID");
+        }
+        for (len, fits) in [(0, false), (1, true), (63, true), (64, true), (65, false)] {
+            let index = serde_json::json!({ "kind": "order", "field": "key", "locale": "x".repeat(len) });
+            assert_eq!(accepts(index, "locale"), fits, "a locale of {len} bytes");
+        }
+        for (dims, fits) in [(0, false), (1, true), (16_383, true), (16_384, true), (16_385, false)] {
+            let index = serde_json::json!({ "kind": "vector", "fields": ["key"], "dims": dims });
+            assert_eq!(accepts(index, "dims must be 1..=16384"), fits, "{dims} dimensions");
+        }
+    }
+
+    #[test]
+    fn declaring_again_adds_to_a_type_and_never_takes_away() {
+        let base = raw_schema(serde_json::json!({ "types": {
+            "Doc": { "fields": {
+                "owner": { "type": "ref", "to": ["User"], "on_delete": "setNull", "optional": true },
+                "tags": { "type": "list", "of": { "type": "enum", "values": ["a", "b"] } },
+                "plain": { "type": "string" },
+                "both": { "type": "string", "optional": true, "nullable": true },
+            } },
+            "Kept": { "changeOrder": true, "additionalFields": true },
+            "User": {}, "Team": {},
+        } }));
+        let (compiled, _) = CompiledSchema::compile(&base, None).unwrap();
+        let declare = |json: serde_json::Value| merge_additive_schema(&compiled, &raw_schema(json));
+
+        let merged = declare(serde_json::json!({ "types": {
+            "Doc": { "changeOrder": true, "additionalFields": true, "fields": {
+                "owner": { "type": "ref", "to": ["Team"], "on_delete": "setNull", "optional": true },
+                "tags": { "type": "list", "of": { "type": "enum", "values": ["b", "c"] } },
+                "plain": { "type": "string", "optional": true, "nullable": true },
+                "both": { "type": "string", "optional": true, "nullable": true },
+            } },
+            "Kept": {},
+        } }))
+        .unwrap();
+        let expected = raw_schema(serde_json::json!({ "types": {
+            "Doc": { "changeOrder": true, "additionalFields": true, "fields": {
+                "owner": { "type": "ref", "to": ["User", "Team"], "on_delete": "setNull", "optional": true },
+                "tags": { "type": "list", "of": { "type": "enum", "values": ["a", "b", "c"] } },
+                "plain": { "type": "string", "optional": true, "nullable": true },
+                "both": { "type": "string", "optional": true, "nullable": true },
+            } },
+            "Kept": { "changeOrder": true, "additionalFields": true },
+            "User": {}, "Team": {},
+        } }));
+        assert_eq!(merged, expected);
+
+        // Another policy would change what deleting a user does, also when the targets are the same.
+        for policy in ["restrict", "allowDangling"] {
+            let owner = serde_json::json!({ "type": "ref", "to": ["User"], "on_delete": policy, "optional": true });
+            let err = declare(serde_json::json!({ "types": { "Doc": { "fields": { "owner": owner } } } })).unwrap_err();
+            assert_eq!((err.code, err.path.as_deref()), (ErrorCode::InvalidSchema, Some("types.Doc.fields.owner")));
+        }
+    }
+
+    #[test]
+    fn a_dropped_field_returns_as_lenient_as_it_was() {
+        let note = |json: serde_json::Value| {
+            raw_schema(serde_json::json!({ "types": { "Doc": { "fields": { "note": json } } } }))
+        };
+        let empty = raw_schema(serde_json::json!({ "types": { "Doc": {} } }));
+        for (was_optional, was_nullable) in [(false, false), (true, false), (false, true), (true, true)] {
+            let was = note(serde_json::json!({ "type": "string", "optional": was_optional, "nullable": was_nullable }));
+            let (declared, _) = CompiledSchema::compile(&was, None).unwrap();
+            let (dropped, _) = CompiledSchema::compile(&empty, Some(&declared)).unwrap();
+            for (optional, nullable) in [(false, false), (true, false), (false, true), (true, true)] {
+                let now = note(serde_json::json!({ "type": "string", "optional": optional, "nullable": nullable }));
+                let merged = merge_additive_schema(&dropped, &now);
+                let tightens = (was_optional && !optional) || (was_nullable && !nullable);
+                let case = format!("was ({was_optional}, {was_nullable}), now ({optional}, {nullable})");
+                match merged {
+                    Ok(merged) => assert!(!tightens && merged == now, "{case}"),
+                    Err(err) => assert!(tightens && err.code == ErrorCode::InvalidSchema, "{case}: {err}"),
+                }
+            }
+        }
     }
 }

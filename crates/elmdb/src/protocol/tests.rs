@@ -1659,3 +1659,89 @@ fn a_filter_that_no_stored_value_could_match_says_what_the_field_holds() {
         FilterExpr::Or(vec![FilterExpr::Eq(name, text("a")), FilterExpr::StartsWith(name, "x".into())])
     );
 }
+
+#[test]
+fn a_filter_on_a_field_that_types_declare_apart_names_each_kind_once() {
+    let members = |members: &[&str]| serde_json::json!({ "type": "enum", "values": members });
+    let list = |of: serde_json::Value| serde_json::json!({ "type": "list", "of": of });
+    let numbered = |count: usize| (1..=count).map(|n| format!("m{n}")).collect::<Vec<_>>();
+    let many = |count: usize| serde_json::json!({ "type": "enum", "values": numbered(count) });
+    let fields = |state: serde_json::Value, tags: serde_json::Value, size: serde_json::Value| serde_json::json!({ "fields": { "state": state, "tags": tags, "size": size } });
+    let raw = serde_json::from_value(serde_json::json!({
+        "types": {
+            "A": fields(members(&["open"]), list(members(&["x"])), many(11)),
+            "B": fields(members(&["done"]), list(members(&["y"])), many(12)),
+            "C": fields(members(&["done"]), list(members(&["x"])), many(13)),
+            "D": fields(members(&["open"]), list(members(&["y"])), many(14)),
+            "Other": { "fields": { "state": { "type": "string" }, "tags": list(serde_json::json!({ "type": "number" })) } },
+        },
+        "relations": {},
+    }))
+    .unwrap();
+    let (schema, _) = elmdb_engine::CompiledSchema::compile(&raw, None).unwrap();
+    let mask = |names: &[&str]| {
+        let mut mask = elmdb_engine::TypeMask::empty();
+        names.iter().for_each(|name| mask.insert(schema.type_by_name(name).unwrap().id));
+        mask
+    };
+    let refusal = |types: &[&str], field: &str, value: serde_json::Value| {
+        let filter = serde_json::json!({ "op": "eq", "field": field, "value": value });
+        let filter: QueryFilter = serde_json::from_value(filter).unwrap();
+        let literals = &mut LiteralCursor::new(&[]);
+        let scope = &mask(types);
+        let error = compile::compile_filter(&schema, TypeScope::Selected(scope), &filter, literals, &mut |_| Ok(None))
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidArgument, "{error}");
+        error.message
+    };
+    let alike = ["A", "B", "C", "D"];
+    let state = refusal(&alike, "state", "lost".into());
+    assert_eq!(state, "filter on field 'state' expects enum (open) or enum (done), got \"lost\"");
+    // Lists agree if what they hold does.
+    let tags = refusal(&alike, "tags", vec!["z"].into());
+    assert_eq!(tags, "filter on field 'tags' expects list of enum (x) or list of enum (y), got [\"z\"]");
+    for field in ["state", "tags"] {
+        let apart = refusal(&["A", "Other"], field, "x".into());
+        assert!(apart.ends_with("scope the query to types that agree"), "{apart}");
+    }
+
+    // Up to twelve members are all named. Of more, how many there are besides those.
+    let first = |count: usize| numbered(count).join(", ");
+    for (name, expected) in [
+        ("A", format!("enum ({})", first(11))),
+        ("B", format!("enum ({})", first(12))),
+        ("C", format!("enum ({} and 1 more)", first(12))),
+        ("D", format!("enum ({} and 2 more)", first(12))),
+    ] {
+        let size = refusal(&[name], "size", "none".into());
+        assert_eq!(size, format!("filter on field 'size' expects {expected}, got \"none\""));
+    }
+}
+
+#[test]
+fn a_refused_range_says_what_has_an_order_only_if_the_field_has_none() {
+    let raw = serde_json::from_value(serde_json::json!({
+        "types": { "Doc": { "fields": {
+            "size": { "type": "number" }, "extra": { "type": "any" }, "raw": { "type": "bytes" },
+        } } },
+        "relations": {},
+    }))
+    .unwrap();
+    let (schema, _) = elmdb_engine::CompiledSchema::compile(&raw, None).unwrap();
+    let scope = TypeScope::One(schema.type_by_name("Doc").unwrap().id);
+    let refusal = |field: &str, low: CanonicalValue| {
+        // As the binding sends it: the value itself, beside a filter that only holds its place.
+        let filter = serde_json::json!({ "op": "range", "field": field, "low": [null, true] });
+        let filter: QueryFilter = serde_json::from_value(filter).unwrap();
+        let literals = [low];
+        let literals = &mut LiteralCursor::new(&literals);
+        compile::compile_filter(&schema, scope, &filter, literals, &mut |_| Ok(None)).unwrap_err().message
+    };
+    let note = "; a range compares only strings, numbers, booleans, timestamps and refs";
+    let time = refusal("size", CanonicalValue::Timestamp { ms: 5, ns: 0 });
+    assert_eq!(time, "filter on field 'size' expects number, got 5");
+    let list = refusal("extra", CanonicalValue::Array(vec![CanonicalValue::Int(1)]));
+    assert_eq!(list, format!("filter on field 'extra' expects any, got [1]{note}"));
+    let bytes = refusal("raw", CanonicalValue::Bytes(vec![1]));
+    assert_eq!(bytes, format!("filter on field 'raw' expects bytes, got [1]{note}"));
+}

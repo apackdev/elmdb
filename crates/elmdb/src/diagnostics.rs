@@ -428,9 +428,14 @@ mod tests {
                 let ended_zero_growth = Op::write(false);
                 std::thread::sleep(Duration::from_millis(2));
                 let _ = ended_zero_growth.ended(Ok(()));
+
+                let ended_with_growth = Op::write(false);
+                ended_with_growth.record_growth();
+                let _ = ended_with_growth.ended(Ok(()));
             });
             let spans = heard(&collector);
-            assert_eq!(spans.len(), 3);
+            assert_eq!(spans.len(), 4);
+            assert_eq!((&spans[3][names::OUTCOME], &spans[3][names::GROWTHS]), (&"committed".into(), &1.into()));
             assert_eq!(spans[0]["span"], names::WRITE);
             assert_eq!(spans[0][names::OUTCOME], "abandoned");
             assert_eq!(spans[0][names::GROWTHS], 1);

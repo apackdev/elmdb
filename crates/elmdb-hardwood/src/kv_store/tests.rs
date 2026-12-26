@@ -1,3 +1,4 @@
+use super::txns::{DEFERRED_BYTES, DEFERRED_WRITES};
 use super::*;
 
 #[test]
@@ -2240,4 +2241,82 @@ fn a_callback_that_uses_its_own_transaction_gets_an_error_and_no_panic() {
         .unwrap();
     direct.close();
     store.close();
+}
+
+#[test]
+fn a_batch_is_sent_once_it_reaches_its_limit_and_the_next_waits_for_its_answer() {
+    let write = |key: &[u8], len: usize| DeferredWrite {
+        tree: Arc::new(b"items".to_vec()),
+        key: key.to_vec(),
+        val: Some(vec![0; len - key.len()]),
+    };
+    with_each_kind_of_write(|_, mut tx, _| {
+        tx.ensure_write_upgraded().unwrap();
+        // The first batch fails. Only what waits for its answer is told.
+        let failing = write_that_fails();
+        let first = failing.key.len() + failing.val.as_ref().unwrap().len();
+        tx.defer(failing).unwrap();
+        tx.defer(write(b"rest", DEFERRED_BYTES - first)).unwrap();
+        tx.defer(write(b"most", DEFERRED_BYTES - 10)).unwrap();
+        assert!(tx.defer(write(b"last", 10)).is_err(), "the second batch reached the limit too");
+    });
+    with_each_kind_of_write(|_, mut tx, _| {
+        tx.ensure_write_upgraded().unwrap();
+        tx.defer(write_that_fails()).unwrap();
+        let told = (1..).find(|_| tx.defer(write(b"key", 4)).is_err()).unwrap();
+        assert_eq!(told + 1, 2 * DEFERRED_WRITES);
+    });
+}
+
+#[test]
+fn the_thread_that_owns_a_store_learns_what_changed_while_another_thread_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = HardwoodKvStore::open(dir.path(), false).unwrap();
+    let commit = |key: &[u8]| {
+        let mut tx = store.begin_write().unwrap();
+        // One of the trees whose keys the answer names.
+        let entities = tx.open_subdb("entities", DbFlags::DEFAULT).unwrap();
+        tx.put(entities, key, b"v").unwrap();
+        tx.commit().unwrap().txnid
+    };
+    let first = commit(b"a");
+    commit(b"b");
+    let changed = || {
+        let commits = store.journal_changes_since(first).unwrap().unwrap();
+        commits.into_iter().flat_map(|commit| commit.point_keys).map(|(_, key)| key).collect::<Vec<_>>()
+    };
+    // The first answer comes from the journal, which the storage thread reads.
+    assert_eq!(changed(), [b"b"]);
+
+    let (holds, held) = std::sync::mpsc::channel();
+    let (answered, wait) = std::sync::mpsc::channel();
+    let other = store.clone();
+    let writer = std::thread::spawn(move || {
+        let tx = other.begin_write().unwrap();
+        holds.send(()).unwrap();
+        let answered = wait.recv_timeout(Duration::from_secs(10)).is_ok();
+        tx.abort();
+        answered
+    });
+    held.recv().unwrap();
+    assert_eq!(changed(), [b"b"]);
+    let _ = answered.send(());
+    assert!(writer.join().unwrap(), "the answer had to wait for the writer");
+    store.close();
+}
+
+#[test]
+fn a_thread_is_in_a_callback_only_until_it_returns() {
+    let [a, b] = [(); 2].map(|()| LockScopeId::fresh());
+    let within = || (in_store_callback(a), in_store_callback(b));
+    assert_eq!(within(), (false, false));
+    run_store_callback(a, || {
+        assert_eq!(within(), (true, false));
+        run_store_callback(b, || assert_eq!(within(), (true, true)));
+        assert_eq!(within(), (true, false));
+    });
+    assert_eq!(within(), (false, false));
+    let unwound = std::panic::catch_unwind(|| run_store_callback(a, || std::panic::resume_unwind(Box::new(()))));
+    assert!(unwound.is_err());
+    assert_eq!(within(), (false, false), "a panic ends it as well");
 }

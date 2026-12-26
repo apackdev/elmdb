@@ -463,9 +463,7 @@ impl WatchScheduler {
             if wait == 0 {
                 due_count += 1;
                 let key = (slot.dirty_since_ms.unwrap_or(0), id);
-                if best_due.is_none_or(|cur| key < cur) {
-                    best_due = Some(key);
-                }
+                best_due = Some(best_due.map_or(key, |cur| cur.min(key)));
             } else {
                 min_delay = Some(min_delay.map_or(wait, |cur| cur.min(wait)));
             }
@@ -697,5 +695,51 @@ mod stack4_scheduler_tests {
         assert!(sched.can_accept_rerun(wid, post_run_b, (0, 0, 1)));
         assert!(sched.finish_rerun(wid, post_run_b, (0, 0, 1), false, 103, 1, Some([2; 16])));
         assert!(!sched.can_accept_rerun(wid, post_run_a, (0, 0, 1)));
+    }
+
+    #[test]
+    fn the_next_turn_starts_at_once_only_if_another_watch_is_due() {
+        let policy = WatchPolicy { mode: WatchMode::Imperative, min_gap_ms: 10, adaptive_multiplier: 1 };
+        let [a, b, c] = [1, 2, 3].map(WatchId);
+        let mut sched = WatchScheduler::new(8);
+        let next = |sched: &mut WatchScheduler, now| {
+            let due = sched.next_due(now, 0);
+            (due.watch_id, due.next_wake_delay_ms)
+        };
+
+        // One that has run at 100 cools down until 110, and one that never ran is due.
+        sched.register(a, policy, 100, 0, true, None);
+        sched.register(b, policy, 100, 0, false, None);
+        assert_eq!(next(&mut sched, 100), (Some(b), None), "nothing else waits");
+        assert!(sched.finish_run(b, 100, 0, None));
+        sched.mark_dirty(&[a], 103);
+        sched.register(b, policy, 103, 0, false, None);
+        assert_eq!(next(&mut sched, 103), (Some(b), Some(7)), "the other one still cools down");
+        assert!(sched.finish_run(b, 103, 0, None));
+
+        // Of several that are due, the one that waited longest goes first, and the lower ID on a tie.
+        sched.register(c, policy, 90, 0, false, None);
+        sched.register(b, policy, 103, 0, false, None);
+        assert_eq!(next(&mut sched, 110), (Some(c), Some(0)));
+        assert_eq!(next(&mut sched, 110), (Some(a), Some(0)));
+        assert_eq!(next(&mut sched, 110), (Some(b), None));
+        assert_eq!(next(&mut sched, 110), (None, None), "all of them are running");
+
+        // Only when the last has finished is there nothing left to wait for.
+        for id in [a, b, c] {
+            assert!(!sched.next_due(110, 0).settled);
+            assert!(sched.finish_run(id, 110, 0, None));
+        }
+        assert!(sched.next_due(110, 0).settled);
+    }
+
+    #[test]
+    fn a_scheduler_contains_the_watches_that_are_registered() {
+        let mut sched = WatchScheduler::new(8);
+        sched.register(WatchId(1), WatchPolicy::default(), 0, 0, true, None);
+        assert!(sched.contains(WatchId(1)));
+        assert!(!sched.contains(WatchId(2)));
+        assert!(sched.unregister(WatchId(1)));
+        assert!(!sched.contains(WatchId(1)));
     }
 }

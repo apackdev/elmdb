@@ -1677,4 +1677,58 @@ mod borrowed_read_expiry_tests {
             Some(h_fresh)
         );
     }
+
+    #[test]
+    fn a_write_counts_the_rows_of_a_range_with_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HardwoodStore::open(dir.path()).unwrap();
+        store
+            .write_kv(|txn| {
+                let rows = txn.open_subdb("rows", DbFlags::DEFAULT)?;
+                let numbers = txn.open_subdb("numbers", DbFlags::INTEGER_KEY)?;
+                for n in 0..5u8 {
+                    txn.put(rows, &[n], b"")?;
+                    txn.put(numbers, &(u64::from(n) << 8).to_ne_bytes(), b"")?;
+                }
+                assert_eq!(txn.count_in(rows, Bound::Unbounded, Bound::Unbounded)?, Some(5));
+                assert_eq!(txn.count_in(rows, Bound::Included(&[1]), Bound::Excluded(&[4]))?, Some(3));
+                assert_eq!(txn.count_in(rows, Bound::Excluded(&[1]), Bound::Included(&[4]))?, Some(3));
+                assert_eq!(txn.count_in(rows, Bound::Included(&[5]), Bound::Unbounded)?, Some(0));
+                let above = txn.count_in(numbers, Bound::Excluded(&256u64.to_ne_bytes()), Bound::Unbounded)?;
+                assert_eq!(above, Some(3), "in the order of the numbers and not of their bytes");
+                Ok::<_, StorageError>(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_commit_that_opened_no_new_tree_leaves_the_registry_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HardwoodStore::open(dir.path()).unwrap();
+        let open = |txn: &mut HardwoodWriteTxn<'_, '_>| txn.open_subdb("rows", DbFlags::DEFAULT);
+        let (rows, _) = store.write_kv(open).unwrap();
+        // Another thread may be looking a tree up while it commits.
+        let (reads, reading) = std::sync::mpsc::channel();
+        let (committed, wait) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let registry = store.registry();
+            let reader = scope.spawn(move || {
+                let _tree = registry.read().unwrap();
+                reads.send(()).unwrap();
+                wait.recv_timeout(std::time::Duration::from_secs(10)).is_ok()
+            });
+            reading.recv().unwrap();
+            let write = |txn: &mut HardwoodWriteTxn<'_, '_>| {
+                assert_eq!(txn.open_subdb("rows", DbFlags::DEFAULT)?, rows);
+                txn.put(rows, b"k", b"v")
+            };
+            store.write_kv(write).unwrap();
+            let _ = committed.send(());
+            assert!(reader.join().unwrap(), "the commit had to wait for the reader");
+        });
+        let mut overlay = WriteSubDbOverlay::new();
+        assert!(overlay.is_empty());
+        overlay.insert_or_get(store.registry(), "more", DbFlags::DEFAULT).unwrap();
+        assert!(!overlay.is_empty());
+    }
 }

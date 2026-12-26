@@ -2787,6 +2787,23 @@ mod tests {
     }
 
     #[test]
+    fn a_loss_of_power_may_stop_at_each_of_the_newest_commits_a_store_keeps() {
+        let mut rng = crate::SimRng::seeded(11);
+        let mut stopped_at = BTreeSet::new();
+        let unsynced = CRASH_POINTS as u64 + 4;
+        for _ in 0..400 {
+            let store = SimKvStore::default();
+            counted(&store, 0..1);
+            store.sync().unwrap();
+            counted(&store, 1..unsynced + 1);
+            store.crash_power_loss_at_random(&mut rng);
+            stopped_at.insert(count(&store));
+        }
+        // The synced commit, or one of the newest `CRASH_POINTS`; the four before those are not kept.
+        assert_eq!(stopped_at.into_iter().collect::<Vec<_>>(), [0].into_iter().chain(5..=unsynced).collect::<Vec<_>>());
+    }
+
+    #[test]
     fn a_write_open_across_a_recovery_changes_nothing_after_it() {
         let store = SimKvStore::default();
         counted(&store, 0..1);

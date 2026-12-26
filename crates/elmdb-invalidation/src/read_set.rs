@@ -284,3 +284,48 @@ impl QueryReadRecorder for ReadSet {
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LINK: RelKindId = RelKindId(1);
+    const CITE: RelKindId = RelKindId(2);
+
+    #[test]
+    fn reads_of_one_entity_merge_into_every_direction_and_relation_they_covered() {
+        use EdgeDir::{Both, In, Out};
+        type Read<'a> = (EdgeDir, &'a [RelKindId]);
+        let cases: [(&[Read], Read); 8] = [
+            (&[(Out, &[LINK])], (Out, &[LINK])),
+            (&[(In, &[LINK]), (In, &[LINK])], (In, &[LINK])),
+            (&[(Out, &[LINK]), (In, &[LINK])], (Both, &[LINK])),
+            (&[(In, &[LINK]), (Out, &[LINK])], (Both, &[LINK])),
+            (&[(Both, &[LINK]), (Out, &[LINK])], (Both, &[LINK])),
+            (&[(Out, &[CITE, LINK]), (Out, &[LINK])], (Out, &[LINK, CITE])),
+            // No relation means all of them, whichever read said so.
+            (&[(Out, &[]), (Out, &[LINK])], (Out, &[])),
+            (&[(Out, &[LINK]), (Out, &[])], (Out, &[])),
+        ];
+        for (reads, (dir, rel_kinds)) in cases {
+            let mut set = ReadSet::new();
+            for (dir, kinds) in reads {
+                set.record_edge_adj(EntityKey(1), kinds, *dir);
+            }
+            let merged = EdgeAdjWatch { entity: EntityKey(1), rel_kinds: rel_kinds.to_vec(), dir };
+            assert_eq!(set.coalesce_edge_adjs(), [merged], "{reads:?}");
+        }
+    }
+
+    #[test]
+    fn a_range_without_an_upper_bound_is_kept_and_one_that_holds_nothing_is_not() {
+        let mut set = ReadSet::new();
+        set.record_subdb_range(IndexId(1), b"b", b"b");
+        set.record_subdb_range(IndexId(1), b"c", b"b");
+        assert!(set.is_empty());
+        set.record_subdb_range(IndexId(1), b"b", b"");
+        set.record_subdb_range(IndexId(2), b"", b"");
+        let unbounded = |index, low: &[u8]| CoalescedRange { index_id: IndexId(index), low: low.into(), high: vec![] };
+        assert_eq!(set.coalesce_ranges(), [unbounded(1, b"b"), unbounded(2, b"")]);
+    }
+}

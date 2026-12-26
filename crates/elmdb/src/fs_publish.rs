@@ -359,6 +359,16 @@ fn owner_record(run_key: &str, target: &Path) -> Vec<u8> {
     [b"elmdb-backup-run-v1\0".as_slice(), run_key.as_bytes(), b"\0", name.as_encoded_bytes(), b"\0"].concat()
 }
 
+/// Whether a run that ended early left the backup it displaced in `old`, of which the file system says `found`. `None`
+/// if that is not clear, as after an I/O error. Such a run is left as it is, since it may hold the only copy.
+fn holds_displaced(old: &Path, found: std::io::Result<fs::Metadata>) -> Option<bool> {
+    match found {
+        Ok(m) if m.is_dir() => fs::symlink_metadata(old.join(BACKUP_MARKER)).is_ok_and(|m| m.is_file()).then_some(true),
+        Err(err) if err.kind() == ErrorKind::NotFound => Some(false),
+        _ => None,
+    }
+}
+
 pub(crate) struct BackupRunLock {
     // Drop the lock before TempDir cleanup, including on Windows.
     owner: fs::File,
@@ -425,25 +435,15 @@ impl BackupRunLock {
             }
 
             let old = path.join("old");
-            match fs::symlink_metadata(&old) {
-                Ok(m) if m.is_dir() => {
-                    if !fs::symlink_metadata(old.join(BACKUP_MARKER)).is_ok_and(|m| m.is_file()) {
-                        continue;
-                    }
-                    // Publication accepts a caller-recreated empty directory. Restore
-                    // before copying, so a failed retry still leaves the backup usable.
-                    let (_, existing) = normalize_non_symlink_target_dir(target)?;
-                    let empty = match existing {
-                        None => true,
-                        Some(m) if m.is_dir() => fs::read_dir(target).is_ok_and(|mut entries| entries.next().is_none()),
-                        Some(_) => false,
-                    };
-                    if empty {
-                        atomic_publish_dir_new(&old, target)?;
-                    }
+            let Some(displaced) = holds_displaced(&old, fs::symlink_metadata(&old)) else { continue };
+            if displaced {
+                // Publication accepts a caller-recreated empty directory. Restore
+                // before copying, so a failed retry still leaves the backup usable.
+                let (_, existing) = normalize_non_symlink_target_dir(target)?;
+                // A file in its place has no entries to read, and stays.
+                if existing.is_none() || fs::read_dir(target).is_ok_and(|mut entries| entries.next().is_none()) {
+                    atomic_publish_dir_new(&old, target)?;
                 }
-                Err(err) if err.kind() == ErrorKind::NotFound => {}
-                _ => continue,
             }
             // A target already existing does not establish a successful swap.
             // Hold the prior run until this operation publishes a complete copy.
@@ -630,6 +630,42 @@ mod tests {
         let _run = BackupRunLock::acquire(&target).unwrap();
         assert!(!target.exists());
         assert_eq!(fs::read(external.path().join("old/data")).unwrap(), b"other");
+    }
+
+    #[test]
+    fn a_run_is_reclaimed_only_if_what_it_displaced_is_known() {
+        let parent = tempfile::tempdir().unwrap();
+        let path = |name: &str| parent.path().join(name);
+        generation(&path("backup"), b"previous");
+        fs::create_dir(path("unmarked")).unwrap();
+        fs::write(path("file"), b"").unwrap();
+        let holds = |name: &str| holds_displaced(&path(name), fs::symlink_metadata(path(name)));
+        assert_eq!(holds("backup"), Some(true));
+        assert_eq!(holds("missing"), Some(false));
+        assert_eq!(holds("unmarked"), None);
+        assert_eq!(holds("file"), None);
+        for kind in [ErrorKind::PermissionDenied, ErrorKind::Other] {
+            assert_eq!(holds_displaced(&path("backup"), Err(kind.into())), None, "{kind}");
+        }
+        // Only the link would be moved, and what it leads to is not this run's.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(path("backup"), path("link")).unwrap();
+            assert_eq!(holds("link"), None);
+        }
+    }
+
+    #[test]
+    fn recovery_leaves_a_file_in_place_of_the_backup() {
+        let parent = tempfile::tempdir().unwrap();
+        let target = parent.path().join("backup");
+        generation(&target, b"previous");
+        let abandoned = interrupt(&target);
+        fs::write(&target, b"a file").unwrap();
+        let run = BackupRunLock::acquire(&target).unwrap();
+        drop(run);
+        assert_eq!(fs::read(&target).unwrap(), b"a file");
+        assert_eq!(fs::read(abandoned.join("old/data")).unwrap(), b"previous");
     }
 
     #[cfg(target_os = "linux")]

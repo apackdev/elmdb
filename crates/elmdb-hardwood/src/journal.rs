@@ -147,6 +147,8 @@ struct History {
 impl History {
     /// Whether the history to `head` holds `seq`, or `None` if the journal must be read to say.
     fn holds(&self, head: Seq, seq: Seq) -> Option<bool> {
+        // mutant-skip: replace > with >= in History::holds
+        // `head` itself is of its own epoch, so the last condition holds for it anyway.
         if seq == Seq::NONE || seq > head || seq.epoch() == head.epoch() {
             return Some(seq <= head);
         }
@@ -335,6 +337,8 @@ fn begins_at_a_commit(from: Seq, before: Seq, after: Seq) -> bool {
 
 /// Every commit after `after`, oldest first, or `None` if the journal no longer holds them all.
 pub(crate) fn read(db: &Db, after: Seq) -> Result<Option<Vec<(Seq, Ranges)>>, HardwoodError> {
+    // mutant-skip: replace != with == in read
+    // Only a counter depends on it, which is compiled out without `op-counts` (`crates/elmdb/tests/read_counts.rs`).
     if after != db.committed() {
         crate::op_counts::record_journal_read();
     }

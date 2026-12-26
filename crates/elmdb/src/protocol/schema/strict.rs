@@ -505,4 +505,49 @@ mod tests {
         assert_eq!(error.message, "unknown key 'readonly' in open options: did you mean 'readOnly'?");
         assert_eq!((error.code, error.path.as_deref()), (ErrorCode::InvalidArgument, Some("readonly")));
     }
+
+    #[test]
+    fn the_distance_between_two_keys_counts_each_kind_of_slip() {
+        for (a, b, slips) in [
+            ("", "", 0),
+            ("", "abc", 3),
+            ("abc", "", 3),
+            ("abc", "abc", 0),
+            ("ab", "a", 1),
+            ("a", "ab", 1),
+            ("ab", "xab", 1),
+            ("abc", "axc", 1),
+            ("ab", "ba", 1),
+            ("kitten", "sitting", 3),
+            // Swapped neighbours are not changed once more.
+            ("ca", "abc", 3),
+        ] {
+            assert_eq!((edits(a, b), edits(b, a)), (slips, slips), "{a} and {b}");
+        }
+    }
+
+    #[test]
+    fn a_key_is_taken_for_another_if_at_most_a_third_of_it_is_wrong() {
+        let known = ["cardinality", "kind"];
+        for (key, meant) in [
+            // Three slips in nine characters, then four.
+            ("cardnxlty", Some("cardinality")),
+            ("cxrdnxlty", None),
+            // Two slips in eight characters, then three.
+            ("cardinay", None),
+            ("cardnaty", None),
+            ("CARDNALTY", Some("cardinality")),
+            // A short key may have one.
+            ("kinds", Some("kind")),
+            ("kin", Some("kind")),
+            ("kd", None),
+        ] {
+            let expected = match meant {
+                Some(meant) => format!(": did you mean '{meant}'?"),
+                None => " (known keys: cardinality, kind)".to_owned(),
+            };
+            assert_eq!(hint(key, &known), expected, "{key}");
+        }
+        assert_eq!(hint("anything", &[]), "");
+    }
 }

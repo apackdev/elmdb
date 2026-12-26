@@ -1480,3 +1480,106 @@ fn guided_string_scan_routes_cut_accept_to_cut_candidates_for_soundness() {
         "> 240 B cut keys returning GuidedAction::Accept must be routed to cut_candidates"
     );
 }
+
+#[test]
+fn a_part_of_any_length_ends_behind_its_terminator() {
+    for (tail, is_cut) in [([0x00, 0x00], false), ([0x00, 0x01], true)] {
+        for text in ["", "a", "ab", "abc", "a longer one"] {
+            let part = [&[PART_STRING][..], text.as_bytes(), &tail].concat();
+            let expected = PartInfo { len: part.len(), is_null: false, is_cut };
+            assert_eq!(inspect_value_part(&part).unwrap(), expected, "{text}");
+            // What comes behind it belongs to the next part.
+            assert_eq!(inspect_value_part(&[&part[..], &[PART_NULL; 9]].concat()).unwrap(), expected, "{text}");
+        }
+    }
+}
+
+#[test]
+fn a_unique_index_keeps_one_hash_for_each_long_value_and_compares_no_others() {
+    use elmdb_engine::{RowHeader, SystemDbs, TypeId};
+    use elmdb_sim::{SimKvConfig, SimKvStore};
+    use elmdb_storage::{DbFlags, KvStore};
+    use std::collections::BTreeMap;
+
+    let store = SimKvStore::new(SimKvConfig::default());
+    let mut txn = store.begin_write().unwrap();
+    let dbs = SystemDbs::open_or_create(&mut txn).unwrap();
+    let db = txn.open_subdb("by_text", DbFlags::DEFAULT).unwrap();
+    let fields = [FieldId(1)];
+    let spec = ValueIndexSpec {
+        db,
+        index_name: "by_text",
+        fields: &fields,
+        unique: true,
+        store_ext_id: true,
+        include: &[],
+        preview_field: None,
+    };
+    let row = |letter: char| PackedRow {
+        header: RowHeader::new(TypeId(1), 1, "e".into(), 1, 1, 1, 0),
+        fields: BTreeMap::from([(FieldId(1), CanonicalValue::String(letter.to_string().repeat(500)))]),
+        extra: BTreeMap::new(),
+    };
+    // The values in the order of their hashes, so that the entries of later ones follow the one looked for.
+    let mut rows = ['a', 'b', 'c'].map(row);
+    rows.sort_by_key(|row| hash_row_unique_tuple(row, &fields));
+    let [first, second, third] = rows;
+    let hashes = |txn: &<SimKvStore as KvStore>::RwTxn| {
+        let mut keys = Vec::new();
+        let mut cursor = txn.cursor(db).unwrap();
+        let mut entry = cursor.seek_ge(&[TAG_UNIQUE_HASH]).unwrap();
+        while let Some((key, _)) = entry.filter(|(key, _)| key[0] == TAG_UNIQUE_HASH) {
+            keys.push(key.into_owned());
+            entry = cursor.next().unwrap();
+        }
+        keys
+    };
+    let entry = |row, key| unique_hash_key(&hash_row_unique_tuple(row, &fields), EntityKey(key)).to_vec();
+
+    // A row that cannot be read fails whatever compares with it, which is only a row of the same hash.
+    txn.put(dbs.entities, &EntityKey(2).to_ne_bytes(), b"not a row").unwrap();
+    apply_delta(&mut txn, &dbs, spec, EntityKey(2), None, Some(&second)).unwrap();
+    apply_delta(&mut txn, &dbs, spec, EntityKey(1), None, Some(&first)).unwrap();
+    assert_eq!(hashes(&txn), [entry(&first, 1), entry(&second, 2)]);
+    assert_eq!(
+        apply_delta(&mut txn, &dbs, spec, EntityKey(3), None, Some(&second)).unwrap_err().code,
+        ErrorCode::Corrupted
+    );
+
+    // A value that is replaced or removed takes its hash along.
+    apply_delta(&mut txn, &dbs, spec, EntityKey(1), Some(&first), Some(&third)).unwrap();
+    assert_eq!(hashes(&txn), [entry(&second, 2), entry(&third, 1)]);
+    apply_delta(&mut txn, &dbs, spec, EntityKey(2), Some(&second), None).unwrap();
+    apply_delta(&mut txn, &dbs, spec, EntityKey(1), Some(&third), None).unwrap();
+    assert_eq!(txn.entries(db).unwrap(), 0);
+}
+
+#[test]
+fn a_guided_scan_charges_each_hit_for_its_entry_and_its_id() {
+    use elmdb_sim::{SimKvConfig, SimKvStore};
+    use elmdb_storage::{DbFlags, KvStore, KvWrite};
+
+    let store = SimKvStore::new(SimKvConfig::default());
+    let mut txn = store.begin_write().unwrap();
+    let db = txn.open_subdb("names", DbFlags::DEFAULT).unwrap();
+    // Three share a name. The first of a name is decided on, and the others follow it.
+    for (key, name, id) in [(1, "ann", "a"), (2, "ann", "four"), (3, "ann", ""), (4, "bob", "seven77")] {
+        let payload = encode_compound_values(&[&CanonicalValue::String(name.into())]).payload;
+        insert_posting(&mut txn, db, &payload, EntityKey(key), id.as_bytes(), false, "names").unwrap();
+    }
+    txn.commit().unwrap();
+
+    let ro = store.begin_read().unwrap();
+    let scan = |with_ids, limit| {
+        let mut used = 0;
+        let mut budget = crate::ScanBudget::new(&mut used, limit, None);
+        let found = scan_string_keys_guided_with_ext_ids(&ro, db, false, with_ids, &mut budget, |_, _| {
+            Ok(GuidedAction::Accept(1.0))
+        });
+        (found.map(|(hits, _)| hits.len()).map_err(|e| e.code), used)
+    };
+    assert_eq!(scan(true, usize::MAX), (Ok(4), 4 * 24 + 1 + 4 + 7));
+    assert_eq!(scan(false, usize::MAX), (Ok(4), 4 * 24));
+    // The second hit needs 24 bytes and 4 for its ID, next to the 25 of the first.
+    assert_eq!(scan(true, 25 + 28 - 1), (Err(ErrorCode::ResourceLimit), 25));
+}

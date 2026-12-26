@@ -110,7 +110,7 @@ impl Database {
         Ok(more)
     }
 
-    fn notify_compact_step(
+    pub(super) fn notify_compact_step(
         &self,
         index_id: IndexId,
         step: elmdb_vec::CompactStep,

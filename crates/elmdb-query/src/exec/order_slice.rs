@@ -1,5 +1,8 @@
 use super::*;
 
+#[cfg(test)]
+mod tests;
+
 pub(super) fn validate_cursor_matches_order(order: &OrderSpec, after: Option<&Cursor>) -> Result<()> {
     let Some(cursor) = after else {
         return Ok(());
@@ -496,7 +499,7 @@ pub(super) fn try_bind_filtered_value_order<'a, R: KvRead>(
     if !ctx.may_estimate() || !(is_no_after(after) || matches!(after, Some(Cursor::Field { .. }))) {
         return Ok(None);
     }
-    let Some(lim) = limit.filter(|&l| l > 0) else {
+    let Some(lim) = limit else {
         return Ok(None);
     };
     let LogicalNode::Filter { input: src, expr } = input else {
@@ -715,6 +718,15 @@ impl BoundaryTies {
         self.remaining -= 1;
         self.skipped += 1;
         false
+    }
+
+    /// Whether the page after the cursor holds an item that `order` puts before, at or after it.
+    fn admits(&mut self, order: Ordering) -> bool {
+        match order {
+            Ordering::Less => false,
+            Ordering::Equal => self.include_equal(),
+            Ordering::Greater => true,
+        }
     }
 
     fn ordinal(&self, page: &[(EntityKey, f64)]) -> u64 {
@@ -943,18 +955,21 @@ pub(super) fn eval_order_slice<R: KvRead>(
                         keys.push(ek);
                     }
                 }
-                if let Some((last_ek, payload)) = cur.last_entry()
-                    && let Some(val) = value::decode_compound_column_for_cursor(payload, 0, hint)?
-                {
-                    ctx.retain_boundary(last_ek, field, std::borrow::Cow::Owned(val))?;
+                // Not every value is held in full by the index, or can be told from its key.
+                let mut last_value = None;
+                if let Some((last_ek, payload)) = cur.last_entry() {
+                    last_value = value::decode_compound_column_for_cursor(payload, 0, hint)?;
+                    if let Some(val) = &last_value {
+                        ctx.retain_boundary(last_ek, field, std::borrow::Cow::Borrowed(val))?;
+                    }
                 }
                 ctx.charge_heap(keys.len().saturating_mul(16))?;
                 if keys.len() == cap
                     && let Some(&boundary_key) = keys.last()
                 {
-                    let boundary_val = match &ctx.last_cursor_field_value {
-                        Some((k, f, v)) if *k == boundary_key && *f == field => v.clone(),
-                        _ => ctx.read_field(boundary_key, field)?.flatten().unwrap_or(CanonicalValue::Null),
+                    let boundary_val = match last_value {
+                        Some(value) => value,
+                        None => ctx.read_field(boundary_key, field)?.flatten().unwrap_or(CanonicalValue::Null),
                     };
                     ctx.recorder.record_topk_watermark(type_id, field, dir, &boundary_val, boundary_key);
                 } else {
@@ -972,9 +987,7 @@ pub(super) fn eval_order_slice<R: KvRead>(
                 vec![field],
                 None,
             );
-            if offset > 0 {
-                cur.skip_offset(ctx.txn, db, offset)?;
-            }
+            cur.skip_offset(ctx.txn, db, offset)?;
             let stream = StreamOp::ValueIndex {
                 db,
                 cursor: Box::new(cur),
@@ -1052,9 +1065,7 @@ pub(super) fn eval_order_slice<R: KvRead>(
             };
             let mut cur =
                 ValueIndexChunkCursor::with_order(start_inc, end_exc, reverse, ctx.dbs, m.index_fields, cut_filter);
-            if offset > 0 {
-                cur.skip_offset(ctx.txn, db, offset)?;
-            }
+            cur.skip_offset(ctx.txn, db, offset)?;
             let mut stream = StreamOp::ValueIndex {
                 db,
                 cursor: Box::new(cur),
@@ -1119,19 +1130,12 @@ pub(super) fn eval_order_slice<R: KvRead>(
                 while stream.next_batch(ctx, BATCH_SIZE as u16, &mut batch)? {
                     for i in 0..batch.len as usize {
                         let k = batch.keys[i];
-                        if let Some(Cursor::EntityKey(ck)) = after {
-                            let ok = if k == *ck {
-                                ties.include_equal()
-                            } else if desc {
-                                k < *ck
-                            } else {
-                                k > *ck
-                            };
-                            if !ok {
-                                continue;
-                            }
-                        }
                         let entry = TopKKeyEntry { key: k, score: batch.scores[i], desc };
+                        if let Some(&Cursor::EntityKey(key)) = after
+                            && !ties.admits(entry.cmp(&TopKKeyEntry { key, score: 0.0, desc }))
+                        {
+                            continue;
+                        }
                         if heap.len() < cap {
                             ctx.charge_heap(24)?;
                             heap.push(entry);
@@ -1156,19 +1160,12 @@ pub(super) fn eval_order_slice<R: KvRead>(
                     for i in 0..batch.len as usize {
                         let k = batch.keys[i];
                         let s = batch.scores[i];
-                        if let Some(Cursor::Score { score: cs, key: ck }) = after {
-                            let ok = if k == *ck && s.total_cmp(cs).is_eq() {
-                                ties.include_equal()
-                            } else if desc {
-                                s.total_cmp(cs) == Ordering::Less || (s.total_cmp(cs) == Ordering::Equal && k > *ck)
-                            } else {
-                                s.total_cmp(cs) == Ordering::Greater || (s.total_cmp(cs) == Ordering::Equal && k > *ck)
-                            };
-                            if !ok {
-                                continue;
-                            }
-                        }
                         let entry = TopKScoreEntry { key: k, score: s, desc };
+                        if let Some(&Cursor::Score { score, key }) = after
+                            && !ties.admits(entry.cmp(&TopKScoreEntry { key, score, desc }))
+                        {
+                            continue;
+                        }
                         if heap.len() < cap {
                             ctx.charge_heap(24)?;
                             heap.push(entry);
@@ -1197,11 +1194,10 @@ pub(super) fn eval_order_slice<R: KvRead>(
                         let ek = batch.keys[i];
                         let sc = batch.scores[i];
                         let val = source.read(ctx, ek)?;
-                        if let Some(Cursor::Field { value: cv, key: ck }) = after {
-                            let ord = field_order((&val, ek), (cv, *ck), coll.as_deref(), desc);
-                            if ord.is_lt() || (ord.is_eq() && !ties.include_equal()) {
-                                continue;
-                            }
+                        if let Some(Cursor::Field { value: cv, key: ck }) = after
+                            && !ties.admits(field_order((&val, ek), (cv, *ck), coll.as_deref(), desc))
+                        {
+                            continue;
                         }
                         if heap.len() < cap {
                             let val_bytes = estimate_value_bytes(&val);
@@ -1253,33 +1249,25 @@ pub(super) fn eval_order_slice<R: KvRead>(
     match order {
         OrderSpec::Input => {} // Reference execution truncates the materialized input below.
         OrderSpec::EntityKey(dir) => {
-            pairs.sort_by(|a, b| match dir {
+            // Tests compare the heap with this path, so it doesn't borrow the order of the heap's entries.
+            let compare = |a: &(EntityKey, f64), b: &(EntityKey, f64)| match dir {
                 OrderDir::Asc => a.0.cmp(&b.0),
                 OrderDir::Desc => b.0.cmp(&a.0),
-            });
-            if let Some(Cursor::EntityKey(ck)) = after {
-                pairs.retain(|(k, _)| match dir {
-                    _ if k == ck => ties.include_equal(),
-                    OrderDir::Asc => k > ck,
-                    OrderDir::Desc => k < ck,
-                });
+            };
+            pairs.sort_by(compare);
+            if let Some(&Cursor::EntityKey(key)) = after {
+                pairs.retain(|pair| ties.admits(compare(pair, &(key, 0.0))));
             }
         }
         OrderSpec::Score(dir) => {
-            pairs.sort_by(|a, b| match dir {
+            // As above, this is not the order of the heap's entries.
+            let compare = |a: &(EntityKey, f64), b: &(EntityKey, f64)| match dir {
                 OrderDir::Desc => b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)),
                 OrderDir::Asc => a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)),
-            });
-            if let Some(Cursor::Score { score: cs, key: ck }) = after {
-                pairs.retain(|(k, s)| match dir {
-                    _ if k == ck && s.total_cmp(cs).is_eq() => ties.include_equal(),
-                    OrderDir::Desc => {
-                        s.total_cmp(cs) == Ordering::Less || (s.total_cmp(cs) == Ordering::Equal && k > ck)
-                    }
-                    OrderDir::Asc => {
-                        s.total_cmp(cs) == Ordering::Greater || (s.total_cmp(cs) == Ordering::Equal && k > ck)
-                    }
-                });
+            };
+            pairs.sort_by(compare);
+            if let Some(&Cursor::Score { score, key }) = after {
+                pairs.retain(|pair| ties.admits(compare(pair, &(key, score))));
             }
         }
         OrderSpec::Field { dir, .. } | OrderSpec::ExternalId(dir) => {
@@ -1295,10 +1283,7 @@ pub(super) fn eval_order_slice<R: KvRead>(
             let desc = *dir == OrderDir::Desc;
             keyed.sort_by(|a, b| field_order((&a.2, a.0), (&b.2, b.0), coll.as_deref(), desc));
             if let Some(Cursor::Field { value: cv, key: ck }) = after {
-                keyed.retain(|(k, _, v)| {
-                    let ord = field_order((v, *k), (cv, *ck), coll.as_deref(), desc);
-                    ord.is_gt() || (ord.is_eq() && ties.include_equal())
-                });
+                keyed.retain(|(k, _, v)| ties.admits(field_order((v, *k), (cv, *ck), coll.as_deref(), desc)));
             }
             pairs = keyed.into_iter().map(|(k, s, _)| (k, s)).collect();
         }
@@ -1311,8 +1296,6 @@ pub(super) fn eval_order_slice<R: KvRead>(
     pairs.truncate(skip.saturating_add(cap));
     // Include occurrences skipped by a manual offset in the boundary run.
     ctx.last_page_ordinal = ties.ordinal(&pairs);
-    if skip > 0 {
-        pairs.drain(..skip);
-    }
+    pairs.drain(..skip);
     Ok(StreamOp::from_vec(pairs))
 }

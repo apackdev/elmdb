@@ -349,7 +349,7 @@ pub(super) fn eval_terminal<R: KvRead>(
             };
             let mut stream = eval_stream(ctx, input, Some(1))?;
             let mut batch = KeyBatch::default();
-            let found = stream.next_batch(ctx, 1, &mut batch)? && !batch.is_empty();
+            let found = stream.next_batch(ctx, 1, &mut batch)?;
             ctx.explain.rows_returned = u64::from(found);
             Ok(QueryResult::Exists(found))
         }

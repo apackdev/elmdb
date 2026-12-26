@@ -13,11 +13,11 @@ pub(super) fn kind_forbids_dangling_ref(kind: &FieldKind) -> bool {
     }
 }
 
+/// Whether the value of a field that holds a reference, or a list of them, names a destroyed entity.
 pub(super) fn value_has_dangling_ref(val: &CanonicalValue) -> bool {
     match val {
         CanonicalValue::DanglingRef(_) => true,
         CanonicalValue::Array(items) => items.iter().any(value_has_dangling_ref),
-        CanonicalValue::Object(entries) => entries.iter().any(|(_, v)| value_has_dangling_ref(v)),
         _ => false,
     }
 }

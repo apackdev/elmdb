@@ -1529,7 +1529,7 @@ fn hnsw_comprehensive_mutant_killers() {
 
     // SplitMix64 zero fixed-point kills `codec.rs:328` `+ -> -` (gives 0) and `+ -> *` (gives 16)!
     assert_eq!(deterministic_level(0, EntityKey(0), 0), 13);
-    // Larger sample of 512 kills `z ^= z >> 31` -> `|=` (`codec.rs:326`)!
+    // How often a node of a larger sample rises, and how high.
     let sum512: u32 = (0u64..512).map(|k| deterministic_level(0xDEAD_BEEF, EntityKey(k), 0) as u32).sum();
     assert_eq!(sum512, 29);
 
@@ -3387,4 +3387,11 @@ fn a_filter_is_measured_in_nodes_of_which_equal_vectors_share_one() {
     assert_eq!(nodes_holding(31, &graph(300, 100)), 11);
     assert_eq!(nodes_holding(30, &graph(100, 100)), 30);
     assert_eq!(nodes_holding(30, &graph(0, 0)), 30);
+}
+
+#[test]
+fn a_level_follows_from_the_mixed_bits_next_to_its_edge() {
+    // Level 3 begins at 16^-3. The last step of the mixing takes this key just below that, by one part in 2^31. Bits
+    // that are set instead of flipped there would put it on the edge, which rounding counts to level 2.
+    assert_eq!(deterministic_level(0, EntityKey(0x8F1F_E9AF_41BF_0C86), 0), 3);
 }

@@ -254,6 +254,7 @@ impl StreamOp {
         Ok(self)
     }
 
+    /// Replaces `out` with the next rows, `demand` of them at most, and returns whether there are any.
     pub(super) fn next_batch<R: KvRead>(
         &mut self,
         ctx: &mut ExecCtx<'_, R>,

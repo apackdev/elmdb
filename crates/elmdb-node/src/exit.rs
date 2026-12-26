@@ -145,7 +145,32 @@ mod tests {
 
     use elmdb::OpenOptions;
 
-    use super::{ExitRegistrar, Opened};
+    use super::{CALLING_BACK, CallingBack, ExitRegistrar, Opened, address};
+
+    #[test]
+    fn a_database_waits_for_as_many_callbacks_as_are_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let open = |name| elmdb::Database::open(tmp.path().join(name), OpenOptions::default()).unwrap();
+        let (a, b) = (Box::new(open("a")), Box::new(open("b")));
+        // No other test of this process keeps one for these two addresses while both databases live.
+        let waits = || {
+            let calling = CALLING_BACK.lock().unwrap();
+            [&a, &b].map(|db| calling.iter().filter(|kept| **kept == std::ptr::from_ref(&**db).addr()).count())
+        };
+        assert_eq!(waits(), [0, 0]);
+        let outer = CallingBack::new(address(&a));
+        let other = CallingBack::new(address(&b));
+        let inner = CallingBack::new(address(&a));
+        assert_eq!(waits(), [2, 1]);
+        drop(inner);
+        assert_eq!(waits(), [1, 1], "the outer callback of the same database still runs");
+        drop(outer);
+        assert_eq!(waits(), [0, 1]);
+        drop(other);
+        assert_eq!(waits(), [0, 0]);
+        a.close().unwrap();
+        b.close().unwrap();
+    }
 
     #[test]
     fn exit_registrar_tracks_live_handles_and_prunes_dropped_ones() {

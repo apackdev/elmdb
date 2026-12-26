@@ -714,4 +714,26 @@ mod stage1c_hub_tests {
         due.sort_by_key(|w| w.0);
         assert_eq!(due, vec![w1, w2]);
     }
+
+    #[test]
+    fn a_hub_waits_out_the_gap_and_delivers_only_what_changed() {
+        let hub = LiveQueryHub::new(0, 0, 8);
+        let id = hub.alloc_watch_id();
+        let policy = WatchPolicy { mode: WatchMode::Declarative, min_gap_ms: 16, adaptive_multiplier: 1 };
+        hub.state.lock().unwrap().scheduler.register(id, policy, 100, 1, true, Some([1; 16]));
+        assert_eq!(hub.next_wake_delay_ms(104), None, "a settled watch needs no timer");
+
+        // The last run was at 100, so the next may start at 116.
+        hub.state.lock().unwrap().scheduler.mark_dirty(&[id], 104);
+        assert_eq!(hub.next_wake_delay_ms(104), Some(12));
+        assert_eq!(hub.next_wake_delay_ms(116), Some(0));
+        assert!(hub.begin_run(id));
+        assert_eq!(hub.next_wake_delay_ms(116), None, "a running watch needs no timer");
+        assert!(!hub.finish_run(id, 117, 1, Some([1; 16])), "the same result is not delivered again");
+        assert!(hub.watches_settled());
+
+        assert!(hub.begin_run(id));
+        assert!(hub.finish_run(id, 140, 1, Some([2; 16])), "a new result is");
+        assert!(!hub.finish_run(WatchId(id.0 + 1), 140, 1, Some([3; 16])), "an unknown watch has no reader");
+    }
 }

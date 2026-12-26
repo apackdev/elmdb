@@ -14,6 +14,8 @@ pub struct CommitReturnFlags(u8);
 
 impl CommitReturnFlags {
     pub const NONE: Self = Self(0);
+    // mutant-skip: replace << with >>
+    // A shift by zero places gives 1 in either direction.
     pub const RESULTS: Self = Self(1 << 0);
     pub const TOUCHED_TOKENS: Self = Self(1 << 1);
     pub const FULL_CHANGESET: Self = Self(1 << 2);
@@ -507,5 +509,71 @@ mod tests {
             decode_batch_with_max_bytes(&encoded, encoded.len() - 1).unwrap_err().code,
             ErrorCode::InvalidWireFrame
         );
+    }
+
+    #[test]
+    fn return_flags_contain_what_they_were_made_of() {
+        use CommitReturnFlags as Flags;
+        let single = [Flags::RESULTS, Flags::TOUCHED_TOKENS, Flags::FULL_CHANGESET];
+        assert_eq!(single.map(Flags::bits), [1, 2, 4]);
+        for bits in 0..8 {
+            let flags = Flags::from_bits(bits);
+            for flag in single {
+                assert_eq!(flags.contains(flag), bits & flag.bits() != 0, "{flags:?} {flag:?}");
+            }
+            assert!(flags.contains(flags) && flags.contains(Flags::NONE));
+        }
+        // Part of a combination is not all of it.
+        assert!(!Flags::RESULTS.contains(Flags::RESULTS.union(Flags::FULL_CHANGESET)));
+    }
+
+    #[test]
+    fn every_operation_survives_the_frame_with_and_without_its_options() {
+        let id = |id: &str| EntityTarget::ExternalId(id.into());
+        let slot = EntityTarget::BatchSlot;
+        let fields = || vec![("title".to_owned(), CanonicalValue::String("t".into()))];
+        let info = CanonicalValue::Object(vec![("since".into(), CanonicalValue::Int(3))]);
+        let mut ops = vec![
+            WireOp::Patch { target: id("a"), fields: fields() },
+            WireOp::Unset { target: slot(1), fields: vec!["title".into(), "body".into()] },
+            WireOp::Trash { target: id("a") },
+            WireOp::Restore { target: slot(u32::MAX) },
+            WireOp::Destroy { target: id("") },
+            WireOp::Upsert { type_name: "Task".into(), external_id: "a".into(), fields: fields() },
+        ];
+        for external_id in [None, Some("a".into())] {
+            ops.push(WireOp::Create { type_name: "Task".into(), external_id, fields: fields() });
+        }
+        for weight in [None, Some(0.5f64.to_bits())] {
+            for info in [None, Some(info.clone())] {
+                let (source, target) = (id("a"), slot(0));
+                ops.push(WireOp::Link { source, rel_kind: "IN".into(), target, weight, info });
+            }
+        }
+        for rel_kind in [None, Some("IN".to_owned())] {
+            for target in [None, Some(id("b")), Some(slot(2))] {
+                ops.push(WireOp::Unlink { source: id("a"), rel_kind: rel_kind.clone(), target });
+            }
+        }
+        // Each alone and all in one frame, where one that reads too much or too little spoils the next.
+        for op in &ops {
+            let frame = encode_batch(CommitReturnFlags::NONE, std::slice::from_ref(op));
+            assert_eq!(decode_batch(&frame).unwrap().ops, std::slice::from_ref(op));
+        }
+        let frame = encode_batch(CommitReturnFlags::FULL_CHANGESET, &ops);
+        assert_eq!(
+            decode_batch(&frame).unwrap(),
+            DecodedBatch { return_flags: CommitReturnFlags::FULL_CHANGESET, ops }
+        );
+
+        // An option is there or not. In these frames its tag is the last byte.
+        for op in [
+            WireOp::Unlink { source: slot(0), rel_kind: None, target: None },
+            WireOp::Link { source: slot(0), rel_kind: "IN".into(), target: slot(1), weight: None, info: None },
+        ] {
+            let mut frame = encode_batch(CommitReturnFlags::NONE, &[op]);
+            *frame.last_mut().unwrap() = 2;
+            assert_eq!(decode_batch(&frame).unwrap_err().code, ErrorCode::InvalidWireFrame);
+        }
     }
 }

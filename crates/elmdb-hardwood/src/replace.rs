@@ -872,6 +872,26 @@ mod tests {
     }
 
     #[test]
+    fn a_store_is_never_copied_onto_itself() -> Result<(), HardwoodError> {
+        let dir = tempdir()?;
+        let store = HardwoodStore::open(dir.path())?;
+        store.write(|tx| Ok::<_, HardwoodError>(tx.put(TREE_ENTITIES, b"k", b"row")?))?;
+        let head = store.committed()?;
+        let refused = |result: Result<(), HardwoodError>, op: &str| {
+            let Err(HardwoodError::InvalidArgument(message)) = result else { panic!("{op}: {result:?}") };
+            assert!(message.starts_with(op) && message.contains("must be distinct"), "{message}");
+        };
+        // Also by another way to write the path.
+        for path in [dir.path().to_path_buf(), dir.path().join("..").join(dir.path().file_name().unwrap())] {
+            refused(store.replace_with_dir(&path, &[]).map(drop), "replace_with_dir");
+            refused(store.backup_to(&path, &[]).map(drop), "backup_to");
+        }
+        assert_eq!(store.committed()?, head);
+        let other = tempdir()?;
+        ensure_distinct_canonical(store.dir(), other.path(), "backup_to")
+    }
+
+    #[test]
     fn copies_keep_live_indexes_and_leave_rebuild_and_hook_state_local() -> Result<(), HardwoodError> {
         const LIVE: &[u8] = b"idx/2/3";
         const STAGED: &[u8] = b"idx/2/4";

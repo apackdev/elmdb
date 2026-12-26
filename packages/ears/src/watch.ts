@@ -51,7 +51,10 @@ export interface CrossProcessWakeSource {
  * Clock interface matching `@apackdev/clock` / `@apackdev/state` (`now()` + `after(ms, run) => cancel`).
  */
 export interface AfterClock {
-  /** The time in milliseconds since 1970. */
+  /**
+   * The time in milliseconds since 1970. It may be set back or ahead: watches then go on from the time they had, as if
+   * only what the clock advances afterwards had passed.
+   */
   now(): number;
   /** Optional monotonic clock in ms used for watch elapsed-time and cooldown calculations when provided. */
   monotonic?(): number;
@@ -67,7 +70,10 @@ export interface AfterClock {
  * Works identically in Node.js, Electron renderers, browsers, and deterministic unit tests.
  */
 export interface EarsClock {
-  /** The time in milliseconds since 1970. */
+  /**
+   * The time in milliseconds since 1970. It may be set back or ahead: watches then go on from the time they had, as if
+   * only what the clock advances afterwards had passed.
+   */
   now(): number;
   /** Optional monotonic clock in ms used for watch elapsed-time and cooldown calculations when provided. */
   monotonic?(): number;
@@ -118,7 +124,10 @@ export interface WatchController {
   readonly activeCount: number;
   /** Polls persisted cross-process commits, dirties affected watches, and schedules a pump pass. */
   catchUpCrossProcess(): number[];
-  /** Synchronously drains all watches currently due at `nowMs` (defaults to `clock.monotonic() ?? clock.now()`). */
+  /**
+   * Synchronously drains all watches currently due at `nowMs`, a time of the engine's clock (defaults to
+   * `clock.monotonic() ?? clock.now()`).
+   */
   flushSync(nowMs?: number): number;
   /** True when no watches are dirty or currently running. */
   settled(): boolean;
@@ -135,6 +144,44 @@ export interface WatchController {
   stopAll(): void;
 }
 
+/** The latest time that the native watch scheduler takes. It takes a later one for this one. */
+const LATEST_NOW_MS = 7_258_118_400_000;
+
+/**
+ * The time of a clock that can be set back, as one that only goes on. After a step back it goes on from the last time, by
+ * what the clock advances from there. Were it to wait for the clock to get back to that time, so would every watch.
+ */
+class SteadyTime {
+  readonly #read: () => unknown;
+  #lastMs = 0;
+  /** What to add to a reading of the clock. */
+  #offsetMs = 0;
+
+  constructor(read: () => unknown) {
+    this.#read = read;
+  }
+
+  get lastMs(): number {
+    return this.#lastMs;
+  }
+
+  now(): number {
+    const raw = this.#read();
+    if (typeof raw !== 'number' || !Number.isFinite(raw)) return this.#lastMs;
+    const readMs = Math.trunc(raw);
+    const nowMs = readMs + this.#offsetMs;
+    // Past the latest time, time would stand still for the scheduler until the clock is back from there.
+    if (nowMs >= this.#lastMs && nowMs <= LATEST_NOW_MS) this.#lastMs = nowMs;
+    else this.#offsetMs = this.#lastMs - readMs;
+    return this.#lastMs;
+  }
+
+  /** The time here when the clock reads `readMs`. */
+  at(readMs: number): number {
+    return Math.max(0, readMs + this.#offsetMs);
+  }
+}
+
 /**
  * Creates the default monotonic system clock backed by `performance.now()` (when available, falling
  * back to monotonic `Date.now()`) and global timers, with zero Node-specific type dependencies.
@@ -144,15 +191,8 @@ export function createSystemClock(): EarsClock & AfterClock {
   const hasPerf = typeof perf?.now === 'function';
   const startWallMs = Math.max(0, Math.trunc(Date.now()));
   const startPerfMs = hasPerf ? (perf!.now as () => number)() : 0;
-  let lastMs = startWallMs;
-  const now = (): number => {
-    const raw = hasPerf ? startWallMs + ((perf!.now as () => number)() - startPerfMs) : Date.now();
-    const normalized = typeof raw === 'number' && Number.isFinite(raw) ? Math.max(0, Math.trunc(raw)) : lastMs;
-    if (normalized > lastMs) {
-      lastMs = normalized;
-    }
-    return lastMs;
-  };
+  const time = new SteadyTime(() => (hasPerf ? startWallMs + ((perf!.now as () => number)() - startPerfMs) : Date.now()));
+  const now = (): number => time.now();
   return {
     now,
     monotonic: now,
@@ -365,6 +405,14 @@ export class WatchGroup {
   }
 }
 
+/**
+ * What a run adds to the wait before the next one, which is a multiple of it. A clock that is set ahead during a run
+ * makes it look like hours, so no run counts for more than the longest backoff.
+ */
+function countedCost(costMs: number): number {
+  return Math.min(MAX_TRANSIENT_BACKOFF_MS, Math.max(1, costMs));
+}
+
 interface WakeSubscription {
   unsubscribe?: () => void;
   pending: boolean;
@@ -374,7 +422,6 @@ interface WakeSubscription {
 
 export class WatchPump implements WatchController {
   readonly #db: EarsDatabase;
-  readonly #clock: EarsClock | AfterClock;
   readonly #onWatchError: ((error: EarsError) => void) | undefined;
   readonly #observer: EarsOperationObserver | undefined;
   readonly #turnSliceMs: number;
@@ -394,7 +441,7 @@ export class WatchPump implements WatchController {
   #rescheduleAfterPump = false;
   #stopped = false;
   #stopGeneration = 0;
-  #lastNowMs = 0;
+  readonly #time: SteadyTime;
 
   constructor(
     db: EarsDatabase,
@@ -416,7 +463,7 @@ export class WatchPump implements WatchController {
     }
     this.#db = db;
     this.#group = group;
-    this.#clock = clock;
+    this.#time = new SteadyTime(() => (typeof clock.monotonic === 'function' ? clock.monotonic() : clock.now()));
     this.#timer = new TimerSlot(clock, error => this.#queryScheduleFailed(error));
     this.#wakeRetry = new TimerSlot(clock, error => {
       if (this.#subscription?.pending) {
@@ -521,15 +568,7 @@ export class WatchPump implements WatchController {
   }
 
   #nowMs(): number {
-    const raw = typeof this.#clock.monotonic === 'function' ? this.#clock.monotonic() : this.#clock.now();
-    if (typeof raw !== 'number' || !Number.isFinite(raw)) {
-      return this.#lastNowMs;
-    }
-    const clamped = Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.trunc(raw)));
-    if (clamped > this.#lastNowMs) {
-      this.#lastNowMs = clamped;
-    }
-    return this.#lastNowMs;
+    return this.#time.now();
   }
 
   #emitSlowWatch(entry: WatchEntry, costMs: number): void {
@@ -781,7 +820,12 @@ export class WatchPump implements WatchController {
           `nowMs must be a non-negative safe integer timestamp, got ${String(nowMs)}`,
         );
       }
-      startMs = Math.trunc(nowMs);
+      try {
+        this.#nowMs();
+      } catch {
+        // The time given stands in for a clock that throws.
+      }
+      startMs = this.#time.at(Math.trunc(nowMs));
     }
     let totalRan = 0;
     for (let pass = 0; pass < 16; pass++) {
@@ -975,7 +1019,7 @@ export class WatchPump implements WatchController {
   #armTimer(nowMs: number, delayMs: number): void {
     this.#timer.arm(delayMs, () => {
       if (this.#stopped) return;
-      let fireNow = this.#lastNowMs;
+      let fireNow = this.#time.lastMs;
       try {
         fireNow = this.#nowMs();
       } catch (clockErr) {
@@ -1164,7 +1208,7 @@ export class WatchPump implements WatchController {
               // Keep `runStart` if custom clock throws.
             }
             const actualElapsedMs = Math.max(0, runEnd - runStart);
-            fastEntry.lastCostMs = Math.max(1, drained.costMs, actualElapsedMs);
+            fastEntry.lastCostMs = countedCost(Math.max(drained.costMs, actualElapsedMs));
             this.#emitSlowWatch(fastEntry, actualElapsedMs);
             fastEntry.backoffMs = 0;
             fastEntry.backoffUntilMs = 0;
@@ -1405,7 +1449,7 @@ export class WatchPump implements WatchController {
           this.#reportError(entry, toEarsError(clockErr), true);
         }
         const actualElapsedMs = Math.max(0, runEnd - runStart);
-        entry.lastCostMs = Math.max(1, actualElapsedMs);
+        entry.lastCostMs = countedCost(actualElapsedMs);
         this.#emitSlowWatch(entry, actualElapsedMs);
         entry.backoffMs = 0;
         entry.backoffUntilMs = 0;

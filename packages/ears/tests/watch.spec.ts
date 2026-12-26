@@ -1427,6 +1427,74 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
     w6.stop();
   });
 
+  it('goes on with watches when the clock is set back or ahead, and does not wait for it to return', () => {
+    const minute = 60_000;
+    const day = 24 * 60 * minute;
+    // Each clock is off by the first amount for a while, and by the second from then on.
+    const steps: Record<string, readonly [first: number, then: number]> = {
+      'back by 40 s': [-40_000, -40_000],
+      'back by 2 h': [-120 * minute, -120 * minute],
+      'back to 1970': [-10 * day, -10 * day],
+      'ahead by a day, and back': [day, 0],
+      'far past every date, and back': [Number.MAX_SAFE_INTEGER, 0],
+      'far past every date for good': [Number.MAX_SAFE_INTEGER / 2, Number.MAX_SAFE_INTEGER / 2],
+    };
+    for (const [name, [first, then]] of Object.entries(steps)) {
+      const base = createFakeClock(10 * day);
+      let offBy = 0;
+      const clock: EarsClock = { now: () => base.now() + offBy, setTimeout: base.setTimeout, clearTimeout: base.clearTimeout };
+      const { database } = temps.open({ schema: watchSchema });
+      const engine = createEarsEngine({ database, clock });
+      const counts: number[] = [];
+      using watch = engine.query.of('Task').watchCount((count) => counts.push(count), { minGapMs: 100, adaptiveMultiplier: 0 });
+      const add = (): void => { engine.create('Task', { title: 't', done: false }); };
+      base.advance(100);
+      add();
+      base.advance(100);
+      expect(counts, name).toEqual([0, 1]);
+
+      offBy = first;
+      add();
+      base.advance(200);
+      offBy = then;
+      add();
+      base.advance(200);
+      add();
+      base.advance(200);
+      expect(counts, name).toEqual([0, 1, 2, 3, 4]);
+
+      // A time passed to flushSync() is one of this clock, wherever it stands.
+      add();
+      expect(engine.watches.flushSync(clock.now()), name).toBe(1);
+      add();
+      expect(engine.watches.flushSync(clock.now() + 99), name).toBe(0);
+      expect(engine.watches.flushSync(clock.now() + 100), name).toBe(1);
+      expect(counts, name).toEqual([0, 1, 2, 3, 4, 5, 6]);
+      expect([watch.active, engine.watches.settled(), base.pendingTimers], name).toEqual([true, true, 0]);
+    }
+  });
+
+  it('does not make a watch wait for days when the clock is set ahead during its run', () => {
+    const base = createFakeClock(50_000);
+    let offBy = 0;
+    let jump = 0;
+    const { database } = temps.open({ schema: watchSchema });
+    const engine = createEarsEngine({
+      database,
+      clock: { now: () => base.now() + offBy, setTimeout: base.setTimeout, clearTimeout: base.clearTimeout },
+      observer: { start: (op) => () => { if (op.watch) offBy += jump; } },
+    });
+    const counts: number[] = [];
+    using _watch = engine.query.of('Task').watchCount((count) => counts.push(count));
+    jump = 24 * 60 * 60 * 1000;
+    for (let i = 0; i < 3; i++) {
+      engine.create('Task', { title: 't', done: false });
+      base.advance(5 * 60_000);
+      jump = 0;
+    }
+    expect(counts).toEqual([0, 1, 2, 3]);
+  });
+
   it('Stack 4: per-handle watch ownership isolates sibling engines, TimerSlot survives sync clocks, and openEngine wakes cross-process automatically', async () => {
     // 1. Two `createEarsEngine` instances sharing ONE `Database`: second engine draining or stopping
     //    MUST NEVER unregister or disturb the first engine's watches!

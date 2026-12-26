@@ -299,11 +299,11 @@ impl Database {
     pub fn read(
         &self,
         env: Env,
-        #[napi(ts_arg_type = "() => unknown")] callback: Function<(), Unknown<'static>>,
+        #[napi(ts_arg_type = "() => unknown")] callback: Callback<'_, (), Unknown<'static>>,
     ) -> napi::Result<Unknown<'static>> {
         self.run_transact_inner(
             &env,
-            callback,
+            callback.0,
             Some(TransactOptions { run_before_commit: None, read_only: Some(true), holds: None }),
             false,
         )
@@ -321,10 +321,10 @@ impl Database {
     pub fn transact(
         &self,
         env: Env,
-        #[napi(ts_arg_type = "() => unknown")] callback: Function<(), Unknown<'static>>,
+        #[napi(ts_arg_type = "() => unknown")] callback: Callback<'_, (), Unknown<'static>>,
         #[napi(ts_arg_type = "TransactOptions | undefined | null")] options: Option<Strict<TransactOptions>>,
     ) -> napi::Result<Unknown<'static>> {
-        self.run_transact_inner(&env, callback, options.map(|Strict(o)| o), false)
+        self.run_transact_inner(&env, callback.0, options.map(|Strict(o)| o), false)
     }
 
     /// Executes a strictly-synchronous callback inside a write transaction (or native savepoint when nested)
@@ -335,10 +335,10 @@ impl Database {
     pub fn transact_with_receipt(
         &self,
         env: Env,
-        #[napi(ts_arg_type = "() => unknown")] callback: Function<(), Unknown<'static>>,
+        #[napi(ts_arg_type = "() => unknown")] callback: Callback<'_, (), Unknown<'static>>,
         #[napi(ts_arg_type = "TransactOptions | undefined | null")] options: Option<Strict<TransactOptions>>,
     ) -> napi::Result<Unknown<'static>> {
-        self.run_transact_inner(&env, callback, options.map(|Strict(o)| o), true)
+        self.run_transact_inner(&env, callback.0, options.map(|Strict(o)| o), true)
     }
 
     fn invoke_sync_js_callback(
@@ -686,8 +686,9 @@ impl Database {
         #[napi(
             ts_arg_type = "(delta: { entities: Array<{ id: string; typeName: string; op: 'create' | 'update' | 'trash' | 'restore' | 'destroy' }>; edges: Array<{ relKind: string; op: 'link' | 'unlink' | 'update'; sourceId: string; targetId: string }> }) => unknown"
         )]
-        callback: Function<serde_json::Value, Unknown<'static>>,
+        callback: Callback<'_, serde_json::Value, Unknown<'static>>,
     ) -> Result<f64, Code> {
+        let callback = callback.0;
         self.health.guarded("Database.registerBeforeCommit", || {
             self.forbid_inside_read_view("registerBeforeCommit")?;
             ensure_js_hook_env_cleanup(&env)?;
@@ -1255,8 +1256,9 @@ impl Database {
         &self,
         env: &Env,
         watch_id: f64,
-        callback: Function<'_, (), Unknown<'_>>,
+        #[napi(ts_arg_type = "() => unknown")] callback: Callback<'_, (), Unknown<'_>>,
     ) -> napi::Result<Unknown<'static>> {
+        let callback = callback.0;
         self.health.guarded_raw(env, "Database.readTrackedWatch", || {
             let wid = whole("watchId", Some(watch_id), 1.0).map_err(|e| code_err_to_raw(env, e))?.expect("required");
             let raw_env = env.raw();
@@ -1858,13 +1860,14 @@ impl Database {
     #[napi]
     pub fn register_found_elsewhere(
         &self,
-        #[napi(ts_arg_type = "() => void")] callback: Function<'_, (), ()>,
+        #[napi(ts_arg_type = "() => void")] callback: Callback<'_, (), ()>,
     ) -> Result<f64, Code> {
         self.health.guarded("Database.registerFoundElsewhere", || {
             self.forbid_inside_read_view("registerFoundElsewhere")?;
             // Build a weak (unref'd) TSFN so an active `onFoundElsewhere` listener never keeps
             // Node.js's event loop alive on natural process exit (`exit.test.mjs`).
             let tsfn: ThreadsafeFunction<(), (), (), Status, false, true> = callback
+                .0
                 .build_threadsafe_function()
                 .callee_handled::<false>()
                 .weak::<true>()

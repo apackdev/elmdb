@@ -81,8 +81,8 @@ pub(super) fn adopt_undeclared_values<W: KvMut>(
                 EntityDelta {
                     key,
                     type_id: tdef.id,
-                    before: Some(before),
-                    after: Some(after),
+                    before: Some(Arc::new(before)),
+                    after: Some(Arc::new(after)),
                     changed_fields,
                     liveness_changed: false,
                 },

@@ -4,6 +4,7 @@
 
 use std::cmp::Ordering;
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use elmdb_engine::{
     CommitDeltaSummary, CompiledSchema, CrossProcCommitSummary, EdgeDelta, Engine, EntityDelta, EntityKey, FieldId,
@@ -1066,7 +1067,7 @@ impl InvalidationIndex {
                     if !delta.liveness_changed && !delta.changed_fields.contains(field_id) {
                         continue;
                     }
-                    for row_opt in [live_row(delta.before.as_ref()), live_row(delta.after.as_ref())] {
+                    for row_opt in [live_row(delta.before.as_deref()), live_row(delta.after.as_deref())] {
                         let Some(row) = row_opt else { continue };
                         let v = row.fields.get(&field_id).unwrap_or(&CanonicalValue::Null);
                         tk_idx.stab_candidate(v, delta.key, &mut self.scratch_touched, &mut out);
@@ -1090,7 +1091,7 @@ impl InvalidationIndex {
                         if !delta.liveness_changed && !fields.iter().any(|f| delta.changed_fields.contains(*f)) {
                             continue;
                         }
-                        for row_opt in [live_row(delta.before.as_ref()), live_row(delta.after.as_ref())] {
+                        for row_opt in [live_row(delta.before.as_deref()), live_row(delta.after.as_deref())] {
                             let Some(row) = row_opt else { continue };
                             if is_single {
                                 let v = row.fields.get(&fields[0]).unwrap_or(&CanonicalValue::Null);
@@ -1124,7 +1125,7 @@ impl InvalidationIndex {
                         if !delta.liveness_changed && !delta.changed_fields.contains(*field) {
                             continue;
                         }
-                        for row_opt in [live_row(delta.before.as_ref()), live_row(delta.after.as_ref())] {
+                        for row_opt in [live_row(delta.before.as_deref()), live_row(delta.after.as_deref())] {
                             let Some(row) = row_opt else { continue };
                             let tag = if matches!(row.fields.get(field), Some(CanonicalValue::String(_))) {
                                 elmdb_projections::order::TAG_ORDER
@@ -1555,7 +1556,7 @@ impl MembershipChange {
 
 /// Estimates the heap a cloned summary owns. Map nodes are approximated by their entry size.
 fn commit_heap_bytes(summary: &CommitDeltaSummary) -> usize {
-    let row_bytes = |row: &Option<PackedRow>| {
+    let row_bytes = |row: &Option<Arc<PackedRow>>| {
         row.as_ref().map_or(0, |r| {
             r.header.ext_id.len()
                 + r.fields.values().map(|v| size_of::<CanonicalValue>() + value_payload_bytes(v)).sum::<usize>()
@@ -1658,7 +1659,7 @@ fn entry_matches_local_commit(entry: &WatchEntry, schema: &CompiledSchema, summa
             if !delta.liveness_changed && !delta.changed_fields.contains(wm.field_id) {
                 continue;
             }
-            for row_opt in [live_row(delta.before.as_ref()), live_row(delta.after.as_ref())] {
+            for row_opt in [live_row(delta.before.as_deref()), live_row(delta.after.as_deref())] {
                 let Some(row) = row_opt else { continue };
                 let v = row.fields.get(&wm.field_id).unwrap_or(&CanonicalValue::Null);
                 if wm.matches_candidate(v, delta.key) {
@@ -1681,7 +1682,7 @@ fn entry_matches_local_commit(entry: &WatchEntry, schema: &CompiledSchema, summa
                     if !delta.liveness_changed && !fields.iter().any(|f| delta.changed_fields.contains(*f)) {
                         continue;
                     }
-                    for row_opt in [live_row(delta.before.as_ref()), live_row(delta.after.as_ref())] {
+                    for row_opt in [live_row(delta.before.as_deref()), live_row(delta.after.as_deref())] {
                         let Some(row) = row_opt else { continue };
                         if is_single {
                             let v = row.fields.get(&fields[0]).unwrap_or(&CanonicalValue::Null);
@@ -1708,7 +1709,7 @@ fn entry_matches_local_commit(entry: &WatchEntry, schema: &CompiledSchema, summa
                     if !delta.liveness_changed && !delta.changed_fields.contains(*field) {
                         continue;
                     }
-                    for row_opt in [live_row(delta.before.as_ref()), live_row(delta.after.as_ref())] {
+                    for row_opt in [live_row(delta.before.as_deref()), live_row(delta.after.as_deref())] {
                         let Some(row) = row_opt else { continue };
                         let tag =
                             if matches!(row.fields.get(field), Some(CanonicalValue::String(_))) { 0x01 } else { 0x02 };
@@ -1889,11 +1890,11 @@ mod ring_budget_tests {
     /// One patch of a row whose text field holds `len` bytes before and after the commit.
     fn patch_of_long_text(seq: u64, schema_epoch: u64, len: usize) -> CommitDeltaSummary {
         let row = || {
-            Some(PackedRow {
+            Some(Arc::new(PackedRow {
                 header: RowHeader::new(TypeId(0), 1, "m".into(), seq, 0, 0, 0),
                 fields: [(FieldId(0), CanonicalValue::String("x".repeat(len)))].into(),
                 extra: Default::default(),
-            })
+            }))
         };
         let mut summary = commit_with_deltas(seq, schema_epoch, 1, 0);
         let delta = &mut summary.entity_deltas[0];
@@ -2336,8 +2337,8 @@ mod ring_budget_tests {
                 entity_deltas: vec![EntityDelta {
                     key: EntityKey(key),
                     type_id: tid,
-                    before,
-                    after,
+                    before: before.map(Arc::new),
+                    after: after.map(Arc::new),
                     changed_fields: changed.clone(),
                     liveness_changed: liveness,
                 }],
@@ -2474,7 +2475,7 @@ mod ring_budget_tests {
                 key: EntityKey(1),
                 type_id: TypeId(tid.0 + 1),
                 before: None,
-                after: Some(make_row(1, Some(CanonicalValue::Int(1)))),
+                after: Some(Arc::new(make_row(1, Some(CanonicalValue::Int(1))))),
                 changed_fields: seq_mask.clone(),
                 liveness_changed: true,
             }],
@@ -2663,7 +2664,6 @@ mod ring_budget_tests {
     #[test]
     fn query_engine_emits_topk_watermark_on_both_eval_order_slice_and_covering_rows() {
         use std::collections::BTreeMap;
-        use std::sync::Arc;
 
         use elmdb_engine::{RawField, RawFieldKind, RawIndex, RawIndexKind, RawType};
         use elmdb_projections::{BuildPolicy, ProjectionRegistry};
@@ -3231,7 +3231,7 @@ mod ring_budget_tests {
                 key: EntityKey(1),
                 type_id: note_tid,
                 before: None,
-                after: Some(mk_row(f_title, CanonicalValue::String("alpha".into()))),
+                after: Some(Arc::new(mk_row(f_title, CanonicalValue::String("alpha".into())))),
                 changed_fields: fm_title,
                 liveness_changed: false,
             }],
@@ -3255,7 +3255,7 @@ mod ring_budget_tests {
                 key: EntityKey(1),
                 type_id: note_tid,
                 before: None,
-                after: Some(mk_row(f_body, CanonicalValue::String("hello world".into()))),
+                after: Some(Arc::new(mk_row(f_body, CanonicalValue::String("hello world".into())))),
                 changed_fields: fm_body,
                 liveness_changed: false,
             }],
@@ -3278,7 +3278,7 @@ mod ring_budget_tests {
                 key: EntityKey(1),
                 type_id: note_tid,
                 before: None,
-                after: Some(mk_row(f_tag, CanonicalValue::String("rust".into()))),
+                after: Some(Arc::new(mk_row(f_tag, CanonicalValue::String("rust".into())))),
                 changed_fields: fm_tag,
                 liveness_changed: false,
             }],
@@ -3365,7 +3365,7 @@ mod ring_budget_tests {
                 key: EntityKey(1),
                 type_id: note_tid,
                 before: None,
-                after: Some(mk_row(f_status, CanonicalValue::String("open".into()))),
+                after: Some(Arc::new(mk_row(f_status, CanonicalValue::String("open".into())))),
                 changed_fields: fm_status,
                 liveness_changed: false,
             }],
@@ -3762,8 +3762,8 @@ mod wake_tests {
             EntityDelta {
                 key: A,
                 type_id: self.ty("Note"),
-                before: Some(row(before)),
-                after: Some(row(Some(after))),
+                before: Some(Arc::new(row(before))),
+                after: Some(Arc::new(row(Some(after)))),
                 changed_fields,
                 liveness_changed: false,
             }
@@ -3785,12 +3785,12 @@ mod wake_tests {
         let mut trash = f.patch("status", Some("open"), "open");
         trash.changed_fields = FieldMask::empty();
         trash.liveness_changed = true;
-        trash.after.as_mut().unwrap().header.set_trashed(true);
+        Arc::make_mut(trash.after.as_mut().unwrap()).header.set_trashed(true);
         let new_other = || EntityDelta {
             key: X,
             type_id: f.ty("Other"),
             before: None,
-            after: Some(f.row("Other", &[("k", "open")])),
+            after: Some(Arc::new(f.row("Other", &[("k", "open")]))),
             changed_fields: FieldMask::empty(),
             liveness_changed: true,
         };

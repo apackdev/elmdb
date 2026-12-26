@@ -239,8 +239,8 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                     rewritten_deltas.push(EntityDelta {
                         key,
                         type_id,
-                        before: Some(before_row),
-                        after: Some(row),
+                        before: Some(Arc::new(before_row)),
+                        after: Some(Arc::new(row)),
                         changed_fields: FieldMask::empty(),
                         liveness_changed: false,
                     });

@@ -5037,7 +5037,7 @@ impl<S: KvStore> ProjectionSink<S> for RecordingSink {
         entity_deltas: &[EntityDelta],
         _edge_deltas: &[EdgeDelta],
     ) -> Result<()> {
-        let id = |row: &Option<PackedRow>| row.as_ref().map(|row| row.header.ext_id.clone());
+        let id = |row: &Option<Arc<PackedRow>>| row.as_ref().map(|row| row.header.ext_id.clone());
         self.0.lock().unwrap().push(entity_deltas.iter().map(|d| (id(&d.before), id(&d.after))).collect());
         Ok(())
     }
@@ -5635,4 +5635,47 @@ fn after_a_hook_round_the_whole_transaction_is_in_view_again() {
     txn.finish_hook_round().unwrap();
     assert_eq!(sink.take(), [[(None, Some("by-hook".into()))]]);
     assert_eq!(ids(&txn), ["first", "by-hook"]);
+}
+
+#[test]
+fn the_rows_of_a_change_are_shared_and_not_copied() {
+    let (engine, _) = recording_engine(serde_json::json!({
+        "types": { "Doc": { "fields": { "body": { "type": "string" }, "other": { "type": "string" } } } }
+    }));
+    let long = |text: &str| CanonicalValue::String(text.repeat(10_000));
+    engine
+        .execute_batch(&["gone", "kept"].map(|id| create("Doc", id, &[("body", long("a")), ("other", long("b"))])))
+        .unwrap();
+    let schema = engine.schema();
+    let doc = schema.type_by_name("Doc").unwrap();
+    let [body, other] = ["body", "other"].map(|name| doc.field_by_name(name).unwrap().id);
+    let kept = || EntityTarget::ExternalId("kept".into());
+    let patch = |name: &str, text: &str| WireOp::Patch { target: kept(), fields: vec![(name.into(), long(text))] };
+
+    let mut txn = engine.begin_owned_txn().unwrap();
+    txn.exec(&WireOp::Destroy { target: EntityTarget::ExternalId("gone".into()) }).unwrap();
+    txn.exec(&patch("body", "c")).unwrap();
+    txn.exec(&patch("other", "d")).unwrap();
+    let first = txn.take_hook_round().unwrap().unwrap();
+    txn.finish_hook_round().unwrap();
+    // This one belongs to the next round alone, and to the change of the whole transaction.
+    txn.exec(&patch("other", "e")).unwrap();
+    let second = txn.take_hook_round().unwrap().unwrap();
+    txn.finish_hook_round().unwrap();
+    let (_, _, summary) = txn.finish_and_commit(true).unwrap().unwrap();
+    let whole = summary.unwrap().entity_deltas;
+
+    let same =
+        |a: &Option<Arc<PackedRow>>, b: &Option<Arc<PackedRow>>| Arc::ptr_eq(a.as_ref().unwrap(), b.as_ref().unwrap());
+    let [gone, patched] = &first.entity_deltas[..] else { panic!() };
+    assert!(same(&gone.before, &whole[0].before) && gone.after.is_none() && whole[0].after.is_none());
+    assert!(same(&patched.before, &whole[1].before));
+    let fields = |row: &Option<Arc<PackedRow>>| row.as_ref().unwrap().fields.clone();
+    assert_eq!(fields(&patched.before), BTreeMap::from([(body, long("a")), (other, long("b"))]));
+    assert_eq!(fields(&patched.after), BTreeMap::from([(body, long("c")), (other, long("d"))]));
+    let [again] = &second.entity_deltas[..] else { panic!() };
+    assert_eq!(fields(&again.before)[&other], long("d"));
+    assert!(again.changed_fields.contains(other) && !again.changed_fields.contains(body));
+    assert_eq!(fields(&whole[1].after), BTreeMap::from([(body, long("c")), (other, long("e"))]));
+    assert!(whole[1].changed_fields.contains(other) && whole[1].changed_fields.contains(body));
 }

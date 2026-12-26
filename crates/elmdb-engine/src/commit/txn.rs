@@ -13,8 +13,8 @@ impl DeltaBatch {
         &mut self,
         key: EntityKey,
         type_id: TypeId,
-        before: Option<PackedRow>,
-        mut after: Option<PackedRow>,
+        before: Option<Arc<PackedRow>>,
+        mut after: Option<Arc<PackedRow>>,
         changed_fields: FieldMask,
         liveness_changed: bool,
     ) {
@@ -27,7 +27,7 @@ impl DeltaBatch {
                     if let (Some(eb), Some(nb)) = (&mut existing.before, before.as_ref()) {
                         for (&fid, val) in &nb.fields {
                             if !existing.changed_fields.contains(fid) && !eb.fields.contains_key(&fid) {
-                                eb.fields.insert(fid, val.clone());
+                                Arc::make_mut(eb).fields.insert(fid, val.clone());
                             }
                         }
                     }
@@ -41,9 +41,12 @@ impl DeltaBatch {
                         && next.fields.len() < usize::from(next.header.field_count)
                         && let Some(previous) = existing.after.take()
                     {
-                        for (fid, value) in previous.fields {
-                            if existing.changed_fields.contains(fid) && !changed_fields.contains(fid) {
-                                next.fields.entry(fid).or_insert(value);
+                        for (fid, value) in Arc::unwrap_or_clone(previous).fields {
+                            if existing.changed_fields.contains(fid)
+                                && !changed_fields.contains(fid)
+                                && !next.fields.contains_key(&fid)
+                            {
+                                Arc::make_mut(next).fields.insert(fid, value);
                             }
                         }
                     }
@@ -111,12 +114,29 @@ impl DeltaBatch {
     }
 }
 
-// Projection sinks accept slices. Reuse the contiguous copies for one of
-// the two accumulators instead of cloning every changed value again.
+// Projection sinks accept slices. Reuse the contiguous copies of the edges for one of
+// the two accumulators instead of cloning every changed value again. The rows of entities are shared.
 #[derive(Default)]
 struct AppliedDeltas {
     entities: Vec<EntityDelta>,
     edges: Vec<EdgeDelta>,
+}
+
+/// Whether both accumulators hold the same change of an entity, as they do until a hook takes its round.
+fn same_change(round: Option<&EntityDelta>, total: Option<&EntityDelta>) -> bool {
+    let same_row = |a: &Option<Arc<PackedRow>>, b: &Option<Arc<PackedRow>>| match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (a, b) => a.is_none() && b.is_none(),
+    };
+    match (round, total) {
+        (Some(a), Some(b)) => {
+            same_row(&a.before, &b.before)
+                && same_row(&a.after, &b.after)
+                && a.changed_fields == b.changed_fields
+                && a.liveness_changed == b.liveness_changed
+        }
+        (a, b) => a.is_none() && b.is_none(),
+    }
 }
 
 type EdgeImage = (EdgeDelta, (Option<TypeId>, Option<TypeId>));
@@ -531,6 +551,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
         if let Some(mark) = self.saved_marks.last_mut() {
             mark.pending.entity(&self.pending_deltas, key);
         }
+        let (before, after) = (before.map(Arc::new), after.map(Arc::new));
         self.pending_deltas.record_entity(key, type_id, before, after, changed_fields, liveness_changed);
     }
 
@@ -856,11 +877,22 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                 mark.total.edge(&self.total_deltas, key);
             }
         }
+        // Each row that is still shared here would be copied to add an earlier change to it.
+        drop(applied.entities);
         for d in batch.entities.into_values() {
-            self.round_deltas.record_entity(d.key, d.type_id, d.before, d.after, d.changed_fields, d.liveness_changed);
-        }
-        for d in applied.entities {
-            self.total_deltas.record_entity(d.key, d.type_id, d.before, d.after, d.changed_fields, d.liveness_changed);
+            let (round, total) = (&mut self.round_deltas, &mut self.total_deltas);
+            if same_change(round.entities.get(&d.key), total.entities.get(&d.key)) {
+                let key = d.key;
+                total.entities.remove(&key);
+                round.record_entity(key, d.type_id, d.before, d.after, d.changed_fields, d.liveness_changed);
+                if let Some(both) = round.entities.get(&key) {
+                    total.entities.insert(key, both.clone());
+                }
+            } else {
+                let EntityDelta { key, type_id, before, after, changed_fields, liveness_changed } = d.clone();
+                round.record_entity(key, type_id, before, after, changed_fields, liveness_changed);
+                total.record_entity(d.key, d.type_id, d.before, d.after, d.changed_fields, d.liveness_changed);
+            }
         }
         for e in batch.edges.into_values() {
             self.round_deltas.record_edge(e.key, e.kind, e.before, e.after, batch.edge_endpoint_types[&e.key]);

@@ -500,7 +500,7 @@ impl<S: KvStore> ProjectionRegistry<S> {
                                     key: ek,
                                     type_id: def.type_id,
                                     before: None,
-                                    after: Some(row),
+                                    after: Some(Arc::new(row)),
                                     changed_fields: def.field_mask(),
                                     liveness_changed: true,
                                 };
@@ -981,10 +981,10 @@ impl<S: KvStore> ProjectionSink<S> for ProjectionRegistry<S> {
                     preview_field: *preview_field,
                 };
                 for delta in &matched {
-                    value::remove_row(txn, spec, delta.key, Self::live_view(delta.before.as_ref()))?;
+                    value::remove_row(txn, spec, delta.key, Self::live_view(delta.before.as_deref()))?;
                 }
                 for delta in &matched {
-                    value::insert_row(txn, dbs, spec, delta.key, Self::live_view(delta.after.as_ref()))?;
+                    value::insert_row(txn, dbs, spec, delta.key, Self::live_view(delta.after.as_deref()))?;
                 }
                 continue;
             }
@@ -999,7 +999,7 @@ impl<S: KvStore> ProjectionSink<S> for ProjectionRegistry<S> {
                         def,
                         db,
                         delta.key,
-                        (delta.before.as_ref(), delta.after.as_ref()),
+                        (delta.before.as_deref(), delta.after.as_deref()),
                     )?;
                 }
             }

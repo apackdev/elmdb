@@ -311,8 +311,8 @@ fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
             let delta = elmdb_engine::EntityDelta {
                 key: k1,
                 type_id: before_row.header.type_id,
-                before: Some(before_row.clone()),
-                after: Some(before_row),
+                before: Some(Arc::new(before_row.clone())),
+                after: Some(Arc::new(before_row)),
                 changed_fields: non_source_mask,
                 liveness_changed: false,
             };

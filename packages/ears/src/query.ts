@@ -2172,11 +2172,14 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
           if (Array.isArray(value)) {
             return `A:[${value.map((item) => serializeForDedup(item)).join(',')}]`;
           }
-          if (value instanceof Uint8Array) {
-            return `Y:[${Array.from(value).join(',')}]`;
+          // The database's values can come from another realm than this module's, as they do under Jest.
+          const bytes = asRealUint8Array(value);
+          if (bytes !== null) {
+            return `Y:[${bytes.join(',')}]`;
           }
-          if (value instanceof Date) {
-            return `D:${String(value.getTime())}`;
+          const dateMs = asRealDateMs(value);
+          if (dateMs !== null) {
+            return `D:${String(dateMs)}`;
           }
           const rec = value as Record<string, unknown>;
           const keys = Object.keys(rec).sort();

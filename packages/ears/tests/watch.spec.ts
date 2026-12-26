@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import * as vm from 'node:vm';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -761,6 +762,55 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
 
     wDecl.stop();
     wImp.stop();
+  });
+
+  it('delivers a filterLocal watch when only a date or bytes change, whatever realm made the values', () => {
+    const noteSchema: Schema = {
+      types: { Note: { fields: { at: { type: 'timestamp' }, raw: { type: 'bytes' } } } },
+      relations: {},
+    };
+    // Jest runs a test in a realm of its own, while the native module makes its values in Node's.
+    const foreign = vm.runInNewContext('({ date: (ms) => new Date(ms), bytes: (list) => Uint8Array.from(list) })') as {
+      date(ms: number): Date;
+      bytes(list: Uint8Array): Uint8Array;
+    };
+    const fromOutside = (value: unknown): unknown => {
+      if (value instanceof Date) return foreign.date(value.getTime());
+      if (value instanceof Uint8Array) return foreign.bytes(value);
+      if (Array.isArray(value)) return value.map(fromOutside);
+      if (typeof value !== 'object' || value === null) return value;
+      return Object.fromEntries(Object.entries(value).map(([key, held]) => [key, fromOutside(held)]));
+    };
+    const answering = new Set<string | symbol>(['registerWatch', 'rerunWatch', 'rerunStoredWatch', 'drainDueWatch']);
+    const valuesFromOutside = (database: EarsDatabase): EarsDatabase => new Proxy(database, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop, target) as unknown;
+        if (typeof value !== 'function') return value;
+        const call = (value as (...args: unknown[]) => unknown).bind(target);
+        return answering.has(prop) ? (...args: unknown[]) => fromOutside(call(...args)) : call;
+      },
+    });
+    for (const inside of [true, false]) {
+      const { database } = temps.open({ schema: noteSchema });
+      const clock = createFakeClock(45_000);
+      const engine = createEarsEngine({ database: inside ? database : valuesFromOutside(database), clock });
+      engine.create('Note', { at: new Date(1), raw: new Uint8Array([1]) }, 'n');
+      const seen: Array<readonly [at: number, raw: string]> = [];
+      using watch = engine.query.of('Note').filterLocal(() => true).watch((rows) => {
+        const { at, raw } = rows[0]!.fields as { at: Date; raw: Uint8Array };
+        expect([at instanceof Date, raw instanceof Uint8Array]).toEqual([inside, inside]);
+        seen.push([at.getTime(), String(raw)]);
+      }, { minGapMs: 0 });
+      engine.patch('n', { at: new Date(2) });
+      clock.advance(20);
+      engine.patch('n', { raw: new Uint8Array([2]) });
+      clock.advance(20);
+      // The same values again are no change.
+      engine.patch('n', { at: new Date(2), raw: new Uint8Array([2]) });
+      clock.advance(20);
+      expect(seen).toEqual([[1, '1'], [2, '1'], [2, '2']]);
+      expect(watch.active).toBe(true);
+    }
   });
 
   it('PR #268 Batch 3: #computeNextDelay & register watchesSettled route fatal/CLOSED errors and settle onSettled (3.3)', () => {

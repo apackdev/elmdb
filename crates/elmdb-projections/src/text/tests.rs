@@ -1196,3 +1196,42 @@ fn a_posting_key_with_bytes_to_spare_is_corrupt() {
     let refused = cursor.block_end_covering(&ro, db, EntityKey(2 * 128)).unwrap_err();
     assert_eq!(refused.code, ErrorCode::Corrupted);
 }
+
+/// The words of `text`, as an index stores them.
+fn words(text: &str) -> Vec<String> {
+    analyze_text(text).into_iter().map(|token| token.term).collect()
+}
+
+/// charabia gives characters whose script it doesn't know the script next to them, such as digits, the ligature `ﬁ`, the
+/// `ʻ` of `ʻokina` and Greek letters with a breathing. The words are the same ones beside any other word.
+#[test]
+fn words_read_the_same_beside_any_script() {
+    let one_word =
+        ["3d", "4k", "12ab", "3печать", "2x4", "2024年", "100万円", "5번방", "ﬁnal", "ʻokina", "ἀρχή", "ᾠδή", "ὁ"];
+    let several = ["٣d", "3ab漢字", "東京3x東京", "3.5倍", "3D-модель", "x3 y4", "🙂hello 7", "ﬁnalCut", "2024 год"];
+    for before in ["print", "печать", "프린트", "אבג", "年", "42"] {
+        for text in one_word.iter().chain(&several) {
+            for (first, second) in [(before, *text), (*text, before)] {
+                let mut expected = analyze_text(first);
+                let (words, bytes) = (expected.iter().map(|token| token.position + token.width).max(), first.len() + 1);
+                expected.extend(analyze_text(second).into_iter().map(|token| AnalyzedToken {
+                    position: token.position + words.unwrap(),
+                    byte_start: token.byte_start + bytes,
+                    byte_end: token.byte_end + bytes,
+                    ..token
+                }));
+                assert_eq!(analyze_text(&format!("{first} {second}")), expected, "{first} {second}");
+            }
+        }
+    }
+    for text in one_word {
+        assert_eq!(words(text).len(), 1, "{text}");
+    }
+    assert_eq!(words("печать ﬁnal"), ["печать", "final"]);
+    assert_eq!(words("печать 3d на 4k или 5g, 60 fps"), ["печать", "3d", "на", "4k", "или", "5g", "60", "fps"]);
+    assert_eq!(words("печать ٣d"), ["печать", "٣", "d"], "by itself, too, charabia cuts it");
+    assert_eq!(words("печать 3 d"), ["печать", "3", "d"]);
+    // A word too long to be stored is none in either place.
+    let long = format!("3{}", "d".repeat(MAX_TERM_BYTES));
+    assert_eq!(words(&long), words(&format!("печать {long}"))[1..]);
+}

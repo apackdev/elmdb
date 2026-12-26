@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BinaryHeap};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read as _, Seek as _, SeekFrom, Write as _};
 
-use charabia::Tokenize;
+use charabia::{Script, Tokenize};
 use elmdb_engine::{EntityKey, FieldId, PackedRow, SystemDbs, TypeId, read_packed_row, scan_type_keys_in_range};
 use elmdb_storage::{KvCursor, KvRead, KvWrite, StorageError, SubDbHandle};
 use elmdb_wire::{CanonicalValue, ElmdbError, ErrorCode, Result};
@@ -79,25 +79,65 @@ struct WrittenWord {
     code: Option<AnalyzedToken>,
 }
 
-/// Splits `text` into charabia's words, one position each, and joins the parts of a camelCase word again.
+/// charabia's words in `text`, which begins at `at` of a longer one
+fn charabia_words(text: &str, at: usize) -> Vec<AnalyzedToken> {
+    text.tokenize()
+        // The ellipsis character comes as the word `...`, which three typed dots are not.
+        .filter(|token| token.is_word() && !token.lemma().chars().all(|c| c == '.'))
+        .map(move |token| AnalyzedToken {
+            term: crate::trigram::fold_case(token.lemma()),
+            position: 0,
+            width: 1,
+            byte_start: at + token.byte_start,
+            byte_end: at + token.byte_end,
+        })
+        .collect()
+}
+
+/// charabia's words in `text`, one position each. Words with nothing between them are read as they are by themselves.
+///
+/// charabia gives a character whose script it doesn't know the script of the one before it, or else after it, however far
+/// that is. Digits are such characters, and ligatures and some letters. So it cuts the `3d` of `печать 3d`.
+fn separate_words(text: &str) -> Vec<AnalyzedToken> {
+    let found = charabia_words(text, 0);
+    let count = found.len();
+    // How many words come before each run that has to be read by itself, how many it is, and where it is in `text`
+    let mut runs = Vec::new();
+    let mut before = 0;
+    for run in found.chunk_by(|prev, next| prev.byte_end == next.byte_start) {
+        let bytes = run[0].byte_start..run[run.len() - 1].byte_end;
+        let alone = &text[bytes.clone()];
+        let of_unknown_script = alone.chars().next().is_some_and(|c| Script::from(c) == Script::Other);
+        // A number is the same beside any script.
+        // mutant-skip: replace && with \|\| in separate_words
+        // mutant-skip: replace < with <= in separate_words
+        // To read more runs by themselves takes time and gives the same words.
+        if of_unknown_script && alone.len() < text.len() && !alone.bytes().all(|b| b.is_ascii_digit()) {
+            runs.push((before, run.len(), bytes));
+        }
+        before += run.len();
+    }
+    let mut words = Vec::with_capacity(count);
+    let mut found = found.into_iter();
+    for (before, len, bytes) in runs {
+        let read = count - found.len();
+        words.extend(found.by_ref().take(before - read));
+        words.extend(charabia_words(&text[bytes.clone()], bytes.start));
+        found.by_ref().take(len).for_each(drop);
+    }
+    words.extend(found);
+    for (position, word) in (0..).zip(&mut words) {
+        word.position = position;
+    }
+    words
+}
+
+/// Splits `text` into separate words, and joins the parts of a camelCase word again.
 ///
 /// A joined word longer than `MAX_TERM_BYTES` cannot be indexed, so its parts are then words of their own.
 /// Only single words may be longer than that in the result.
 fn written_words(text: &str) -> Vec<WrittenWord> {
-    let mut words: Vec<AnalyzedToken> = Vec::new();
-    for token in text.tokenize() {
-        // The ellipsis character comes as the word `...`, which three typed dots are not.
-        if !token.is_word() || token.lemma().chars().all(|c| c == '.') {
-            continue;
-        }
-        words.push(AnalyzedToken {
-            term: crate::trigram::fold_case(token.lemma()),
-            position: words.len() as u32,
-            width: 1,
-            byte_start: token.byte_start,
-            byte_end: token.byte_end,
-        });
-    }
+    let words = separate_words(text);
     let mut out = Vec::with_capacity(words.len());
     let mut start = 0;
     for run in words.chunk_by(|prev, next| is_camel_boundary(text, prev, next)) {

@@ -657,3 +657,32 @@ fn a_returning_type_that_is_still_referenced_has_to_be_named_as_a_target() {
         assert_eq!(db.set_schema(&note_schema(true, &["A"])).unwrap_err().code, ErrorCode::InvalidSchema);
     }
 }
+
+#[test]
+fn applying_a_schema_again_writes_nothing_even_if_it_repeats_a_name() {
+    let base = |ty: Value, rel: Value| {
+        schema(json!({ "types": { "A": ty, "B": { "fields": {} } }, "relations": { "r": rel, "s": {} } }))
+    };
+    let field = |f: Value| json!({ "fields": { "f": f } });
+    let rank = |names: &[&str]| json!({ "fields": {}, "indexes": { "i": { "kind": "rank", "relations": names } } });
+    let ends = |of: &[&str]| json!({ "endpoints": of.iter().map(|s| json!({ "source": s, "target": "B" })).collect::<Vec<_>>() });
+    let cases = [
+        base(rank(&["r", "r"]), json!({})),
+        base(rank(&["s", "r", "s"]), json!({})),
+        base(json!({ "fields": {} }), ends(&["A", "A"])),
+        base(json!({ "fields": {} }), ends(&["B", "A"])),
+        base(field(json!({ "type": "ref", "to": ["B", "A", "B"], "optional": true })), json!({})),
+        base(field(json!({ "type": "enum", "values": ["y", "x", "y"], "optional": true })), json!({})),
+    ];
+    for schema in cases {
+        let dir = tempdir().unwrap();
+        let db = open(dir.path());
+        if db.set_schema(&schema).is_err() {
+            continue;
+        }
+        let seq = db.stats().unwrap().commit_seq;
+        db.set_schema(&schema).unwrap();
+        db.declare_schema(&schema).unwrap();
+        assert_eq!(db.stats().unwrap().commit_seq, seq, "{schema:?}");
+    }
+}

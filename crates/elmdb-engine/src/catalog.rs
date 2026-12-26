@@ -218,6 +218,18 @@ pub struct RawSchema {
     pub relations: BTreeMap<String, RawRelation>,
 }
 
+impl RawSchema {
+    /// Names each relation of a rank index once, as a compiled schema does, so that the two compare equal.
+    pub(crate) fn drop_repeated_relations(&mut self) {
+        for index in self.types.values_mut().flat_map(|ty| ty.indexes.values_mut()) {
+            if let RawIndexKind::Rank { relations, .. } = &mut index.kind {
+                let mut seen = BTreeSet::new();
+                relations.retain(|name| seen.insert(name.clone()));
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Compiled, invariant-bearing schema (integer catalog IDs, persisted in `meta`)
 // ---------------------------------------------------------------------------

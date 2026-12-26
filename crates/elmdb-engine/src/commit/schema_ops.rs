@@ -16,7 +16,11 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
     ///
     /// Installing the schema that is already active writes nothing and keeps the epoch.
     pub fn set_schema(&self, raw: &RawSchema) -> Result<(Arc<CompiledSchema>, SchemaDiff)> {
-        self.apply_schema_evolution(|_| Ok(raw.clone()))
+        self.apply_schema_evolution(|_| {
+            let mut raw = raw.clone();
+            raw.drop_repeated_relations();
+            Ok(raw)
+        })
     }
 
     /// Monotonically merges `partial` into the active schema in one atomic write transaction,

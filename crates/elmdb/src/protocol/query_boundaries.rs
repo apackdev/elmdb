@@ -517,6 +517,49 @@ fn unused_order_index_cannot_expand_tracked_or_upgradable_reads() {
     assert!(db.tracked_watch_changed(1).unwrap());
 }
 
+/// Two types declare `done` in different slots. `A` then drops it, but its rows go on showing the value.
+#[test]
+fn a_mixed_query_sees_the_value_that_a_row_shows_for_a_dropped_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    let optional = |kind: &str| json!({"type":kind,"optional":true});
+    // `name` moves B's `done` to a slot that A doesn't have.
+    for name in [json!({}), json!({"name": optional("string")})] {
+        let mut fields = name.as_object().unwrap().clone();
+        fields.insert("done".into(), optional("boolean"));
+        let schema = |a: serde_json::Value| -> Schema {
+            serde_json::from_value(json!({"types":{"A":{"fields":a},"B":{"fields":fields}}})).unwrap()
+        };
+        db.clear().unwrap();
+        db.set_schema(&schema(json!({"done": optional("boolean"), "n": optional("integer")}))).unwrap();
+        let create = |ty: &str, id: &str, done: Option<bool>| WireOp::Create {
+            type_name: ty.into(),
+            external_id: Some(id.into()),
+            fields: done.map(|done| ("done".into(), CanonicalValue::Bool(done))).into_iter().collect(),
+        };
+        let rows =
+            [("A", "a-yes", Some(true)), ("A", "a-none", None), ("B", "b-no", Some(false)), ("B", "b-none", None)];
+        db.execute_batch(&rows.map(|(ty, id, done)| create(ty, id, done))).unwrap();
+        db.set_schema(&schema(json!({"n": optional("integer")}))).unwrap();
+
+        for source in [json!({"kind":"allEntities"}), json!({"kind":"types","typeNames":["A","B"]})] {
+            let ids = |expr| run_ids(&db, source.clone(), json!([{"kind":"filter","expr":expr}])).unwrap().0;
+            assert_eq!(ids(json!({"op":"eq","field":"done","value":true})), ["a-yes"]);
+            assert_eq!(ids(json!({"op":"isPresent","field":"done"})), ["a-yes", "b-no"]);
+            assert_eq!(ids(json!({"op":"isNull","field":"done"})), ["a-none", "b-none"]);
+            let sorted = json!([{"kind":"orderSlice","by":"field","field":"done","dir":"desc","limit":1}]);
+            assert_eq!(run_ids(&db, source.clone(), sorted).unwrap().0, ["a-yes"]);
+            for terminal in [json!({"kind":"rows"}), json!({"kind":"rows","fields":["done"]})] {
+                let spec = json!({"source":source,"steps":[],"terminal":terminal});
+                let spec = serde_json::from_value(spec).unwrap();
+                let answer = db.execute_query_spec(&spec, ExecBudgets::default()).unwrap();
+                let rows = serde_json::to_value(answer.body).unwrap();
+                assert_eq!(rows["rows"][0]["fields"], json!({"done": true}), "{rows}");
+            }
+        }
+    }
+}
+
 #[test]
 fn mixed_filters_find_archived_fields_even_when_the_live_slot_is_absent() {
     let dir = tempfile::tempdir().unwrap();

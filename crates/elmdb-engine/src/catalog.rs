@@ -615,6 +615,14 @@ impl TypeDef {
     pub fn field_by_id(&self, id: FieldId) -> Option<&FieldDef> {
         self.field_lookup().index_by_id(id).and_then(|idx| self.fields.get(idx))
     }
+
+    /// The field that a row of this type shows as `name`: the declared one, or else the one that was dropped,
+    /// whose values stay stored.
+    pub fn shown_field(&self, name: &str) -> Option<&FieldDef> {
+        let lookup = self.field_lookup();
+        let dropped = || lookup.archived_by_name.get(name)?.first();
+        lookup.active_by_name.get(name).or_else(dropped).and_then(|&idx| self.fields.get(idx))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -849,13 +857,14 @@ impl CompiledSchema {
         field.0 > self.lookup().max_slot
     }
 
+    /// The field of type `ty` that a query reads for `binding`. A row can match only by a value that it also shows.
     pub fn physical_field(&self, ty: TypeId, binding: FieldId) -> Option<FieldId> {
         if !self.is_query_binding(binding) {
             return Some(binding);
         }
         let idx = usize::from((u16::MAX - 1).checked_sub(binding.0)?);
         let name = self.lookup().alias_names.get(idx)?;
-        self.type_by_id(ty)?.field_by_name(name).map(|f| f.id)
+        self.type_by_id(ty)?.shown_field(name).map(|f| f.id)
     }
 
     pub fn projects_field(&self, ty: TypeId, mask: &FieldMask, slot: FieldId) -> bool {
@@ -866,8 +875,7 @@ impl CompiledSchema {
             || (self.types.len() > 1
                 && self
                     .type_by_id(ty)
-                    .and_then(|t| t.field_by_id(slot))
-                    .filter(|f| !f.archived)
+                    .and_then(|t| t.field_by_id(slot).filter(|f| t.shown_field(&f.name).is_some_and(|s| s.id == slot)))
                     .and_then(|f| self.query_field(&f.name))
                     .is_some_and(|id| mask.contains(id)))
     }
@@ -4216,7 +4224,7 @@ mod capability_tests {
     }
 
     #[test]
-    fn a_shared_binding_projects_the_live_field_of_that_name_in_each_type() {
+    fn a_shared_binding_projects_the_field_that_each_type_shows_by_that_name() {
         let text = || FieldKind::String;
         let doc = vec![field_def(1, "title", text(), false), field_def(2, "note", text(), true)];
         let task = vec![field_def(1, "note", text(), false), field_def(2, "title", text(), false)];
@@ -4228,8 +4236,10 @@ mod capability_tests {
             [(1, 1), (1, 2), (2, 1), (2, 2)].map(|(ty, slot)| schema.projects_field(TypeId(ty), &mask, FieldId(slot)))
         };
         assert_eq!(projected(&schema, schema.query_field("title").unwrap()), [true, false, false, true]);
-        // Doc's own `note` is archived, so the name means only Task's.
-        assert_eq!(projected(&schema, schema.query_field("note").unwrap()), [false, false, true, false]);
+        // Doc has dropped its `note`, but its rows go on showing the values.
+        let note = schema.query_field("note").unwrap();
+        assert_eq!(projected(&schema, note), [false, true, true, false]);
+        assert_eq!([1, 2].map(|ty| schema.physical_field(TypeId(ty), note)), [Some(FieldId(2)), Some(FieldId(1))]);
         // A stored ID selects itself, whatever the type calls it.
         assert_eq!(projected(&schema, FieldId(2)), [false, true, false, true]);
         assert_eq!(projected(&schema_of(vec![doc]), FieldId(2)), [false, true, false, true]);

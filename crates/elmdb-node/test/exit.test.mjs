@@ -155,6 +155,77 @@ test('process.exit() in a callback of a unit, a read or a hook ends at once, and
   }
 });
 
+test('process.exit() in a callback ends the process while a flush, a rebuild, a sync or an open waits for that callback', async (t) => {
+  const { promisify } = await import('node:util');
+  const run = promisify((await import('node:child_process')).execFile);
+  const calls = {
+    'a transact': `db.transact(() => { create('lost'); leave(); });`,
+    'a hook': `db.registerBeforeCommit(null, leave); create('lost');`,
+  };
+  // An open waits for the writer when it changes the schema.
+  const jobs = ['db.flushAsync()', 'db.rebuildAsync()', 'db.syncAsync()', 'Database.openAsync(db.path, { schema: { types: { Other: { fields: {} } } } })'];
+  await Promise.all(jobs.flatMap((job) => Object.entries(calls).map(async ([name, call]) => {
+    const dir = mkdtempSync(join(tmpdir(), 'elmdb-exit-writer-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const ran = run(process.execPath, ['-e', [
+      `const { Database } = require(${JSON.stringify(binding)});`,
+      `const { buildWireBatch } = require(${JSON.stringify(clientPath)});`,
+      `const db = Database.open(${JSON.stringify(dir)}, { schema: { types: { Note: { fields: {} } } } });`,
+      `const create = (id) => db.executeWireBatch(buildWireBatch((b) => { b.create('Note', {}, id); }));`,
+      // Long enough for the job to start, and to wait for the callback's write.
+      'const leave = () => { const until = Date.now() + 200; while (Date.now() < until); process.exit(7); };',
+      `create('kept');`,
+      // One for each of the threads that such jobs have, and one that waits for a thread.
+      `for (let i = 0; i < 5; i++) ${job};`,
+      call,
+    ].join('\n')], { timeout: 20_000, killSignal: 'SIGKILL' });
+    await assert.rejects(ran, (error) => {
+      assert.equal(error.code, 7, `${job} beside ${name}: ${error.message}`);
+      return true;
+    });
+    const db = Database.open(dir);
+    try {
+      assert.deepEqual([db.get('kept')?.id, db.get('lost')], ['kept', null], `${job} beside ${name}`);
+    } finally {
+      db.close();
+    }
+  })));
+});
+
+test('a worker that ends while it flushes, rebuilds and syncs leaves a database that opens clean', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'elmdb-exit-worker-'));
+  let db;
+  t.after(() => {
+    db?.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  // A crash as the worker's environment goes would end this child.
+  runChild(['-e', [
+    `const { Worker } = require('node:worker_threads');`,
+    'let ended = 0;',
+    'const start = () => {',
+    `  const worker = new Worker(${JSON.stringify([
+      `const { Database } = require(${JSON.stringify(binding)});`,
+      `const { buildWireBatch } = require(${JSON.stringify(clientPath)});`,
+      `const text = { kind: 'text', fields: [['title', 1]] };`,
+      `const Note = { fields: { title: { type: 'string' } }, indexes: { text } };`,
+      `const db = Database.open(${JSON.stringify(dir)}, { schema: { types: { Note } } });`,
+      `db.executeWireBatch(buildWireBatch((b) => { for (let i = 0; i < 100; i++) b.create('Note', { title: 'word ' + i }); }));`,
+      `for (const job of ['flushAsync', 'rebuildAsync', 'syncAsync']) db[job]().catch(() => {});`,
+      `require('node:worker_threads').parentPort.postMessage('running');`,
+      'setInterval(() => {}, 1000);',
+    ].join('\n'))}, { eval: true });`,
+    '  worker.once("error", (error) => { throw error; });',
+    '  worker.once("message", () => worker.terminate());',
+    '  worker.once("exit", () => { if (++ended < 5) start(); });',
+    '};',
+    'start();',
+  ].join('\n')]);
+  db = Database.open(dir);
+  assert.deepEqual(db.check().mismatches, []);
+  assert.deepEqual(db.stats().typeCounts, { Note: 500 });
+});
+
 test('handles that ran async jobs are collected by V8 once dropped', (t) => {
   const said = {};
   const calls = {

@@ -133,12 +133,6 @@ pub fn prepare_close_at_exit(env: &Env) -> Result<ExitRegistrar> {
     Ok(ExitRegistrar { opened })
 }
 
-/// Keeps `db` to be closed as its environment or the process ends, if it is still open then
-pub fn close_at_exit(env: &Env, db: &Arc<elmdb::Database>) -> Result<()> {
-    prepare_close_at_exit(env)?.register(db);
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

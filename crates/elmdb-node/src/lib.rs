@@ -10,7 +10,6 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::ThreadId;
@@ -46,11 +45,11 @@ mod read_view;
 pub use cancel::QueryAsyncOptions;
 pub(crate) use codec::{canonical_answer_to_js, json_value_to_js};
 use codec::{raw_utf8_str, set_own_prop_utf8};
-pub use database::{Database, OpenTask};
+pub use database::Database;
 use hooks::clear_pending_exception;
 pub use options::{NextDueWatch, OpenOptions, TransactOptions, WatchPolicyOptions, WatchRegistration, WatchRerun};
 
-use jobs::Job;
+use jobs::{Job, Writers};
 use panics::{Health, Held, guarded};
 
 /// An elmdb error code exposed as `error.code` in JavaScript, with what else elmdb knows about the error: the part of an

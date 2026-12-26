@@ -84,7 +84,7 @@ pub(super) fn run_ro_loop(
                 reply.send(txn.is_integer_key(db));
             }
             RoCmd::ChangedSince { type_ids, position, upper_seq, limit, reply } => {
-                reply.send(store.feed_unreadable_through(position.sequence).and_then(|unreadable| {
+                reply.send(store.feed_unreadable_through(&position).and_then(|unreadable| {
                     changed_since_snap(snap, &type_ids, &position, upper_seq, limit, unreadable)
                 }));
             }

@@ -448,10 +448,10 @@ pub(super) fn run_lazy_unit_loop(
                 // borrow it again, and knows itself which commits its history holds.
                 let unreadable = if state.upgraded_commit_seq.is_some() {
                     state
-                        .run_write_hw(|tx| Ok(tx.holds(position.sequence)?))
+                        .run_write_hw(|tx| Ok(tx.holds(position.read_through()?)?))
                         .map(|held| if held { store.known_trimmed_through() } else { Some(position.sequence) })
                 } else {
-                    store.feed_unreadable_through(position.sequence)
+                    store.feed_unreadable_through(&position)
                 };
                 let Some(u) = state.unit.as_mut() else {
                     reply.send(Err(HardwoodError::Closed));

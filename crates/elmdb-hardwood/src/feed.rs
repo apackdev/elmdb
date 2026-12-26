@@ -77,7 +77,7 @@ impl FeedTypeMask {
 pub struct ChangedPosition {
     /// Commit sequence number (`Seq::NONE` = start of history).
     pub sequence: Seq,
-    /// Optional in-commit `"{type_id:04x}:{entity_id}"` continuation key when a single commit spans pages.
+    /// Where a page ended within that commit, and which commit was the newest when it was read. Opaque to callers.
     pub key: Option<String>,
 }
 
@@ -86,9 +86,19 @@ impl ChangedPosition {
     pub const fn at(sequence: Seq) -> Self {
         Self { sequence, key: None }
     }
+
+    /// The newest commit whose data the reader may have taken. A page that is not the last ends at an older commit than
+    /// the one that its entities were read at.
+    pub(crate) fn read_through(&self) -> Result<Seq, HardwoodError> {
+        let key = self.key.as_deref().map(ContinuationKey::parse).transpose()?;
+        Ok(key.and_then(|key| key.read_at).map_or(self.sequence, |read_at| read_at.max(self.sequence)))
+    }
 }
 
 /// Page returned by `changed_since` (`api-decisions.md` §14 `ChangedEntities`).
+///
+/// A reader that keeps a copy outside the database must read the entities of a page in the snapshot that the page came
+/// from. A later snapshot can show a newer commit. If a recovery then loses that commit, no page says so.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangedEntities {
     /// Non-destroyed mutated entity IDs in `(Seq, TypeId, entity_id)` order.
@@ -143,18 +153,37 @@ pub fn decode_feed_value(raw: &[u8]) -> Result<bool, HardwoodError> {
     }
 }
 
-fn format_continuation_key(type_id: u16, entity_id: &str) -> String {
-    format!("{type_id:04x}:{entity_id}")
+/// `{type_id:04x}@{read_at:016x}:{entity_id}`. Keys without `@{read_at}` come from older versions.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ContinuationKey<'a> {
+    type_id: u16,
+    /// The newest commit of the snapshot that the page was read in.
+    read_at: Option<Seq>,
+    entity_id: &'a str,
 }
 
-pub(crate) fn parse_continuation_key(key: &str) -> Result<(u16, &str), HardwoodError> {
-    let bytes = key.as_bytes();
-    if bytes.len() < 5 || bytes[4] != b':' || !bytes[..4].iter().all(u8::is_ascii_hexdigit) {
-        return Err(HardwoodError::InvalidArgument(format!("invalid changedSince continuation key '{key}'")));
+impl<'a> ContinuationKey<'a> {
+    pub(crate) fn parse(key: &'a str) -> Result<Self, HardwoodError> {
+        Self::parts(key)
+            .ok_or_else(|| HardwoodError::InvalidArgument(format!("invalid changedSince continuation key '{key}'")))
     }
-    let type_id = u16::from_str_radix(&key[..4], 16)
-        .map_err(|_| HardwoodError::InvalidArgument(format!("invalid changedSince continuation key '{key}'")))?;
-    Ok((type_id, &key[5..]))
+
+    fn parts(key: &'a str) -> Option<Self> {
+        let hex = |digits: &str, len: usize| {
+            let valid = digits.len() == len && digits.bytes().all(|b| b.is_ascii_hexdigit());
+            valid.then(|| u64::from_str_radix(digits, 16).ok()).flatten()
+        };
+        let (place, entity_id) = key.split_once(':')?;
+        let (type_id, read_at) = match place.split_once('@') {
+            Some((type_id, read_at)) => (type_id, Some(u64_to_seq(hex(read_at, 16)?))),
+            None => (place, None),
+        };
+        Some(Self { type_id: u16::try_from(hex(type_id, 4)?).ok()?, read_at, entity_id })
+    }
+
+    fn format(type_id: u16, read_at: Seq, entity_id: &str) -> String {
+        format!("{type_id:04x}@{:016x}:{entity_id}", seq_to_u64(read_at))
+    }
 }
 
 /// Records same-commit entity deltas into `TREE_FEED` keyed by `(BE(commit_seq), BE(type_id), entity_id)`.
@@ -234,13 +263,13 @@ fn position_is_pruned(position: &ChangedPosition, feed_deleted_through: Seq) -> 
 type KeyRange = (Bound<Vec<u8>>, Bound<Vec<u8>>);
 
 fn position_bounds(position: &ChangedPosition, upper_seq: Seq) -> Result<Option<KeyRange>, HardwoodError> {
-    if position.sequence > upper_seq {
+    if position.read_through()? > upper_seq {
         return Ok(None);
     }
     let lower = match &position.key {
         Some(k) => {
-            let (tid, eid) = parse_continuation_key(k)?;
-            Bound::Excluded(encode_feed_key(position.sequence, tid, eid))
+            let key = ContinuationKey::parse(k)?;
+            Bound::Excluded(encode_feed_key(position.sequence, key.type_id, key.entity_id))
         }
         None => {
             let Some(next_u64) = seq_to_u64(position.sequence).checked_add(1) else {
@@ -268,9 +297,7 @@ pub fn changed_since_snap(
     if limit == 0 {
         return Err(HardwoodError::InvalidArgument("changedSince limit must be > 0".to_owned()));
     }
-    if let Some(ref k) = position.key {
-        let _ = parse_continuation_key(k)?;
-    }
+    position.read_through()?;
     let deleted_through = read_feed_deleted_through_snap(snap)?;
     if position_is_pruned(position, deleted_through)
         || known_trimmed_through.is_some_and(|trimmed| position.sequence <= trimmed)
@@ -308,13 +335,11 @@ pub fn changed_since_tx(
     if limit == 0 {
         return Err(HardwoodError::InvalidArgument("changedSince limit must be > 0".to_owned()));
     }
-    if let Some(ref k) = position.key {
-        let _ = parse_continuation_key(k)?;
-    }
+    let read_through = position.read_through()?;
     let deleted_through = read_feed_deleted_through_tx(tx)?;
     if position_is_pruned(position, deleted_through)
         || known_trimmed_through.is_some_and(|trimmed| position.sequence <= trimmed)
-        || !tx.holds(position.sequence)?
+        || !tx.holds(read_through)?
     {
         return Ok(ChangedEntities {
             ids: Vec::new(),
@@ -343,8 +368,9 @@ fn scan_feed_bounded(
 ) -> Result<ChangedEntities, HardwoodError> {
     let mask = FeedTypeMask::from_slice(type_ids);
     let bounds = position_bounds(position, upper_seq)?;
-    // Never rewind `next` below `position` when `position.sequence > upper_seq`.
-    let end_next = if position.sequence > upper_seq { position.clone() } else { ChangedPosition::at(upper_seq) };
+    // Never rewind `next` below what the reader has.
+    let ahead = position.read_through()? > upper_seq;
+    let end_next = if ahead { position.clone() } else { ChangedPosition::at(upper_seq) };
     let Some((mut lower, upper)) = bounds else {
         return Ok(ChangedEntities {
             ids: Vec::new(),
@@ -352,7 +378,7 @@ fn scan_feed_bounded(
             destroyed: Vec::new(),
             done: true,
             next: end_next,
-            complete: position.sequence <= upper_seq,
+            complete: !ahead,
         });
     };
     if mask.is_empty() {
@@ -397,7 +423,7 @@ fn scan_feed_bounded(
                     done: false,
                     next: ChangedPosition {
                         sequence: next_seq,
-                        key: Some(format_continuation_key(next_tid, &next_eid)),
+                        key: Some(ContinuationKey::format(next_tid, upper_seq, &next_eid)),
                     },
                     complete: true,
                 });
@@ -505,9 +531,9 @@ impl FeedJournal<'_> {
 
 impl HardwoodStore {
     /// Read-only media have no journal. They rely on the durable feed watermark.
-    pub(crate) fn feed_unreadable_through(&self, since: Seq) -> Result<Option<Seq>, HardwoodError> {
+    pub(crate) fn feed_unreadable_through(&self, position: &ChangedPosition) -> Result<Option<Seq>, HardwoodError> {
         match self.feed_journal()? {
-            Some(journal) => journal.unreadable_through(since),
+            Some(journal) => journal.unreadable_through(position.read_through()?),
             None => Ok(None),
         }
     }
@@ -524,41 +550,13 @@ impl HardwoodStore {
         if limit == 0 {
             return Err(HardwoodError::InvalidArgument("changedSince limit must be > 0".to_owned()));
         }
-        if let Some(ref k) = position.key {
-            let _ = parse_continuation_key(k)?;
-        }
         // Check retention outside the writer, including the initial position after a trim.
-        let unreadable = self.feed_unreadable_through(position.sequence)?;
-        if unreadable.is_some_and(|seq| position.sequence <= seq) {
-            return Ok(ChangedEntities {
-                ids: Vec::new(),
-                sequences: Vec::new(),
-                destroyed: Vec::new(),
-                done: true,
-                next: position.clone(),
-                complete: false,
-            });
-        }
-        let (mut page, snap_seq) = self.read(|snap| {
-            // `snap` is snapshot-isolated at `snap_seq`, so scanning up to `u64::MAX` never
-            // observes rows beyond `snap_seq`; we validate `position.sequence <= snap_seq` below.
-            changed_since_snap(snap, type_ids, position, u64_to_seq(u64::MAX), limit, unreadable)
+        let unreadable = self.feed_unreadable_through(position)?;
+        // A position ahead of the snapshot, of a commit that a recovery lost for example, is incomplete.
+        let (page, _) = self.read(|snap| {
+            let newest = snap.seq()?;
+            changed_since_snap(snap, type_ids, position, newest, limit, unreadable)
         })?;
-        // If `position.sequence` is ahead of `snap_seq` (e.g., rolled back by crash recovery or
-        // fabricated from a lost epoch), signal `complete: false` instead of rewinding `next`.
-        if position.sequence > snap_seq {
-            return Ok(ChangedEntities {
-                ids: Vec::new(),
-                sequences: Vec::new(),
-                destroyed: Vec::new(),
-                done: true,
-                next: position.clone(),
-                complete: false,
-            });
-        }
-        if page.complete && page.done && page.next.key.is_none() {
-            page.next.sequence = snap_seq;
-        }
         Ok(page)
     }
 
@@ -864,13 +862,31 @@ mod tests {
         assert!(matches!(decode_feed_value(&[0x00]), Err(HardwoodError::Corrupted(_))));
         assert!(matches!(decode_feed_value(&[0x03]), Err(HardwoodError::Corrupted(_))));
 
-        let cont = format_continuation_key(0x00ab, "ent:99");
-        assert_eq!(cont, "00ab:ent:99");
-        assert_eq!(parse_continuation_key(&cont).unwrap(), (0x00ab, "ent:99"));
-        assert_eq!(parse_continuation_key("0001:").unwrap(), (1, ""));
-        for bad in ["", "0001", "000g:a", "+001:a", "-001:a", "0001x", "0001-a"] {
+        let read_at = Seq::new(3, 0x2a);
+        let cont = ContinuationKey::format(0x00ab, read_at, "ent:@99");
+        assert_eq!(cont, "00ab@000000030000002a:ent:@99");
+        let parsed = |type_id, read_at, entity_id| ContinuationKey { type_id, read_at, entity_id };
+        assert_eq!(ContinuationKey::parse(&cont).unwrap(), parsed(0x00ab, Some(read_at), "ent:@99"));
+        assert_eq!(ContinuationKey::parse("00ab:ent:99").unwrap(), parsed(0x00ab, None, "ent:99"));
+        assert_eq!(ContinuationKey::parse("0001:").unwrap(), parsed(1, None, ""));
+        for bad in [
+            "",
+            "0001",
+            "000g:a",
+            "+001:a",
+            "-001:a",
+            "0001x",
+            "0001-a",
+            "1:a",
+            "00001:a",
+            "0001@:a",
+            "0001@2a:a",
+            "0001@+00000030000002a:a",
+            "@000000030000002a:a",
+            "0001@000000030000002a",
+        ] {
             assert!(
-                matches!(parse_continuation_key(bad), Err(HardwoodError::InvalidArgument(_))),
+                matches!(ContinuationKey::parse(bad), Err(HardwoodError::InvalidArgument(_))),
                 "bad continuation key {bad:?} must fail"
             );
         }

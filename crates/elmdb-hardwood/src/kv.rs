@@ -686,7 +686,7 @@ impl<'s> HardwoodSnapTxn<'s> {
         limit: usize,
     ) -> Result<ChangedEntities, HardwoodError> {
         let unreadable = match self.feed_journal {
-            Some(journal) => journal.unreadable_through(position.sequence)?,
+            Some(journal) => journal.unreadable_through(position.read_through()?)?,
             None => None,
         };
         self.snap()?.changed_since(type_ids, position, upper_seq, limit, unreadable)

@@ -203,6 +203,9 @@ pub(super) fn apply_deferred(tx: &mut Tx<'_, '_>, writes: &[DeferredWrite]) -> R
 }
 
 pub(super) enum WriteCmd {
+    /// Fails the storage thread as a bug would.
+    #[cfg(test)]
+    Panic,
     StartedNonEmpty {
         reply: ReplyTx<Result<bool, HardwoodError>>,
     },
@@ -376,6 +379,8 @@ impl WriteCmd {
     /// Answers the command with the failure of an earlier write.
     pub(super) fn refuse(self, why: &UnitPoison) {
         match self {
+            #[cfg(test)]
+            Self::Panic => {}
             Self::Apply { reply, .. } => {
                 if let Some(reply) = reply {
                     reply.refuse(why);

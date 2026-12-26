@@ -2332,3 +2332,23 @@ fn a_thread_is_in_a_callback_only_until_it_returns() {
     assert!(unwound.is_err());
     assert_eq!(within(), (false, false), "a panic ends it as well");
 }
+
+#[test]
+fn a_write_whose_thread_died_gets_an_error_and_no_silence() {
+    for lazy in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HardwoodKvStore::open(dir.path(), false).unwrap();
+        let (say, said) = std::sync::mpsc::channel();
+        // Not joined: without an answer it would wait for ever.
+        std::thread::spawn(move || {
+            let mut write = if lazy { store.begin_lazy_write() } else { store.begin_write() }.unwrap();
+            let tree = write.open_subdb("kv", DbFlags::DEFAULT).unwrap();
+            write.unit_queue.send(WriteCmd::Panic).unwrap();
+            let answers = [write.del(tree, b"k").map(drop), write.get(tree, b"k").map(drop), write.commit().map(drop)];
+            say.send((answers, store.committed().map(drop))).unwrap();
+        });
+        let (answers, after) = said.recv_timeout(Duration::from_secs(20)).expect("an answer");
+        assert!(answers.iter().all(|answer| matches!(answer, Err(StorageError::Closed))), "{lazy}: {answers:?}");
+        assert!(matches!(after, Err(HardwoodError::Closed)), "{after:?}");
+    }
+}

@@ -344,10 +344,10 @@ pub(super) fn store_options(feed_cap_segments: Option<u64>, test_no_sync: bool) 
     options
 }
 
-/// A caller still sending to a snapshot whose thread is gone would wait for an answer that never comes.
-struct CloseOnExit<'a>(&'a Queue<RoCmd>);
+/// A caller still sending to a snapshot or a write whose thread is gone would wait for an answer that never comes.
+pub(super) struct CloseOnExit<'a, T>(pub(super) &'a Queue<T>);
 
-impl Drop for CloseOnExit<'_> {
+impl<T> Drop for CloseOnExit<'_, T> {
     fn drop(&mut self) {
         let _ = self.0.close_and_drain();
     }

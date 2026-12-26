@@ -723,6 +723,8 @@ pub(super) fn run_lazy_unit_loop(
                 }
                 return false;
             }
+            #[cfg(test)]
+            WriteCmd::Panic => std::panic::resume_unwind(Box::new("in a unit")),
             WriteCmd::AbortRoot => {
                 state.abort_inner();
                 return false;

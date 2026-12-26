@@ -320,6 +320,8 @@ pub(super) fn run_write_loop(
                 }
                 return Ok(WriteLoopExit::CommitRoot(reply));
             }
+            #[cfg(test)]
+            WriteCmd::Panic => std::panic::resume_unwind(Box::new("in a write")),
             WriteCmd::AbortRoot => {
                 return Err(WriteLoopErr::AbortRoot);
             }
@@ -513,6 +515,7 @@ pub(super) fn run_actor_thread(
         let mut published = false;
         match cmd {
             ActorCmd::BeginWrite { unit_queue, reply } => {
+                let _close = CloseOnExit(&unit_queue);
                 if read_only {
                     reply.send(Err(StorageError::ReadOnly));
                     continue;
@@ -588,6 +591,7 @@ pub(super) fn run_actor_thread(
                 }
             }
             ActorCmd::BeginLazyUnit { unit_queue, reply } => {
+                let _close = CloseOnExit(&unit_queue);
                 if read_only {
                     reply.send(Err(StorageError::ReadOnly));
                     continue;

@@ -673,19 +673,19 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
       expect(w2Errors).toHaveLength(1);
     }
 
-    // 2. Handle-fatal PANICKED or CLOSED thrown directly from nextDueWatch (pump-level read)
+    // 2. Handle-fatal PANICKED or CLOSED thrown directly from tickWatches (pump-level read)
     //    must also fail-stop, notify every active watch's onError, clear timers, and fire onSettled!
     for (const pumpCode of ['PANICKED', 'CLOSED'] as const) {
       const clock = createFakeClock(30_000);
       const handle = temps.open({ schema: watchSchema });
       const realDb = handle.database;
-      let latchNextDue = false;
+      let latchTick = false;
       const wrappedDb = new Proxy(realDb, {
         get(target, prop, receiver) {
           const value = Reflect.get(target, prop, receiver);
           if (typeof value !== 'function') return value;
           return (...args: unknown[]) => {
-            if (latchNextDue && (prop === 'nextDueWatch' || prop === 'watchesSettled' || prop === 'tickWatches')) {
+            if (latchTick && (prop === 'watchesSettled' || prop === 'tickWatches')) {
               throw new EarsError(pumpCode, `pump-level ${pumpCode}`);
             }
             return (value as (...a: unknown[]) => unknown).apply(target, args);
@@ -704,7 +704,7 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
       engine.watches.onSettled(() => {
         settled++;
       });
-      latchNextDue = true;
+      latchTick = true;
       clock.advance(10);
       expect(errs).toHaveLength(1);
       expect(errs[0]!.code).toBe(pumpCode);
@@ -964,7 +964,7 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
     expect(engine.watches.settled()).toBe(true);
     w.stop();
 
-    // 2. Throwing clock.now() right after nextDueWatch() calls abortWatchRun so watch never wedges!
+    // 2. Throwing clock.now() right after beginWatchRun() calls abortWatchRun so watch never wedges!
     const baseClock = createFakeClock(80_000);
     let armClockThrowOnce = true;
     let throwOnNextNow = false;
@@ -984,14 +984,14 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
     let abortCalls = 0;
     const wrappedDb2 = new Proxy(rawDb2, {
       get(target, prop, receiver) {
-        if (prop === 'nextDueWatch') {
-          return (nowMs: number, elapsedMs: number) => {
-            const res = target.nextDueWatch(nowMs, elapsedMs);
-            if (armClockThrowOnce && res.watchId !== undefined) {
+        if (prop === 'beginWatchRun') {
+          return (watchId: number) => {
+            const began = target.beginWatchRun(watchId);
+            if (armClockThrowOnce && began) {
               armClockThrowOnce = false;
               throwOnNextNow = true;
             }
-            return res;
+            return began;
           };
         }
         if (prop === 'abortWatchRun') {
@@ -1014,7 +1014,7 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
     const w2 = engine2.query.of('Task').watchCount((c) => counts2.push(c), { minGapMs: 0, adaptiveMultiplier: 0 });
     expect(counts2).toEqual([0]);
     engine2.create('Task', { title: 'after-clock-throw', done: false });
-    // Run flushSync once: nextDueWatch succeeds, then clock.now() at runStart throws -> abortWatchRun runs!
+    // Run flushSync once: beginWatchRun succeeds, then clock.now() at runStart throws -> abortWatchRun runs!
     baseClock.advance(10);
     engine2.watches.flushSync(baseClock.now());
     expect(abortCalls).toBe(1);
@@ -1427,6 +1427,66 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
     w6.stop();
   });
 
+  it('runs all due watches from one list, with an observer or a second engine, and keeps their order', () => {
+    for (const shared of [false, true]) {
+      const clock = createFakeClock();
+      const { database } = temps.open({ schema: watchSchema });
+      const native = countNativeCalls(database);
+      const engine = createEarsEngine({ database, clock, ...(!shared && { observer: { start: () => () => {} } }) });
+      const other = createEarsEngine({ database, clock });
+      const theirs: number[] = [];
+      if (shared) other.query.of('Task').watchCount((count) => theirs.push(count), { minGapMs: 0, adaptiveMultiplier: 0 });
+      const ran: number[] = [];
+      const watches = Array.from({ length: 200 }, (_, i) => engine.query.of('Task').watchCount(() => {
+        ran.push(i);
+        // One that is stopped while it is in the list doesn't run, and one that a callback makes due again does.
+        if (i === 10) watches[20]!.stop();
+        if (i === 199 && ran.length < 300) engine.create('Task', { title: 'again', done: false });
+      }, { immediate: false, minGapMs: 0, adaptiveMultiplier: 0 }));
+      engine.create('Task', { title: 'a', done: false });
+      native.reset();
+      engine.watches.flushSync();
+      const once = Array.from({ length: 200 }, (_, i) => i).filter((i) => i !== 20);
+      expect(ran).toEqual([...once, ...once]);
+      expect(native.calls['beginWatchRun']).toBe(398);
+      // As many as there are lists, and some to find that nothing is left.
+      expect(native.calls['tickWatches']).toBeLessThan(10);
+      expect(theirs).toEqual(shared ? [0] : []);
+      clock.advance(10);
+      expect(theirs).toEqual(shared ? [0, 2] : []);
+      expect(engine.watches.settled()).toBe(true);
+    }
+  });
+
+  it('runs healthy watches once each beside many that fail, without asking for the due ones after each failure', () => {
+    const clock = createFakeClock();
+    const { database } = temps.open({ schema: watchSchema });
+    const native = countNativeCalls(database);
+    const failing = new Set<number>();
+    const rerun = database.rerunWatch.bind(database);
+    database.rerunWatch = (watchId, ...rest) => {
+      if (failing.has(watchId)) throw new EarsError('IO', 'disk unplugged');
+      return rerun(watchId, ...rest);
+    };
+    const errors: string[] = [];
+    const engine = createEarsEngine({ database, clock, onWatchError: (error) => errors.push(error.message) });
+    const counts = Array.from({ length: 100 }, () => [] as number[]);
+    counts.forEach((seen, i) => {
+      const watch = engine.query.of('Task').watchCount((count) => seen.push(count), { minGapMs: 0, adaptiveMultiplier: 0 });
+      if (i % 2 === 0) failing.add(watch.id);
+    });
+    engine.create('Task', { title: 'a', done: false });
+    native.reset();
+    engine.watches.flushSync();
+    expect(errors).toHaveLength(50);
+    expect(counts.filter((seen) => seen.length === 2)).toHaveLength(50);
+    expect(native.calls['tickWatches']).toBeLessThan(10);
+    failing.clear();
+    clock.advance(100);
+    expect(counts.every((seen) => seen.join() === '0,1')).toBe(true);
+    expect(errors).toHaveLength(50);
+  });
+
   it('goes on with watches when the clock is set back or ahead, and does not wait for it to return', () => {
     const minute = 60_000;
     const day = 24 * 60 * minute;
@@ -1727,10 +1787,10 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
     let failTick = false;
     const flakyDb = new Proxy(handle2.database, {
       get(target, prop) {
-        if (prop === 'nextDueWatch') {
-          return (nowMs: number, elapsedMs: number) => {
+        if (prop === 'beginWatchRun') {
+          return (watchId: number) => {
             if (failTick) throw new EarsError('PANICKED', 'fatal pump failure');
-            return target.nextDueWatch(nowMs, elapsedMs);
+            return target.beginWatchRun(watchId);
           };
         }
         const val = Reflect.get(target, prop, target);

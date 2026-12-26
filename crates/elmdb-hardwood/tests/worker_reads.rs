@@ -208,3 +208,62 @@ fn any_number_of_workers_read_through_a_bounded_number_of_handles() {
     assert!((2..=5).contains(&handles), "{handles} handles are open");
     store.close();
 }
+
+#[test]
+fn reads_of_a_read_only_database_hold_up_neither_the_owner_nor_each_other() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let writer = HardwoodKvStore::open(dir.path(), false).expect("open");
+    put(&writer, b"k", b"old");
+    let store = HardwoodKvStore::open(dir.path(), true).expect("open read-only");
+    let items =
+        store.begin_read().expect("read").open_subdb_ro("items", DbFlags::DEFAULT).expect("items").expect("there");
+    let value = |store: &HardwoodKvStore| {
+        store.with_read(|snap| Ok::<_, StorageError>(snap.get(items, b"k")?.expect("k").into_owned())).expect("read")
+    };
+
+    let reads = [read_on_a_worker(&store, items), read_on_a_worker(&store, items)];
+    put(&writer, b"k", b"new");
+    let head = store.committed().expect("the newest commit, whoever is reading");
+    assert_eq!(head, writer.committed().expect("head"));
+    // Whoever has asked for the newest commit is not shown anything older on another thread.
+    std::thread::scope(|scope| scope.spawn(|| assert_eq!(value(&store), b"new")).join().expect("join"));
+    assert_eq!(value(&store), b"new");
+    let copy = tempfile::tempdir().expect("tempdir");
+    store.backup_to(copy.path().join("backup")).expect("back up");
+
+    for OpenRead { let_go, began: _, thread } in reads {
+        let_go.send(()).expect("still reading");
+        assert_eq!(thread.join().expect("join").expect("read"), (b"old".to_vec(), b"old".to_vec(), true));
+    }
+    store.close();
+    writer.close();
+}
+
+#[test]
+fn a_read_only_database_never_goes_back_in_time_from_one_thread_to_another() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let writer = HardwoodKvStore::open(dir.path(), false).expect("open");
+    put(&writer, b"k", b"0");
+    let store = HardwoodKvStore::open(dir.path(), true).expect("open read-only");
+    let items =
+        store.begin_read().expect("read").open_subdb_ro("items", DbFlags::DEFAULT).expect("items").expect("there");
+    let at = || store.with_read(|snap| Ok::<_, StorageError>(snap.txnid())).expect("read");
+    let on_a_worker = || std::thread::scope(|scope| scope.spawn(at).join().expect("join"));
+
+    let mut newest = at();
+    for round in 0..8u8 {
+        put(&writer, b"k", &[round]);
+        // One more thread serves each read that begins while those before it are open, and opens the newest snapshot.
+        let open: Vec<_> = (0..round % 4).map(|_| read_on_a_worker(&store, items)).collect();
+        for read in [on_a_worker(), at(), on_a_worker(), at()] {
+            assert!(read >= newest, "{read} after {newest}");
+            newest = read;
+        }
+        for OpenRead { let_go, began: _, thread } in open {
+            let_go.send(()).expect("still reading");
+            thread.join().expect("join").expect("read");
+        }
+    }
+    store.close();
+    writer.close();
+}

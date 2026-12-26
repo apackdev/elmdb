@@ -2,8 +2,8 @@
 //!
 //! A `hardwood::Db` stays on the thread that opened it, and a snapshot is read by one thread from its beginning to its
 //! end. If the owner thread's actor served the snapshots of every worker, one long query, check or backup would hold up
-//! each write queued behind it. These threads open the database for themselves, so the actor is free to write while
-//! they read.
+//! each write queued behind it, and each question about the newest commit. These threads open the database for
+//! themselves, so the actor is free while they read.
 
 use super::*;
 use crate::journal::LastReading;
@@ -22,12 +22,48 @@ pub(super) enum ReaderCmd {
 #[derive(Clone)]
 pub(super) struct ReaderSource {
     pub(super) dir: PathBuf,
+    pub(super) read_only: bool,
     pub(super) feed_cap_segments: Option<u64>,
     pub(super) test_no_sync: bool,
     pub(super) registry: Arc<RwLock<SubDbRegistry>>,
     pub(super) known_trimmed_through: Arc<Mutex<Option<Seq>>>,
     pub(super) last_reading: Arc<LastReading>,
     pub(super) epoch_gen: Arc<AtomicU64>,
+    pub(super) newest_shown: Arc<NewestShown>,
+}
+
+/// The newest commit that a read-only handle of this database has shown.
+///
+/// Such a handle keeps to the snapshot it was opened at. One that is behind opens another before it reads, so a caller
+/// that asks on one thread after the other never goes back in time.
+#[derive(Default)]
+pub(super) struct NewestShown(AtomicU64);
+
+impl NewestShown {
+    /// Brings a handle at `head` up to what others have shown. `reopen` gives it the newest snapshot there is.
+    pub(super) fn keep_up<E>(&self, head: Seq, reopen: impl FnOnce() -> Result<Seq, E>) -> Result<(), E> {
+        let shown = self.0.load(Ordering::Acquire);
+        let mut head = seq_to_u64(head);
+        if head < shown {
+            head = seq_to_u64(reopen()?);
+            // mutant-skip: replace < with <= in NewestShown::keep_up
+            // At `shown` either way leaves it as it is.
+            if head < shown {
+                // An older copy of the database has taken its place.
+                let _ = self.0.compare_exchange(shown, head, Ordering::AcqRel, Ordering::Relaxed);
+                return Ok(());
+            }
+        }
+        self.0.fetch_max(head, Ordering::AcqRel);
+        Ok(())
+    }
+}
+
+/// What a reader thread has open.
+struct OpenStore {
+    store: HardwoodStore,
+    /// The [`ReaderSource::epoch_gen`] from before it was opened, or brought up to date.
+    epoch_gen: u64,
 }
 
 struct ReaderThreads {
@@ -106,7 +142,7 @@ impl ReaderPool {
 
     fn run(&self) {
         // Opened by the first command, so a failure to open is that command's answer and the next one tries again.
-        let mut store: Option<HardwoodStore> = None;
+        let mut store: Option<OpenStore> = None;
         while let Some(cmd) = self.queue.recv() {
             let served = {
                 let _in_progress = self.replacement.read().unwrap_or_else(|e| e.into_inner());
@@ -120,22 +156,19 @@ impl ReaderPool {
         }
     }
 
-    fn serve(&self, slot: &mut Option<HardwoodStore>, cmd: ReaderCmd) {
-        if slot.is_none() {
-            match self.open() {
-                Ok(store) => *slot = Some(store),
-                Err(err) => {
-                    match cmd {
-                        ReaderCmd::Read { reply, .. } => reply.send(Err(StorageError::from(err))),
-                        ReaderCmd::Backup { reply, .. } => reply.send(Err(err)),
-                        ReaderCmd::Durable { reply, .. } => reply.send(Err(err)),
-                        ReaderCmd::FreePages { reply } => reply.send(Err(err)),
-                    }
-                    return;
+    fn serve(&self, slot: &mut Option<OpenStore>, cmd: ReaderCmd) {
+        let store = match self.current(slot) {
+            Ok(store) => store,
+            Err(err) => {
+                match cmd {
+                    ReaderCmd::Read { reply, .. } => reply.send(Err(StorageError::from(err))),
+                    ReaderCmd::Backup { reply, .. } => reply.send(Err(err)),
+                    ReaderCmd::Durable { reply, .. } => reply.send(Err(err)),
+                    ReaderCmd::FreePages { reply } => reply.send(Err(err)),
                 }
+                return;
             }
-        }
-        let store = slot.as_ref().expect("opened above");
+        };
         match cmd {
             // Kept, so a write that commits while this reads never takes its snapshot away.
             ReaderCmd::Read { ro_queue, reply } => serve_read(store, true, &ro_queue, reply, &self.source.epoch_gen),
@@ -151,15 +184,42 @@ impl ReaderPool {
         }
     }
 
+    /// The handle of this thread, opened if it has none. A read-only one shows what was committed by the time that the
+    /// database was last asked for its newest commit.
+    fn current<'s>(&self, slot: &'s mut Option<OpenStore>) -> Result<&'s HardwoodStore, HardwoodError> {
+        let epoch_gen = self.source.epoch_gen.load(Ordering::Acquire);
+        let open = match slot {
+            Some(open) => open,
+            None => slot.insert(OpenStore { store: self.open()?, epoch_gen }),
+        };
+        if self.source.read_only {
+            let store = &open.store;
+            if open.epoch_gen != epoch_gen {
+                store.refresh_read_only()?;
+                open.epoch_gen = epoch_gen;
+            }
+            self.source.newest_shown.keep_up(store.committed()?, || {
+                store.refresh_read_only()?;
+                store.committed()
+            })?;
+        }
+        Ok(&open.store)
+    }
+
     fn open(&self) -> Result<HardwoodStore, HardwoodError> {
-        HardwoodStore::open_sharing_catalog(
-            &self.source.dir,
-            store_options(self.source.feed_cap_segments, self.source.test_no_sync),
-            self.source.test_no_sync,
-            Arc::clone(&self.source.registry),
-            Arc::clone(&self.source.known_trimmed_through),
-            Arc::clone(&self.source.last_reading),
-        )
+        let source = &self.source;
+        let store = if source.read_only {
+            HardwoodStore::open_read_only_with_no_sync(&source.dir, source.test_no_sync)?
+        } else {
+            let options = store_options(source.feed_cap_segments, source.test_no_sync);
+            let mode = OpenMode::OpenExisting;
+            HardwoodStore::open_with_mode_options_and_no_sync(&source.dir, mode, options, source.test_no_sync)?
+        };
+        Ok(store.sharing_catalog(
+            Arc::clone(&source.registry),
+            Arc::clone(&source.known_trimmed_through),
+            Arc::clone(&source.last_reading),
+        ))
     }
 }
 
@@ -343,12 +403,14 @@ mod tests {
     fn source(store: &HardwoodStore) -> ReaderSource {
         ReaderSource {
             dir: store.dir().to_path_buf(),
+            read_only: store.is_read_only(),
             feed_cap_segments: None,
             test_no_sync: false,
             registry: Arc::clone(store.registry()),
             known_trimmed_through: store.known_trimmed_through_handle(),
             last_reading: Arc::clone(store.last_reading()),
             epoch_gen: Arc::default(),
+            newest_shown: Arc::default(),
         }
     }
 
@@ -380,6 +442,46 @@ mod tests {
         settled.record(at(10), Durability::Lost);
         assert_eq!(answers(&settled), [D, D, D, None, None, L, L]);
         assert_eq!(settled.answer(Seq::new(2, 4)), None, "another epoch");
+    }
+
+    #[test]
+    fn a_read_only_handle_opens_again_only_if_another_has_shown_more() {
+        let shown = NewestShown::default();
+        // By where the handle is and what it finds when it opens again: whether it did, and what is newest then.
+        for (at, found, opens, newest) in
+            [(5, 9, false, 5), (5, 9, false, 5), (4, 5, true, 5), (4, 7, true, 7), (6, 2, true, 2), (2, 9, false, 2)]
+        {
+            let mut opened = false;
+            let reopen = || {
+                opened = true;
+                Ok::<_, HardwoodError>(Seq::new(1, found))
+            };
+            shown.keep_up(Seq::new(1, at), reopen).unwrap();
+            assert_eq!((opened, shown.0.load(Ordering::Acquire)), (opens, seq_to_u64(Seq::new(1, newest))), "at {at}");
+        }
+        let failed = shown.keep_up(Seq::NONE, || Err(HardwoodError::Closed));
+        assert!(matches!(failed, Err(HardwoodError::Closed)));
+    }
+
+    #[test]
+    fn a_read_only_handle_keeps_its_snapshot_until_the_database_looks_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = HardwoodStore::open(dir.path()).unwrap();
+        let commit = |value: &[u8]| {
+            let (_, commit) = writer.write(|tx| tx.put(b"items", b"k", value).map_err(HardwoodError::from)).unwrap();
+            commit.seq
+        };
+        let first = commit(b"1");
+        let pool = ReaderPool::new(source(&HardwoodStore::open_read_only(dir.path()).unwrap()), 1);
+        let mut slot = None;
+        let mut shows = || pool.current(&mut slot).unwrap().committed().unwrap();
+        assert_eq!(shows(), first);
+        let second = commit(b"2");
+        assert_eq!(shows(), first);
+        pool.source.epoch_gen.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(shows(), second);
+        commit(b"3");
+        assert_eq!(shows(), second);
     }
 
     #[test]

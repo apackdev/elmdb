@@ -436,11 +436,6 @@ pub(super) struct WriteStartInfo {
 pub(super) type ReplaceSourceValidator = Box<dyn FnOnce(&mut hardwood::Snap<'_>) -> Result<(), HardwoodError> + Send>;
 
 pub(super) enum ActorCmd {
-    BeginRead {
-        kept: bool,
-        ro_queue: Arc<Queue<RoCmd>>,
-        reply: ReplyTx<Result<u64, StorageError>>,
-    },
     BeginWrite {
         unit_queue: Arc<Queue<WriteCmd>>,
         reply: ReplyTx<Result<WriteStartInfo, StorageError>>,
@@ -475,10 +470,6 @@ pub(super) enum ActorCmd {
     },
     ResetAll {
         reply: ReplyTx<Result<ReplaceReceipt, HardwoodError>>,
-    },
-    BackupTo {
-        target_dir: PathBuf,
-        reply: ReplyTx<Result<BackupReceipt, HardwoodError>>,
     },
     ReplacedElsewhere {
         reply: ReplyTx<Result<Option<u64>, HardwoodError>>,

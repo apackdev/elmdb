@@ -706,21 +706,22 @@ pub(super) fn eval_score_signal<R: KvRead>(
             fmask.insert(*field);
             score_candidates(ctx, input, candidates, None, |ctx, ek| {
                 ctx.recorder.record_point_entity(ek, &fmask);
-                let ms = ctx.with_field_view(ek, *field, |val_opt| {
+                let age = ctx.with_field_view(ek, *field, |val_opt| {
                     Ok(match val_opt {
                         Some(
                             ValueView::Ref(ScalarRef::Timestamp { ms, .. })
                             | ValueView::Canon(&CanonicalValue::Timestamp { ms, .. })
                             | ValueView::Ref(ScalarRef::Int(ms))
                             | ValueView::Canon(&CanonicalValue::Int(ms)),
-                        ) => Some(ms),
+                        ) => Some(now_ms.saturating_sub(ms).max(0) as f64),
+                        // `fs.statSync().mtimeMs` has a fraction.
+                        Some(ValueView::Ref(ScalarRef::Float(ms)) | ValueView::Canon(&CanonicalValue::Float(ms))) => {
+                            Some((*now_ms as f64 - ms).max(0.0))
+                        }
                         _ => None,
                     })
                 })?;
-                Ok(ms.flatten().map(|ms| {
-                    let age = now_ms.saturating_sub(ms).max(0) as f64;
-                    libm::pow(0.5, age / *half_life_ms)
-                }))
+                Ok(age.flatten().map(|age| libm::pow(0.5, age / *half_life_ms)))
             })
         }
         ScoreSpec::Fuse { inputs, method } => {

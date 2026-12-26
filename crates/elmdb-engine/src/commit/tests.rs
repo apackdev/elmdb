@@ -5679,3 +5679,43 @@ fn the_rows_of_a_change_are_shared_and_not_copied() {
     assert_eq!(fields(&whole[1].after), BTreeMap::from([(body, long("c")), (other, long("e"))]));
     assert!(whole[1].changed_fields.contains(other) && whole[1].changed_fields.contains(body));
 }
+
+#[test]
+fn a_hook_round_and_the_whole_transaction_each_keep_what_a_row_was_before() {
+    let (engine, _) = recording_engine(serde_json::json!({
+        "types": { "Doc": { "fields": { "body": { "type": "string" } } }, "Mark": {} }
+    }));
+    let text = |text: &str| CanonicalValue::String(text.into());
+    let target = |id: &str| EntityTarget::ExternalId(id.into());
+    let patch = |body: &str| WireOp::Patch { target: target("doc"), fields: vec![("body".into(), text(body))] };
+    engine.execute_batch(&[create("Doc", "doc", &[("body", text("a"))])]).unwrap();
+    let body = engine.schema().type_by_name("Doc").unwrap().field_by_name("body").unwrap().id;
+    let state = |row: &Option<Arc<PackedRow>>| {
+        row.as_ref().map(|row| (row.fields.get(&body).cloned(), row.header.is_trashed()))
+    };
+    let live = |body: &str| Some((Some(text(body)), false));
+    let mark = |trashed| Some((None, trashed));
+
+    let mut txn = engine.begin_owned_txn().unwrap();
+    txn.exec(&patch("b")).unwrap();
+    txn.exec(&create("Mark", "mark", &[])).unwrap();
+    txn.take_hook_round().unwrap().unwrap();
+    txn.finish_hook_round().unwrap();
+    // Both changes touch the same field again, or none, and only what each row was before tells the two accounts apart.
+    for op in [
+        patch("c"),
+        patch("d"),
+        WireOp::Trash { target: target("mark") },
+        WireOp::Restore { target: target("mark") },
+        WireOp::Trash { target: target("mark") },
+    ] {
+        txn.exec(&op).unwrap();
+    }
+    let round = txn.take_hook_round().unwrap().unwrap().entity_deltas;
+    txn.finish_hook_round().unwrap();
+    let (_, _, summary) = txn.finish_and_commit(true).unwrap().unwrap();
+    let whole = summary.unwrap().entity_deltas;
+    let told = |deltas: &[EntityDelta]| deltas.iter().map(|d| (state(&d.before), state(&d.after))).collect::<Vec<_>>();
+    assert_eq!(told(&round), [(live("b"), live("d")), (mark(false), mark(true))]);
+    assert_eq!(told(&whole), [(live("a"), live("d")), (None, mark(true))]);
+}

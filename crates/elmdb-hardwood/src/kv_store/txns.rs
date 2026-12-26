@@ -4,8 +4,8 @@ use super::*;
 ///
 /// On the owner thread, the one that opened the store, it reads a thread-local `hardwood::Snap`
 /// directly (`Snap`). On any other thread it holds a queue to the thread that keeps its snapshot
-/// (`Actor`): one of the store's reader threads, or the actor for a read-only database. So foreign
-/// threads never leak cached `hardwood::Db` handles, memory maps, or `own-*` session files.
+/// (`Actor`): one of the store's reader threads. So foreign threads never leak cached
+/// `hardwood::Db` handles, memory maps, or `own-*` session files.
 pub enum HardwoodDirectReadTxn<'a> {
     Snap(HardwoodSnapTxn<'a>),
     Actor(HardwoodActorReadTxn),

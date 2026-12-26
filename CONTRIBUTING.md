@@ -9,7 +9,8 @@ open your first pull request, a bot comments asking you to; you sign by posting 
 I have read the CLA Document and I hereby sign the CLA
 ```
 
-The pull request's `CLAAssistant` check then passes, for this pull request and every later one. Your signature is
+The pull request's `CLAAssistant` check then passes, for this pull request and every later one. It checks the account
+that opened the pull request and the author of every commit in it. Your signature is
 recorded with your GitHub account in `signatures/version1/cla.json` on the repository's `cla-signatures` branch.
 If you have already signed and the check failed, post a new comment containing only `recheck`.
 

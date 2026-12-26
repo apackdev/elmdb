@@ -8,8 +8,9 @@ from unittest.mock import call, patch
 import cla
 
 
-def pr(total, base="base", head="head"):
-    return {"commits": total, "base": {"sha": base}, "head": {"sha": head, "label": "fork:topic"}}
+def pr(total, base="base", head="head", uid=1, login="spankyed"):
+    return {"commits": total, "base": {"sha": base}, "head": {"sha": head, "label": "fork:topic"},
+            "user": {"id": uid, "login": login}}
 
 
 def commit(sha, uid=1, login="spankyed"):
@@ -31,7 +32,7 @@ class TestCla(unittest.TestCase):
         commits = [commit(str(i)) for i in range(266)] + [commit("head", 2, "other")]
         pages = [page(commits[i:i + 100], 267) for i in range(0, 267, 100)]
         api.side_effect = [pr(267), pages, pr(267)]
-        accounts = cla.authors(299, "head")
+        accounts = cla.contributors(299, "head")
         self.assertEqual(accounts, {1: "spankyed", 2: "other"})
         self.assertEqual(cla.unsigned(accounts, {"corporations": []}, {"signedContributors": []}), {2: "other"})
         meta = call(f"{cla.ROOT}/pulls/299")
@@ -40,7 +41,26 @@ class TestCla(unittest.TestCase):
         ])
         api.side_effect = [pr(267), pages[:2] + [page(commits[200:250], 267)], pr(267)]
         with self.assertRaisesRegex(ValueError, "250 of 267"):
-            cla.authors(299, "head")
+            cla.contributors(299, "head")
+
+    @patch("cla.contents")
+    @patch("cla.api")
+    def test_the_account_that_opened_the_pr_must_be_covered(self, api, contents):
+        # Every commit names the maintainer as its author, which whoever made it wrote
+        pages = [page([commit("head")], 1)]
+        corporate = {"corporations": [{"accounts": ["employee"]}]}
+        ledger = {"signedContributors": [{"name": "signer", "id": 4}]}
+        for uid, login, missing in [(1, "spankyed", {}), (2, "ci[bot]", {}), (3, "Employee", {}), (4, "signer", {}),
+                                    (5, "stranger", {5: "stranger"})]:
+            with self.subTest(login=login):
+                opened = pr(1, uid=uid, login=login)
+                api.side_effect = [opened, pages, opened]
+                contents.side_effect = [("", corporate), ("ledger", ledger)]
+                self.assertEqual(cla.review(299, "head")[0], missing)
+        for unknown in [None, {"id": None, "login": "ghost"}, {"id": 5, "login": ""}]:
+            with self.subTest(unknown=unknown), self.assertRaisesRegex(ValueError, "no account"):
+                api.side_effect = [dict(pr(1), user=unknown)]
+                cla.contributors(299, "head")
 
     @patch("cla.api")
     def test_incomplete_comparisons_fail_closed(self, api):
@@ -55,20 +75,20 @@ class TestCla(unittest.TestCase):
         for name, pages in cases.items():
             with self.subTest(case=name), self.assertRaises(ValueError):
                 api.side_effect = [pr(2), pages, pr(2)]
-                cla.authors(299, "head")
+                cla.contributors(299, "head")
 
     @patch("cla.api")
     def test_pr_must_stay_at_the_same_revision(self, api):
         api.return_value = pr(1, head="different")
         with self.assertRaises(ValueError):
-            cla.authors(299, "head")
+            cla.contributors(299, "head")
         api.assert_called_once()
-        for moved in [pr(1, base="new"), pr(1, head="new"), pr(2)]:
+        for moved in [pr(1, base="new"), pr(1, head="new"), pr(2), pr(1, uid=2, login="other")]:
             with self.subTest(moved=moved), self.assertRaises(ValueError):
                 api.side_effect = [pr(1), [page([commit("head")], 1)], moved]
-                cla.authors(299, "head")
+                cla.contributors(299, "head")
 
-    def test_author_exemptions_and_numeric_signatures(self):
+    def test_exemptions_and_numeric_signatures(self):
         accounts = {1: "spankyed", 2: "ci[bot]", 3: "Employee", 4: "renamed", 5: "former"}
         corporate = {"corporations": [{"accounts": ["employee"]}]}
         signed = {"signedContributors": [{"name": "former", "id": 4}]}

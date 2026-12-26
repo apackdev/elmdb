@@ -363,9 +363,10 @@ above for current recovery evidence.
   CycloneDX SBOMs, and runs `scripts/release-smoke.mjs` on every target.
 - **`advisories.yml`** checks RustSec and npm advisories daily.
 - **`cla.yml`** runs the read-only `CLAAssistant` check on each pull request, including drafts and forks. It checks
-  every commit author against individual signatures, corporate coverage, and the maintainer and bot exemptions.
+  the account that opened the pull request and every commit author against individual signatures, corporate coverage,
+  and the maintainer and bot exemptions. The opener counts because a commit's author is whatever email its maker wrote.
   A maintainer can start a check on an existing PR by adding a label.
-- **`cla-signatures.yml`** uses the default branch to prompt unsigned authors and record their exact signature
+- **`cla-signatures.yml`** uses the default branch to prompt unsigned accounts and record their exact signature
   comments in `signatures/version1/cla.json` on `cla-signatures`. A signature or a separate `recheck` comment
   retries a failed check on the same PR head. See [CONTRIBUTING.md](../../CONTRIBUTING.md) for the signature.
   Run `python3 -B scripts/cla.py PR_NUMBER HEAD_SHA` to verify a revision with GitHub CLI access, or

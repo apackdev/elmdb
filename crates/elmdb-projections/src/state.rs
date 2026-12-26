@@ -404,12 +404,14 @@ std::thread_local! {
     pub(crate) static MISCOUNT_WRITES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Compares a live sub-DB cursor byte-for-byte against the expected entries, which come in key order, using
+/// Compares a live sub-DB cursor against the expected entries, which come in key order, using
 /// constant-memory streaming merge-compare (never materializes the actual sub-DB into RAM!).
+/// `same_value` gets a key, the value expected for it and the stored one.
 pub(crate) fn diff_subdb_against_expected<R: KvRead>(
     txn: &R,
     db: Option<SubDbHandle>,
     expected: impl Iterator<Item = StoredEntry>,
+    same_value: impl Fn(&[u8], &[u8], &[u8]) -> bool,
     index_id: IndexId,
     index_name: &str,
     max_mismatches: usize,
@@ -458,7 +460,7 @@ pub(crate) fn diff_subdb_against_expected<R: KvRead>(
             }
             (Some((ek, ev)), Some((ak, av))) => match ek.as_slice().cmp(ak.as_ref()) {
                 std::cmp::Ordering::Equal => {
-                    if ev.as_slice() != av.as_ref() {
+                    if !same_value(ek, ev, av.as_ref()) {
                         mismatches.push(IndexMismatch {
                             index_id,
                             index_name: index_name.to_owned(),

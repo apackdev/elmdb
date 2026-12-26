@@ -1237,6 +1237,29 @@ fn words_read_the_same_beside_any_script() {
 }
 
 #[test]
+fn a_stored_text_that_another_zstd_compressed_is_the_same() {
+    let words = (0..4000).map(|i| (format!("word{i:05}"), 1, vec![(0, words_at(&[i]))])).collect();
+    let doc = StoredDoc { weighted_doc_len: 4000, field_lens: vec![4000], terms: words };
+    let stored = doc.encode().unwrap();
+    assert_eq!(stored[0], DOC_ZSTD);
+    let raw = zstd::bulk::decompress(&stored[5..], MAX_DOC_BYTES).unwrap();
+    let mut other = stored[..5].to_vec();
+    other.extend(zstd::bulk::compress(&raw, 19).unwrap());
+    assert_ne!(stored, other);
+    let key = doc_key(EntityKey(1));
+    assert!(same_value(&key, &stored, &other));
+    let uncompressed: Vec<u8> = std::iter::once(DOC_RAW).chain(raw).collect();
+    assert!(same_value(&key, &stored, &uncompressed));
+
+    let mut changed = doc.clone();
+    changed.terms[7].1 = 2;
+    assert!(!same_value(&key, &stored, &changed.encode().unwrap()));
+    assert!(!same_value(&key, &stored, &stored[..stored.len() - 1]), "damage is not the same");
+    assert!(!same_value(&block_key("word", 0), &stored, &other), "other entries hold no compressed text");
+    assert!(same_value(&block_key("word", 0), &stored, &stored));
+}
+
+#[test]
 fn a_scan_for_the_largest_frequency_ends_at_one_that_none_exceeds() {
     use elmdb_sim::{SimKvConfig, SimKvStore};
     use elmdb_storage::{DbFlags, KvStore as _};

@@ -671,11 +671,12 @@ impl<S: KvStore> ProjectionRegistry<S> {
                 let mut m = match &def.kind {
                     IndexKind::Text { fields } => {
                         let expected = text::sorted_entries(txn, &dbs, def.type_id, fields)?;
-                        diff_subdb_against_expected(txn, actual_db, expected, def.id, &def.name, 16)?
+                        diff_subdb_against_expected(txn, actual_db, expected, text::same_value, def.id, &def.name, 16)?
                     }
                     IndexKind::Trigram { fields } => {
                         let expected = trigram::expected_entries(txn, &dbs, def.type_id, fields)?.into_iter().map(Ok);
-                        diff_subdb_against_expected(txn, actual_db, expected, def.id, &def.name, 16)?
+                        let same_bytes = |_: &[u8], expected: &[u8], actual: &[u8]| expected == actual;
+                        diff_subdb_against_expected(txn, actual_db, expected, same_bytes, def.id, &def.name, 16)?
                     }
                     _ => vec![IndexMismatch {
                         index_id: def.id,

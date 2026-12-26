@@ -108,6 +108,54 @@ fn field_order(
     ordered_pair(compare_with_collator(a.0, b.0, collator), a.1, b.1, desc)
 }
 
+/// Rows that a sort goes through before it looks whether the query is cancelled.
+const SORT_RUN: usize = 256;
+
+/// The positions `0..len` in the order of `compare`, equal ones ascending. A locale takes long enough to compare two texts
+/// for a sort of many to keep a cancelled query going for seconds, so `check` can end it on the way.
+fn sorted_positions(
+    len: usize,
+    compare: impl Fn(usize, usize) -> Ordering,
+    check: impl Fn() -> Result<()>,
+) -> Result<Vec<usize>> {
+    let mut sorted: Vec<usize> = (0..len).collect();
+    for run in sorted.chunks_mut(SORT_RUN) {
+        check()?;
+        run.sort_by(|&a, &b| compare(a, b));
+    }
+    let mut merged = Vec::with_capacity(len);
+    let mut width = SORT_RUN;
+    while width < len {
+        merged.clear();
+        for pair in sorted.chunks(2 * width) {
+            check()?;
+            let (mut left, mut right) = pair.split_at(width.min(pair.len()));
+            // Rows that are in order already are not compared one by one.
+            if let (Some(&last), Some(&first)) = (left.last(), right.first())
+                && compare(last, first).is_gt()
+            {
+                while let (&[a, ref after_a @ ..], &[b, ref after_b @ ..]) = (left, right) {
+                    if merged.len() % SORT_RUN == 0 {
+                        check()?;
+                    }
+                    if compare(a, b).is_gt() {
+                        merged.push(b);
+                        right = after_b;
+                    } else {
+                        merged.push(a);
+                        left = after_a;
+                    }
+                }
+            }
+            merged.extend_from_slice(left);
+            merged.extend_from_slice(right);
+        }
+        std::mem::swap(&mut sorted, &mut merged);
+        width *= 2;
+    }
+    Ok(sorted)
+}
+
 impl Ord for TopKFieldEntry {
     fn cmp(&self, other: &Self) -> Ordering {
         field_order((&self.val, self.key), (&other.val, other.key), self.coll.as_deref(), self.desc)
@@ -1277,13 +1325,23 @@ pub(super) fn eval_order_slice<R: KvRead>(
             for (ek, sc) in pairs {
                 ctx.check_cancel()?;
                 let val = source.read(ctx, ek)?;
-                ctx.charge_heap(24 + estimate_value_bytes(&val))?;
+                ctx.charge_heap(24 + 2 * size_of::<usize>() + estimate_value_bytes(&val))?;
                 keyed.push((ek, sc, val));
             }
             let desc = *dir == OrderDir::Desc;
-            keyed.sort_by(|a, b| field_order((&a.2, a.0), (&b.2, b.0), coll.as_deref(), desc));
-            if let Some(Cursor::Field { value: cv, key: ck }) = after {
-                keyed.retain(|(k, _, v)| ties.admits(field_order((v, *k), (cv, *ck), coll.as_deref(), desc)));
+            let compare = |a: usize, b: usize| {
+                let ((a_key, _, a), (b_key, _, b)) = (&keyed[a], &keyed[b]);
+                field_order((a, *a_key), (b, *b_key), coll.as_deref(), desc)
+            };
+            let sorted = sorted_positions(keyed.len(), compare, || ctx.check_cancel())?;
+            pairs = Vec::with_capacity(keyed.len());
+            for (key, score, value) in sorted.into_iter().map(|at| &keyed[at]) {
+                if let Some(Cursor::Field { value: cv, key: ck }) = after
+                    && !ties.admits(field_order((value, *key), (cv, *ck), coll.as_deref(), desc))
+                {
+                    continue;
+                }
+                pairs.push((*key, *score));
             }
             pairs = keyed.into_iter().map(|(k, s, _)| (k, s)).collect();
         }

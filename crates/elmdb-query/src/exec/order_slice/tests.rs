@@ -114,7 +114,8 @@ fn a_full_sort_charges_for_every_value_it_compares() {
         held(&docs.try_run(page(docs.all(), order, None, None), TerminalSpec::Count, ExecMode::Optimized).unwrap())
     };
     let keys = sorted(OrderSpec::Score(OrderDir::Asc));
-    let entry = size_of::<EntityKey>() + size_of::<f64>() + 8;
+    // Two positions are for the sort.
+    let entry = size_of::<EntityKey>() + size_of::<f64>() + 8 + 2 * size_of::<usize>();
     // A number takes 16 bytes. A string takes 24 and its letters.
     assert_eq!(sorted(by(docs.field("at"), OrderDir::Asc)), keys + 3 * (entry + 16));
     assert_eq!(sorted(by(docs.field("title"), OrderDir::Asc)), keys + 3 * (entry + 24) + 4 + 16);
@@ -294,5 +295,77 @@ fn a_watched_page_of_an_index_reads_no_document() {
         assert_eq!(output.result, QueryResult::Ids(found.into()));
         assert_eq!(boundary.0, [(int(last), found[1])]);
         assert_eq!(output.explain.rows_scanned, 0);
+    }
+}
+
+#[test]
+fn positions_are_sorted_as_the_standard_sort_does_it() {
+    use std::cell::Cell;
+    let mut rng = elmdb_sim::SimRng::seeded(7);
+    let run = SORT_RUN;
+    for len in [0, 1, 2, run - 1, run, run + 1, 2 * run, 2 * run + 1, 3 * run, 5 * run + 7, 8 * run] {
+        for values in [3, len as u64 + 1] {
+            let values: Vec<u64> = (0..len).map(|_| rng.next_u64() % values).collect();
+            let mut expected: Vec<usize> = (0..len).collect();
+            expected.sort_by_key(|&at| values[at]);
+            let sorted = sorted_positions(len, |a, b| values[a].cmp(&values[b]), || Ok(())).unwrap();
+            assert_eq!(sorted, expected, "{len}");
+        }
+        // Each row is compared with its neighbour, and once more for each merge.
+        let compared = Cell::new(0);
+        let count = |a: usize, b: usize| {
+            compared.set(compared.get() + 1);
+            a.cmp(&b)
+        };
+        let sorted = sorted_positions(len, count, || Ok(())).unwrap();
+        assert!(sorted.into_iter().eq(0..len));
+        assert!(compared.get() <= len, "{} comparisons of {len} sorted rows", compared.get());
+    }
+}
+
+#[test]
+fn a_sort_looks_for_a_cancel_once_a_run() {
+    let looks = |len: usize| {
+        let looks = std::cell::Cell::new(0);
+        let look = || {
+            looks.set(looks.get() + 1);
+            Ok(())
+        };
+        assert!(sorted_positions(len, |a, b| b.cmp(&a), look).unwrap().into_iter().eq((0..len).rev()));
+        looks.get()
+    };
+    // Each run once, then each pair of them, then each run that a pair puts in order row by row.
+    assert_eq!(looks(SORT_RUN), 1);
+    assert_eq!(looks(2 * SORT_RUN), 2 + 1 + 1);
+    assert_eq!(looks(4 * SORT_RUN), 4 + (2 + 2) + (1 + 2));
+}
+
+#[test]
+fn a_cancelled_sort_stops_within_a_run() {
+    use std::cell::Cell;
+    let len = 16 * SORT_RUN;
+    let mix = |at: usize| at.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(17);
+    let compared = Cell::new(0usize);
+    let sort = |cancel_at: usize| {
+        compared.set(0);
+        sorted_positions(
+            len,
+            |a, b| {
+                compared.set(compared.get() + 1);
+                mix(a).cmp(&mix(b))
+            },
+            || match compared.get() >= cancel_at {
+                true => Err(ElmdbError::new(ErrorCode::Cancelled, "query cancelled")),
+                false => Ok(()),
+            },
+        )
+    };
+    sort(usize::MAX).unwrap();
+    let all = compared.get();
+    for part in 0..20 {
+        let cancel_at = all * part / 20;
+        assert_eq!(sort(cancel_at).unwrap_err().code, ErrorCode::Cancelled);
+        // Sorting a run of 256 takes about 8 comparisons for each of its rows.
+        assert!(compared.get() - cancel_at <= 10 * SORT_RUN, "{} after {cancel_at}", compared.get());
     }
 }

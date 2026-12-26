@@ -744,7 +744,6 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         }
       },
       flushSync: () => {
-        if (shared.scopeDepth > 0) return 0;
         let ran = 0;
         for (const entry of [...closureWatches]) {
           if (!entry.stopped && entry.dirty && !entry.running) {
@@ -756,6 +755,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         return ran;
       },
       stopAll: stopAllClosureWatches,
+      inScope: () => shared.scopeDepth > 0,
       ownsOuterUnit: () => shared.owner === pump,
       deferUntilScopeExit: callback => {
         if (shared.scopeDepth === 0) return false;

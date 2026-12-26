@@ -610,12 +610,22 @@ test('native counter and replacement commits reach the shared dispatcher', t => 
   expect(seen).toEqual([[0, 1], [1, 1], [7, 1], [0, 0]]);
 });
 
-test('a nested flush leaves pending closure delivery to the outer read scope', async t => {
+test('a flush inside a read scope is refused, and leaves pending delivery to run after it', async t => {
   const { a, b, db, clock, errors, read } = fixture(t);
   const seen: unknown[] = [];
+  const rows: unknown[] = [];
   a.watch(read, value => seen.push(value));
+  const watch = a.query.of('Doc').watch(docs => rows.push(docs[0]!.fields['n']), { minGapMs: 0, adaptiveMultiplier: 0 });
   clock.advance(0);
-  const flush = () => a.watches.flushSync();
+  const flush = () => {
+    for (const nowMs of [undefined, clock.now() + 60_000]) {
+      expect(() => a.watches.flushSync(nowMs)).toThrow(expect.objectContaining({
+        code: 'INVALID_ARGUMENT',
+        message: 'watches.flushSync() cannot be called inside read(), a read-only transaction or the read of a watch: call it after that returns',
+      }));
+    }
+    return 'refused';
+  };
   for (const scope of [
     () => a.read(flush),
     () => b.read(flush),
@@ -625,14 +635,22 @@ test('a nested flush leaves pending closure delivery to the outer read scope', a
   ]) {
     const n = seen.length;
     b.patch('d', { n });
-    expect(scope()).toBe(0);
+    expect(scope()).toBe('refused');
     expect(a.watches.settled()).toBe(false);
     const settled = a.watches.settledAsync();
     clock.advance(1);
     await settled;
-    expect(seen.at(-1)).toBe(n);
+    expect([seen.at(-1), rows.at(-1)]).toEqual([n, n]);
   }
   expect(seen).toEqual([0, 1, 2, 3, 4, 5]);
+  expect(rows).toEqual(seen);
+
+  // The read of a watch is such a scope too. Its callback is not.
+  const inWatch: unknown[] = [];
+  a.watch(flush, value => { inWatch.push(value, a.watches.flushSync()); });
+  a.watches.flushSync();
+  expect(inWatch).toEqual(['refused', 0]);
+  expect(watch.active).toBe(true);
   expect(errors).toEqual([]);
 });
 

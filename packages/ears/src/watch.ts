@@ -126,7 +126,8 @@ export interface WatchController {
   catchUpCrossProcess(): number[];
   /**
    * Synchronously drains all watches currently due at `nowMs`, a time of the engine's clock (defaults to
-   * `clock.monotonic() ?? clock.now()`).
+   * `clock.monotonic() ?? clock.now()`). Throws `INVALID_ARGUMENT` inside a transaction or a `read()`, as a watch reads
+   * the database after it.
    */
   flushSync(nowMs?: number): number;
   /** True when no watches are dirty or currently running. */
@@ -309,6 +310,7 @@ export interface ClosureWatchBridge {
   readonly resumePending: () => void;
   readonly flushSync: () => number;
   readonly stopAll: (permanent?: boolean, failure?: EarsError) => void;
+  readonly inScope?: () => boolean;
   readonly ownsOuterUnit?: () => boolean;
   readonly deferUntilScopeExit?: (callback: () => void) => boolean;
 }
@@ -802,6 +804,12 @@ export class WatchPump implements WatchController {
       throw new EarsError(
         'INVALID_ARGUMENT',
         'watches.flushSync() cannot be called inside an active write transaction or beforeCommit hook',
+      );
+    }
+    if (this.#closureBridge?.inScope?.()) {
+      throw new EarsError(
+        'INVALID_ARGUMENT',
+        'watches.flushSync() cannot be called inside read(), a read-only transaction or the read of a watch: call it after that returns',
       );
     }
     if (this.#stopped || !this.#hasAnyWatches()) return 0;

@@ -1777,8 +1777,8 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
     });
     expect(resolved).toBe(true);
 
-    // M1: Calling `watches.flushSync()` inside `engine.read()` triggers transient `READ_ONLY` on
-    // `rerunWatch`, and MUST NOT permanently unregister a dirty query watch!
+    // M1: Calling `watches.flushSync()` inside `engine.read()` is refused, and neither fails nor
+    // unregisters a dirty query watch.
     const handle4 = temps.open({ schema: watchSchema });
     const clock4 = createFakeClock(40_000);
     const errors4: EarsError[] = [];
@@ -1788,13 +1788,11 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
     expect(counts4).toEqual([0]);
     engine4.create('Task', { title: 't1', done: false });
     engine4.read(() => {
-      engine4.watches.flushSync();
+      expect(() => engine4.watches.flushSync()).toThrowError(expect.objectContaining({ code: 'INVALID_ARGUMENT' }));
     });
-    expect(errors4.some((e) => e.code === 'READ_ONLY')).toBe(true);
+    expect(errors4).toEqual([]);
     expect(qw4.active).toBe(true);
-    // Once outside `engine.read()` (and after the transient backoff window), the watch must still
-    // be registered and deliver the update cleanly!
-    clock4.advance(100);
+    // Once outside `engine.read()` the watch delivers the update, with no backoff to wait for.
     engine4.watches.flushSync();
     expect(counts4).toEqual([0, 1]);
     qw4.stop();

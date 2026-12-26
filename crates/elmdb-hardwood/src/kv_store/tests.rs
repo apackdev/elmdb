@@ -2352,3 +2352,57 @@ fn a_write_whose_thread_died_gets_an_error_and_no_silence() {
         assert!(matches!(after, Err(HardwoodError::Closed)), "{after:?}");
     }
 }
+
+#[test]
+fn a_cursor_reads_no_more_ahead_than_a_large_value_or_two() {
+    use elmdb_storage::KvCursor;
+
+    const VALUE: usize = 600 << 10;
+    fn check<T: KvRead + HardwoodAccess>(txn: &T, db: SubDbHandle, how: &str) {
+        let all = (Bound::Unbounded, Bound::Unbounded);
+        for reverse in [false, true] {
+            assert_eq!(txn.hw_scan(b"kv", &all, reverse, 64).unwrap().len(), 2, "{how}");
+            assert_eq!(txn.hw_scan(b"kv", &all, reverse, 1).unwrap().len(), 1, "{how}");
+        }
+        assert_eq!(
+            txn.scan_range_bounded(db, Bound::Unbounded, Bound::Unbounded, false, 6).unwrap().unwrap().len(),
+            6,
+            "{how}"
+        );
+        let mut cursor = txn.cursor(db).unwrap();
+        let mut keys = Vec::new();
+        let mut step = cursor.first().unwrap();
+        while let Some((key, value)) = step {
+            assert_eq!(value.len(), VALUE);
+            keys.push(key[0]);
+            step = cursor.next().unwrap();
+        }
+        while let Some((key, _)) = cursor.prev().unwrap() {
+            keys.push(key[0]);
+        }
+        assert_eq!(keys, [0, 1, 2, 3, 4, 5, 6, 7, 7, 6, 5, 4, 3, 2, 1, 0], "{how}");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = HardwoodKvStore::open(dir.path(), false).unwrap();
+    let mut write = store.begin_write().unwrap();
+    let db = write.open_subdb("kv", DbFlags::DEFAULT).unwrap();
+    for key in 0..8 {
+        write.put(db, &[key], &vec![key; VALUE]).unwrap();
+    }
+    check(&write, db, "a write");
+    write.commit().unwrap();
+    let read = |how: &str| {
+        let checked = store.with_read(|txn| {
+            check(txn, db, how);
+            Ok::<_, StorageError>(())
+        });
+        checked.unwrap();
+    };
+    read("a direct read");
+    std::thread::scope(|scope| scope.spawn(|| read("a worker's read")).join().unwrap());
+    let unit = store.begin_lazy_write().unwrap();
+    check(&unit, db, "a unit");
+    unit.abort();
+    store.close();
+}

@@ -344,11 +344,7 @@ pub(super) fn run_lazy_unit_loop(
             }
             WriteCmd::HwScan { tree, range, reverse, limit, reply } => {
                 let res = state.run_read(|snap, _ov| {
-                    let rows = snap
-                        .scan(&tree, &range, reverse, limit)
-                        .map_err(|e| StorageError::from(HardwoodError::from(e)))?;
-                    crate::op_counts::record_hw_scan(rows.len());
-                    Ok(rows)
+                    read_ahead(limit, |each| snap.scan_with(&tree, &range, reverse, each).map(drop))
                 });
                 reply.send(res);
             }

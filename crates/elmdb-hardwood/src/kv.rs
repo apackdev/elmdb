@@ -32,6 +32,8 @@ const CURSOR_INITIAL_PREFETCH: usize = 2;
 const CURSOR_SCAN_START_PREFETCH: usize = 16;
 /// Maximum prefetch chunk size reached via geometric ramp (`2 -> 8 -> 32 -> 64`) on sequential scans.
 const CURSOR_MAX_PREFETCH: usize = 64;
+/// A cursor reads no more rows ahead once it holds this much. The last row may exceed it.
+const CURSOR_PREFETCH_BYTES: usize = 1 << 20;
 
 #[derive(Debug, Clone)]
 pub(crate) struct SubDbEntry {
@@ -304,6 +306,7 @@ pub(crate) mod sealed {
 
     pub trait HardwoodAccess {
         fn hw_get(&self, tree: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>, StorageError>;
+        /// Reads ahead for a cursor, as [`super::read_ahead`] does.
         fn hw_scan(
             &self,
             tree: &[u8],
@@ -315,6 +318,27 @@ pub(crate) mod sealed {
 }
 
 pub(crate) use sealed::HardwoodAccess;
+
+/// Takes at most `limit` rows from `scan`, and fewer if they are large ([`CURSOR_PREFETCH_BYTES`]), but at least one if
+/// there is any.
+pub(crate) fn read_ahead(
+    limit: usize,
+    scan: impl FnOnce(ScanWithVisitor<'_>) -> Result<(), hardwood::Error>,
+) -> Result<Vec<Row>, StorageError> {
+    let (mut rows, mut bytes) = (Vec::new(), 0);
+    scan(&mut |key, value| {
+        bytes += key.len() + value.len();
+        rows.push((key.to_vec(), value.to_vec()));
+        if rows.len() >= limit || bytes >= CURSOR_PREFETCH_BYTES {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .map_err(|e| StorageError::from(HardwoodError::from(e)))?;
+    crate::op_counts::record_hw_scan(rows.len());
+    Ok(rows)
+}
 
 /// Adaptive-prefetch bidirectional `KvCursor` backed by `HardwoodSnapTxn` or `HardwoodWriteTxn`.
 ///
@@ -724,10 +748,8 @@ impl HardwoodAccess for HardwoodSnapTxn<'_> {
         reverse: bool,
         limit: usize,
     ) -> Result<Vec<Row>, StorageError> {
-        let rows =
-            self.snap()?.scan(tree, range, reverse, limit).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
-        crate::op_counts::record_hw_scan(rows.len());
-        Ok(rows)
+        let mut snap = self.snap()?;
+        read_ahead(limit, |each| snap.scan_with(tree, range, reverse, each))
     }
 }
 
@@ -954,7 +976,9 @@ impl KvRead for HardwoodSnapTxn<'_> {
         if limit == 0 {
             return Ok(Some(Vec::new()));
         }
-        let rows = self.hw_scan(&tree, &range, reverse, limit)?;
+        let rows =
+            self.snap()?.scan(&tree, &range, reverse, limit).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
+        crate::op_counts::record_hw_scan(rows.len());
         let mut out = Vec::with_capacity(rows.len());
         for (k, v) in rows {
             out.push((decode_key(flags, k)?, v));
@@ -1131,10 +1155,8 @@ impl HardwoodAccess for HardwoodWriteTxn<'_, '_> {
         reverse: bool,
         limit: usize,
     ) -> Result<Vec<Row>, StorageError> {
-        let rows =
-            self.tx()?.scan(tree, range, reverse, limit).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
-        crate::op_counts::record_hw_scan(rows.len());
-        Ok(rows)
+        let mut tx = self.tx()?;
+        read_ahead(limit, |each| tx.scan_with(tree, range, reverse, each).map(drop))
     }
 }
 
@@ -1337,7 +1359,9 @@ impl KvRead for HardwoodWriteTxn<'_, '_> {
         if limit == 0 {
             return Ok(Some(Vec::new()));
         }
-        let rows = self.hw_scan(&tree, &range, reverse, limit)?;
+        let rows =
+            self.tx()?.scan(&tree, &range, reverse, limit).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
+        crate::op_counts::record_hw_scan(rows.len());
         let mut out = Vec::with_capacity(rows.len());
         for (k, v) in rows {
             out.push((decode_key(flags, k)?, v));
@@ -1676,6 +1700,29 @@ mod borrowed_read_expiry_tests {
             rw_reg.read().unwrap().check_flags("post_replace_idx", DbFlags::INTEGER_KEY).unwrap(),
             Some(h_fresh)
         );
+    }
+
+    #[test]
+    fn a_cursor_reads_ahead_a_bounded_number_of_rows_and_bytes() {
+        let read = |limit: usize, key: usize, value: usize| {
+            let (key, value) = (vec![b'k'; key], vec![b'v'; value]);
+            let scan = |visit: ScanWithVisitor<'_>| {
+                for _ in 0..100 {
+                    if visit(&key, &value).is_break() {
+                        break;
+                    }
+                }
+                Ok(())
+            };
+            read_ahead(limit, scan).unwrap().len()
+        };
+        let part = CURSOR_PREFETCH_BYTES / 8;
+        assert_eq!(read(64, 1, 1), 64);
+        assert_eq!(read(1000, 1, 1), 100);
+        assert_eq!(read(64, 1, part), 8);
+        assert_eq!(read(64, part, 0), 8, "keys count too");
+        assert_eq!(read(64, part, part), 4);
+        assert_eq!(read(64, 1, 2 * CURSOR_PREFETCH_BYTES), 1, "a large row comes by itself");
     }
 
     #[test]

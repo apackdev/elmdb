@@ -33,7 +33,7 @@ use crate::feed::{
 use crate::journal::{After, ChangeWindow};
 use crate::kv::{
     HardwoodAccess, HardwoodCursor, HardwoodSnapTxn, HardwoodWriteTxn, SubDbRegistry, WriteSubDbOverlay, encode_key,
-    encode_put_key,
+    encode_put_key, read_ahead,
 };
 use crate::layout::{seq_to_js_safe, seq_to_u64};
 use crate::replace::{BackupReceipt, ReplaceReceipt};

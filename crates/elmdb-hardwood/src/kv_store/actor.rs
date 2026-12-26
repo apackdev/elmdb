@@ -31,12 +31,7 @@ pub(super) fn run_ro_loop(
                 reply.send(res);
             }
             RoCmd::HwScan { tree, range, reverse, limit, reply } => {
-                let res =
-                    snap.scan(&tree, &range, reverse, limit).map_err(|e| StorageError::from(HardwoodError::from(e)));
-                if let Ok(ref rows) = res {
-                    crate::op_counts::record_hw_scan(rows.len());
-                }
-                reply.send(res);
+                reply.send(read_ahead(limit, |each| snap.scan_with(&tree, &range, reverse, each).map(drop)));
             }
             RoCmd::ResolveSubDb { db, reply } => {
                 reply.send(registry.read().unwrap_or_else(|e| e.into_inner()).resolve(db));
@@ -147,12 +142,7 @@ pub(super) fn run_write_loop(
                 reply.send(res);
             }
             WriteCmd::HwScan { tree, range, reverse, limit, reply } => {
-                let res =
-                    tx.scan(&tree, &range, reverse, limit).map_err(|e| StorageError::from(HardwoodError::from(e)));
-                if let Ok(ref rows) = res {
-                    crate::op_counts::record_hw_scan(rows.len());
-                }
-                reply.send(res);
+                reply.send(read_ahead(limit, |each| tx.scan_with(&tree, &range, reverse, each).map(drop)));
             }
             WriteCmd::ResolveSubDb { db, reply } => {
                 reply.send(overlay.resolve_arc_with_registry(registry, db).map(|(t, f)| (t.to_vec(), f)));

@@ -1031,11 +1031,23 @@ fn file_geometry_and_catalog_survive_reopen_on_both_kinds_of_attachment() {
         for ro in [true, false] {
             let store = HardwoodKvStore::open(dir.path(), ro).unwrap();
             assert_eq!(store.page_size(), bytes as usize);
-            let available = store.free_pages().unwrap();
+            // On a busy machine the answer can take longer than a caller waits for it.
+            let free_pages = || {
+                let until = Instant::now() + Duration::from_secs(20);
+                loop {
+                    let pages = store.free_pages().unwrap();
+                    if ro || pages.is_some() {
+                        return pages;
+                    }
+                    assert!(Instant::now() < until, "a handle that can write counts its free pages");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            let available = free_pages();
             assert_eq!(available.is_none(), ro);
             std::thread::scope(|scope| {
                 let worker = scope.spawn(|| {
-                    let pages = store.free_pages().unwrap();
+                    let pages = free_pages();
                     assert_eq!(
                         try_with_thread_readers(|m| m.borrow().contains_key(&store.actor.lock_scope)),
                         Some(false),

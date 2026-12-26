@@ -175,6 +175,9 @@ impl Database {
     /// - Nested `transact_scoped` (called re-entrantly on the same thread & database): opens a native
     ///   savepoint; returning `Err` rolls back ONLY the inner savepoint while outer writes stay visible via RYOW.
     ///   `beforeCommit` never fires on inner savepoint release.
+    ///
+    /// It returns no receipt. With `opts.wait_durable`, only [`Self::transact_scoped_receipt`] tells whether the
+    /// sync succeeded.
     pub fn transact_scoped<R>(&self, opts: TransactOptions, f: impl FnOnce() -> Result<R>) -> Result<R> {
         Ok(self.transact_scoped_receipt(opts, f)?.value)
     }
@@ -223,6 +226,7 @@ impl Database {
                     Ok(ScopedTransactReceipt { value, seq: None, read_seq, durable })
                 }
                 Some((seq, _commit_receipt, durable)) => {
+                    op.record_durable(durable);
                     Ok(ScopedTransactReceipt { value, seq: Some(seq), read_seq, durable })
                 }
             }

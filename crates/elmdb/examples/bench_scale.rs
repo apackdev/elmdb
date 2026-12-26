@@ -2,7 +2,7 @@
 
 //! Phase 1.3 Real-Scale & Churn Benchmark Suite (`cargo xtask bench-scale`).
 //!
-//! Measures p50 / p95 / p99 latency, peak RSS, `data.mdb` footprint, ops/sec, and vector recall@10
+//! Measures p50 / p95 / p99 latency, peak RSS, data file size, ops/sec, and vector recall@10
 //! across all 5 v2 scale workloads:
 //! 1. Relational / Filter scale (Zipfian selectivity, compound Eq+Range+Order+Limit, deep keyset walk, projections)
 //! 2. Vector scale & churn (clustered embeddings, filtered ANN across 0.5%..50% selectivity pre/post 50% churn)
@@ -81,8 +81,8 @@ fn current_rss_mib() -> f64 {
     0.0
 }
 
-fn data_mdb_mib(dir: &Path) -> f64 {
-    std::fs::metadata(dir.join("data.mdb")).map_or(0.0, |m| m.len() as f64 / (1024.0 * 1024.0))
+fn data_file_mib(dir: &Path) -> f64 {
+    std::fs::metadata(dir.join("data")).map_or(0.0, |m| m.len() as f64 / (1024.0 * 1024.0))
 }
 
 struct LatencyStats {
@@ -219,10 +219,10 @@ fn bench_relational(cfg: ScaleConfig) {
     }
     let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
     println!(
-        "Loaded {} rows in {:.1} ms | data.mdb = {:.2} MiB | RSS = {:.1} MiB",
+        "Loaded {} rows in {:.1} ms | data file = {:.2} MiB | RSS = {:.1} MiB",
         cfg.rel_rows,
         load_ms,
-        data_mdb_mib(tmp.path()),
+        data_file_mib(tmp.path()),
         current_rss_mib()
     );
     println!("| Workload | p50 | p95 | p99 | Notes |");
@@ -477,11 +477,11 @@ fn bench_vector(cfg: ScaleConfig) {
     }
     while db.drive_background_work(4_096).unwrap() {}
     println!(
-        "Loaded & indexed {} x {}d vectors in {:.1} ms | data.mdb = {:.2} MiB | RSS = {:.1} MiB",
+        "Loaded & indexed {} x {}d vectors in {:.1} ms | data file = {:.2} MiB | RSS = {:.1} MiB",
         cfg.vec_rows,
         cfg.vec_dims,
         t_load.elapsed().as_secs_f64() * 1000.0,
-        data_mdb_mib(tmp.path()),
+        data_file_mib(tmp.path()),
         current_rss_mib()
     );
     println!("| Workload | p50 | p95 | p99 | Recall@10 |");
@@ -584,10 +584,10 @@ fn bench_vector(cfg: ScaleConfig) {
     while db.drain_vector_pending("emb", 4_096).unwrap() > 0 {}
     let uncomp_status = db.index_status().unwrap().into_iter().find(|s| s.name == "emb").unwrap();
     println!(
-        "Uncompacted churn state: live={} | tombstone_ratio={:.1}% | data.mdb={:.2} MiB",
+        "Uncompacted churn state: live={} | tombstone_ratio={:.1}% | data file={:.2} MiB",
         live_after.len(),
         uncomp_status.tombstone_ratio.unwrap_or(0.0) * 100.0,
-        data_mdb_mib(tmp.path())
+        data_file_mib(tmp.path())
     );
     eval_selectivities("uncompacted_50pct_tombstones", &live_after);
 
@@ -595,11 +595,11 @@ fn bench_vector(cfg: ScaleConfig) {
     db.compact_vector_index("emb").unwrap();
     let comp_status = db.index_status().unwrap().into_iter().find(|s| s.name == "emb").unwrap();
     println!(
-        "Post compact_now ({:.1} ms): live={} | tombstone_ratio={:.1}% | data.mdb={:.2} MiB",
+        "Post compact_now ({:.1} ms): live={} | tombstone_ratio={:.1}% | data file={:.2} MiB",
         t_compact.elapsed().as_secs_f64() * 1000.0,
         live_after.len(),
         comp_status.tombstone_ratio.unwrap_or(0.0) * 100.0,
-        data_mdb_mib(tmp.path())
+        data_file_mib(tmp.path())
     );
     eval_selectivities("post_compact_now", &live_after);
 
@@ -642,11 +642,11 @@ fn bench_vector(cfg: ScaleConfig) {
     }
     while db4.drive_background_work(4_096).unwrap() {}
     println!(
-        "SQ4 loaded & indexed {} x {}d vectors in {:.1} ms | data.mdb = {:.2} MiB | RSS = {:.1} MiB",
+        "SQ4 loaded & indexed {} x {}d vectors in {:.1} ms | data file = {:.2} MiB | RSS = {:.1} MiB",
         cfg.vec_rows,
         cfg.vec_dims,
         t_load4.elapsed().as_secs_f64() * 1000.0,
-        data_mdb_mib(tmp_sq4.path()),
+        data_file_mib(tmp_sq4.path()),
         current_rss_mib()
     );
     let cschema4 = db4.schema().unwrap();
@@ -781,10 +781,10 @@ fn bench_text_and_fuzzy(cfg: ScaleConfig) {
         db.execute_batch(&ops).unwrap();
     }
     println!(
-        "Indexed {} docs in {:.1} ms | data.mdb = {:.2} MiB | RSS = {:.1} MiB",
+        "Indexed {} docs in {:.1} ms | data file = {:.2} MiB | RSS = {:.1} MiB",
         cfg.text_rows,
         t_load.elapsed().as_secs_f64() * 1000.0,
-        data_mdb_mib(tmp.path()),
+        data_file_mib(tmp.path()),
         current_rss_mib()
     );
     println!("| Workload | p50 | p95 | p99 | Notes |");
@@ -912,9 +912,9 @@ fn bench_graph(cfg: ScaleConfig) {
         db.execute_batch(&ops).unwrap();
     }
     println!(
-        "Built graph in {:.1} ms | data.mdb = {:.2} MiB | RSS = {:.1} MiB",
+        "Built graph in {:.1} ms | data file = {:.2} MiB | RSS = {:.1} MiB",
         t_load.elapsed().as_secs_f64() * 1000.0,
-        data_mdb_mib(tmp.path()),
+        data_file_mib(tmp.path()),
         current_rss_mib()
     );
     println!("| Workload | p50 | p95 | p99 | Notes |");

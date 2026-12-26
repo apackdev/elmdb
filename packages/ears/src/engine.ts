@@ -45,6 +45,8 @@ import {
   type CrossProcessWakeSource,
   type EarsClock,
   type EarsWarnOptions,
+  type Maintainer,
+  type MaintenanceWork,
   type WatchController,
 } from './watch.ts';
 
@@ -70,18 +72,25 @@ export interface GetEdgesOptions {
   readonly targetId?: string;
 }
 
-/** Options configuring optional cooperative background maintenance on `createEarsEngine`. */
+/**
+ * Options configuring optional cooperative background maintenance on `createEarsEngine`.
+ *
+ * Maintenance looks for work when the engine is created and after every commit through the same database handle, by this
+ * engine, another one or the handle itself. It also does when it hears that another handle or process committed, which
+ * `crossProcessWake` tells it. Where that is `false`, `admin.changedElsewhere()` and `watches.catchUpCrossProcess()` do.
+ * It waits from the replacement of the database until `admin.adoptReplacement()`.
+ */
 export interface AutoMaintainOptions {
   /** Cooperative delay (ms) between consecutive active maintenance slices (default `16`). */
   readonly activeDelayMs?: number;
   /**
-   * Optional periodic idle polling interval (ms); defaults to `0` (purely mutation-driven, zero idle timers).
-   * This timer does not keep the process alive.
+   * Optional periodic idle polling interval (ms); defaults to `0` (purely commit-driven, zero idle timers).
+   * This timer does not keep the process alive. Nor do the slices for work that another process left.
    */
   readonly idleIntervalMs?: number;
   /** Maximum entities / items processed per `driveBackgroundWork` slice (default `64`). */
   readonly maxEntities?: number;
-  /** Called when a background maintenance tick fails. Defaults to `console.error`. */
+  /** Called when a background maintenance slice fails. Defaults to `console.error`. */
   readonly onError?: (error: EarsError) => void;
 }
 
@@ -100,9 +109,10 @@ export interface CreateEarsEngineOptions {
   /** Optional cooperative background maintenance scheduler (disabled by default; stops cleanly on `close()`). */
   readonly autoMaintain?: AutoMaintainOptions;
   /**
-   * What wakes this engine's watches when another process commits, subscribed to only while there are watches. Defaults to
-   * the database's own notification; `false` turns it off, and `watches.catchUpCrossProcess()` then asks for
-   * them. A read-only database has a default only if it was opened by `openDatabase` or `openEngine`.
+   * What wakes this engine's watches and its `autoMaintain` when another process commits, subscribed to only while there
+   * are watches or `autoMaintain` is on. Defaults to the database's own notification; `false` turns it off, and
+   * `watches.catchUpCrossProcess()` then asks for them. A read-only database has a default only if it was opened by
+   * `openDatabase` or `openEngine`.
    */
   readonly crossProcessWake?: CrossProcessWakeSource | false;
   /** Optional diagnostic warning sinks (`unindexedWalk`, `slowWatch`; zero overhead when omitted). */
@@ -392,6 +402,10 @@ function hasPendingIndexMaintenance(statuses: readonly IndexStatus[]): boolean {
   return false;
 }
 
+function changesIndexes(change: SchemaChange): boolean {
+  return change.addedIndexes.length > 0 || change.removedIndexIds.length > 0;
+}
+
 // Multiple engines may share one native database. Keep the savepoint stack
 // and watch ID allocator with that database, while tokens stay wrapper-owned.
 const databaseState = Symbol.for('@elmdb/ears/databaseState/v3');
@@ -479,6 +493,33 @@ function defaultWake(db: EarsDatabase): CrossProcessWakeSource {
   };
 }
 
+/** `source` for several parts of one engine, with one subscription, since a source may have room for only one. */
+function shareWake(source: CrossProcessWakeSource): CrossProcessWakeSource {
+  const listeners = new Set<() => void>();
+  let unsubscribe: (() => void) | undefined;
+  return {
+    subscribe(onWake) {
+      listeners.add(onWake);
+      if (listeners.size === 1) {
+        try {
+          unsubscribe = source.subscribe(() => {
+            for (const listener of [...listeners]) listener();
+          });
+        } catch (error) {
+          listeners.delete(onWake);
+          throw error;
+        }
+      }
+      return () => {
+        if (!listeners.delete(onWake) || listeners.size > 0) return;
+        const end = unsubscribe;
+        unsubscribe = undefined;
+        end?.();
+      };
+    },
+  };
+}
+
 /**
  * Observe committed native writes once per handle. A nested savepoint has
  * no commit sequence and must leave notification to the enclosing unit.
@@ -495,7 +536,10 @@ export function prepareNativeDatabase(db: EarsDatabase, wake?: CrossProcessWakeS
     const normalized = normalizeTransactOptions(opts);
     const receipt = inScope(state, () => transactWithReceipt.call(db, fn, normalized));
     // A wrapper-owned outer unit notifies after unwinding its local txnDepth.
-    if (!state.owner && receipt.seq !== null) state.watches.notifyMutation();
+    if (!state.owner && receipt.seq !== null) {
+      state.watches.notifyMutation();
+      state.watches.notifyMaintainers('written');
+    }
     return receipt;
   };
   db.transact = (fn, opts) => {
@@ -507,32 +551,40 @@ export function prepareNativeDatabase(db: EarsDatabase, wake?: CrossProcessWakeS
   };
   db.executeWireBatch = payload => {
     const result = inScope(state, () => executeWireBatch.call(db, payload));
-    if (result.commitSeq !== null) state.watches.notifyMutation();
+    if (result.commitSeq !== null) {
+      state.watches.notifyMutation();
+      state.watches.notifyMaintainers('written');
+    }
     return result;
   };
   // Standalone mutators have no transaction receipt. Dispatch only after a
   // successful call and leave savepoints to the outer receipt.
   function standalone<Args extends unknown[], Result>(
     mutate: (...args: Args) => Result,
-    changed?: (result: Result) => boolean,
+    { changed = () => true, leavesWork = () => true }: {
+      readonly changed?: (result: Result) => boolean;
+      readonly leavesWork?: (result: Result) => boolean;
+    } = {},
   ): (...args: Args) => Result {
     return (...args) => {
-      const standalone = state.watches.owners.size > 0 && !db.inUnit();
+      const standalone = state.watches.listening && !db.inUnit();
       const result = mutate.apply(db, args);
-      if (standalone && (!changed || changed(result))) {
+      if (standalone && changed(result)) {
         state.watches.notifyMutation();
+        if (leavesWork(result)) state.watches.notifyMaintainers('written');
       }
       return result;
     };
   }
-  db.nextCounter = standalone(db.nextCounter);
-  db.setCounter = standalone(db.setCounter);
-  db.resetCursor = standalone(db.resetCursor, existed => existed);
+  // No index holds a counter or a cursor.
+  db.nextCounter = standalone(db.nextCounter, { leavesWork: () => false });
+  db.setCounter = standalone(db.setCounter, { leavesWork: () => false });
+  db.resetCursor = standalone(db.resetCursor, { changed: existed => existed, leavesWork: () => false });
   db.clear = standalone(db.clear);
   db.reset = standalone(db.reset);
   db.replaceWith = standalone(db.replaceWith);
   db.setSchema = standalone(db.setSchema);
-  db.declareSchema = standalone(db.declareSchema);
+  db.declareSchema = standalone(db.declareSchema, { leavesWork: changesIndexes });
   // A nonempty purge runs commit hooks, just like a standalone batch. An empty one can still change the schema, since it
   // releases the definition of the type.
   db.purgeArchived = standalone((typeName: string) => inScope(state, () => purgeArchived.call(db, typeName)));
@@ -541,11 +593,17 @@ export function prepareNativeDatabase(db: EarsDatabase, wake?: CrossProcessWakeS
   // existing finally notification, including calls through the raw handle.
   function maintenance<Args extends unknown[], Result>(
     mutate: (...args: Args) => Result,
+    leavesWork = false,
   ): (...args: Args) => Result {
     return (...args) => {
-      const standalone = state.watches.owners.size > 0 && !db.inUnit();
+      const standalone = state.watches.listening && !db.inUnit();
       try { return mutate.apply(db, args); }
-      finally { if (standalone) state.watches.notifyMutation(); }
+      finally {
+        if (standalone) {
+          state.watches.notifyMutation();
+          if (leavesWork) state.watches.notifyMaintainers('written');
+        }
+      }
     };
   }
   function asyncMaintenance<Args extends unknown[]>(
@@ -559,10 +617,27 @@ export function prepareNativeDatabase(db: EarsDatabase, wake?: CrossProcessWakeS
   db.rebuild = maintenance(db.rebuild);
   db.rebuildAsync = asyncMaintenance(db.rebuildAsync);
   state.maintenanceOwner = db;
-  db.renameType = maintenance(db.renameType);
-  db.renameField = maintenance(db.renameField);
-  db.renameRelation = maintenance(db.renameRelation);
-  db.setEmbeddings = maintenance(db.setEmbeddings);
+  db.renameType = maintenance(db.renameType, true);
+  db.renameField = maintenance(db.renameField, true);
+  db.renameRelation = maintenance(db.renameRelation, true);
+  db.setEmbeddings = maintenance(db.setEmbeddings, true);
+  // These read what another handle or process committed, which may have left work for its indexes.
+  const { changedElsewhere, catchUpCrossProcess, adoptReplacement } = db;
+  db.changedElsewhere = () => {
+    const found = changedElsewhere.call(db);
+    if (found) state.watches.notifyMaintainers('found');
+    return found;
+  };
+  db.catchUpCrossProcess = nowMs => {
+    const dirtied = catchUpCrossProcess.call(db, nowMs);
+    state.watches.notifyMaintainers('found');
+    return dirtied;
+  };
+  db.adoptReplacement = epoch => {
+    const adopted = adoptReplacement.call(db, epoch);
+    if (adopted) state.watches.notifyMaintainers('found');
+    return adopted;
+  };
   db.stopWatches = () => {
     stopWatches.call(db);
     state.watches.stopWatches();
@@ -718,6 +793,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     closureWatches.clear();
   };
 
+  const wakeSource = options.crossProcessWake === false ? undefined : shareWake(options.crossProcessWake ?? defaultWake(db));
   const pump: WatchPump = new WatchPump(
     db,
     clock,
@@ -725,7 +801,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     observer,
     options.watchTurnSliceMs,
     isInWriteTxn,
-    options.crossProcessWake === false ? undefined : (options.crossProcessWake ?? defaultWake(db)),
+    wakeSource,
     {
       activeCount: () => closureWatches.size,
       isSettled: () => {
@@ -795,32 +871,35 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       : 64;
   let maintClosed = false;
   let maintRunning = false;
-  let maintWorkQueued = false;
-  let maintTimerKind: 'active' | 'idle' | null = null;
+  /** What asked for a slice while one ran. */
+  let maintQueued: MaintenanceWork | undefined;
+  /** The last slice stopped before all of its work was done. */
+  let maintMore = false;
+  let maintTimerKind: MaintenanceWork | 'idle' | undefined;
+  let unsubscribeMaintainer: (() => void) | undefined;
   const maintTimer = new TimerSlot(clock, error => {
-    if (!maintTimer.armed) {
-      maintTimerKind = null;
-      shared.watches.maintenance.delete(maintTimer);
-    }
+    if (!maintTimer.armed) maintTimerKind = undefined;
     reportMaintenanceError(error);
   });
 
-  const cancelPendingMaintTimer = (): void => {
-    maintTimerKind = null;
-    shared.watches.maintenance.delete(maintTimer);
-    maintTimer.cancel();
-  };
-
   const stopMaintainer = (): void => {
+    if (maintClosed) return;
     maintClosed = true;
-    maintWorkQueued = false;
-    maintTimerKind = null;
-    shared.watches.maintenance.delete(maintTimer);
+    maintQueued = undefined;
+    maintTimerKind = undefined;
+    shared.watches.maintainers.delete(maintainer);
     maintTimer.dispose();
+    try {
+      unsubscribeMaintainer?.();
+    } catch {
+      // Isolate throwing wake unsubscribe.
+    }
   };
 
   const reportMaintenanceError = (error: unknown): void => {
     const err = toEarsError(error);
+    // Every call fails with this until the caller adopts the replacement, which wakes maintenance.
+    if (err.code === 'DATA_REPLACED') return;
     if (err.code === 'READ_ONLY' || isFatalHandleError(err.code)) {
       stopMaintainer();
       if (err.code === 'CLOSED' || err.code === 'READ_ONLY') return;
@@ -833,92 +912,99 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     }
   };
 
-  const scheduleMaintSlice = (kind: 'active' | 'idle'): void => {
+  // Only one timer runs. A commit preempts the idle wait, so that draining is never starved.
+  const scheduleMaintSlice = (kind: MaintenanceWork | 'idle'): void => {
     if (autoCfg === undefined || maintClosed || shared.watches.closed || db.readOnly) {
       return;
     }
-    if (maintRunning) {
-      if (kind === 'active') {
-        maintWorkQueued = true;
-      }
-      return;
+    if (maintTimerKind !== undefined) {
+      if (maintTimerKind === 'written' || (kind !== 'written' && !(kind === 'found' && maintTimerKind === 'idle'))) return;
+      maintTimer.cancel();
     }
-    // An active mutation always preempts a longer pending idle timer so drain is never starved!
-    if (maintTimerKind === 'active') {
-      return;
-    }
-    if (maintTimerKind === 'idle') {
-      if (kind === 'idle') {
-        return;
-      }
-      cancelPendingMaintTimer();
-    }
-    const delayMs = kind === 'active' ? activeDelayMs : idleIntervalMs;
     maintTimerKind = kind;
-    shared.watches.maintenance.add(maintTimer);
-    maintTimer.arm(delayMs, () => {
-      shared.watches.maintenance.delete(maintTimer);
-      maintTimerKind = null;
-      if (maintClosed || db.readOnly) {
-        return;
-      }
-      if (isInWriteTxn()) {
-        scheduleMaintSlice('active');
-        return;
-      }
-      maintRunning = true;
-      maintWorkQueued = false;
-      let more = false;
-      let transientError = false;
-      try {
-        more = db.driveBackgroundWork(maintMaxEntities);
-      } catch (error) {
-        transientError = true;
-        reportMaintenanceError(error);
-      } finally {
-        maintRunning = false;
-        if (!maintClosed) {
-          notifyMaintenance();
-        }
-      }
-      if (maintClosed || shared.watches.closed || db.readOnly) {
-        return;
-      }
-      if (transientError) {
-        if (idleIntervalMs > 0) {
-          scheduleMaintSlice('idle');
-        }
-      } else if (more || maintWorkQueued) {
-        maintWorkQueued = false;
-        scheduleMaintSlice('active');
-      } else if (idleIntervalMs > 0) {
-        scheduleMaintSlice('idle');
-      }
-    }, 0, kind === 'idle');
+    maintTimer.arm(kind === 'idle' ? idleIntervalMs : activeDelayMs, () => {
+      maintTimerKind = undefined;
+      runMaintSlice(kind);
+    }, 0, kind !== 'written');
   };
 
-  const notifyMaintenanceWork = (): void => {
-    scheduleMaintSlice('active');
+  const runMaintSlice = (kind: MaintenanceWork | 'idle'): void => {
+    if (maintClosed || db.readOnly) return;
+    if (isInWriteTxn()) {
+      scheduleMaintSlice(kind === 'found' ? 'found' : 'written');
+      return;
+    }
+    maintRunning = true;
+    maintQueued = undefined;
+    let failed = false;
+    let drove = false;
+    try {
+      // Whoever committed elsewhere may maintain the indexes too. A slice takes the write lock, so don't for nothing.
+      drove = kind !== 'found' || maintMore || hasPendingIndexMaintenance(db.indexStatus());
+      maintMore = false;
+      if (drove) maintMore = db.driveBackgroundWork(maintMaxEntities);
+    } catch (error) {
+      failed = toEarsError(error).code !== 'DATA_REPLACED';
+      reportMaintenanceError(error);
+    } finally {
+      maintRunning = false;
+      if (drove && !maintClosed) notifyMaintenance();
+    }
+    // A hook or an observer can commit during the slice.
+    const queued = maintQueued as MaintenanceWork | undefined;
+    if (failed) {
+      if (idleIntervalMs > 0) scheduleMaintSlice('idle');
+    } else if (queued === 'written' || (maintMore && kind !== 'found')) {
+      scheduleMaintSlice('written');
+    } else if (queued === 'found' || maintMore) {
+      scheduleMaintSlice('found');
+    } else if (idleIntervalMs > 0) {
+      scheduleMaintSlice('idle');
+    }
   };
 
-  // On startup, perform an O(1) `indexStatus()` check so pre-existing deferred builds, pending HNSW
-  // queues, compaction backlog, or dirty PageRank residuals begin converging immediately — even when
-  // `idleIntervalMs === 0`!
-  if (autoCfg !== undefined && !db.readOnly) {
+  const maintainer: Maintainer = {
+    wake(work) {
+      if (!maintRunning) scheduleMaintSlice(work);
+      else if (maintQueued !== 'written') maintQueued = work;
+    },
+    stop: stopMaintainer,
+  };
+
+  // A native handle also tells of commits itself, through prepareNativeDatabase. Being told twice makes no difference.
+  const notifyMaintenanceWork = (work: MaintenanceWork = 'written'): void => {
+    shared.watches.notifyMaintainers(work);
+  };
+
+  const startMaintainer = (): void => {
+    if (db.readOnly || shared.watches.closed) return;
+    // A read refuses to give the status of indexes, and to subscribe.
+    if (shared.scopeDepth > 0) {
+      (shared.afterScope ??= []).push(startMaintainer);
+      return;
+    }
+    shared.watches.maintainers.add(maintainer);
+    // On startup, perform an O(1) `indexStatus()` check so pre-existing deferred builds, pending HNSW
+    // queues, compaction backlog, or dirty PageRank residuals begin converging immediately — even when
+    // `idleIntervalMs === 0`!
     let needsImmediate = false;
     try {
       needsImmediate = hasPendingIndexMaintenance(db.indexStatus());
     } catch (error) {
       reportMaintenanceError(error);
     }
-    if (!maintClosed) {
-      if (needsImmediate) {
-        scheduleMaintSlice('active');
-      } else if (idleIntervalMs > 0) {
-        scheduleMaintSlice('idle');
-      }
+    if (needsImmediate) scheduleMaintSlice('written');
+    else if (idleIntervalMs > 0) scheduleMaintSlice('idle');
+    if (maintClosed || wakeSource === undefined) return;
+    try {
+      const unsubscribe = wakeSource.subscribe(() => maintainer.wake('found'));
+      if (maintClosed) unsubscribe();
+      else unsubscribeMaintainer = unsubscribe;
+    } catch (error) {
+      reportMaintenanceError(error);
     }
-  }
+  };
+  if (autoCfg !== undefined) startMaintainer();
 
   // Finishing telemetry happens after a mutation may have committed. A
   // failing observer must not mask the result, the receipt or an abort.
@@ -1005,9 +1091,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         throw toEarsError(error);
       }
       notifyStandalone();
-      if (change.addedIndexes.length > 0 || change.removedIndexIds.length > 0) {
-        notifyMaintenanceWork();
-      }
+      if (changesIndexes(change)) notifyMaintenanceWork();
       return change;
     },
     getSchema(): Schema {
@@ -1278,6 +1362,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       }
       if (found) {
         pump.notifyMutation();
+        notifyMaintenanceWork('found');
       }
       return found;
     },
@@ -1298,6 +1383,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       }
       if (adopted) {
         pump.notifyMutation();
+        notifyMaintenanceWork('found');
       }
       return adopted;
     },

@@ -39,8 +39,8 @@ export interface EarsWarnOptions {
 }
 
 /**
- * Pure cross-process change notification source subscribed lazily by `WatchPump` whenever at least
- * one watch is active, and unsubscribed immediately when the last watch stops or the engine closes.
+ * Pure cross-process change notification source. An engine subscribes to it once, while at least one watch is active or
+ * `autoMaintain` is on, and unsubscribes as soon as neither holds or the engine closes.
  */
 export interface CrossProcessWakeSource {
   /** Calls `onWake` whenever another process may have committed. Returns what ends that. */
@@ -362,12 +362,24 @@ function hasDirectNativeWatchMethods(db: EarsDatabase): boolean {
   );
 }
 
-/** Shared by all pumps attached to one database. Keep only active owners and pending listeners alive. */
+/**
+ * Why index maintenance may have work: this handle committed, or something else may have, such as another handle or
+ * process.
+ */
+export type MaintenanceWork = 'written' | 'found';
+
+/** The index maintenance of one engine. */
+export interface Maintainer {
+  wake(work: MaintenanceWork): void;
+  stop(): void;
+}
+
+/** Shared by all pumps attached to one database. Keep only active owners, maintainers and pending listeners alive. */
 export class WatchGroup {
   readonly owners = new Set<WatchPump>();
   readonly waiting = new Set<WatchPump>();
   readonly unscheduledQueries = new Set<WatchPump>();
-  readonly maintenance = new Set<TimerSlot>();
+  readonly maintainers = new Set<Maintainer>();
   closed = false;
   stopped = false;
 
@@ -376,6 +388,17 @@ export class WatchGroup {
     for (const owner of [...this.owners]) {
       if (owner !== except) owner.scheduleQueryWatches();
     }
+  }
+
+  /** Whether anything here wants to hear of a commit. */
+  get listening(): boolean {
+    return this.owners.size > 0 || this.maintainers.size > 0;
+  }
+
+  /** Not for the commits of maintenance itself, which knows whether it left work. */
+  notifyMaintainers(work: MaintenanceWork): void {
+    if (this.maintainers.size === 0) return;
+    for (const maintainer of [...this.maintainers]) maintainer.wake(work);
   }
 
   notifyMutation(): void {
@@ -394,8 +417,8 @@ export class WatchGroup {
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    for (const timer of this.maintenance) timer.dispose();
-    this.maintenance.clear();
+    for (const maintainer of [...this.maintainers]) maintainer.stop();
+    this.maintainers.clear();
     this.stopWatches();
   }
 

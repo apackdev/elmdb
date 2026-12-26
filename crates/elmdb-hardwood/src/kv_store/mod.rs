@@ -3,9 +3,10 @@
 //! Bridges `hardwood`'s single-threaded door (`!Send` `Db`, `Db::read`, `Db::write`, `Db::begin`
 //! lazy read-to-write `Unit`, `Tx::unit`) into `elmdb`'s `Engine<S, OsVfs, SystemClock>` with
 //! `#![forbid(unsafe_code)]`, native nested savepoints, exact `hardwood::Seq` (`reads_from_seq`,
-//! `Snap::seq`, `Tx::seq`), zero `synced.v2` sidecars (`has_native_durability() == true`), and
-//! direct access to all v3 hardwood capabilities (durability worker, replacement/clear/reset/backup,
-//! `TREE_FEED` + `changedSince`, native projection cursors, and cross-process wake).
+//! `Snap::seq`, `Tx::seq`), durability that hardwood itself reports (`Db::durable`,
+//! `Db::wait_durable`), and direct access to all v3 hardwood capabilities (durability worker,
+//! replacement/clear/reset/backup, `TREE_FEED` + `changedSince`, native projection cursors, and
+//! cross-process wake).
 
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};

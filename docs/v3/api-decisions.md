@@ -36,13 +36,13 @@ Decisions for every consumer-facing API where `elmdb` v2 (`feat/elmdb-v2` @ `999
 ### 1. Schema Format and Additive Declaration
 
 - **v1:** `EngineSchema` (`types: Record<string, RowRules>`, `relations: Record<string, RelationRules>`, `roles: string[]`, `ranks?: Record<string, RankDeclaration>`), applied via full `admin.setSchema(schema)` or additive `admin.declare(schema)`.
-- **v2:** Canonical `Schema` (`types` with typed `FieldDefinition` + `ref`/`onDelete`, named `IndexDefinition` across `value`/`unique`/`order`/`text`/`trigram`/`vector`/`rank`, `relations` with `cardinality`/`endpoints`/`acyclic`/`weighted`/`key`), applied only via full-snapshot `admin.setSchema(schema)` (omitted types are archived) plus O(1) `renameType`, `renameField`, `renameRelation`, and `purgeArchived`.
+- **v2:** Canonical `Schema` (`types` with typed `FieldDefinition` + `ref`/`onDelete`, named `IndexDefinition` across `value`/`unique`/`order`/`text`/`trigram`/`vector`/`rank`, `relations` with `cardinality`/`endpoints`/`acyclic`/`weighted`), applied only via full-snapshot `admin.setSchema(schema)` (omitted types are archived) plus O(1) `renameType`, `renameField`, `renameRelation`, and `purgeArchived`.
 - **Decision:** **Keep v2's `Schema` format, and add additive `admin.declare(partial: Schema): SchemaChange`.**
 - **Exact `declare` semantics on existing declarations:**
   - **Omitted declarations:** Any type, relation, or index already stored in the database that is not named in `partial` is preserved untouched (never archived).
   - **Identical re-declaration:** Idempotent no-op.
   - **Compatible evolution of an existing type or relation:** Additive changes (adding optional fields, adding new indexes, adding relation endpoints, widening compatible constraints) evolve the existing definition in place using the same rules as `setSchema`, building newly added indexes according to `buildPolicy`.
-  - **Incompatible re-declaration of an existing type or relation:** Changing an existing field's type, tightening an optional field to required without migration, changing a relation's cardinality/keys incompatibly, or conflicting index definitions with the same name is **refused atomically** with `EarsError('INVALID_SCHEMA')`, leaving the stored schema unchanged.
+  - **Incompatible re-declaration of an existing type or relation:** Changing an existing field's type, tightening an optional field to required without migration, changing a relation's `cardinality`, `acyclic` or `weighted`, or conflicting index definitions with the same name is **refused atomically** with `EarsError('INVALID_SCHEMA')`, leaving the stored schema unchanged.
 - **What a schema change keeps:**
   - Values of a field, type or relation that is no longer declared stay stored. They show again when it is declared with the same type. A type or field can return even when references to it dangle; `check()` then reports each one.
   - Embeddings stay stored when their vector index is dropped or changes its dimensions. They come back when an index with the same type, name and dimensions is declared. `admin.retainedVectors()` lists them and `admin.purgeRetainedVectors(type, index)` deletes them for good.
@@ -285,7 +285,7 @@ The database keeps the most recent catalog transition and at most 65,535 eligibl
 ### 16. Live Replacement, Clear/Reset, and the Replace Fence
 
 - **v1:** `admin.replaceWith(dir)` / `database.replaceWith(dir)`, `admin.clear()`, `database.reset()`, `admin.replacedElsewhere()`, `admin.adoptReplacement(epoch)`, and error code `DATA_REPLACED`.
-- **v2:** Removed all five (kept only offline `dump`/`loadDump` into a brand-new directory). The v3 loader accepts version 3 dumps only. A v2 dump requires separate conversion.
+- **v2:** Removed all five (kept only offline `dump`/`loadDump` into a brand-new directory). The v3 loader accepts version 4 dumps only, so it refuses one that an earlier v3 build wrote as version 3. A v2 dump requires separate conversion.
 - **Decision:** **Restore `replaceWith(dir)`, `admin.clear()`, `database.reset()`, `admin.replacedElsewhere()`, and `admin.adoptReplacement(epoch)`, using `ErrorCode::DataReplaced` (`DATA_REPLACED`) for the write fence — implemented in `elmdb` on top of hardwood's atomic root-swap commits.**
 - **How v3 meets apack's replace fence on hardwood:**
   - In `hardwood/docs/design.md` (*"Commit, durability and recovery — Staging"*), a restore (`replaceWith`) or reset (`clear`/`reset`) is an ordinary atomic commit: replacement or empty subtrees are built aside in leased extents and linked via root swap in one journaled commit. Planted builds (`Db::load()` + `Tx::plant()`, `hardwood#183`, exercised in `hardwood#212` and multi-tree staging in `hardwood#219`) are available in the pinned engine.

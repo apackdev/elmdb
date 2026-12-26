@@ -2,9 +2,10 @@ use super::*;
 
 /// Read-only transaction passed to [`KvStore::with_read`] and [`KvStore::with_read_kept`].
 ///
-/// Uses a zero-hop thread-local `hardwood::Snap` on the owner thread (`Snap`) and routes every
-/// other thread through the actor (`Actor`) so foreign threads never leak cached `hardwood::Db`
-/// handles, memory maps, or `own-*` session files.
+/// On the owner thread, the one that opened the store, it reads a thread-local `hardwood::Snap`
+/// directly (`Snap`). On any other thread it holds a queue to the thread that keeps its snapshot
+/// (`Actor`): one of the store's reader threads, or the actor for a read-only database. So foreign
+/// threads never leak cached `hardwood::Db` handles, memory maps, or `own-*` session files.
 pub enum HardwoodDirectReadTxn<'a> {
     Snap(HardwoodSnapTxn<'a>),
     Actor(HardwoodActorReadTxn),

@@ -62,7 +62,7 @@ pub(super) fn validate_field_kind_with_resolver<F>(
     resolve_ref: &mut F,
 ) -> Result<CanonicalValue>
 where
-    F: FnMut(&[TypeId], &str) -> Result<EntityKey>,
+    F: FnMut(&[TypeId], &str) -> Result<Option<EntityKey>>,
 {
     match (kind, val) {
         (FieldKind::String, CanonicalValue::String(_))
@@ -103,10 +103,10 @@ where
         (FieldKind::Enum(allowed), CanonicalValue::String(s)) if allowed.iter().any(|a| a == s) => {
             Ok(CanonicalValue::String(s.clone()))
         }
-        (FieldKind::Ref { to, .. }, CanonicalValue::String(ext_id)) => {
-            let target_key = resolve_ref(to, ext_id)?;
-            Ok(CanonicalValue::EntityRef(target_key.0))
-        }
+        (FieldKind::Ref { to, .. }, CanonicalValue::String(ext_id)) => Ok(match resolve_ref(to, ext_id)? {
+            Some(target) => CanonicalValue::EntityRef(target.0),
+            None => CanonicalValue::DanglingRef(ext_id.clone()),
+        }),
         (FieldKind::Ref { .. }, CanonicalValue::DanglingRef(ext)) if allow_dangling => {
             Ok(CanonicalValue::DanglingRef(ext.clone()))
         }
@@ -155,7 +155,7 @@ pub(super) fn validate_and_resolve_loaded_field<R: KvRead>(
                 format!("reference target '{ext_id}' has a type that is not allowed"),
             ));
         }
-        Ok(target_key)
+        Ok(Some(target_key))
     })
 }
 

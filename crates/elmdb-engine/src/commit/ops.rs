@@ -111,7 +111,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
             }
             raw_val.validate_canonical()?;
             if let Some(fdef) = tdef.field_by_name(fname) {
-                let resolved = self.validate_and_resolve_field(fdef, raw_val, slots)?;
+                let resolved = self.validate_and_resolve_field(fdef, raw_val, None, slots)?;
                 changed_fields.insert(fdef.id);
                 declared.insert(fdef.id, resolved);
             } else if tdef.additional_fields {
@@ -209,7 +209,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
             }
             raw_val.validate_canonical()?;
             if let Some(fdef) = tdef.field_by_name(fname) {
-                let resolved = self.validate_and_resolve_field(fdef, raw_val, slots)?;
+                let resolved = self.validate_and_resolve_field(fdef, raw_val, old_row.fields.get(&fdef.id), slots)?;
                 // Scrub any stale extra entry shadowed by a schema-evolved/renamed declared field.
                 if next.extra.remove(fname).is_some() {
                     changed_fields.insert(crate::row::EXTRA_BLOB_FIELD_ID);
@@ -694,10 +694,15 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
         )
     }
 
-    pub(super) fn validate_and_resolve_field(
+    /// Checks `val` against the field and replaces external IDs of targets by their keys.
+    ///
+    /// A patch passes the `stored` value. A list often comes back as it was read, with one more entry. So an ID
+    /// that is a dangling reference in `stored` may stay one, even though a new reference needs its target.
+    fn validate_and_resolve_field(
         &self,
         fdef: &FieldDef,
         val: &CanonicalValue,
+        stored: Option<&CanonicalValue>,
         slots: &[(EntityKey, String)],
     ) -> Result<CanonicalValue> {
         if matches!(val, CanonicalValue::Null) {
@@ -706,17 +711,8 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
             }
             return Err(ElmdbError::new(ErrorCode::ValidationFailed, format!("field '{}' is not nullable", fdef.name)));
         }
-        self.validate_kind(&fdef.kind, val, &fdef.name, slots)
-    }
-
-    pub(super) fn validate_kind(
-        &self,
-        kind: &FieldKind,
-        val: &CanonicalValue,
-        path: &str,
-        slots: &[(EntityKey, String)],
-    ) -> Result<CanonicalValue> {
-        validate_field_kind_with_resolver(kind, val, path, false, &mut |to, ext_id| {
+        let path = &fdef.name;
+        let target = |to: &[TypeId], ext_id: &str| {
             let target_key = self.resolve_target(&EntityTarget::ExternalId(ext_id.to_owned()), slots)?;
             let hdr = self.load_row_header(target_key)?;
             if !to.contains(&hdr.type_id) {
@@ -727,6 +723,14 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
             }
             let _ = require_active_type(&self.schema, hdr.type_id)?;
             Ok(target_key)
+        };
+        validate_field_kind_with_resolver(&fdef.kind, val, path, false, &mut |to, ext_id| match target(to, ext_id) {
+            // Another entity may have taken the ID since, one that the field cannot reference.
+            Err(ElmdbError {
+                code: ErrorCode::EntityNotFound | ErrorCode::ValidationFailed | ErrorCode::TypeArchived,
+                ..
+            }) if stored.is_some_and(|value| value_dangles_at(value, ext_id)) => Ok(None),
+            found => found.map(Some),
         })
     }
 }

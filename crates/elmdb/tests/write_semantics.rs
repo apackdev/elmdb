@@ -120,3 +120,77 @@ fn a_ref_accepts_a_trashed_entity_and_protects_it_while_a_link_refuses_it() {
     db.execute_batch(&[WireOp::Trash { target: target("post") }]).unwrap();
     assert_eq!(code(WireOp::Destroy { target: target("ann") }), ErrorCode::Referenced);
 }
+
+/// `one` references "a" and `kept` lists "a" and "b". Then "a" is destroyed, which leaves both dangling.
+fn open_dangling() -> (TempDir, Database) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    let of = json!({ "type": "ref", "to": ["A"], "onDelete": "allowDangling" });
+    let mut one = of.clone();
+    one["optional"] = true.into();
+    db.set_schema(
+        &serde_json::from_value(json!({ "types": {
+            "A": { "fields": {} },
+            "Other": { "fields": {} },
+            "L": { "fields": { "one": one, "kept": { "type": "list", "of": of, "optional": true } } },
+        } }))
+        .unwrap(),
+    )
+    .unwrap();
+    let kept = CanonicalValue::Array(vec![text("a"), text("b")]);
+    db.execute_batch(&[
+        create("A", "a", &[]),
+        create("A", "b", &[]),
+        create("A", "c", &[]),
+        create("L", "l", &[("one", text("a")), ("kept", kept)]),
+    ])
+    .unwrap();
+    db.execute_batch(&[WireOp::Destroy { target: target("a") }]).unwrap();
+    (dir, db)
+}
+
+fn list(ids: &[&str]) -> CanonicalValue {
+    CanonicalValue::Array(ids.iter().map(|id| text(id)).collect())
+}
+
+#[test]
+fn a_list_that_holds_a_dangling_reference_can_be_written_back() {
+    // Another type can take the ID of the destroyed entity, one that the field cannot reference.
+    for reused in [false, true] {
+        let (_dir, db) = open_dangling();
+        if reused {
+            db.execute_batch(&[create("Other", "a", &[])]).unwrap();
+        }
+        let shown = || serde_json::to_value(db.get_row_resolved("l").unwrap().unwrap()).unwrap()["fields"].clone();
+        let seq = db.stats().unwrap().commit_seq;
+        db.execute_batch(&[patch("l", &[("one", text("a")), ("kept", list(&["a", "b"]))])]).unwrap();
+        assert_eq!(db.stats().unwrap().commit_seq, seq, "the same values are no change");
+
+        db.execute_batch(&[patch("l", &[("kept", list(&["c", "a", "b"]))])]).unwrap();
+        assert_eq!(shown(), json!({ "one": "a", "kept": ["c", "a", "b"] }));
+        assert!(db.check(None).unwrap().clean);
+
+        // Only the field that holds the reference may keep it, and a new entity has none.
+        let refused = |op: WireOp| db.execute_batch(&[op]).unwrap_err().code;
+        assert_eq!(refused(patch("l", &[("kept", list(&["gone"]))])), ErrorCode::EntityNotFound);
+        let expected = if reused { ErrorCode::ValidationFailed } else { ErrorCode::EntityNotFound };
+        assert_eq!(refused(create("L", "new", &[("one", text("a"))])), expected);
+        db.execute_batch(&[patch("l", &[("kept", list(&["b"]))])]).unwrap();
+        assert!(db.execute_batch(&[patch("l", &[("kept", list(&["a", "b"]))])]).is_err());
+    }
+}
+
+#[test]
+fn a_dangling_reference_that_is_written_back_points_to_a_new_entity_with_its_id() {
+    let (_dir, db) = open_dangling();
+    db.execute_batch(&[create("A", "a", &[])]).unwrap();
+    let write_back = || {
+        db.execute_batch(&[patch("l", &[("one", text("a"))])]).unwrap();
+        db.stats().unwrap().commit_seq
+    };
+    let dangling = db.stats().unwrap().commit_seq;
+    let written = write_back();
+    assert!(written > dangling, "the field now references the new entity");
+    assert_eq!(write_back(), written, "the same reference again is no change");
+    assert!(db.check(None).unwrap().clean);
+}

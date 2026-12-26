@@ -96,7 +96,7 @@ fn commit_internal_helpers_blob_unchanged_log_pruning_and_concurrent_open_write_
     assert_eq!(store.last_txnid().unwrap(), txnid_before, "concurrent open must not commit a redundant write txn");
 
     // 4. `validate_field_kind_with_resolver`: Timestamp-from-Int, Integer safe-range Int & Float guards, Enum membership!
-    let mut no_ref = |_targets: &[TypeId], _ext: &str| -> Result<EntityKey> {
+    let mut no_ref = |_targets: &[TypeId], _ext: &str| -> Result<Option<EntityKey>> {
         Err(ElmdbError::new(ErrorCode::EntityNotFound, "unused"))
     };
     assert_eq!(

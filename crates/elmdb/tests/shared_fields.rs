@@ -297,7 +297,7 @@ fn watches_follow_shared_fields_in_every_slot() {
                 assert!(due.contains(watch), "{write:?} missed {}", serde_json::to_string(spec).unwrap());
             }
             if due.contains(watch) {
-                db.rerun_registered_watch(*watch, now, 1).unwrap();
+                db.rerun_registered_watch(*watch, now, Some(1)).unwrap();
             }
             *last = fresh;
         }

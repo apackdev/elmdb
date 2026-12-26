@@ -1751,6 +1751,42 @@ fn stage2d_tracked_closure_watch_lifecycle_invalidation_and_guards() {
     assert!(!db.unregister_tracked_watch(21), "close must clear tracked_watches");
 }
 
+/// The next run waits a multiple of what the last one took. The run before that has no say.
+#[test]
+fn a_run_costs_the_time_it_took_and_at_least_a_millisecond() {
+    let now = std::time::Instant::now();
+    assert!((1..1000).contains(&super::watches::cost_since(now)));
+    let earlier = now.checked_sub(std::time::Duration::from_secs(7)).unwrap();
+    assert!((7000..8000).contains(&super::watches::cost_since(earlier)));
+}
+
+#[test]
+fn a_drained_watch_waits_by_the_cost_of_its_own_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    db.set_schema(&serde_json::from_value(serde_json::json!({ "types": { "Item": { "fields": {} } } })).unwrap())
+        .unwrap();
+    let count =
+        serde_json::json!({ "source": { "kind": "type", "typeName": "Item" }, "terminal": { "kind": "count" } });
+    let (wid, _) =
+        db.register_query_watch(&serde_json::from_value(count).unwrap(), WatchPolicy::default(), 1_000).unwrap();
+    let write = |id: &str| {
+        let create = WireOp::Create { type_name: "Item".into(), external_id: Some(id.into()), fields: Vec::new() };
+        db.execute_batch(&[create]).unwrap();
+    };
+    write("a");
+    db.rerun_registered_watch(wid, 2_000, Some(10_000)).unwrap();
+    write("b");
+    assert!(matches!(
+        db.drain_due_watch(30_000, 0, None),
+        DrainDueWatch::Idle { next_wake_delay_ms: Some(12_000), .. }
+    ));
+    let DrainDueWatch::Ran { cost_ms, .. } = db.drain_due_watch(100_000, 0, None) else { panic!("due by then") };
+    write("c");
+    let due = 100_000 + (4 * cost_ms).max(16);
+    assert!(matches!(db.drain_due_watch(due, 0, None), DrainDueWatch::Ran { .. }), "after a run of {cost_ms} ms");
+}
+
 #[test]
 fn stage3b_drain_due_watch_and_rerun_registered_watch_unit() {
     use crate::QueryAnswerBody;
@@ -1779,7 +1815,7 @@ fn stage3b_drain_due_watch_and_rerun_registered_watch_unit() {
     assert_eq!(init_ans.body, QueryAnswerBody::Count { count: 0 });
 
     // Unknown watch ID fails cleanly on `rerun_registered_watch`.
-    let err = db.rerun_registered_watch(WatchId(999_999), 1_010, 1).unwrap_err();
+    let err = db.rerun_registered_watch(WatchId(999_999), 1_010, Some(1)).unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidArgument);
 
     // Idle when settled.
@@ -1793,12 +1829,11 @@ fn stage3b_drain_due_watch_and_rerun_registered_watch_unit() {
     }])
     .unwrap();
     assert!(matches!(db.drain_due_watch(1_020, 0, Some(2)), DrainDueWatch::NeedsOwnerFilter));
-    // `rerun_registered_watch` reruns stored spec and updates `last_cost_ms`.
+    // `rerun_registered_watch` reruns the stored spec.
     assert!(db.begin_watch_run(wid));
-    let (ans, changed) = db.rerun_registered_watch(wid, 1_020, 7).unwrap();
+    let (ans, changed) = db.rerun_registered_watch(wid, 1_020, Some(7)).unwrap();
     assert!(changed);
     assert_eq!(ans.into_json().body, QueryAnswerBody::Count { count: 1 });
-    assert_eq!(db.watch_specs.lock().unwrap().get(&wid).unwrap().last_cost_ms, 7);
 
     // Dirty again and drain via single-crossing `drain_due_watch`.
     db.execute_batch(&[WireOp::Create {

@@ -246,7 +246,7 @@ fn a_watch_follows_an_id_through_removal_and_reuse() {
         now += 10;
         for due in db.tick_watches(now).due_ids {
             let watch = watches.iter_mut().find(|(id, ..)| *id == due).unwrap();
-            watch.2 = db.rerun_registered_watch(due, now, 1).unwrap().0.into_json().body;
+            watch.2 = db.rerun_registered_watch(due, now, Some(1)).unwrap().0.into_json().body;
         }
         for (_, spec, seen) in &watches {
             assert_eq!(&db.execute_query_spec(spec, ExecBudgets::default()).unwrap().body, seen, "{ops:?}");

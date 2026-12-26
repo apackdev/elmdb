@@ -1033,7 +1033,7 @@ impl Database {
             let id = WatchId(whole("watchId", Some(watch_id), 1.0)?.expect("present"));
             let parsed = parse_query_spec_js(&env, spec)?;
             let now = whole("nowMs", now_ms, 0.0)?.unwrap_or_else(now_unix_ms);
-            let cost = whole("costMs", cost_ms, 0.0)?.unwrap_or(1);
+            let cost = whole("costMs", cost_ms, 0.0)?;
             let (ans, changed) = self.inner.rerun_query_watch_canonical(id, &parsed, now, cost).map_err(to_js)?;
             let answer = canonical_answer_to_js_code(&env, &ans)?;
             Ok(WatchRerun { answer, changed })
@@ -1041,6 +1041,7 @@ impl Database {
     }
 
     /// Reruns a registered watch using its stored canonical query spec (zero JS QuerySpec re-parse).
+    /// Without `costMs`, this run is timed. The next one waits a multiple of the cost.
     #[napi]
     pub fn rerun_stored_watch(
         &self,
@@ -1053,7 +1054,7 @@ impl Database {
             self.forbid_inside_read_view("rerunStoredWatch")?;
             let id = WatchId(whole("watchId", Some(watch_id), 1.0)?.expect("present"));
             let now = whole("nowMs", now_ms, 0.0)?.unwrap_or_else(now_unix_ms);
-            let cost = whole("costMs", cost_ms, 0.0)?.unwrap_or(1);
+            let cost = whole("costMs", cost_ms, 0.0)?;
             let (ans, changed) = self.inner.rerun_registered_watch(id, now, cost).map_err(to_js)?;
             let answer = canonical_answer_to_js_code(&env, &ans)?;
             Ok(WatchRerun { answer, changed })

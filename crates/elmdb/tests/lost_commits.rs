@@ -114,7 +114,7 @@ fn settle(db: &Database, id: WatchId, now: &mut u64) -> usize {
         if db.tick_watches(*now).due_ids.is_empty() {
             return runs;
         }
-        db.rerun_registered_watch(id, *now, 1).unwrap();
+        db.rerun_registered_watch(id, *now, Some(1)).unwrap();
     }
     panic!("the watch never settles");
 }
@@ -142,7 +142,7 @@ fn a_watch_hears_that_what_it_read_was_lost_and_then_settles() {
         assert!(db.changed_elsewhere().unwrap(), "{what}");
         now += 100;
         assert_eq!(db.tick_watches(now).due_ids, [id], "{what}");
-        let (again, delivered) = db.rerun_registered_watch(id, now, 1).unwrap();
+        let (again, delivered) = db.rerun_registered_watch(id, now, Some(1)).unwrap();
         assert!(delivered, "{what}");
         assert_eq!(json!(again.into_json().body), json!(first.body), "{what}");
         assert_eq!(settle(&db, id, &mut now), 0, "{what}");
@@ -216,7 +216,7 @@ fn settle_all(db: &Database, now: &mut u64) -> HashMap<WatchId, Value> {
             return last;
         }
         for id in due {
-            let (answer, delivered) = db.rerun_registered_watch(id, *now, 1).unwrap();
+            let (answer, delivered) = db.rerun_registered_watch(id, *now, Some(1)).unwrap();
             if delivered {
                 last.insert(id, json!(answer.into_json().body));
             }
@@ -330,7 +330,7 @@ fn a_handle_that_lived_through_losses_answers_as_one_that_did_not() {
                     break;
                 }
                 assert!(round < 5, "seed {seed} step {step}: the watch never settles\n{log:#?}");
-                seen = json!(db.rerun_registered_watch(id, now, 1).unwrap().0.into_json().body);
+                seen = json!(db.rerun_registered_watch(id, now, Some(1)).unwrap().0.into_json().body);
             }
             let fresh = open(dir.path());
             let expected = image(&fresh);

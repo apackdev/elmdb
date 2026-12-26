@@ -5524,7 +5524,7 @@ fn stack4_group_commit_hook_isolation_proactive_growth_cross_db_write_and_canoni
         .unwrap();
     let tick = db_can.tick_watches(real_t);
     assert!(tick.next_wake_delay_ms.unwrap_or(0) <= 20, "outlier clock must not stall watch: {tick:?}");
-    let (_rerun_ans, changed) = db_can.rerun_query_watch_canonical(wid, &spec_dyn_ts, real_t + 25, 1).unwrap();
+    let (_rerun_ans, changed) = db_can.rerun_query_watch_canonical(wid, &spec_dyn_ts, real_t + 25, Some(1)).unwrap();
     assert!(changed, "canonical watch hash must detect Bytes field mutation");
 
     db_can.close().unwrap();

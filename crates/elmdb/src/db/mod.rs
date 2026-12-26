@@ -199,12 +199,6 @@ struct TrackedWatchEntry {
     ranges: Option<Arc<Ranges>>,
 }
 
-/// Stored compiled watch spec + last measured run cost for single-crossing `drain_due_watch`.
-struct StoredWatchSpec {
-    spec: Arc<CanonicalQuerySpec>,
-    last_cost_ms: u64,
-}
-
 /// Unified embedded elmdb v3 database handle (thread-safe, MVCC lock-free reads, serialized writes).
 ///
 /// Holding `engine` inside `DbLifecycle<EngineHandle>` with a `SeqCst` handshake + `Condvar` drain
@@ -223,7 +217,7 @@ pub struct Database {
     host_hooks: Mutex<Option<Vec<RegisteredHostHook>>>,
     next_host_hook_id: AtomicU64,
     tracked_watches: Mutex<FxHashMap<u64, TrackedWatchEntry>>,
-    watch_specs: Mutex<FxHashMap<WatchId, StoredWatchSpec>>,
+    watch_specs: Mutex<FxHashMap<WatchId, Arc<CanonicalQuerySpec>>>,
     dir: PathBuf,
     canonical_dir: PathBuf,
     read_only: bool,

@@ -1576,7 +1576,7 @@ fn batch_e_scheduler_abort_backoff_and_monotonic_snapshot_fence() {
             ExecBudgets::default(),
             WatchPolicy::default(),
             10,
-            1,
+            || 1,
             |_ro, _schema, exec, _unres| {
                 let out = exec(&count_plan)?;
                 let QueryResult::Count(c) = out.result else { panic!("expected Count") };
@@ -1595,7 +1595,7 @@ fn batch_e_scheduler_abort_backoff_and_monotonic_snapshot_fence() {
             &qe,
             ExecBudgets::default(),
             20,
-            1,
+            || 1,
             |_ro, _schema, _exec, _unres| {
                 calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok((0u64, None))
@@ -1625,7 +1625,7 @@ fn batch_e_scheduler_abort_backoff_and_monotonic_snapshot_fence() {
                 &t_qe,
                 ExecBudgets::default(),
                 30,
-                1,
+                || 1,
                 |_ro, _schema, exec, _unres| {
                     let out = exec(&t_plan)?;
                     let QueryResult::Count(c) = out.result else { panic!("expected Count") };
@@ -1656,7 +1656,7 @@ fn batch_e_scheduler_abort_backoff_and_monotonic_snapshot_fence() {
             &qe,
             ExecBudgets::default(),
             50,
-            1,
+            || 1,
             |_ro, _schema, exec, _unres| {
                 let out = exec(&count_plan)?;
                 let QueryResult::Count(c) = out.result else { panic!("expected Count") };
@@ -1682,7 +1682,7 @@ fn batch_e_scheduler_abort_backoff_and_monotonic_snapshot_fence() {
             &qe,
             ExecBudgets::default(),
             100,
-            1,
+            || 1,
             |_ro, _schema, exec, _unres| {
                 let out = exec(&count_plan)?;
                 let QueryResult::Count(c) = out.result else { panic!("expected Count") };
@@ -1710,7 +1710,7 @@ fn batch_e_scheduler_abort_backoff_and_monotonic_snapshot_fence() {
                 &u_qe,
                 ExecBudgets::default(),
                 120,
-                1,
+                || 1,
                 |_ro, _schema, exec, _unres| {
                     let out = exec(&u_plan)?;
                     let QueryResult::Count(c) = out.result else { panic!("expected Count") };
@@ -1821,7 +1821,7 @@ fn pr268_batch2_cross_proc_schema_epoch_self_advances_and_dirties_sibling_watche
             ExecBudgets::default(),
             WatchPolicy::default(),
             10,
-            1,
+            || 1,
             |_ro, _sc, exec, _| {
                 let out = exec(&count_plan)?;
                 let QueryResult::Count(c) = out.result else { panic!("count") };
@@ -1856,11 +1856,19 @@ fn pr268_batch2_cross_proc_schema_epoch_self_advances_and_dirties_sibling_watche
         Some(hash_result_128(&c.to_le_bytes()))
     })
     .unwrap();
-    hub.rerun_query_watch_in_snapshot(w_b, &engine, &qe, ExecBudgets::default(), 30, 1, |_ro, _sc, exec, _| {
-        let out = exec(&count_plan)?;
-        let QueryResult::Count(c) = out.result else { panic!("count") };
-        Ok((c, Some(hash_result_128(&c.to_le_bytes()))))
-    })
+    hub.rerun_query_watch_in_snapshot(
+        w_b,
+        &engine,
+        &qe,
+        ExecBudgets::default(),
+        30,
+        || 1,
+        |_ro, _sc, exec, _| {
+            let out = exec(&count_plan)?;
+            let QueryResult::Count(c) = out.result else { panic!("count") };
+            Ok((c, Some(hash_result_128(&c.to_le_bytes()))))
+        },
+    )
     .unwrap();
     assert!(hub.watches_settled(), "all watches must settle after rerunning against the new schema epoch");
 

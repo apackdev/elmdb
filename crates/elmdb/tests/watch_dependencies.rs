@@ -368,7 +368,7 @@ fn watches_match_fresh_answers(seeds: std::ops::Range<u64>, watches: usize, anot
                 let changed = expected != watch.last;
                 changes += usize::from(changed);
                 if due.contains(&watch.id) {
-                    let (answer, delivered) = reader.rerun_registered_watch(watch.id, now, 1).unwrap();
+                    let (answer, delivered) = reader.rerun_registered_watch(watch.id, now, Some(1)).unwrap();
                     assert_eq!(image(&answer.into_json()), expected, "seed {seed} step {step}: {}", watch.query);
                     assert_eq!(delivered, changed, "seed {seed} step {step}: {}", watch.query);
                 } else {
@@ -406,7 +406,7 @@ fn reruns(db: &Database, queries: &[Value], writes: &[WireOp]) -> Vec<usize> {
         for due in db.tick_watches(now).due_ids {
             if let Some(i) = ids.iter().position(|id| *id == due) {
                 counts[i] += 1;
-                db.rerun_registered_watch(due, now, 1).unwrap();
+                db.rerun_registered_watch(due, now, Some(1)).unwrap();
             }
         }
     }
@@ -483,6 +483,6 @@ fn unrelated_fields_do_not_wake_scans_or_absent_ids() {
     db.execute_batch(&[create("Memo", "later", &[])]).unwrap();
     now += 100;
     assert_eq!(db.tick_watches(now).due_ids, [watch]);
-    let (_, changed) = db.rerun_registered_watch(watch, now, 1).unwrap();
+    let (_, changed) = db.rerun_registered_watch(watch, now, Some(1)).unwrap();
     assert!(changed);
 }

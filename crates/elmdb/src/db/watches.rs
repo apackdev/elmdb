@@ -79,6 +79,11 @@ impl CursorReads {
     }
 }
 
+/// The whole milliseconds since `started`, and at least one.
+pub(super) fn cost_since(started: std::time::Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX).max(1)
+}
+
 impl Database {
     /// Only a native transaction, including its read-only children, can issue a typed receipt.
     #[doc(hidden)]
@@ -439,7 +444,7 @@ impl Database {
                 ids.execution_budget,
                 policy,
                 now_ms,
-                1,
+                || 1,
                 |ro, schema, exec, notes| {
                     let (plan, seed) = ids.compile(ro, &dbs, schema, &spec.literals, Some(notes))?;
                     let mut out = exec(&plan)?;
@@ -466,10 +471,7 @@ impl Database {
                 },
             )
         })?;
-        self.watch_specs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(wid, StoredWatchSpec { spec: Arc::new(spec.clone()), last_cost_ms: 1 });
+        self.watch_specs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(wid, Arc::new(spec.clone()));
         Ok((wid, ans))
     }
 
@@ -481,7 +483,7 @@ impl Database {
         cost_ms: u64,
     ) -> Result<(QueryAnswer, bool)> {
         let canonical = CanonicalQuerySpec::from_json_spec(spec.clone());
-        let (ans, changed) = self.rerun_query_watch_canonical(watch_id, &canonical, now_ms, cost_ms)?;
+        let (ans, changed) = self.rerun_query_watch_canonical(watch_id, &canonical, now_ms, Some(cost_ms))?;
         Ok((ans.into_json(), changed))
     }
 
@@ -490,44 +492,49 @@ impl Database {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&watch_id)
-            .map(|entry| Arc::clone(&entry.spec))
+            .cloned()
             .ok_or_else(|| ElmdbError::new(ErrorCode::InvalidArgument, format!("unknown watch id {}", watch_id.0)))
     }
 
     /// An explicit rerun must use the registered query. Register a new watch to change the query.
+    /// Without a `cost_ms` this run is timed. The next run waits a multiple of the cost.
     pub fn rerun_query_watch_canonical(
         &self,
         watch_id: WatchId,
         spec: &CanonicalQuerySpec,
         now_ms: u64,
-        cost_ms: u64,
+        cost_ms: Option<u64>,
     ) -> Result<(CanonicalQueryAnswer, bool)> {
         let registered = self.registered_spec(watch_id)?;
         self.rerun_with_spec(watch_id, &registered, Some(spec), now_ms, cost_ms)
+            .map(|(answer, changed, _)| (answer, changed))
     }
 
+    /// Returns what the run cost as well: `cost_ms`, or the time it took. The next run waits a multiple of that.
     fn rerun_with_spec(
         &self,
         watch_id: WatchId,
         registered: &CanonicalQuerySpec,
         requested: Option<&CanonicalQuerySpec>,
         now_ms: u64,
-        cost_ms: u64,
-    ) -> Result<(CanonicalQueryAnswer, bool)> {
+        cost_ms: Option<u64>,
+    ) -> Result<(CanonicalQueryAnswer, bool, u64)> {
         let spec = requested.unwrap_or(registered);
         self.observe_watch_clock(now_ms);
         let eng = self.enter_op()?;
         self.forbid_inside_txn("rerunWatch")?;
         let dbs = eng.dbs();
         retry_on_snapshot_expired(|| {
+            let started = std::time::Instant::now();
+            let cost = || cost_ms.unwrap_or_else(|| cost_since(started));
             let ids = QueryIds::new(&spec.spec, ExecBudgets::default(), true)?;
-            self.hub.rerun_query_watch_in_snapshot(
+            let (answer, changed) = self.hub.rerun_query_watch_in_snapshot(
                 watch_id,
                 &eng,
                 &self.query_engine,
                 ids.execution_budget,
                 now_ms,
-                cost_ms,
+                cost,
                 |ro, schema, exec, notes| {
                     let (plan, seed) = ids.compile(ro, &dbs, schema, &spec.literals, Some(notes))?;
                     // Compile first to retain precise schema errors. Reject changes inside
@@ -560,25 +567,21 @@ impl Database {
                     let h = ans.watch_hash_128();
                     Ok((ans, Some(h)))
                 },
-            )
+            )?;
+            Ok((answer, changed, cost()))
         })
     }
 
     /// Reruns a registered watch using its stored [`CanonicalQuerySpec`] (zero re-parsing!).
+    /// Without a `cost_ms` this run is timed.
     pub fn rerun_registered_watch(
         &self,
         watch_id: WatchId,
         now_ms: u64,
-        cost_ms: u64,
+        cost_ms: Option<u64>,
     ) -> Result<(CanonicalQueryAnswer, bool)> {
         let spec = self.registered_spec(watch_id)?;
-        let res = self.rerun_with_spec(watch_id, &spec, None, now_ms, cost_ms)?;
-        if let Some(entry) =
-            self.watch_specs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_mut(&watch_id)
-        {
-            entry.last_cost_ms = cost_ms.max(1);
-        }
-        Ok(res)
+        self.rerun_with_spec(watch_id, &spec, None, now_ms, cost_ms).map(|(answer, changed, _)| (answer, changed))
     }
 
     /// Single-crossing watch drain: claims the next due watch and executes its stored
@@ -603,27 +606,12 @@ impl Database {
         let Some(wid) = nd.watch_id else {
             return DrainDueWatch::Idle { next_wake_delay_ms: nd.next_wake_delay_ms, settled: nd.settled };
         };
-        let stored_opt = self
-            .watch_specs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&wid)
-            .map(|entry| (Arc::clone(&entry.spec), entry.last_cost_ms));
-        let Some((spec, prev_cost_ms)) = stored_opt else {
+        let Ok(spec) = self.registered_spec(wid) else {
             let _ = self.abort_watch_run(wid, true, now_ms);
             return DrainDueWatch::NeedsOwnerFilter;
         };
-        let started = std::time::Instant::now();
-        match self.rerun_with_spec(wid, &spec, None, now_ms, prev_cost_ms.max(1)) {
-            Ok((answer, changed)) => {
-                let cost_ms = (started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64).max(1);
-                if let Some(entry) =
-                    self.watch_specs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_mut(&wid)
-                {
-                    entry.last_cost_ms = cost_ms;
-                }
-                DrainDueWatch::Ran { watch_id: wid, answer, changed, cost_ms }
-            }
+        match self.rerun_with_spec(wid, &spec, None, now_ms, None) {
+            Ok((answer, changed, cost_ms)) => DrainDueWatch::Ran { watch_id: wid, answer, changed, cost_ms },
             Err(error) => DrainDueWatch::WatchError { watch_id: wid, error },
         }
     }

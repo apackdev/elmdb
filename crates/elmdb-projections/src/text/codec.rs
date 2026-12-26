@@ -437,7 +437,7 @@ impl PosBlock {
 /// Where a term stands in a field: `width` words from word `start`. Only `thr-12` and camelCase words
 /// kept whole cover more than one, and a term has one width at any given start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct WordSpan {
+pub(crate) struct WordSpan {
     pub(super) start: u32,
     pub(super) width: u32,
 }

@@ -674,7 +674,7 @@ impl<S: KvStore> ProjectionRegistry<S> {
                         diff_subdb_against_expected(txn, actual_db, expected, text::same_value, def.id, &def.name, 16)?
                     }
                     IndexKind::Trigram { fields } => {
-                        let expected = trigram::expected_entries(txn, &dbs, def.type_id, fields)?.into_iter().map(Ok);
+                        let expected = trigram::sorted_entries(txn, &dbs, def.type_id, fields)?;
                         let same_bytes = |_: &[u8], expected: &[u8], actual: &[u8]| expected == actual;
                         diff_subdb_against_expected(txn, actual_db, expected, same_bytes, def.id, &def.name, 16)?
                     }

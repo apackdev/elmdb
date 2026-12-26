@@ -411,11 +411,13 @@ fn stack4_canonical_coercion_literal_cursor_and_watch_hash_all_variants() {
     };
     assert!(compile_query_spec_canonical(&schema, &order_consumed, &mut res_id).is_ok());
 
-    // Skipped `after_value` (no `after_id`) still consumes the literal cleanly via `skip_one`!
+    // A null `after_value` without an `after_id` starts at the first row and still consumes its literal.
     let mut order_skipped = order_consumed.clone();
-    if let QueryStep::OrderSlice { ref mut after_id, .. } = order_skipped.spec.steps[0] {
+    if let QueryStep::OrderSlice { ref mut after_id, ref mut after_value, .. } = order_skipped.spec.steps[0] {
         *after_id = None;
+        *after_value = Some(serde_json::Value::Null);
     }
+    order_skipped.literals = vec![CanonicalValue::Null];
     assert!(compile_query_spec_canonical(&schema, &order_skipped, &mut res_id).is_ok());
 
     // Extra unconsumed literal fails `LiteralCursor::finish` cleanly!

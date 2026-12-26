@@ -183,18 +183,32 @@ where
                         return Err(ElmdbError::new(ErrorCode::InvalidArgument, format!("invalid order by '{other}'")));
                     }
                 };
-                if after_cursor.is_some() && (after_id.is_some() || after_score.is_some() || after_value.is_some()) {
+                if order_field_kind.is_none() && (field.is_some() || locale.is_some()) {
+                    return Err(ElmdbError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("OrderSlice by='{by}' takes no field or locale; use by='field'"),
+                    ));
+                }
+                // A null is the value that the last row has. Without `afterId` it says no more than an absent key.
+                let starts_after_value = after_value.as_ref().is_some_and(|value| !value.is_null());
+                if after_cursor.is_some() && (after_id.is_some() || after_score.is_some() || starts_after_value) {
                     return Err(ElmdbError::new(
                         ErrorCode::InvalidArgument,
                         "OrderSlice cannot combine afterCursor with afterId, afterScore, or afterValue",
                     ));
                 }
                 if offset.is_some()
-                    && (after_cursor.is_some() || after_id.is_some() || after_score.is_some() || after_value.is_some())
+                    && (after_cursor.is_some() || after_id.is_some() || after_score.is_some() || starts_after_value)
                 {
                     return Err(ElmdbError::new(
                         ErrorCode::InvalidArgument,
                         "OrderSlice cannot combine offset with afterCursor, afterId, afterScore, or afterValue",
+                    ));
+                }
+                if after_id.is_none() && (after_score.is_some() || starts_after_value) {
+                    return Err(ElmdbError::new(
+                        ErrorCode::InvalidArgument,
+                        "OrderSlice afterScore and afterValue need the afterId of the same row",
                     ));
                 }
                 let mut consumed_after_value = false;
@@ -260,14 +274,14 @@ where
                             Some(Cursor::Field { value: CanonicalValue::String(aid.clone()), key })
                         }
                         OrderSpec::Field { .. } => {
-                            let val = match after_value.as_ref() {
-                                Some(v) => {
-                                    consumed_after_value = true;
-                                    lit.coerce(v, order_field_kind, &mut resolve)?
-                                }
-                                None => CanonicalValue::Null,
-                            };
-                            Some(Cursor::Field { value: val, key })
+                            let last = after_value.as_ref().ok_or_else(|| {
+                                ElmdbError::new(
+                                    ErrorCode::InvalidArgument,
+                                    "field cursor requires afterValue, which is null if the last row has no value",
+                                )
+                            })?;
+                            consumed_after_value = true;
+                            Some(Cursor::Field { value: lit.coerce(last, order_field_kind, &mut resolve)?, key })
                         }
                     }
                 } else {

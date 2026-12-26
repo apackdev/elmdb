@@ -197,7 +197,8 @@ pub enum QueryStep {
         #[serde(default)]
         #[cfg_attr(feature = "codegen", ts(optional))]
         after_score: Option<f64>,
-        #[serde(default)]
+        /// `Some(Null)` if the row that the page continues after has no value.
+        #[serde(default, deserialize_with = "given_value", skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "codegen", ts(optional, type = "unknown | null"))]
         after_value: Option<serde_json::Value>,
         #[serde(default)]
@@ -424,11 +425,17 @@ pub struct QueryAnswer {
     pub next_cursor: Option<String>,
 }
 
+/// Keeps a null that is given apart from a key that is absent.
+fn given_value<'de, D: serde::Deserializer<'de>>(value: D) -> std::result::Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(value).map(Some)
+}
+
 /// Lossless query specification paired with positional canonical literal values
 /// (populated by binary/N-API callers so `Date`/`Uint8Array`/`BigInt` never flatten through JSON).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CanonicalQuerySpec {
     pub spec: QuerySpec,
+    /// Empty, or one for each value of the filters and each `after_value` of `spec`, nulls included.
     pub literals: Vec<CanonicalValue>,
 }
 

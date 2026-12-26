@@ -45,7 +45,10 @@ fn keyset_pages_preserve_the_exact_multiset_for_every_order() {
     with_db(|db| {
         for by in ["entityKey", "externalId", "field", "score"] {
             for dir in ["asc", "desc"] {
-                let order = json!({"kind":"orderSlice","by":by,"field":"title","dir":dir});
+                let mut order = json!({"kind":"orderSlice","by":by,"dir":dir});
+                if by == "field" {
+                    order["field"] = json!("title");
+                }
                 let (expected, _) = page(db, &order);
                 assert_eq!(expected.len(), 7);
                 if dir == "asc" {
@@ -581,6 +584,81 @@ fn input_order_uses_positions_for_interleaved_literal_duplicates() {
             assert_eq!(run(step).unwrap_err().code, ErrorCode::InvalidArgument);
         }
     });
+}
+
+/// Every row is read once from its last one, whether or not that row has a value.
+#[test]
+fn a_page_continues_after_a_row_only_with_the_value_of_that_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    let schema: Schema = serde_json::from_value(json!({"types":{"Doc":{"fields":{
+        "n":{"type":"integer","optional":true},
+        "at":{"type":"timestamp","optional":true},
+        "title":{"type":"string","optional":true}
+    }}},"relations":{}}))
+    .unwrap();
+    db.set_schema(&schema).unwrap();
+    let values = [("a", json!(null)), ("b", json!(2)), ("c", json!(null)), ("d", json!(1))];
+    for (id, n) in &values {
+        let fields = n.as_i64().map(|n| ("n".to_owned(), CanonicalValue::Int(n))).into_iter().collect();
+        db.execute_batch(&[WireOp::Create { type_name: "Doc".into(), external_id: Some((*id).into()), fields }])
+            .unwrap();
+    }
+    let source = json!({"kind":"type","typeName":"Doc"});
+    let run = |step: Value| run_ids(&db, source.clone(), json!([step]));
+    let refused = |step: Value| {
+        let error = run(step).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+        error.message
+    };
+    for dir in ["asc", "desc"] {
+        let order = json!({"kind":"orderSlice","by":"field","field":"n","dir":dir});
+        let (all, _) = run(order.clone()).unwrap();
+        let mut step = order.clone();
+        step["limit"] = json!(1);
+        let mut read = Vec::new();
+        while let Some(id) = run(step.clone()).unwrap().0.pop() {
+            assert!(read.len() < all.len(), "{dir}: {read:?} and then {id}");
+            step["afterId"] = json!(id);
+            step["afterValue"] = values.iter().find(|(known, _)| *known == id).unwrap().1.clone();
+            read.push(id);
+        }
+        assert_eq!(read, all, "{dir}");
+
+        let mut without_value = order.clone();
+        without_value["afterId"] = json!("b");
+        assert!(refused(without_value).contains("requires afterValue"));
+        let mut without_id = order.clone();
+        without_id["afterValue"] = json!(2);
+        assert!(refused(without_id).contains("need the afterId"));
+        // Code that copies an empty start sends nulls. They start at the first row.
+        let mut empty = order;
+        empty["afterId"] = json!(null);
+        empty["afterValue"] = json!(null);
+        assert_eq!(run(empty).unwrap().0, all);
+    }
+    assert!(refused(json!({"kind":"orderSlice","by":"score","dir":"desc","afterScore":1.0})).contains("afterId"));
+    // Each part of a position beside another way to give one, which the message names
+    for part in [json!({"afterId":"b"}), json!({"afterScore":1.0}), json!({"afterValue":2})] {
+        for (other, message) in [
+            (json!({"afterCursor":"ec2:token"}), "cannot combine afterCursor with"),
+            (json!({"offset":1}), "cannot combine offset with"),
+        ] {
+            let mut step = json!({"kind":"orderSlice","by":"score","dir":"desc"});
+            for more in [&part, &other] {
+                step.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            }
+            let refusal = refused(step);
+            assert!(refusal.contains(message), "{part} {other}: {refusal}");
+        }
+    }
+    for option in [json!({"locale":"en"}), json!({"field":"title"})] {
+        for by in ["externalId", "id", "score", "input"] {
+            let mut step = json!({"kind":"orderSlice","by":by,"dir":"asc"});
+            step.as_object_mut().unwrap().extend(option.as_object().unwrap().clone());
+            assert!(refused(step).contains("takes no field or locale"));
+        }
+    }
 }
 
 #[test]

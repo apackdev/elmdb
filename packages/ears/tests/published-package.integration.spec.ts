@@ -20,7 +20,7 @@ const TYPED = `
 import { createEarsEngine, defineEars, type EARS, type EarsDatabase, type EarsSchemaShape } from '${MANIFEST.name}';
 interface AppSchema extends EarsSchemaShape {
   readonly entities: {
-    readonly Note: { readonly title: string; readonly pinned?: boolean };
+    readonly Note: { readonly title: string; readonly pinned?: boolean; readonly parent?: EARS.EntityId<'Note'> };
   };
   readonly relations: 'linksTo';
 }
@@ -34,6 +34,8 @@ export const title: string = note.fields.title;
 export const titleNumber: number = note.fields.title;
 const created: EARS.EntityId<'Note'> = typed.create('Note', { title: 'held' });
 export const createdId: string = created;
+const parent: EARS.EntityId<'Note'> | undefined = note.fields.parent;
+export const parentTitle: string | undefined = parent && typed.get(parent)?.fields.title;
 engine.admin.flush();
 `;
 

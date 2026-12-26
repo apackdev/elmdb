@@ -191,7 +191,7 @@ export type DecodedFields<TFields extends object> = {
 };
 
 // @public
-export type DecodedValue<T> = T extends Date ? Date : T extends Uint8Array ? Uint8Array : T extends bigint ? number | bigint : T extends readonly (infer U)[] ? readonly DecodedValue<U>[] : T extends object ? {
+export type DecodedValue<T> = T extends string | number | boolean ? T : T extends Date ? Date : T extends Uint8Array ? Uint8Array : T extends bigint ? number | bigint : T extends readonly (infer U)[] ? readonly DecodedValue<U>[] : T extends object ? {
     readonly [K in keyof T]: DecodedValue<T[K]>;
 } : T;
 

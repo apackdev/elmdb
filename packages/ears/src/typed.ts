@@ -60,10 +60,12 @@ export type RelationKindName<TSchema extends EarsSchemaShape> =
  * - `Date` (`Timestamp`) round-trips losslessly as `Date`
  * - `Uint8Array` (`Bytes`) round-trips losslessly as `Uint8Array`
  * - `bigint` (`Int64`) decodes as `number` within JS safe integers and `bigint` outside
+ * - other primitives keep their type, with its brand if it has one, as `EARS.EntityId` does
  * - arrays and plain objects decode recursively
  */
 export type DecodedValue<T> =
-  T extends Date ? Date
+  T extends string | number | boolean ? T
+  : T extends Date ? Date
   : T extends Uint8Array ? Uint8Array
   : T extends bigint ? number | bigint
   : T extends readonly (infer U)[] ? readonly DecodedValue<U>[]

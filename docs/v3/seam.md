@@ -20,7 +20,7 @@ Elmdb pins [Hardwood `09977a8c`](https://github.com/apackdev/hardwood/commit/099
 
 ### 2.1 Named Trees & Catalog
 
-Hardwood reserves tree names beginning with `0x00`. Elmdb owns its [named tree layout](../../crates/elmdb-hardwood/src/layout.rs) and records dynamic trees in a manifest for replacement and backup.
+[The format](format.md) gives each tree's keys and values byte by byte. Hardwood reserves tree names beginning with `0x00`. Elmdb owns its [named tree layout](../../crates/elmdb-hardwood/src/layout.rs) and records dynamic trees in a manifest for replacement and backup.
 
 - [Primary state](../../crates/elmdb-engine/src/commit/mod.rs) includes entities, external IDs, large fields in `blobs`, relations, adjacency, embeddings, sequences and metadata. The `feed` tree records projection changes in the same commit as the affected rows.
 - The [catalog](../../crates/elmdb-engine/src/catalog.rs) maps each logical index to a physical tree named `idx/<id>/<tree_gen>`. Tags distinguish records within the tree.
@@ -183,7 +183,7 @@ The out weight of a node is kept by adding and subtracting, so that a changed li
 | 40 bytes, global budget | 9 bytes, entity key | Existing unversioned budget indexes | Requires a reader with global budget support |
 | 41 bytes, global budget and v1 tag | 11 bytes, inverted residual bucket then entity key | Existing bucketed indexes | Requires v1 for metadata and queue access |
 | 49 bytes, v2 preview | 11 bytes, bucketed | Unmerged #380 preview only | Rebuild the index before use with v3 |
-| 49 bytes plus 8 per occupied slot, v3 | 11 bytes, bucketed | New or rebuilt indexes | Requires a reader that understands `RankCellsV3Ready` |
+| 49 bytes plus 8 per occupied slot, v3. The tag is 3, or 4 until a drain has settled scores | 11 bytes, bucketed | New or rebuilt indexes | Requires a reader that understands `RankCellsV3Ready` |
 
 [Score cells](../../crates/elmdb-projections/src/rank/cells.rs) round the sortable score to nine mantissa bits, a precision fixed by the format from the default tolerance. A correction inside a cell updates the node and preserves its original physical order key. An unmarked group supports direct Top-K and ordinal seeks. For marked groups, reads fetch exact scores in batches of 32 and keep the best remaining rows at the page boundary. Up to 64 reciprocal rank fusion contenders can share a prefix count and scan per marked cell.
 

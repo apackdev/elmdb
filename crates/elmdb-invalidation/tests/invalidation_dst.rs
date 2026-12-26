@@ -1165,7 +1165,7 @@ fn batch3_out_of_order_notify_commit_and_subdb_seq_gap_monotonicity() {
     let (s2, m2, e2, _o2, rs2) = run_tracked_snapshot(&engine, &qe, &note_plan, ExecBudgets::default()).unwrap();
     assert!(!idx.register_after_read_with_maint(WatchId(1), s2, m2, e2, &rs2, &engine.schema()).0);
 
-    // Standalone counter writes advance the storage txnid without bumping commit_seq or maint_seq:
+    // Standalone counter writes raise commit_seq, touch no type and leave maint_seq alone:
     // neither catch_up_cross_process nor a subsequent unrelated Author commit may falsely invalidate WatchId(1)!
     assert_eq!(engine.next_counter("TICKET").unwrap(), 1);
     engine.set_counter("TICKET", 50).unwrap();

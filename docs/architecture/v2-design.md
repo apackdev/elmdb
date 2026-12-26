@@ -143,6 +143,8 @@ Lock Order (strict total order — never inverted):
 
 **Decision:** Promote dense, **strictly monotonic, never-reused** integers (`EntityKey(u64)`, `RelKey(u64)`, `IndexId(u32)` — eliminating ABA bugs across HNSW nodes, tombstones, inverse refs, and `InvalidationIndex` by construction) plus catalog IDs (`TypeId(u16)`, `FieldId(u16)`, `RelKindId(u16)`, `RoleId(u16)`) to the **sole internal currency** across storage, indexes, edges, query execution, and invalidation. Replace v1's EAV (`p/v <id> <field>`) with **Hybrid Packed-Row + 4 KiB Out-of-Line Blob storage** across dedicated LMDB sub-DBs.
 
+The tables of sub-DBs here and in [§5.2](#52-deep-algorithmic-upgrades-per-projection-1-sub-db-per-index-1-byte-table-tags) give the layout of v2 on LMDB. [The v3 format](../v3/format.md) has the trees that v3 writes, with their keys and values. The `PackedRow` layout below holds for both.
+
 #### Primary Sub-DBs (Sole Ground Truth — Everything Else Is Disposable)
 
 | Sub-DB | LMDB Flags | Key Layout | Value Layout | Role |
@@ -162,7 +164,7 @@ Lock Order (strict total order — never inverted):
 Offset  Size    Field
 0       2       type_id: u16
 2       2       flags: u16 (bit0=trashed, bit2=has_blobs, bit3=has_extra_fields, bit4=extra_spilled, bit5=extra_zstd)
-4       2       inline_field_count: u16
+4       2       field_count: u16 (fields spilled to blobs included)
 6       2       ext_id_len: u16
 8       8       updated_seq: u64
 16      8       created_at_ms: i64
@@ -170,7 +172,7 @@ Offset  Size    Field
 32      8       trashed_at_ms: i64 (0 when live)
 40      ext_len external_id: [u8; ext_id_len]
 ...     uncompressed payload layout (field-addressable):
-          [FieldDir; inline_field_count]  // sorted by field_id: (field_id: u16, reserved: u8, flags: u8 [bit0=blob, bit1=zstd], offset: u32) — 8 B/entry
+          [FieldDir; field_count]  // sorted by field_id: (field_id: u16, reserved: u8, flags: u8 [bit0=blob, bit1=zstd], offset: u32, or the uncompressed length when bit0=blob) — 8 B/entry
           [ExtraFields?]                  // 4 B stored_len + raw or (4 B orig_len + zstd) if bit5=extra_zstd (omitted when spilled to blobs)
           [InlineValues...]               // raw CanonicalValue bytes, or (4 B orig_len + 4 B comp_len + zstd) when FieldDir bit1=zstd
 ```
@@ -258,6 +260,8 @@ flowchart LR
   - Every projection type (value, order, text, trigram, vector, rank) shares the exact same `BuildState`, `indexStatus()`, `stats()`, `check()`, `rebuild(Option<IndexId>)`, and `mdb_drop` cleanup.
 
 ### 5.2 Deep Algorithmic Upgrades Per Projection (1 Sub-DB Per Index, 1-Byte Table Tags)
+
+The key structures in this table are v2's. For those of v3 see [the v3 format](../v3/format.md#8-indexes).
 
 Every projection owns **exactly 1 LMDB sub-DB** (`SubDbSlot(u16)`) with a 1-byte internal table-tag prefix (`0x01`, `0x02`, …), cutting `MDB_dbi` consumption by 2–4× while keeping `O(1)` atomic `mdb_drop(txn, dbi, 0)` truncation for the entire index.
 

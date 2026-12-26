@@ -54,9 +54,10 @@ IndexKind::Value {
   - `store_ext_id && include.is_empty()`: `ext_id_bytes` (~26 B for ULID).
   - `!include.is_empty()` (covering index):
     ```text
-    flags(1B: bit0 = covering_v1, bit1 = has_deferred_fields)
+    flags(1B: bit0 = covering_v1, bit1 = has_deferred_fields, bit2 = has_extra_fields, bit3 = preview_trimmed)
       || ext_id_len(u16 LE) || ext_id_bytes
-      || packed_inline_fields (compact FieldDir + values)
+      || include_count(u16 LE)
+      || per included field: 0x00 (absent) | 0x01 || value | 0x02 (deferred) | 0x03 || len(u16 LE) || preview
     ```
     - **Short messages (user prompts, placeholders, short replies where total entry `<= 900 B`, i.e. `text <= ~700 B`):** every `include` field (including full `text`) is stored inline (`has_deferred_fields = 0`). Served **100% from the covering scan, 0 primary lookups, 0 spills**.
     - **Median/long messages (where full covering entry would exceed `900 B`):** all non-text metadata fields (`sender`, `timestamp`, `status`, `responseTimestamp`, `forkable`, `isCommand`, `command`, `autoHide`, `asUser`, `compacted`, etc. — ~155 B) + `ext_id` (26 B) + optional 256 B UTF-8 preview (~440 B total, well under `900 B`!) are stored inline, and `text` carries a 1-byte `ReadFromPrimary` marker (`has_deferred_fields = 1`).
@@ -145,8 +146,8 @@ Relative to a full `apack` `Message` insert (`329 pages`), the inline-capped cov
 ### 1.5 Single-Writer Invariant & `check` Parity
 
 Because a covering entry stores a second copy of selected primary fields:
-1. **Single authoritative writer:** One projection update path (`elmdb-projections::value::apply_entity_delta`) writes or updates the covering entry atomically inside the **same** write transaction as `dbs.entities`, directly from the committed `EntityDelta` (`before`/`after` `PackedRow`). No other code path writes to `TAG_MAIN` covering entries.
-2. **Full parity verification in `Database::check`:** `elmdb-projections::value::check` is extended to decode every `TAG_MAIN` covering entry and compare its `ext_id`, `has_deferred_fields` bit, and every included/preview field value **byte-for-byte** against the live primary row in `dbs.entities` (flagging missing, orphan, or drifted covering values).
+1. **Single authoritative writer:** One projection update path (`apply_delta` in `crates/elmdb-projections/src/value/maintain.rs`) writes or updates the covering entry atomically inside the **same** write transaction as `dbs.entities`, directly from the committed `EntityDelta` (`before`/`after` `PackedRow`). No other code path writes to `TAG_MAIN` covering entries.
+2. **Full parity verification in `Database::check`:** `ProjectionRegistry::check` compares every `TAG_MAIN` covering entry **byte-for-byte**, with its `ext_id`, flags and every included or preview field, against the one that the live primary row in `dbs.entities` gives (flagging missing, orphan, or drifted covering values).
 
 ### 1.6 Whole-thread read counts
 
@@ -191,7 +192,7 @@ Extracted from `apack` `default-setup`'s `apack.json`, `@apackdev/sdk`'s `sdk-en
 | `Message` | `substrings` (`text`) | `Trigram` | Substring / regex filter (`containing` / `matching`) | **NO** | Hundreds of trigram postings/msg; must stay compact `EntityKey(8B)` only. |
 | `Block` | `type` | `Value` | Block filtering by type | **YES** | 1 posting/block; 0-row-read `ids()`. |
 | `Note` | `title` | `Value` | Note lookup / ordering by title | **YES** | 1 posting/note; 0-row-read `ids()` and covering `rows(['title'])`. |
-| `Note` | `linkTargets` | `Value` (multi-value) | Backlink resolution | **YES** *(opt-out available)* | Few links/note; 0-row-read backlink `.ids()`. |
+| `Note` | `linkTargets` | `Value` | Lookup by the whole list | **YES** *(opt-out available)* | 1 posting/note, whose key is the whole list. It can't find the notes that link to one target. |
 | `Note` | `search` (`title: 3`, `content: 1`) | `Text` | Full-text search | **NO** | Inverted postings; keep compact. |
 | `SearchIndex` | `folderId` | `Value` | Library folder -> search index lookup | **YES** | Tiny cardinality; 0-row-read `.ids()`. |
 | `IndexedDoc` | `indexId` | `Value` | `library/be/search-index/repository.ts:66,109`: `indexedDocs(indexId).ids()` | **YES** | Directly serves `.ids()` bulk delete/reconcile queries. |
@@ -204,7 +205,7 @@ Extracted from `apack` `default-setup`'s `apack.json`, `@apackdev/sdk`'s `sdk-en
 | *(any `Rank` index)* | PageRank / graph rank | `Rank` | `ranked().ids()` | **NO** | Recomputed in batch; `K` is bounded. |
 
 ### 2.3 Summary Rule & Impact on `read_counts.rs`
-- **Default `store_ext_id = true`** for `IndexKind::Value` and `IndexKind::Order`, with explicit **per-index opt-out** (`store_ext_id: false`) for high-fanout multi-value fields.
+- **Default `store_ext_id = true`** for `IndexKind::Value` and `IndexKind::Order`, with explicit **per-index opt-out** (`store_ext_id: false`) where space matters more.
 - **Always `store_ext_id = false`** for `IndexKind::Text`, `IndexKind::Trigram`, `IndexKind::Vector`, and `IndexKind::Rank`.
 - With stored external IDs, [the read-count tests](../../crates/elmdb/tests/read_counts.rs) require zero primary entity reads for both the 50-result ID query and the ten-row covering page near the end of the index.
 

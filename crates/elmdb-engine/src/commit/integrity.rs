@@ -2,7 +2,7 @@ use super::*;
 
 /// Streaming integrity verifier across primary and system tables:
 /// verifies bidirectional consistency of `ext_id <-> entities`, `entities <-> blobs`,
-/// `entities <-> adj(TAG_TYPE_LIST, TAG_REF_IN)`, and `relations <-> adj(TAG_ADJ_OUT, TAG_ADJ_IN, TAG_ADJ_BY_KIND)`.
+/// `entities <-> adj(TAG_TYPE_LIVE, TAG_TYPE_TRASHED, TAG_REF_IN)`, and `relations <-> adj(TAG_ADJ_OUT, TAG_ADJ_IN, TAG_ADJ_BY_KIND)`.
 ///
 /// It also reports stored data that the schema does not allow: values that no write of the field accepts,
 /// missing required fields, undeclared fields of a type that never took any, references that dangle although `onDelete` forbids it, and

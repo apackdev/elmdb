@@ -5,6 +5,7 @@
 //!   where `block = entity_key.0 >> 16` and `offset = (entity_key.0 & 0xFFFF) as u32`
 //! - `0x02 || trigram_utf8` -> `u32 LE` exact document frequency (`trig_df`, O(1) rarest-first planning!)
 //! - `0x03 || EntityKey(8B BE)` -> sorted compact list of the entity's indexed trigrams
+//! - `0x04 || EntityKey(8B BE)` -> empty; the entity has more than `MAX_TRIGRAMS_PER_DOC` trigrams, and only the first ones are indexed
 
 use std::collections::BTreeSet;
 use std::io::BufWriter;

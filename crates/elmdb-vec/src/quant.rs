@@ -274,6 +274,17 @@ impl QuantVec {
 }
 
 impl<'a> QuantVecRef<'a> {
+    /// How far quantization may put this vector's cosine distance to a query off. Each element is off by up to half a
+    /// step, evenly spread, so the distance is off by about 0.3 steps: this is seven times that. An element of F16 is
+    /// off by up to 1/2048 of itself, and so is the distance at most.
+    pub(crate) fn rounding(&self) -> f32 {
+        match self {
+            Self::Sq8 { scale, .. } | Self::Sq4 { scale, .. } => 2.0 * scale,
+            Self::F16 { .. } => 1.0 / 2048.0,
+            Self::F32 { .. } => 0.0,
+        }
+    }
+
     #[inline]
     pub fn dims(&self) -> usize {
         match self {
@@ -1251,6 +1262,35 @@ mod tests {
         bad_f16.extend_from_slice(&0x7C00u16.to_le_bytes());
         let mut p = 0;
         assert_eq!(QuantVec::decode(&bad_f16, &mut p, 1).unwrap_err().code, ErrorCode::Corrupted);
+    }
+
+    #[test]
+    fn rounding_covers_what_quantization_puts_a_distance_off_by() {
+        let mut rng = elmdb_sim::SimRng::seeded(5);
+        let mut vector =
+            |dims: usize| -> Vec<f32> { (0..dims).map(|_| (rng.next_u64() % 2001) as f32 / 1000.0 - 1.0).collect() };
+        for mode in [Quantization::Sq8, Quantization::Sq4, Quantization::F16, Quantization::F32] {
+            for dims in [4, 32, 256] {
+                // The error as a share of what `rounding` allows
+                let mut worst = 0.0f32;
+                for _ in 0..500 {
+                    let (query, stored) = (vector(dims), vector(dims));
+                    let mut raw = Vec::new();
+                    QuantVec::from_f32(&stored, mode).encode(&mut raw);
+                    let stored_ref = QuantVecRef::decode(&raw, &mut 0, dims).unwrap();
+                    let exact = 1.0 - cosine_similarity_f32_exact_f64(&query, &stored);
+                    let off =
+                        (cosine_distance_prepared_vs_quant_ref(&PreparedQuery::new(&query), stored_ref) - exact).abs();
+                    match mode {
+                        Quantization::F32 => assert!(stored_ref.rounding() == 0.0 && off < 1e-6, "{dims}: {off}"),
+                        _ => worst = worst.max(off / stored_ref.rounding()),
+                    }
+                }
+                if mode != Quantization::F32 {
+                    assert!((0.01..=1.0).contains(&worst), "{mode:?} {dims}: {worst}");
+                }
+            }
+        }
     }
 
     #[test]

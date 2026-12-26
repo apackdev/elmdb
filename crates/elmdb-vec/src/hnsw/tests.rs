@@ -2291,12 +2291,15 @@ struct ScanSpy<'a, R: KvRead> {
     pending_scans: Cell<usize>,
     vec_db: SubDbHandle,
     max_batch: Cell<usize>,
+    /// Vectors read from `embeddings`
+    exact: Cell<usize>,
     cancel_after_batch: Option<&'a AtomicBool>,
 }
 
 impl<'a, R: KvRead> ScanSpy<'a, R> {
     fn new(inner: &'a R, vec_db: SubDbHandle) -> Self {
-        Self { inner, vec_db, pending_scans: Cell::new(0), max_batch: Cell::new(0), cancel_after_batch: None }
+        let [pending_scans, max_batch, exact] = [0; 3].map(Cell::new);
+        Self { inner, vec_db, pending_scans, max_batch, exact, cancel_after_batch: None }
     }
 }
 impl<R: KvRead> KvRead for ScanSpy<'_, R> {
@@ -2341,6 +2344,9 @@ impl<R: KvRead> KvRead for ScanSpy<'_, R> {
         E: From<StorageError>,
     {
         self.max_batch.set(self.max_batch.get().max(keys.len()));
+        if db != self.vec_db {
+            self.exact.set(self.exact.get() + keys.len());
+        }
         self.inner.get_many_with(db, keys, each)?;
         if let Some(cancel) = self.cancel_after_batch {
             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -3453,6 +3459,24 @@ fn write_chain(store: &SimKvStore, vectors: &[(EntityKey, u32, [f32; 4], bool)])
     (dbs, def, db)
 }
 
+/// Dead nodes make a search look at more vectors, but no more than 128 of those it finds are compared exactly.
+#[test]
+fn a_search_compares_a_bounded_number_of_vectors_exactly() {
+    let vectors: Vec<_> =
+        (0..1000u32).map(|i| (EntityKey(u64::from(i) + 1), 0, [1.0, i as f32 * 1e-3, 0.0, 0.0], i % 5 == 0)).collect();
+    let store = SimKvStore::new(SimKvConfig::default());
+    let (dbs, def, db) = write_chain(&store, &vectors);
+    let ro = store.begin_read().unwrap();
+    assert_eq!(compute_filtered_ann_params(200, 800, None, 64).0, 144, "the vectors that the search looks for");
+    for best_chunk_per_entity in [true, false] {
+        let spy = ScanSpy::new(&ro, db);
+        let opts = SearchNearOpts { top_k: 5, candidates: None, best_chunk_per_entity };
+        let hits = search_near(&spy, &dbs, &def, db, &[1.0, 0.0, 0.0, 0.0], opts).unwrap();
+        assert_eq!(hits.iter().map(|hit| hit.key.0).collect::<Vec<_>>(), [1, 6, 11, 16, 21]);
+        assert_eq!(spy.exact.get(), 128, "{best_chunk_per_entity}");
+    }
+}
+
 /// Between the query and what it asks for lie more nodes than a search visits: entities that the filter rejects,
 /// destroyed ones, or the chunks of one entity.
 #[test]
@@ -3503,4 +3527,35 @@ fn a_full_beam_is_the_answer_at_the_visit_limit() {
     assert_eq!((short.hits.len(), short.gave_up), (60, true));
     let all = search(500, 500);
     assert_eq!((all.hits.len(), all.gave_up), (400, false));
+}
+
+/// Of the chunks of an entity, those that quantization can't tell from its hit are compared exactly too.
+#[test]
+fn close_chunks_are_kept_next_to_the_hit_of_their_entity() {
+    let mut hits = BeamHits::new(2, true);
+    let mut budget = ScanBudget::unbounded();
+    let mut admit = |entity, chunk, dist, error| {
+        hits.admit(BeamHit { dist, entity: EntityKey(entity), chunk, error }, &mut budget).unwrap();
+    };
+    admit(1, 0, 0.50, 0.01);
+    admit(1, 1, 0.10, 0.01); // the hit; chunk 0 is far behind it
+    admit(1, 2, 0.12, 0.01); // may be as near
+    admit(1, 3, 0.13, 0.01); // may not
+    admit(2, 0, 0.30, 0.01);
+    admit(2, 1, 0.29, 0.01); // the hit, and chunk 0 may be as near
+    admit(3, 0, 0.60, 0.50); // no room for a third entity
+    admit(3, 1, 0.61, 0.50);
+    let close: Vec<_> = hits.close_chunks().into_iter().map(|(ek, chunk, _)| (ek.0, chunk)).collect();
+    assert_eq!(close, [(1, 2), (2, 0)]);
+    assert_eq!(hits.into_sorted().iter().map(|h| (h.0.0, h.1)).collect::<Vec<_>>(), [(1, 1), (2, 1)]);
+
+    let mut hits = BeamHits::new(1, true);
+    let mut used = 0;
+    let mut budget = ScanBudget::new(&mut used, usize::MAX, None);
+    for chunk in 0..100 {
+        hits.admit(BeamHit { dist: 0.1, entity: EntityKey(1), chunk, error: 0.0 }, &mut budget).unwrap();
+    }
+    assert_eq!(budget.used(), 99 * 2 * size_of::<BeamHit>(), "a list that doubles has room for twice what it holds");
+    let close: Vec<u32> = hits.close_chunks().into_iter().map(|c| c.1).collect();
+    assert_eq!(close, (1..=MAX_CLOSE_CHUNKS as u32).collect::<Vec<_>>(), "the nearest ones, up to the limit");
 }

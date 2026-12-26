@@ -48,10 +48,19 @@ impl Ord for MinDistNode {
 /// A live vector found by the beam search. Max-heap ordering puts the worst one on top: the farthest, then
 /// the largest entity and chunk, so ties resolve the way `finalize_hits` orders equal scores.
 #[derive(Debug, Clone, Copy)]
-struct BeamHit {
-    dist: f32,
-    entity: EntityKey,
-    chunk: u32,
+pub(super) struct BeamHit {
+    pub(super) dist: f32,
+    pub(super) entity: EntityKey,
+    pub(super) chunk: u32,
+    /// How far off `dist` may be, the vector being quantized.
+    pub(super) error: f32,
+}
+
+impl BeamHit {
+    /// Whether this vector may be as near as `other`, for all that quantized vectors tell.
+    fn may_match(&self, other: &Self) -> bool {
+        self.dist - self.error <= other.dist + other.error
+    }
 }
 
 impl PartialEq for BeamHit {
@@ -76,17 +85,22 @@ impl Ord for BeamHit {
 }
 
 /// The best `ef` live vectors seen so far, or the best vector of each of the best `ef` entities.
-struct BeamHits {
+pub(super) struct BeamHits {
     ef: usize,
     best_chunk_per_entity: bool,
     heap: BinaryHeap<BeamHit>,
     /// The current hit of each entity when `best_chunk_per_entity`. Heap entries that differ are stale.
     best: FxHashMap<EntityKey, BeamHit>,
+    /// Chunks that lost to another one of their entity by less than quantization can tell.
+    close: Vec<BeamHit>,
 }
 
+/// At most this many chunks of one entity are compared exactly besides its hit.
+pub(super) const MAX_CLOSE_CHUNKS: usize = 32;
+
 impl BeamHits {
-    fn new(ef: usize, best_chunk_per_entity: bool) -> Self {
-        Self { ef, best_chunk_per_entity, heap: BinaryHeap::new(), best: FxHashMap::default() }
+    pub(super) fn new(ef: usize, best_chunk_per_entity: bool) -> Self {
+        Self { ef, best_chunk_per_entity, heap: BinaryHeap::new(), best: FxHashMap::default(), close: Vec::new() }
     }
 
     fn len(&self) -> usize {
@@ -108,10 +122,17 @@ impl BeamHits {
         self.heap.peek().map_or(f32::INFINITY, |hit| hit.dist)
     }
 
-    fn admit(&mut self, hit: BeamHit) {
+    pub(super) fn admit(&mut self, hit: BeamHit, budget: &mut ScanBudget<'_>) -> Result<()> {
         if self.best_chunk_per_entity {
-            if self.best.get(&hit.entity).is_some_and(|current| *current <= hit) {
-                return;
+            if let Some(&current) = self.best.get(&hit.entity) {
+                let (nearer, farther) = if current <= hit { (current, hit) } else { (hit, current) };
+                if farther.may_match(&nearer) {
+                    budget.charge(2 * size_of::<BeamHit>())?;
+                    self.close.push(farther);
+                }
+                if current <= hit {
+                    return Ok(());
+                }
             }
             self.best.insert(hit.entity, hit);
         }
@@ -122,9 +143,23 @@ impl BeamHits {
                 self.best.remove(&evicted.entity);
             }
         }
+        Ok(())
     }
 
-    fn into_sorted(self) -> Vec<(EntityKey, u32, f32)> {
+    /// The chunks to compare exactly besides the hits: those that may be as near as the hit of their entity.
+    pub(super) fn close_chunks(&mut self) -> Vec<(EntityKey, u32, f32)> {
+        let mut close = std::mem::take(&mut self.close);
+        close.retain(|chunk| self.best.get(&chunk.entity).is_some_and(|hit| chunk.may_match(hit)));
+        close.sort_unstable_by(|a, b| a.entity.cmp(&b.entity).then_with(|| a.cmp(b)));
+        let mut of_entity = (EntityKey(0), 0);
+        close.retain(|chunk| {
+            of_entity = if of_entity.0 == chunk.entity { (chunk.entity, of_entity.1 + 1) } else { (chunk.entity, 1) };
+            of_entity.1 <= MAX_CLOSE_CHUNKS
+        });
+        close.into_iter().map(|hit| (hit.entity, hit.chunk, hit.dist)).collect()
+    }
+
+    pub(super) fn into_sorted(self) -> Vec<(EntityKey, u32, f32)> {
         let mut hits: Vec<BeamHit> =
             if self.best_chunk_per_entity { self.best.into_values().collect() } else { self.heap.into_vec() };
         hits.sort_unstable();
@@ -332,6 +367,8 @@ pub(super) fn acorn_two_hop_caps(ef: usize, max_visits: usize) -> (usize, usize,
 pub(super) struct Beam {
     /// `(entity, chunk, distance)`, nearest first.
     pub(super) hits: Vec<(EntityKey, u32, f32)>,
+    /// With one hit per entity: its other chunks that may be as near as its hit, for all that quantized vectors tell.
+    pub(super) close_chunks: Vec<(EntityKey, u32, f32)>,
     /// It reached its limit of visited nodes with fewer than `ef` hits. The nodes around the query were dead,
     /// filtered out or chunks of a few entities, and any number of nearer vectors may be missing.
     pub(super) gave_up: bool,
@@ -386,9 +423,17 @@ pub(super) fn search_layer_beam_filtered_with_caps<R: KvRead>(
     let dims = q.dims();
     let ef = ef.max(1);
 
-    let (ep_shared, ep_entity, ep_chunk, ep_vec_gen, ep_dist) = with_borrowed_node(txn, db, entry_id, dims, |n| {
-        Ok((n.shared, n.entity, n.chunk, n.vec_gen, cosine_distance_prepared_vs_quant_ref(q, n.vec)))
-    })?;
+    let (ep_shared, ep_entity, ep_chunk, ep_vec_gen, ep_dist, ep_error) =
+        with_borrowed_node(txn, db, entry_id, dims, |n| {
+            Ok((
+                n.shared,
+                n.entity,
+                n.chunk,
+                n.vec_gen,
+                cosine_distance_prepared_vs_quant_ref(q, n.vec),
+                n.vec.rounding(),
+            ))
+        })?;
 
     // Amortize the two heaps, visited set and the per-entity map
     // (including hash table slack) over distinct visits. Also reserve
@@ -418,7 +463,7 @@ pub(super) fn search_layer_beam_filtered_with_caps<R: KvRead>(
         Vec::new()
     };
     for (entity, chunk) in ep_vectors {
-        hits.admit(BeamHit { dist: ep_dist, entity, chunk });
+        hits.admit(BeamHit { dist: ep_dist, entity, chunk, error: ep_error }, budget)?;
     }
 
     let mut two_hop_expansions = 0usize;
@@ -436,6 +481,7 @@ pub(super) fn search_layer_beam_filtered_with_caps<R: KvRead>(
         chunk: u32,
         vec_gen: u64,
         dist: f32,
+        error: f32,
         /// Its live vectors that pass the filter.
         vectors: Vec<(EntityKey, u32)>,
         nbrs2: Vec<u32>,
@@ -493,6 +539,7 @@ pub(super) fn search_layer_beam_filtered_with_caps<R: KvRead>(
                 chunk: n.chunk,
                 vec_gen: n.vec_gen,
                 dist: cosine_distance_prepared_vs_quant_ref(q, n.vec),
+                error: n.vec.rounding(),
                 vectors: Vec::new(),
                 nbrs2: n.layer0_neighbors().collect(),
             });
@@ -538,7 +585,7 @@ pub(super) fn search_layer_beam_filtered_with_caps<R: KvRead>(
             if in_beam {
                 candidates.push(MinDistNode(DistNode { dist: entry.dist, id: entry.nid }));
                 for &(entity, chunk) in &entry.vectors {
-                    hits.admit(BeamHit { dist: entry.dist, entity, chunk });
+                    hits.admit(BeamHit { dist: entry.dist, entity, chunk, error: entry.error }, budget)?;
                 }
             }
 
@@ -582,6 +629,7 @@ pub(super) fn search_layer_beam_filtered_with_caps<R: KvRead>(
                         chunk: u32,
                         vec_gen: u64,
                         dist: f32,
+                        error: f32,
                         vectors: Vec<(EntityKey, u32)>,
                     }
                     let mut hop2_hits: Vec<Option<Hop2Hit>> = (0..hop2_order.len()).map(|_| None).collect();
@@ -602,6 +650,7 @@ pub(super) fn search_layer_beam_filtered_with_caps<R: KvRead>(
                             chunk: n2.chunk,
                             vec_gen: n2.vec_gen,
                             dist: cosine_distance_prepared_vs_quant_ref(q, n2.vec),
+                            error: n2.vec.rounding(),
                             vectors: Vec::new(),
                         });
                         Ok(())
@@ -637,7 +686,7 @@ pub(super) fn search_layer_beam_filtered_with_caps<R: KvRead>(
                         budget.charge(16)?; // Two-hop probe set, including rejected probes.
                         two_hop_seen.insert(cand_nid2);
                         two_hop_probes += 1;
-                        let Some(Hop2Hit { nid2, dist: d2, vectors, .. }) = opt_hit else {
+                        let Some(Hop2Hit { nid2, dist: d2, error, vectors, .. }) = opt_hit else {
                             continue;
                         };
                         if vectors.is_empty() {
@@ -650,7 +699,7 @@ pub(super) fn search_layer_beam_filtered_with_caps<R: KvRead>(
                         if hits.len() < ef || d2 < hits.worst() {
                             candidates.push(MinDistNode(DistNode { dist: d2, id: nid2 }));
                             for (entity, chunk) in vectors {
-                                hits.admit(BeamHit { dist: d2, entity, chunk });
+                                hits.admit(BeamHit { dist: d2, entity, chunk, error }, budget)?;
                             }
                         }
                     }
@@ -658,7 +707,8 @@ pub(super) fn search_layer_beam_filtered_with_caps<R: KvRead>(
             }
         }
     }
-    Ok(Beam { hits: hits.into_sorted(), gave_up })
+    let close_chunks = hits.close_chunks();
+    Ok(Beam { hits: hits.into_sorted(), close_chunks, gave_up })
 }
 
 // ---------------------------------------------------------------------------
@@ -1032,8 +1082,8 @@ fn search_near_inner<R: KvRead>(
             return scan_exact(txn, dbs, db, def.id, &q, opts, source, budget, |_, _| {});
         }
         // Account for the beam, its deduplication table and reranking keys.
-        budget.charge(beam.hits.capacity().saturating_mul(128))?;
-        for (entity, chunk, dist) in beam.hits {
+        budget.charge(beam.hits.capacity().saturating_add(beam.close_chunks.capacity()).saturating_mul(128))?;
+        for (entity, chunk, dist) in beam.hits.into_iter().chain(beam.close_chunks) {
             pool.entry((entity, chunk)).and_modify(|d| *d = d.min(dist)).or_insert(dist);
         }
     }
@@ -1045,10 +1095,16 @@ fn search_near_inner<R: KvRead>(
         return Ok(pending_exact);
     }
 
-    // The beam already picked one chunk per entity when requested.
+    // The beam picked one chunk per entity when requested, and those that may be as near. They count as one.
     let mut hnsw_cands: Vec<_> = pool.into_iter().collect();
     hnsw_cands.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-    hnsw_cands.truncate(rerank_k.max(ef_eff.min(128)));
+    let rerank = rerank_k.max(ef_eff.min(128));
+    if best_chunk_per_entity {
+        let mut entities: FxHashSet<EntityKey> = FxHashSet::default();
+        hnsw_cands.retain(|&((ek, _), _)| entities.contains(&ek) || (entities.len() < rerank && entities.insert(ek)));
+    } else {
+        hnsw_cands.truncate(rerank);
+    }
     // Sort by `(EntityKey, chunk)` ascending (`== primary_emb_key` ascending byte order) for `get_many_with`.
     hnsw_cands.sort_unstable_by_key(|a| a.0);
 

@@ -781,6 +781,18 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
         Ok(out)
     }
 
+    /// The external IDs of all entities of a type, trashed ones included, without decoding their fields.
+    pub fn external_ids_by_type(&self, type_name: &str) -> Result<Vec<String>> {
+        let tdef = self
+            .schema
+            .type_by_name_any(type_name)
+            .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{type_name}'")))?;
+        let dbs = &self.engine.dbs;
+        let keys = scan_type_keys(&self.txn, dbs, tdef.id)?;
+        let headers = keys.into_iter().map(|key| read_row_header(&self.txn, dbs, key));
+        headers.filter_map(|header| header.map(|row| row.map(|row| row.ext_id)).transpose()).collect()
+    }
+
     /// Executes a single `WireOp` atomically inside a native nested savepoint and flushes its
     /// coalesced delta to `ProjectionSink` so subsequent reads inside the same transaction see fresh indexes.
     pub fn exec(&mut self, op: &WireOp) -> Result<Option<String>> {

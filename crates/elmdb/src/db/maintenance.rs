@@ -376,10 +376,10 @@ impl Database {
                             format!("type '{type_name}' is active; only archived types can be purged"),
                         ));
                     }
-                    let rows = tx.list_by_type(type_name, true)?;
-                    let count = rows.len() as u64;
-                    for row in rows {
-                        tx.exec(&WireOp::Destroy { target: EntityTarget::ExternalId(row.id) })?;
+                    let ids = tx.external_ids_by_type(type_name)?;
+                    let count = ids.len() as u64;
+                    for id in ids {
+                        tx.exec(&WireOp::Destroy { target: EntityTarget::ExternalId(id) })?;
                     }
                     Ok(count)
                 })

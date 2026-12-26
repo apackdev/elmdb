@@ -121,7 +121,10 @@ export declare class Database {
   queryAsync(spec: QuerySpec, options?: QueryAsyncOptions | undefined | null): Promise<QueryAnswer>
   registerWatch(spec: QuerySpec, policy?: WatchPolicyOptions | undefined | null, nowMs?: number | undefined | null): WatchRegistration
   rerunWatch(watchId: number, spec: QuerySpec, nowMs?: number | undefined | null, costMs?: number | undefined | null): WatchRerun
-  /** Reruns a registered watch using its stored canonical query spec (zero JS QuerySpec re-parse). */
+  /**
+   * Reruns a registered watch using its stored canonical query spec (zero JS QuerySpec re-parse).
+   * Without `costMs`, this run is timed. The next one waits a multiple of the cost.
+   */
   rerunStoredWatch(watchId: number, nowMs?: number | undefined | null, costMs?: number | undefined | null): WatchRerun
   /**
    * Single-crossing watch drain: claims the next due watch and executes its stored query in one

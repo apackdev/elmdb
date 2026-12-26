@@ -2,7 +2,7 @@
 //! recall-bound oracle.
 //!
 //! 1. `database_deterministic_state_machine_oracle`:
-//!    - Drives real `Database` (`LmdbStore` + `OsVfs`) against an in-memory reference model across
+//!    - Drives real `Database` (`HardwoodKvStore`) against an in-memory reference model across
 //!      CRUD (`Create`, `Patch`, `Unset`, `Trash`, `Restore`, `Destroy`), `Link`/`Unlink`, nested
 //!      savepoints (`transact_scoped` inner rollback + outer commit, and outer rollback),
 //!      `beforeCommit` host hook cascades, O(1) `rename_field`, archive + `purge_archived`,
@@ -422,7 +422,7 @@ impl ReferenceStateMachine for OracleRefMachine {
 }
 
 struct OracleSut {
-    // Declare `db` BEFORE `_dir` so `Database` closes and releases LMDB files before TempDir deletes them.
+    // Declare `db` BEFORE `_dir` so `Database` closes and releases its files before TempDir deletes them.
     db: Arc<Database>,
     _dir: tempfile::TempDir,
     audit_counter: Arc<Mutex<u64>>,

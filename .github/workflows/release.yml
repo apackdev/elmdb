@@ -231,7 +231,7 @@ jobs:
           npm ci --no-audit --no-fund
           npm run build:binding -- --target ${{ matrix.target }} -- --locked
       # In manylinux_2_28 (AlmaLinux 8, glibc 2.28), on the runner's own architecture: every object compiled and linked
-      # there, LMDB's C among them, is built against glibc 2.28's headers and library. The check after reads the
+      # there, zstd's C among them, is built against glibc 2.28's headers and library. The check after reads the
       # binary's undefined symbols: one versioned past 2.28 would refuse to load on an older glibc, and one with no
       # version at all, other than Node's own `napi_` functions, is a symbol the C library it was linked against
       # doesn't have, which a binary built against newer headers than its library leaves (`__isoc23_strtol`)

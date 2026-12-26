@@ -343,8 +343,8 @@ fn pr268_batch1_transact_map_full_grows_for_retry_and_cross_db_nested_locks_and_
 
     use crate::protocol::{FieldDefinition, FieldSpec, Schema, TypeDefinition};
 
-    // 1. Item 1.4: `transact_scoped()` hitting `MDB_MAP_FULL` grows the map after aborting (without re-running
-    //    the closure) so an immediate caller retry succeeds cleanly!
+    // 1. Item 1.4: `transact_scoped()` with far more data than the new file holds commits at the first try, and
+    //    its closure runs once.
     let dir1 = tempfile::tempdir().unwrap();
     let db1 = Database::open(dir1.path(), OpenOptions::default()).unwrap();
     let mut fields_def = BTreeMap::new();
@@ -366,7 +366,7 @@ fn pr268_batch1_transact_map_full_grows_for_retry_and_cross_db_nested_locks_and_
 
     let _initial_map = db1.stats().unwrap().map_size_bytes;
     // Generate genuinely incompressible ASCII payloads (8 * 32 KiB = 256 KiB) so zstd blob compression
-    // cannot shrink them and the first transact_scoped() deterministically hits MDB_MAP_FULL on 4/16/64 KiB pages.
+    // cannot shrink them and the data file has to grow.
     let payloads: Vec<String> = (0..8u64)
         .map(|i| {
             let mut s = String::with_capacity(32 * 1024);

@@ -2,7 +2,7 @@
 //!
 //! Holding the inner handle inside `RwLock<Option<Arc<T>>>` with a `SeqCst` handshake + `Condvar` drain
 //! guarantees `close()` / `close_at_exit()` waits for every in-flight `LifecycleGuard` to drop its `Arc<T>`
-//! BEFORE running `on_drained_close` (which syncs and drops `LmdbStore` / `mdb_env_close`), while concurrent
+//! BEFORE running `on_drained_close` (which syncs and closes the store), while concurrent
 //! `close()` callers block on `close_cv` and receive the same completion outcome.
 
 use std::ops::Deref;
@@ -53,7 +53,7 @@ impl<T> Drop for LifecycleGuard<'_, T> {
     fn drop(&mut self) {
         // Drop our local `Arc<T>` strictly BEFORE decrementing `active_ops` so that when
         // `close()` observes `active_ops == 0`, zero other threads can still hold an `Arc` and
-        // `mdb_env_close()` is guaranteed to complete before `close()` returns!
+        // the store is guaranteed to be closed before `close()` returns!
         drop(self.handle.take());
         let prev = self.lifecycle.active_ops.fetch_sub(1, Ordering::SeqCst);
         let draining = self.lifecycle.closed.load(Ordering::SeqCst) || self.lifecycle.replacing.load(Ordering::SeqCst);

@@ -541,7 +541,7 @@ fn review_regressions_lossless_dump_load_backup_sidecar_readonly_and_typed_queri
     assert!(loaded.get_row("leg-1").unwrap().is_some());
     loaded.close().unwrap();
 
-    // P0-5: Compacted backup includes verified synced.v2 -> opens with status == "clean" (never unsyncedAfterReboot!)
+    // P0-5: A backup opens clean, with nothing restored.
     let bak_dir = tmp.path().join("bak");
     db.backup_into(&bak_dir, BackupInto::New).unwrap();
     let bak = Database::open(&bak_dir, OpenOptions { read_only: true, ..Default::default() }).unwrap();
@@ -641,7 +641,7 @@ fn transact_nested_savepoints_ryow_counters_hooks_and_dump_load() {
                     ],
                 }])?;
 
-                // Level 3 writes + bumps counter then aborts -> rolled back via native LMDB savepoint!
+                // Level 3 writes + bumps counter then aborts -> rolled back via native savepoint!
                 let l3: elmdb::Result<()> = db.transact_scoped(elmdb::TransactOptions::default(), || {
                     assert_eq!(db.next_counter("DOC")?, 3);
                     db.execute_batch(&[WireOp::Create {
@@ -1508,8 +1508,8 @@ fn batch2_map_growth_cross_proc_resize_sidecar_race_opguard_hooks_and_index_disa
     }
 
     // -------------------------------------------------------------------------
-    // 1. P0-8: Tiny 256 KiB map auto-grows cleanly on single huge batch AND
-    //    parent adopts cross-process `MDB_MAP_RESIZED` on both reads & writes!
+    // 1. P0-8: The data file grows on a single huge batch, and the parent backs up,
+    //    reads and writes after another process has grown it!
     // -------------------------------------------------------------------------
     let growth_dir = tmp.path().join("growth_db");
     let db = Database::open(
@@ -1667,8 +1667,8 @@ fn batch2_map_growth_cross_proc_resize_sidecar_race_opguard_hooks_and_index_disa
     db.close().unwrap();
 
     // -------------------------------------------------------------------------
-    // 4. P0-6: Concurrent multi-process Strict writers racing on `synced.v2`
-    //    sidecar never corrupt slots or regress `txnid`!
+    // 4. P0-6: Concurrent writers in several processes lose no commit, and the
+    //    database reopens clean!
     // -------------------------------------------------------------------------
     let race_dir = tmp.path().join("sidecar_race_db");
     let race_db =
@@ -1737,7 +1737,7 @@ fn batch2_map_growth_cross_proc_resize_sidecar_race_opguard_hooks_and_index_disa
         });
         barrier.wait();
         handle.close().unwrap();
-        // Immediately reopen on the VERY NEXT LINE — `mdb_env_close()` MUST already have finished!
+        // Immediately reopen on the VERY NEXT LINE — the store MUST already be closed!
         let reopened = Database::open(&close_dir, OpenOptions::default())
             .unwrap_or_else(|e| panic!("immediate post-close reopen raced on iter {iter}: {e:?}"));
         reader.join().unwrap();
@@ -2358,7 +2358,7 @@ fn batch3_watch_settlement_xproc_maint_future_ids_trashed_graph_trigram_phrase_a
     assert!(db.watches_settled(), "idle flush() with no vector work must not dirty settled watches");
     db.unregister_watch(idle_wid);
 
-    // 9. Standalone counter writes (non-query LMDB txns) must NOT spuriously dirty settled watches
+    // 9. Standalone counter writes (commits no query reads) must NOT spuriously dirty settled watches
     //    either via catch_up_cross_process or on the next unrelated commit!
     let note_ids_spec = QuerySpec {
         source: QuerySource::Type { type_name: "Note".into(), include_trashed: false },
@@ -2491,8 +2491,8 @@ fn batch_b_durability_close_readonly_and_atomic_publish() {
     let tmp = tempfile::tempdir().unwrap();
     let db_dir = tmp.path().join("db");
 
-    // 1. Create a DB with data in Grouped mode, sync, and verify hardwood stores `data` with no
-    //    LMDB `synced.v2` sidecars, while a corrupted `data` header fails closed and restoring it recovers clean.
+    // 1. Create a DB with data, sync, and verify hardwood stores `data` with no `synced.v2` sidecar of the
+    //    LMDB versions, while a corrupted `data` header fails closed and restoring it recovers clean.
     {
         let db = Database::open(&db_dir, OpenOptions::default()).unwrap();
         db.set_schema(&make_schema()).unwrap();
@@ -3135,9 +3135,6 @@ fn pr268_cross_batch_transact_scoped_and_host_hook_map_full_autogrow() {
     use elmdb_wire::ElmdbError;
 
     let tmp = tempdir().unwrap();
-    // Use 512 KiB initial map so `size_initial + 8 KiB` (520 KiB) is strictly larger than `map_size`
-    // on EVERY page size (4 KiB Linux/Windows/x64-macOS AND 16 KiB arm64-macOS) while fitting easily
-    // inside `1024 KiB` after a single 2x grow.
     let db = Database::open(tmp.path().join("db"), OpenOptions::default()).unwrap();
     let mut fields = BTreeMap::new();
     fields.insert("body".into(), FieldDefinition { kind: FieldSpec::Bytes, optional: false, nullable: false });
@@ -3156,7 +3153,7 @@ fn pr268_cross_batch_transact_scoped_and_host_hook_map_full_autogrow() {
     let s = Schema { dollar_schema: None, types, relations: BTreeMap::new() };
     db.set_schema(&s).unwrap();
 
-    // 1. Non-MapFull error inside `transact_scoped` mapped to `Cancelled` must NOT grow the map.
+    // 1. A refused write inside `transact_scoped`, rethrown as `Cancelled`, must NOT grow the data file.
     let size_initial = db.stats().unwrap().map_size_bytes;
     let non_full_err = db
         .transact_scoped(TransactOptions::default(), || -> Result<()> {
@@ -3189,7 +3186,7 @@ fn pr268_cross_batch_transact_scoped_and_host_hook_map_full_autogrow() {
     assert_eq!(spoof_err.code, ErrorCode::StorageFull);
     assert!(db.unregister_before_commit(h_spoof));
 
-    // 3. Non-MapFull error code from host hook (e.g. AsyncCallbackForbidden) is preserved verbatim.
+    // 3. Any other error code from a host hook (e.g. AsyncCallbackForbidden) is preserved verbatim.
     let h_async = db
         .register_host_before_commit(
             TypeMask::all(),
@@ -3206,7 +3203,7 @@ fn pr268_cross_batch_transact_scoped_and_host_hook_map_full_autogrow() {
     assert_eq!(async_err.code, ErrorCode::AsyncCallbackForbidden);
     assert!(db.unregister_before_commit(h_async));
 
-    // 4. On hardwood (v3), there is no fixed mmap `map_size` or `MDB_MAP_FULL`: large incompressible
+    // 4. The data file grows as it needs to: large incompressible
     //    payloads (> 512 KiB) succeed directly inside `transact_scoped`, inside host `beforeCommit`
     //    hooks (invoked exactly once), and in standalone `execute_batch` without retry loops!
     let incompressible = |len: usize, seed: u64| -> Vec<u8> {
@@ -3234,7 +3231,7 @@ fn pr268_cross_batch_transact_scoped_and_host_hook_map_full_autogrow() {
     assert!(db.get_row("big-tx").unwrap().is_some());
 
     // 5. Large payload written inside a host `beforeCommit` hook succeeds in a single invocation
-    //    (hook runs once, no MapFull retry), and a sibling hook returning HookAborted rolls back cleanly.
+    //    (hook runs once), and a sibling hook returning HookAborted rolls back cleanly.
     let db_arc = Arc::new(db);
     let hook_payload = incompressible(600 * 1024, 2);
     let db_for_hook = Arc::clone(&db_arc);
@@ -3646,15 +3643,8 @@ fn strict_group_commit_coalesces_concurrent_writers_with_savepoint_and_hook_isol
     let schema = Schema { dollar_schema: None, types, relations: BTreeMap::new() };
 
     let db = Arc::new(
-        Database::open(
-            &db_dir,
-            OpenOptions {
-                build_policy: BuildPolicy::EagerInSchemaChange,
-                // Small initial map forces at least one MapFull auto-grow during concurrent coalesced commits!
-                ..Default::default()
-            },
-        )
-        .unwrap(),
+        Database::open(&db_dir, OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() })
+            .unwrap(),
     );
     db.set_schema(&schema).unwrap();
 
@@ -3669,7 +3659,7 @@ fn strict_group_commit_coalesces_concurrent_writers_with_savepoint_and_hook_isol
     // Register a Rust beforeCommit hook:
     // - Rejects any batch creating `code == "hook-reject"`
     // - Cascades a companion entity `cascaded-<suffix>` for `code` starting with `"cascade-"`
-    // - Counts exact invocations (verifies no silent re-run on MapFull!)
+    // - Counts exact invocations (verifies no silent re-run!)
     let hook_runs_for_cascade = Arc::new(AtomicUsize::new(0));
     let hook_runs_clone = Arc::clone(&hook_runs_for_cascade);
     let compiled = db.schema().unwrap();
@@ -3731,10 +3721,8 @@ fn strict_group_commit_coalesces_concurrent_writers_with_savepoint_and_hook_isol
         s
     };
 
-    // Phase A (hookless `Bulk` type): 8 concurrent Strict writers push >600 KiB of incompressible
-    // payloads into a 512 KiB map with ZERO caller retry loops! `execute_coalesced_strict_batches`
-    // MUST catch `MDB_MAP_FULL` on `batch_res`, grow the map, and retry all non-hook batches internally
-    // (kills `replace match guard err.is_map_full() with false` at db.rs:1017!).
+    // Phase A (hookless `Bulk` type): 8 concurrent writers push >600 KiB of incompressible payloads with
+    // ZERO caller retry loops! Every batch must commit while the data file grows.
     {
         let bulk_threads = 8usize;
         let bulk_barrier = Arc::new(Barrier::new(bulk_threads));
@@ -3887,7 +3875,7 @@ fn strict_group_commit_coalesces_concurrent_writers_with_savepoint_and_hook_isol
     );
 
     // 4 threads (t = 3, 7, 11, 15) triggered cascade once on r = 0.
-    // Hook must run at most once per explicit call (never silently re-run inside execute_batch on MapFull!).
+    // Hook must run at most once per explicit call (never silently re-run inside execute_batch!).
     assert_eq!(hook_runs_for_cascade.load(Ordering::SeqCst), 4 + storage_full_retries.load(Ordering::SeqCst));
     for t in [3usize, 7, 11, 15] {
         assert!(db.get_row(&format!("cascaded-{t}-0")).unwrap().is_some(), "cascaded entity must exist");
@@ -5005,7 +4993,7 @@ fn stack3_opaque_cursor_pagination_oracle_icu_open_hnsw_and_primary_check_corrup
     );
 
     // 4. ICU collator stamp mismatch across `Database::open` (read-only & writable):
-    //    Corrupt the Order index stamp directly in LMDB, reopen RO (must report "rebuilding", NOT "ready",
+    //    Corrupt the Order index stamp directly in storage, reopen RO (must report "rebuilding", NOT "ready",
     //    and ICU order query succeeds via fallback), then reopen RW (auto-marks Rebuilding, writes succeed,
     //    flush() ping-pong rebuilds back to "ready" & check() clean!).
     let ord_slot = db.schema().unwrap().indexes.iter().find(|i| i.name == "ord_title").unwrap().tree_name();
@@ -5228,9 +5216,9 @@ fn stack4_group_commit_hook_isolation_proactive_growth_cross_db_write_and_canoni
     db_a.close().unwrap();
     db_b.close().unwrap();
 
-    // 2. Group-commit caller isolation:
+    // 2. Isolation of concurrent callers:
     //    (a) Panicking Rust `beforeCommit` hook on `Hooked` MUST NOT fail concurrent `Plain` callers!
-    //    (b) Sibling `MDB_MAP_FULL` on `Blob` MUST NOT turn an innocent `Hooked` caller into `STORAGE_FULL`!
+    //    (b) A sibling `Blob` that makes the data file grow MUST NOT fail an innocent `Hooked` caller!
     let dir_gc = tempfile::tempdir().unwrap();
     let gc_schema: Schema = serde_json::from_value(json!({
         "types": {
@@ -5292,7 +5280,7 @@ fn stack4_group_commit_hook_isolation_proactive_growth_cross_db_write_and_canoni
     assert!(db_gc.get_canonical_row_resolved("hooked-panic").unwrap().is_none());
     assert!(db_gc.unregister_before_commit(panic_hid));
 
-    // (b) Healthy Rust hook on `Hooked` isolated from concurrent huge `Blob` sibling hitting `MDB_MAP_FULL`:
+    // (b) Healthy Rust hook on `Hooked` isolated from concurrent huge `Blob` sibling:
     let hook_runs = Arc::new(AtomicUsize::new(0));
     let hook_runs_c = Arc::clone(&hook_runs);
     let ok_hid = db_gc
@@ -5304,7 +5292,7 @@ fn stack4_group_commit_hook_isolation_proactive_growth_cross_db_write_and_canoni
             }),
         })
         .unwrap();
-    // Pseudo-random incompressible bytes exceeding initial 512 KiB map
+    // Pseudo-random incompressible bytes that make the data file grow
     let mut x = 0x1234_5678u32;
     let big_blob: Vec<u8> = (0..(600 * 1024))
         .map(|_| {
@@ -5352,9 +5340,7 @@ fn stack4_group_commit_hook_isolation_proactive_growth_cross_db_write_and_canoni
     assert_eq!(hook_runs.load(Ordering::SeqCst), 1, "Hooked beforeCommit must run exactly once");
     assert!(db_gc.unregister_before_commit(ok_hid));
 
-    // 3. Proactive map-size watermark growth between transactions:
-    //    Fill a fresh small DB past 75% in txn 1, then run a hook-bearing txn 2 writing ~20% more ->
-    //    proactive growth doubles the map BEFORE txn 2 opens, so txn 2 succeeds on attempt 1!
+    // 3. A second large write with a hook commits at the first try and runs the hook once.
     let dir_pro = tempfile::tempdir().unwrap();
     let pro_schema: Schema = serde_json::from_value(json!({
         "types": { "Chunk": { "fields": { "data": { "type": "bytes" } }, "indexes": {} } },

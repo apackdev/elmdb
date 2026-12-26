@@ -1,6 +1,6 @@
 //! LazyFS power-loss and torn-write crash verification for elmdb v3 (`HardwoodStore` journal + data).
 //!
-//! Run nightly and on PRs touching this file by `.github/workflows/lossy-filesystem.yml`:
+//! Run nightly and on every pull request by `.github/workflows/lossy-filesystem.yml`:
 //! 1. `a_filesystem_that_drops_what_was_not_synced_leaves_each_database_at_its_last_sync`:
 //!    - Writer calls `flush()` every `SYNC_EVERY` commits, writes 1..=4 unsynced commits, and aborts.
 //!    - LazyFS clears its unsynced page cache (`lazyfs::clear-cache`) and drops kernel page caches.

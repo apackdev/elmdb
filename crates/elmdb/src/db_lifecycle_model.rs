@@ -70,7 +70,7 @@ fn enter_op_and_close_never_drop_handle_while_op_active() {
                         },
                         |handle| {
                             // CRITICAL INVARIANT: every LifecycleGuard MUST have dropped its Arc<T>
-                            // BEFORE `active_ops` hit 0 so `mdb_env_close()` runs right here!
+                            // BEFORE `active_ops` hit 0 so the store closes right here!
                             assert_eq!(
                                 StdArc::strong_count(&handle),
                                 1,

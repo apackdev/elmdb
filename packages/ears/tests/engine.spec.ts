@@ -120,6 +120,10 @@ describe('@elmdb/ears engine, batches, hooks, schema evolution & durability', ()
 
     engine.trash('t-2');
     expect(engine.get('t-2')?.trashed).toBe(true);
+    // stats() counts a trashed entity, and count() only when asked to.
+    expect(engine.admin.stats().typeCounts['Task']).toBe(2);
+    expect(engine.query.of('Task', { includeTrashed: true }).count()).toBe(2);
+    expect(engine.query.of('Task').count()).toBe(1);
     engine.restore('t-2');
     expect(engine.get('t-2')?.trashed).toBe(false);
 

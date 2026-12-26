@@ -180,7 +180,11 @@ export interface EarsAdmin {
   rebuild(indexName?: string): void;
   /** As `rebuild()`, on Node's worker pool. It writes, so other writes wait for it. */
   rebuildAsync(indexName?: string): Promise<void>;
-  /** Counts and sizes of the database, and in `backgroundFailures` what its background work keeps failing with. */
+  /**
+   * Counts and sizes of the database, and in `backgroundFailures` what its background work keeps failing with.
+   * `typeCounts` counts trashed entities too, as `query.of(type, { includeTrashed: true }).count()` does. Without that
+   * option `count()` leaves them out.
+   */
   stats(): DatabaseStats;
   /** The state of every index. */
   indexStatus(): IndexStatus[];

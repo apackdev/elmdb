@@ -274,8 +274,12 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
 
   it('gives every query watch callback its handle, so that even the first delivery can stop the watch', () => {
     const clock = createFakeClock();
-    const engine = createEarsEngine({ database: temps.open({ schema: watchSchema }).database, clock });
-    engine.create('Task', { title: 'a', done: false }, 'a');
+    const schema: Schema = {
+      types: { Task: { fields: { title: { type: 'string' }, at: { type: 'timestamp' } } } },
+      relations: {},
+    };
+    const engine = createEarsEngine({ database: temps.open({ schema }).database, clock });
+    engine.create('Task', { title: 'a', at: new Date(1) }, 'a');
     const tasks = engine.query.of('Task');
     const heard: string[] = [];
     const stopFirst = (name: string) => (answer: unknown, watch: WatchHandle): void => {
@@ -288,7 +292,7 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
       tasks.watch(stopFirst('rows')),
       tasks.filterLocal(() => true).watch(stopFirst('local')),
       tasks.watchIds(stopFirst('ids')),
-      tasks.recency('done', { nowMs: 1, halfLifeMs: 1 }).watchHits(stopFirst('hits')),
+      tasks.recency('at', { nowMs: 1, halfLifeMs: 1 }).watchHits(stopFirst('hits')),
       tasks.watchCount(stopFirst('count')),
     ];
     expect(watches.map(watch => watch.active)).toEqual([false, false, false, false, false]);
@@ -296,7 +300,7 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
     // A later delivery gets the handle that watch() returned.
     const handles: WatchHandle[] = [];
     const lasting = tasks.watchCount((_count, watch) => { handles.push(watch); });
-    engine.create('Task', { title: 'b', done: false }, 'b');
+    engine.create('Task', { title: 'b', at: new Date(2) }, 'b');
     clock.advance(1000);
     expect(handles).toEqual([lasting, lasting]);
     lasting.stop();

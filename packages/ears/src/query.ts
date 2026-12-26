@@ -238,13 +238,13 @@ export interface FieldPredicate {
   readonly lt?: unknown;
   /** Less than or equal to this value. */
   readonly lte?: unknown;
-  /** A string that starts with this one. */
+  /** A string that starts with this one, in the same case. */
   readonly startsWith?: string;
-  /** A string that this one is part of, or a list with such a string. */
+  /** A string that this one is part of in any case, or a list with such a string. */
   readonly contains?: string;
   /**
-   * A string that this regular expression matches, or a list with such a string. It can't look ahead or behind, nor
-   * refer back to a group.
+   * A string that this regular expression matches, or a list with such a string. Case counts, unless it starts with
+   * `(?i)`. It can't look ahead or behind, nor refer back to a group.
    */
   readonly regex?: string;
   /** `true` for entities whose value is `null` or missing, `false` for the others. */
@@ -825,7 +825,11 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
   ranked(index: string): QueryBuilder<TResult>;
   /** Scores by how few edits, at most `maxDistance`, turn `query` into the field's text. A value index on the field helps. */
   fuzzy(field: EntityFieldKey<TResult>, query: string, maxDistance: 0 | 1 | 2): QueryBuilder<TResult>;
-  /** Exponential recency decay scoring step over a timestamp/numeric field. */
+  /**
+   * Scores by how recent the time in `field` is: 1 at `nowMs` or after it, and half as much for each `halfLifeMs` before
+   * it. The time is a timestamp, or any number of milliseconds since 1970, with a fraction or without. Entities that have
+   * neither are left out, and a field that can hold neither is refused.
+   */
   recency(field: EntityFieldKey<TResult>, opts: RecencyOptions): QueryBuilder<TResult>;
   /** Multi-signal score fusion (Reciprocal Rank Fusion or normalized linear blend). */
   fuse(inputs: ReadonlyArray<readonly [QueryScore, number]>, opts?: FuseOptions): QueryBuilder<TResult>;

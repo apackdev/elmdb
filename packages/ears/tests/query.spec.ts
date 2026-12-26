@@ -1,7 +1,7 @@
 import { getEventListeners } from 'node:events';
 import * as vm from 'node:vm';
 import { afterEach, describe, expect, it } from 'vitest';
-import { EarsError, createEarsEngine, isEarsError, type AsyncQueryOptions, type EntityRow, type QueryAnswer, type Schema } from '../src/index.ts';
+import { EarsError, createEarsEngine, isEarsError, type AsyncQueryOptions, type EntityRow, type FieldPredicate, type QueryAnswer, type Schema } from '../src/index.ts';
 import { createTemporaryDatabases } from '../src/database/index.ts';
 
 const querySchema: Schema = {
@@ -111,6 +111,26 @@ describe('@elmdb/ears algebraic QueryBuilder', () => {
     expect(undated[1]!.fields['publishedAt']).toBeUndefined();
     expect(byDate.after({ id: 'd4', value: undated[1]!.fields['publishedAt'] }).ids()).toEqual(['d1', 'd3', 'd5']);
     expect(byDate.after({ id: 'd2', value: null }).ids()).toEqual(['d4', 'd1', 'd3', 'd5']);
+  });
+
+  it('ignores case in contains, and not in startsWith and regex', () => {
+    const { database } = temps.open({ schema: querySchema });
+    const engine = createEarsEngine({ database });
+    engine.create('Doc', { title: 'Alpha Guide', body: '', category: 'eng', score: 1 }, 'd1');
+    const matches = (predicate: FieldPredicate): boolean => engine.query.of('Doc').where('title', predicate).exists();
+    expect([matches({ contains: 'alpha g' }), matches({ contains: 'PHA' })]).toEqual([true, true]);
+    expect([matches({ startsWith: 'Alpha' }), matches({ startsWith: 'alpha' })]).toEqual([true, false]);
+    expect([matches({ regex: '^Alpha' }), matches({ regex: '^alpha' }), matches({ regex: '(?i)^alpha' })]).toEqual([true, false, true]);
+  });
+
+  it('scores recency by half for each half-life, and leaves out entities without a time', () => {
+    const { database } = temps.open({ schema: querySchema });
+    const engine = createEarsEngine({ database });
+    for (const [id, publishedAt] of [['later', 1500], ['now', 1000], ['half', 900], ['quarter', 800], ['none', undefined]] as const) {
+      engine.create('Doc', { title: id, body: '', category: 'eng', score: 1, ...(publishedAt !== undefined && { publishedAt }) }, id);
+    }
+    const hits = engine.query.of('Doc').recency('publishedAt', { nowMs: 1000, halfLifeMs: 100 }).hits();
+    expect(Object.fromEntries(hits.map(({ id, score }) => [id, score]))).toEqual({ later: 1, now: 1, half: 0.5, quarter: 0.25 });
   });
 
   it('reads the in shorthand once and gives both spellings one aggregate node budget', () => {

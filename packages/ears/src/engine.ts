@@ -39,6 +39,7 @@ import { createQueryRoot, type EmbeddingVector, type EntityRow, type QueryRoot }
 import { TimerSlot } from './timer.ts';
 import {
   createSystemClock,
+  nextBackoffMs,
   WatchGroup,
   WatchPump,
   type AfterClock,
@@ -90,7 +91,11 @@ export interface AutoMaintainOptions {
   readonly idleIntervalMs?: number;
   /** Maximum entities / items processed per `driveBackgroundWork` slice (default `64`). */
   readonly maxEntities?: number;
-  /** Called when a background maintenance slice fails. Defaults to `console.error`. */
+  /**
+   * Called when a background maintenance slice fails. Defaults to `console.error`. It is tried again after 50 ms, and
+   * after twice as long each time up to 30 s, but no later than `idleIntervalMs` if that is set. A commit on the handle
+   * makes it try after `activeDelayMs`. These timers do not keep the process alive.
+   */
   readonly onError?: (error: EarsError) => void;
 }
 
@@ -875,7 +880,8 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
   let maintQueued: MaintenanceWork | undefined;
   /** The last slice stopped before all of its work was done. */
   let maintMore = false;
-  let maintTimerKind: MaintenanceWork | 'idle' | undefined;
+  let maintBackoffMs = 0;
+  let maintTimerKind: MaintenanceWork | 'retry' | 'idle' | undefined;
   let unsubscribeMaintainer: (() => void) | undefined;
   const maintTimer = new TimerSlot(clock, error => {
     if (!maintTimer.armed) maintTimerKind = undefined;
@@ -912,8 +918,9 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     }
   };
 
-  // Only one timer runs. A commit preempts the idle wait, so that draining is never starved.
-  const scheduleMaintSlice = (kind: MaintenanceWork | 'idle'): void => {
+  // Only one timer runs. A commit on this handle preempts every other wait, so that draining is never starved. One found
+  // elsewhere preempts the idle wait alone: others may commit all the time, and must not shorten the wait after a failure.
+  const scheduleMaintSlice = (kind: MaintenanceWork | 'retry' | 'idle'): void => {
     if (autoCfg === undefined || maintClosed || shared.watches.closed || db.readOnly) {
       return;
     }
@@ -921,14 +928,19 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       if (maintTimerKind === 'written' || (kind !== 'written' && !(kind === 'found' && maintTimerKind === 'idle'))) return;
       maintTimer.cancel();
     }
+    let delayMs = activeDelayMs;
+    if (kind === 'idle') delayMs = idleIntervalMs;
+    if (kind === 'retry') {
+      delayMs = idleIntervalMs > 0 ? Math.min(maintBackoffMs, idleIntervalMs) : maintBackoffMs;
+    }
     maintTimerKind = kind;
-    maintTimer.arm(kind === 'idle' ? idleIntervalMs : activeDelayMs, () => {
+    maintTimer.arm(delayMs, () => {
       maintTimerKind = undefined;
       runMaintSlice(kind);
     }, 0, kind !== 'written');
   };
 
-  const runMaintSlice = (kind: MaintenanceWork | 'idle'): void => {
+  const runMaintSlice = (kind: MaintenanceWork | 'retry' | 'idle'): void => {
     if (maintClosed || db.readOnly) return;
     if (isInWriteTxn()) {
       scheduleMaintSlice(kind === 'found' ? 'found' : 'written');
@@ -943,6 +955,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       drove = kind !== 'found' || maintMore || hasPendingIndexMaintenance(db.indexStatus());
       maintMore = false;
       if (drove) maintMore = db.driveBackgroundWork(maintMaxEntities);
+      maintBackoffMs = 0;
     } catch (error) {
       failed = toEarsError(error).code !== 'DATA_REPLACED';
       reportMaintenanceError(error);
@@ -953,7 +966,8 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     // A hook or an observer can commit during the slice.
     const queued = maintQueued as MaintenanceWork | undefined;
     if (failed) {
-      if (idleIntervalMs > 0) scheduleMaintSlice('idle');
+      maintBackoffMs = nextBackoffMs(maintBackoffMs);
+      scheduleMaintSlice('retry');
     } else if (queued === 'written' || (maintMore && kind !== 'found')) {
       scheduleMaintSlice('written');
     } else if (queued === 'found' || maintMore) {

@@ -247,4 +247,55 @@ describe('autoMaintain', () => {
     time.settle();
     expect(hasWork(database)).toBe(false);
   });
+
+  it('tries again after a failure, less and less often, until it succeeds', () => {
+    const wake = createWake();
+    const errors: EarsError[] = [];
+    const { time, engine, database } = open({ onError: error => errors.push(error) }, wake.source);
+    const drive = database.driveBackgroundWork.bind(database);
+    let failing = true;
+    database.driveBackgroundWork = max => {
+      if (failing) throw new EarsError('DATABASE_LOCKED', 'someone else writes');
+      return drive(max);
+    };
+    writeVector(engine);
+    expect(time.waits()).toEqual(['1']);
+    for (const waitMs of [50, 100, 200, 400, 800, 1_600, 3_200, 6_400, 12_800, 25_600, 30_000, 30_000]) {
+      time.fire();
+      expect(time.waits()).toEqual([`${waitMs} in the background`]);
+    }
+    expect(errors.map(({ code }) => code)).toEqual(Array(12).fill('DATABASE_LOCKED'));
+    // Others may commit all the time, and don't shorten the wait. A commit here does, once.
+    wake.wake();
+    expect(time.waits()).toEqual(['30000 in the background']);
+    writeVector(engine);
+    expect(time.waits()).toEqual(['1']);
+    time.fire();
+    expect(time.waits()).toEqual(['30000 in the background']);
+
+    failing = false;
+    time.fire();
+    expect(hasWork(database)).toBe(false);
+    time.settle();
+    expect(time.waits()).toEqual([]);
+
+    // The next failure is the first again.
+    failing = true;
+    writeVector(engine);
+    time.fire();
+    expect(time.waits()).toEqual(['50 in the background']);
+    engine.admin.close();
+    expect(time.waits()).toEqual([]);
+  });
+
+  it('tries again no later than the idle interval', () => {
+    const { time, engine, database } = open({ idleIntervalMs: 70, onError: () => {} });
+    expect(time.waits()).toEqual(['70 in the background']);
+    database.driveBackgroundWork = () => { throw new EarsError('DATABASE_LOCKED', 'someone else writes'); };
+    writeVector(engine);
+    for (const waitMs of [50, 70, 70]) {
+      time.fire();
+      expect(time.waits()).toEqual([`${waitMs} in the background`]);
+    }
+  });
 });

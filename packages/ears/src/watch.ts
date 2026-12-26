@@ -278,6 +278,12 @@ const WATCH_ERROR_POLICY: Readonly<Record<EarsErrorCode, WatchErrorPolicy>> = Ob
 const INITIAL_TRANSIENT_BACKOFF_MS = 50;
 const MAX_TRANSIENT_BACKOFF_MS = 30_000;
 const DEFAULT_TURN_SLICE_MS = 8;
+
+/** How long to wait after one more failure in a row, given the wait after the one before, or 0 if it is the first. */
+export function nextBackoffMs(previousMs: number): number {
+  return previousMs === 0 ? INITIAL_TRANSIENT_BACKOFF_MS : Math.min(MAX_TRANSIENT_BACKOFF_MS, previousMs * 2);
+}
+
 const UNHANDLED_WATCH_ERROR = 'a watch failed (its onError or the engine\'s onWatchError would get this instead):';
 
 type DeliverAnswer = (answer: QueryAnswer, watch: WatchHandle) => void;
@@ -571,9 +577,7 @@ export class WatchPump implements WatchController {
     }
     // A native wake advances its cursor before notifying us. Keep this hint
     // until catch-up succeeds, even if no further external writes arrive.
-    source.backoffMs = source.backoffMs === 0
-      ? INITIAL_TRANSIENT_BACKOFF_MS
-      : Math.min(MAX_TRANSIENT_BACKOFF_MS, source.backoffMs * 2);
+    source.backoffMs = nextBackoffMs(source.backoffMs);
     this.#wakeRetry.arm(source.backoffMs, () => this.#processWake(source));
   }
 
@@ -1160,10 +1164,7 @@ export class WatchPump implements WatchController {
 
   #applyTransientBackoff(entry: WatchEntry, nowMs: number, failedThisTurn: Set<number>): void {
     failedThisTurn.add(entry.id);
-    entry.backoffMs =
-      entry.backoffMs === 0
-        ? INITIAL_TRANSIENT_BACKOFF_MS
-        : Math.min(MAX_TRANSIENT_BACKOFF_MS, entry.backoffMs * 2);
+    entry.backoffMs = nextBackoffMs(entry.backoffMs);
     entry.backoffUntilMs = nowMs + entry.backoffMs;
     this.#backedOff.add(entry);
   }

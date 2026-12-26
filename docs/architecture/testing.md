@@ -159,6 +159,26 @@ The Linux `repo` job also runs two independent controls.
   zstd C FFI.
 - Nightly Linux **ASan + UBSan** (`CC=clang`) across Rust and the bundled C library (`zstd-sys`).
 
+## Fuzzing
+
+`.github/workflows/fuzz.yml` runs every target in `fuzz/Cargo.toml` for twenty minutes, weekly and on dispatch. The
+targets use a nightly toolchain and [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz), with AddressSanitizer, debug
+assertions and overflow checks.
+
+| Target | What it feeds with arbitrary input |
+|---|---|
+| `fuzz_wire_decode` | The batch and value decoders of `elmdb-wire` |
+| `fuzz_row_decompress` | Packed row and edge decoders, and the bounded zstd decompression of stored blobs |
+| `fuzz_projection_codecs` | Value index keys, covering values and page cursors. Text input also goes through the text and trigram analyzers. |
+| `fuzz_protocol_coerce` | JSON values and query specifications against a schema with every field kind |
+| `fuzz_dump_load` | The dump parser and its value conversion |
+| `fuzz_query_equivalence` | Queries over a small database, which must give the same answer optimized and unoptimized |
+
+A run starts from the inputs that the last run on `main` kept (its `fuzz-corpus-<target>` artifact). A crash, or an input
+that takes a minute, fails the job and uploads the input as `fuzz-crash-<target>-attempt-<n>`. Pass that file to
+`cargo +nightly fuzz run <target> <file>` to reproduce it, and add a regular test for the case with the fix. Pull requests
+only compile the targets (`cargo xtask check-fuzz-compile`).
+
 ## Mutation testing
 
 - **Per-PR diff gate** (`.github/workflows/mutants.yml`, `scripts/mutants-in-diff.py`). The planner lists the

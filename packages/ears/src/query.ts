@@ -22,6 +22,7 @@ import {
   LEIDEN_KEYS,
   ORDER_BY_KEYS,
   PPR_KEYS,
+  readTargetId,
   RECENCY_KEYS,
   RESULT_KEYS,
   SEARCH_KEYS,
@@ -355,13 +356,13 @@ export interface ShortestPathOptions {
   readonly maxHops: number;
 }
 
-/** Options for `QueryBuilder.hasLink(...)`. */
+/** Options for `QueryBuilder.hasLink(...)`. One that holds `undefined` counts as left out, except `targetId`. */
 export interface HasLinkOptions {
   /** The kinds of relation that count. Default: every kind. */
   readonly relKinds?: readonly string[];
   /** Whether the relation leaves the entity, arrives at it, or either. Default: `'out'`. */
   readonly dir?: EdgeDirection;
-  /** The entity at the other end. Default: any. */
+  /** The entity at the other end. Default: any. `undefined` throws, since it may be an ID that wasn't found. */
   readonly targetId?: string;
 }
 
@@ -1363,13 +1364,14 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
 
   hasLink(opts?: HasLinkOptions): QueryBuilder<TResult> {
     checkOptions(opts, HAS_LINK_KEYS, 'hasLink() options');
+    const targetId = readTargetId(opts, 'hasLink() options');
     return this.#withStep({
       kind: 'filter',
       expr: {
         op: 'hasLink',
         dir: opts?.dir ?? 'out',
         ...(opts?.relKinds !== undefined && { relKinds: copyBoundedArray(opts.relKinds, 'hasLink() relKinds') }),
-        ...(opts?.targetId !== undefined && { targetId: opts.targetId }),
+        ...(targetId !== undefined && { targetId }),
       },
     });
   }

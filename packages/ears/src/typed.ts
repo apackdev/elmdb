@@ -98,13 +98,13 @@ export type TypedBeforeCommitHook<TSchema extends EarsSchemaShape> = (
   delta: CommitDelta,
 ) => void | Uint8Array | ((batch: TypedBatchWriter<TSchema>) => void);
 
-/** Strongly typed options for `TypedEars.getEdges`. */
+/** Strongly typed options for `TypedEars.getEdges`. One that holds `undefined` counts as left out, except `targetId`. */
 export interface TypedGetEdgesOptions<TSchema extends EarsSchemaShape> {
   /** The kind of relation. Default: every kind. */
   readonly relKind?: RelationKindName<TSchema>;
   /** Whether the relations leave the entity, arrive at it, or either. Default: `'out'`. */
   readonly dir?: EdgeDirection;
-  /** The entity at the other end. Default: any. */
+  /** The entity at the other end. Default: any. `undefined` throws, since it may be an ID that wasn't found. */
   readonly targetId?: EARS.EntityId<EntityTypeName<TSchema>>;
 }
 

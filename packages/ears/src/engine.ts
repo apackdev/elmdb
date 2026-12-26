@@ -31,6 +31,7 @@ import {
   checkOptions,
   ENGINE_KEYS,
   GET_EDGES_KEYS,
+  readTargetId,
   TRANSACT_KEYS,
   WARN_KEYS,
 } from './options.ts';
@@ -59,13 +60,13 @@ export type BeforeCommitHook = (
   delta: CommitDelta,
 ) => void | Uint8Array | ((batch: BatchWriter) => void);
 
-/** Options for `EarsEngine.getEdges`. */
+/** Options for `EarsEngine.getEdges`. One that holds `undefined` counts as left out, except `targetId`. */
 export interface GetEdgesOptions {
   /** The kind of relation. Default: every kind. */
   readonly relKind?: string;
   /** Whether the relations leave the entity, arrive at it, or either. Default: `'out'`. */
   readonly dir?: EdgeDirection;
-  /** The entity at the other end. Default: any. */
+  /** The entity at the other end. Default: any. `undefined` throws, since it may be an ID that wasn't found. */
   readonly targetId?: string;
 }
 
@@ -1435,10 +1436,11 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     },
     getEdges(id: string, opts?: GetEdgesOptions): RelationRow[] {
       checkOptions(opts, GET_EDGES_KEYS, 'getEdges() options');
+      const targetId = readTargetId(opts, 'getEdges() options');
       const finish = observer?.start({ kind: 'read', ops: 1, watch: false, inUnit: isInWriteTxn() });
       let edges: RelationRow[];
       try {
-        edges = db.getEdges(id, opts?.relKind, opts?.dir, opts?.targetId);
+        edges = db.getEdges(id, opts?.relKind, opts?.dir, targetId);
       } catch (error) {
         const earsErr = toEarsError(error);
         finish?.({ outcome: 'error', requestBytes: 0, responseBytes: 0, errorCode: earsErr.code });

@@ -137,7 +137,7 @@ fn kinds_agree(a: &FieldKind, b: &FieldKind) -> bool {
     }
 }
 
-fn kind_name(kind: &FieldKind) -> String {
+pub(super) fn kind_name(kind: &FieldKind) -> String {
     const MAX_NAMED_MEMBERS: usize = 12;
     match kind {
         FieldKind::String => "string".into(),

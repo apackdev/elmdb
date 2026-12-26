@@ -559,6 +559,24 @@ where
     })
 }
 
+/// The field that a score reads. A field that never holds what the score needs would leave every row without one.
+fn resolve_scored_field(
+    schema: &CompiledSchema,
+    scope: TypeScope<'_>,
+    field: &str,
+    score: &str,
+    needs: &str,
+    holds: impl Fn(&FieldKind) -> bool,
+) -> Result<FieldId> {
+    let (id, kind) = resolve_field_def(schema, scope, field)?;
+    if holds(kind) || matches!(kind, FieldKind::Any) {
+        return Ok(id);
+    }
+    let kind = kind_name(kind);
+    let message = format!("{score} needs a field that holds {needs}, but '{field}' is {kind}");
+    Err(ElmdbError::new(ErrorCode::InvalidArgument, message))
+}
+
 pub(super) fn compile_score<F>(
     schema: &CompiledSchema,
     scope: TypeScope<'_>,
@@ -596,13 +614,17 @@ where
                 ));
             }
             ScoreSpec::FuzzyLabel {
-                field: resolve_field_id(schema, scope, field)?,
+                field: resolve_scored_field(schema, scope, field, "fuzzyLabel", "text", |kind| {
+                    matches!(kind, FieldKind::String | FieldKind::Enum(_))
+                })?,
                 query: query.clone(),
                 max_distance: *max_distance,
             }
         }
         QueryScore::RecencyDecay { field, now_ms, half_life_ms } => ScoreSpec::RecencyDecay {
-            field: resolve_field_id(schema, scope, field)?,
+            field: resolve_scored_field(schema, scope, field, "recencyDecay", "a timestamp or a number", |kind| {
+                matches!(kind, FieldKind::Timestamp | FieldKind::Number | FieldKind::Integer | FieldKind::Int64)
+            })?,
             now_ms: *now_ms,
             half_life_ms: *half_life_ms,
         },

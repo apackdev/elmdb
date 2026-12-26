@@ -582,3 +582,42 @@ fn input_order_uses_positions_for_interleaved_literal_duplicates() {
         }
     });
 }
+
+#[test]
+fn a_score_needs_a_field_that_can_hold_what_it_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    let kinds = [
+        ("number", json!({"type":"number"}), "recencyDecay"),
+        ("integer", json!({"type":"integer"}), "recencyDecay"),
+        ("int64", json!({"type":"int64"}), "recencyDecay"),
+        ("time", json!({"type":"timestamp"}), "recencyDecay"),
+        ("string", json!({"type":"string"}), "fuzzyLabel"),
+        ("state", json!({"type":"enum","values":["on","off"]}), "fuzzyLabel"),
+        ("any", json!({"type":"any"}), ""),
+        ("flag", json!({"type":"boolean"}), "none"),
+        ("data", json!({"type":"bytes"}), "none"),
+        ("tags", json!({"type":"list","of":{"type":"string"}}), "none"),
+        ("object", json!({"type":"object"}), "none"),
+        ("owner", json!({"type":"ref","to":["Doc"]}), "none"),
+    ];
+    let fields: serde_json::Map<_, _> =
+        kinds.iter().map(|(name, kind, _)| ((*name).to_owned(), kind.clone())).collect();
+    db.set_schema(&serde_json::from_value(json!({"types":{"Doc":{"fields":fields}},"relations":{}})).unwrap()).unwrap();
+    for (field, _, takes) in kinds {
+        for (score, spec) in [
+            ("recencyDecay", json!({"kind":"recencyDecay","field":field,"nowMs":1,"halfLifeMs":1.0})),
+            ("fuzzyLabel", json!({"kind":"fuzzyLabel","field":field,"query":"on","maxDistance":1})),
+        ] {
+            let ran = run_ids(&db, json!({"kind":"type","typeName":"Doc"}), json!([{"kind":"score","spec":spec}]));
+            match ran {
+                Ok(_) => assert!(takes.is_empty() || takes == score, "{score} takes {field}"),
+                Err(e) => {
+                    assert_eq!(e.code, ErrorCode::InvalidArgument);
+                    assert!(e.message.starts_with(score) && e.message.contains(field), "{}", e.message);
+                    assert!(!takes.is_empty() && takes != score, "{score} refuses {field}");
+                }
+            }
+        }
+    }
+}

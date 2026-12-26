@@ -2406,3 +2406,25 @@ fn a_cursor_reads_no_more_ahead_than_a_large_value_or_two() {
     unit.abort();
     store.close();
 }
+
+#[test]
+fn an_empty_or_an_overlong_key_is_refused_wherever_it_is_put() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = HardwoodKvStore::open(dir.path(), false).unwrap();
+    let mut write = store.begin_write().unwrap();
+    let db = write.open_subdb("kv", DbFlags::DEFAULT).unwrap();
+    let long = vec![1; crate::kv::MAX_KEY_BYTES + 1];
+    for key in [&b""[..], &long] {
+        let mut sorted = std::iter::once(Ok((key.to_vec(), Vec::new())));
+        for answer in [
+            write.put(db, key, b"v"),
+            write.put_no_overwrite(db, key, b"v").map(drop),
+            write.replace_subdb_sorted(db, &mut sorted),
+        ] {
+            assert!(matches!(answer, Err(StorageError::BadValSize { len }) if len == key.len()), "{answer:?}");
+        }
+    }
+    write.put(db, &long[1..], b"v").unwrap();
+    write.commit().unwrap();
+    store.close();
+}

@@ -151,7 +151,7 @@ pub(super) fn bulk_load_sorted_tx(
             BulkLoadMsg::Chunk { rows, ack } => {
                 let mut err_out = None;
                 for (k, v) in rows {
-                    match crate::kv::encode_key(flags, &k)
+                    match encode_put_key(flags, &k)
                         .and_then(|enc| loader.put(&enc, &v).map_err(|e| StorageError::from(HardwoodError::from(e))))
                     {
                         Ok(()) => {}

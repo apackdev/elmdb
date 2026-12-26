@@ -258,13 +258,13 @@ pub(crate) fn encode_key<'a>(flags: DbFlags, key: &'a [u8]) -> Result<Cow<'a, [u
     Ok(Cow::Owned(encode_int_key_be(key)?.to_vec()))
 }
 
-/// The longest key a put takes, 960 KiB. The journal holds a key, its tree's name and a value that lies in a page in
+/// The longest key a put takes, 960 KiB. An empty one is refused too. The journal holds a key, its tree's name and a value that lies in a page in
 /// one record of 1 MiB. Hardwood takes a longer key and then refuses the whole commit.
 pub const MAX_KEY_BYTES: usize = 960 << 10;
 
 /// [`encode_key`] for a key to be put.
 pub(crate) fn encode_put_key<'a>(flags: DbFlags, key: &'a [u8]) -> Result<Cow<'a, [u8]>, StorageError> {
-    if key.len() > MAX_KEY_BYTES {
+    if key.is_empty() || key.len() > MAX_KEY_BYTES {
         return Err(StorageError::BadValSize { len: key.len() });
     }
     encode_key(flags, key)

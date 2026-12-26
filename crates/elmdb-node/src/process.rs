@@ -2,7 +2,9 @@
 //! - Linux: an abstract Unix socket derived from `AT_RANDOM` + PID (zero filesystem dependencies).
 //! - macOS / other Unix: a per-open-file-description `flock(LOCK_EX | LOCK_NB)` lock on a
 //!   process-identity-scoped claim file derived from kernel process start time (`proc_pidinfo`),
-//!   with zero Mach port collisions and zero binary-loader symbol hacks.
+//!   with zero Mach port collisions and zero binary-loader symbol hacks. The file is in the user's temporary directory,
+//!   where macOS deletes what is some days old, but not a file with a second hard link, which the claim file has. A
+//!   claim whose file is gone all the same is made again when the next database is opened.
 //! - Windows: a per-process named event (`CreateEventW`) scoped by PID + kernel process creation time.
 
 use std::io;
@@ -63,6 +65,23 @@ struct UnixFlockClaim {
     path: std::path::PathBuf,
 }
 
+/// The claim file's second name, which the sweep of dead processes' files finds by the same prefix
+#[cfg(all(unix, not(target_os = "linux")))]
+fn second_name(path: &std::path::Path) -> std::path::PathBuf {
+    path.with_extension("lock2")
+}
+
+/// Whether the claim still keeps another binary out. One whose file was deleted does not: the other would lock a new file.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn stands(claim: &Claim) -> bool {
+    same_file_inode(&claim.file, &claim.path)
+}
+
+#[cfg(not(all(unix, not(target_os = "linux"))))]
+fn stands(_: &Claim) -> bool {
+    true
+}
+
 #[cfg(all(unix, not(target_os = "linux")))]
 fn same_file_inode(file: &std::fs::File, path: &std::path::Path) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -77,8 +96,10 @@ impl Drop for UnixFlockClaim {
     fn drop(&mut self) {
         // Unlink strictly BEFORE releasing `flock` / closing `fd` (and only if the path still points
         // to our inode) so a concurrent claimer never unlinks a fresh claimer's file.
-        if same_file_inode(&self.file, &self.path) {
-            let _ = std::fs::remove_file(&self.path);
+        for name in [&second_name(&self.path), &self.path] {
+            if same_file_inode(&self.file, name) {
+                let _ = std::fs::remove_file(name);
+            }
         }
     }
 }
@@ -210,6 +231,11 @@ fn acquire_claim() -> io::Result<Claim> {
             drop(file);
             continue;
         }
+        // The lock is this claim's, so what has the second name is of an earlier one. A file system without hard links
+        // leaves the claim with its one name.
+        let second = second_name(&path);
+        let _ = std::fs::remove_file(&second);
+        let _ = std::fs::hard_link(&path, &second);
         return Ok(UnixFlockClaim { file, path });
     }
     Err(io::Error::other("could not stabilize process claim lock file"))
@@ -295,7 +321,7 @@ pub fn claim() -> Result<(), Code> {
 /// `claim`, answering a refusal as its error code and message
 fn claim_process() -> std::result::Result<(), (&'static str, String)> {
     static CLAIMED: Mutex<Option<Claim>> = Mutex::new(None);
-    refusal(claim_once(&CLAIMED, || {
+    refusal(claim_once(&CLAIMED, stands, || {
         let claim = acquire_claim()?;
         #[cfg(windows)]
         pin_module()?;
@@ -323,10 +349,15 @@ fn refusal(claimed: io::Result<()>) -> std::result::Result<(), (&'static str, St
     }
 }
 
-/// Cache only successful claims. An acquisition failure must remain retryable without reloading the binding.
-fn claim_once<T>(slot: &Mutex<Option<T>>, acquire: impl FnOnce() -> io::Result<T>) -> io::Result<()> {
+/// Cache only successful claims, for as long as each stands. An acquisition failure must remain retryable without reloading
+/// the binding.
+fn claim_once<T>(
+    slot: &Mutex<Option<T>>,
+    stands: impl FnOnce(&T) -> bool,
+    acquire: impl FnOnce() -> io::Result<T>,
+) -> io::Result<()> {
     let mut held = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if held.is_none() {
+    if !held.as_ref().is_some_and(stands) {
         *held = Some(acquire()?);
     }
     Ok(())
@@ -343,9 +374,39 @@ mod tests {
     #[test]
     fn failed_claims_are_retryable_and_success_is_cached() {
         let slot = Mutex::new(None::<()>);
-        assert!(claim_once(&slot, || Err(io::Error::other("transient failure"))).is_err());
-        claim_once(&slot, || Ok(())).unwrap();
-        claim_once(&slot, || panic!("a successful claim must not be reacquired")).unwrap();
+        assert!(claim_once(&slot, |()| true, || Err(io::Error::other("transient failure"))).is_err());
+        claim_once(&slot, |()| true, || Ok(())).unwrap();
+        claim_once(&slot, |()| true, || panic!("a successful claim must not be reacquired")).unwrap();
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    #[test]
+    fn a_claim_whose_file_was_deleted_is_made_again() {
+        use std::os::unix::fs::MetadataExt;
+        let _claiming = CHILDREN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let path = claim_file_path().unwrap();
+        let slot = Mutex::new(None);
+        claim_once(&slot, stands, acquire_claim).unwrap();
+        let inode = || std::fs::metadata(&path).unwrap().ino();
+        let first = inode();
+        // macOS cleans up no file with a second name.
+        assert_eq!(std::fs::metadata(&path).unwrap().nlink(), 2);
+        claim_once(&slot, stands, || panic!("the claim stands")).unwrap();
+
+        std::fs::remove_file(&path).unwrap();
+        claim_once(&slot, stands, acquire_claim).unwrap();
+        assert_ne!(inode(), first);
+        assert_eq!(std::fs::metadata(&path).unwrap().nlink(), 2);
+        assert_eq!(acquire_claim().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+
+        // Another binary that came first keeps the process.
+        std::fs::remove_file(&path).unwrap();
+        let other = acquire_claim().unwrap();
+        assert_eq!(claim_once(&slot, stands, acquire_claim).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        *slot.lock().unwrap() = None;
+        assert!(stands(&other), "a claim deletes no other's file");
+        drop(other);
+        assert!(!path.exists() && !second_name(&path).exists());
     }
 
     #[test]

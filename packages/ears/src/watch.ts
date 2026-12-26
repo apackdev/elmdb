@@ -278,6 +278,8 @@ const WATCH_ERROR_POLICY: Readonly<Record<EarsErrorCode, WatchErrorPolicy>> = Ob
 const INITIAL_TRANSIENT_BACKOFF_MS = 50;
 const MAX_TRANSIENT_BACKOFF_MS = 30_000;
 const DEFAULT_TURN_SLICE_MS = 8;
+/** With more watches than this, a list of the due ones is faster than `drainDueWatch`, which looks at all for each run. */
+const MAX_WATCHES_TO_DRAIN_SINGLY = 256;
 
 /** How long to wait after one more failure in a row, given the wait after the one before, or 0 if it is the first. */
 export function nextBackoffMs(previousMs: number): number {
@@ -1204,6 +1206,7 @@ export class WatchPump implements WatchController {
         // It cannot tell which watches wait out a failure here.
         if (
           due.length === 0 &&
+          this.#entries.size <= MAX_WATCHES_TO_DRAIN_SINGLY &&
           !this.#hasBackedOffEntries(nowMs, failedThisTurn) &&
           directNative &&
           this.#observer === undefined &&

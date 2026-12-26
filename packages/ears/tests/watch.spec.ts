@@ -1458,6 +1458,29 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
     }
   });
 
+  it('does not look at all watches again for each run of a single engine with many', () => {
+    for (const watches of [20, 600]) {
+      const clock = createFakeClock();
+      const database = temps.open({ schema: watchSchema }).database as EarsDatabase & { drainDueWatch(...args: unknown[]): unknown };
+      let calls = 0;
+      const { drainDueWatch } = database;
+      database.drainDueWatch = (...args) => {
+        calls++;
+        return drainDueWatch.apply(database, args);
+      };
+      const engine = createEarsEngine({ database, clock });
+      const ran: number[] = [];
+      for (let i = 0; i < watches; i++) {
+        engine.query.of('Task').watchCount(() => ran.push(i), { immediate: false, minGapMs: 0, adaptiveMultiplier: 0 });
+      }
+      engine.create('Task', { title: 'a', done: false });
+      engine.watches.flushSync();
+      expect(ran).toEqual(Array.from({ length: watches }, (_, i) => i));
+      expect(engine.watches.settled()).toBe(true);
+      expect(calls).toBeLessThan(50);
+    }
+  });
+
   it('runs healthy watches once each beside many that fail, without asking for the due ones after each failure', () => {
     const clock = createFakeClock();
     const { database } = temps.open({ schema: watchSchema });

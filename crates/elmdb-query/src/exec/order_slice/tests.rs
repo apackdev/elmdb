@@ -369,3 +369,76 @@ fn a_cancelled_sort_stops_within_a_run() {
         assert!(compared.get() - cancel_at <= 10 * SORT_RUN, "{} after {cancel_at}", compared.get());
     }
 }
+
+/// Rows of a filter may be far more than a page holds. What the page returns decides whose IDs are kept.
+#[test]
+fn a_page_of_ids_fits_where_a_page_of_rows_does() {
+    let docs = Docs::new(
+        [("at", RawFieldKind::Integer), ("state", RawFieldKind::String), ("title", RawFieldKind::String)],
+        [("states", value_index("state")), ("titles", value_index("title"))],
+    );
+    let many = 6000;
+    let keys = docs.add((0..many).map(|at| {
+        [("at", int(many - at)), ("state", text(["open", "done"][at as usize % 8 / 7])), ("title", text("label"))]
+    }));
+    let open = |expr| LogicalNode::Filter { input: Box::new(docs.all()), expr };
+    let state = docs.field("state");
+    let filters = [
+        FilterExpr::Eq(state, text("open")),
+        FilterExpr::In(state, vec![text("open"), text("absent")]),
+        FilterExpr::Range { field: state, low: Some((text("e"), true)), high: None },
+        FilterExpr::StartsWith(state, "op".into()),
+    ];
+    let score = ScoreSpec::FuzzyLabel { field: docs.field("title"), query: "label".into(), max_distance: 0 };
+    let scored = LogicalNode::Score { input: Box::new(docs.all()), spec: score };
+    use OrderDir::{Asc, Desc};
+    let orders = [OrderSpec::EntityKey(Desc), OrderSpec::EntityKey(Asc), by(docs.field("at"), Asc)];
+    let mut pages: Vec<LogicalNode> = Vec::new();
+    for filter in &filters {
+        for order in &orders {
+            pages.push(page(open(filter.clone()), order.clone(), None, Some(3)));
+        }
+    }
+    pages.push(page(scored, OrderSpec::Score(Desc), None, Some(3)));
+    for input in pages {
+        let run = |terminal, max_heap_bytes| {
+            let plan = LogicalPlan::new(LogicalNode::Terminal { input: Box::new(input.clone()), terminal });
+            let budgets = ExecBudgets { max_heap_bytes, ..ExecBudgets::default() };
+            docs.queries.execute_with_mode(&docs.engine, &plan, budgets, ExecMode::Optimized)
+        };
+        let whole = run(TerminalSpec::Ids, DEFAULT_MAX_HEAP_BYTES).unwrap();
+        assert!(
+            matches!(&whole.result, QueryResult::Ids(ids) if ids.len() == 3 && ids.iter().all(|id| keys.contains(id)))
+        );
+        // IDs of all rows would take 48 bytes and their text for each.
+        let little = many as usize * 45;
+        let output = run(TerminalSpec::Ids, little).unwrap_or_else(|e| panic!("{e:?}: {input:?}"));
+        assert_eq!(output.result, whole.result);
+        assert!(output.resolved_ext_ids.len() <= PAGE_EXT_IDS);
+    }
+}
+
+/// The filter's index gives the IDs of a page, unless far more rows match than the page returns.
+#[test]
+fn a_page_has_its_ids_from_the_index_unless_many_more_rows_match() {
+    let docs =
+        Docs::new([("at", RawFieldKind::Integer), ("state", RawFieldKind::String)], [("states", value_index("state"))]);
+    let keys = docs.add((0..PAGE_EXT_IDS as i64 + 10).map(|at| [("at", int(at)), ("state", text("open"))]));
+    let open =
+        LogicalNode::Filter { input: Box::new(docs.all()), expr: FilterExpr::Eq(docs.field("state"), text("open")) };
+    let ids_of = |rows: u64, dir| {
+        let output = docs.run(page(open.clone(), by(docs.field("at"), dir), None, Some(rows)), TerminalSpec::Ids);
+        let QueryResult::Ids(found) = &output.result else { panic!() };
+        let known = found.iter().filter(|key| output.resolved_ext_ids.contains_key(key)).count();
+        (found.len(), known, output.resolved_ext_ids.len())
+    };
+    // The page of the greatest numbers ends the rows that the index has.
+    assert_eq!(ids_of(5, OrderDir::Asc), (5, 5, PAGE_EXT_IDS));
+    assert_eq!(ids_of(5, OrderDir::Desc), (5, 0, PAGE_EXT_IDS));
+    // Eight for each row that the page may return.
+    let rows = PAGE_EXT_IDS as u64 / 8 + 2;
+    assert_eq!(ids_of(rows, OrderDir::Desc), (rows as usize, rows as usize, keys.len()));
+    // Without a limit every row is part of the answer.
+    let all = docs.run(open.clone(), TerminalSpec::Ids);
+    assert_eq!(all.resolved_ext_ids.len(), keys.len());
+}

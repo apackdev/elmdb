@@ -679,7 +679,7 @@ fn probe_filtered_order<R: KvRead>(
             // Reuse the predicate read. Rejected rows never retain an ID or a cache entry.
             ctx.charge_heap(size_of::<(EntityKey, f64)>())?;
             if let LazyPackedRow::Loaded { raw, layout } = row {
-                if ctx.collect_ext_ids {
+                if ctx.ext_ids.is_left() {
                     ctx.record_resolved_ext_id(key, Some(layout.bind(&raw)?.header().ext_id))?;
                 }
                 ctx.cache_raw_row(key, raw);
@@ -784,7 +784,34 @@ impl BoundaryTies {
     }
 }
 
+/// IDs that a page collects from the rows it looks at, before it is known which of them it returns. A page of many rows
+/// may collect eight for each.
+const PAGE_EXT_IDS: usize = 4096;
+
 pub(super) fn eval_order_slice<R: KvRead>(
+    ctx: &mut ExecCtx<'_, R>,
+    input: &LogicalNode,
+    order: &OrderSpec,
+    after: Option<&Cursor>,
+    limit: Option<u64>,
+) -> Result<StreamOp> {
+    let Some(rows) = limit else {
+        return eval_slice(ctx, input, order, after, limit);
+    };
+    // Millions of rows may match for a page of ten. Their IDs would take the memory that sorting them needs.
+    let given = ctx.ext_ids;
+    let page = ExtIdRoom {
+        ids: given.ids.min(usize::try_from(rows).unwrap_or(usize::MAX).saturating_mul(8).max(PAGE_EXT_IDS)),
+        bytes: given.bytes.min(ctx.remaining_heap() / 2),
+    };
+    ctx.ext_ids = page;
+    let stream = eval_slice(ctx, input, order, after, limit);
+    let left = ctx.ext_ids;
+    ctx.ext_ids = ExtIdRoom { ids: given.ids - (page.ids - left.ids), bytes: given.bytes - (page.bytes - left.bytes) };
+    stream
+}
+
+fn eval_slice<R: KvRead>(
     ctx: &mut ExecCtx<'_, R>,
     input: &LogicalNode,
     order: &OrderSpec,
@@ -816,7 +843,7 @@ pub(super) fn eval_order_slice<R: KvRead>(
         ctx.explain.order_pushdown = Some(name);
     }
 
-    let mut defer_ids = false;
+    let mut deferred_ids = ExtIdRoom::default();
     let (mut stream, use_top_k_heap) = match bound {
         BoundOrderPlan::Input { skip } => {
             // An ordered input has no sort key. Consume the prefix one batch
@@ -914,7 +941,7 @@ pub(super) fn eval_order_slice<R: KvRead>(
                 reverse,
                 offset,
                 keyset_after,
-                ctx.collect_ext_ids,
+                ctx.ext_ids.is_left(),
             )?;
             let stream = StreamOp::OrderIndex { cursor: Box::new(cursor), tmp: Vec::with_capacity(BATCH_SIZE) };
             return Ok(stream.with_limit(limit));
@@ -978,7 +1005,7 @@ pub(super) fn eval_order_slice<R: KvRead>(
                 );
                 let mut keys = Vec::with_capacity(cap.min(BATCH_SIZE));
                 let mut chunk = Vec::with_capacity(BATCH_SIZE);
-                // mutant-skip: replace < with <= in eval_order_slice
+                // mutant-skip: replace < with <= in eval_slice
                 // When `keys.len() == cap`, `want == 0` so `next_keys_with_ext_ids(..., 0)` immediately returns `0` and breaks.
                 while keys.len() < cap {
                     ctx.check_cancel()?;
@@ -1148,7 +1175,7 @@ pub(super) fn eval_order_slice<R: KvRead>(
             ctx.reads_index(filter.idx);
             // The fallback may now touch a very broad filter. Keep IDs for
             // the K winners only, including any already found in the prefix.
-            defer_ids = std::mem::take(&mut ctx.collect_ext_ids);
+            deferred_ids = std::mem::take(&mut ctx.ext_ids);
             ctx.recorder.record_subdb_range(filter.idx.id, &filter.start, &filter.end);
             ctx.explain.pushed_filters.push(format!("ValueStream({})", filter.idx.name));
             let postings = StreamOp::ValueIndex {
@@ -1188,7 +1215,7 @@ pub(super) fn eval_order_slice<R: KvRead>(
                             ctx.charge_heap(24)?;
                             heap.push(entry);
                         } else if let Some(worst) = heap.peek()
-                            // mutant-skip: replace < with <= in eval_order_slice
+                            // mutant-skip: replace < with <= in eval_slice
                             // Replacing `worst` with an equal-key entry leaves the Top-K heap contents identical.
                             && entry < *worst
                         {
@@ -1218,7 +1245,7 @@ pub(super) fn eval_order_slice<R: KvRead>(
                             ctx.charge_heap(24)?;
                             heap.push(entry);
                         } else if let Some(worst) = heap.peek()
-                            // mutant-skip: replace < with <= in eval_order_slice
+                            // mutant-skip: replace < with <= in eval_slice
                             // Replacing `worst` with an equal `(score, key)` entry leaves the Top-K heap contents identical.
                             && entry < *worst
                         {
@@ -1277,8 +1304,8 @@ pub(super) fn eval_order_slice<R: KvRead>(
                     ctx.retain_boundary(last.key, field, std::borrow::Cow::Owned(value))?;
                 }
                 let out: Vec<_> = sorted.into_iter().map(|e| (e.key, e.score)).collect();
-                if defer_ids {
-                    ctx.collect_ext_ids = true;
+                if deferred_ids.is_left() {
+                    ctx.ext_ids = deferred_ids;
                     for &(key, _) in &out {
                         if !ctx.resolved_ext_ids.contains_key(&key) {
                             let id = ctx.read_external_id(key)?;
@@ -1343,7 +1370,6 @@ pub(super) fn eval_order_slice<R: KvRead>(
                 }
                 pairs.push((*key, *score));
             }
-            pairs = keyed.into_iter().map(|(k, s, _)| (k, s)).collect();
         }
     }
 

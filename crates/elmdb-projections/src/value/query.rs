@@ -42,20 +42,12 @@ pub fn lookup_eq_budgeted<R: KvRead>(
 
 /// Exact prefix lookup in `TAG_MAIN` returning `(EntityKey, Option<ext_id>)` pairs in ascending
 /// order (avoiding primary-row lookups when `store_ext_id` is enabled on the index).
-pub fn lookup_eq_with_ext_ids<R: KvRead>(
-    txn: &R,
-    db: SubDbHandle,
-    vals: &[&CanonicalValue],
-    is_covering: bool,
-) -> Result<Vec<(EntityKey, Option<String>)>> {
-    lookup_eq_with_ext_ids_budgeted(txn, db, vals, is_covering, &mut crate::ScanBudget::unbounded())
-}
-
 pub fn lookup_eq_with_ext_ids_budgeted<R: KvRead>(
     txn: &R,
     db: SubDbHandle,
     vals: &[&CanonicalValue],
     is_covering: bool,
+    mut room: ExtIdRoom,
     budget: &mut crate::ScanBudget<'_>,
 ) -> Result<Vec<(EntityKey, Option<String>)>> {
     let enc = encode_compound_values(vals);
@@ -72,7 +64,7 @@ pub fn lookup_eq_with_ext_ids_budgeted<R: KvRead>(
         |k, v| -> Result<std::ops::ControlFlow<()>> {
             if k.len() == expected_len {
                 let ek = EntityKey::from_be_bytes(k[prefix.len()..].try_into().expect("8"));
-                let ext_id = decode_ext_id_from_main_value(v, is_covering)?;
+                let ext_id = room.decode(v, is_covering)?;
                 budget.charge(16 + ext_id.as_ref().map_or(0, String::len))?;
                 out.push((ek, ext_id));
             }
@@ -161,6 +153,7 @@ pub fn scan_range_with_ext_ids<R: KvRead>(
         reverse,
         limit,
         is_covering,
+        ExtIdRoom::ALL,
         &mut crate::ScanBudget::unbounded(),
     )
 }
@@ -174,12 +167,13 @@ pub fn scan_range_with_ext_ids_budgeted<R: KvRead>(
     reverse: bool,
     limit: Option<usize>,
     is_covering: bool,
+    mut room: ExtIdRoom,
     budget: &mut crate::ScanBudget<'_>,
 ) -> Result<Vec<(EntityKey, Option<String>)>> {
     budget.check_cancel()?;
     let mut out = Vec::new();
     scan_range_inner(txn, db, low, high, reverse, limit, |ek, v| {
-        let ext_id = decode_ext_id_from_main_value(v, is_covering)?;
+        let ext_id = room.decode(v, is_covering)?;
         budget.charge(16 + ext_id.as_ref().map_or(0, String::len))?;
         out.push((ek, ext_id));
         Ok(())
@@ -298,28 +292,19 @@ pub fn scan_prefix_string_budgeted<R: KvRead>(
 }
 
 /// Scans entities whose first indexed string field starts with `prefix`, returning `(EntityKey, Option<ext_id>)`.
-pub fn scan_prefix_string_with_ext_ids<R: KvRead>(
-    txn: &R,
-    db: SubDbHandle,
-    prefix: &str,
-    limit: Option<usize>,
-    is_covering: bool,
-) -> Result<Vec<(EntityKey, Option<String>)>> {
-    scan_prefix_string_with_ext_ids_budgeted(txn, db, prefix, limit, is_covering, &mut crate::ScanBudget::unbounded())
-}
-
 pub fn scan_prefix_string_with_ext_ids_budgeted<R: KvRead>(
     txn: &R,
     db: SubDbHandle,
     prefix: &str,
     limit: Option<usize>,
     is_covering: bool,
+    mut room: ExtIdRoom,
     budget: &mut crate::ScanBudget<'_>,
 ) -> Result<Vec<(EntityKey, Option<String>)>> {
     budget.check_cancel()?;
     let mut out = Vec::new();
     scan_prefix_string_inner(txn, db, prefix, limit, |ek, v| {
-        let ext_id = decode_ext_id_from_main_value(v, is_covering)?;
+        let ext_id = room.decode(v, is_covering)?;
         budget.charge(16 + ext_id.as_ref().map_or(0, String::len))?;
         out.push((ek, ext_id));
         Ok(())
@@ -1289,7 +1274,7 @@ pub fn scan_string_keys_guided_with_ext_ids<R: KvRead, F>(
     txn: &R,
     db: SubDbHandle,
     is_covering: bool,
-    collect_ext_ids: bool,
+    mut room: ExtIdRoom,
     budget: &mut crate::ScanBudget<'_>,
     mut decide: F,
 ) -> Result<GuidedStringScanExtResult>
@@ -1318,7 +1303,7 @@ where
         let is_cut = payload_is_cut(payload, 1)?;
         if !last_payload.is_empty() && payload == last_payload.as_slice() {
             if let Some(score) = last_accept {
-                let ext_id = if collect_ext_ids { decode_ext_id_from_main_value(&v, is_covering)? } else { None };
+                let ext_id = room.decode(&v, is_covering)?;
                 budget.charge(24 + ext_id.as_ref().map_or(0, String::len))?;
                 out.push((ek, score, ext_id));
                 step = cur.next()?;
@@ -1355,7 +1340,7 @@ where
                     cut_candidates.push(ek);
                 } else {
                     last_accept = Some(score);
-                    let ext_id = if collect_ext_ids { decode_ext_id_from_main_value(&v, is_covering)? } else { None };
+                    let ext_id = room.decode(&v, is_covering)?;
                     budget.charge(24 + ext_id.as_ref().map_or(0, String::len))?;
                     out.push((ek, score, ext_id));
                 }
@@ -1418,7 +1403,7 @@ where
         txn,
         db,
         false,
-        false,
+        ExtIdRoom::default(),
         &mut crate::ScanBudget::unbounded(),
         |s, is_cut| {
             if is_cut { Ok(GuidedAction::CheckPrimary) } else { decide(s) }

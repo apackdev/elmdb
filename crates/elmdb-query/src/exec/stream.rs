@@ -506,7 +506,7 @@ impl StreamOp {
                     cap,
                     ctx.budgets.cut_scan(&mut ctx.heap_used, ctx.meta_cache),
                     |ek, _, raw, _| {
-                        if ctx.collect_ext_ids {
+                        if ctx.ext_ids.is_left() {
                             tmp.push((ek, value::decode_ext_id_from_main_value(raw, *is_covering)?));
                         } else {
                             out.push(ek, 0.0);

@@ -24,7 +24,7 @@ fn read_index_range<R: KvRead>(
     loop {
         ctx.check_cancel()?;
         chunk.clear();
-        let n = if ctx.collect_ext_ids {
+        let n = if ctx.ext_ids.is_left() {
             cur.next_keys_with_ext_ids(ctx.txn, db, BATCH_SIZE, is_covering, &mut chunk)?
         } else {
             let mut ks = Vec::with_capacity(BATCH_SIZE);
@@ -472,11 +472,12 @@ fn try_pushdown_eq_value<R: KvRead>(
     let enc = value::encode_compound_values(&[val]);
     let keys = if is_single && !enc.is_cut {
         ctx.recorder.record_indexed_eq(idx.id, hash_canonical_value(val));
-        if ctx.collect_ext_ids {
+        if ctx.ext_ids.is_left() {
             let mut pairs_charge = 0usize;
             let pairs = {
+                let room = ctx.ext_ids;
                 let mut budget = ScanBudget::new(&mut pairs_charge, ctx.remaining_heap(), ctx.budgets.cancel);
-                value::lookup_eq_with_ext_ids_budgeted(ctx.txn, db, &[val], is_covering, &mut budget)?
+                value::lookup_eq_with_ext_ids_budgeted(ctx.txn, db, &[val], is_covering, room, &mut budget)?
             };
             let mut out = Vec::with_capacity(pairs.len());
             for (ek, ext_id) in pairs {
@@ -498,9 +499,10 @@ fn try_pushdown_eq_value<R: KvRead>(
                 ctx.recorder.record_subdb_range(idx.id, value::RANGE_MAIN.0, value::RANGE_MAIN.1);
             }
         }
-        if ctx.collect_ext_ids {
+        if ctx.ext_ids.is_left() {
             let mut pairs_charge = 0usize;
             let pairs = {
+                let room = ctx.ext_ids;
                 let mut budget = ScanBudget::new(&mut pairs_charge, ctx.remaining_heap(), ctx.budgets.cancel);
                 value::scan_range_with_ext_ids_budgeted(
                     ctx.txn,
@@ -510,6 +512,7 @@ fn try_pushdown_eq_value<R: KvRead>(
                     false,
                     None,
                     is_covering,
+                    room,
                     &mut budget,
                 )?
             };
@@ -575,11 +578,12 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
                 needs_residual |= enc.is_cut;
                 if is_single && !enc.is_cut {
                     ctx.recorder.record_indexed_eq(idx.id, hash_canonical_value(v));
-                    if ctx.collect_ext_ids {
+                    if ctx.ext_ids.is_left() {
                         let mut tmp_charge = keys.len().saturating_mul(8);
                         let pairs = {
+                            let room = ctx.ext_ids;
                             let mut budget = ScanBudget::new(&mut tmp_charge, ctx.remaining_heap(), ctx.budgets.cancel);
-                            value::lookup_eq_with_ext_ids_budgeted(ctx.txn, db, &[v], is_covering, &mut budget)?
+                            value::lookup_eq_with_ext_ids_budgeted(ctx.txn, db, &[v], is_covering, room, &mut budget)?
                         };
                         for (ek, ext_id) in pairs {
                             ctx.record_resolved_ext_id(ek, ext_id)?;
@@ -599,9 +603,10 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
                             ctx.recorder.record_subdb_range(idx.id, value::RANGE_MAIN.0, value::RANGE_MAIN.1);
                         }
                     }
-                    if ctx.collect_ext_ids {
+                    if ctx.ext_ids.is_left() {
                         let mut tmp_charge = keys.len().saturating_mul(8);
                         let pairs = {
+                            let room = ctx.ext_ids;
                             let mut budget = ScanBudget::new(&mut tmp_charge, ctx.remaining_heap(), ctx.budgets.cancel);
                             value::scan_range_with_ext_ids_budgeted(
                                 ctx.txn,
@@ -611,6 +616,7 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
                                 false,
                                 None,
                                 is_covering,
+                                room,
                                 &mut budget,
                             )?
                         };
@@ -679,9 +685,10 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
             let (keys, needs_residual) = match bounds {
                 value::CompoundBounds::Range { start_inc, end_exc, has_cut_bound } => {
                     ctx.recorder.record_subdb_range(idx.id, &start_inc, &end_exc);
-                    let ks = if ctx.collect_ext_ids {
+                    let ks = if ctx.ext_ids.is_left() {
                         let mut tmp_charge = 0usize;
                         let pairs = {
+                            let room = ctx.ext_ids;
                             let mut budget = ScanBudget::new(&mut tmp_charge, ctx.remaining_heap(), ctx.budgets.cancel);
                             value::scan_range_with_ext_ids_budgeted(
                                 ctx.txn,
@@ -691,6 +698,7 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
                                 false,
                                 None,
                                 is_covering,
+                                room,
                                 &mut budget,
                             )?
                         };
@@ -724,9 +732,10 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
                 match value::compute_compound_bounds(&[], value::TrailingBound::StartsWith(prefix)) {
                     value::CompoundBounds::Range { start_inc, end_exc, has_cut_bound } => {
                         ctx.recorder.record_subdb_range(idx.id, &start_inc, &end_exc);
-                        let ks = if ctx.collect_ext_ids {
+                        let ks = if ctx.ext_ids.is_left() {
                             let mut tmp_charge = 0usize;
                             let pairs = {
+                                let room = ctx.ext_ids;
                                 let mut budget =
                                     ScanBudget::new(&mut tmp_charge, ctx.remaining_heap(), ctx.budgets.cancel);
                                 value::scan_prefix_string_with_ext_ids_budgeted(
@@ -735,6 +744,7 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
                                     prefix,
                                     None,
                                     is_covering,
+                                    room,
                                     &mut budget,
                                 )?
                             };

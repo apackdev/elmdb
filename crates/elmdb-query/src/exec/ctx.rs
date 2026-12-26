@@ -46,7 +46,8 @@ pub(super) struct ExecCtx<'a, R: KvRead> {
     pub(super) raw_row_cache: FxHashMap<EntityKey, Vec<u8>>,
     pub(super) visibility_cache: FxHashMap<EntityKey, Option<bool>>,
     pub(super) resolved_ext_ids: FxHashMap<EntityKey, String>,
-    pub(super) collect_ext_ids: bool,
+    /// The IDs that the plan may still collect on its way to the rows of the answer.
+    pub(super) ext_ids: ExtIdRoom,
     pub(super) cache_raw_rows: bool,
     pub(super) regex_cache: FxHashMap<String, Regex>,
     pub(super) force_unoptimized: bool,
@@ -196,21 +197,22 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
 
     /// Records an `ext_id` from an index posting or an already loaded row, charging
     /// its memory footprint against the query's `ExecBudgets::max_heap_bytes` (`64 MiB` default).
+    /// An ID that has no room in `ext_ids` is left out, for the answer to read.
     pub(super) fn record_resolved_ext_id(
         &mut self,
         key: EntityKey,
         ext_id: Option<impl AsRef<str> + Into<String>>,
     ) -> Result<()> {
-        if !self.collect_ext_ids {
-            return Ok(());
-        }
         let Some(s) = ext_id else {
             return Ok(());
         };
         if self.resolved_ext_ids.contains_key(&key) {
             return Ok(());
         }
-        self.charge_heap(s.as_ref().len().saturating_add(48))?;
+        if !self.ext_ids.take(s.as_ref().len()) {
+            return Ok(());
+        }
+        self.charge_heap(s.as_ref().len().saturating_add(ExtIdRoom::OVERHEAD))?;
         self.resolved_ext_ids.insert(key, s.into());
         Ok(())
     }

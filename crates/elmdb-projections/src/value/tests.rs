@@ -1469,10 +1469,11 @@ fn guided_string_scan_routes_cut_accept_to_cut_candidates_for_soundness() {
 
     let ro = store.begin_read().unwrap();
     let mut budget = crate::ScanBudget::unbounded();
-    let (hits, cut_cands) = scan_string_keys_guided_with_ext_ids(&ro, db, false, true, &mut budget, |_s, _is_cut| {
-        Ok(GuidedAction::Accept(1.0))
-    })
-    .unwrap();
+    let (hits, cut_cands) =
+        scan_string_keys_guided_with_ext_ids(&ro, db, false, ExtIdRoom::ALL, &mut budget, |_s, _is_cut| {
+            Ok(GuidedAction::Accept(1.0))
+        })
+        .unwrap();
     assert_eq!(hits, vec![(EntityKey(1), 1.0, Some("e-short".to_string()))]);
     assert_eq!(
         cut_cands,
@@ -1570,16 +1571,22 @@ fn a_guided_scan_charges_each_hit_for_its_entry_and_its_id() {
     txn.commit().unwrap();
 
     let ro = store.begin_read().unwrap();
-    let scan = |with_ids, limit| {
+    let scan = |room, limit| {
         let mut used = 0;
         let mut budget = crate::ScanBudget::new(&mut used, limit, None);
-        let found = scan_string_keys_guided_with_ext_ids(&ro, db, false, with_ids, &mut budget, |_, _| {
+        let found = scan_string_keys_guided_with_ext_ids(&ro, db, false, room, &mut budget, |_, _| {
             Ok(GuidedAction::Accept(1.0))
         });
         (found.map(|(hits, _)| hits.len()).map_err(|e| e.code), used)
     };
-    assert_eq!(scan(true, usize::MAX), (Ok(4), 4 * 24 + 1 + 4 + 7));
-    assert_eq!(scan(false, usize::MAX), (Ok(4), 4 * 24));
+    assert_eq!(scan(ExtIdRoom::ALL, usize::MAX), (Ok(4), 4 * 24 + 1 + 4 + 7));
+    assert_eq!(scan(ExtIdRoom::default(), usize::MAX), (Ok(4), 4 * 24));
+    assert_eq!(scan(ExtIdRoom { ids: 2, ..ExtIdRoom::ALL }, usize::MAX), (Ok(4), 4 * 24 + 1 + 4));
+    // 48 bytes and the text of an ID, for the first two. The third, which has no text, comes too late.
+    for (bytes, text) in [(48, 0), (49, 1), (49 + 51, 1), (49 + 52, 1 + 4), (49 + 52 + 48, 1 + 4)] {
+        let room = ExtIdRoom { bytes, ..ExtIdRoom::ALL };
+        assert_eq!(scan(room, usize::MAX), (Ok(4), 4 * 24 + text), "{bytes}");
+    }
     // The second hit needs 24 bytes and 4 for its ID, next to the 25 of the first.
-    assert_eq!(scan(true, 25 + 28 - 1), (Err(ErrorCode::ResourceLimit), 25));
+    assert_eq!(scan(ExtIdRoom::ALL, 25 + 28 - 1), (Err(ErrorCode::ResourceLimit), 25));
 }

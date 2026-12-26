@@ -608,12 +608,13 @@ pub(super) fn eval_score_signal<R: KvRead>(
                 let is_covering = index_is_covering(idx);
                 let mut scan_charge = 0usize;
                 let (raw_hits, cut_candidates) = {
+                    let room = ctx.ext_ids;
                     let mut budget = ScanBudget::new(&mut scan_charge, ctx.remaining_heap(), ctx.budgets.cancel);
                     value::scan_string_keys_guided_with_ext_ids(
                         ctx.txn,
                         db,
                         is_covering,
-                        ctx.collect_ext_ids,
+                        room,
                         &mut budget,
                         |s, is_cut| {
                             if is_cut {

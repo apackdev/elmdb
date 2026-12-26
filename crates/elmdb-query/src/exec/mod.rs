@@ -18,7 +18,7 @@ use elmdb_engine::{
 };
 use elmdb_projections::{
     CollatorCache, ScanBudget, order, rank, text, trigram,
-    value::{self, GuidedAction, ValueDecodeHint, ValueIndexChunkCursor},
+    value::{self, ExtIdRoom, GuidedAction, ValueDecodeHint, ValueIndexChunkCursor},
 };
 use elmdb_storage::locks::sync::RwLock as SyncRwLock;
 use elmdb_storage::{Clock, DbFlags, KvBytes, KvCursor, KvRead, KvStore, LockScopeId, SubDbHandle};
@@ -462,7 +462,7 @@ impl QueryEngine {
             raw_row_cache: FxHashMap::default(),
             visibility_cache: FxHashMap::default(),
             resolved_ext_ids: FxHashMap::default(),
-            collect_ext_ids: plan_benefits_from_ext_ids(&plan.root),
+            ext_ids: if plan_benefits_from_ext_ids(&plan.root) { ExtIdRoom::ALL } else { ExtIdRoom::default() },
             cache_raw_rows: plan_benefits_from_raw_cache(&plan.root),
             regex_cache,
             force_unoptimized,

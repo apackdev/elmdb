@@ -215,7 +215,10 @@ export interface EarsAdmin {
   durable(seq: number): DurabilityState;
   /** Asynchronous off-thread durability wait resolving to `{ state: 'durable', durableSeq }` or `{ state: 'lost' }`. */
   waitDurable(seq: number): Promise<SettledDurability>;
-  /** Bounded entity change-feed reader (`api-decisions.md` §14). */
+  /**
+   * Bounded entity change-feed reader (`api-decisions.md` §14): the entities of `types` that changed after `position`, up
+   * to `limit` of them. `ChangedEntities` says how a copy outside the database stays right after a crash.
+   */
   changedSince(types: readonly string[], position: ChangedPosition, limit: number): ChangedEntities;
   /** Reads a named projection cursor and mints an opaque, deeply frozen `CursorToken`. */
   cursor(name: string): CursorToken;

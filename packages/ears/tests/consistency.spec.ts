@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { cpSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'vitest';
@@ -398,4 +398,28 @@ test('repeated IDs continue from a manual keyset, including across changes befor
   const first = sorted.limit(2).page();
   engine.patch('a', { title: 'z' });
   assert.deepEqual(sorted.afterCursor(first.nextCursor!).limit(4).ids(), ['b', 'b', 'c', 'a']);
+});
+
+test('a copy outside the database knows from the read receipt what a crash can still take back', async t => {
+  const { engine, dir, path, open } = fixture(t);
+  const start = { sequence: engine.lastCommit() };
+  engine.create('Doc', { title: 'first' }, 'a');
+  engine.create('Doc', { title: 'other' }, 'b');
+  await engine.admin.waitDurable(engine.lastCommit());
+  // What a crash leaves that takes back all that comes from here on.
+  const crashed = join(dir, 'crashed');
+  cpSync(path, crashed, { recursive: true });
+  engine.patch('a', { title: 'second' });
+  const { value, readSeq, durable } = engine.transactWithReceipt(() => {
+    const page = engine.admin.changedSince(['Doc'], start, 1);
+    return { page, titles: page.ids.map(id => engine.get(id)!.fields['title']) };
+  }, { readOnly: true });
+  assert.deepEqual(value.titles, ['second']);
+  assert.equal(value.page.done, false);
+  assert.equal(durable, false);
+
+  const after = make(open(crashed));
+  assert.equal(after.get('a')!.fields['title'], 'first');
+  assert.equal((await engine.admin.waitDurable(readSeq)).state, 'durable');
+  assert.equal(engine.lastCommit(), readSeq);
 });

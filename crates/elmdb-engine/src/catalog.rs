@@ -1027,6 +1027,12 @@ impl CompiledSchema {
         }
 
         let active_type_ids: BTreeSet<TypeId> = type_name_to_id.values().copied().collect();
+        let returning: BTreeSet<TypeId> = prev
+            .iter()
+            .flat_map(|prev| &prev.types)
+            .filter(|t| t.archived && active_type_ids.contains(&t.id))
+            .map(|t| t.id)
+            .collect();
         // (type, retired field, field that took over its name)
         let mut replaced_fields: Vec<(TypeId, FieldId, FieldId)> = Vec::new();
 
@@ -1063,7 +1069,13 @@ impl CompiledSchema {
                     .or_else(|| tdef.fields.iter().rposition(|f| f.name == *fname));
                 if let Some(idx) = existing_idx {
                     preserve_archived_ref_targets(&tdef.fields[idx].kind, &mut kind, &active_type_ids);
-                    let compatible = field_kind_compatible(&tdef.fields[idx].kind, &kind);
+                    let mut old_kind = tdef.fields[idx].kind.clone();
+                    if !tdef.fields[idx].archived {
+                        // The schema stopped naming these targets while their types were gone. Whether a value still
+                        // needs one of them is for `validate_schema_tightening` to say, which sees the data.
+                        remove_ref_targets(&mut old_kind, &returning);
+                    }
+                    let compatible = field_kind_compatible(&old_kind, &kind);
                     if !tdef.fields[idx].archived && !compatible {
                         errors.push(format!(
                             "types.{type_name}.fields.{fname}: incompatible field kind change on existing field"
@@ -1722,6 +1734,14 @@ fn preserve_archived_ref_targets(old_kind: &FieldKind, new_kind: &mut FieldKind,
         (FieldKind::List(old_inner), FieldKind::List(new_inner)) => {
             preserve_archived_ref_targets(old_inner, new_inner, active_type_ids);
         }
+        _ => {}
+    }
+}
+
+fn remove_ref_targets(kind: &mut FieldKind, gone: &BTreeSet<TypeId>) {
+    match kind {
+        FieldKind::Ref { to, .. } => to.retain(|tid| !gone.contains(tid)),
+        FieldKind::List(inner) => remove_ref_targets(inner, gone),
         _ => {}
     }
 }

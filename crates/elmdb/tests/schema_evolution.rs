@@ -595,3 +595,65 @@ fn values_from_before_additional_fields_was_turned_off_stay_usable_and_clean() {
         assert_clean(&db);
     }
 }
+
+/// Note refers to A and B. B leaves the schema and Note's targets together, and returns alone.
+fn note_schema(with_b: bool, to: &[&str]) -> Schema {
+    let link = json!({ "type": "ref", "to": to, "optional": true });
+    let links =
+        json!({ "type": "list", "of": { "type": "ref", "to": to, "onDelete": "allowDangling" }, "optional": true });
+    let mut types = json!({ "A": { "fields": {} }, "Note": { "fields": { "about": link, "seen": links } } });
+    if with_b {
+        types["B"] = json!({ "fields": {} });
+    }
+    schema(json!({ "types": types }))
+}
+
+#[test]
+fn a_type_returns_to_a_schema_whose_references_no_longer_name_it() {
+    for purge in [false, true] {
+        let dir = tempdir().unwrap();
+        let db = open(dir.path());
+        db.set_schema(&note_schema(true, &["A", "B"])).unwrap();
+        db.execute_batch(&[
+            create("A", "a", &[]),
+            create("B", "b", &[]),
+            create("Note", "n", &[("about", text("a")), ("seen", CanonicalValue::Array(vec![text("a")]))]),
+        ])
+        .unwrap();
+        db.set_schema(&note_schema(false, &["A"])).unwrap();
+        if purge {
+            assert_eq!(db.purge_archived("B").unwrap(), 1);
+        }
+        let back = note_schema(true, &["A"]);
+        db.set_schema(&back).unwrap();
+
+        let epoch = db.schema().unwrap().epoch;
+        db.set_schema(&back).unwrap();
+        assert_eq!(db.schema().unwrap().epoch, epoch, "the schema is the active one");
+        db.execute_batch(&[create("B", "b2", &[])]).unwrap();
+        let refused = db.execute_batch(&[patch("n", &[("about", text("b2"))])]).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::ValidationFailed);
+        assert!(db.check(None).unwrap().clean);
+    }
+}
+
+#[test]
+fn a_returning_type_that_is_still_referenced_has_to_be_named_as_a_target() {
+    for (field, value) in [("about", text("b")), ("seen", CanonicalValue::Array(vec![text("a"), text("b")]))] {
+        let dir = tempdir().unwrap();
+        let db = open(dir.path());
+        db.set_schema(&note_schema(true, &["A", "B"])).unwrap();
+        db.execute_batch(&[create("A", "a", &[]), create("B", "b", &[]), create("Note", "n", &[(field, value)])])
+            .unwrap();
+        db.set_schema(&note_schema(false, &["A"])).unwrap();
+
+        let refused = db.set_schema(&note_schema(true, &["A"])).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::ValidationFailed);
+        for part in ["'B'", &format!("'Note.{field}'"), "'n'"] {
+            assert!(refused.message.contains(part), "{part} in {}", refused.message);
+        }
+        db.set_schema(&note_schema(true, &["A", "B"])).unwrap();
+        // While B is declared, its targets are not dropped, referenced or not.
+        assert_eq!(db.set_schema(&note_schema(true, &["A"])).unwrap_err().code, ErrorCode::InvalidSchema);
+    }
+}

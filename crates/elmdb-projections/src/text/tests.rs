@@ -1235,3 +1235,20 @@ fn words_read_the_same_beside_any_script() {
     let long = format!("3{}", "d".repeat(MAX_TERM_BYTES));
     assert_eq!(words(&long), words(&format!("печать {long}"))[1..]);
 }
+
+#[test]
+fn a_scan_for_the_largest_frequency_ends_at_one_that_none_exceeds() {
+    use elmdb_sim::{SimKvConfig, SimKvStore};
+    use elmdb_storage::{DbFlags, KvStore as _};
+    let store = SimKvStore::new(SimKvConfig::default());
+    let mut txn = store.begin_write().unwrap();
+    let db = txn.open_subdb("words", DbFlags::DEFAULT).unwrap();
+    for (bucket, weighted_tf) in [(0, 2), (1, 5), (2, 9)] {
+        let block = PostingBlock { max_weighted_tf: weighted_tf, postings: vec![Posting { offset: 0, weighted_tf }] };
+        txn.put(db, &block_key("word", bucket), &block.encode()).unwrap();
+    }
+    for (most, found) in [(1, 2), (2, 2), (3, 5), (5, 5), (6, 9), (9, 9), (20, 9)] {
+        assert_eq!(max_tf_from_blocks(&txn, db, "word", most).unwrap(), found, "at most {most}");
+    }
+    assert_eq!(max_tf_from_blocks(&txn, db, "wor", 9).unwrap(), 0);
+}

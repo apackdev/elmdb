@@ -56,8 +56,9 @@ pub(super) fn build_doc_from_row(row: &PackedRow, fields: &[(FieldId, u16)]) -> 
     Ok(Some(StoredDoc { weighted_doc_len: weighted_doc_len.max(1), field_lens, terms }))
 }
 
-/// Largest weighted term frequency in any block of `term`.
-pub(super) fn max_tf_from_blocks<R: KvRead>(txn: &R, db: SubDbHandle, term: &str) -> Result<u32> {
+/// Largest weighted term frequency in any block of `term`, none being above `most`. Another posting that has it ends
+/// the scan.
+pub(super) fn max_tf_from_blocks<R: KvRead>(txn: &R, db: SubDbHandle, term: &str, most: u32) -> Result<u32> {
     let mut prefix = Vec::with_capacity(2 + term.len());
     prefix.push(TAG_BLOCK);
     prefix.extend_from_slice(term.as_bytes());
@@ -70,6 +71,9 @@ pub(super) fn max_tf_from_blocks<R: KvRead>(txn: &R, db: SubDbHandle, term: &str
             break;
         }
         max_tf = max_tf.max(PostingBlock::decode_header(&v)?.0);
+        if max_tf >= most {
+            break;
+        }
         step = cur.next()?;
     }
     Ok(max_tf)
@@ -136,7 +140,7 @@ pub(super) fn remove_term_posting<W: KvMut>(
             txn.remove(db, &dk)?;
         } else {
             if posting.weighted_tf >= entry.max_weighted_tf {
-                entry.max_weighted_tf = max_tf_from_blocks(txn, db, term)?;
+                entry.max_weighted_tf = max_tf_from_blocks(txn, db, term, posting.weighted_tf)?;
             }
             txn.put(db, &dk, &entry.encode())?;
         }
@@ -317,8 +321,10 @@ pub(super) fn update_stored_doc_diff<W: KvMut>(
                     let dk = dict_key(term);
                     if let Some(raw) = txn.get(db, &dk)?.map(std::borrow::Cow::into_owned) {
                         let mut entry = TermDictEntry::decode(&raw)?;
+                        // mutant-skip: replace < with <= in update_stored_doc_diff
+                        // The two frequencies differ here.
                         let max_tf = if *new_wtf < *old_wtf && *old_wtf >= entry.max_weighted_tf {
-                            max_tf_from_blocks(txn, db, term)?
+                            max_tf_from_blocks(txn, db, term, *old_wtf)?
                         } else {
                             entry.max_weighted_tf.max(*new_wtf)
                         };

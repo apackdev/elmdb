@@ -1,5 +1,8 @@
 import type { AfterClock, EarsClock } from './watch.ts';
 
+/** The longest delay that `setTimeout` can keep. It fires after 1 ms when given more. */
+const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
+
 interface Wake {
   readonly deadlineMs: number;
   cancel?: () => void;
@@ -8,6 +11,7 @@ interface Wake {
 /**
  * Single, earliest-deadline timer. Wake identity rejects stale callbacks,
  * even when a clock enqueues before throwing or fires during registration.
+ * A delay longer than a timer can keep is waited for in parts.
  */
 export class TimerSlot {
   readonly #clock: EarsClock | AfterClock;
@@ -36,24 +40,46 @@ export class TimerSlot {
 
     const wake: Wake = { deadlineMs };
     this.#wake = wake;
-    let fired = false;
-    const run = (): void => {
-      if (this.#wake !== wake) return;
-      fired = true;
-      this.#wake = undefined;
-      onFire();
+    let leftMs = safeDelay;
+    const waitForNextPart = (): void => {
+      // A clock can fire a part while it arms it. This loops then, as the parts of a long delay would fill the stack.
+      for (;;) {
+        const partMs = Math.min(leftMs, MAX_TIMER_DELAY_MS);
+        leftMs -= partMs;
+        let arming = true;
+        let elapsed = false;
+        const cancelHandle = this.#start(partMs, () => {
+          if (this.#wake !== wake || elapsed) return;
+          elapsed = true;
+          if (leftMs > 0) {
+            if (!arming) waitOn();
+            return;
+          }
+          this.#wake = undefined;
+          onFire();
+        }, background);
+        arming = false;
+        if (this.#wake !== wake) {
+          if (!elapsed) cancelSafely(cancelHandle);
+          return;
+        }
+        if (!elapsed) {
+          wake.cancel = cancelHandle;
+          return;
+        }
+      }
+    };
+    const waitOn = (): void => {
+      try {
+        waitForNextPart();
+      } catch (error) {
+        if (this.#wake === wake) this.#wake = undefined;
+        this.#onError(error);
+      }
     };
 
-    let cancelHandle: () => void;
     try {
-      if ('after' in this.#clock && typeof this.#clock.after === 'function') {
-        cancelHandle = this.#clock.after(safeDelay, run, background);
-      } else {
-        const clock = this.#clock as EarsClock;
-        const handle = clock.setTimeout(run, safeDelay);
-        if (background) unrefTimer(handle);
-        cancelHandle = () => clock.clearTimeout(handle);
-      }
+      waitForNextPart();
     } catch (error) {
       // Restore both the handle and deadline only while this arm owns the slot.
       if (this.#wake === wake) this.#wake = previous;
@@ -61,10 +87,17 @@ export class TimerSlot {
       this.#onError(error);
       return;
     }
-
-    if (this.#wake === wake) wake.cancel = cancelHandle;
-    else if (!fired) cancelSafely(cancelHandle);
     cancelSafely(previous?.cancel);
+  }
+
+  #start(delayMs: number, run: () => void, background: boolean): () => void {
+    if ('after' in this.#clock && typeof this.#clock.after === 'function') {
+      return this.#clock.after(delayMs, run, background);
+    }
+    const clock = this.#clock as EarsClock;
+    const handle = clock.setTimeout(run, delayMs);
+    if (background) unrefTimer(handle);
+    return () => clock.clearTimeout(handle);
   }
 
   cancel(): void {

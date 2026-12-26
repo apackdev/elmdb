@@ -294,8 +294,6 @@ interface WatchEntry {
   readonly deliver: (answer: QueryAnswer) => void;
   readonly onError: ((error: EarsError) => void) | undefined;
   active: boolean;
-  /** Measured wall-clock duration (ms) of the previous rerun, fed into Rust's adaptive backoff. */
-  lastCostMs: number;
   /** Backoff state for transient rerun failures so a broken watch never spins at 0ms. */
   backoffMs: number;
   backoffUntilMs: number;
@@ -434,14 +432,6 @@ export class WatchGroup {
     this.stopped = true;
     for (const owner of new Set([...this.owners, ...this.waiting])) owner.markClosed();
   }
-}
-
-/**
- * What a run adds to the wait before the next one, which is a multiple of it. A clock that is set ahead during a run
- * makes it look like hours, so no run counts for more than the longest backoff.
- */
-function countedCost(costMs: number): number {
-  return Math.min(MAX_TRANSIENT_BACKOFF_MS, Math.max(1, costMs));
 }
 
 interface WakeSubscription {
@@ -669,7 +659,6 @@ export class WatchPump implements WatchController {
         },
         onError,
         active: true,
-        lastCostMs: 1,
         backoffMs: 0,
         backoffUntilMs: 0,
       };
@@ -1254,7 +1243,6 @@ export class WatchPump implements WatchController {
               // Keep `runStart` if custom clock throws.
             }
             const actualElapsedMs = Math.max(0, runEnd - runStart);
-            fastEntry.lastCostMs = countedCost(Math.max(drained.costMs, actualElapsedMs));
             this.#emitSlowWatch(fastEntry, actualElapsedMs);
             this.#clearBackoff(fastEntry);
             ran++;
@@ -1379,10 +1367,11 @@ export class WatchPump implements WatchController {
             continue;
           }
           try {
+            // Without a cost the database times the run, and waits a multiple of that before the next one.
             rerun =
               directNative && typeof fastDb.rerunStoredWatch === 'function'
-                ? fastDb.rerunStoredWatch(entry.id, nowMs, entry.lastCostMs)
-                : this.#db.rerunWatch(entry.id, entry.spec, nowMs, entry.lastCostMs);
+                ? fastDb.rerunStoredWatch(entry.id, nowMs)
+                : this.#db.rerunWatch(entry.id, entry.spec, nowMs);
             needsAbort = false;
           } catch (rerunErr) {
             const earsErr = toEarsError(rerunErr);
@@ -1431,7 +1420,6 @@ export class WatchPump implements WatchController {
           this.#reportError(entry, toEarsError(clockErr), true);
         }
         const actualElapsedMs = Math.max(0, runEnd - runStart);
-        entry.lastCostMs = countedCost(actualElapsedMs);
         this.#emitSlowWatch(entry, actualElapsedMs);
         this.#clearBackoff(entry);
         ran++;

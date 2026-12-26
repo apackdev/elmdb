@@ -1534,6 +1534,40 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
     }
   });
 
+  it('lets the database time a run, and does not charge a run with the cost of the one before', () => {
+    // An observer or an adapter turns off the native call that does all in one.
+    for (const method of ['rerunStoredWatch', 'rerunWatch'] as const) {
+      const clock = createFakeClock();
+      const database = temps.open({ schema: watchSchema }).database as EarsDatabase & {
+        rerunStoredWatch(watchId: number, nowMs: number, costMs?: number): ReturnType<EarsDatabase['rerunWatch']>;
+      };
+      const costs: Array<number | null | undefined> = [];
+      const { rerunStoredWatch, rerunWatch } = database;
+      if (method === 'rerunStoredWatch') {
+        database.rerunStoredWatch = (watchId, nowMs, costMs) => {
+          costs.push(costMs);
+          clock.advance(500);
+          return rerunStoredWatch.call(database, watchId, nowMs, costMs);
+        };
+      } else {
+        database.rerunWatch = (watchId, spec, nowMs, costMs) => {
+          costs.push(costMs);
+          clock.advance(500);
+          return rerunWatch.call(database, watchId, spec, nowMs, costMs);
+        };
+      }
+      const engine = createEarsEngine({ database, clock, observer: { start: () => () => {} } });
+      const counts: number[] = [];
+      engine.query.of('Task').watchCount((count) => counts.push(count));
+      for (const title of ['a', 'b', 'c']) {
+        engine.create('Task', { title, done: false });
+        clock.advance(10_000);
+      }
+      expect(counts).toEqual([0, 1, 2, 3]);
+      expect(costs, method).toEqual([undefined, undefined, undefined]);
+    }
+  });
+
   it('does not make a watch wait for days when the clock is set ahead during its run', () => {
     const base = createFakeClock(50_000);
     let offBy = 0;

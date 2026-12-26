@@ -173,8 +173,8 @@ export interface EarsDatabase {
     nowMs?: number | undefined | null,
   ): WatchRegistration;
   /**
-   * Runs a watch's query again, and says whether its answer changed. `costMs` is what the last run took. `nowMs` is the
-   * clock's time.
+   * Runs a watch's query again, and says whether its answer changed. `costMs` is what this run costs, of which the watch
+   * waits a multiple before the next one. Without it the run is timed. `nowMs` is the clock's time.
    */
   rerunWatch(
     watchId: number,

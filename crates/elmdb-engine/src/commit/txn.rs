@@ -262,12 +262,33 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
 
     /// Begins an owned `'static` (but `!Send`) write `TxnCtx` for callback-scoped synchronous
     /// `Database::transact(fn)` with native nested savepoints and full read-your-own-writes.
+    ///
+    /// It takes the writer lock at its first write. That write fails with `WriteConflict` if another writer
+    /// has changed the schema or an index, or anything else that this one read, in the meantime.
     pub fn begin_owned_txn(self: &Arc<Self>) -> Result<TxnCtx<'static, S, C>>
     where
         S: 'static,
         C: 'static,
     {
-        let (txn, schema) = self.begin_write_with_fresh_schema_mode(true)?;
+        self.own_txn(true)
+    }
+
+    /// Like [`Self::begin_owned_txn`], but waits for the writer lock first and reads the schema under it. For a
+    /// caller that is certain to write and has read nothing, so no other writer can make it fail.
+    pub fn begin_owned_write_txn(self: &Arc<Self>) -> Result<TxnCtx<'static, S, C>>
+    where
+        S: 'static,
+        C: 'static,
+    {
+        self.own_txn(false)
+    }
+
+    fn own_txn(self: &Arc<Self>, lazy: bool) -> Result<TxnCtx<'static, S, C>>
+    where
+        S: 'static,
+        C: 'static,
+    {
+        let (txn, schema) = self.begin_write_with_fresh_schema_mode(lazy)?;
         let (txn, _writer_guard) = txn.into_parts();
         let (prev_commit_seq, phase) = match (txn.reads_from_seq(), txn.commit_seq_override()) {
             (Some(read_seq), None) => (0, elmdb_storage::UnitPhase::Reading { read_seq }),

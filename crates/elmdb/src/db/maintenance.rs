@@ -364,26 +364,26 @@ impl Database {
         self.require_writable()?;
         self.forbid_inside_txn("purgeArchived")?;
         self.forbid_cross_db_write("purgeArchived")?;
-        let (count, _, _) = self.transact_scoped_with_receipt(&eng, TransactOptions::default(), || {
-            self.with_active_ctx_mut(|tx| {
-                let td =
-                    tx.schema().types.iter().find(|t| t.name == type_name).ok_or_else(|| {
+        let (count, _, _) =
+            self.transact_scoped_with_receipt(&eng, TransactOptions::default(), Begin::Writing, || {
+                self.with_active_ctx_mut(|tx| {
+                    let td = tx.schema().types.iter().find(|t| t.name == type_name).ok_or_else(|| {
                         ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{type_name}'"))
                     })?;
-                if !td.archived {
-                    return Err(ElmdbError::new(
-                        ErrorCode::InvalidArgument,
-                        format!("type '{type_name}' is active; only archived types can be purged"),
-                    ));
-                }
-                let rows = tx.list_by_type(type_name, true)?;
-                let count = rows.len() as u64;
-                for row in rows {
-                    tx.exec(&WireOp::Destroy { target: EntityTarget::ExternalId(row.id) })?;
-                }
-                Ok(count)
-            })
-        })?;
+                    if !td.archived {
+                        return Err(ElmdbError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("type '{type_name}' is active; only archived types can be purged"),
+                        ));
+                    }
+                    let rows = tx.list_by_type(type_name, true)?;
+                    let count = rows.len() as u64;
+                    for row in rows {
+                        tx.exec(&WireOp::Destroy { target: EntityTarget::ExternalId(row.id) })?;
+                    }
+                    Ok(count)
+                })
+            })?;
         if let Some(compiled) = eng.release_archived_type(type_name)? {
             self.schema_change_committed(&eng, &compiled);
         }

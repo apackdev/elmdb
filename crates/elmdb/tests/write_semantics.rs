@@ -194,3 +194,28 @@ fn a_dangling_reference_that_is_written_back_points_to_a_new_entity_with_its_id(
     assert_eq!(write_back(), written, "the same reference again is no change");
     assert!(db.check(None).unwrap().clean);
 }
+
+/// A caller of one plain write has read nothing, so no change elsewhere can make it out of date.
+#[test]
+fn a_plain_write_waits_for_a_schema_change_of_another_handle() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || Database::open(dir.path(), OpenOptions::default()).unwrap();
+    let (declares, writes) = (open(), open());
+    declares.set_schema(&notes(false)).unwrap();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for i in 0..25 {
+                let more = json!({ "types": { format!("P{i}"): { "fields": {} } } });
+                declares.declare_schema(&serde_json::from_value(more).unwrap()).unwrap();
+            }
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let mut i = 0;
+        while !done.load(std::sync::atomic::Ordering::SeqCst) {
+            i += 1;
+            writes.execute_batch(&[create("Note", &format!("n{i}"), &[("score", CanonicalValue::Int(1))])]).unwrap();
+        }
+    });
+    assert!(writes.check(None).unwrap().clean);
+}

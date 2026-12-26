@@ -10,6 +10,15 @@ pub struct ScopedTransactReceipt<R> {
     pub durable: bool,
 }
 
+/// How a transaction starts.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Begin {
+    /// On a snapshot, to take the writer lock at the first write. For a caller that may read first, or only read.
+    Reading,
+    /// Under the writer lock, for a caller that is certain to write and has read nothing.
+    Writing,
+}
+
 /// Entity delta record delivered to host/JS `beforeCommit` hooks.
 #[derive(Debug, Clone)]
 pub struct HostEntityDelta {
@@ -194,12 +203,12 @@ impl Database {
                     "holds cannot be used inside a nested transaction",
                 ));
             }
-            let (value, read_seq, _) = self.transact_scoped_with_receipt(&eng, opts, f)?;
+            let (value, read_seq, _) = self.transact_scoped_with_receipt(&eng, opts, Begin::Reading, f)?;
             return Ok(ScopedTransactReceipt { value, seq: None, read_seq, durable: false });
         }
         let op = crate::diagnostics::Op::transact(opts.wait_durable);
         let res = op.in_scope(|| {
-            let (value, read_seq, meta) = self.transact_scoped_with_receipt(&eng, opts, f)?;
+            let (value, read_seq, meta) = self.transact_scoped_with_receipt(&eng, opts, Begin::Reading, f)?;
             match meta {
                 None => {
                     let durable = if read_seq == 0 {
@@ -226,6 +235,7 @@ impl Database {
         &self,
         eng: &OpGuard<'_>,
         opts: TransactOptions,
+        begin: Begin,
         f: impl FnOnce() -> Result<R>,
     ) -> Result<(R, u64, Option<ScopedCommitMeta>)> {
         if self.has_active_txn() {
@@ -304,7 +314,10 @@ impl Database {
             return Ok((val, read_seq, None));
         }
 
-        let mut ctx = eng.arc().begin_owned_txn()?;
+        let mut ctx = match begin {
+            Begin::Reading => eng.arc().begin_owned_txn()?,
+            Begin::Writing => eng.arc().begin_owned_write_txn()?,
+        };
         if let Some(req_seq) = opts.holds {
             let target = js_safe_to_seq(req_seq).map_err(|e| ElmdbError::from(StorageError::from(e)))?;
             if target != Seq::NONE {
@@ -491,8 +504,11 @@ impl Database {
         // Single choke point: standalone batches route through `transact_scoped_with_receipt` so host/JS
         // `beforeCommit` hooks enjoy identical RYOW `get`/`query`/`nextCounter` and we return
         // the exact committed `(commit_seq, CommitReceipt)` (never a phantom seq on empty/no-op batches!).
+        // Its caller has read nothing, so there is nothing that another writer's schema change or rebuild
+        // could invalidate, and no conflict to report.
+        let begin = if ops.is_empty() { Begin::Reading } else { Begin::Writing };
         let (created_ids, _read_seq, committed) =
-            self.transact_scoped_with_receipt(eng, TransactOptions::default(), || {
+            self.transact_scoped_with_receipt(eng, TransactOptions::default(), begin, || {
                 self.with_active_ctx_mut(|ctx| ctx.exec_batch_and_flush(ops))
             })?;
         let (commit_seq, receipt) = match committed {

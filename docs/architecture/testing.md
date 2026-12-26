@@ -222,8 +222,10 @@ The Linux `repo` job also runs two independent controls.
 - **Concurrency-model mutants (`.github/workflows/model-mutants.yml`, `scripts/mutants-models.py`):** runs on a weekly
   cron schedule and on demand (`workflow_dispatch`); mutates the code covered by the four Shuttle models (`locks`,
   `durability`, `lifecycle`, `invalidation`) under `--cfg shuttle` and tests each mutant against its
-  Shuttle model alone (200,000 schedules, re-tested at 2,000,000 schedules if missed). `cargo xtask check-model-parity`
-  enforces exact model-list parity across `ci.yml`, `models.yml`, `model-mutants.yml`, and `scripts/mutants-models.py`.
+  Shuttle model alone (200,000 schedules, re-tested at 2,000,000 schedules if missed). Each run lists its misses in
+  its log and artifacts. Only a run of every model on `main` opens, updates or closes the `mutants-model` issue.
+  `cargo xtask check-model-parity` enforces exact model-list parity across `ci.yml`, `models.yml`,
+  `model-mutants.yml`, and `scripts/mutants-models.py`.
 
 For [#327](https://github.com/apackdev/elmdb/issues/327), the v3 models are `locks::model` for writer
 exclusion and `lifecycle::model` for the replacement claim and drain.

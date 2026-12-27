@@ -327,6 +327,7 @@ pub(crate) fn match_compound_value_index_def(
                 | FilterExpr::StartsWith(..)
                 | FilterExpr::Contains(..)
                 | FilterExpr::Regex(..)
+                | FilterExpr::OfTypes(..)
                 | FilterExpr::HasLink { .. }
                 | FilterExpr::And(..)
                 | FilterExpr::Or(..)
@@ -1075,6 +1076,7 @@ fn compute_strategy<R: KvRead>(
                             FilterExpr::Ne(..)
                             | FilterExpr::SameIds { .. }
                             | FilterExpr::IsPresent(..)
+                            | FilterExpr::OfTypes(..)
                             | FilterExpr::HasLink { .. }
                             | FilterExpr::And(..)
                             | FilterExpr::Or(..)

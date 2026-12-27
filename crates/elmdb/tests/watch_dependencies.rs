@@ -13,6 +13,7 @@ const POLICY: WatchPolicy = WatchPolicy { mode: WatchMode::Declarative, min_gap_
 const WORDS: &[&str] = &["alpha", "beta", "gamma", "alphabet", "delta", "beta gamma", "alpha beta", "Alpha"];
 const DIRS: &[&str] = &["asc", "desc"];
 const EDGES: &[&str] = &["out", "in", "both"];
+const TYPES: &[&[&str]] = &[&["Item"], &["Item"], &["Memo"], &["Item", "Memo"]];
 
 fn pick<T: Copy>(rng: &mut SimRng, xs: &[T]) -> T {
     xs[rng.gen_range(xs.len())]
@@ -199,8 +200,13 @@ fn query(rng: &mut SimRng) -> Value {
         2 => json!({"kind":"allEntities","includeTrashed":trashed}),
         _ => json!({"kind":"type","typeName":"Item","includeTrashed":trashed}),
     };
-    let item = source["kind"] == "type";
+    let mut item = source["kind"] == "type";
     let mut steps = Vec::new();
+    if !item && rng.gen_bool(1, 2) {
+        let names = pick(rng, TYPES);
+        steps.push(json!({"kind":"ofTypes","typeNames":names}));
+        item = names == ["Item"];
+    }
     if rng.gen_bool(2, 3) {
         steps.push(json!({"kind":"filter","expr":predicate(rng, item, 2)}));
     }
@@ -251,6 +257,9 @@ fn query(rng: &mut SimRng) -> Value {
                 let kind = pick(rng, &["links", "parent"]);
                 let high = low + rng.gen_range(3);
                 steps.push(json!({"kind":"hops","relKinds":[kind],"dir":dir,"minHops":low,"maxHops":high}));
+                if rng.gen_bool(1, 2) {
+                    steps.push(json!({"kind":"ofTypes","typeNames":pick(rng, TYPES)}));
+                }
                 if rng.gen_bool(1, 2) {
                     steps.push(json!({"kind":"filter","expr":predicate(rng, false, 1)}));
                 }

@@ -582,3 +582,125 @@ fn input_order_uses_positions_for_interleaved_literal_duplicates() {
         }
     });
 }
+
+/// `Task` and `Page` hold `state` as different kinds, and each has an index named `words`.
+fn with_disagreeing_types(test: impl FnOnce(&Database)) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    let words = json!({"kind":"text","fields":[["title",1]]});
+    let schema: Schema = serde_json::from_value(json!({"types":{
+        "Task":{"fields":{"title":{"type":"string"},"state":{"type":"enum","values":["open","done"]}},
+                "indexes":{"words":words}},
+        "Page":{"fields":{"state":{"type":"number"},"title":{"type":"string"}},"indexes":{"words":words}},
+        "Tag":{"fields":{"state":{"type":"boolean"}}}
+    },"relations":{"has":{}}}))
+    .unwrap();
+    db.set_schema(&schema).unwrap();
+    let text = |value: &str| CanonicalValue::String(value.into());
+    let create = |ty: &str, id: &str, fields: Vec<(&str, CanonicalValue)>| WireOp::Create {
+        type_name: ty.into(),
+        external_id: Some(id.into()),
+        fields: fields.into_iter().map(|(name, value)| (name.into(), value)).collect(),
+    };
+    db.execute_batch(&[
+        create("Task", "t1", vec![("title", text("red fish")), ("state", text("open"))]),
+        create("Task", "t2", vec![("title", text("blue fish")), ("state", text("done"))]),
+        create("Page", "p1", vec![("title", text("red fish")), ("state", CanonicalValue::Int(2))]),
+        create("Page", "p2", vec![("title", text("blue bird")), ("state", CanonicalValue::Int(1))]),
+        create("Tag", "g1", vec![("state", CanonicalValue::Bool(true))]),
+    ])
+    .unwrap();
+    for (source, target) in [("t1", "p1"), ("t1", "t2"), ("t2", "p2")] {
+        db.execute_batch(&[WireOp::Link {
+            source: crate::EntityTarget::ExternalId(source.into()),
+            rel_kind: "has".into(),
+            target: crate::EntityTarget::ExternalId(target.into()),
+            weight: None,
+            info: None,
+        }])
+        .unwrap();
+    }
+    test(&db);
+}
+
+fn of_types(names: &[&str]) -> Value {
+    json!({"kind":"ofTypes","typeNames":names})
+}
+
+#[test]
+fn names_after_of_types_are_those_of_its_types() {
+    with_disagreeing_types(|db| {
+        let source = json!({"kind":"ids","ids":["t2","p1","gone","t1","p2","t2","g1"]});
+        let run = |steps: Value| run_ids(db, source.clone(), steps).map(|(ids, _)| ids);
+        let is = |value: Value| json!({"kind":"filter","expr":{"op":"eq","field":"state","value":value}});
+        let by_state = json!({"kind":"orderSlice","by":"field","field":"state","dir":"asc"});
+        let score = json!({"kind":"score","spec":{"kind":"bm25f","index":"words","query":"fish"}});
+
+        // Each entity stays where it was, as often as it was there
+        assert_eq!(run(json!([of_types(&["Task"])])).unwrap(), ["t2", "t1", "t2"]);
+        assert_eq!(run(json!([of_types(&["Page", "Task", "Page"])])).unwrap(), ["t2", "p1", "t1", "p2", "t2"]);
+        assert_eq!(run(json!([of_types(&[])])).unwrap(), Vec::<String>::new());
+
+        for step in [is(json!("done")), by_state.clone(), score.clone()] {
+            assert_eq!(run(json!([step])).unwrap_err().code, ErrorCode::InvalidArgument);
+            assert_eq!(run(json!([of_types(&["Task", "Page"]), step])).unwrap_err().code, ErrorCode::InvalidArgument);
+        }
+        assert_eq!(run(json!([of_types(&["Task"]), is(json!("done"))])).unwrap(), ["t2", "t2"]);
+        assert_eq!(run(json!([of_types(&["Page"]), is(json!(2))])).unwrap(), ["p1"]);
+        assert_eq!(run(json!([of_types(&["Page"]), by_state])).unwrap(), ["p2", "p1"]);
+        let mut found = run(json!([of_types(&["Task"]), score])).unwrap();
+        found.sort();
+        assert_eq!(found, ["t1", "t2", "t2"]);
+        assert_eq!(run(json!([of_types(&["Nothing"])])).unwrap_err().code, ErrorCode::UnknownType);
+
+        let rows = |steps: Value| {
+            let spec: QuerySpec = serde_json::from_value(json!({
+                "source":source, "steps":steps, "terminal":{"kind":"rows","fields":["state"]}
+            }))
+            .unwrap();
+            db.execute_query_spec(&spec, ExecBudgets::default())
+        };
+        assert_eq!(rows(json!([])).unwrap_err().code, ErrorCode::InvalidArgument);
+        let QueryAnswerBody::Rows { rows } = rows(json!([of_types(&["Page"])])).unwrap().body else { panic!() };
+        assert_eq!(rows.iter().map(|row| row.fields["state"].clone()).collect::<Vec<_>>(), [json!(2), json!(1)]);
+    });
+}
+
+#[test]
+fn of_types_narrows_what_was_there_until_a_traversal() {
+    with_disagreeing_types(|db| {
+        let hops = json!({"kind":"hops","dir":"out","minHops":1,"maxHops":1});
+        let done = json!({"kind":"filter","expr":{"op":"eq","field":"state","value":"done"}});
+        let ids = |source: Value, steps: Value| run_ids(db, source, steps).map(|(ids, _)| ids);
+
+        let first = json!({"kind":"ids","ids":["t1"]});
+        let of_task = of_types(&["Task"]);
+        assert_eq!(ids(first.clone(), json!([of_task, hops, done])).unwrap_err().code, ErrorCode::InvalidArgument);
+        assert_eq!(ids(first, json!([of_task, hops, of_task, done])).unwrap(), ["t2"]);
+
+        // The second step names a type that the first has not, whose field disagrees
+        let some = json!({"kind":"types","typeNames":["Task","Page"]});
+        assert_eq!(ids(some.clone(), json!([of_types(&["Task", "Tag"]), done])).unwrap(), ["t2"]);
+        assert_eq!(ids(some.clone(), json!([of_types(&["Tag"]), done])).unwrap_err().code, ErrorCode::InvalidArgument);
+        assert_eq!(ids(some, json!([of_types(&["Tag"])])).unwrap(), Vec::<String>::new());
+        assert_eq!(ids(json!({"kind":"allEntities"}), json!([of_types(&["Task"]), done])).unwrap(), ["t2"]);
+    });
+}
+
+#[test]
+fn of_types_leaves_a_plan_as_it_is_where_it_takes_nothing_away() {
+    with_disagreeing_types(|db| {
+        let schema = db.schema().unwrap();
+        let plan = |source: &Value, steps: Value| {
+            let spec: QuerySpec = serde_json::from_value(json!({"source":source, "steps":steps})).unwrap();
+            super::compile_query_spec(&schema, &spec, |_| Ok(None)).unwrap()
+        };
+        let step = json!({"kind":"filter","expr":{"op":"eq","field":"title","value":"red fish"}});
+        for source in [json!({"kind":"type","typeName":"Task"}), json!({"kind":"types","typeNames":["Task","Page"]})] {
+            let kept = of_types(&["Tag", "Page", "Task"]);
+            assert_eq!(plan(&source, json!([kept, step])), plan(&source, json!([step])));
+        }
+        let all = json!({"kind":"allEntities"});
+        assert_ne!(plan(&all, json!([of_types(&["Task"]), step])), plan(&all, json!([step])));
+    });
+}

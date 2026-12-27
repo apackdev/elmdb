@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use elmdb_engine::{
     Cardinality, CompiledSchema, Engine, EntityKey, FieldMask, RawEndpoint, RawField, RawFieldKind, RawIndex,
-    RawIndexKind, RawRelation, RawSchema, RawType, lookup_ext_id_in_txn,
+    RawIndexKind, RawRelation, RawSchema, RawType, TypeId, lookup_ext_id_in_txn,
 };
 use elmdb_projections::{BuildPolicy, BuildState, ProjectionRegistry, state::write_build_state};
 use elmdb_query::{
@@ -307,7 +307,7 @@ fn gen_atomic_filter(rng: &mut SimRng, schema: &CompiledSchema, entities: &[(Str
     let f_uniq = td.field_by_name("uniq").unwrap().id;
     let r_links = schema.relation_by_name("links").unwrap().id;
 
-    match rng.gen_range(16) {
+    match rng.gen_range(17) {
         0 => {
             let v = match rng.gen_range(5) {
                 0 => CanonicalValue::String(CATS[rng.gen_range(CATS.len())].into()),
@@ -403,6 +403,7 @@ fn gen_atomic_filter(rng: &mut SimRng, schema: &CompiledSchema, entities: &[(Str
             FilterExpr::HasLink { rel_kinds: vec![r_links], dir, target }
         }
         14 => FilterExpr::Eq(f_uniq, CanonicalValue::String(format!("u-{:03}", rng.gen_range(entities.len() + 5)))),
+        15 => FilterExpr::OfTypes(if rng.gen_bool(2, 3) { vec![td.id] } else { vec![TypeId(td.id.0 + 1)] }),
         _ => FilterExpr::Eq(f_title, gen_title_val(rng)),
     }
 }

@@ -164,6 +164,9 @@ describe('@elmdb/ears hostile JS boundary & close-race stress', () => {
     expect(() => engine.query.ofTypes(sparse4g as unknown as string[])).toThrowError(
       expect.objectContaining({ code: 'INVALID_ARGUMENT' }),
     );
+    expect(() => engine.query.of('Item').ofTypes(sparse4g as unknown as string[])).toThrowError(
+      expect.objectContaining({ code: 'INVALID_ARGUMENT' }),
+    );
     expect(() => engine.query.of('Item').whereAny(sparse4g as never)).toThrowError(
       expect.objectContaining({ code: 'INVALID_ARGUMENT' }),
     );

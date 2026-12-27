@@ -977,6 +977,7 @@ fn expr_has_only_finite_floats(expr: &FilterExpr) -> bool {
         | FilterExpr::StartsWith(_, _)
         | FilterExpr::Contains(_, _)
         | FilterExpr::Regex(_, _)
+        | FilterExpr::OfTypes(_)
         | FilterExpr::HasLink { .. } => true,
         FilterExpr::And(xs) | FilterExpr::Or(xs) => xs.iter().all(expr_has_only_finite_floats),
         FilterExpr::Not(inner) => expr_has_only_finite_floats(inner),

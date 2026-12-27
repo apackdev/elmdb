@@ -127,6 +127,7 @@ pub enum FilterShape {
     Regex(FieldId),
     IsNull(FieldId),
     IsPresent(FieldId),
+    OfTypes(Vec<TypeId>),
     HasLink {
         rel_kinds: Vec<RelKindId>,
         dir: EdgeDir,
@@ -258,6 +259,7 @@ fn shape_filter(expr: &FilterExpr) -> FilterShape {
         FilterExpr::Regex(f, _) => FilterShape::Regex(*f),
         FilterExpr::IsNull(f) => FilterShape::IsNull(*f),
         FilterExpr::IsPresent(f) => FilterShape::IsPresent(*f),
+        FilterExpr::OfTypes(types) => FilterShape::OfTypes(types.clone()),
         FilterExpr::HasLink { rel_kinds, dir, target } => {
             FilterShape::HasLink { rel_kinds: rel_kinds.clone(), dir: *dir, has_target: target.is_some() }
         }

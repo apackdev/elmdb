@@ -108,8 +108,9 @@ pub(super) fn resolve_rel_kinds(schema: &CompiledSchema, names: &[String]) -> Re
     Ok(out)
 }
 
-/// Only traversals reset the source scope. Field IDs are local to a type,
-/// so a declaration outside the source must not make a scoped name ambiguous.
+/// The types that the entities of a query can be of at a step. The source sets them, an `ofTypes` step narrows
+/// them and a traversal can reach every type. Field IDs are local to a type, so a declaration outside the scope
+/// must not make a scoped name ambiguous.
 #[derive(Clone, Copy)]
 pub(super) enum TypeScope<'a> {
     One(elmdb_engine::TypeId),
@@ -123,6 +124,26 @@ impl TypeScope<'_> {
             Self::One(t) => t == id,
             Self::Selected(types) => types.contains(id),
             Self::All => true,
+        }
+    }
+
+    /// Which of `types` the scope has. All of them if it has none: no entity is left then, and any names will do.
+    pub(super) fn narrowed_to(self, types: &[elmdb_engine::TypeId]) -> Vec<elmdb_engine::TypeId> {
+        let mut both: Vec<_> = types.iter().copied().filter(|&id| self.includes(id)).collect();
+        if both.is_empty() {
+            both.extend_from_slice(types);
+        }
+        both.sort_unstable();
+        both.dedup();
+        both
+    }
+
+    /// Whether every entity in the scope is of one of `types`.
+    pub(super) fn is_within(self, types: &[elmdb_engine::TypeId]) -> bool {
+        match self {
+            Self::One(t) => types.contains(&t),
+            Self::Selected(mask) => mask.specific_ids().is_some_and(|ids| ids.iter().all(|id| types.contains(id))),
+            Self::All => false,
         }
     }
 }

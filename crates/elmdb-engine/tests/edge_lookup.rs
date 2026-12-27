@@ -43,6 +43,9 @@ impl<'a, C: KvCursor<'a>> KvCursor<'a> for CountedCursor<'a, C> {
     fn seek_ge(&mut self, key: &[u8]) -> Read<Option<KvEntry<'a>>> {
         self.step().seek_ge(key)
     }
+    fn seek_within(&mut self, prefix: &[u8], from: &[u8]) -> Read<Option<KvEntry<'a>>> {
+        self.step().seek_within(prefix, from)
+    }
     fn seek_exact(&mut self, key: &[u8]) -> Read<Option<KvBytes<'a>>> {
         self.step().seek_exact(key)
     }

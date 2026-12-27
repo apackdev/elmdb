@@ -56,6 +56,8 @@ pub enum FilterExpr {
     Regex(FieldId, String),
     IsNull(FieldId),
     IsPresent(FieldId),
+    /// The entity is of one of these types, in ascending order. A type never changes, so no write affects this.
+    OfTypes(Vec<TypeId>),
     HasLink {
         rel_kinds: Vec<RelKindId>,
         dir: EdgeDir,

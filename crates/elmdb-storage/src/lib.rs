@@ -16,8 +16,9 @@ pub mod vfs;
 pub use clock::{Clock, SystemClock};
 pub use error::StorageError;
 pub use kv::{
-    BoundedScanStop, CommitReceipt, DbFlags, JournalCommitChanges, KvBytes, KvCursor, KvEntry, KvMut, KvRead, KvStore,
-    KvWrite, OwnedKvEntry, SubDbHandle, USED_IN_ITS_OWN_CALLBACK, UnitPhase, with_savepoint,
+    BoundedScanStop, CommitReceipt, DbFlags, JournalCommitChanges, KeyRange, KvBytes, KvCursor, KvEntry, KvMut, KvRead,
+    KvStore, KvWrite, OwnedKvEntry, SubDbHandle, USED_IN_ITS_OWN_CALLBACK, UnitPhase, next_prefix, range_within,
+    with_savepoint,
 };
 pub use locks::{
     LockDomain, LockScopeId, MetaLock, MetaRwLock, OrderedArcMutexGuard, OrderedMutexGuard, OrderedReadGuard,

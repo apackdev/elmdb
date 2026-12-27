@@ -94,6 +94,7 @@ test('a misspelled key in a query spec is refused with its path, in every call t
   const cases = [
     [{ source: { ...source, includTrashed: true } }, 'source.includTrashed', 'includeTrashed'],
     [{ source, step: [] }, 'step', 'steps'],
+    [{ source, steps: [{ kind: 'ofTypes', typeName: ['User'] }] }, 'steps[0].typeName', 'typeNames'],
     [{ source, steps: [{ kind: 'orderSlice', by: 'field', field: 'email', dir: 'asc', limt: 1 }] }, 'steps[0].limt', 'limit'],
     [{ source, steps: [{ kind: 'filter', expr: { op: 'range', field: 'age', low: [1, true], hihg: [2, true] } }] }, 'steps[0].expr.hihg', 'high'],
     [{ source, steps: [{ kind: 'filter', expr: { op: 'and', filters: [{ op: 'eq', field: 'email', value: 'a' }, { op: 'in', field: 'email', value: ['a'] }] } }] }, 'steps[0].expr.filters[1].value', 'values'],

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use elmdb_storage::locks::sync::{AtomicU32, Ordering as AtomicOrdering, PlainMutex as Mutex};
 use elmdb_storage::{
     CommitReceipt, DbFlags, JournalCommitChanges, KvBytes, KvCursor, KvEntry, KvMut, KvRead, KvStore, KvWrite,
-    LockScopeId, OwnedKvEntry, StorageError, SubDbHandle, USED_IN_ITS_OWN_CALLBACK,
+    LockScopeId, OwnedKvEntry, StorageError, SubDbHandle, USED_IN_ITS_OWN_CALLBACK, range_within,
 };
 
 /// The longest key a put takes, as `elmdb-hardwood`'s `MAX_KEY_BYTES` (`H12`).
@@ -536,103 +536,95 @@ enum CursorPos<'txn> {
 
 pub struct SimCursor<'txn> {
     db: &'txn SimSubDb,
+    /// The keys it stays among. All of the tree's, but after a `seek_within`
+    within: (Bound<SimKey>, Bound<SimKey>),
     pos: CursorPos<'txn>,
     in_callback: &'txn InCallback,
+}
+
+const WHOLE_TREE: (Bound<SimKey>, Bound<SimKey>) = (Bound::Unbounded, Bound::Unbounded);
+
+impl<'txn> SimCursor<'txn> {
+    /// Goes to an entry, or to the end of the keys where there is none.
+    fn go_to(&mut self, entry: Option<(&'txn SimKey, &'txn Vec<u8>)>, end: CursorPos<'txn>) -> Option<KvEntry<'txn>> {
+        self.pos = entry.map_or(end, |(k, _)| CursorPos::At(k));
+        entry.map(|(k, v)| (Cow::Borrowed(k.as_bytes()), Cow::Borrowed(v.as_slice())))
+    }
+
+    fn first_within(&mut self) -> Option<KvEntry<'txn>> {
+        let entry = self.db.entries.range(self.within.clone()).next();
+        self.go_to(entry, CursorPos::Eof)
+    }
+
+    fn last_within(&mut self) -> Option<KvEntry<'txn>> {
+        let entry = self.db.entries.range(self.within.clone()).next_back();
+        self.go_to(entry, CursorPos::Bof)
+    }
 }
 
 impl<'txn> KvCursor<'txn> for SimCursor<'txn> {
     fn first(&mut self) -> Result<Option<KvEntry<'txn>>, StorageError> {
         self.in_callback.check();
-        match self.db.entries.first_key_value() {
-            Some((k, v)) => {
-                self.pos = CursorPos::At(k);
-                Ok(Some((Cow::Borrowed(k.as_bytes()), Cow::Borrowed(v.as_slice()))))
-            }
-            None => {
-                self.pos = CursorPos::Eof;
-                Ok(None)
-            }
-        }
+        self.within = WHOLE_TREE;
+        Ok(self.first_within())
     }
 
     fn last(&mut self) -> Result<Option<KvEntry<'txn>>, StorageError> {
         self.in_callback.check();
-        match self.db.entries.last_key_value() {
-            Some((k, v)) => {
-                self.pos = CursorPos::At(k);
-                Ok(Some((Cow::Borrowed(k.as_bytes()), Cow::Borrowed(v.as_slice()))))
-            }
-            None => {
-                self.pos = CursorPos::Bof;
-                Ok(None)
-            }
-        }
+        self.within = WHOLE_TREE;
+        Ok(self.last_within())
     }
 
     fn seek_ge(&mut self, key: &[u8]) -> Result<Option<KvEntry<'txn>>, StorageError> {
         self.in_callback.check();
         let parsed = SimKey::from_slice(self.db.flags, key)?;
-        match self.db.entries.range((Bound::Included(parsed), Bound::Unbounded)).next() {
-            Some((k, v)) => {
-                self.pos = CursorPos::At(k);
-                Ok(Some((Cow::Borrowed(k.as_bytes()), Cow::Borrowed(v.as_slice()))))
-            }
-            None => {
-                self.pos = CursorPos::Eof;
-                Ok(None)
-            }
-        }
+        self.within = WHOLE_TREE;
+        let entry = self.db.entries.range((Bound::Included(parsed), Bound::Unbounded)).next();
+        Ok(self.go_to(entry, CursorPos::Eof))
+    }
+
+    fn seek_within(&mut self, prefix: &[u8], from: &[u8]) -> Result<Option<KvEntry<'txn>>, StorageError> {
+        self.in_callback.check();
+        let (_, end) = range_within(self.db.flags, prefix, from)?;
+        let start = Bound::Included(SimKey::from_slice(self.db.flags, from)?);
+        let end = end.map(SimKey::Bytes);
+        let entry = self.db.entries.range((start, end.clone())).next();
+        self.within = (Bound::Included(SimKey::Bytes(prefix.to_vec())), end);
+        Ok(self.go_to(entry, CursorPos::Eof))
     }
 
     fn seek_exact(&mut self, key: &[u8]) -> Result<Option<KvBytes<'txn>>, StorageError> {
         self.in_callback.check();
         let parsed = SimKey::from_slice(self.db.flags, key)?;
-        match self.db.entries.get_key_value(&parsed) {
-            Some((k, v)) => {
-                self.pos = CursorPos::At(k);
-                Ok(Some(Cow::Borrowed(v.as_slice())))
-            }
-            None => {
-                self.pos = CursorPos::Unpositioned;
-                Ok(None)
-            }
-        }
+        self.within = WHOLE_TREE;
+        let entry = self.db.entries.get_key_value(&parsed);
+        Ok(self.go_to(entry, CursorPos::Unpositioned).map(|(_, v)| v))
     }
 
     fn next(&mut self) -> Result<Option<KvEntry<'txn>>, StorageError> {
         self.in_callback.check();
-        match self.pos {
-            CursorPos::Unpositioned | CursorPos::Bof => self.first(),
-            CursorPos::Eof => Ok(None),
-            CursorPos::At(cur) => match self.db.entries.range((Bound::Excluded(cur), Bound::Unbounded)).next() {
-                Some((k, v)) => {
-                    self.pos = CursorPos::At(k);
-                    Ok(Some((Cow::Borrowed(k.as_bytes()), Cow::Borrowed(v.as_slice()))))
-                }
-                None => {
-                    self.pos = CursorPos::Eof;
-                    Ok(None)
-                }
-            },
-        }
+        Ok(match self.pos {
+            CursorPos::Unpositioned | CursorPos::Bof => self.first_within(),
+            CursorPos::Eof => None,
+            CursorPos::At(cur) => {
+                let rest = (Bound::Excluded(cur), self.within.1.as_ref());
+                let entry = self.db.entries.range::<SimKey, _>(rest).next();
+                self.go_to(entry, CursorPos::Eof)
+            }
+        })
     }
 
     fn prev(&mut self) -> Result<Option<KvEntry<'txn>>, StorageError> {
         self.in_callback.check();
-        match self.pos {
-            CursorPos::Unpositioned | CursorPos::Eof => self.last(),
-            CursorPos::Bof => Ok(None),
-            CursorPos::At(cur) => match self.db.entries.range((Bound::Unbounded, Bound::Excluded(cur))).next_back() {
-                Some((k, v)) => {
-                    self.pos = CursorPos::At(k);
-                    Ok(Some((Cow::Borrowed(k.as_bytes()), Cow::Borrowed(v.as_slice()))))
-                }
-                None => {
-                    self.pos = CursorPos::Bof;
-                    Ok(None)
-                }
-            },
-        }
+        Ok(match self.pos {
+            CursorPos::Unpositioned | CursorPos::Eof => self.last_within(),
+            CursorPos::Bof => None,
+            CursorPos::At(cur) => {
+                let rest = (self.within.0.as_ref(), Bound::Excluded(cur));
+                let entry = self.db.entries.range::<SimKey, _>(rest).next_back();
+                self.go_to(entry, CursorPos::Bof)
+            }
+        })
     }
 }
 
@@ -879,7 +871,7 @@ fn read_cursor<'a>(
     if let Some(rs) = track {
         rs.record_full_tree(&sub.name);
     }
-    Ok(SimCursor { db: sub, pos: CursorPos::Unpositioned, in_callback })
+    Ok(SimCursor { db: sub, within: WHOLE_TREE, pos: CursorPos::Unpositioned, in_callback })
 }
 
 fn read_entries(snap: &KvSnapshot, db: SubDbHandle, track: Option<&mut SimReadSet>) -> Result<u64, StorageError> {
@@ -1713,6 +1705,30 @@ mod tests {
         assert!(matches!(store.begin_write(), Err(StorageError::InvalidState(_))));
         drop(lazy);
         assert!(store.begin_write().unwrap().started_non_empty().unwrap());
+    }
+
+    #[test]
+    fn a_seek_within_a_prefix_stays_there_until_the_cursor_is_sent_elsewhere() {
+        let store = SimKvStore::default();
+        let mut rw = store.begin_write().unwrap();
+        let db = rw.open_subdb("kv", DbFlags::DEFAULT).unwrap();
+        for key in ["a9", "b1", "b2", "b3", "c1"] {
+            rw.put(db, key.as_bytes(), b"v").unwrap();
+        }
+        let mut cur = rw.cursor(db).unwrap();
+        let key = |entry: Result<Option<KvEntry<'_>>, StorageError>| {
+            entry.unwrap().map(|(key, _)| String::from_utf8(key.into_owned()).unwrap())
+        };
+        assert_eq!(key(cur.seek_within(b"b", b"b2")).as_deref(), Some("b2"));
+        assert_eq!(key(cur.next()).as_deref(), Some("b3"));
+        assert_eq!(key(cur.next()), None);
+        assert_eq!(key(cur.prev()).as_deref(), Some("b3"));
+        assert_eq!(key(cur.seek_within(b"b", b"b")).as_deref(), Some("b1"));
+        assert_eq!(key(cur.prev()), None);
+        assert_eq!(key(cur.next()).as_deref(), Some("b1"));
+        assert_eq!(key(cur.seek_within(b"b", b"b4")), None);
+        assert_eq!(key(cur.seek_ge(b"b3")).as_deref(), Some("b3"));
+        assert_eq!(key(cur.next()).as_deref(), Some("c1"));
     }
 
     #[test]

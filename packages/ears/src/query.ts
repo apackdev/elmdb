@@ -828,6 +828,13 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
   /** Appends an arbitrary `QueryScore` step. */
   score(spec: QueryScore): QueryBuilder<TResult>;
 
+  /**
+   * Keeps the entities of these types. Up to the next traversal, the steps and the terminal after it read each field
+   * and index as these types declare it. After `ids()` and `hops()` this is what makes a field usable that other types
+   * declare as another kind of value.
+   */
+  ofTypes(typeNames: readonly string[]): QueryBuilder<TResult>;
+
   /** Multi-hop BFS graph traversal (returns untyped `EntityRow` since hops can cross types). */
   hops(opts: HopsOptions): QueryBuilder<EntityRow>;
   /** Shortest-path traversal to `targetId`. */
@@ -1362,6 +1369,10 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
 
   whereAll(filters: readonly QueryFilter[]): QueryBuilder<TResult> {
     return this.where({ op: 'and', filters: copyBoundedArray(filters, 'whereAll() filters') });
+  }
+
+  ofTypes(typeNames: readonly string[]): QueryBuilder<TResult> {
+    return this.#withStep({ kind: 'ofTypes', typeNames: copyBoundedArray(typeNames, 'ofTypes() typeNames') });
   }
 
   hasLink(opts?: HasLinkOptions): QueryBuilder<TResult> {

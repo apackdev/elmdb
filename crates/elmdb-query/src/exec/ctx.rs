@@ -523,6 +523,7 @@ pub(super) fn precompile_filter_regexes(expr: &FilterExpr, cache: &mut FxHashMap
         | FilterExpr::IsNull(..)
         | FilterExpr::StartsWith(..)
         | FilterExpr::Contains(..)
+        | FilterExpr::OfTypes(..)
         | FilterExpr::HasLink { .. } => Ok(()),
     }
 }

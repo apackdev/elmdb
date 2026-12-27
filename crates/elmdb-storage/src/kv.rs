@@ -111,10 +111,45 @@ pub type OwnedKvEntry = (Vec<u8>, Vec<u8>);
 pub trait KvCursor<'txn> {
     fn first(&mut self) -> Result<Option<KvEntry<'txn>>, StorageError>;
     fn last(&mut self) -> Result<Option<KvEntry<'txn>>, StorageError>;
+    /// Goes to the first entry at or after `key`. The cursor can't know how far its caller will go, so a tracked read
+    /// counts what was fetched ahead as read, and everything to the end of the tree where that ran out. To read what
+    /// lies under a prefix, use [`Self::seek_within`].
     fn seek_ge(&mut self, key: &[u8]) -> Result<Option<KvEntry<'txn>>, StorageError>;
+    /// Goes to the first entry at or after `from` among those whose key starts with `prefix`, and stays among them:
+    /// past the last one [`Self::next`] answers `None`, and so does [`Self::prev`] before the first, until the cursor
+    /// is sent elsewhere. A tracked read counts no other key as read. `from` has to start with `prefix`, and the
+    /// sub-DB can't be one of integer keys.
+    fn seek_within(&mut self, prefix: &[u8], from: &[u8]) -> Result<Option<KvEntry<'txn>>, StorageError>;
     fn seek_exact(&mut self, key: &[u8]) -> Result<Option<KvBytes<'txn>>, StorageError>;
     fn next(&mut self) -> Result<Option<KvEntry<'txn>>, StorageError>;
     fn prev(&mut self) -> Result<Option<KvEntry<'txn>>, StorageError>;
+}
+
+/// Returns the smallest byte vector strictly greater than every byte slice starting with `prefix`.
+pub fn next_prefix(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut out = prefix.to_vec();
+    while let Some(last) = out.pop() {
+        if last < u8::MAX {
+            out.push(last + 1);
+            return Some(out);
+        }
+    }
+    None
+}
+
+/// Where a range of keys starts and ends.
+pub type KeyRange = (Bound<Vec<u8>>, Bound<Vec<u8>>);
+
+/// The keys that start with `prefix` and come no earlier than `from`: what [`KvCursor::seek_within`] reads. Refuses what it
+/// can't be asked for.
+pub fn range_within(flags: DbFlags, prefix: &[u8], from: &[u8]) -> Result<KeyRange, StorageError> {
+    if flags.integer_key {
+        return Err(StorageError::InvalidArgument("an integer key has no prefix".to_owned()));
+    }
+    if !from.starts_with(prefix) {
+        return Err(StorageError::InvalidArgument("the key to start from has to start with the prefix".to_owned()));
+    }
+    Ok((Bound::Included(from.to_vec()), next_prefix(prefix).map_or(Bound::Unbounded, Bound::Excluded)))
 }
 
 /// Outcome of [`KvRead::scan_bounded_with`].
@@ -735,8 +770,15 @@ mod kv_read_default_tests {
 
     struct MemCursor<'a> {
         entries: Vec<(&'a [u8], &'a [u8])>,
+        within: Vec<u8>,
         pos: Option<usize>,
         int_key: bool,
+    }
+    impl<'a> MemCursor<'a> {
+        fn go_to(&mut self, pos: Option<usize>) -> Option<KvEntry<'a>> {
+            self.pos = pos.filter(|&at| self.entries.get(at).is_some_and(|(k, _)| k.starts_with(&self.within)));
+            self.pos.map(|at| (Cow::Borrowed(self.entries[at].0), Cow::Borrowed(self.entries[at].1)))
+        }
     }
     fn mem_key_cmp(int_key: bool, a: &[u8], b: &[u8]) -> std::cmp::Ordering {
         if int_key && let (Ok(aa), Ok(bb)) = (<[u8; 8]>::try_from(a), <[u8; 8]>::try_from(b)) {
@@ -746,73 +788,30 @@ mod kv_read_default_tests {
     }
     impl<'a> KvCursor<'a> for MemCursor<'a> {
         fn first(&mut self) -> Result<Option<KvEntry<'a>>, StorageError> {
-            if self.entries.is_empty() {
-                self.pos = None;
-                Ok(None)
-            } else {
-                self.pos = Some(0);
-                let (k, v) = self.entries[0];
-                Ok(Some((Cow::Borrowed(k), Cow::Borrowed(v))))
-            }
+            self.within.clear();
+            Ok(self.go_to(Some(0)))
         }
         fn last(&mut self) -> Result<Option<KvEntry<'a>>, StorageError> {
-            if self.entries.is_empty() {
-                self.pos = None;
-                Ok(None)
-            } else {
-                let idx = self.entries.len() - 1;
-                self.pos = Some(idx);
-                let (k, v) = self.entries[idx];
-                Ok(Some((Cow::Borrowed(k), Cow::Borrowed(v))))
-            }
+            self.within.clear();
+            Ok(self.go_to(self.entries.len().checked_sub(1)))
         }
         fn seek_ge(&mut self, key: &[u8]) -> Result<Option<KvEntry<'a>>, StorageError> {
-            let int_key = self.int_key;
-            let idx = self.entries.partition_point(|(k, _)| mem_key_cmp(int_key, k, key).is_lt());
-            if idx < self.entries.len() {
-                self.pos = Some(idx);
-                let (k, v) = self.entries[idx];
-                Ok(Some((Cow::Borrowed(k), Cow::Borrowed(v))))
-            } else {
-                self.pos = None;
-                Ok(None)
-            }
+            self.seek_within(&[], key)
+        }
+        fn seek_within(&mut self, prefix: &[u8], from: &[u8]) -> Result<Option<KvEntry<'a>>, StorageError> {
+            self.within = prefix.to_vec();
+            Ok(self.go_to(Some(self.entries.partition_point(|(k, _)| mem_key_cmp(self.int_key, k, from).is_lt()))))
         }
         fn seek_exact(&mut self, key: &[u8]) -> Result<Option<KvBytes<'a>>, StorageError> {
-            let int_key = self.int_key;
-            match self.entries.binary_search_by(|(k, _)| mem_key_cmp(int_key, k, key)) {
-                Ok(idx) => {
-                    self.pos = Some(idx);
-                    Ok(Some(Cow::Borrowed(self.entries[idx].1)))
-                }
-                Err(_) => Ok(None),
-            }
+            self.within.clear();
+            let found = self.entries.binary_search_by(|(k, _)| mem_key_cmp(self.int_key, k, key));
+            Ok(self.go_to(found.ok()).map(|(_, v)| v))
         }
         fn next(&mut self) -> Result<Option<KvEntry<'a>>, StorageError> {
-            let Some(p) = self.pos else {
-                return Ok(None);
-            };
-            if p + 1 < self.entries.len() {
-                self.pos = Some(p + 1);
-                let (k, v) = self.entries[p + 1];
-                Ok(Some((Cow::Borrowed(k), Cow::Borrowed(v))))
-            } else {
-                self.pos = None;
-                Ok(None)
-            }
+            Ok(self.go_to(self.pos.map(|at| at + 1)))
         }
         fn prev(&mut self) -> Result<Option<KvEntry<'a>>, StorageError> {
-            let Some(p) = self.pos else {
-                return Ok(None);
-            };
-            if p > 0 {
-                self.pos = Some(p - 1);
-                let (k, v) = self.entries[p - 1];
-                Ok(Some((Cow::Borrowed(k), Cow::Borrowed(v))))
-            } else {
-                self.pos = None;
-                Ok(None)
-            }
+            Ok(self.go_to(self.pos.and_then(|at| at.checked_sub(1))))
         }
     }
 
@@ -849,7 +848,7 @@ mod kv_read_default_tests {
             if int_key {
                 entries.sort_by(|(a, _), (b, _)| mem_key_cmp(true, a, b));
             }
-            Ok(MemCursor { entries, pos: None, int_key })
+            Ok(MemCursor { entries, within: Vec::new(), pos: None, int_key })
         }
         fn entries(&self, _db: SubDbHandle) -> Result<u64, StorageError> {
             Ok(self.map.len() as u64)
@@ -968,6 +967,29 @@ mod kv_read_default_tests {
         fn page_size(&self) -> usize {
             4096
         }
+    }
+
+    #[test]
+    fn a_prefix_ends_where_the_next_one_begins() {
+        for (prefix, next) in [
+            (&b"ab"[..], Some(b"ac".to_vec())),
+            (&[0], Some(vec![1])),
+            (&[1, 0xfe], Some(vec![1, 0xff])),
+            (&[1, 0xff, 0xff], Some(vec![2])),
+            (&[0xff, 0xff], None),
+            (&[], None),
+        ] {
+            assert_eq!(next_prefix(prefix), next, "after {prefix:?}");
+        }
+
+        let within = |prefix: &[u8], from: &[u8]| range_within(DbFlags::DEFAULT, prefix, from);
+        let from = Bound::Included(b"ab7".to_vec());
+        assert_eq!(within(b"ab", b"ab7").unwrap(), (from.clone(), Bound::Excluded(b"ac".to_vec())));
+        assert_eq!(within(b"", b"ab7").unwrap(), (from, Bound::Unbounded));
+        for (prefix, from) in [(&b"ab"[..], &b"a"[..]), (b"ab", b"ac")] {
+            assert!(matches!(within(prefix, from), Err(StorageError::InvalidArgument(_))), "{prefix:?} from {from:?}");
+        }
+        assert!(matches!(range_within(DbFlags::INTEGER_KEY, b"ab", b"ab"), Err(StorageError::InvalidArgument(_))));
     }
 
     #[test]

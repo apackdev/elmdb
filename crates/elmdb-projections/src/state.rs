@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use elmdb_engine::{EntityKey, IndexId, SystemDbs};
 pub use elmdb_storage::KvMut;
-use elmdb_storage::{DbFlags, KvBytes, KvCursor, KvEntry, KvRead, StorageError, SubDbHandle};
+use elmdb_storage::{DbFlags, KvBytes, KvCursor, KvEntry, KvRead, StorageError, SubDbHandle, range_within};
 use elmdb_wire::{ElmdbError, ErrorCode, Result};
 use serde::{Deserialize, Serialize};
 
@@ -169,88 +169,55 @@ impl<'a, R: KvRead> MemCheckTxn<'a, R> {
 
 pub(crate) struct MemCheckCursor<'txn> {
     map: &'txn BTreeMap<Vec<u8>, Vec<u8>>,
+    /// What the keys it stays among start with. Empty, and so all of them, but after a `seek_within`
+    within: Vec<u8>,
     cur_key: Option<&'txn [u8]>,
+}
+
+impl<'txn> MemCheckCursor<'txn> {
+    fn go_to(&mut self, entry: Option<(&'txn Vec<u8>, &'txn Vec<u8>)>) -> Option<KvEntry<'txn>> {
+        let entry = entry.filter(|(k, _)| k.starts_with(&self.within));
+        self.cur_key = entry.map(|(k, _)| k.as_slice());
+        entry.map(|(k, v)| (Cow::Borrowed(k.as_slice()), Cow::Borrowed(v.as_slice())))
+    }
 }
 
 impl<'txn> KvCursor<'txn> for MemCheckCursor<'txn> {
     fn first(&mut self) -> std::result::Result<Option<KvEntry<'txn>>, StorageError> {
-        match self.map.first_key_value() {
-            Some((k, v)) => {
-                self.cur_key = Some(k.as_slice());
-                Ok(Some((Cow::Borrowed(k.as_slice()), Cow::Borrowed(v.as_slice()))))
-            }
-            None => {
-                self.cur_key = None;
-                Ok(None)
-            }
-        }
+        self.within.clear();
+        Ok(self.go_to(self.map.first_key_value()))
     }
 
     fn last(&mut self) -> std::result::Result<Option<KvEntry<'txn>>, StorageError> {
-        match self.map.last_key_value() {
-            Some((k, v)) => {
-                self.cur_key = Some(k.as_slice());
-                Ok(Some((Cow::Borrowed(k.as_slice()), Cow::Borrowed(v.as_slice()))))
-            }
-            None => {
-                self.cur_key = None;
-                Ok(None)
-            }
-        }
+        self.within.clear();
+        Ok(self.go_to(self.map.last_key_value()))
     }
 
     fn seek_ge(&mut self, key: &[u8]) -> std::result::Result<Option<KvEntry<'txn>>, StorageError> {
-        match self.map.range::<[u8], _>((std::ops::Bound::Included(key), std::ops::Bound::Unbounded)).next() {
-            Some((k, v)) => {
-                self.cur_key = Some(k.as_slice());
-                Ok(Some((Cow::Borrowed(k.as_slice()), Cow::Borrowed(v.as_slice()))))
-            }
-            None => {
-                self.cur_key = None;
-                Ok(None)
-            }
-        }
+        self.seek_within(&[], key)
+    }
+
+    fn seek_within(&mut self, prefix: &[u8], from: &[u8]) -> std::result::Result<Option<KvEntry<'txn>>, StorageError> {
+        let range = range_within(DbFlags::DEFAULT, prefix, from)?;
+        self.within = prefix.to_vec();
+        Ok(self.go_to(self.map.range(range).next()))
     }
 
     fn seek_exact(&mut self, key: &[u8]) -> std::result::Result<Option<KvBytes<'txn>>, StorageError> {
-        match self.map.get_key_value(key) {
-            Some((k, v)) => {
-                self.cur_key = Some(k.as_slice());
-                Ok(Some(Cow::Borrowed(v.as_slice())))
-            }
-            None => {
-                self.cur_key = None;
-                Ok(None)
-            }
-        }
+        self.within.clear();
+        Ok(self.go_to(self.map.get_key_value(key)).map(|(_, v)| v))
     }
 
     fn next(&mut self) -> std::result::Result<Option<KvEntry<'txn>>, StorageError> {
         let Some(cur) = self.cur_key else { return Ok(None) };
-        match self.map.range::<[u8], _>((std::ops::Bound::Excluded(cur), std::ops::Bound::Unbounded)).next() {
-            Some((k, v)) => {
-                self.cur_key = Some(k.as_slice());
-                Ok(Some((Cow::Borrowed(k.as_slice()), Cow::Borrowed(v.as_slice()))))
-            }
-            None => {
-                self.cur_key = None;
-                Ok(None)
-            }
-        }
+        let after = (std::ops::Bound::Excluded(cur), std::ops::Bound::Unbounded);
+        Ok(self.go_to(self.map.range::<[u8], _>(after).next()))
     }
 
     fn prev(&mut self) -> std::result::Result<Option<KvEntry<'txn>>, StorageError> {
         let Some(cur) = self.cur_key else { return Ok(None) };
-        match self.map.range::<[u8], _>((std::ops::Bound::Unbounded, std::ops::Bound::Excluded(cur))).next_back() {
-            Some((k, v)) => {
-                self.cur_key = Some(k.as_slice());
-                Ok(Some((Cow::Borrowed(k.as_slice()), Cow::Borrowed(v.as_slice()))))
-            }
-            None => {
-                self.cur_key = None;
-                Ok(None)
-            }
-        }
+        let before = (std::ops::Bound::Unbounded, std::ops::Bound::Excluded(cur));
+        Ok(self.go_to(self.map.range::<[u8], _>(before).next_back()))
     }
 }
 
@@ -278,6 +245,13 @@ impl<'txn, C: KvCursor<'txn>> KvCursor<'txn> for OverlayCursor<'txn, C> {
         match self {
             Self::Mem(c) => c.seek_ge(key),
             Self::Backing(c) => c.seek_ge(key),
+        }
+    }
+
+    fn seek_within(&mut self, prefix: &[u8], from: &[u8]) -> std::result::Result<Option<KvEntry<'txn>>, StorageError> {
+        match self {
+            Self::Mem(c) => c.seek_within(prefix, from),
+            Self::Backing(c) => c.seek_within(prefix, from),
         }
     }
 
@@ -319,7 +293,7 @@ impl<'a, R: KvRead> KvRead for MemCheckTxn<'a, R> {
 
     fn cursor(&self, db: SubDbHandle) -> std::result::Result<Self::Cursor<'_>, StorageError> {
         if db == self.target_db {
-            Ok(OverlayCursor::Mem(MemCheckCursor { map: &self.map, cur_key: None }))
+            Ok(OverlayCursor::Mem(MemCheckCursor { map: &self.map, within: Vec::new(), cur_key: None }))
         } else {
             Ok(OverlayCursor::Backing(self.backing.cursor(db)?))
         }
@@ -524,6 +498,13 @@ mod tests {
             Ok(None)
         }
         fn seek_ge(&mut self, _key: &[u8]) -> std::result::Result<Option<KvEntry<'a>>, StorageError> {
+            Ok(None)
+        }
+        fn seek_within(
+            &mut self,
+            _prefix: &[u8],
+            _from: &[u8],
+        ) -> std::result::Result<Option<KvEntry<'a>>, StorageError> {
             Ok(None)
         }
         fn seek_exact(&mut self, _key: &[u8]) -> std::result::Result<Option<KvBytes<'a>>, StorageError> {

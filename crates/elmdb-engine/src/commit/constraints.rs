@@ -117,9 +117,9 @@ pub(super) fn report_entity_violations<R: KvRead>(
 fn has_older_edge<R: KvRead>(ro: &R, dbs: &SystemDbs, tag: u8, node: EntityKey, edge: &PackedEdge) -> Result<bool> {
     let first = adj_key(tag, node, edge.kind, RelKey(0));
     let mut cur = ro.cursor(dbs.adj)?;
-    Ok(cur.seek_ge(&first)?.is_some_and(|(key, _)| {
-        key.len() == first.len() && key[..11] == first[..11] && key[11..] < edge.key.to_be_bytes()[..]
-    }))
+    Ok(cur
+        .seek_within(&first[..11], &first)?
+        .is_some_and(|(key, _)| key.len() == first.len() && key[11..] < edge.key.to_be_bytes()[..]))
 }
 
 /// Reports everything about `edge` that its relation does not allow, except for cycles.

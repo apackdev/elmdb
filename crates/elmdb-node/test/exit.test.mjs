@@ -159,11 +159,13 @@ test('process.exit() in a callback ends the process while a flush, a rebuild, a 
   const { promisify } = await import('node:util');
   const run = promisify((await import('node:child_process')).execFile);
   const calls = {
-    'a transact': `db.transact(() => { create('lost'); leave(); });`,
+    // An open that comes first changes the schema under the transact, which then has to begin again.
+    'a transact': `for (;;) try { db.transact(() => { create('lost'); leave(); }); } catch (e) { if (e.code !== 'WRITE_CONFLICT') throw e; }`,
     'a hook': `db.registerBeforeCommit(null, leave); create('lost');`,
   };
   // An open waits for the writer when it changes the schema.
-  const jobs = ['db.flushAsync()', 'db.rebuildAsync()', 'db.syncAsync()', 'Database.openAsync(db.path, { schema: { types: { Other: { fields: {} } } } })'];
+  const open = 'Database.openAsync(db.path, { schema: { types: { Note: { fields: {} }, Other: { fields: {} } } } })';
+  const jobs = ['db.flushAsync()', 'db.rebuildAsync()', 'db.syncAsync()', open];
   await Promise.all(jobs.flatMap((job) => Object.entries(calls).map(async ([name, call]) => {
     const dir = mkdtempSync(join(tmpdir(), 'elmdb-exit-writer-'));
     t.after(() => rmSync(dir, { recursive: true, force: true }));

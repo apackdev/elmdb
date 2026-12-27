@@ -10,11 +10,8 @@ pub fn visit_referrers_with_cursor<'a>(
     let mut prefix = [0u8; 9];
     prefix[0] = TAG_REF_IN;
     prefix[1..].copy_from_slice(&target.to_be_bytes());
-    let mut entry = cur.seek_ge(&prefix)?;
+    let mut entry = cur.seek_within(&prefix, &prefix)?;
     while let Some((key, _)) = entry {
-        if !key.starts_with(&prefix) {
-            break;
-        }
         if key.len() != 19 {
             return Err(ElmdbError::new(ErrorCode::Corrupted, "invalid incoming reference key"));
         }
@@ -220,9 +217,9 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
         }
         let mut out = Vec::new();
         let mut cur = self.txn.cursor(self.engine.dbs.adj)?;
-        let mut entry = cur.seek_ge(&prefix)?;
+        let mut entry = cur.seek_within(&prefix, &prefix)?;
         while let Some((k, v)) = entry {
-            if !k.starts_with(&prefix) || k.len() != 19 {
+            if k.len() != 19 {
                 break;
             }
             let Some(far_bytes) = v.get(0..8) else {
@@ -244,9 +241,9 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
             prefix[0] = tag;
             prefix[1..9].copy_from_slice(&node.to_be_bytes());
             let mut cur = self.txn.cursor(self.engine.dbs.adj)?;
-            let mut entry = cur.seek_ge(&prefix)?;
+            let mut entry = cur.seek_within(&prefix, &prefix)?;
             while let Some((k, _)) = entry {
-                if k.len() != 19 || k[0..9] != prefix {
+                if k.len() != 19 {
                     break;
                 }
                 out.insert(RelKey::from_be_bytes(k[11..19].try_into().expect("8")));
@@ -270,9 +267,8 @@ pub(super) fn first_adj_far_in_txn<R: KvRead>(
     prefix[9..11].copy_from_slice(&kind.0.to_be_bytes());
 
     let mut cur = txn.cursor(dbs.adj)?;
-    if let Some((k, v)) = cur.seek_ge(&prefix)?
+    if let Some((k, v)) = cur.seek_within(&prefix, &prefix)?
         && k.len() == 19
-        && k[0..11] == prefix
     {
         let Some(far_bytes) = v.get(0..8) else {
             return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated adj value"));
@@ -379,9 +375,9 @@ fn reachable_via_in_txn<R: KvRead>(
         prefix[9..11].copy_from_slice(&kind.0.to_be_bytes());
 
         let mut cur = txn.cursor(dbs.adj)?;
-        let mut entry = cur.seek_ge(&prefix)?;
+        let mut entry = cur.seek_within(&prefix, &prefix)?;
         while let Some((k, v)) = entry {
-            if k.len() != 19 || k[0..11] != prefix {
+            if k.len() != 19 {
                 break;
             }
             let Some(far_bytes) = v.get(0..8) else {

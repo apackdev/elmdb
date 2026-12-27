@@ -585,11 +585,8 @@ pub fn list_counters_in_txn<R: KvRead>(txn: &R, dbs: &SystemDbs) -> Result<BTree
     let mut out = BTreeMap::new();
     let mut cur = txn.cursor(dbs.sequences)?;
     let prefix = [SEQ_COUNTER_PREFIX];
-    let mut entry = cur.seek_ge(&prefix)?;
+    let mut entry = cur.seek_within(&prefix, &prefix)?;
     while let Some((k, v)) = entry {
-        if k.first() != Some(&SEQ_COUNTER_PREFIX) {
-            break;
-        }
         let name = std::str::from_utf8(&k[1..])
             .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "non-UTF-8 counter name in sequences"))?;
         let val = decode_u64_le(&v, "counter")?;
@@ -1426,55 +1423,44 @@ fn any_adj_raw_with_cursor<'a, C: KvCursor<'a>, F>(
 where
     F: FnMut(EntityKey, f64, RelKindId) -> Result<bool>,
 {
+    let mut prefix = [0u8; 11];
+    prefix[0] = tag;
+    prefix[1..9].copy_from_slice(&node.to_be_bytes());
     if kinds.is_empty() {
-        let mut prefix = [0u8; 9];
-        prefix[0] = tag;
-        prefix[1..9].copy_from_slice(&node.to_be_bytes());
-        let mut entry = cur.seek_ge(&prefix)?;
-        while let Some((k, v)) = entry {
-            if k.len() != 19 || k[0] != tag || EntityKey::from_be_bytes(k[1..9].try_into().expect("8")) != node {
-                break;
-            }
-            if v.len() != 16 {
-                return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt adj entry value length"));
-            }
-            let kind = RelKindId(u16::from_be_bytes(k[9..11].try_into().expect("2")));
-            let peer = EntityKey::from_be_bytes(v[0..8].try_into().expect("8"));
-            let weight = f64::from_bits(u64::from_le_bytes(v[8..16].try_into().expect("8")));
-            if f(peer, weight, kind)? {
-                return Ok(true);
-            }
-            entry = cur.next()?;
+        return any_adj_under(cur, &prefix[..9], &mut f);
+    }
+    for (i, &kind) in kinds.iter().enumerate() {
+        if kinds[..i].contains(&kind) {
+            continue;
         }
-    } else {
-        for (i, &kind) in kinds.iter().enumerate() {
-            if kinds[..i].contains(&kind) {
-                continue;
-            }
-            let mut prefix = [0u8; 11];
-            prefix[0] = tag;
-            prefix[1..9].copy_from_slice(&node.to_be_bytes());
-            prefix[9..11].copy_from_slice(&kind.0.to_be_bytes());
-            let mut entry = cur.seek_ge(&prefix)?;
-            while let Some((k, v)) = entry {
-                if k.len() != 19
-                    || k[0] != tag
-                    || EntityKey::from_be_bytes(k[1..9].try_into().expect("8")) != node
-                    || u16::from_be_bytes(k[9..11].try_into().expect("2")) != kind.0
-                {
-                    break;
-                }
-                if v.len() != 16 {
-                    return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt adj entry value length"));
-                }
-                let peer = EntityKey::from_be_bytes(v[0..8].try_into().expect("8"));
-                let weight = f64::from_bits(u64::from_le_bytes(v[8..16].try_into().expect("8")));
-                if f(peer, weight, kind)? {
-                    return Ok(true);
-                }
-                entry = cur.next()?;
-            }
+        prefix[9..].copy_from_slice(&kind.0.to_be_bytes());
+        if any_adj_under(cur, &prefix, &mut f)? {
+            return Ok(true);
         }
+    }
+    Ok(false)
+}
+
+fn any_adj_under<'a>(
+    cur: &mut impl KvCursor<'a>,
+    prefix: &[u8],
+    f: &mut impl FnMut(EntityKey, f64, RelKindId) -> Result<bool>,
+) -> Result<bool> {
+    let mut entry = cur.seek_within(prefix, prefix)?;
+    while let Some((k, v)) = entry {
+        if k.len() != 19 {
+            break;
+        }
+        if v.len() != 16 {
+            return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt adj entry value length"));
+        }
+        let kind = RelKindId(u16::from_be_bytes(k[9..11].try_into().expect("2")));
+        let peer = EntityKey::from_be_bytes(v[0..8].try_into().expect("8"));
+        let weight = f64::from_bits(u64::from_le_bytes(v[8..16].try_into().expect("8")));
+        if f(peer, weight, kind)? {
+            return Ok(true);
+        }
+        entry = cur.next()?;
     }
     Ok(false)
 }
@@ -1514,7 +1500,7 @@ pub fn has_incoming_edges<'a, C: KvCursor<'a>>(cur: &mut C, node: EntityKey) -> 
     let mut prefix = [0; 9];
     prefix[0] = TAG_ADJ_IN;
     prefix[1..].copy_from_slice(&node.to_be_bytes());
-    Ok(cur.seek_ge(&prefix)?.is_some_and(|(key, _)| key.starts_with(&prefix)))
+    Ok(cur.seek_within(&prefix, &prefix)?.is_some())
 }
 
 /// Visits incoming edges `(source_entity, weight, kind)` into `dst` using a caller-owned cursor on `dbs.adj`.
@@ -1618,9 +1604,9 @@ pub fn scan_edges_by_kind<R: KvRead>(txn: &R, dbs: &SystemDbs, kind: RelKindId) 
     prefix[1..3].copy_from_slice(&kind.0.to_be_bytes());
     let mut cur = txn.cursor(dbs.adj)?;
     let mut out = Vec::new();
-    let mut entry = cur.seek_ge(&prefix)?;
+    let mut entry = cur.seek_within(&prefix, &prefix)?;
     while let Some((k, _)) = entry {
-        if k.len() != 11 || k[0..3] != prefix {
+        if k.len() != 11 {
             break;
         }
         let rk = RelKey::from_be_bytes(k[3..11].try_into().expect("8"));
@@ -1892,9 +1878,9 @@ pub(super) fn read_adj_edges<R: KvRead>(
         prefix.extend_from_slice(&k.0.to_be_bytes());
     }
     let mut cur = txn.cursor(dbs.adj)?;
-    let mut entry = cur.seek_ge(&prefix)?;
+    let mut entry = cur.seek_within(&prefix, &prefix)?;
     while let Some((k, _)) = entry {
-        if !k.starts_with(&prefix) || k.len() != 19 {
+        if k.len() != 19 {
             break;
         }
         read_edge(RelKey::from_be_bytes(k[11..19].try_into().expect("8")))?;
@@ -1922,22 +1908,21 @@ fn visit_edge_keys_between<R: KvRead>(
     let mut lists = [(tag, node, txn.cursor(dbs.adj)?), (far_tag, far, txn.cursor(dbs.adj)?)];
     let mut wanted = (kind_filter.unwrap_or(RelKindId(0)), RelKey(0));
     let mut lists_at_wanted = 0;
+    // A list is what lies under its tag and its node, and under the kind where one is asked for.
+    let list_prefix = if kind_filter.is_some() { 11 } else { 9 };
     for turn in [0, 1].into_iter().cycle() {
         let (list_tag, end, cur) = &mut lists[turn];
         let start = adj_key(*list_tag, *end, wanted.0, wanted.1);
-        let Some((k, _)) = cur.seek_ge(&start)? else {
+        let Some((k, _)) = cur.seek_within(&start[..list_prefix], &start)? else {
             break;
         };
-        if k.len() != 19 || k[..9] != start[..9] {
+        if k.len() != 19 {
             break;
         }
         let reached = (
             RelKindId(u16::from_be_bytes(k[9..11].try_into().expect("2"))),
             RelKey::from_be_bytes(k[11..19].try_into().expect("8")),
         );
-        if kind_filter.is_some_and(|kind| kind != reached.0) {
-            break;
-        }
         lists_at_wanted = if reached == wanted { lists_at_wanted + 1 } else { 1 };
         wanted = reached;
         if lists_at_wanted == 2 {

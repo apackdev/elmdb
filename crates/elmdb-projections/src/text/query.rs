@@ -279,7 +279,7 @@ fn prefix_range(tag: u8, prefix: &str) -> (Vec<u8>, Option<Vec<u8>>) {
     let mut start = Vec::with_capacity(1 + prefix.len());
     start.push(tag);
     start.extend_from_slice(prefix.as_bytes());
-    let end = crate::value::next_prefix(&start);
+    let end = elmdb_storage::next_prefix(&start);
     (start, end)
 }
 

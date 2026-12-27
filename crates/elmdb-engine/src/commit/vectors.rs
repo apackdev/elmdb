@@ -21,11 +21,8 @@ fn delete_embeddings<W: KvMut>(txn: &mut W, dbs: &SystemDbs, prefix: &[u8]) -> R
     let mut stored = Vec::new();
     {
         let mut cur = txn.cursor(dbs.embeddings)?;
-        let mut entry = cur.seek_ge(prefix)?;
+        let mut entry = cur.seek_within(prefix, prefix)?;
         while let Some((key, _)) = entry {
-            if !key.starts_with(prefix) {
-                break;
-            }
             stored.push(key.to_vec());
             entry = cur.next()?;
         }
@@ -72,7 +69,7 @@ pub(super) fn retire_stale_retained_embeddings<W: KvMut>(
 pub(super) fn has_embeddings<R: KvRead>(txn: &R, dbs: &SystemDbs, def: &IndexDef) -> Result<bool> {
     let prefix = def.id.0.to_be_bytes();
     let mut cur = txn.cursor(dbs.embeddings)?;
-    Ok(cur.seek_ge(&prefix)?.is_some_and(|(key, _)| key.starts_with(&prefix)))
+    Ok(cur.seek_within(&prefix, &prefix)?.is_some())
 }
 
 /// Embeddings kept for a vector index that is no longer declared (see [`CompiledSchema::retained_vectors`]).
@@ -96,8 +93,8 @@ pub fn list_retained_vectors<R: KvRead>(
         let prefix = def.id.0.to_be_bytes();
         let mut embeddings = 0;
         let mut cur = txn.cursor(dbs.embeddings)?;
-        let mut entry = cur.seek_ge(&prefix)?;
-        while entry.is_some_and(|(key, _)| key.starts_with(&prefix)) {
+        let mut entry = cur.seek_within(&prefix, &prefix)?;
+        while entry.is_some() {
             embeddings += 1;
             entry = cur.next()?;
         }

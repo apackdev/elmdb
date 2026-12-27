@@ -13,7 +13,8 @@ use std::ops::{Bound, ControlFlow};
 
 use elmdb_storage::locks::sync::{Arc, RwLock};
 use elmdb_storage::{
-    DbFlags, KvBytes, KvCursor, KvEntry, KvMut, KvRead, StorageError, SubDbHandle, USED_IN_ITS_OWN_CALLBACK,
+    DbFlags, KeyRange, KvBytes, KvCursor, KvEntry, KvMut, KvRead, StorageError, SubDbHandle, USED_IN_ITS_OWN_CALLBACK,
+    range_within,
 };
 use hardwood::{Commit, Row, Seq, Snap};
 
@@ -316,6 +317,8 @@ pub(crate) mod sealed {
 
 pub(crate) use sealed::HardwoodAccess;
 
+const WHOLE_TREE: KeyRange = (Bound::Unbounded, Bound::Unbounded);
+
 /// Adaptive-prefetch bidirectional `KvCursor` backed by `HardwoodSnapTxn` or `HardwoodWriteTxn`.
 ///
 /// - Starts `seek_ge` with a 2-row prefetch and ramps geometrically (`2 -> 8 -> 32 -> 64`) on
@@ -327,6 +330,8 @@ pub struct HardwoodCursor<'a, A> {
     access: &'a A,
     tree: Arc<Vec<u8>>,
     flags: DbFlags,
+    /// The keys it stays among. All of the tree's, but after a `seek_within`
+    within: KeyRange,
     pos: CursorPos,
     fwd_buf: VecDeque<Row>,
     rev_buf: VecDeque<Row>,
@@ -341,6 +346,7 @@ impl<'a, A: HardwoodAccess> HardwoodCursor<'a, A> {
             access,
             tree,
             flags,
+            within: WHOLE_TREE,
             pos: CursorPos::Unpositioned,
             fwd_buf: VecDeque::new(),
             rev_buf: VecDeque::new(),
@@ -354,37 +360,19 @@ impl<'a, A: HardwoodAccess> HardwoodCursor<'a, A> {
         self.rev_buf.clear();
     }
 
-    fn finish_row(&mut self, (raw_k, v): Row) -> Result<KvEntry<'a>, StorageError> {
-        let user_k = decode_key(self.flags, raw_k.clone())?;
-        self.pos = CursorPos::Positioned(raw_k);
-        Ok((Cow::Owned(user_k), Cow::Owned(v)))
-    }
-}
-
-#[allow(private_bounds)]
-impl<'a, A: HardwoodAccess> KvCursor<'a> for HardwoodCursor<'a, A> {
-    fn first(&mut self) -> Result<Option<KvEntry<'a>>, StorageError> {
+    fn first_within(&mut self) -> Result<Option<KvEntry<'a>>, StorageError> {
         self.clear_bufs();
         self.fwd_prefetch = CURSOR_MAX_PREFETCH;
         self.rev_prefetch = CURSOR_INITIAL_PREFETCH;
-        let range = (Bound::Unbounded, Bound::Unbounded);
-        let rows = self.access.hw_scan(&self.tree, &range, false, CURSOR_SCAN_START_PREFETCH)?;
-        self.fwd_buf = rows.into();
-        match self.fwd_buf.pop_front() {
-            Some(row) => Ok(Some(self.finish_row(row)?)),
-            None => {
-                self.pos = CursorPos::Eof;
-                Ok(None)
-            }
-        }
+        let rows = self.access.hw_scan(&self.tree, &self.within, false, CURSOR_SCAN_START_PREFETCH)?;
+        self.go_to_first_of(rows)
     }
 
-    fn last(&mut self) -> Result<Option<KvEntry<'a>>, StorageError> {
+    fn last_within(&mut self) -> Result<Option<KvEntry<'a>>, StorageError> {
         self.clear_bufs();
         self.rev_prefetch = CURSOR_MAX_PREFETCH;
         self.fwd_prefetch = CURSOR_INITIAL_PREFETCH;
-        let range = (Bound::Unbounded, Bound::Unbounded);
-        let rows = self.access.hw_scan(&self.tree, &range, true, CURSOR_SCAN_START_PREFETCH)?;
+        let rows = self.access.hw_scan(&self.tree, &self.within, true, CURSOR_SCAN_START_PREFETCH)?;
         self.rev_buf = rows.into();
         match self.rev_buf.pop_front() {
             Some(row) => Ok(Some(self.finish_row(row)?)),
@@ -395,14 +383,7 @@ impl<'a, A: HardwoodAccess> KvCursor<'a> for HardwoodCursor<'a, A> {
         }
     }
 
-    fn seek_ge(&mut self, key: &[u8]) -> Result<Option<KvEntry<'a>>, StorageError> {
-        // Validate key length BEFORE mutating cursor buffers so invalid keys leave cursor untouched.
-        let enc = encode_key(self.flags, key)?.into_owned();
-        self.clear_bufs();
-        self.fwd_prefetch = CURSOR_INITIAL_PREFETCH * 4;
-        self.rev_prefetch = CURSOR_INITIAL_PREFETCH;
-        let range = (Bound::Included(enc), Bound::Unbounded);
-        let rows = self.access.hw_scan(&self.tree, &range, false, CURSOR_INITIAL_PREFETCH)?;
+    fn go_to_first_of(&mut self, rows: Vec<Row>) -> Result<Option<KvEntry<'a>>, StorageError> {
         self.fwd_buf = rows.into();
         match self.fwd_buf.pop_front() {
             Some(row) => Ok(Some(self.finish_row(row)?)),
@@ -413,10 +394,53 @@ impl<'a, A: HardwoodAccess> KvCursor<'a> for HardwoodCursor<'a, A> {
         }
     }
 
+    fn finish_row(&mut self, (raw_k, v): Row) -> Result<KvEntry<'a>, StorageError> {
+        let user_k = decode_key(self.flags, raw_k.clone())?;
+        self.pos = CursorPos::Positioned(raw_k);
+        Ok((Cow::Owned(user_k), Cow::Owned(v)))
+    }
+}
+
+#[allow(private_bounds)]
+impl<'a, A: HardwoodAccess> KvCursor<'a> for HardwoodCursor<'a, A> {
+    fn first(&mut self) -> Result<Option<KvEntry<'a>>, StorageError> {
+        self.within = WHOLE_TREE;
+        self.first_within()
+    }
+
+    fn last(&mut self) -> Result<Option<KvEntry<'a>>, StorageError> {
+        self.within = WHOLE_TREE;
+        self.last_within()
+    }
+
+    fn seek_ge(&mut self, key: &[u8]) -> Result<Option<KvEntry<'a>>, StorageError> {
+        // Validate key length BEFORE mutating cursor buffers so invalid keys leave cursor untouched.
+        let enc = encode_key(self.flags, key)?.into_owned();
+        self.clear_bufs();
+        self.fwd_prefetch = CURSOR_INITIAL_PREFETCH * 4;
+        self.rev_prefetch = CURSOR_INITIAL_PREFETCH;
+        let range = (Bound::Included(enc), Bound::Unbounded);
+        let rows = self.access.hw_scan(&self.tree, &range, false, CURSOR_INITIAL_PREFETCH)?;
+        self.within = WHOLE_TREE;
+        self.go_to_first_of(rows)
+    }
+
+    fn seek_within(&mut self, prefix: &[u8], from: &[u8]) -> Result<Option<KvEntry<'a>>, StorageError> {
+        // As `seek_ge`: what it refuses leaves the cursor where it was.
+        let range = range_within(self.flags, prefix, from)?;
+        self.clear_bufs();
+        self.fwd_prefetch = CURSOR_INITIAL_PREFETCH * 4;
+        self.rev_prefetch = CURSOR_INITIAL_PREFETCH;
+        let rows = self.access.hw_scan(&self.tree, &range, false, CURSOR_INITIAL_PREFETCH)?;
+        self.within = (Bound::Included(prefix.to_vec()), range.1);
+        self.go_to_first_of(rows)
+    }
+
     fn seek_exact(&mut self, key: &[u8]) -> Result<Option<KvBytes<'a>>, StorageError> {
         // Validate key length BEFORE mutating cursor buffers so invalid keys leave cursor untouched.
         let enc = encode_key(self.flags, key)?.into_owned();
         self.clear_bufs();
+        self.within = WHOLE_TREE;
         self.fwd_prefetch = CURSOR_INITIAL_PREFETCH;
         self.rev_prefetch = CURSOR_INITIAL_PREFETCH;
         match self.access.hw_get(&self.tree, &enc)? {
@@ -435,7 +459,7 @@ impl<'a, A: HardwoodAccess> KvCursor<'a> for HardwoodCursor<'a, A> {
         self.rev_buf.clear();
         self.rev_prefetch = CURSOR_INITIAL_PREFETCH;
         match &self.pos {
-            CursorPos::Unpositioned | CursorPos::Bof => self.first(),
+            CursorPos::Unpositioned | CursorPos::Bof => self.first_within(),
             CursorPos::Eof => Ok(None),
             CursorPos::Positioned(_) => {
                 if let Some(row) = self.fwd_buf.pop_front() {
@@ -446,7 +470,7 @@ impl<'a, A: HardwoodAccess> KvCursor<'a> for HardwoodCursor<'a, A> {
                 };
                 let limit = self.fwd_prefetch;
                 self.fwd_prefetch = (self.fwd_prefetch.saturating_mul(4)).min(CURSOR_MAX_PREFETCH);
-                let range = (Bound::Excluded(cur_k), Bound::Unbounded);
+                let range = (Bound::Excluded(cur_k), self.within.1.clone());
                 let rows = match self.access.hw_scan(&self.tree, &range, false, limit) {
                     Ok(rows) => rows,
                     Err(e) => {
@@ -469,7 +493,7 @@ impl<'a, A: HardwoodAccess> KvCursor<'a> for HardwoodCursor<'a, A> {
         self.fwd_buf.clear();
         self.fwd_prefetch = CURSOR_INITIAL_PREFETCH;
         match &self.pos {
-            CursorPos::Unpositioned | CursorPos::Eof => self.last(),
+            CursorPos::Unpositioned | CursorPos::Eof => self.last_within(),
             CursorPos::Bof => Ok(None),
             CursorPos::Positioned(_) => {
                 if let Some(row) = self.rev_buf.pop_front() {
@@ -480,7 +504,7 @@ impl<'a, A: HardwoodAccess> KvCursor<'a> for HardwoodCursor<'a, A> {
                 };
                 let limit = self.rev_prefetch;
                 self.rev_prefetch = (self.rev_prefetch.saturating_mul(4)).min(CURSOR_MAX_PREFETCH);
-                let range = (Bound::Unbounded, Bound::Excluded(cur_k));
+                let range = (self.within.0.clone(), Bound::Excluded(cur_k));
                 let rows = match self.access.hw_scan(&self.tree, &range, true, limit) {
                     Ok(rows) => rows,
                     Err(e) => {

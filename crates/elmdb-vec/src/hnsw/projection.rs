@@ -92,6 +92,14 @@ impl<'a> KvCursor<'a> for MemHnswCursor {
         Err(StorageError::InvalidState("MemHnswTxn does not support cursor".to_owned()))
     }
 
+    fn seek_within(
+        &mut self,
+        _prefix: &[u8],
+        _from: &[u8],
+    ) -> std::result::Result<Option<elmdb_storage::KvEntry<'a>>, StorageError> {
+        Err(StorageError::InvalidState("MemHnswTxn does not support cursor".to_owned()))
+    }
+
     fn seek_exact(&mut self, _key: &[u8]) -> std::result::Result<Option<elmdb_storage::KvBytes<'a>>, StorageError> {
         Err(StorageError::InvalidState("MemHnswTxn does not support cursor".to_owned()))
     }

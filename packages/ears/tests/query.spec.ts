@@ -616,6 +616,41 @@ describe('@elmdb/ears algebraic QueryBuilder', () => {
     });
   });
 
+  it('reads names as the types of ofTypes() declare them, after ids() and hops(), and follows its rows', async () => {
+    const { database } = temps.open({
+      schema: {
+        types: {
+          Task: { fields: { title: { type: 'string' }, state: { type: 'enum', values: ['open', 'done'] } }, indexes: { words: { kind: 'text', fields: [['title', 1]] } } },
+          Page: { fields: { title: { type: 'string' }, state: { type: 'number' } }, indexes: { words: { kind: 'text', fields: [['title', 1]] } } },
+        },
+        relations: { has: {} },
+      },
+    });
+    const engine = createEarsEngine({ database });
+    engine.create('Task', { title: 'red fish', state: 'open' }, 't1');
+    engine.create('Task', { title: 'blue fish', state: 'done' }, 't2');
+    engine.create('Page', { title: 'red fish', state: 2 }, 'p1');
+    engine.link('t1', 'has', 'p1');
+    engine.link('t1', 'has', 't2');
+
+    const some = engine.query.ids(['t2', 'p1', 't1']);
+    expect(() => some.all(['state'])).toThrowError(expect.objectContaining({ code: 'INVALID_ARGUMENT' }));
+    const tasks = some.ofTypes(['Task']);
+    expect(tasks.all(['state']).map(({ id, fields }) => [id, fields.state])).toEqual([['t2', 'done'], ['t1', 'open']]);
+    expect(tasks.where('state', 'open').ids()).toEqual(['t1']);
+    expect(tasks.orderBy('state', 'desc').limit(1).ids()).toEqual(['t1']);
+    expect(tasks.search('words', 'blue').hits().map(({ id }) => id)).toEqual(['t2']);
+    expect(engine.query.ids(['t1']).hops({ maxHops: 1 }).ofTypes(['Page']).where('state', 2).ids()).toEqual(['p1']);
+    expect(some.ofTypes(['Task', 'Page']).count()).toBe(3);
+
+    const seen: string[][] = [];
+    const watch = tasks.where('state', 'open').watchIds((ids) => seen.push(ids));
+    await expect.poll(() => seen).toEqual([['t1']]);
+    engine.patch('t2', { state: 'open' });
+    await expect.poll(() => seen).toEqual([['t1'], ['t2', 't1']]);
+    watch.stop();
+  });
+
   it('rejects cyclic values, deep nesting (> 64), and non-plain objects in normalizeQueryValue while allowing DAGs (F1)', () => {
     const handle = temps.open({ schema: querySchema });
     const engine = createEarsEngine({ database: handle.database });

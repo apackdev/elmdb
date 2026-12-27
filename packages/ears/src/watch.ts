@@ -277,7 +277,7 @@ const WATCH_ERROR_POLICY: Readonly<Record<EarsErrorCode, WatchErrorPolicy>> = Ob
 
 const INITIAL_TRANSIENT_BACKOFF_MS = 50;
 const MAX_TRANSIENT_BACKOFF_MS = 30_000;
-const DEFAULT_TURN_SLICE_MS = 8;
+export const DEFAULT_TURN_SLICE_MS = 8;
 /** With more watches than this, a list of the due ones is faster than `drainDueWatch`, which looks at all for each run. */
 const MAX_WATCHES_TO_DRAIN_SINGLY = 256;
 

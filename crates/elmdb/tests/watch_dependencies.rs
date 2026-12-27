@@ -3,8 +3,8 @@
 //! whose answer only depends on which entities exist.
 
 use elmdb::{
-    BuildPolicy, CanonicalValue, Database, EntityTarget, ExecBudgets, OpenOptions, QueryAnswer, QuerySpec, WatchId,
-    WatchMode, WatchPolicy, WireOp,
+    BuildPolicy, CanonicalValue, Database, EdgeDir, EntityTarget, ExecBudgets, OpenOptions, QueryAnswer, QuerySpec,
+    ReadView, WatchId, WatchMode, WatchPolicy, WireOp,
 };
 use elmdb_sim::SimRng;
 use serde_json::{Value, json};
@@ -13,6 +13,7 @@ const POLICY: WatchPolicy = WatchPolicy { mode: WatchMode::Declarative, min_gap_
 const WORDS: &[&str] = &["alpha", "beta", "gamma", "alphabet", "delta", "beta gamma", "alpha beta", "Alpha"];
 const DIRS: &[&str] = &["asc", "desc"];
 const EDGES: &[&str] = &["out", "in", "both"];
+const TYPES: &[&[&str]] = &[&["Item"], &["Item"], &["Memo"], &["Item", "Memo"]];
 
 fn pick<T: Copy>(rng: &mut SimRng, xs: &[T]) -> T {
     xs[rng.gen_range(xs.len())]
@@ -199,8 +200,13 @@ fn query(rng: &mut SimRng) -> Value {
         2 => json!({"kind":"allEntities","includeTrashed":trashed}),
         _ => json!({"kind":"type","typeName":"Item","includeTrashed":trashed}),
     };
-    let item = source["kind"] == "type";
+    let mut item = source["kind"] == "type";
     let mut steps = Vec::new();
+    if !item && rng.gen_bool(1, 2) {
+        let names = pick(rng, TYPES);
+        steps.push(json!({"kind":"ofTypes","typeNames":names}));
+        item = names == ["Item"];
+    }
     if rng.gen_bool(2, 3) {
         steps.push(json!({"kind":"filter","expr":predicate(rng, item, 2)}));
     }
@@ -251,6 +257,9 @@ fn query(rng: &mut SimRng) -> Value {
                 let kind = pick(rng, &["links", "parent"]);
                 let high = low + rng.gen_range(3);
                 steps.push(json!({"kind":"hops","relKinds":[kind],"dir":dir,"minHops":low,"maxHops":high}));
+                if rng.gen_bool(1, 2) {
+                    steps.push(json!({"kind":"ofTypes","typeNames":pick(rng, TYPES)}));
+                }
                 if rng.gen_bool(1, 2) {
                     steps.push(json!({"kind":"filter","expr":predicate(rng, false, 1)}));
                 }
@@ -485,4 +494,90 @@ fn unrelated_fields_do_not_wake_scans_or_absent_ids() {
     assert_eq!(db.tick_watches(now).due_ids, [watch]);
     let (_, changed) = db.rerun_registered_watch(watch, now, Some(1)).unwrap();
     assert!(changed);
+}
+
+/// The links of all rows lie in one tree. A closure watch that reads those of one row must sleep through any link between
+/// two others, wherever in the tree it falls, and must not sleep through one that changes its answer.
+#[test]
+fn a_closure_watch_of_one_rows_links_sleeps_through_those_of_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = OpenOptions { unsafe_test_no_sync: true, ..Default::default() };
+    let db = Database::open(dir.path(), options).unwrap();
+    db.set_schema(
+        &serde_json::from_value(json!({"types":{"Doc":{"fields":{}}},"relations":{"cites":{},"near":{}}})).unwrap(),
+    )
+    .unwrap();
+    let ids = ["d0", "d1", "d2", "d3", "d4"];
+    db.execute_batch(&ids.map(|id| create("Doc", id, &[]))).unwrap();
+    let link = |source: &str, kind: &str, target: &str| WireOp::Link {
+        source: ext(source),
+        rel_kind: kind.into(),
+        target: ext(target),
+        weight: None,
+        info: None,
+    };
+    // The first and the last row have none at first, and so have both ends of the tree.
+    db.execute_batch(&[link("d1", "cites", "d2"), link("d2", "near", "d3"), link("d3", "cites", "d1")]).unwrap();
+
+    type Read<'a> = Box<dyn Fn(&Database, u64) -> Value + 'a>;
+    let mut reads: Vec<(&str, String, Read)> = Vec::new();
+    for id in ids {
+        for (dir, name) in [(EdgeDir::Out, "out"), (EdgeDir::In, "in"), (EdgeDir::Both, "both")] {
+            for kind in [None, Some("cites")] {
+                let what = format!("{id} {name} {kind:?}");
+                reads.push((
+                    id,
+                    format!("edges of {what}"),
+                    Box::new(move |db, watch| {
+                        let edges =
+                            db.read_tracked_watch(watch, |view| view.get_edges_resolved(id, kind, dir)).unwrap().0;
+                        json!(edges.iter().map(|edge| [&edge.source_id, &edge.target_id]).collect::<Vec<_>>())
+                    }),
+                ));
+                let kinds = json!(kind.map_or(vec![], |kind| vec![kind]));
+                let hops = json!({"kind":"hops","relKinds":kinds,"dir":name,"minHops":1,"maxHops":1});
+                let linked = json!({"kind":"filter","expr":{"op":"hasLink","relKinds":kinds,"dir":name}});
+                let none = json!({"kind":"filter","expr":{"op":"not","filter":linked["expr"]}});
+                let to = json!({"kind":"filter","expr":{"op":"hasLink","relKinds":kinds,"dir":name,"targetId":"d2"}});
+                for step in [hops, linked, none, to] {
+                    let query = json!({"source":{"kind":"ids","ids":[id]},"steps":[step],"terminal":{"kind":"ids"}});
+                    reads.push((
+                        id,
+                        format!("{} of {what}", query["steps"][0]),
+                        Box::new(move |db, watch| {
+                            let run = |view: &ReadView| view.execute_query_spec(&spec(&query), ExecBudgets::default());
+                            image(&db.read_tracked_watch(watch, run).unwrap().0)
+                        }),
+                    ));
+                }
+            }
+        }
+    }
+    let mut answers: Vec<Value> = reads.iter().enumerate().map(|(i, (_, _, read))| read(&db, i as u64)).collect();
+    let (mut slept, mut answered) = (0, 0);
+    for source in ids {
+        for target in ids {
+            for kind in ["near", "cites"] {
+                let unlink =
+                    WireOp::Unlink { source: ext(source), rel_kind: Some(kind.into()), target: Some(ext(target)) };
+                for op in [link(source, kind, target), unlink] {
+                    db.execute_batch(std::slice::from_ref(&op)).unwrap();
+                    for (i, (id, what, read)) in reads.iter().enumerate() {
+                        let woken = db.tracked_watch_changed(i as u64).unwrap();
+                        let answer = read(&db, i as u64);
+                        assert!(woken || answer == answers[i], "{what} missed {op:?}");
+                        // Who asks for the links to d2 may look at them from that end, whose list is as good.
+                        let is_read = |end: &str| end == *id || (what.contains("targetId") && end == "d2");
+                        if !is_read(source) && !is_read(target) {
+                            assert!(!woken, "{what} was woken by {op:?}");
+                            slept += 1;
+                        }
+                        answered += usize::from(answer != answers[i]);
+                        answers[i] = answer;
+                    }
+                }
+            }
+        }
+    }
+    assert!(slept > 1_000 && answered > 100, "{slept} slept, {answered} answers changed");
 }

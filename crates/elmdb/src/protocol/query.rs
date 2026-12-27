@@ -158,6 +158,10 @@ pub enum QueryStep {
     Filter {
         expr: QueryFilter,
     },
+    /// Keeps the entities of these types. Up to the next traversal, a name of a field or an index is one of theirs.
+    OfTypes {
+        type_names: Vec<String>,
+    },
     Score {
         spec: QueryScore,
     },

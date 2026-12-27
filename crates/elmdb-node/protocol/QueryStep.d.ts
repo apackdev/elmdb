@@ -2,7 +2,7 @@
 import type { QueryFilter } from "./QueryFilter.js";
 import type { QueryScore } from "./QueryScore.js";
 
-export type QueryStep = { "kind": "filter", expr: QueryFilter, } | { "kind": "score", spec: QueryScore, } | { "kind": "hops", relKinds?: Array<string>, dir: string, minHops: number, maxHops: number, } | { "kind": "shortestPath", relKinds?: Array<string>, dir: string, targetId: string, maxHops: number, } | { "kind": "distinct" } | { "kind": "orderSlice", by: string, field?: string, dir: string, locale?: string, afterCursor?: string, afterId?: string, afterScore?: number, 
+export type QueryStep = { "kind": "filter", expr: QueryFilter, } | { "kind": "ofTypes", typeNames: Array<string>, } | { "kind": "score", spec: QueryScore, } | { "kind": "hops", relKinds?: Array<string>, dir: string, minHops: number, maxHops: number, } | { "kind": "shortestPath", relKinds?: Array<string>, dir: string, targetId: string, maxHops: number, } | { "kind": "distinct" } | { "kind": "orderSlice", by: string, field?: string, dir: string, locale?: string, afterCursor?: string, afterId?: string, afterScore?: number, 
 /**
  * `Some(Null)` if the row that the page continues after has no value.
  */

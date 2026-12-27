@@ -1019,6 +1019,7 @@ fn mem_hnsw_txn_kv_mut_contract() {
     assert!(cur.first().is_err());
     assert!(cur.last().is_err());
     assert!(cur.seek_ge(b"a").is_err());
+    assert!(cur.seek_within(b"a", b"a").is_err());
     assert!(cur.seek_exact(b"a").is_err());
     assert!(cur.next().is_err());
     assert!(cur.prev().is_err());

@@ -650,6 +650,7 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
     minMaxAsync<TField extends EntityFieldKey<TResult>>(field: TField, opts?: AsyncQueryOptions): Promise<MinMaxResult<EntityFieldValue<TResult, TField>>>;
     near(index: string, vector: EmbeddingVector, topK: number): QueryBuilder<TResult>;
     offset(n: number): QueryBuilder<TResult>;
+    ofTypes(typeNames: readonly string[]): QueryBuilder<TResult>;
     orderBy(field: EntityFieldKey<TResult>, dir?: SortDirection, opts?: OrderByOptions): QueryBuilder<TResult>;
     orderById(dir?: SortDirection): QueryBuilder<TResult>;
     orderByScore(dir?: SortDirection): QueryBuilder<TResult>;

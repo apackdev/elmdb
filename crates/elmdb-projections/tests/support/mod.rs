@@ -61,6 +61,10 @@ impl<'a, C: KvCursor<'a>> KvCursor<'a> for CountedCursor<'_, C> {
         let entry = self.cursor.seek_ge(key)?;
         Ok(self.count(entry))
     }
+    fn seek_within(&mut self, prefix: &[u8], from: &[u8]) -> Stored<Entry<'a>> {
+        let entry = self.cursor.seek_within(prefix, from)?;
+        Ok(self.count(entry))
+    }
     fn seek_exact(&mut self, key: &[u8]) -> Stored<Option<KvBytes<'a>>> {
         add(&self.counts.scans, 1);
         self.cursor.seek_exact(key)

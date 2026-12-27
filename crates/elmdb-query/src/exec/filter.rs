@@ -192,6 +192,7 @@ pub(super) fn estimate_conjunct_cost<R: KvRead>(
         }
         FilterExpr::Contains(_, _) | FilterExpr::Regex(_, _) => Ok(RESIDUAL_COST),
         FilterExpr::Range { .. }
+        | FilterExpr::OfTypes(..)
         | FilterExpr::SameIds { .. }
         | FilterExpr::HasLink { target: None, .. }
         | FilterExpr::And(..)
@@ -369,7 +370,7 @@ pub(super) fn eval_filter<R: KvRead>(
                     Range { field, .. } | StartsWith(field, _) => (3, *field),
                     Ne(field, _) | IsPresent(field) => (4, *field),
                     Contains(field, _) | Regex(field, _) => (5, *field),
-                    SameIds { .. } | HasLink { .. } | And(_) | Or(_) | Not(_) => (6, FieldId(0)),
+                    SameIds { .. } | OfTypes(_) | HasLink { .. } | And(_) | Or(_) | Not(_) => (6, FieldId(0)),
                 }
             });
         }
@@ -879,6 +880,7 @@ pub(super) fn try_pushdown_conjunct<R: KvRead>(
         }
         FilterExpr::Ne(..)
         | FilterExpr::SameIds { .. }
+        | FilterExpr::OfTypes(..)
         | FilterExpr::HasLink { target: None, .. }
         | FilterExpr::And(..)
         | FilterExpr::Or(..)
@@ -1021,6 +1023,7 @@ impl RowFilter {
                 | FilterExpr::IsNull(..)
                 | FilterExpr::StartsWith(..)
                 | FilterExpr::Regex(..)
+                | FilterExpr::OfTypes(..)
                 | FilterExpr::HasLink { .. } => {}
             }
         }
@@ -1153,6 +1156,10 @@ fn eval_prepared<'a, R: KvRead>(
             })?
             .unwrap_or(false);
             Ok(!is_null)
+        }
+        // Nothing to follow: an entity keeps its type, and where it came from follows that it is there.
+        FilterExpr::OfTypes(types) => {
+            Ok(ctx.read_header_meta(key)?.is_some_and(|(type_id, _)| types.contains(&type_id)))
         }
         FilterExpr::HasLink { rel_kinds, dir, target } => {
             if !is_entity_visible(ctx, key, include_trashed)? {

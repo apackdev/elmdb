@@ -56,22 +56,18 @@ where
     let mut id_source = None;
     let (mut scope, mut node) = match &spec.source {
         QuerySource::Type { type_name, include_trashed } => {
-            let td = schema
-                .type_by_name_any(type_name)
-                .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{type_name}'")))?;
+            let type_id = resolve_type_id(schema, type_name)?;
             (
-                TypeScope::One(td.id),
-                LogicalNode::Source(SourceSpec::Type { type_id: td.id, include_trashed: *include_trashed }),
+                TypeScope::One(type_id),
+                LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: *include_trashed }),
             )
         }
         QuerySource::Types { type_names, include_trashed } => {
             let mut tids = Vec::with_capacity(type_names.len());
             for tn in type_names {
-                let td = schema
-                    .type_by_name_any(tn)
-                    .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{tn}'")))?;
-                selected.insert(td.id);
-                tids.push(td.id);
+                let type_id = resolve_type_id(schema, tn)?;
+                selected.insert(type_id);
+                tids.push(type_id);
             }
             // A set defines field resolution. The original source list
             // determines the existing ec1 cursor fingerprint.
@@ -106,6 +102,8 @@ where
         }
     };
 
+    // Outlives the loop, since the scope of the later steps refers to it.
+    let narrowed: Vec<std::cell::OnceCell<elmdb_engine::TypeMask>> = vec![Default::default(); spec.steps.len()];
     let mut cursor_identity = None;
     let mut resolved_name = false;
     for (position, step) in spec.steps.iter().enumerate() {
@@ -120,6 +118,22 @@ where
             QueryStep::Filter { expr } => {
                 let compiled = compile_filter(schema, scope, expr, &mut lit, &mut resolve)?;
                 node = LogicalNode::Filter { input: Box::new(node), expr: compiled };
+            }
+            QueryStep::OfTypes { type_names } => {
+                let mut named = Vec::with_capacity(type_names.len());
+                for name in type_names {
+                    named.push(resolve_type_id(schema, name)?);
+                }
+                if !scope.is_within(&named) {
+                    let types = scope.narrowed_to(&named);
+                    let mut mask = elmdb_engine::TypeMask::empty();
+                    types.iter().for_each(|&id| mask.insert(id));
+                    scope = match types.as_slice() {
+                        [only] => TypeScope::One(*only),
+                        _ => TypeScope::Selected(narrowed[position].get_or_init(|| mask)),
+                    };
+                    node = LogicalNode::Filter { input: Box::new(node), expr: FilterExpr::OfTypes(types) };
+                }
             }
             QueryStep::Score { spec: score_spec } => {
                 let compiled = compile_score(schema, scope, score_spec, &mut resolve)?;
@@ -464,6 +478,11 @@ where
 
     lit.finish()?;
     Ok(LogicalPlan { root: node, cursor_identity })
+}
+
+fn resolve_type_id(schema: &CompiledSchema, name: &str) -> Result<elmdb_engine::TypeId> {
+    let found = schema.type_by_name_any(name);
+    Ok(found.ok_or_else(|| ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{name}'")))?.id)
 }
 
 /// Alternatives for the value of one field are a list of values, which an index can answer.

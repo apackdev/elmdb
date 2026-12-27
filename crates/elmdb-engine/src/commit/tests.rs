@@ -4985,6 +4985,27 @@ fn a_new_source_text_retires_the_embedding_kept_for_it() {
     assert_eq!((of_body.index_name.as_str(), of_body.embeddings), ("v", 2));
 }
 
+#[test]
+fn an_index_that_is_dropped_is_retained_only_where_it_has_embeddings() {
+    let engine = Engine::open(SimKvStore::new(SimKvConfig::default()), SimClock::new(1)).unwrap();
+    let texts = [("body", RawFieldKind::String), ("title", RawFieldKind::String)];
+    let over = |field: &str| crate::catalog::RawIndex {
+        kind: crate::catalog::RawIndexKind::Vector { fields: vec![field.into()], dims: 2, quantization: "sq8".into() },
+    };
+    let both = BTreeMap::from([("embedded".into(), over("body")), ("empty".into(), over("title"))]);
+    engine.set_schema(&items_with(&texts, both)).unwrap();
+    engine.execute_batch(&[create_item("one", &[("body", "text"), ("title", "text")])]).unwrap();
+    let index = engine.schema().indexes.iter().find(|def| def.name == "embedded").unwrap().id;
+    let entity = engine.get_row("one").unwrap().unwrap().key;
+    let mut txn = engine.store.begin_write().unwrap();
+    let key = [&index.0.to_be_bytes()[..], &entity.to_be_bytes(), &[0; 4]].concat();
+    txn.put(engine.dbs.embeddings, &key, b"embedding").unwrap();
+    txn.commit().unwrap();
+
+    engine.set_schema(&items_with(&texts, BTreeMap::new())).unwrap();
+    assert_eq!(engine.schema().retained_vectors.iter().map(|def| def.id).collect::<Vec<_>>(), [index]);
+}
+
 fn raw_schema(json: serde_json::Value) -> RawSchema {
     serde_json::from_value(json).unwrap()
 }

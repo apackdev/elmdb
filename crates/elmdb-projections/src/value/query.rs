@@ -83,18 +83,6 @@ pub fn count_eq<R: KvRead>(txn: &R, db: SubDbHandle, vals: &[&CanonicalValue]) -
     count_range_headers(txn, db, &prefix, &end)
 }
 
-/// Returns the smallest byte vector strictly greater than every byte slice starting with `prefix`.
-pub fn next_prefix(prefix: &[u8]) -> Option<Vec<u8>> {
-    let mut out = prefix.to_vec();
-    while let Some(last) = out.pop() {
-        if last < u8::MAX {
-            out.push(last + 1);
-            return Some(out);
-        }
-    }
-    None
-}
-
 /// Returns the exclusive upper bound for a `TAG_MAIN`-prefixed slice (`prefix[0] == TAG_MAIN < 0xFF`).
 pub fn next_main_prefix(prefix: &[u8]) -> Vec<u8> {
     next_prefix(prefix).unwrap_or_else(|| RANGE_MAIN.1.to_vec())

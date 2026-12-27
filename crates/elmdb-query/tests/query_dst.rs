@@ -259,6 +259,9 @@ fn oracle_eval_expr<R: KvRead>(
         }
         FilterExpr::IsNull(f) => matches!(row_fields.get(f), None | Some(CanonicalValue::Null)),
         FilterExpr::IsPresent(f) => !matches!(row_fields.get(f), None | Some(CanonicalValue::Null)),
+        FilterExpr::OfTypes(types) => {
+            elmdb_engine::read_row_header(txn, dbs, ek).unwrap().is_some_and(|header| types.contains(&header.type_id))
+        }
         FilterExpr::HasLink { rel_kinds, dir, target } => {
             // Read primary `dbs.relations` directly so the oracle stays independent of `adj` scans.
             let mut cur = txn.cursor(dbs.relations).unwrap();

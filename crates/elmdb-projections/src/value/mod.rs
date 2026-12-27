@@ -21,7 +21,7 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 use elmdb_engine::{EntityKey, FieldId, PackedRow, SystemDbs, read_packed_row};
-use elmdb_storage::{KvCursor, KvRead, SubDbHandle};
+use elmdb_storage::{KvCursor, KvRead, SubDbHandle, next_prefix};
 use elmdb_wire::{
     CanonicalValue, ElmdbError, ErrorCode, NUMERIC_INDEX_KEY_LEN, Result, compare_values_total,
     decode_numeric_index_key, decode_numeric_index_key_as_int, encode_numeric_index_key,

@@ -15,7 +15,7 @@ use elmdb_query::{
     QueryEngine, QueryOutput, QueryResult, ScoreSpec, SourceSpec, TerminalSpec, TraverseSpec,
 };
 use elmdb_sim::{SimKvConfig, SimKvStore};
-use elmdb_storage::{DbFlags, KvCursor, KvMut, KvRead, KvStore, KvWrite, StorageError};
+use elmdb_storage::{DbFlags, KvCursor, KvEntry, KvMut, KvRead, KvStore, KvWrite, StorageError};
 use elmdb_vec::{SearchNearOpts, drain_pending_in_txn, search_near, set_entity_embeddings_in_txn};
 use elmdb_wire::CanonicalValue;
 use tempfile::tempdir;
@@ -158,6 +158,59 @@ fn hardwood_cursor_matches_sim_across_chunk_boundaries_and_integer_keys() {
                     "seek_exact hit mismatch"
                 );
             }
+        }
+
+        // Seeks that stay under a prefix: both ends of the tree, an empty prefix, one nothing starts with, and starts
+        // inside the prefix and past its last key.
+        let mut all = Vec::new();
+        let mut hc = hw_ro.cursor(hw_default_db)?;
+        let mut entry = hc.first()?;
+        while let Some((k, _)) = entry {
+            all.push(k.into_owned());
+            entry = hc.next()?;
+        }
+        let (first, last) = (all[0].clone(), all.last().unwrap().clone());
+        let seeks: [(&[u8], &[u8]); 10] = [
+            (b"k-00", b"k-00"),
+            (b"k-00", b"k-0050x"),
+            (b"k-00", b"k-00\xff"),
+            (b"k-0050", b"k-0050"),
+            (b"k-0050x", b"k-0050x"),
+            (b"k-", b"k-0199"),
+            (b"\xff", b"\xff"),
+            (b"", b"k-0100"),
+            (&first, &first),
+            (&last, &last),
+        ];
+        for (prefix, from) in seeks {
+            let under: Vec<_> = all.iter().filter(|k| k.starts_with(prefix)).cloned().collect();
+            let rest: Vec<_> = under.iter().filter(|k| k.as_slice() >= from).cloned().collect();
+            let what = format!("under {prefix:?} from {from:?}");
+            let mut hc = hw_ro.cursor(hw_default_db)?;
+            let mut simc = sim_ro.cursor(sim_default_db)?;
+            for (name, cur) in [("hardwood", &mut hc as &mut dyn KvCursor<'_>), ("sim", &mut simc)] {
+                let key = |entry: Option<KvEntry<'_>>| entry.map(|(k, _)| k.into_owned());
+                assert_eq!(key(cur.seek_within(prefix, from)?), rest.first().cloned(), "{name}: first {what}");
+                for expected in rest.iter().skip(1).cloned().map(Some).chain([None, None]) {
+                    assert_eq!(key(cur.next()?), expected, "{name}: next {what}");
+                }
+                for expected in under.iter().rev().cloned().map(Some).chain([None, None]) {
+                    assert_eq!(key(cur.prev()?), expected, "{name}: prev {what}");
+                }
+                assert_eq!(key(cur.next()?), under.first().cloned(), "{name}: forth again {what}");
+                // Sent elsewhere, it has the whole tree again.
+                assert_eq!(key(cur.seek_ge(b"k-0199")?), Some(b"k-0199".to_vec()));
+                assert_eq!(key(cur.next()?), Some(b"k-0200".to_vec()), "{name}: {what}");
+                assert_eq!(key(cur.seek_within(prefix, from)?), rest.first().cloned(), "{name}: again {what}");
+                assert_eq!(key(cur.last()?), Some(last.clone()), "{name}: {what}");
+                assert_eq!(key(cur.seek_within(prefix, from)?), rest.first().cloned(), "{name}: again {what}");
+                assert_eq!(key(cur.first()?), Some(first.clone()), "{name}: {what}");
+                assert!(matches!(cur.seek_within(b"k-", b"j"), Err(StorageError::InvalidArgument(_))), "{name}");
+            }
+        }
+        for int in [&mut hw_ro.cursor(hw_int_db)? as &mut dyn KvCursor<'_>, &mut sim_ro.cursor(sim_int_db)?] {
+            let zero = 0u64.to_ne_bytes();
+            assert!(matches!(int.seek_within(&zero, &zero), Err(StorageError::InvalidArgument(_))));
         }
 
         // Default tree gap seeks & out-of-range seeks.

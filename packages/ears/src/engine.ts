@@ -49,6 +49,7 @@ import {
   type Maintainer,
   type MaintenanceWork,
   type WatchController,
+  DEFAULT_TURN_SLICE_MS,
 } from './watch.ts';
 
 /**
@@ -109,7 +110,7 @@ export interface CreateEarsEngineOptions {
   readonly onWatchError?: (error: EarsError) => void;
   /** Optional synchronous operation observer (zero overhead when omitted). */
   readonly observer?: EarsOperationObserver;
-  /** Cooperative turn-slice budget (ms) for watch pump drains (default `8`). */
+  /** How long (ms) watches run in one turn of the event loop before the rest waits for the next (default `8`). */
   readonly watchTurnSliceMs?: number;
   /** Optional cooperative background maintenance scheduler (disabled by default; stops cleanly on `close()`). */
   readonly autoMaintain?: AutoMaintainOptions;
@@ -348,7 +349,8 @@ export interface EarsEngine {
   beforeCommit(typeNames: readonly string[] | null, callback: BeforeCommitHook): () => void;
   /**
    * Subscribes a closure-based view watch delivering `(value, commit)` after each committing change
-   * with a per-watch `caughtUp({ soon })` barrier (`api-decisions.md` §13).
+   * with a per-watch `caughtUp({ soon })` barrier (`api-decisions.md` §13). The watches that a commit touches run in one
+   * turn of the event loop, as far as `watchTurnSliceMs` goes.
    */
   watch<T>(read: SyncCallback<T>, heard: (value: T, commit: number) => void): ClosureWatchHandle;
 }
@@ -712,11 +714,44 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     readonly run: () => void;
   }
   const closureWatches = new Set<ClosureWatchEntry>();
+  /** Those that a timer is to run, the one that has waited longest first. */
+  const waitingClosures = new Set<ClosureWatchEntry>();
   let closureWatchesClosed = false;
+  const turnSliceMs = options.watchTurnSliceMs ?? DEFAULT_TURN_SLICE_MS;
+
+  const readMonotonic = (): number | null => {
+    try {
+      const v = typeof clock.monotonic === 'function' ? clock.monotonic() : clock.now();
+      return typeof v === 'number' && Number.isFinite(v) ? v : null;
+    } catch {
+      return null;
+    }
+  };
+
+  /**
+   * Runs `due`, and in the same turn the others that wait, so that nothing is drawn in between that has a commit in one
+   * view and lacks it in another. Those that the turn has no time left for let other work go first, and are the first of
+   * a later turn.
+   */
+  const runClosureTurn = (due: ClosureWatchEntry): void => {
+    const start = readMonotonic();
+    const others = [...waitingClosures].filter(entry => entry !== due);
+    due.run();
+    let isOver = false;
+    for (const entry of others) {
+      if (!entry.timer.armed) continue;
+      const now = readMonotonic();
+      isOver ||= start !== null && now !== null && now - start >= turnSliceMs;
+      entry.timer.cancel();
+      if (isOver) scheduleClosureWatch(entry, 0);
+      else entry.run();
+    }
+  };
 
   const scheduleClosureWatch = (entry: ClosureWatchEntry, delayMs: 0 | 1): void => {
     if (entry.stopped || closureWatchesClosed) return;
-    entry.timer.arm(delayMs, entry.run);
+    waitingClosures.add(entry);
+    entry.timer.arm(delayMs, () => runClosureTurn(entry));
   };
 
   // Return the shortest delay requested by a barrier still awaiting delivery.
@@ -799,6 +834,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       settleBarriers(entry, failure);
     }
     closureWatches.clear();
+    waitingClosures.clear();
   };
 
   const wakeSource = options.crossProcessWake === false ? undefined : shareWake(options.crossProcessWake ?? defaultWake(db));
@@ -1751,6 +1787,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         timer,
         waiters: new Set(),
         run(): void {
+          waitingClosures.delete(entry);
           if (entry.stopped || closureWatchesClosed || entry.running) return;
           if (shared.scopeDepth > 0 || isInWriteTxn()) {
             // A synchronous clock may fire while the caller still owns the
@@ -1778,14 +1815,6 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
               options.warn?.slowWatchThresholdMs !== undefined && Number.isFinite(options.warn.slowWatchThresholdMs)
                 ? Math.max(0, options.warn.slowWatchThresholdMs)
                 : 16;
-            const readMonotonic = (): number | null => {
-              try {
-                const v = typeof clock.monotonic === 'function' ? clock.monotonic() : clock.now();
-                return typeof v === 'number' && Number.isFinite(v) ? v : null;
-              } catch {
-                return null;
-              }
-            };
             const runStart = slowWatch !== undefined ? readMonotonic() : null;
             let receipt: { value: unknown; readSeq: number };
             for (let attempt = 0; ; attempt++) {
@@ -1866,6 +1895,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         entry.dirty = false;
         entry.timer.dispose();
         closureWatches.delete(entry);
+        waitingClosures.delete(entry);
         try {
           db.unregisterTrackedWatch(entry.watchId);
         } catch {

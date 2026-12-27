@@ -1,6 +1,6 @@
 # elmdb v1 vs. v2 performance before the Hardwood cutover
 
-> **Historical baseline.** Both versions measured here used LMDB, including the early commits on `feat/elmdb-v3`. Section 7 links to later fixes. For current v3 behavior see the [storage contract](seam.md#42-accepted-contract-for-v3), [PageRank compatibility](seam.md#51-pagerank-convergence-and-compatibility) and [covering index measurements](clustering-and-covering.md).
+> **Historical baseline.** Both versions measured here used LMDB, including the early commits on `feat/elmdb-v3`. Section 7 links to later fixes. For current v3 behavior see the [storage contract](../architecture/seam.md#42-the-accepted-contract), [PageRank compatibility](../architecture/seam.md#51-pagerank-convergence) and [covering index measurements](../architecture/clustering-and-covering.md).
 
 Post-Stack-1–5 re-measurement of `elmdb` v1 (`main` at `9aafb09b`) against `feat/elmdb-v3` (branched from post-Stack-5 `feat/elmdb-v2` at `99996373`, measured at `b53f99bb` / `e1378ed8` / `f21b337d` — identical Rust and N-API code across those commits; only `packages/ears/tests/apack-contract.spec.ts` and `docs/v3/api-decisions.md` changed between them).
 
@@ -15,7 +15,7 @@ Every regression below is classified by where its cost lives:
 - **CI Linux runner (Valgrind Callgrind):** GitHub Actions `ubuntu-24.04` (x86_64), Rust `1.99.1`, Valgrind, `gungraun 0.20.0`, deterministic forward-only `mmap` bump allocator inside `crates/elmdb/benches/instructions.rs`, CI run `47367954613` (job `diagnostics overhead (Linux)` on `b53f99bb`).
 - **Host load caveat on local wall-clock suites:** The local host had concurrent external load throughout local runs (`loadavg` 16–208, reported verbatim with every wall-clock table below). Accordingly:
   - **Load-invariant suites** (Linux Callgrind instruction counts, `dhat` peak/kept/total heap allocations, on-disk `bytesPerNote`, `maxRssKiB`, and Node `cpuMicros`) are the authoritative regression evidence.
-  - **Wall-clock suites** (Criterion, `reads.mjs`, `against-sqlite.mjs`, `measure-recovery.mjs`, `@elmdb/ears`) are reported verbatim alongside their exact `loadavg` and cross-checked against both the earlier low-load `2a1b3e55` readings in [v1-vs-v2-performance.md](../evidence/v1-vs-v2-performance.md) and the deterministic instruction counts.
+  - **Wall-clock suites** (Criterion, `reads.mjs`, `against-sqlite.mjs`, `measure-recovery.mjs`, `@elmdb/ears`) are reported verbatim alongside their exact `loadavg` and cross-checked against both the earlier low-load `2a1b3e55` readings in [v1-vs-v2-performance.md](lmdb-engines-compared.md) and the deterministic instruction counts.
 
 ---
 
@@ -78,7 +78,7 @@ All 25 gated Callgrind cases passed the uncollected `diagnostics` overhead gate 
 
 Command: `cargo xtask compare main --head HEAD -- cargo bench -p elmdb --bench reads --bench maintenance` (two alternating runs per invocation; distinct `CARGO_TARGET_DIR` per worktree).
 
-> **Host load warning:** Both Criterion invocations ran while external host processes pushed `loadavg` well past the 10 cores. Run 1 (`load` base `87.3, 16.4` | head `38.9, 37.5`) is shown below with both alternating runs verbatim; Run 2 (`load` base `168.8, 58.4` | head `172.9, 208.0`) was severely overloaded and is noted only where it confirms directional patterns. For clean low-load wall times prior to Stack 1–5, see [v1-vs-v2-performance.md](../evidence/v1-vs-v2-performance.md) (`2a1b3e55`).
+> **Host load warning:** Both Criterion invocations ran while external host processes pushed `loadavg` well past the 10 cores. Run 1 (`load` base `87.3, 16.4` | head `38.9, 37.5`) is shown below with both alternating runs verbatim; Run 2 (`load` base `168.8, 58.4` | head `172.9, 208.0`) was severely overloaded and is noted only where it confirms directional patterns. For clean low-load wall times prior to Stack 1–5, see [v1-vs-v2-performance.md](lmdb-engines-compared.md) (`2a1b3e55`).
 
 | Benchmark | v1 (`main` `9aafb09b`, load 87.3 / 16.4) | v3 (`e1378ed8`, load 38.9 / 37.5) | Pre-Stack-5 low-load (`2a1b3e55`) | Directional verdict |
 |---|---:|---:|---:|---|
@@ -181,7 +181,7 @@ Command: `node crates/elmdb-node/bench/against-sqlite.mjs --notes 10000` against
 | `check` (10,000 notes) | 0.70 s | 0.06 s | 11.7x slower | **Storage-bound (#10)** |
 | `rebuild` (10,000 notes) | 0.90 s | 0.18 s | 5.0x slower | **Storage-bound (#10)** |
 
-> Running `against-sqlite.mjs` in full exposed Regression #3 (`pageNearEnd`, `pageByNumberNearEnd`, `pageByNameNearEnd`, and `openLowestTen`), which had not been tabulated in [v1-vs-v2-performance.md](../evidence/v1-vs-v2-performance.md).
+> Running `against-sqlite.mjs` in full exposed Regression #3 (`pageNearEnd`, `pageByNumberNearEnd`, `pageByNameNearEnd`, and `openLowestTen`), which had not been tabulated in [v1-vs-v2-performance.md](lmdb-engines-compared.md).
 
 ---
 
@@ -234,7 +234,7 @@ The `0702b65f` remeasurement covered fixes above the storage layer. The team def
 2. **Single-pass query materialization (`crates/elmdb/src/db/queries.rs`) — Regression #2:** **Landed in PR `#302` + PR `#314`** (single-pass `execute_query_spec_with` + unified 3-tier field resolution in `row.rs` + zero-copy scalar projection).
 3. **Keyset seeks and filtered Top-K (regression #3).** #304 and #316 added cursor seeks and filter-versus-order planning. [#378](https://github.com/apackdev/elmdb/pull/378) addressed [#303](https://github.com/apackdev/elmdb/issues/303) using same-snapshot counts, a bounded ordered probe and an exact fallback for skew. The [query regression](../../crates/elmdb-query/tests/query_dst.rs) compares results and cursors against a full scan in both directions.
 4. **Graph similarity fast paths & budgeted zero-alloc similarity (`crates/elmdb-query/src/graph.rs`) — Regression #4:** **Landed in PR `#305` + PR `#315`** (2-slot inline `ShewchukBand`, budgeted `meta_cache`, inline `dbs.adj` scans, `Type`/`AllEntities` fast paths, bounded streaming candidate degree counting).
-5. **Push PageRank drain (regression #5).** #307 and #312 bounded drains and improved the heap and writeback. [#306](https://github.com/apackdev/elmdb/issues/306) had two parts. [#375](https://github.com/apackdev/elmdb/pull/375) added the global L1 budget. In the 500-node spread measurement, adding one edge took 777 pushes, down from 4,858, with a normalized L1 error bound below `1e-5`. [#380](https://github.com/apackdev/elmdb/pull/380) added score cells to reduce `TAG_ORDER` writes. The [5,000-node regression](../../crates/elmdb-projections/src/rank/tests.rs) requires fewer than half of changed scores to get new order keys. Separately, [#379](https://github.com/apackdev/elmdb/pull/379) addressed [#313](https://github.com/apackdev/elmdb/issues/313) by prioritizing large residuals in `TAG_DIRTY`. See [rank formats and rollback](seam.md#51-pagerank-convergence-and-compatibility).
+5. **Push PageRank drain (regression #5).** #307 and #312 bounded drains and improved the heap and writeback. [#306](https://github.com/apackdev/elmdb/issues/306) had two parts. [#375](https://github.com/apackdev/elmdb/pull/375) added the global L1 budget. In the 500-node spread measurement, adding one edge took 777 pushes, down from 4,858, with a normalized L1 error bound below `1e-5`. [#380](https://github.com/apackdev/elmdb/pull/380) added score cells to reduce `TAG_ORDER` writes. The [5,000-node regression](../../crates/elmdb-projections/src/rank/tests.rs) requires fewer than half of changed scores to get new order keys. Separately, [#379](https://github.com/apackdev/elmdb/pull/379) addressed [#313](https://github.com/apackdev/elmdb/issues/313) by prioritizing large residuals in `TAG_DIRTY`. See [rank formats and rollback](../architecture/seam.md#51-pagerank-convergence).
 6. **Watch convergence failure in `bench:watch` — Regression #6:** **Resolved in PR `#300`** (`watch-stress.ts` switched from `flushSync()` to bounded `onSettled()`, with filtered+ordered watch regression tests in `packages/ears/tests/engine.spec.ts`).
 7. **Hardwood-independent v3 API contracts — Option A (`0702b65f`):** Landed `getField(id, field)`, `getEdges(id, { relKind, targetId })`, merging `upsert` + `TYPE_MISMATCH`, additive `admin.declare(partial)`, O(1) `engine.lastCommit()`, `engine.watches.settledAsync()`, `transactWithReceipt` (removing provisional `pendingCommitSeq()` & `CommitDelta.commitSeq`), and readable property `openReport`, promoting 11 `owed(...)` contract specs in `apack-contract.spec.ts` to active `it(...)`.
 

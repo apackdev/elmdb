@@ -1,9 +1,9 @@
 # Filesystem support and coverage
 
-Use a local filesystem for a live **elmdb v3** database. Hardwood needs coherent shared mappings,
+Use a local filesystem for a live **elmdb** database. Hardwood needs coherent shared mappings,
 interprocess locks and reliable synchronization of file writes. Publication also needs same-filesystem
-renames and directory synchronization. See the [storage contract](../v3/seam.md) and
-[migration guide](../v3/api-decisions.md#moving-data-to-v3) for on-disk compatibility.
+renames and directory synchronization. See the [storage contract](seam.md) and
+[Moving data](api-decisions.md#moving-data) for on-disk compatibility.
 
 ## Supported operating envelope
 
@@ -27,7 +27,7 @@ Catch-up refreshes the snapshot for subsequent reads and leaves active scopes pi
 A successful commit makes changes visible. To wait for durability in JavaScript, pass the transaction's
 `receipt.seq ?? receipt.readSeq` to `engine.admin.waitDurable` and check for the `durable` outcome.
 Treat `lost` as a recovery event. Ask about the specific sequence because sequence numbers can span
-recovery epochs. See [the receipt and durability contract](../v3/api-decisions.md).
+recovery epochs. See [the receipt and durability contract](api-decisions.md).
 
 On reopen, Hardwood recovers the valid journal prefix. Check `engine.admin.openReport.restored` for a
 reported recovery. An unreadable header or a journal from a different database can prevent opening.

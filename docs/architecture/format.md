@@ -1,209 +1,651 @@
-# Format
+# The format of an elmdb database
 
-> [!WARNING]
-> **Historical v1 reference — superseded by [`v2-design.md`](v2-design.md).**
-> Retained at this path to preserve historical cross-links from `docs/archive/` and `docs/roadmap/`. Consult [`v2-design.md`](v2-design.md) for the current elmdb v2 storage format and wire encoding.
+What elmdb writes to disk, at database format **1** on Hardwood format **1**. [Hardwood's own format][hw-format]
+describes pages, the journal, checkpoints and recovery. This document describes what elmdb stores in Hardwood's trees and
+the few files elmdb adds.
 
-How a database lays out its data, and how a layout changes. Built: `crates/elmdb/src/format/`, `crates/elmdb/src/store/`.
+Each section names the function or constant that defines the layout. Where this document and the code differ, the code is
+right and this document has a mistake.
 
-## Keys
+1. [Notation](#1-notation)
+2. [The directory](#2-the-directory)
+3. [Versions and mismatches](#3-versions-and-mismatches)
+4. [Trees](#4-trees)
+5. [`meta`](#5-meta)
+6. [Primary state](#6-primary-state)
+7. [Values](#7-values)
+8. [Indexes](#8-indexes)
+9. [The change feed and cursors](#9-the-change-feed-and-cursors)
+10. [What a copy carries](#10-what-a-copy-carries)
 
-One LMDB database per environment holds every key, in an order-preserving binary encoding of tuples of
-null, booleans, numbers (each as a float64), strings and bytes, defined in `format/key.rs`. Every prefix is declared in
-one table there (`format/mod.rs`), marked primary, derived or meta; the table below starts from apack's format 4
-layout, with the prefixes split by kind.
+[hw-format]: https://github.com/apackdev/hardwood/blob/bdd2f973a64a437444411e41e7500384ab144a9d/docs/format.md
 
-| Prefix | Holds | Kind |
-|---|---|---|
-| `p/v` id field | an attribute's value | primary |
-| `p/i` id | that the entity exists: its place, whether it is trashed, and the sequence of the commit that last wrote it (its type is in its id) | primary |
-| `p/r` relation | a relation's row: its kind, ends, info, sequence, and its weight when it isn't 1 | primary |
-| `p/s` key | a numbering sequence | primary |
-| `p/q` type index id chunk | an embedding: its model, its chunk's hash, its f32 values | primary |
-| `m/` name | the format (`format`), the kind (`kind`), the schema and its hash (`schema`, `schemaHash`), the last commit's sequence (`sequence`), how many times every row has been replaced (`epoch`), the sequence a type's change order starts from (`changeOrder:<type>`), and how far tombstones are trimmed and each type's newest destroy (`destroyedFloor`, `destroyed:<type>`) | meta |
-| `d/e`, `d/t` type seq | a type's live and trashed entities, in creation order | derived |
-| `d/c` type | a type's count | derived |
-| `d/h` type changed place | a type's entities in the order of the commits that last wrote them, for a type whose schema sets `changeOrder` | derived |
-| `d/rc` kind | a relation kind's count | derived |
-| `d/f` type field | that a type's entities have held the field: put by its first write, kept when its last value goes, pruned only by a rebuild | derived |
-| `d/xb` type index | that a type's index (value, text, trigram or vector) is built; a plan reads only a built one | derived |
-| `d/xbr` type index | the place a build of the index has reached, as a msgpack number, while the index is unbuilt: written by each chunk of the build but the last, and read by the next. It is deleted by whatever says whether the index is built or replaces its entries: the build's last chunk, a rebuild, a rename, a replacement of every row, and the index's removal. A build that finds none begins at the type's first entity. `check()` doesn't compare it | derived |
-| `d/x` type index values | a value index: the places of the entities holding the values, each as its distance from the one before, when they are no more than 256; that they are in blocks, when more. A place is an entity's through `d/e` or `d/t` | derived |
-| `d/xp` type index values start | a block of the places of the entities holding values more than 256 hold: those of a range of places that starts at `start`, the largest range of a power of two places starting at a multiple of its size that holds no more than 256, as a text index's `d/fb` has them, with no counts | derived |
-| `d/xw` type index values | the places, held as `d/x` holds them, of the entities of the type without a value in a value index's last field, which is missing or null, under what its fields before that one hold: none for an index on one field, and for one on several each a value an equality can ask for, once for each tuple of them when lists are among them | derived |
-| `d/xwp` type index values start | a block of those places, as `d/xp` is of a value's | derived |
-| `d/xu` type index values | the places, held as `d/x` holds them, of the entities of the type the index doesn't order, under what its fields before the last hold as `d/xw` has them: its last field holds a list or a value the index can't file but a long string, or the index is unique and a field before the last holds a list | derived |
-| `d/xup` type index values start | a block of those places, as `d/xp` is of a value's | derived |
-| `d/xl` type index values | the places, held as `d/x` holds them, of the entities of the type whose last field in the index is a long string, one of more than 256 bytes, which the index has no entry for, under what its fields before the last hold as `d/xw` has them | derived |
-| `d/xlp` type index values start | a block of those places, as `d/xp` is of a value's | derived |
-| `d/xo` type index build values sortkey cut string | nothing: that the value index has an entry for the string under these values, filed where the schema's collation orders it (`../archive/roadmap/string-order.md`). `build` is the sequence of the commit that began the keys' build; `sortkey` is the collator's sort key of the string, its first bytes when the key hasn't room for them all, and `cut` says which. The room is what a key's 511 bytes leave after what comes before the sort key, its tag and end, `cut`, and the 258 bytes the longest string an entry holds takes with no zero byte in it: one room for every string under the values, and no order is kept under names and values that leave a key no room at all. What is under a build is its stamp's to lay out, and this is layout 1 (`LAYOUT`, `engine/order.rs`), one of the things a stamp is a hash of, with the collation, the collator's crates at their versions and the sort keys it gives some probe strings. The key is there while the string's `d/x` entry holds a place: a write puts it with the entry's first place and deletes it with its last (`engine.md`, An order of strings) | derived |
-| `d/xo` type index build values sortkey cut place | nothing: that the entity at the place holds, under these values, a string with no key of the kind above: a long one, or one of fewer bytes whose zero bytes, two bytes each in a key, make it take more than those 258 | derived |
-| `d/xob` type index | the marker of an index's `d/xo` keys: the stamp of the collator that made them, their build, and whether the build is whole, as msgpack `[stamp, build, whole]`. `check()` holds the keys under it to the index's entries when the stamp is its own and the build whole, and compares nothing under any other | derived |
-| `d/o`, `d/n` entity kind seq | an entity's outgoing and incoming edges: `[relation, far end]`, and the row's weight third when it holds one | derived |
-| `d/b` source kind target seq | the edges between two entities, among which a link finds the one with its identity | derived |
-| `d/ft` type index term | a text index's term: the places of the entities holding it, each with the term's count in each field, when they are no more than 256; that they are in blocks, when more | derived |
-| `d/fb` type index term start | a block of the places of the entities holding a term more than 256 hold, each with the term's count in each field: those of a range of places that starts at `start`, the largest range of a power of two places starting at a multiple of its size that holds no more than 256 | derived |
-| `d/fd` type index seq | the entity's document: its terms, each with its positions in each field, and its words as written | derived |
-| `d/fl` type index block | each field's length in the entities of one block of 512 places: every place's, or those of the places a bit each names | derived |
-| `d/fs` type index | a text index's statistics: its documents, each field's total length | derived |
-| `d/fw` type index word | a stemming text index's word as written: how many entities hold it | derived |
-| `d/g` type index trigram block | a trigram index: the places of the entities holding the three characters, case folded, in one block of 2^16 places, as a roaring bitmap | derived |
-| `d/qc`, `d/qp` type index id chunk | a vector index's chunk: its hash and text; and that it waits for an embedding | derived |
-| `d/qi` type index item, `d/qm` type index id chunk | a chunk's item in the index's hannoy graph, both ways | derived |
-| `d/qj` type index item | a unit's graph changes, applied as it commits | derived |
-| `d/qn` type index | the index's graph number and next item | derived |
-| `d/ra` index entity | a rank index's node: its estimate, residual and out-weight, three f64, and its place | derived |
-| `d/rk` index score type seq | a rank index's nodes in score order, highest first, the estimate kept to as many significant bits as a cell of 256 times the tolerance takes, 4 to 52 | derived |
-| `d/rq` index type seq | a rank index's nodes whose residual is over its threshold, waiting to be pushed | derived |
-| `d/rs` index | a rank index's totals: its nodes, their estimates and residuals summed, the changes to a node since those were counted, the store's sequence as the last commit to write the index read it, how far it is built, where its sweep is | derived |
-| `l/d` sequence type id | an entity a commit destroyed, which leaves no `p/i`; those of the last 4096 commits (`TOMBSTONE_COMMITS`) | meta |
-| `l/k` name | a reader's checkpoint, the bytes it gave, written in the unit whose work it records (`Unit::set_checkpoint`) | meta |
+## 1. Notation
 
-A tombstone or a checkpoint is meta, neither primary nor derived: a dump leaves it out, `rebuild()` leaves it alone, and
-`check()` doesn't read it. A backup keeps it with the rows it describes, and `reset` and `replace_with` drop it with
-them.
+- Sizes are in bytes. **8 BE** is an integer of eight bytes, most significant first. **8 LE** is one with the least
+  significant first. Keys use BE so that their order is numeric. Values use LE unless a table says otherwise.
+- **f64** and **f32** are IEEE 754 bits, LE.
+- Integers are unsigned. **i64** and **i128** are signed, in two's complement.
+- **Tag** is the first byte of a key in a tree that holds several kinds of records. Tags are in hexadecimal.
+- **zstd** is one zstd frame, compressed at level 1. The uncompressed length is stored before it, and a reader refuses a
+  frame that doesn't have that length.
+- **Seq** is Hardwood's commit sequence: `(epoch << 32) + place`, in 8 bytes. Elmdb writes only while the epoch is below
+  2^21, so that a Seq is exact as a JavaScript number (`MAX_JS_SAFE_EPOCH` in [layout.rs][layout]).
 
-`rebuild()` deletes everything under `d/` and builds it from `p/`, the hannoy graphs (LMDB databases
-`elmdb.graphs.cosine` and `elmdb.graphs.euclidean`) with it. `check()` derives the same from a read snapshot into scratch files and
-compares. A rank index's stored bits depend on the order of the commits and pushes that made it, so `check()` holds
-it to what it promises instead: its scores within the bound it reports of PageRank over the same graph, each residual
-and out-weight what the estimates and the edges make them, and its score order, queue and totals what its nodes make
-them.
+| ID | Size | Holds |
+| --- | --- | --- |
+| `EntityKey` | 8 | One entity. Counted up from 1 |
+| `RelKey` | 8 | One relation edge. Counted up from 1 |
+| `TypeId`, `FieldId`, `RelKindId` | 2 | A declared type, a field within its type, a relation |
+| `IndexId` | 4 | An index |
 
-## Values
+The IDs are defined in [ids.rs](../../crates/elmdb-engine/src/ids.rs). The ID of something deleted is not given to anything
+else. Only a replacement of the whole content changes the counts: `clear` and `reset` start those of entities and edges anew,
+and `replaceWith` takes the source's.
 
-A value is msgpack bytes, written by the caller and stored as given:
+## 2. The directory
 
-- maps keep their keys as written, including repeated keys, and a key named `__proto__` is a key. Deep equality
-  ignores entry order but preserves each entry's multiplicity;
-- `nil`, booleans, integers, floats, strings, binary, arrays and maps whose keys are strings, and of the extension
-  types only msgpack's timestamp (type −1, how a JavaScript `Date` encodes); a write holding any other extension is
-  refused (`VALUE_INVALID`), naming msgpackr's `useRecords: false` for the extension its records are written as, and so
-  are a float that isn't finite, a string that isn't UTF-8 and a value that nests deeper than 256 (`format/value.rs`).
-  A string that isn't UTF-8 is what a short JavaScript string holding a lone surrogate encodes to in msgpackr before
-  2.1.4; a write refuses it, as it would otherwise decode as binary where a string was written. apack's stored values hold no extension at all (`docs/evidence/phase-1.md`);
-- the engine decodes a value only where it must: to index it, to check a required field, to filter by it, to extract
-  text.
+| File | What it is |
+| --- | --- |
+| `data` | Hardwood's pages |
+| `journal-<n>` | Hardwood's journal, one file for each segment. `n` is sixteen hexadecimal digits |
+| `lock`, `writer`, `sync`, `recovery`, `own-<n>`, `own-<n>.new`, `own-<n>.gone` | Hardwood's coordination between processes. No part of either format |
+| `elmdb-staging.lock` | Locked while an index is being rebuilt in chunks, so that no other process drops its unfinished tree. Always empty (`staging_lock_file` in [kv_store/mod.rs](../../crates/elmdb-hardwood/src/kv_store/mod.rs)) |
+| `.elmdb-backup` | Marks a finished backup, which a later backup may replace. Opening the directory for writing removes it (`BACKUP_MARKER` in [backup.rs](../../crates/elmdb-hardwood/src/backup.rs)) |
 
-A field's value is at most 64 MiB of msgpack (`MAX_VALUE_BYTES`, `crates/elmdb/src/engine/values.rs`): a write of one
-past it is refused (`VALUE_TOO_LARGE`, naming the field and the entity), and nothing of its batch is kept. A read
-refuses a stored frame that expands past it as `CORRUPTED`, whatever size the frame records, and one that asks for a
-wider window than a write compresses with, so a read decompresses no more than 64 MiB and every value written reads
-back. Decoding what it decompressed builds the value as a write of it would have: a list or map of many small members
-is many times its bytes. A value past the cap that a build before it stored uncompressed still reads, and refuses the
-loads `primary_loads` makes (`VALUE_TOO_LARGE`), a dump among them, until it is written smaller or removed.
+The content of `.elmdb-backup` is the text `elmdb-backup` and a newline. Only the presence of the file counts.
 
-A field's value of `COMPRESS_FROM` bytes of msgpack or more (`crates/elmdb/src/engine/values.rs`) is stored compressed
-when that is smaller: the byte `0xc1`, which no msgpack value starts with and which a write's value therefore never
-does (a write holding it is no msgpack, and refused), followed by a zstd frame (level 3) of the value's msgpack. Every
-other value is its msgpack as given. A read decompresses where it reads a field — a row, a field, a filter, an index's
-or a text index's derivation, `check()`, a dump — so nothing past the store sees the stored form, and a dump holds the
-value. Keys are never compressed, their bytes being their order; relation info and other primary records are stored
-as they are. Per-type dictionaries for small values are designed and not built: G8's values under 256 bytes average
-14 bytes, which no dictionary makes smaller than they are stored (`docs/roadmap/value-dictionaries.md`).
+While a backup, a dump or a load runs, its unfinished output is in a sibling of the target: `.elmdb-backup-run-<random>`,
+`.elmdb-dump-tmp-<random>` or `.elmdb-load-tmp-<random>`
+([fs_publish.rs](../../crates/elmdb/src/fs_publish.rs), [dump.rs](../../crates/elmdb/src/dump.rs)).
 
-## Versions
+Elmdb reads two of Hardwood's headers itself before it opens a directory, to give an exact error
+(`validate_hardwood_data_header` and `validate_hardwood_journal_header` in [layout.rs][layout]). Hardwood defines both.
 
-`m/format` records the format as an integer, and an open refuses a database in another format (`WRONG_FORMAT`),
-naming both: a newer one says to update elmdb, an older one that it is from before the format was fixed and is made
-again. Files whose `m/kind` isn't elmdb's are refused as no database of its (`NOT_A_DATABASE`), and one that records
-no format as damaged (`CORRUPTED`).
+| Header of `data`, 36 bytes | |
+| --- | --- |
+| 0..8 | `hardwood`, or `hardtest` for a test database that is never synced |
+| 8..12 | Format version, LE |
+| 12..16 | Page size, LE: a power of two from 4096 to 65536 |
+| 16..32 | Database ID, random |
+| 32..36 | CRC32C of bytes 0..32, LE |
 
-**The format is 1 until a release has users** (apack's `docs/archive/plans/storage-format-one.md`). Until then a change to the
-stored layout edits format 1 in place: the number doesn't move, and no upgrade step is written. A change to derived data
-needs nothing, `rebuild()` building it from primary data (`elmdb rebuild <dir>` for a database on disk, which
-refuses a directory that holds none rather than making one). A derived tag a layout stops writing under is retired
-(`Prefix::RETIRED`, `d/fp` so far): no prefix takes it again, and a `rebuild()` of everything clears what a database
-still holds under it. The databases that exist are their developers', reset or
-converted once on a copy (Dumps, below). The accepted cost is that a build may misread a database from before an
-in-place change rather than refuse it; the answer is the same reset, or a dump made before the change.
+| Header of `journal-<n>`, 44 bytes | |
+| --- | --- |
+| 0..8 | `hwjournl` |
+| 8..12 | Format version, LE |
+| 12..16 | Zero |
+| 16..32 | Database ID, the same as in `data` |
+| 32..40 | Segment number, LE, the same as in the file's name |
+| 40..44 | CRC32C of bytes 0..40, LE |
 
-**From the first release with users** (its tag is the condition), format 1 is locked: every later change to the stored
-layout bumps the format and ships an upgrade, a Rust function from one format to the next, run on a copy and never on
-open. This section then names the tag. What the lock is to hold, and how each index's recorded layout keeps the index's derived
-data out of it, is designed in `../roadmap/format-freeze.md`.
+## 3. Versions and mismatches
 
-## Dumps
+There are two versions in a database directory, and a third in a dump file.
 
-`elmdb dump <dir> <file>` writes one moment of a database to a new file, and `elmdb load <file> <dir>` makes a new
-database of it (`crates/elmdb/src/dump.rs`). The file names no key or stored value: it holds the schema and the primary
-data as loads (`Load`), so a database crosses a change to format 1's layout by a dump from the build before the change
-and a load by the build after it. That is how our databases are converted once, on a copy, while the format is 1.
+| Version | Value | Where it is |
+| --- | --- | --- |
+| Hardwood format | 1 | The headers of `data` and of each journal segment (`HARDWOOD_FORMAT_VERSION`) |
+| Database format | 1 | `format_version` in [`meta`](#5-meta) (`DB_FORMAT_VERSION` in [commit/mod.rs][commit]) |
+| Dump format | 1 | The dump file (`DUMP_FORMAT_VERSION` in [dump.rs](../../crates/elmdb/src/dump.rs)) |
 
-- The file: the 8 bytes `ELMDBDMP`, a u32 dump version (1), a u32 length and the schema's canonical JSON (length 0:
-  none), then each load as a u32 length and its msgpack with named fields, then a u32 `0xFFFFFFFF`, a u64 load
-  count and a u64 sequence, the dumped database's last commit's, all little-endian. A load's last commit is numbered
-  past that sequence, and tells a reader from before it to start over (`engine.md`, changedSince), so no
-  position read from the dumped database at or before the dump is answered from the new numbering. One read from it
-  after the dump, were it written to since, could be. A file that ends after the count, as a build before the
-  sequence makes it, loads with none to number past; a dump with the sequence doesn't load into such a build, which
-  reads no bytes after the count.
-- The loads, in the order a load applies them: each entity in the order it was made, with every field it holds, the
-  engine's own (`shortCode`, `trashedAt`, ...) among them; each relation in the order it was made, under its id; each
-  embedding (`p/q`); each sequence (`p/s`), last, so a numbering goes on where it was.
-- Export spill-sorts only entity/relation identifiers, then emits one complete load at a time from the same snapshot.
-  Embeddings and sequences are visited directly. Scratch has a per-sorter 8 MiB spill threshold plus row/buffer
-  overhead; one load's decoded fields or embedding still needs its own memory. Original u64 creation order, field
-  order and dump bytes are preserved. Export scratch needs writable temporary storage and follows the cleanup
-  limitations in `engine.md`, Recovery resources.
-- A load applies unchecked batches in a private database in the destination directory, using at most 1,000 loads
-  or 8 MiB of encoded frames per batch plus the largest frame. Decoded values and rebuild state have separate
-  workload-dependent costs. It validates the footer/count and refuses trailing bytes, rebuilds derived data, then
-  closes and publishes the complete database without replacing any existing file. The destination is reserved
-  against this process's opens and publishers; coordinate its ownership across processes. Before publication,
-  failure removes only private staging files, leaving unrelated destination files intact and permitting retry.
-  A publication-sync error reports that the complete database is visible; never delete or overwrite it blindly.
-  Unix syncs affected directories; Windows requests write-through publication. A dump that fails removes its file.
-  The data's violations of schema rules remain `check()`'s to report, as after any unchecked load; a value outside the
-  value spec (`VALUE_INVALID`) or past `MAX_VALUE_BYTES` of msgpack (`VALUE_TOO_LARGE`) is no such violation, and
-  refuses the load.
-  An abruptly killed process can leave an unpublished `.elmdb-load-*` directory. A retry starts new private staging
-  and never adopts the partial database. Remove abandoned staging only after confirming its owner has stopped and
-  coordinating exclusive destination ownership; preserve unrelated files.
-- A load of a dump, dumped again, is byte-identical to it but for the last commit's sequence, which is the loaded
-  database's and comes after the dumped one's.
+Each is 1 until a release has users. Until then a change to a format is made in place, here and in the code, and raises no
+number: a database from before the change is made again, not opened.
 
-The dump version is the file's, not the stored format's: it moves only when `Load` does.
+Elmdb opens a database only if both versions are the ones it was built with. It has no code that converts another version.
+[Moving data](api-decisions.md#moving-data) describes the way over a dump.
 
-## Beside the data file
+| What is found | Error |
+| --- | --- |
+| No `data` and no `data.mdb`, opened read-only or as an existing database | `NO_DATABASE` |
+| `data.mdb`, and `data` is absent, empty or not Hardwood's: an LMDB database | `WRONG_FORMAT` |
+| `data` starts with other bytes than Hardwood's | `NOT_A_DATABASE` |
+| `data` or a journal segment has another Hardwood version | `WRONG_FORMAT` |
+| A header is cut short, or its checksum, page size, database ID or segment number is wrong | `CORRUPTED` |
+| No trees, opened read-only or as an existing database | `NO_DATABASE` |
+| Trees, but no `meta` tree: another program's Hardwood database | `CORRUPTED` |
+| `format_magic` or `format_version` is missing, or the magic is another | `CORRUPTED` |
+| `format_version` is not 1 | `WRONG_FORMAT` |
+| One of the eight trees that every database has is missing | `CORRUPTED` |
 
-A database's directory holds LMDB's two files, `data.mdb` and `lock.mdb`, and elmdb's own (`store/record.rs`):
+An empty or all-zero `data` is a creation that was cut short. Opening for writing finishes it, and opening read-only gives
+`NOT_A_DATABASE`. The newest journal segment may be unfinished in the same way. The checks are `preflight_open_dir` in
+[store.rs](../../crates/elmdb-hardwood/src/store.rs), then `open_existing_db_ro` and `validate_meta_format` in
+[open.rs][open]. A directory given to `replaceWith` must have the same magic and version
+([db/replace.rs](../../crates/elmdb/src/db/replace.rs)).
 
-| File | What it holds |
-|---|---|
-| `synced` | the record of the last commit the grouped mode knows to be on disk (`engine.md`, Durability): two slots of 4096 bytes, written in turn in place, each the 8 bytes `elmdbsyn`, a u32 version (1), then little-endian the count of records written, the mode (1 grouped, 2 synced each commit, 3 unsynced), the state (1 kept, 2 failed), the LMDB transaction of the commit, that commit's 136-byte meta page body as LMDB writes it, a SHA-256 of its root pages and of each named database's root, a SHA-256 of the boot it was written in or zeros for none, the notice of a restore no caller has said it read: a byte saying what the u64 after it is, 0 nothing, 1 the LMDB transaction a restore took the database to, until the open that made it reads that commit's sequence, 2 that sequence (an elmdb that knows 0 and 1 alone reads 2 as no notice), and a SHA-256 of all of it. The slot of the higher count that reads is the record |
-| `synced.restored` | the two meta pages the first restore wrote over, as they were |
-| `open.lock` | nothing: locked shared by every open for as long as it is open |
-| `synced.lock` | nothing: locked by the one reading or writing the record, and by an open as it decides what to open at |
-| `writer.lock` | nothing: on macOS, locked by the writer inside a write transaction (`store/writers.rs`) |
-| `grouped.lock`, `ordered.lock`, `unsynced.lock` | nothing: locked shared by each writable open of the grouped mode, `syncEachCommit` and `syncs: false`, for as long as it is open; a writable open of another mode is refused while one is held (`MODE_MISMATCH`) |
+Two kinds of index have a stamp of their own, because their layout can go stale while the database format stays the same:
+[order indexes](#84-order) and [rank indexes](#87-rank).
 
-A handle that listens for other processes' commits files a mailbox in the directory `wake/` (`store/wake.rs`): a
-FIFO on Unix, and on Windows a file naming an event. A backup stages its copy in its target as `.elmdb-backup-*`,
-holds the target's `synced.lock`, making it where it isn't, and once the copy is published removes the target's
-`synced` and `synced.restored`, which describe the file it replaced (`store/backup.rs`). Every open makes
-`synced.lock` and `open.lock` as it decides, before it reads the data file, and leaves them where it is refused, so
-neither says the data file beside it is elmdb's: a backup reads that from the file itself, whose main tree names
-elmdb's database.
+## 4. Trees
 
-A record of another version reads as no record. The record names an LMDB transaction and a meta page, so a file put
-in place of the data file that the record's commit and root pages don't match is opened as it is, a record that
-says `failed` excepted, which is refused. The record is written to two slots in turn, each whole, so one always
-reads: a file holding two written slots of which neither reads is refused as damaged (`CORRUPTED`), naming the file
-to move aside (`store/record.rs`).
+A tree is an ordered map from byte strings to byte strings.
 
-## LMDB
+| Tree | Holds | Key |
+| --- | --- | --- |
+| `meta` | Versions, the schema, counters, cursors | Text |
+| `ext_id` | External ID to entity | Text |
+| `entities` | Rows | 8 BE |
+| `blobs` | Large fields | 10 bytes |
+| `relations` | Relation edges | 8 BE |
+| `embeddings` | Exact vectors | 16 bytes |
+| `sequences` | ID counters and named counters | Tagged |
+| `adj` | Adjacency, reverse references, type membership | Tagged |
+| `feed` | Changes, for projections that catch up | 10 bytes and text |
+| `idx/<index id>/<generation>` | One index. Both numbers are decimal | Tagged |
 
-elmdb runs on heed's LMDB: upstream `mdb.master` plus one patch. Its files record LMDB's data version 1, and LMDB
-1.0's record 3; neither opens the other's. Format 1 is on this LMDB; a move to 1.0 would be crossed by a dump
-from the last build on 0.9 and a load into the first on 1.0 (`../roadmap/format-freeze.md`).
+The first eight are created with the database (`SYSTEM_SUBDB_SPECS` in [open.rs][open]). The storage adapter creates `feed`
+with the first change that it records. `index_tree_name` in [catalog.rs][catalog] names an index's tree.
 
-| Patch | What | Upstream |
-|---|---|---|
-| ITS#10395 | several nested read transactions inside a write transaction | reported, not merged |
+`entities` and `relations` have integer keys. The storage traits take such a key in the byte order of the machine, and the
+adapter stores it as 8 BE (`encode_int_key_be` in [kv.rs](../../crates/elmdb-hardwood/src/kv.rs)).
 
-Its base trails upstream: on 2026-10-24 heed 0.23.0's LMDB sat on upstream's 2026-04-27 commit, without ten later
-fixes, among them ITS#10642 (`mdb_subdb_adjust` alignment) and ITS#10643 (page counts when deleting DUPSORT records).
-Neither reaches elmdb: `mdb_subdb_adjust` isn't in heed's LMDB at all, and both concern DUPSORT sub-databases, which
-elmdb doesn't use (`docs/evidence/phase-1.md`). The `lmdb upstream` workflow fails each week upstream has a commit nobody here has read (`scripts/lmdb-upstream.py`), and a fix elmdb needs goes to
-Meilisearch's fork as a rebase request or a pull request.
+A tree's name has at most 1024 bytes, and a key at most 960 KiB (`MAX_TREE_NAME_BYTES`, `MAX_KEY_BYTES`). Names that begin
+with a zero byte are Hardwood's, such as `\0cursors`. Elmdb can't create one (`validate_tree_name` in [layout.rs][layout]).
+
+`PRIMARY_TREES` in [layout.rs][layout] also has the names `catalog`, `adj_out`, `adj_in`, `adj_by_kind`, `ref_in`,
+`type_list` and `counters`. They are reserved, and nothing writes them.
+
+**Rebuilding an index.** A rebuild fills a tree with the next generation while searches use the old one. One commit then
+changes `tree_gen` in the schema and drops the old tree (`swap_index_tree` and `swap_index_tree_chunked` in
+[schema_ops.rs](../../crates/elmdb-engine/src/commit/schema_ops.rs)). A rebuild in several commits lists its tree in
+`staging_trees`. If it is cut short, the next open for writing drops that tree (`reclaim_staging_trees`).
+
+## 5. `meta`
+
+| Key | Value | Written |
+| --- | --- | --- |
+| `format_magic` | `ELMDB` and three zero bytes | At creation |
+| `format_version` | 4 LE: 1 | At creation |
+| `dataset_id` | 16 random bytes | At creation |
+| `schema` | [JSON](#51-the-schema) | With each schema change and each rebuild of an index |
+| `schema_epoch` | 8 LE. It replaces `epoch` of the JSON when the schema is read | With `schema` |
+| `commit_seq` | 8 LE: the Seq of the last commit that wrote this key | With each commit of a transaction, a counter or `schema`. Other index maintenance leaves it alone, and so do embeddings written outside a transaction |
+| `maint_seq` | 8 LE: rises with each commit that writes an index. Absent means 0 | With each such commit (`bump_maint_seq`) |
+| `idx_state:` and the `IndexId`, 4 BE | [State of an index](#81-the-state-of-an-index) | By a build or a drain |
+| `staging_trees` | JSON list of the names of unfinished trees. Absent when there are none | By a rebuild in chunks |
+| `staging_attempt` | 8 BE: the number of the last rebuild in chunks. An older one that finds another number stops | By a rebuild in chunks |
+| `tree_manifest` | The names of the index trees | When such a tree is created or dropped |
+| `replacement_epoch` | 8 BE: how often the content was replaced as a whole. Absent means 0 | By a replacement, `clear` or `reset` |
+| `cursor_epoch` | 8 BE, random: the generation that page cursors belong to. Absent means 0 | By a replacement, `clear` or `reset` |
+| `hook_catalog` | JSON of `HookCatalog`: which type each name stood for before the replacement, for hooks that were bound to it. Read only if `replacement_epoch` is not 0 | By a replacement |
+| `feed_deleted_through` | Seq, 8 BE: the newest commit whose feed entries were deleted | When the feed is pruned, and by a replacement, `clear`, `reset`, a backup or a load |
+| `cursor_env/` and a name | [A projection's cursor](#92-cursors) | With each move of the cursor |
+| `cursor_rev_hwm` | 8 BE: the highest revision that any cursor has had | With each move of a cursor |
+
+The keys are constants in [commit/mod.rs][commit], [layout.rs][layout], [cursors.rs](../../crates/elmdb-hardwood/src/cursors.rs)
+and [hook_catalog.rs](../../crates/elmdb-storage/src/hook_catalog.rs). `finish_open_under_write_lock` in [open.rs][open]
+writes those of a new database.
+
+`tree_manifest` has a count of 4 BE, then for each name in sorted order a length of 4 BE and the name's bytes
+(`encode_tree_manifest` in [layout.rs][layout]). The key is absent when the list would be empty.
+
+### 5.1 The schema
+
+`schema` is the JSON of `CompiledSchema` in [catalog.rs][catalog].
+
+| Field | Holds |
+| --- | --- |
+| `epoch` | Rises with each change of the schema |
+| `next_type_id`, `next_rel_kind_id`, `next_index_id` | The next ID to give |
+| `types` | `TypeDef`: `id`, `name`, `archived`, `additional_fields`, `may_hold_extras`, `short_code`, `change_order`, `declared_by`, `next_field_id`, `fields` |
+| `types[].fields` | `FieldDef`: `id`, `name`, `kind`, `optional`, `nullable`, `archived` |
+| `relations` | `RelKindDef`: `id`, `name`, `archived`, `cardinality`, `acyclic`, `weighted`, `endpoints`, `declared_by` |
+| `indexes` | `IndexDef`: `id`, `name`, `type_id`, `tree_gen`, `kind` |
+| `retained_vectors` | `IndexDef` of dropped vector indexes whose embeddings are kept. Absent when there are none |
+
+Rows, edges and indexes name types, fields and relations by ID alone. So a rename changes this JSON and no row, unless a type
+is renamed with `rewriteIds`, which also changes external IDs. An archived type, field or relation keeps its ID.
+
+The kinds of an index (`IndexKind`):
+
+| Kind | Settings |
+| --- | --- |
+| `Value` | `fields`, `unique`, `store_ext_id`, `include`, `preview_field` |
+| `Order` | `field`, `locale`, `store_ext_id` |
+| `Text` | `fields`, each with a weight |
+| `Trigram` | `fields` |
+| `Vector` | `fields`, `dims`, `quantization` |
+| `Rank` | `relations`, `weighted` |
+
+## 6. Primary state
+
+Every index can be rebuilt from what this section describes.
+
+### 6.1 `ext_id`
+
+The key is the external ID, 1 to 256 bytes of UTF-8. The value is the `EntityKey`, 8 LE.
+
+### 6.2 `entities`
+
+The value is a `PackedRow`, written by `encode_row` in [row.rs][row]. It has a header, the external ID and a payload.
+
+| Header, 40 bytes | |
+| --- | --- |
+| 0..2 | `TypeId`, LE |
+| 2..4 | Flags, LE |
+| 4..6 | Number of declared fields, LE. Fields in `blobs` count too |
+| 6..8 | Length of the external ID, LE |
+| 8..16 | Seq of the commit that last changed the row, LE |
+| 16..24 | When the entity was created, i64 LE, milliseconds since 1970 |
+| 24..32 | When it was last changed, i64 LE |
+| 32..40 | When it was trashed, i64 LE. 0 if it isn't in the trash |
+
+| Flag | Meaning |
+| --- | --- |
+| `0x01` | The entity is in the trash |
+| `0x04` | At least one field, or the undeclared fields, are in `blobs` |
+| `0x08` | The row has undeclared fields |
+| `0x10` | They are in `blobs`. Needs `0x04` and `0x08` |
+| `0x20` | They are in the row and compressed. Needs `0x08`, and excludes `0x10` |
+
+A row with any other flag, or with an impossible combination, is `CORRUPTED`.
+
+The payload follows the external ID:
+
+1. **The directory**: 8 bytes for each declared field, in ascending order of `FieldId`.
+
+   | | |
+   | --- | --- |
+   | 0..2 | `FieldId`, LE |
+   | 2..3 | Zero |
+   | 3..4 | Flags: `0` in the row, `0x01` in `blobs`, `0x02` in the row and compressed |
+   | 4..8 | LE. In the row: where the value starts, counted from the start of the payload. In `blobs`: the uncompressed length |
+
+2. **The undeclared fields**, if there are any and they are in the row: their stored length, 4 LE, then the bytes. If they
+   are compressed the bytes are the uncompressed length, 4 LE, and a zstd frame.
+3. **The values** of the fields in the row, in the order of the directory. A value is a [canonical value](#7-values). A
+   compressed one is the uncompressed length, 4 LE, the compressed length, 4 LE, and a zstd frame.
+
+The undeclared fields are a count, 4 LE, then for each field in the order of its name: the length of the name, 4 LE, the
+name and a canonical value (`encode_extra_map`).
+
+Which form a field gets:
+
+| Constant | Value | Rule |
+| --- | --- | --- |
+| `INLINE_BLOB_THRESHOLD` | 4096 | A longer value goes to `blobs`. The undeclared fields count as one value |
+| `MAX_INLINE_ROW_BYTES` | 16384 | If the values in the row are longer in total, before compression, the largest declared fields go to `blobs` until they fit |
+| `FIELD_ZSTD_THRESHOLD` | 256 | From this length a value in the row is compressed, if that makes it smaller |
+| `MAX_DECOMPRESSED_BYTES` | 64 MiB | The longest value |
+
+### 6.3 `blobs`
+
+The key is the `EntityKey`, 8 BE, and the `FieldId`, 2 BE (`blob_key` in [row.rs][row]). Field 0 holds the undeclared fields,
+since declared fields start at 1.
+
+The value is `00` and the bytes, or `01`, the uncompressed length, 4 LE, and a zstd frame (`compress_blob`). The compressed
+form is used when it is shorter. A read of a row leaves these records alone until it needs the field.
+
+### 6.4 `relations`
+
+The key is the `RelKey`. The value is `PackedEdge` in [row.rs][row]:
+
+| | |
+| --- | --- |
+| 0..2 | `RelKindId`, LE |
+| 2..10 | `EntityKey` of the source, LE |
+| 10..18 | `EntityKey` of the target, LE |
+| 18..26 | Weight, f64. Finite, and never negative zero |
+| 26..34 | When the edge was created, i64 LE, milliseconds since 1970 |
+| 34..35 | `0`: the record ends here. `1`: the edge's `info` follows |
+| 35.. | `info`, a canonical value |
+
+### 6.5 `adj`
+
+These records follow from `entities` and `relations`, and are written in the same commit.
+
+| Tag | Key after the tag | Value |
+| --- | --- | --- |
+| `01` outgoing | Source 8 BE, `RelKindId` 2 BE, `RelKey` 8 BE | Target 8 BE, weight f64 LE |
+| `02` incoming | Target 8 BE, `RelKindId` 2 BE, `RelKey` 8 BE | Source 8 BE, weight f64 LE |
+| `03` by relation | `RelKindId` 2 BE, `RelKey` 8 BE | Empty |
+| `04` referrers | Referenced entity 8 BE, referring entity 8 BE, `FieldId` 2 BE | Empty |
+| `05` live entities of a type | `TypeId` 2 BE, `EntityKey` 8 BE | Empty |
+| `06` trashed entities of a type | `TypeId` 2 BE, `EntityKey` 8 BE | Empty |
+
+The tags are in [commit/mod.rs][commit]. The keys come from `adj_key`, `adj_by_kind_key` and `ref_in_key` in
+[refs.rs](../../crates/elmdb-engine/src/commit/refs.rs) and from `type_membership_key` in
+[ops.rs](../../crates/elmdb-engine/src/commit/ops.rs).
+
+A reference in a list has a referrer record too, one for each referring field and referenced entity. Trash and restore move
+an entity between `05` and `06`. [Trash and relation storage](trash-in-key.md) gives the reasons.
+
+### 6.6 `embeddings`
+
+The key is the `IndexId`, 4 BE, the `EntityKey`, 8 BE, and the number of the chunk, 4 BE. The value is the vector's
+generation, 8 LE, the number of dimensions, 4 LE, and each component as f32 (`primary_emb_key` and `encode_primary_emb` in
+[hnsw/codec.rs][hnsw]).
+
+An entity in the trash keeps its embeddings if its source fields don't change. So do the vectors of a dropped index, under
+its old `IndexId`, as long as `retained_vectors` lists it.
+
+### 6.7 `sequences`
+
+| Key | Value, 8 LE |
+| --- | --- |
+| `01` and `entity` | The last `EntityKey` given |
+| `01` and `rel` | The last `RelKey` given |
+| `02` and a name of at most 128 bytes, without a zero byte | A named counter |
+| `03` and a `TypeId`, 2 BE | The last number used in a generated external ID, `<type name>-<number>` |
+
+The prefixes are in [commit/mod.rs][commit].
+
+## 7. Values
+
+`encode_value` in [value.rs](../../crates/elmdb-wire/src/value.rs) writes a canonical value: a tag, then its content.
+
+| Tag | Type | Content |
+| --- | --- | --- |
+| 0 | Null | None |
+| 1, 2 | False, true | None |
+| 3 | Integer | i64 LE |
+| 4 | Float | f64. Finite, and never negative zero |
+| 5 | Timestamp | Milliseconds since 1970, i64 LE, and nanoseconds within the millisecond, 4 LE |
+| 6 | Reference | `EntityKey`, 8 LE |
+| 7 | Dangling reference | Length 4 LE, external ID |
+| 8 | String | Length 4 LE, UTF-8 |
+| 9 | Bytes | Length 4 LE, bytes |
+| 10 | Array | Length 4 LE of all that follows, count 4 LE, values |
+| 11 | Object | Length 4 LE of all that follows, count 4 LE, then for each entry the key's length 4 LE, the key and a value |
+
+The keys of an object are sorted and distinct. Values nest to a depth of at most 64.
+
+**Numeric keys.** An index orders integers and floats together, by a key of 10 bytes (`encode_numeric_index_key`). The first 8
+are the nearest f64, BE, with its sign bit flipped, or with all bits flipped if it is negative. The last 2 are what
+an integer differs from that f64, BE, plus `0x8000`. So 5 and 5.0 have the same key, and integers beyond 2^53 stay distinct.
+
+## 8. Indexes
+
+Each index has one tree. An index holds only live entities: an entity that goes to the trash leaves all of them.
+
+### 8.1 The state of an index
+
+The value of `idx_state:` in `meta` is the JSON of `BuildState` in [state.rs](../../crates/elmdb-projections/src/state.rs):
+
+| JSON | Meaning |
+| --- | --- |
+| Absent, or `"Ready"` | The index can be read |
+| `{"Building":{"built_up_to":…,"high_water":…}}` | A build has reached the first `EntityKey` and ends at the second. Commits keep the entities outside this range current |
+| `{"Rebuilding":{"built_up_to":…,"high_water":…}}` | The index has to be rebuilt. Commits leave it alone |
+| `{"Degraded":{"code":…,"message":…}}` | The build failed repeatedly and is paused |
+| `{"Failed":{"code":…,"message":…}}` | The data doesn't allow the index, such as duplicates in a unique one |
+| `"RankCellsV3Ready"` | Ready. Only for a rank index, which has [score cells](#87-rank) |
+
+### 8.2 Value and unique
+
+`value/codec.rs` and `value/maintain.rs` in [`elmdb-projections`](../../crates/elmdb-projections/src/value/mod.rs).
+
+| Tag | Key after the tag | Value |
+| --- | --- | --- |
+| `01` | One part for each field, `EntityKey` 8 BE | Empty, the external ID if `store_ext_id` is set, or a [covering value](#83-covering) |
+| `06` | SHA-256 of all fields, 32 bytes, `EntityKey` 8 BE | Empty |
+
+There is one `01` record for each live entity. A missing field counts as null. A list is one value, so an index has no record
+for each element.
+
+A part starts with a byte that says its type, and orders by type first:
+
+| Byte | Type | Content |
+| --- | --- | --- |
+| `00` | Null | None |
+| `01` | Boolean | `00` or `01` |
+| `02` | Number | [Numeric key](#7-values), 10 bytes |
+| `03` | Timestamp | Milliseconds with the sign bit flipped, 8 BE, and nanoseconds, 4 BE |
+| `04` | Reference | `EntityKey`, 8 BE |
+| `05`, `06`, `07` | String, dangling reference, bytes | Text form |
+| `08` | Array | Text form of its elements. Each is `01` and the element. `00` ends the list |
+| `09` | Object | Text form of its entries. Each is `01`, the key and the value. `00` ends the list |
+
+**Text form** is at most the first 240 bytes (`MAX_VALUE_PART_BYTES`). In them `00` becomes `00 FF`. `00 00` ends a whole
+value, and `00 01` one that was cut. No further fields follow a part that was cut, so records with the same start are ordered
+by `EntityKey`. Where a part was cut, a reader compares the rows.
+
+**Uniqueness.** Two entities conflict if they have the same parts and nothing was cut. If something was cut, the `06` record
+decides: it has the hash of the whole values, and only an entity of a unique index whose parts were cut has one. A match of
+the hashes is confirmed on the rows. A null in any field exempts the entity (`check_and_insert_unique_hash`).
+
+### 8.3 Covering
+
+An index with `include` stores fields with each `01` record, so that a list can be shown without reading rows. It always has
+`store_ext_id` set. The value has at most 900 bytes (`encode_covering_value` and `COVERING_INLINE_LIMIT` in
+[covering.rs](../../crates/elmdb-projections/src/value/covering.rs)):
+
+| Size | |
+| --- | --- |
+| 1 | Flags |
+| 2 LE | Length of the external ID |
+| | The external ID |
+| 2 LE | Number of included fields |
+| | For each field, in the order of `include`, its state |
+
+| Flag | Meaning |
+| --- | --- |
+| `0x01` | Always set: the first version of this value |
+| `0x02` | At least one field is not here, and has to be read from the row |
+| `0x04` | The row has undeclared fields |
+| `0x08` | The preview is shorter than `preview_field` allows |
+
+| State | Then |
+| --- | --- |
+| `00` | Nothing: the row doesn't have the field |
+| `01` | The canonical value |
+| `02` | Nothing: the field has to be read from the row |
+| `03` | Length 2 LE and the start of the string, as UTF-8. The whole has to be read from the row |
+
+A field that can't fit by itself is left out at once. If the rest is still too long, the preview field goes first, provided
+that it is longer than its preview. Then the largest fields go.
+
+### 8.4 Order
+
+[order.rs](../../crates/elmdb-projections/src/order.rs) orders strings as a locale does.
+
+| Tag | Key after the tag | Value |
+| --- | --- | --- |
+| `00` | None | The stamp, 32 bytes |
+| `01` | Text form of the sort key, `00` or `01` for whole or cut, `EntityKey` 8 BE | Empty, or the external ID if `store_ext_id` is set |
+| `02` | `EntityKey` 8 BE: the field is missing, null or no string | The same |
+
+The sort key is what ICU's collator gives, at most 240 bytes. In it `00` becomes `00 FF`, and `00 00` ends it.
+
+The stamp is a SHA-256 over the name of the collator's version, the locale, the version of this layout, the limit of 240 and
+the sort keys of 24 test strings (`compute_stamp`). So it changes when the collator would order differently. An index whose
+stamp differs is not read. Opening for writing marks it `Rebuilding`, and index maintenance rebuilds it. An index with no
+records, of a type with no entities, only gets the new stamp (`mark_mismatched_order_indexes_rebuilding` in
+[registry.rs](../../crates/elmdb-projections/src/registry.rs)).
+
+### 8.5 Text
+
+[text/codec.rs](../../crates/elmdb-projections/src/text/codec.rs). A bucket is 128 entities: `EntityKey >> 7`. The offset in it
+is the low 7 bits. A varint has 7 bits in each byte, the lowest first, and the high bit set in all but the last.
+
+| Tag | Key after the tag | Value |
+| --- | --- | --- |
+| `00` | None | Number of documents 8 LE, total weighted length 8 LE, number of fields 2 LE, and the total length of each field 8 LE. Absent when there are no documents |
+| `01` | Term | Number of documents 4 LE, highest weighted frequency 4 LE |
+| `02` | Term, `00`, bucket 8 BE | Postings |
+| `03` | `EntityKey` 8 BE | The document's terms |
+| `04` | Bucket 8 BE | The documents' weighted lengths |
+| `05` | Term, `00`, bucket 8 BE | Positions |
+
+**Postings** (`PostingBlock`): highest weighted frequency 4 LE, highest offset, number of postings, first offset, bits for each
+delta, bits for each frequency, one byte each. Then the differences between offsets, without the first, and then the weighted
+frequencies. Both lists are packed in as many bits as the header says, lowest bit first, and each fills whole bytes.
+
+**The document's terms** (`StoredDoc`): `00` and the content, or `01`, the uncompressed length, 4 LE, and a zstd frame. The
+second form is for a content of 128 bytes or more that gets smaller. In the content each number is a varint: weighted length,
+number of fields, length of each field, number of terms. Then for each term in sorted order: its length, its bytes, its
+weighted frequency, the number of fields it is in, and for each of these fields one byte for its place in the index's list of
+fields, and the positions.
+
+**Weighted lengths** (`encode_length_block`): number of documents, bits for each length, one byte each. Then each offset, one
+byte, and the packed lengths.
+
+**Positions** (`PosBlock`): number of documents, 1 byte. For each document its offset, 1 byte, and where its content starts after
+this list, 4 LE. The content is the number of fields as a varint, and for each field one byte for its place and the positions.
+
+A list of positions is a count, then for each position a varint: twice the distance from the one before, plus 1 if the term
+covers more than one word there. In that case a varint with the number of words follows.
+
+Words come from charabia. A term longer than 128 bytes is not indexed. Elements of a list are 64 positions apart. The crates
+whose output is stored are required at exact versions, which `cargo xtask check-exact` holds.
+
+### 8.6 Trigram
+
+[trigram.rs](../../crates/elmdb-projections/src/trigram.rs). A trigram is three characters after case folding, as UTF-8.
+
+| Tag | Key after the tag | Value |
+| --- | --- | --- |
+| `01` | Trigram, `00`, `EntityKey >> 16` 8 BE | The low 16 bits of the entities, as a serialized Roaring bitmap |
+| `02` | Trigram | Number of entities, 4 LE |
+| `03` | `EntityKey` 8 BE | The entity's trigrams: count 4 LE, then for each in sorted order its length, 1 byte, and its bytes |
+| `04` | `EntityKey` 8 BE | Empty. The entity has more than 16384 trigrams, and only the first 16384 are here |
+
+The entities with a `04` record are candidates of every search, which then checks their rows.
+
+### 8.7 Rank
+
+[rank/codec.rs](../../crates/elmdb-projections/src/rank/codec.rs) stores PageRank scores and what is left to settle.
+
+| Tag | Key after the tag | Value |
+| --- | --- | --- |
+| `00` | None | Settings and totals |
+| `01` | `EntityKey` 8 BE | Score f64, residual f64, sum of outgoing weights f64 |
+| `02` | Indexed score, 8 bytes, `EntityKey` 8 BE | Empty |
+| `03` | Bucket of the residual, 2 bytes, `EntityKey` 8 BE | Empty. Only if the residual's size is above epsilon |
+
+Settings and totals:
+
+| | |
+| --- | --- |
+| 0..8 | Damping, f64 |
+| 8..16 | Epsilon, f64 |
+| 16..24 | Number of entities, LE |
+| 24..40 | Error balance, i128 LE, in units of 2^-48 |
+| 40..41 | `1` once a drain has settled the scores, `0` before. Any other value is `CORRUPTED` |
+| 41..49 | 64 bits, LE. A bit is set if a cell that maps to it has a score that differs from its indexed one |
+| 49.. | For each set bit, from the lowest: how many such scores there are, 8 LE |
+
+**Cells.** A score that changes a little keeps its `02` key: the key holds the score that the entity had when it entered its
+cell. A cell is the range of scores that are the same when rounded to 9 bits after the leading one
+([cells.rs](../../crates/elmdb-projections/src/rank/cells.rs)). Of the f64 so rounded, bits 43 to 48, all flipped, are the number of
+the cell's bit in the settings. A node whose score differs from its indexed one has 32 bytes, and ends with the indexed score,
+f64. A node whose sum of weights is not exact has 40 bytes: the indexed score and a bound of the error, both f64.
+
+The score in a key is an f64 made sortable as in a [numeric key](#7-values), then with all bits flipped, BE. So the highest score
+comes first. The bucket is the 16 bits after the sign of the residual, all flipped, BE. So the largest comes first
+(`inv_sortable_f64`, `inv_dirty_bucket`).
+
+### 8.8 Vector
+
+[hnsw/codec.rs][hnsw] stores an HNSW graph over the vectors in [`embeddings`](#66-embeddings). A tree has room for two graphs,
+so that a compaction can fill one while searches use the other. The top bit of a node's ID says which graph it is in.
+`FFFFFFFF` is no node.
+
+Of the two nodes in an `03` record, only the one in a graph that has the vector counts. The other can be left over from a graph
+that a compaction deleted. A vector with an `02` record is in no graph and has `FFFFFFFF` twice.
+
+| Tag | Key after the tag | Value |
+| --- | --- | --- |
+| `00` | None | Settings, 120 bytes |
+| `01` | Node 4 BE | A node |
+| `02` | `EntityKey` 8 BE, chunk 4 BE | `01` and the vector's generation, 8 LE. The vector is not in the graph yet |
+| `03` | `EntityKey` 8 BE, chunk 4 BE | Its node in graph 0, 4 LE, in graph 1, 4 LE, and the generation, 8 LE |
+| `04` | Graph, 1 byte, and the first 16 bytes of the SHA-256 of a stored vector | The node with that vector, 4 LE |
+| `05` | Node 4 BE | Number of live vectors that share the node, 4 LE |
+| `05` | Node 4 BE, `EntityKey` 8 BE, chunk 4 BE | The generation of one of them, 8 LE |
+
+Settings (`HnswMeta`):
+
+| | |
+| --- | --- |
+| 0..4 | Dimensions, LE |
+| 4..5 | Quantization: `1` SQ8, `2` F16, `3` F32, `4` SQ4 |
+| 5..13 | Seed of the levels, LE |
+| 13..21 | The next generation, LE |
+| 21..29 | Number of `02` records, LE |
+| 29..62 | The graph in use |
+| 62..63 | Compaction: `0` none, `1` nothing copied yet, `2` copying, `3` deleting the old graph |
+| 63..96 | The graph being filled. This and what follows is zero unless compaction is `1` or `2` |
+| 96..108 | The last vector copied: `EntityKey` 8 LE, chunk 4 LE |
+| 108..120 | The last vector to copy, in the same form |
+
+A graph is 33 bytes: next node 4 LE, entry point 4 LE, highest level 1, live nodes 8 LE, dead nodes 8 LE and live vectors 8 LE.
+
+A node (`PackedHnswNode`) is `EntityKey` 8 LE, chunk 4 LE, generation 8 LE, level 1, shared 1 (`0` or `1`), parent 4 LE,
+number of children 1, the stored vector, and the number of layers 1. Then for each layer the number of neighbors, 2 LE, and
+each neighbor, 4 LE.
+
+Distances are cosine, so a stored vector is scaled to length 1 (`QuantVec::encode` in
+[quant.rs](../../crates/elmdb-vec/src/quant.rs)):
+
+| Quantization | Bytes |
+| --- | --- |
+| SQ8 | `1`, minimum f32, step f32, dimensions 4 LE, one byte for each component |
+| SQ4 | `4`, the same three, half a byte for each component. The first of two is in the low half |
+| F16 | `2`, dimensions 4 LE, 2 LE for each component |
+| F32 | `3`, dimensions 4 LE, f32 for each component |
+
+## 9. The change feed and cursors
+
+### 9.1 `feed`
+
+[feed.rs](../../crates/elmdb-hardwood/src/feed.rs) has one record for each entity that a commit changed, written in that commit.
+
+| Key | Value |
+| --- | --- |
+| Seq 8 BE, `TypeId` 2 BE, external ID | `01` if the entity was destroyed, else `02` |
+
+A new, changed or removed edge records the entities at both of its ends, unless they were destroyed. Records are deleted
+once every cursor is past them, and once Hardwood's journal no longer reaches back to their commit, cursor or not. While there
+is no cursor, about the newest 65,536 are kept (`prune_feed_below_tx`, `prune_unretained_feed_maint`). `feed_deleted_through` in
+`meta` says how far this has come. A reader that is behind that point has to start over.
+
+### 9.2 Cursors
+
+`cursor_env/<name>` in `meta` has the state of a named projection. The name has 1 to 256 bytes, without a zero byte
+(`encode_envelope` in [cursors.rs](../../crates/elmdb-hardwood/src/cursors.rs)):
+
+| Size | |
+| --- | --- |
+| 1 | Version of this record: `1` |
+| 1 | Flags: `0x01` a key follows, `0x02` a pass, `0x04` a pin |
+| 8 LE | Revision. Rises with each move |
+| 4 LE | Version that the projection gave |
+| 8 BE | Position: the Seq up to which it has processed changes |
+| 4 LE and text | If `0x01`: where it stopped within a commit, as `<TypeId, 4 hexadecimal digits>@<Seq, 16 hexadecimal digits>:<external ID>`. The Seq is that of the snapshot in which it read. Older versions wrote no `@` and Seq |
+| 8 BE | If `0x02`: Seq at which its full pass started |
+| 8 BE | If `0x04`: the Seq that Hardwood's own cursor of this name has |
+
+Hardwood keeps the journal back to its cursors, in its tree `\0cursors`. That cursor is at the pass while there is one,
+and otherwise at the position. `cursor_rev_hwm` keeps revisions rising after a cursor is deleted.
+
+## 10. What a copy carries
+
+A backup copies the trees of a database into a new one. `replaceWith` copies them over the content of an open one, and `clear`
+or `reset` empties an open one. None keeps `feed` or an unfinished index tree. The rest differs
+([replace.rs](../../crates/elmdb-hardwood/src/replace.rs), [db/replace.rs](../../crates/elmdb/src/db/replace.rs)):
+
+| | Backup | `replaceWith` | `clear`, `reset` |
+| --- | --- | --- | --- |
+| Entities, relations, indexes | Copied | From the source | None |
+| `format_magic`, `format_version`, `dataset_id` | Copied | From the source | Kept |
+| `schema` | Copied | From the source | Kept |
+| `replacement_epoch` | 0 | One more than before | One more than before |
+| `cursor_epoch` | Kept | New | New |
+| `commit_seq`, `feed_deleted_through` | The backup's own commit | The replacing commit | The replacing commit |
+| `schema_epoch` | The same | The same | Kept |
+| `maint_seq` | The same | The same | Absent |
+| Cursors | None | None | None |
+
+`clear` drops the state of each index too. Absent counts as ready, and order indexes get their stamp again.
+
+A dump is JSON and has none of these layouts. A load keeps each `EntityKey` and `RelKey`, compiles the schema anew and builds
+each index. It restores a cursor only if that cursor had caught up when the dump was made.
+
+[catalog]: ../../crates/elmdb-engine/src/catalog.rs
+[commit]: ../../crates/elmdb-engine/src/commit/mod.rs
+[hnsw]: ../../crates/elmdb-vec/src/hnsw/codec.rs
+[layout]: ../../crates/elmdb-hardwood/src/layout.rs
+[open]: ../../crates/elmdb-engine/src/commit/open.rs
+[row]: ../../crates/elmdb-engine/src/row.rs

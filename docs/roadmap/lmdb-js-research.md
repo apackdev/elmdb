@@ -158,7 +158,7 @@ and document scheduling/cancellation/error behavior. No new API solely because l
 **Question:** what combination of codec, threshold, buffer policy and execution location benefits actual stored fields?
 
 **Source:** lmdb-js `src/compression.cpp`, `write.js` and `open.js`; elmdb
-[format.md](../architecture/format.md), Values, and goal-next Phase 8. This research supplies a comparison to Phase 8;
+[format.md](https://github.com/apackdev/elmdb/blob/4b7cc18e/docs/architecture/format.md), Values, and goal-next Phase 8. This research supplies a comparison to Phase 8;
 it neither starts that paused phase nor overrides its zstd decision without evidence and reconciliation.
 
 **Experiment:** sample field-size/entropy distributions from copied production-shaped data. Compare uncompressed data,

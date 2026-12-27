@@ -1,4 +1,4 @@
-# Confirmed final misses with a matching mutation in elmdb v3. Kept in addition to the PR sample.
+# Confirmed final misses with a matching mutation in elmdb. Kept in addition to the PR sample.
 # A context describes all tied expressions at this column (column_context in mutants-in-diff.py).
 # Add new cases without a context. Only narrow them after reviewing every match on the full diff.
 # Run 50914516599 on #394. Test strict admission directly, since replacing

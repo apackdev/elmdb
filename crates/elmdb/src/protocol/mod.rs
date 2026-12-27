@@ -1,4 +1,4 @@
-//! Clean-room elmdb v2 external protocol types (single source of truth for TypeScript `.d.ts` and JSON Schema).
+//! elmdb's external protocol types (single source of truth for TypeScript `.d.ts` and JSON Schema).
 //!
 //! Every exported wire/JSON boundary type lives here with `#[derive(Serialize, Deserialize)]`.
 //! Raw string-named queries (`QuerySpec`) and schemas (`Schema`) are parsed once into integer-ID
@@ -53,5 +53,5 @@ pub use self::query::*;
 pub use self::reports::*;
 pub use self::schema::*;
 
-/// Canonical `$id` URL for elmdb v2's JSON Schema.
-pub const SCHEMA_LANGUAGE: &str = "https://elmdb.dev/schema/2.json";
+/// Canonical `$id` URL of elmdb's JSON Schema. Its number is 1 until a release has users.
+pub const SCHEMA_LANGUAGE: &str = "https://elmdb.dev/schema/1.json";

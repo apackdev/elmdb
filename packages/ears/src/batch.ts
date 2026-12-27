@@ -6,7 +6,7 @@ export { BatchSlot };
 export type { EntityTarget, LinkOptions };
 
 /**
- * Fluent builder for constructing a single atomic `elmdb-wire` (`EWB2`) binary write batch.
+ * Fluent builder for constructing a single atomic `elmdb-wire` (`EWB1`) binary write batch.
  *
  * Every mutation inside a batch executes in a single Hardwood write transaction and a single FFI crossing.
  * Entities created in the batch return a `BatchSlot` that subsequent `patch`/`link`/`unlink` operations

@@ -32,7 +32,7 @@ const schema = {
 };
 
 test('live watches invalidate selectively, dedup unchanged results, and catch up cross-process commits', (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'elmdb-v2-watch-'));
+  const dir = mkdtempSync(join(tmpdir(), 'elmdb-watch-'));
   let db1 = null;
   t.after(() => {
     try { db1?.close(); } finally {
@@ -41,7 +41,7 @@ test('live watches invalidate selectively, dedup unchanged results, and catch up
   });
   db1 = Database.open(dir, { schema, buildPolicy: 'eager' });
 
-  // Hardwood v3 permits multiple independent handles in the same process.
+  // Hardwood permits multiple independent handles in the same process.
   const db2 = Database.open(dir);
   db2.close();
 
@@ -60,7 +60,7 @@ test('live watches invalidate selectively, dedup unchanged results, and catch up
   assert.equal(db1.watchesSettled(), true);
 
   // Matching Task write dirties the watch immediately!
-  db1.executeWireBatch(buildWireBatch((b) => { b.create('Task', { title: 'Ship v2', done: false }, 't1'); }));
+  db1.executeWireBatch(buildWireBatch((b) => { b.create('Task', { title: 'Ship it', done: false }, 't1'); }));
   assert.equal(db1.watchesSettled(), false);
 
   const future1 = Date.now() + 60_000;
@@ -119,7 +119,7 @@ test('live watches invalidate selectively, dedup unchanged results, and catch up
 });
 
 test('readTrackedWatch / trackedWatchChanged / unregisterTrackedWatch enforce read-only & sync guards', (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'elmdb-v3-tracked-watch-'));
+  const dir = mkdtempSync(join(tmpdir(), 'elmdb-tracked-watch-'));
   let db = null;
   t.after(() => {
     try { db?.close(); } finally {

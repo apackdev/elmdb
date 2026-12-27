@@ -69,7 +69,7 @@ fn make_schema() -> Schema {
 }
 
 #[test]
-fn full_v2_e2e_lifecycle_queries_watches_hooks_backup_dump_load() {
+fn full_lifecycle_queries_watches_hooks_backup_dump_load() {
     let dir = tempdir().unwrap();
     let db = Database::open(
         dir.path(),
@@ -1661,7 +1661,7 @@ fn batch2_map_growth_cross_proc_resize_sidecar_race_opguard_hooks_and_index_disa
     // P2-4: Backup writes & fsyncs `.elmdb-backup` marker and allows BackupInto::Backups overwrite.
     let backup_dir = tmp.path().join("b2_backup");
     db.backup_into(&backup_dir, BackupInto::New).unwrap();
-    assert_eq!(std::fs::read_to_string(backup_dir.join(".elmdb-backup")).unwrap(), "elmdb-v2-backup\n");
+    assert_eq!(std::fs::read_to_string(backup_dir.join(".elmdb-backup")).unwrap(), "elmdb-backup\n");
     db.backup_into(&backup_dir, BackupInto::Backups).unwrap();
 
     db.close().unwrap();
@@ -2491,8 +2491,8 @@ fn batch_b_durability_close_readonly_and_atomic_publish() {
     let tmp = tempfile::tempdir().unwrap();
     let db_dir = tmp.path().join("db");
 
-    // 1. Create a DB with data, sync, and verify hardwood stores `data` with no `synced.v2` sidecar of the
-    //    LMDB versions, while a corrupted `data` header fails closed and restoring it recovers clean.
+    // 1. Create a DB with data, sync, and verify hardwood stores `data`, while a corrupted `data` header
+    //    fails closed and restoring it recovers clean.
     {
         let db = Database::open(&db_dir, OpenOptions::default()).unwrap();
         db.set_schema(&make_schema()).unwrap();
@@ -2506,8 +2506,6 @@ fn batch_b_durability_close_readonly_and_atomic_publish() {
         db.close().unwrap();
     }
     assert!(db_dir.join("data").exists(), "hardwood DB must store primary file `data`");
-    assert!(!db_dir.join("synced.v2").exists(), "hardwood DB must not create LMDB synced.v2 sidecars");
-    assert!(!db_dir.join("synced.v2.lock").exists(), "hardwood DB must not create synced.v2.lock");
 
     let saved_data = std::fs::read(db_dir.join("data")).unwrap();
     std::fs::write(db_dir.join("data"), b"not-a-hardwood-database-header!!").unwrap();
@@ -2524,17 +2522,10 @@ fn batch_b_durability_close_readonly_and_atomic_publish() {
         db.close().unwrap();
     }
 
-    // B3: Read-only open works cleanly without creating sidecar or lock files.
-    let unsafe_dir = tmp.path().join("unsafe_db");
-    {
-        let udb = Database::open(&unsafe_dir, OpenOptions::default()).unwrap();
-        assert!(!unsafe_dir.join("synced.v2.lock").exists());
-        udb.close().unwrap();
-    }
+    // B3: Read-only open works cleanly.
     {
         let ro = Database::open(&db_dir, OpenOptions { read_only: true, ..Default::default() }).unwrap();
         assert!(ro.open_report().restored.is_none());
-        assert!(!db_dir.join("synced.v2.lock").exists());
         ro.close().unwrap();
     }
 
@@ -3000,9 +2991,9 @@ fn pr268_batch2_dump_load_three_tier_extra_f64_roundtrip_and_xproc_watch_settle(
     db.execute_batch(&link_ops).unwrap();
 
     // Archive `legacy` while keeping `additional_fields: true`.
-    let mut schema_v2 = schema_v1.clone();
-    schema_v2.types.get_mut("Node").unwrap().fields.remove("legacy");
-    db.set_schema(&schema_v2).unwrap();
+    let mut evolved_schema = schema_v1.clone();
+    evolved_schema.types.get_mut("Node").unwrap().fields.remove("legacy");
+    db.set_schema(&evolved_schema).unwrap();
 
     // Add large spilled extra field on f-0 while leaving archived declared `legacy = 100` intact!
     let big_extra = "X".repeat(6 * 1024);
@@ -3073,7 +3064,7 @@ fn pr268_batch2_dump_load_three_tier_extra_f64_roundtrip_and_xproc_watch_settle(
     // 2. Item 2.4: Real cross-process `set_schema` (single & back-to-back double bump) settles watches cleanly!
     let xproc_dir = tmp.path().join("xproc_watch_db");
     let db_a = Database::open(&xproc_dir, OpenOptions::default()).unwrap();
-    db_a.set_schema(&schema_v2).unwrap();
+    db_a.set_schema(&evolved_schema).unwrap();
 
     let count_q = QuerySpec {
         source: QuerySource::Type { type_name: "Node".into(), include_trashed: false },
@@ -4027,13 +4018,13 @@ fn stack2_unified_resolve_field_oracle_and_lossless_dump_load_entity_keys_hwm_ar
         other => panic!("expected Float(0.0), got {other:?}"),
     }
 
-    // 2. Legacy v2 LMDB directory is refused with WrongFormat in both read-write and read-only modes!
+    // 2. An LMDB directory is refused with WrongFormat in both read-write and read-only modes!
     let foreign_dir = tempfile::tempdir().unwrap();
-    std::fs::write(foreign_dir.path().join("data.mdb"), b"legacy-lmdb-data").unwrap();
+    std::fs::write(foreign_dir.path().join("data.mdb"), b"lmdb-data").unwrap();
     for read_only in [false, true] {
         let err = Database::open(foreign_dir.path(), OpenOptions { read_only, ..Default::default() })
             .err()
-            .expect("legacy v2 LMDB env must be refused");
+            .expect("an LMDB env must be refused");
         assert_eq!(err.code, ErrorCode::WrongFormat);
     }
 

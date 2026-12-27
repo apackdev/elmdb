@@ -320,7 +320,7 @@ pub(super) enum WriteCmd {
         reply: ReplyTx<Result<CommitReceipt, StorageError>>,
     },
     AbortRoot,
-    // Hardwood v3 in-unit operations
+    // Hardwood in-unit operations
     ChangedSince {
         type_ids: Vec<u16>,
         position: ChangedPosition,

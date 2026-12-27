@@ -2286,7 +2286,7 @@ mod tests {
     }
 
     #[test]
-    fn golden_bytes_packed_row_and_edge_v2() {
+    fn golden_bytes_packed_row_and_edge() {
         let mut fields = BTreeMap::new();
         fields.insert(FieldId(1), CanonicalValue::Int(42));
         let row = PackedRow {
@@ -2504,9 +2504,9 @@ mod tests {
         let enc = encode_row(&row).unwrap();
         let (_, payload_off) = decode_row_header(&enc.row_bytes).unwrap();
 
-        // Unknown row flag (legacy bit 1) and impossible flag combinations all fail closed everywhere.
+        // Unknown row flag (bit 1) and impossible flag combinations all fail closed everywhere.
         let bad_row_flags: &[u16] = &[
-            1 << 1,                                                                 // legacy FLAG_ROW_ZSTD
+            1 << 1,                                                                 // no flag
             FLAG_EXTRA_ZSTD,                                                        // extra_zstd without has_extra
             FLAG_EXTRA_ZSTD | FLAG_HAS_EXTRA | FLAG_EXTRA_SPILLED | FLAG_HAS_BLOBS, // extra_zstd + extra_spilled
             FLAG_EXTRA_SPILLED | FLAG_HAS_BLOBS,                                    // extra_spilled without has_extra

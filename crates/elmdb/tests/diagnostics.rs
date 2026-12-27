@@ -113,7 +113,7 @@ fn engine_never_installs_collector_and_installed_collector_hears_every_operation
     // Phase 2: `wait_durable: true` records `durable` outcome and hardwood auto-expands with zero growths.
     let dir = tempfile::tempdir().unwrap();
     let schema: Schema = serde_json::from_value(json!({
-        "$schema": "https://elmdb.dev/schema/2.json",
+        "$schema": "https://elmdb.dev/schema/1.json",
         "types": {
             "Blob": {
                 "fields": { "payload": { "type": "bytes" } }

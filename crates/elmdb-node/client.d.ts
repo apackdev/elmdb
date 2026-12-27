@@ -1,4 +1,4 @@
-// Clean-room elmdb v3 zero-dependency binary wire batch encoder declarations (`elmdb-wire` EWB2).
+// elmdb's zero-dependency binary wire batch encoder declarations (`elmdb-wire` EWB1).
 
 /** Branded intra-batch entity reference returned by `WireBatchBuilder.create(...)`. */
 export declare class BatchSlot {
@@ -15,7 +15,7 @@ export interface LinkOptions {
 }
 
 /**
- * Fluent builder encoding atomic `elmdb-wire` (`EWB2`) binary batch frames for `Database.executeWireBatch`.
+ * Fluent builder encoding atomic `elmdb-wire` (`EWB1`) binary batch frames for `Database.executeWireBatch`.
  *
  * Each call encodes its values before it returns, so changing an object afterwards does not change the batch. A call
  * that throws adds nothing.

@@ -109,8 +109,8 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
             let old = prior.hook_catalog.as_ref().map_or(0, |c| c.epoch);
             let known = match &next.hook_catalog {
                 Some(c) => c.epoch == old || c.previous_epoch == old,
-                // A legacy writer can replace a dataset without publishing
-                // the outgoing name table. Never rebind from a cached name.
+                // A replacement publishes the outgoing name table, and clearing the
+                // data doesn't. Never rebind from a cached name.
                 None => prior.hook_catalog.is_none() && prior.dataset_id == next.dataset_id,
             };
             if !known {
@@ -364,11 +364,10 @@ pub(super) fn load_schema<R: KvRead>(txn: &R, dbs: &SystemDbs) -> Result<Compile
         .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "missing meta schema"))?;
     let mut schema: CompiledSchema = serde_json::from_slice(&bytes)
         .map_err(|e| ElmdbError::new(ErrorCode::Corrupted, format!("corrupt meta schema: {e}")))?;
-    // Earlier v3 databases have no dataset ID and keep the legacy zero identity.
-    if let Some(id) = txn.get(dbs.meta, b"dataset_id")? {
-        schema.dataset_id =
-            id.as_ref().try_into().map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid dataset ID"))?;
-    }
+    schema.dataset_id = txn
+        .get(dbs.meta, b"dataset_id")?
+        .and_then(|id| id.as_ref().try_into().ok())
+        .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "missing or invalid dataset ID"))?;
     schema.epoch = read_schema_epoch(txn, dbs)?;
     schema.replacement_epoch = read_generation(txn, dbs, b"replacement_epoch")?;
     if schema.replacement_epoch != 0
@@ -379,8 +378,7 @@ pub(super) fn load_schema<R: KvRead>(txn: &R, dbs: &SystemDbs) -> Result<Compile
                 .map_err(|e| ElmdbError::new(ErrorCode::Corrupted, format!("invalid hook catalog: {e}")))?,
         ));
     }
-    // Before cursor_epoch was persisted the fingerprint included the physical fence.
-    schema.cursor_epoch = read_optional_generation(txn, dbs, b"cursor_epoch")?.unwrap_or(schema.replacement_epoch);
+    schema.cursor_epoch = read_generation(txn, dbs, b"cursor_epoch")?;
     Ok(schema)
 }
 

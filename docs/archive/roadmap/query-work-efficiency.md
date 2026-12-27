@@ -8,7 +8,7 @@ Retain indexed filtering, streaming early termination, bounded top-k and project
 only for demonstrated costly queries. Reduce visited entries, materialized rows or returned bytes
 while preserving the exact query contract. No speculative optimizer rewrite is scheduled.
 
-The existing [engine contract](../../architecture/engine.md#reads-plans) and
+The existing [engine contract](https://github.com/apackdev/elmdb/blob/4b7cc18e/docs/architecture/engine.md#reads-plans) and
 [plan algebra](plan-algebra.md) document built behavior: an indexed filter among leading filters can
 drive a type start, matching entries stream to early terminals/limits, bounded sorting retains top-k,
 and row projections return requested fields. First prove whether an affected plan already uses these

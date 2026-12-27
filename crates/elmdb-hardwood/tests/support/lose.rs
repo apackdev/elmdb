@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 /// Words of the lock file, which Hardwood lays out as an array of 64-bit integers.
 const LOCK_LAYOUT_WORD: u64 = 0;
-const LOCK_LAYOUT_V5: u64 = u64::from_le_bytes(*b"hwlock\x05\x00");
+const LOCK_LAYOUT: u64 = u64::from_le_bytes(*b"hwlock\x01\x00");
 const LOCK_GENERATION_WORD: u64 = 3;
 const LOCK_POISONED: u64 = 1 << 63;
 
@@ -38,7 +38,7 @@ pub fn lose<T>(dir: &Path, commits: impl FnOnce() -> T) -> T {
         lock.read_exact_at(&mut bytes, at * 8).expect("read lock word");
         u64::from_ne_bytes(bytes)
     };
-    assert_eq!(word(LOCK_LAYOUT_WORD), LOCK_LAYOUT_V5, "the lock file is laid out as this test knows it");
+    assert_eq!(word(LOCK_LAYOUT_WORD), LOCK_LAYOUT, "the lock file is laid out as this test knows it");
     let poisoned = word(LOCK_GENERATION_WORD) | LOCK_POISONED;
     lock.write_all_at(&poisoned.to_ne_bytes(), LOCK_GENERATION_WORD * 8).expect("fail the session");
     made

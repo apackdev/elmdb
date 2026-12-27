@@ -229,7 +229,7 @@ pub fn apply_deltas<W: KvMut>(
             if old_node.indexed_x != old_node.x {
                 cells::track(&mut budget, old_node.indexed_x, false)?;
             }
-            let old = DirtyKey::queued(budget.layout, k, old_node.r, meta.epsilon);
+            let old = queued_key(old_node.r, k, meta.epsilon);
             update_dirty(txn, db, old, None, false)?;
             meta.node_count = meta.node_count.saturating_sub(1);
         }
@@ -541,8 +541,8 @@ impl<'a> RankWorkingSet<'a> {
     }
 
     /// Bound node loads and stale repairs by `limit`, resuming at the first unseeded key.
-    /// Keeping that exact key handles both layouts, including u64::MAX at a
-    /// bucket boundary. At EOF even an exact fill is a complete frontier.
+    /// Keeping that exact key also handles u64::MAX at a bucket boundary.
+    /// At EOF even an exact fill is a complete frontier.
     pub(super) fn seed_from_dirty<'txn, R: KvRead>(
         &mut self,
         txn: &'txn R,
@@ -564,7 +564,7 @@ impl<'a> RankWorkingSet<'a> {
                 next_dirty = Some(k);
                 break;
             }
-            let ek = DirtyKey::parse(self.budget.layout, &k)?;
+            let ek = parse_dirty_key(&k)?;
             let cached = self.key_to_idx.get(&ek).copied();
             let idx = if let Some(idx) = cached {
                 idx
@@ -584,8 +584,8 @@ impl<'a> RankWorkingSet<'a> {
             let wn = &mut self.nodes[idx.as_usize()];
             // Compare with the on-disk residual, even if a previous push
             // canceled it. The same node can become dirty again before writeback.
-            let original = DirtyKey::queued(self.budget.layout, ek, wn.orig_r, self.eps);
-            let stale = original.as_ref().map(DirtyKey::bytes) != Some(k.as_ref());
+            let original = queued_key(wn.orig_r, ek, self.eps);
+            let stale = original.as_ref().map(<[u8; 11]>::as_slice) != Some(k.as_ref());
             if stale {
                 stale_dirty.push(k.into_owned());
                 wn.repair_dirty = true;
@@ -781,8 +781,8 @@ pub fn drain_pushes_in_txn<W: KvMut>(
             }
             cells::write(txn, db, &mut updated, ek, Some((wn.indexed_x, wn.orig_x)), node)?;
         }
-        let before = DirtyKey::queued(budget.layout, ek, wn.orig_r, eps);
-        let after = DirtyKey::queued(budget.layout, ek, node.r, eps);
+        let before = queued_key(wn.orig_r, ek, eps);
+        let after = queued_key(node.r, ek, eps);
         update_dirty(txn, db, before, after, wn.repair_dirty)?;
     }
     if budget != updated {
@@ -859,7 +859,7 @@ pub fn drain_rank_chunk_with_receipt<S: KvStore, C: Clock>(
     }
 }
 
-/// Drains to the global L1 budget, or to the per-node epsilon for legacy indexes.
+/// Drains to the global L1 budget.
 pub fn flush_rank<S: KvStore, C: Clock>(engine: &Engine<S, C>, index_id: IndexId) -> Result<usize> {
     let mut total = 0usize;
     loop {

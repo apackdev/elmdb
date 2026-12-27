@@ -855,20 +855,15 @@ pub(super) fn bump_maint_seq<W: KvMut>(txn: &mut W, dbs: &SystemDbs, commit_seq:
     Ok((last, next))
 }
 
+/// A counter that stays absent until something first raises it.
 pub(super) fn read_generation<R: KvRead>(txn: &R, dbs: &SystemDbs, key: &[u8]) -> Result<u64> {
-    Ok(read_optional_generation(txn, dbs, key)?.unwrap_or(0))
-}
-
-pub(super) fn read_optional_generation<R: KvRead>(txn: &R, dbs: &SystemDbs, key: &[u8]) -> Result<Option<u64>> {
-    txn.get(dbs.meta, key)?
-        .map(|bytes| {
-            bytes
-                .as_ref()
-                .try_into()
-                .map(u64::from_be_bytes)
-                .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid generation counter"))
-        })
-        .transpose()
+    txn.get(dbs.meta, key)?.map_or(Ok(0), |bytes| {
+        bytes
+            .as_ref()
+            .try_into()
+            .map(u64::from_be_bytes)
+            .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid generation counter"))
+    })
 }
 
 // Readers of a reset database can continue when the entire catalog is

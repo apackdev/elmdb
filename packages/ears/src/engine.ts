@@ -252,7 +252,7 @@ export interface EarsAdmin {
 }
 
 /**
- * Primary instance-scoped EARS v3 engine handle wrapping an `EarsDatabase`.
+ * Primary instance-scoped EARS engine handle wrapping an `EarsDatabase`.
  *
  * Holds zero module-level state: every write, query, hook, and watch is scoped strictly to this instance.
  */
@@ -383,7 +383,7 @@ function asRealUint8Array(value: unknown): Uint8Array | null {
   }
 }
 
-/** Reads the `u32 LE` op count at byte offset `5..9` of an `EWB2` binary wire batch frame. */
+/** Reads the `u32 LE` op count at byte offset `5..9` of an `EWB1` binary wire batch frame. */
 function wireBatchOpCount(payload: Uint8Array): number {
   const real = asRealUint8Array(payload);
   if (
@@ -392,7 +392,7 @@ function wireBatchOpCount(payload: Uint8Array): number {
     || real[0] !== 0x45
     || real[1] !== 0x57
     || real[2] !== 0x42
-    || real[3] !== 0x32
+    || real[3] !== 0x31
   ) {
     return 0;
   }
@@ -418,7 +418,7 @@ function changesIndexes(change: SchemaChange): boolean {
 
 // Multiple engines may share one native database. Keep the savepoint stack
 // and watch ID allocator with that database, while tokens stay wrapper-owned.
-const databaseState = Symbol.for('@elmdb/ears/databaseState/v3');
+const databaseState = Symbol.for('@elmdb/ears/databaseState');
 interface DatabaseState {
   nextWatchId: number;
   readonly cursors: CursorUnitTracker;
@@ -666,7 +666,7 @@ export function prepareNativeDatabase(db: EarsDatabase, wake?: CrossProcessWakeS
   return db;
 }
 
-/** Creates an instance-scoped EARS v3 engine over an open `EarsDatabase`. */
+/** Creates an instance-scoped EARS engine over an open `EarsDatabase`. */
 export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
   checkOptions(options, ENGINE_KEYS, 'createEarsEngine() options');
   checkOptions(options.autoMaintain, AUTO_MAINTAIN_KEYS, 'autoMaintain', { path: 'autoMaintain' });

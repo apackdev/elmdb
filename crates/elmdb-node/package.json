@@ -25,7 +25,7 @@
       "types": "./client.d.ts",
       "default": "./client.js"
     },
-    "./protocol/schema-2.json": "./protocol/schema-2.json",
+    "./protocol/schema-1.json": "./protocol/schema-1.json",
     "./protocol/*.js": {
       "types": "./protocol/*.d.ts"
     },
@@ -40,7 +40,7 @@
     "client.js",
     "client.d.ts",
     "protocol/*.d.ts",
-    "protocol/schema-2.json",
+    "protocol/schema-1.json",
     "README.md",
     "LICENSE-MIT",
     "LICENSE-APACHE",

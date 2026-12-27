@@ -84,7 +84,7 @@ export interface TransactReceipt<T = unknown> {
 }
 
 /**
- * Pure port interface for an open elmdb v3 database handle.
+ * Pure port interface for an open elmdb database handle.
  *
  * Kept free of native runtime imports so `@elmdb/ears` (root entrypoint) works in browser/renderer
  * contexts or over custom transports, while `elmdb.Database` satisfies this interface with zero casts.

@@ -6,14 +6,15 @@ use super::*;
 /// covering values at `900 B` guarantees zero overflow-page spills on both writes and scans.
 pub const COVERING_INLINE_LIMIT: usize = 900;
 
-pub(super) const COVERING_FLAG_V1: u8 = 0x01;
+/// Set in every covering value, so that a byte of zeros is never taken for one.
+pub(super) const COVERING_FLAG_ENTRY: u8 = 0x01;
 pub(super) const COVERING_FLAG_HAS_DEFERRED: u8 = 0x02;
 pub(super) const COVERING_FLAG_HAS_EXTRA: u8 = 0x04;
 pub(super) const COVERING_FLAG_PREVIEW_TRIMMED: u8 = 0x08;
 pub(super) const COVERING_FLAGS_KNOWN: u8 =
     // mutant-skip: replace \| with \^
     // `COVERING_FLAG_*` are distinct powers of two (`0x01`, `0x02`, `0x04`, `0x08`); `|` and `^` are identical.
-    COVERING_FLAG_V1 | COVERING_FLAG_HAS_DEFERRED | COVERING_FLAG_HAS_EXTRA | COVERING_FLAG_PREVIEW_TRIMMED;
+    COVERING_FLAG_ENTRY | COVERING_FLAG_HAS_DEFERRED | COVERING_FLAG_HAS_EXTRA | COVERING_FLAG_PREVIEW_TRIMMED;
 
 pub(super) const COV_FIELD_ABSENT: u8 = 0x00;
 pub(super) const COV_FIELD_INLINE: u8 = 0x01;
@@ -174,7 +175,7 @@ pub fn encode_covering_value(row: &PackedRow, include: &[FieldId], preview_field
 
     let mut out = Vec::with_capacity(COVERING_INLINE_LIMIT.min(total));
     let has_extra = !row.extra.is_empty();
-    let mut flags = COVERING_FLAG_V1;
+    let mut flags = COVERING_FLAG_ENTRY;
     if has_deferred {
         flags += COVERING_FLAG_HAS_DEFERRED;
     }
@@ -217,7 +218,7 @@ pub fn decode_covering_ext_id(v: &[u8]) -> Result<String> {
         return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated covering value header"));
     }
     let flags = v[0];
-    if (flags & COVERING_FLAG_V1) == 0 || (flags & !COVERING_FLAGS_KNOWN) != 0 {
+    if (flags & COVERING_FLAG_ENTRY) == 0 || (flags & !COVERING_FLAGS_KNOWN) != 0 {
         return Err(ElmdbError::new(ErrorCode::Corrupted, "invalid covering value flags"));
     }
     let ext_len = u16::from_le_bytes([v[1], v[2]]) as usize;
@@ -266,7 +267,7 @@ pub(super) fn decode_covering_value_inner(
         return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated covering value header"));
     }
     let flags = v[0];
-    if (flags & COVERING_FLAG_V1) == 0 || (flags & !COVERING_FLAGS_KNOWN) != 0 {
+    if (flags & COVERING_FLAG_ENTRY) == 0 || (flags & !COVERING_FLAGS_KNOWN) != 0 {
         return Err(ElmdbError::new(ErrorCode::Corrupted, "invalid covering value flags"));
     }
     let has_deferred = (flags & COVERING_FLAG_HAS_DEFERRED) != 0;

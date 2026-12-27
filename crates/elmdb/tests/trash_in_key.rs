@@ -1,5 +1,5 @@
 //! Integration tests for trash-in-key (`TAG_TYPE_LIVE = 0x05` / `TAG_TYPE_TRASHED = 0x06`),
-//! format version cutover (H3), and watch invalidation for live + with-trashed count watches (Condition 2).
+//! the refusal of another format version, and watch invalidation for live + with-trashed count watches (Condition 2).
 
 use std::collections::BTreeMap;
 
@@ -23,13 +23,11 @@ fn item_schema() -> Schema {
     .unwrap()
 }
 
-/// H3: Repurposing `TAG_TYPE_LIVE = 0x05` from "all entities" to "live only" is an incompatible
-/// on-disk key layout change. `DB_FORMAT_VERSION` must be bumped to `4` so pre-cutover format-3
-/// databases fail closed on open instead of silently surfacing trashed rows as live.
-#[test]
-fn format_version_is_4_and_rejects_pre_trash_in_key_format_3_database() {
-    const { assert!(DB_FORMAT_VERSION >= 4, "trash-in-key cutover requires DB_FORMAT_VERSION >= 4") };
+const OTHER_FORMAT_VERSION: u32 = DB_FORMAT_VERSION + 1;
 
+/// A database whose rows mean something else fails closed on open, instead of surfacing them as they are read here.
+#[test]
+fn a_database_of_another_format_version_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     {
         let db = Database::open(
@@ -41,12 +39,12 @@ fn format_version_is_4_and_rejects_pre_trash_in_key_format_3_database() {
         db.close().unwrap();
     }
 
-    // Rewrite `meta::format_version` to 3 directly in hardwood to simulate a pre-cutover database.
+    // Write another `meta::format_version` directly in hardwood.
     {
         let store = HardwoodStore::open_existing(dir.path()).unwrap();
         store
             .write(|tx| {
-                tx.put(TREE_META, b"format_version", &3u32.to_le_bytes())?;
+                tx.put(TREE_META, b"format_version", &OTHER_FORMAT_VERSION.to_le_bytes())?;
                 Ok::<_, HardwoodError>(())
             })
             .unwrap();
@@ -58,10 +56,10 @@ fn format_version_is_4_and_rejects_pre_trash_in_key_format_3_database() {
         OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
     )
     .err()
-    .expect("format_version == 3 database must fail closed after trash-in-key cutover");
+    .expect("a database of another format_version must fail closed");
     assert_eq!(err.code, ErrorCode::WrongFormat, "unexpected error: {err:?}");
     assert!(
-        err.message.contains(&format!("format_version 3 (expected {DB_FORMAT_VERSION})")),
+        err.message.contains(&format!("format_version {OTHER_FORMAT_VERSION} (expected {DB_FORMAT_VERSION})")),
         "unexpected message: {}",
         err.message
     );
@@ -152,15 +150,14 @@ fn trash_and_restore_invalidate_both_live_and_with_trashed_count_watches() {
     db.check(None).unwrap();
 }
 
-/// Finding #1 regression: `Database::replace_with` must validate the source database's
-/// `format_magic` and `format_version` BEFORE touching the destination database, so a format-3
-/// source fails closed with `ErrorCode::Corrupted` and leaves the live v4 database intact.
+/// `Database::replace_with` validates the source database's `format_magic` and `format_version` BEFORE touching
+/// the destination database, so a source of another format fails closed and leaves the live database intact.
 #[test]
-fn replace_with_rejects_format_3_source_without_overwriting_live_v4_database() {
+fn replace_with_rejects_a_source_of_another_format_without_overwriting_the_live_database() {
     let dst_dir = tempfile::tempdir().unwrap();
     let src_dir = tempfile::tempdir().unwrap();
 
-    // 1. Build a healthy v4 destination database with 1 live + 1 trashed entity.
+    // 1. Build a healthy destination database with 1 live + 1 trashed entity.
     let dst = Database::open(
         dst_dir.path(),
         OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
@@ -182,7 +179,7 @@ fn replace_with_rejects_format_3_source_without_overwriting_live_v4_database() {
     ])
     .unwrap();
 
-    // 2. Build a pre-cutover format-3 source database.
+    // 2. Build a source database of another format version.
     {
         let src = Database::open(
             src_dir.path(),
@@ -192,8 +189,8 @@ fn replace_with_rejects_format_3_source_without_overwriting_live_v4_database() {
         src.set_schema(&item_schema()).unwrap();
         src.execute_batch(&[WireOp::Create {
             type_name: "Item".into(),
-            external_id: Some("src-v3".into()),
-            fields: vec![("title".into(), CanonicalValue::String("stale-v3".into()))],
+            external_id: Some("src-other".into()),
+            fields: vec![("title".into(), CanonicalValue::String("stale".into()))],
         }])
         .unwrap();
         src.close().unwrap();
@@ -201,7 +198,7 @@ fn replace_with_rejects_format_3_source_without_overwriting_live_v4_database() {
         let store = HardwoodStore::open_existing(src_dir.path()).unwrap();
         store
             .write(|tx| {
-                tx.put(TREE_META, b"format_version", &3u32.to_le_bytes())?;
+                tx.put(TREE_META, b"format_version", &OTHER_FORMAT_VERSION.to_le_bytes())?;
                 Ok::<_, HardwoodError>(())
             })
             .unwrap();
@@ -209,10 +206,10 @@ fn replace_with_rejects_format_3_source_without_overwriting_live_v4_database() {
     }
 
     // 3. `replace_with(src_dir)` must fail closed with `WrongFormat`.
-    let err = dst.replace_with(src_dir.path()).expect_err("replace_with must reject format_version 3");
+    let err = dst.replace_with(src_dir.path()).expect_err("replace_with must reject another format_version");
     assert_eq!(err.code, ErrorCode::WrongFormat, "unexpected error: {err:?}");
     assert!(
-        err.message.contains(&format!("format_version 3 (expected {DB_FORMAT_VERSION})")),
+        err.message.contains(&format!("format_version {OTHER_FORMAT_VERSION} (expected {DB_FORMAT_VERSION})")),
         "unexpected message: {}",
         err.message
     );
@@ -233,7 +230,7 @@ fn replace_with_rejects_format_3_source_without_overwriting_live_v4_database() {
     assert_eq!(dst.execute_query_spec(&q_live, Default::default()).unwrap().body, QueryAnswerBody::Count { count: 1 });
     assert_eq!(dst.execute_query_spec(&q_all, Default::default()).unwrap().body, QueryAnswerBody::Count { count: 2 });
     assert!(dst.get_row_resolved("dst-live").unwrap().is_some());
-    assert!(dst.get_row_resolved("src-v3").unwrap().is_none());
+    assert!(dst.get_row_resolved("src-other").unwrap().is_none());
     assert!(dst.check(None).unwrap().clean);
     dst.close().unwrap();
 

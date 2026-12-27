@@ -539,7 +539,7 @@ impl Database {
             let mut marker = fs::File::create(staging.join(BACKUP_MARKER))
                 .map_err(|e| ElmdbError::new(ErrorCode::Io, format!("cannot create backup marker: {e}")))?;
             marker
-                .write_all(b"elmdb-v2-backup\n")
+                .write_all(b"elmdb-backup\n")
                 .map_err(|e| ElmdbError::new(ErrorCode::Io, format!("cannot write backup marker: {e}")))?;
             marker.sync_all().map_err(|e| ElmdbError::new(ErrorCode::Io, format!("cannot sync backup marker: {e}")))?;
         }

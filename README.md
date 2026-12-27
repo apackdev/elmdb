@@ -9,14 +9,14 @@
 
 An embedded database for Node.js and Electron, with search, vectors, graphs and live queries built in. It runs inside your app with no server, so you don't need a separate search index or custom cache invalidation. Written in pure Rust on top of `hardwood` (zero LMDB, zero C database dependencies).
 
-- **Zero-dependency wire protocol:** A batch crosses into Rust once, as one compact binary frame (`EWB2`), and commits atomically.
+- **Zero-dependency wire protocol:** A batch crosses into Rust once, as one compact binary frame (`EWB1`), and commits atomically.
 - **Unified search & ranking:** BM25F full-text search (with WAND/block-max), trigram/Levenshtein fuzzy & regex matching, covering `INCLUDE`/`previewField` value indexes, native Hardwood-backed HNSW vector search, and hybrid RRF / linear score fusion.
 - **Graphs:** Multi-hop BFS, shortest paths, Personalized PageRank, Leiden communities, SCC, topological sort, Jaccard & Adamic-Adar similarity.
 - **Sans-I/O live queries & closure watches:** Coarse-to-fine read-dependency tracking (`query.watch*`) plus `hardwood` tracked-read closure watches (`engine.watch(read, heard)`), 128-bit declarative deduplication, adaptive throttling, and native cross-process wakeups — with zero hidden background timer threads.
 - **Enforced schemas & O(1) evolution:** Typed entities, relations with referential integrity (`restrict`, `setNull`, `allowDangling`), O(1) type/field/relation renames, and archived type lifecycle.
 - **Repairable derived state.** `check()` compares indexes with primary data. `rebuild()` builds a fresh index tree and atomically switches the catalog to the new generation.
 
-> **Upgrading from v1 or v2?** V3 uses a new storage format. Keep the LMDB directory intact and [migrate into a separate directory](docs/v3/api-decisions.md#moving-data-to-v3). V3 cannot open an LMDB database or load an older dump directly.
+> **No release has users yet**, so the storage format still changes in place at version 1. A database from before such a change cannot be opened. [Moving data](docs/architecture/api-decisions.md#moving-data) says what a dump carries over.
 
 ## Example (`elmdb`)
 
@@ -26,7 +26,7 @@ import { buildWireBatch } from 'elmdb/client';
 
 const db = Database.open('./notes', {
   schema: {
-    $schema: 'https://elmdb.dev/schema/2.json',
+    $schema: 'https://elmdb.dev/schema/1.json',
     types: {
       Note: {
         fields: { title: { type: 'string' } },
@@ -140,8 +140,8 @@ A watch barrier requested inside a pinned read checks the published head once th
 
 ## Docs
 
-- [`docs/v3/api-decisions.md`](docs/v3/api-decisions.md) & [`docs/v3/seam.md`](docs/v3/seam.md): elmdb v3 consumer contract and `hardwood` storage seam.
-- [`docs/architecture/v2-design.md`](docs/architecture/v2-design.md): core architecture, algorithms, query IR, wire format, and verification strategy.
+- [`docs/architecture/api-decisions.md`](docs/architecture/api-decisions.md) & [`docs/architecture/seam.md`](docs/architecture/seam.md): elmdb's consumer contract and `hardwood` storage seam.
+- [`docs/architecture/design.md`](docs/architecture/design.md): core architecture, algorithms, query IR, wire format, and verification strategy.
 - [`docs/README.md`](docs/README.md): full documentation map.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md): how to make a change, and where to start reading.
 - [`CLAUDE.md`](CLAUDE.md): workspace layout, invariants, and developer checks.

@@ -17,11 +17,11 @@ REPO = "apackdev/elmdb"
 ROOT = f"repos/{REPO}/actions"
 EVENT = {
     "number": 299, "repository": {"id": 10},
-    "pull_request": {"head": {"repo": {"id": 20}, "ref": "feat/elmdb-v3", "sha": "new"}},
+    "pull_request": {"head": {"repo": {"id": 20}, "ref": "feat/a-change", "sha": "new"}},
 }
 RUN = {
     "id": 42, "run_attempt": 1, "status": "completed", "event": "pull_request", "path": ".github/workflows/mutants.yml", "repository": {"id": 10},
-    "head_repository": {"id": 20}, "head_branch": "feat/elmdb-v3", "head_sha": "old", "pull_requests": [],
+    "head_repository": {"id": 20}, "head_branch": "feat/a-change", "head_sha": "old", "pull_requests": [],
 }
 ARTIFACT = {
     "created_at": "2026-12-20T19:56:11Z",
@@ -91,7 +91,7 @@ class HistoryTests(unittest.TestCase):
             call(["gh", "api", f"{ROOT}/artifacts?name=mutant-replay-299&per_page=100", "--paginate", "--slurp"]),
             call(["gh", "api", f"{ROOT}/runs/42"]),
             call(["gh", "api", f"{ROOT}/artifacts/99/zip"]),
-            call(["gh", "api", f"{ROOT}/workflows/mutants.yml/runs?branch=feat%2Felmdb-v3&event=pull_request&created=%3E%3D2026-12-20&per_page=100",
+            call(["gh", "api", f"{ROOT}/workflows/mutants.yml/runs?branch=feat%2Fa-change&event=pull_request&created=%3E%3D2026-12-20&per_page=100",
                   "--paginate", "--slurp"]),
         ])
 

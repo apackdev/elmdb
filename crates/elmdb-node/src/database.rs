@@ -7,7 +7,7 @@ use crate::options::*;
 use crate::query_parse::*;
 use crate::read_view::*;
 
-/// Handle to an open elmdb v3 database directory.
+/// Handle to an open elmdb database directory.
 #[napi]
 pub struct Database {
     pub(crate) inner: Held,
@@ -88,7 +88,7 @@ impl Database {
 
 #[napi]
 impl Database {
-    /// Opens an existing elmdb v3 database or creates a new one in `dir`.
+    /// Opens an existing elmdb database or creates a new one in `dir`.
     #[napi(factory)]
     pub fn open(
         env: Env,
@@ -110,7 +110,7 @@ impl Database {
         })
     }
 
-    /// Opens an elmdb v3 database on another thread.
+    /// Opens an elmdb database on another thread.
     #[napi(ts_return_type = "Promise<Database>")]
     pub fn open_async(
         env: Env,
@@ -1511,7 +1511,7 @@ impl Database {
     }
 
     // -----------------------------------------------------------------------
-    // v3 Hardwood Durability, Replacement, Change Feed, Cursors, Wake
+    // Hardwood Durability, Replacement, Change Feed, Cursors, Wake
     // -----------------------------------------------------------------------
 
     #[napi(ts_return_type = "'durable' | 'not_yet' | 'lost'")]

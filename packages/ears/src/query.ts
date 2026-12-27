@@ -790,7 +790,7 @@ function isGraphHitsStep(step: QueryStep | undefined): boolean {
 }
 
 /**
- * Immutable algebraic fluent query builder compiling 1:1 to elmdb v3 `QuerySpec`.
+ * Immutable algebraic fluent query builder compiling 1:1 to elmdb `QuerySpec`.
  *
  * Every combinator returns a new `QueryBuilder` so base queries can be safely shared and branched.
  */

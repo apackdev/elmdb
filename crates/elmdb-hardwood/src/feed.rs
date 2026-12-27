@@ -91,7 +91,7 @@ impl ChangedPosition {
     /// the one that its entities were read at.
     pub(crate) fn read_through(&self) -> Result<Seq, HardwoodError> {
         let key = self.key.as_deref().map(ContinuationKey::parse).transpose()?;
-        Ok(key.and_then(|key| key.read_at).map_or(self.sequence, |read_at| read_at.max(self.sequence)))
+        Ok(key.map_or(self.sequence, |key| key.read_at.max(self.sequence)))
     }
 }
 
@@ -153,12 +153,12 @@ pub fn decode_feed_value(raw: &[u8]) -> Result<bool, HardwoodError> {
     }
 }
 
-/// `{type_id:04x}@{read_at:016x}:{entity_id}`. Keys without `@{read_at}` come from older versions.
+/// `{type_id:04x}@{read_at:016x}:{entity_id}`.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ContinuationKey<'a> {
     type_id: u16,
     /// The newest commit of the snapshot that the page was read in.
-    read_at: Option<Seq>,
+    read_at: Seq,
     entity_id: &'a str,
 }
 
@@ -174,11 +174,9 @@ impl<'a> ContinuationKey<'a> {
             valid.then(|| u64::from_str_radix(digits, 16).ok()).flatten()
         };
         let (place, entity_id) = key.split_once(':')?;
-        let (type_id, read_at) = match place.split_once('@') {
-            Some((type_id, read_at)) => (type_id, Some(u64_to_seq(hex(read_at, 16)?))),
-            None => (place, None),
-        };
-        Some(Self { type_id: u16::try_from(hex(type_id, 4)?).ok()?, read_at, entity_id })
+        let (type_id, read_at) = place.split_once('@')?;
+        let type_id = u16::try_from(hex(type_id, 4)?).ok()?;
+        Some(Self { type_id, read_at: u64_to_seq(hex(read_at, 16)?), entity_id })
     }
 
     fn format(type_id: u16, read_at: Seq, entity_id: &str) -> String {
@@ -866,15 +864,15 @@ mod tests {
         let cont = ContinuationKey::format(0x00ab, read_at, "ent:@99");
         assert_eq!(cont, "00ab@000000030000002a:ent:@99");
         let parsed = |type_id, read_at, entity_id| ContinuationKey { type_id, read_at, entity_id };
-        assert_eq!(ContinuationKey::parse(&cont).unwrap(), parsed(0x00ab, Some(read_at), "ent:@99"));
-        assert_eq!(ContinuationKey::parse("00ab:ent:99").unwrap(), parsed(0x00ab, None, "ent:99"));
-        assert_eq!(ContinuationKey::parse("0001:").unwrap(), parsed(1, None, ""));
+        assert_eq!(ContinuationKey::parse(&cont).unwrap(), parsed(0x00ab, read_at, "ent:@99"));
+        assert_eq!(ContinuationKey::parse("0001@000000030000002a:").unwrap(), parsed(1, read_at, ""));
         for bad in [
             "",
             "0001",
             "000g:a",
             "+001:a",
             "-001:a",
+            "0001:a",
             "0001x",
             "0001-a",
             "1:a",

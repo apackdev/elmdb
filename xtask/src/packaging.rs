@@ -564,7 +564,7 @@ pub(crate) fn parse_release_smoke_matrix(release_yml: &str) -> std::collections:
     platforms
 }
 
-/// Fails if any LMDB crate remains in the dependency tree (v3 runs solely on Hardwood).
+/// Fails if any LMDB crate remains in the dependency tree (elmdb runs solely on Hardwood).
 pub(crate) fn check_no_lmdb(root: &Path) -> Result<(), String> {
     let tree = dependency_tree(root)?;
     let found = lmdb_crates(&tree);
@@ -572,7 +572,7 @@ pub(crate) fn check_no_lmdb(root: &Path) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "LMDB has been removed in elmdb v3, but the dependency tree still holds {} LMDB crate(s):\n  {}",
+            "elmdb runs on Hardwood alone, but the dependency tree still holds {} LMDB crate(s):\n  {}",
             found.len(),
             found.join("\n  ")
         ))

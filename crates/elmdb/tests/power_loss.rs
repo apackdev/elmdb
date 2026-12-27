@@ -1,4 +1,4 @@
-//! LazyFS power-loss and torn-write crash verification for elmdb v3 (`HardwoodStore` journal + data).
+//! LazyFS power-loss and torn-write crash verification for elmdb (`HardwoodStore` journal + data).
 //!
 //! Run nightly and on every pull request by `.github/workflows/lossy-filesystem.yml`:
 //! 1. `a_filesystem_that_drops_what_was_not_synced_leaves_each_database_at_its_last_sync`:

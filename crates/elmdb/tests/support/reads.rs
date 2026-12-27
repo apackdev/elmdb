@@ -21,7 +21,7 @@ use serde_json::{Value as JsonValue, json};
 pub const PER_CHANNEL: usize = 100;
 /// Version 2 stores integral scores as integers, matching the JavaScript fixture's Number encoding.
 #[allow(dead_code)]
-pub const FIXTURE_VERSION: u32 = 2;
+pub const FIXTURE_VERSION: u32 = 1;
 
 pub struct Messages {
     // Close the database before removing its files, also on Windows.
@@ -111,7 +111,7 @@ impl Messages {
     pub fn new(rows: usize) -> Self {
         assert!(
             rows >= 8 * PER_CHANNEL && rows.is_multiple_of(PER_CHANNEL),
-            "fixture v{FIXTURE_VERSION} requires at least eight whole channels of {PER_CHANNEL}"
+            "the fixture requires at least eight whole channels of {PER_CHANNEL}"
         );
         let mut fields = BTreeMap::new();
         fields.insert("channel".into(), FieldDefinition { kind: FieldSpec::String, optional: false, nullable: false });

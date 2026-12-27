@@ -10,7 +10,7 @@ spec.loader.exec_module(module)
 
 
 def reports():
-    common = {"schemaVersion": 1, "fixture": {"version": 2, "rows": 10000}, "workloads": [
+    common = {"schemaVersion": 1, "fixture": {"version": 1, "rows": 10000}, "workloads": [
         {"workload": name, "answerBytes": 40, "answerSha256": "a" * 64}
         for name in sorted(module.WORKLOADS)
     ]}
@@ -35,7 +35,7 @@ class Reports(unittest.TestCase):
         cases = [
             ("different fixture bytes", lambda a, c: c["workloads"][0].update(answerSha256="d" * 64)),
             ("different fixture size", lambda a, c: c["workloads"][0].update(answerBytes=41)),
-            ("old fixture", lambda a, c: a["fixture"].update(version=1)),
+            ("another fixture", lambda a, c: a["fixture"].update(version=2)),
             ("wrong kind", lambda a, c: a.update(measurement="node-read-and-decode")),
             ("duplicate workload", lambda a, c: a["workloads"][0].update(workload=a["workloads"][1]["workload"])),
             ("invalid digest", lambda a, c: c["binary"].update(sha256="z" * 64)),

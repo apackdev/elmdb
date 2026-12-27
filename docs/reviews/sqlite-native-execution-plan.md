@@ -148,6 +148,6 @@ waives search relevance, vector recall, recovery, durability, platform or final 
 - [SQLite WAL behavior and concurrency](https://sqlite.org/wal.html).
 - [SQLite synchronous durability settings](https://sqlite.org/pragma.html#pragma_synchronous).
 - [rusqlite connection and statement APIs](https://docs.rs/rusqlite/latest/rusqlite/struct.Connection.html).
-- [elmdb design and existing cross-language principles](../architecture/design.md).
+- [elmdb design and existing cross-language principles](https://github.com/apackdev/elmdb/blob/4b7cc18e/docs/architecture/design.md).
 
 These references explain mechanisms, not measured performance of this candidate.

@@ -38,7 +38,7 @@ fn claim_address() -> io::Result<std::os::unix::net::SocketAddr> {
         return Err(io::Error::other("the ELF loader did not supply process identity randomness"));
     }
     let mut digest = Sha256::new();
-    digest.update(b"elmdb-binding-process-claim-v2");
+    digest.update(b"elmdb-binding-process-claim");
     // SAFETY: the non-null loader-owned AT_RANDOM region contains exactly 16 readable bytes, as specified above.
     digest.update(unsafe { std::slice::from_raw_parts(random, 16) });
     digest.update(std::process::id().to_ne_bytes());
@@ -156,7 +156,7 @@ fn claim_file_path() -> io::Result<std::path::PathBuf> {
 
     let identity = process_identity_bytes()?;
     let mut digest = Sha256::new();
-    digest.update(b"elmdb-binding-process-claim-flock-v2");
+    digest.update(b"elmdb-binding-process-claim-flock");
     digest.update(&identity);
     let hash = digest.finalize();
     let mut hex = String::with_capacity(16);
@@ -462,24 +462,24 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn macos_claim_does_not_collide_with_legacy_mach_port_name() {
+    fn macos_claim_does_not_collide_with_a_taken_mach_port_name() {
         unsafe extern "C" {
             static mach_task_self_: u32;
             fn mach_port_allocate_name(task: u32, right: u32, name: u32) -> i32;
             fn mach_port_mod_refs(task: u32, name: u32, right: u32, delta: i32) -> i32;
         }
-        const LEGACY_MACH_NAME: u32 = 0x000e_1d03;
+        const TAKEN_MACH_NAME: u32 = 0x000e_1d03;
         const RECEIVE: u32 = 1;
         let _claiming = CHILDREN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // Occupy the exact Mach port name that used to collide in Electron/Chrome processes.
         // SAFETY: `mach_task_self_` is our live task; we release the right below if allocated.
-        let rc = unsafe { mach_port_allocate_name(mach_task_self_, RECEIVE, LEGACY_MACH_NAME) };
+        let rc = unsafe { mach_port_allocate_name(mach_task_self_, RECEIVE, TAKEN_MACH_NAME) };
         let claim = acquire_claim().expect("per-OFD flock claim must never collide with Mach ports");
         drop(claim);
         if rc == 0 {
-            // SAFETY: We allocated `LEGACY_MACH_NAME` above and release it exactly once.
+            // SAFETY: We allocated `TAKEN_MACH_NAME` above and release it exactly once.
             unsafe {
-                mach_port_mod_refs(mach_task_self_, LEGACY_MACH_NAME, RECEIVE, -1);
+                mach_port_mod_refs(mach_task_self_, TAKEN_MACH_NAME, RECEIVE, -1);
             }
         }
     }

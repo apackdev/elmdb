@@ -160,8 +160,8 @@ fn ordered_literal_tokens_bind_original_names_not_snapshot_membership() {
         let source = json!({"kind":"ids","ids":["a","b","c","e"]});
         let mut step = json!({"kind":"orderSlice","by":"externalId","dir":"asc","limit":2});
         let typed = json!({"kind":"type","typeName":"Doc"});
-        let (_, legacy_token) = run_ids(db, typed, json!([step])).unwrap();
-        assert!(legacy_token.unwrap().starts_with("ec1:"));
+        let (_, plan_token) = run_ids(db, typed, json!([step])).unwrap();
+        assert!(plan_token.unwrap().starts_with("ec1:"));
         // Two absent names with the same concatenation must stay distinct.
         let split = |x, y| json!({"kind":"ids","ids":["a","b","c",x,y]});
         let (_, left) = run_ids(db, split("xy", "z"), json!([step])).unwrap();
@@ -171,24 +171,20 @@ fn ordered_literal_tokens_bind_original_names_not_snapshot_membership() {
         assert_eq!(first, ["a", "b"]);
         let token = next.unwrap();
         assert!(token.starts_with("ec2:"));
-        // The old ec1 identity only covered resolved physical keys.
+        // A token of the resolved keys alone is refused: it says nothing of the names that are missing.
         let keys = ["a", "b", "c"].map(|id| db.get_row(id).unwrap().unwrap().key);
-        let legacy = super::LogicalNode::Source(super::SourceSpec::LiteralKeys(keys.to_vec()));
+        let resolved = super::LogicalNode::Source(super::SourceSpec::LiteralKeys(keys.to_vec()));
         let order = super::OrderSpec::ExternalId(super::OrderDir::Asc);
-        let hash = super::plan_cursor_fingerprint(&db.schema().unwrap(), &legacy, &order);
+        let hash = super::plan_cursor_fingerprint(&db.schema().unwrap(), &resolved, &order);
         let boundary = super::Cursor::Field { key: keys[1], value: CanonicalValue::String("b".into()) };
-        let physical_token = super::encode_opaque_cursor(&hash, &boundary);
-        step["afterCursor"] = json!(physical_token);
-        assert_eq!(run_ids(db, source.clone(), json!([step])).unwrap().0, ["c"]);
+        step["afterCursor"] = json!(super::encode_opaque_cursor(&hash, &boundary));
+        assert_eq!(run_ids(db, source.clone(), json!([step])).unwrap_err().code, ErrorCode::InvalidArgument);
         step["afterCursor"] = json!(token);
         for ids in [json!(["a", "b", "c", "f"]), json!(["a", "b", "c", "e", "e"]), json!(["a", "b", "e", "c"])] {
             let other = json!({"kind":"ids","ids":ids});
             assert_eq!(run_ids(db, other, json!([step])).unwrap_err().code, ErrorCode::InvalidArgument);
         }
         db.execute_batch(&[WireOp::Destroy { target: crate::EntityTarget::ExternalId("a".into()) }]).unwrap();
-        step["afterCursor"] = json!(physical_token);
-        assert_eq!(run_ids(db, source.clone(), json!([step])).unwrap_err().code, ErrorCode::InvalidArgument);
-        step["afterCursor"] = json!(token);
         assert_eq!(run_ids(db, source.clone(), json!([step])).unwrap().0, ["c"]);
         for id in ["e", "a"] {
             db.execute_batch(&[WireOp::Create {
@@ -199,88 +195,9 @@ fn ordered_literal_tokens_bind_original_names_not_snapshot_membership() {
             .unwrap();
             assert_eq!(run_ids(db, source.clone(), json!([step])).unwrap().0, ["c", "e"]);
         }
-        // Changing only the prefix cannot turn a logical token into a legacy one.
+        // Changing only the prefix cannot turn a token of names into one of a plan.
         step["afterCursor"] = json!(token.replacen("ec2:", "ec1:", 1));
         assert_eq!(run_ids(db, source, json!([step])).unwrap_err().code, ErrorCode::InvalidArgument);
-    });
-}
-
-#[test]
-fn scoped_queries_resume_pre_upgrade_ec1_without_widening_field_reads() {
-    // The token of the pre-scope resolver's plan, with dataset ID zero and boundary
-    // (external ID A, key 1). C.other shared slot 1, so title used alias 65534.
-    let token = "ec1:00329f3fd347ae3e39d2519bec6e043e030100000000000000080100000041";
-    let raw: Schema = serde_json::from_value(json!({"types":{
-        "A":{"fields":{"title":{"type":"string"}}},
-        "B":{"fields":{"title":{"type":"string"}}},
-        "C":{"fields":{"other":{"type":"string"}}}
-    },"relations":{}}))
-    .unwrap();
-    let (schema, _) = super::CompiledSchema::compile(&super::RawSchema::from(&raw), None).unwrap();
-    let compile = |value: &str, direction: &str| {
-        let spec: QuerySpec = serde_json::from_value(json!({
-            "source":{"kind":"types","typeNames":["A","B"]},
-            "steps":[{"kind":"filter","expr":{"op":"eq","field":"title","value":value}},
-                     {"kind":"orderSlice","by":"externalId","dir":direction,"afterCursor":token,"limit":1}]
-        }))
-        .unwrap();
-        super::compile_query_spec(&schema, &spec, |_| Ok(None))
-    };
-    let plan = compile("x", "asc").unwrap();
-    use super::LogicalNode::*;
-    let Terminal { input, .. } = plan.root else { panic!() };
-    let OrderSlice { input, after, .. } = *input else { panic!() };
-    assert_eq!(
-        after,
-        Some(super::Cursor::Field { key: super::EntityKey(1), value: CanonicalValue::String("A".into()) })
-    );
-    let Filter { expr: super::FilterExpr::Eq(slot, _), .. } = *input else { panic!() };
-    assert_eq!(slot, super::FieldId(1));
-    assert_eq!(compile("changed", "asc").unwrap_err().code, ErrorCode::InvalidArgument);
-    assert_eq!(compile("x", "desc").unwrap_err().code, ErrorCode::InvalidArgument);
-}
-
-#[test]
-fn legacy_alias_replay_charges_nested_cursors_and_excludes_singletons() {
-    use super::{Cursor, EntityKey, FilterExpr, LogicalNode, OrderDir, OrderSpec, SourceSpec};
-    with_db(|db| {
-        let schema = db.schema().unwrap();
-        let doc = schema.type_by_name("Doc").unwrap().id;
-        let alias = schema.query_field("title").unwrap();
-        let order = OrderSpec::Field { field: alias, dir: OrderDir::Asc, locale: None };
-        let cursor = Cursor::Field { key: EntityKey(2), value: CanonicalValue::String("A".into()) };
-        let encode = |input: &LogicalNode| {
-            let hash = super::plan_cursor_fingerprint(&schema, input, &order);
-            super::encode_opaque_cursor(&hash, &cursor)
-        };
-        let compile = |types: &[&str], max_heap_bytes| {
-            let source = SourceSpec::Types { type_ids: vec![doc; types.len()], include_trashed: false };
-            let input = LogicalNode::Filter {
-                input: Box::new(LogicalNode::Source(source)),
-                expr: FilterExpr::IsPresent(alias),
-            };
-            let first = encode(&input);
-            let next = encode(&LogicalNode::OrderSlice {
-                input: Box::new(input),
-                order: order.clone(),
-                after: Some(cursor.clone()),
-                limit: None,
-            });
-            let spec = serde_json::from_value(json!({
-                "source":{"kind":"types","typeNames":types},
-                "steps":[{"kind":"filter","expr":{"op":"isPresent","field":"title"}},
-                         {"kind":"orderSlice","by":"field","field":"title","dir":"asc","afterCursor":first},
-                         {"kind":"orderSlice","by":"field","field":"title","dir":"asc","afterCursor":next}]
-            }))
-            .unwrap();
-            let budget = ExecBudgets { max_heap_bytes, ..Default::default() };
-            super::compile_budgeted(&schema, &spec, &[], |_| Ok(None), budget)
-        };
-        // The outer binary cursor and replayed inner cursor each need 31 scratch bytes
-        // plus the one-byte field retained from the first slice and its replay.
-        compile(&["Doc", "Doc"], 64).unwrap();
-        assert_eq!(compile(&["Doc", "Doc"], 63).unwrap_err().code, ErrorCode::ResourceLimit);
-        assert_eq!(compile(&["Doc"], 64).unwrap_err().code, ErrorCode::InvalidArgument);
     });
 }
 
@@ -340,20 +257,6 @@ fn ordered_nonliteral_sources_bind_filter_names_across_snapshots() {
                 run_ids(db, other_source, json!([filter("future"), order])).unwrap_err().code,
                 ErrorCode::InvalidArgument
             );
-
-            // Old typed cursors still resume against an unchanged physical input.
-            let schema = db.schema().unwrap();
-            let spec = serde_json::from_value(json!({"source":source, "steps":[filter("future")]})).unwrap();
-            let plan = super::compile_query_spec(&schema, &spec, |_| Ok(None)).unwrap();
-            let super::LogicalNode::Terminal { input, .. } = plan.root else { panic!() };
-            let hash =
-                super::plan_cursor_fingerprint(&schema, &input, &super::OrderSpec::ExternalId(super::OrderDir::Asc));
-            let boundary = super::Cursor::Field {
-                key: db.get_row("a").unwrap().unwrap().key,
-                value: CanonicalValue::String("a".into()),
-            };
-            order["afterCursor"] = json!(super::encode_opaque_cursor(&hash, &boundary));
-            assert_eq!(run_ids(db, source.clone(), json!([filter("future"), order])).unwrap().0, ["b"]);
 
             db.execute_batch(&[WireOp::Create {
                 type_name: "Other".into(),
@@ -457,7 +360,7 @@ fn mixed_scope_ignores_unrelated_fields_until_traversal() {
     assert_eq!(run_ids(&db, scope(&["A", "B", "D"]), json!([filter])).unwrap().0, ["A", "B"]);
     assert_eq!(run_ids(&db, scope(&["A", "C"]), json!([filter])).unwrap_err().code, ErrorCode::InvalidArgument);
     assert_eq!(run_ids(&db, scope(&["D", "D"]), json!([filter])).unwrap_err().code, ErrorCode::UnknownField);
-    // C.title makes the legacy global lookup ambiguous. That must neither
+    // C.title makes a lookup in every type ambiguous. That must neither
     // prevent scoped pagination nor turn a changed filter into a schema error.
     let source = scope(&["A", "B"]);
     let mut order = json!({"kind":"orderSlice","by":"externalId","dir":"asc","limit":1});

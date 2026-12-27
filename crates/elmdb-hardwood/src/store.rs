@@ -69,10 +69,10 @@ enum HardwoodHandle {
     ReadOnly(Box<RefCell<ReadOnly>>),
 }
 
-/// Core v3 storage handle backed by `hardwood::Db` (or `hardwood::ReadOnly` for zero-write opens).
+/// Core storage handle backed by `hardwood::Db` (or `hardwood::ReadOnly` for zero-write opens).
 ///
 /// Note: `hardwood::Db` and `hardwood::ReadOnly` are single-threaded (`!Send`, `!Sync`) by design;
-/// cross-thread callers share a database via `HardwoodKvStore` (`docs/v3/seam.md`).
+/// cross-thread callers share a database via `HardwoodKvStore` (`docs/architecture/seam.md`).
 pub struct HardwoodStore {
     /// Lazily spawned per-DB background durability worker (`Send + Sync`, shared with
     /// `HardwoodActorHandle` for 0-hop `wait_durable_async`); declared BEFORE `handle` so drop
@@ -290,7 +290,7 @@ fn inspect_entry(path: &Path) -> Result<Option<std::fs::Metadata>, HardwoodError
 /// - Propagates `EACCES` and broken symlinks cleanly.
 /// - Only inspects `data.mdb` when `data` is absent, uninitialized, or non-hardwood so a broken or
 ///   unreadable `data.mdb` beside a valid hardwood `data` file never breaks opens.
-/// - Distinguishes legacy v2 LMDB (`data.mdb` -> `WrongFormat`), unsupported hardwood version
+/// - Distinguishes an LMDB database (`data.mdb` -> `WrongFormat`), unsupported hardwood version
 ///   (`WrongFormat`), corrupt/truncated/bad-page-size `data` header (`Corrupted`), foreign file
 ///   (`NotADatabase`), and crash-interrupted `Store::create` (`NotYetMade`, allowed in `OpenOrCreate`).
 fn preflight_open_dir(
@@ -342,7 +342,7 @@ fn preflight_open_dir(
         None => {
             if inspect_entry(&lmdb_path)?.is_some() {
                 return Err(HardwoodError::WrongFormat(format!(
-                    "directory '{}' contains a legacy v2 LMDB data.mdb file; v3 requires hardwood storage",
+                    "directory '{}' holds an LMDB database (data.mdb), which elmdb cannot open",
                     dir.display()
                 )));
             }
@@ -386,7 +386,7 @@ fn preflight_open_dir(
                 HeaderCheck::NotYetMade => {
                     if inspect_entry(&lmdb_path)?.is_some() {
                         return Err(HardwoodError::WrongFormat(format!(
-                            "directory '{}' contains a legacy v2 LMDB data.mdb file alongside an uninitialized 'data' file",
+                            "directory '{}' holds an LMDB database (data.mdb) alongside an uninitialized 'data' file",
                             dir.display()
                         )));
                     }
@@ -404,7 +404,7 @@ fn preflight_open_dir(
                 HeaderCheck::NotADatabase => {
                     if inspect_entry(&lmdb_path)?.is_some() {
                         Err(HardwoodError::WrongFormat(format!(
-                            "directory '{}' contains a legacy v2 LMDB data.mdb file alongside a non-hardwood 'data' file",
+                            "directory '{}' holds an LMDB database (data.mdb) alongside a non-hardwood 'data' file",
                             dir.display()
                         )))
                     } else {

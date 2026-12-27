@@ -82,7 +82,7 @@ describe('@elmdb/ears engine, batches, hooks, schema evolution & durability', ()
   });
 
   it('supports CRUD, intra-batch BatchSlot refs, edges, and rejects async batch callbacks', () => {
-    expect(DATABASE_FORMAT).toBe('elmdb/3');
+    expect(DATABASE_FORMAT).toBe('elmdb/1');
     const handle = temps.open({ schema: baseSchema });
     const engine = createEarsEngine({ database: handle.database });
 
@@ -219,10 +219,10 @@ describe('@elmdb/ears engine, batches, hooks, schema evolution & durability', ()
   });
 
   it('handles O(1) schema renames, archive/purge, backup, dump/load, and async openers', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ears-v2-admin-'));
-    const bakDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ears-v2-bak-'));
-    const dumpFile = path.join(os.tmpdir(), `ears-v2-dump-${Date.now()}-${Math.random().toString(16).slice(2)}.json`);
-    const loadedDir = path.join(os.tmpdir(), `ears-v2-loaded-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ears-admin-'));
+    const bakDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ears-bak-'));
+    const dumpFile = path.join(os.tmpdir(), `ears-dump-${Date.now()}-${Math.random().toString(16).slice(2)}.json`);
+    const loadedDir = path.join(os.tmpdir(), `ears-loaded-${Date.now()}-${Math.random().toString(16).slice(2)}`);
     extraDirs.push(dir, bakDir, loadedDir);
 
     try {

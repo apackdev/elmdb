@@ -1,5 +1,5 @@
 // @ts-check
-// Clean-room elmdb v3 zero-dependency binary wire batch encoder (`elmdb-wire` EWB2).
+// elmdb's zero-dependency binary wire batch encoder (`elmdb-wire` EWB1).
 // Speaks directly to `Database.executeWireBatch` with zero MsgPack or JSON overhead.
 'use strict';
 
@@ -434,7 +434,7 @@ function compareBytes(a, b) {
   return a.length - b.length;
 }
 
-/** Bytes before the first op: the magic `EWB2`, the return flags and the op count. */
+/** Bytes before the first op: the magic `EWB1`, the return flags and the op count. */
 const FRAME_HEADER_LEN = 9;
 
 /** @param {unknown} v @param {string} message @returns {string | BatchSlot} */
@@ -444,7 +444,7 @@ function requireTarget(v, message) {
 }
 
 /**
- * Builder for constructing an atomic `elmdb-wire` EWB2 binary write batch.
+ * Builder for constructing an atomic `elmdb-wire` EWB1 binary write batch.
  * Supports intra-batch references via `BatchSlot` handles returned by `create(...)`.
  *
  * Each call encodes its values before it returns, so changing an object afterwards does not change the batch. A call
@@ -674,7 +674,7 @@ class WireBatchBuilder {
   }
 
   /**
-   * Returns the calls made so far as one contiguous `elmdb-wire` (`EWB2`) frame. The frame is a copy: it does not change
+   * Returns the calls made so far as one contiguous `elmdb-wire` (`EWB1`) frame. The frame is a copy: it does not change
    * if the batch is added to afterwards.
    * @param {number} [returnFlags]
    * @returns {Uint8Array}
@@ -685,7 +685,7 @@ class WireBatchBuilder {
       throw new RangeError(`returnFlags must be an integer in [0, 7], got ${String(returnFlags)}`);
     }
     const frame = this._w.finish().slice();
-    frame.set([0x45, 0x57, 0x42, 0x32, returnFlags]); // Magic "EWB2", then the flags
+    frame.set([0x45, 0x57, 0x42, 0x31, returnFlags]); // Magic "EWB1", then the flags
     new DataView(frame.buffer).setUint32(5, this._length, true);
     return frame;
   }

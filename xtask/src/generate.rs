@@ -1,4 +1,4 @@
-//! TypeScript declarations and JSON Schema generated from elmdb v2's authoritative Rust protocol types.
+//! TypeScript declarations and JSON Schema generated from elmdb's authoritative Rust protocol types.
 //!
 //! Single source of truth: every exported protocol type and `ErrorCode` is generated from `elmdb` here.
 
@@ -7,7 +7,7 @@ use std::path::Path;
 
 use ts_rs::{Config, TS};
 
-/// Writes every exported elmdb v2 protocol declaration + `ErrorCode.d.ts` + `schema-2.json` into `dir`.
+/// Writes every exported elmdb protocol declaration + `ErrorCode.d.ts` + `schema-1.json` into `dir`.
 pub fn write(dir: &Path) -> Result<(), String> {
     if dir.exists() {
         std::fs::remove_dir_all(dir).map_err(|e| format!("couldn't clear {}: {e}", dir.display()))?;
@@ -64,8 +64,8 @@ fn declarations(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// JSON Schema file name for elmdb v2 (`SCHEMA_LANGUAGE = https://elmdb.dev/schema/2.json`).
-const JSON_SCHEMA: &str = "schema-2.json";
+/// JSON Schema file name of elmdb's schema language (`SCHEMA_LANGUAGE = https://elmdb.dev/schema/1.json`).
+const JSON_SCHEMA: &str = "schema-1.json";
 
 fn json_schema() -> Result<serde_json::Value, String> {
     let generated = serde_json::to_value(schemars::schema_for!(elmdb::protocol::Schema)).map_err(|e| e.to_string())?;

@@ -429,7 +429,7 @@ fn pr268_batch1_transact_map_full_grows_for_retry_and_cross_db_nested_locks_and_
     assert_eq!(read_body, "from_db2");
     assert!(db1.get_row("copied").unwrap().is_some());
 
-    // 3. Hardwood uses no `synced.v2` sidecar, and corrupting `data` header fails closed with `Corrupted`.
+    // 3. Corrupting `data` header fails closed with `Corrupted`.
     let dir3 = tempfile::tempdir().unwrap();
     {
         let db3 = Database::open(dir3.path(), OpenOptions::default()).unwrap();
@@ -437,7 +437,6 @@ fn pr268_batch1_transact_map_full_grows_for_retry_and_cross_db_nested_locks_and_
         db3.flush().unwrap();
         db3.close().unwrap();
     }
-    assert!(!dir3.path().join("synced.v2").exists());
     let data_path = dir3.path().join("data");
     let mut data_bytes = fs::read(&data_path).unwrap();
     data_bytes[32] ^= 0xff;
@@ -568,7 +567,7 @@ fn open_read_only_propagates_flag_to_lmdb_store_and_get_field_works_in_and_out_o
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
     let schema: Schema = serde_json::from_value(serde_json::json!({
-        "$schema": "https://elmdb.dev/schema/2.json",
+        "$schema": "https://elmdb.dev/schema/1.json",
         "types": {
             "Doc": {
                 "fields": { "title": { "type": "string" } }

@@ -16,7 +16,7 @@ const { Database, collectDiagnostics, takeDiagnostics } = createRequire(import.m
 if (!collectDiagnostics) throw new Error(`${binding} was built without the diagnostics feature`);
 
 const schema = {
-  $schema: 'https://elmdb.dev/schema/2.json',
+  $schema: 'https://elmdb.dev/schema/1.json',
   types: { Note: { fields: { title: { type: 'string' } }, indexes: { title: { kind: 'value', fields: ['title'] } } } },
 };
 

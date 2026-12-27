@@ -3,7 +3,7 @@ use std::path::Path;
 use crate::rust_scan::{strip_cfg_test_items, strip_comments_and_strings};
 
 /// Fails on any non-test Rust source under `crates/` that reintroduces `.commit_raw()` /
-/// `::commit_raw` or invokes raw `mdb_txn_commit`: all v3 writes commit exclusively through
+/// `::commit_raw` or invokes raw `mdb_txn_commit`: all writes commit exclusively through
 /// `KvWrite::commit` backed by `elmdb-hardwood`.
 pub(crate) fn check_commits(root: &Path) -> Result<(), String> {
     let crates_dir = root.join("crates");

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Clean-room elmdb v3 two-tier live-query invalidation (`InvalidationIndex`),
+//! elmdb's two-tier live-query invalidation (`InvalidationIndex`),
 //! lock-free MVCC `CommitRing` catch-up, cross-process journal-backed selective catch-up,
 //! and sans-I/O `WatchScheduler` (zero OS `Instant` calls, zero background timer threads).
 

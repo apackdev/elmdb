@@ -1,5 +1,5 @@
 //! Public API Criterion benchmarks with case IDs aligned with `main` so `cargo xtask compare`
-//! pairs v1 vs. v2 automatically. Setup is excluded from measurement windows.
+//! pairs two builds automatically. Setup is excluded from measurement windows.
 
 #[path = "../tests/support/mod.rs"]
 mod support;

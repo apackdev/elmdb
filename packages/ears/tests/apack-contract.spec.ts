@@ -7,8 +7,6 @@
  *   3. `apack-host/src/backup/index.ts` & `apack-host/src/services/app-data.ts` (`backup`, `replaceWith`, `clear`, `reset`)
  *   4. `apack-host/src/database/open.ts` (the open report & unreadable/incompatible files)
  *   5. `apack-state/checks/store-elmdb.mts` (`units`, `upsert`, `getRow`, `write`, `findRelations`, `catalog`, `lastCommit`, `watch`/`caughtUp`)
- *
- * All 39 apack v3 contracts are satisfied and run live as regular `it(...)` specs.
  */
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
@@ -43,15 +41,8 @@ const earsDatabaseModuleUrl = pathToFileURL(
 ).href;
 
 // ---------------------------------------------------------------------------
-// Owed-to-v3 harness: passes ONLY on explicit OwedToV3 marker errors
+// A method that is gone fails its contract by name, with what apack needs it for
 // ---------------------------------------------------------------------------
-
-class OwedToV3 extends Error {
-  constructor(reason: string) {
-    super(`Owed to v3: ${reason}`);
-    this.name = 'OwedToV3';
-  }
-}
 
 function requireMethod<T extends (...args: never[]) => unknown>(
   surface: object,
@@ -60,19 +51,13 @@ function requireMethod<T extends (...args: never[]) => unknown>(
 ): T {
   const fn = Reflect.get(surface, name) as unknown;
   if (typeof fn !== 'function') {
-    throw new OwedToV3(`${reason} (missing ${name})`);
+    throw new Error(`Missing ${name}: ${reason}`);
   }
   return (fn as (...args: unknown[]) => unknown).bind(surface) as unknown as T;
 }
 
-function assertOwed(condition: boolean, reason: string): void {
-  if (!condition) {
-    throw new OwedToV3(reason);
-  }
-}
-
 // ---------------------------------------------------------------------------
-// Minimal consumer capability shapes for contracts owed to v3
+// What apack needs of each surface
 // ---------------------------------------------------------------------------
 
 interface ChangedPosition {
@@ -486,17 +471,17 @@ describe('apack contract: projections (apack-sdk/src/runtime/projections.ts)', (
     const cursor = requireMethod<CursorAdmin['cursor']>(
       engine.admin,
       'cursor',
-      'v3 renames checkpoint(name) to cursor(name): CursorToken so projections read structured feed cursors without colliding with hardwood checkpoints',
+      'cursor(name): CursorToken lets projections read structured feed cursors',
     );
     const advanceCursor = requireMethod<CursorAdmin['advanceCursor']>(
       engine.admin,
       'advanceCursor',
-      'v3 consumes a CursorToken to persist cursor advances via hardwood Tx::advance CAS atomically in the same unit as derived writes',
+      'it takes a CursorToken to persist cursor advances via hardwood Tx::advance CAS atomically in the same unit as derived writes',
     );
     const resetCursor = requireMethod<CursorAdmin['resetCursor']>(
       engine.admin,
       'resetCursor',
-      'v3 exposes explicit resetCursor(name) backed by hardwood cursor delete',
+      'resetCursor(name) is backed by hardwood cursor delete',
     );
 
     const expectEarsCode = (code: string, fn: () => void): void => {
@@ -804,7 +789,7 @@ describe('apack contract: projections (apack-sdk/src/runtime/projections.ts)', (
       expect(new Set(delta.ids)).toEqual(new Set(['Collection-1', 'Collection-2']));
       expect(delta.destroyed).toContain('Collection-5');
 
-      // Self-write filtering: v3 drops provisional `pendingCommitSeq()` outright (empty rolled-back
+      // Self-write filtering: there is no provisional `pendingCommitSeq()` (empty rolled-back
       // writes are skipped), so self-write filtering uses `transactWithReceipt`'s exact committed `seq`.
       const beforeSelfWrite = engine.lastCommit();
       const receipt = engine.transactWithReceipt(
@@ -1077,17 +1062,17 @@ describe('apack contract: cross-process awareness (apack-host/src/services/index
       const replacedElsewhere = requireMethod<ElsewhereAdmin['replacedElsewhere']>(
         engine.admin,
         'replacedElsewhere',
-        'v3 exposes replacedElsewhere() to observe replacement_epoch movement',
+        'it observes replacement_epoch movement',
       );
       const adoptReplacement = requireMethod<ElsewhereAdmin['adoptReplacement']>(
         engine.admin,
         'adoptReplacement',
-        'v3 exposes adoptReplacement(epoch) to clear the DATA_REPLACED write fence',
+        'it clears the DATA_REPLACED write fence',
       );
       requireMethod<LiveLifecycleAdmin['replaceWith']>(
         engine.admin,
         'replaceWith',
-        'v3 exposes atomic replaceWith(sourceDir) that increments replacement_epoch',
+        'it is atomic and increments replacement_epoch',
       );
       expect(hasKnownErrorCode({ code: 'DATA_REPLACED' })).toBe(true);
       expect(hasKnownErrorCode({ code: 'WRITE_CONFLICT' })).toBe(true);
@@ -1443,15 +1428,11 @@ describe('apack contract: open report and unreadable files (apack-host/src/datab
     () => {
       // `backup/index.ts:52` and `open.ts:91` distinguish an incompatible storage format (`WRONG_FORMAT`)
       // from disk corruption (`CORRUPTED`) and non-database files (`NOT_A_DATABASE`).
-      assertOwed(
-        hasKnownErrorCode({ code: 'WRONG_FORMAT' }),
-        'EarsErrorCode does not distinguish WRONG_FORMAT from CORRUPTED yet',
-      );
+      expect(hasKnownErrorCode({ code: 'WRONG_FORMAT' })).toBe(true);
 
-      // Once v3 distinguishes WRONG_FORMAT: opening a legacy v2 LMDB directory (`data.mdb` with no
-      // hardwood `data` file) must refuse with EarsError('WRONG_FORMAT') without creating `data`.
+      // Opening an LMDB directory (`data.mdb` with no hardwood `data` file) must refuse with EarsError('WRONG_FORMAT') without creating `data`.
       const dir = makeTempDir('elmdb-contract-wrong-format-');
-      fs.writeFileSync(path.join(dir, 'data.mdb'), Buffer.from('legacy-lmdb-placeholder'));
+      fs.writeFileSync(path.join(dir, 'data.mdb'), Buffer.from('lmdb-placeholder'));
       let formatErr: unknown;
       try {
         openDatabase({ path: dir, readOnly: true });
@@ -1526,10 +1507,7 @@ describe('apack contract: open report and unreadable files (apack-host/src/datab
       // write a longer `Note-torn` record, close, and tear `Note-torn`'s valid-length record in place
       // (CRC32C + trailing half) so recovery exercises `Record::read` CRC32C rejection.
       const beforeSegments = snapshotSegments(dir);
-      assertOwed(
-        beforeSegments.size > 0,
-        'hardwood journal-0000000000000000 segments are not present yet on v2 LMDB',
-      );
+      expect(beforeSegments.size).toBeGreaterThan(0);
       expect(eng1.lastCommit()).toBe(durableSeq);
 
       eng1.create('Note', { title: 'Unsynced torn tail', body: 'x'.repeat(256) }, 'Note-torn');
@@ -1629,7 +1607,7 @@ describe('apack contract: open report and unreadable files (apack-host/src/datab
       dbSeg.close();
 
       const segName = fs.readdirSync(dirBadSeg).filter((n) => HARDWOOD_JOURNAL_RE.test(n)).sort()[0];
-      assertOwed(segName !== undefined, 'hardwood journal segment files are not present yet on v2 LMDB');
+      expect(segName).toBeDefined();
       const segPath = path.join(dirBadSeg, segName as string);
       const segBytes = fs.readFileSync(segPath);
       segBytes[40] = (segBytes[40]! ^ 0xff) & 0xff;
@@ -1647,7 +1625,6 @@ describe('apack contract: open report and unreadable files (apack-host/src/datab
       dbData.close();
 
       const dataPath = path.join(dirBadData, 'data');
-      assertOwed(fs.existsSync(dataPath), 'hardwood data file is not present yet on v2 LMDB');
       const dataBytes = fs.readFileSync(dataPath);
       dataBytes[32] = (dataBytes[32]! ^ 0xff) & 0xff;
       fs.writeFileSync(dataPath, dataBytes);
@@ -1655,7 +1632,7 @@ describe('apack contract: open report and unreadable files (apack-host/src/datab
       expectCorruptedAndUnchanged(dirBadData, false);
 
       // Case 3 (`Error::OtherDatabase`): Swapping `data` from a different hardwood database beside
-      // this database's `journal-*` must fail closed with CORRUPTED (replacing v1's `notBorneOut`).
+      // this database's `journal-*` must fail closed with CORRUPTED.
       const dirDbA = makeTempDir('elmdb-contract-mismatch-a-');
       const dirDbB = makeTempDir('elmdb-contract-mismatch-b-');
       const dbA = openDatabase({ path: dirDbA, schema: apackContractSchema });
@@ -2128,22 +2105,22 @@ describe('apack contract: state store semantics (apack-state/checks/store-elmdb.
       const cursor = requireMethod<CursorAdmin['cursor']>(
         engine.admin,
         'cursor',
-        'v3 exposes admin.cursor(name): CursorToken',
+        'it gives a CursorToken',
       );
       const advanceCursor = requireMethod<CursorAdmin['advanceCursor']>(
         engine.admin,
         'advanceCursor',
-        'v3 supports symbolic thisCommit and readsFrom cursor targets on position and pass via CursorToken',
+        'it supports symbolic thisCommit and readsFrom cursor targets on position and pass via CursorToken',
       );
       const resetCursor = requireMethod<CursorAdmin['resetCursor']>(
         engine.admin,
         'resetCursor',
-        'v3 exposes resetCursor(name) clearing pending thisCommit state',
+        'it clears pending thisCommit state',
       );
       const changedSince = requireMethod<ChangeFeedAdmin['changedSince']>(
         engine.admin,
         'changedSince',
-        'v3 exposes changedSince(types, position, limit) accepting concrete ChangedPosition',
+        'it takes a concrete ChangedPosition',
       );
       const name = 'projection:test/symbolic';
       const receipt = engine.transactWithReceipt(() => {

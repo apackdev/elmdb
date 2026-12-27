@@ -1,10 +1,10 @@
-//! v3 named tree layout, well-known `meta` keys, header validation, and order-preserving `Seq` encoding.
+//! Named tree layout, well-known `meta` keys, header validation, and order-preserving `Seq` encoding.
 
 use hardwood::Seq;
 
 use crate::error::HardwoodError;
 
-/// Primary named trees owned by `elmdb` v3 (`docs/v3/seam.md` §2.1).
+/// Primary named trees owned by `elmdb` (`docs/architecture/seam.md` §2.1).
 ///
 /// None start with `0x00`, which `hardwood` reserves for kernel metadata (`\0cursors`, etc.).
 pub const TREE_META: &[u8] = b"meta";
@@ -24,7 +24,7 @@ pub const TREE_FEED: &[u8] = b"feed";
 pub const TREE_BLOBS: &[u8] = b"blobs";
 pub const TREE_ADJ: &[u8] = b"adj";
 
-/// All primary trees owned by `elmdb` v3.
+/// All primary trees owned by `elmdb`.
 pub const PRIMARY_TREES: &[&[u8]] = &[
     TREE_META,
     TREE_CATALOG,
@@ -49,9 +49,6 @@ pub const META_REPLACEMENT_EPOCH: &[u8] = b"replacement_epoch";
 
 /// Highest `Seq` (8-byte big-endian) actually deleted from `TREE_FEED` (`api-decisions.md` §14, §16).
 pub const META_FEED_DELETED_THROUGH: &[u8] = b"feed_deleted_through";
-
-/// Current v3 storage layout marker stored in `TREE_META`.
-pub const META_FORMAT_VERSION: &[u8] = b"v3_format_version";
 
 /// Length-prefixed binary manifest of non-primary dynamic trees stored in `TREE_META` so
 /// `replace_with`, `clear`, `reset`, and `backup_to` never miss or orphan index trees before
@@ -88,7 +85,7 @@ pub const HARDWOOD_JOURNAL_MAGIC: &[u8; 8] = b"hwjournl";
 pub const HARDWOOD_JOURNAL_HEADER_BYTES: usize = 44;
 
 /// On-disk `hardwood` data and journal format version expected by the pinned engine.
-pub const HARDWOOD_FORMAT_VERSION: u32 = 8;
+pub const HARDWOOD_FORMAT_VERSION: u32 = 1;
 
 /// Minimum `hardwood` page size (4 KiB); `Store::create` checks the first page for zeros.
 pub(crate) const HARDWOOD_MIN_PAGE_SIZE: u32 = 4096;

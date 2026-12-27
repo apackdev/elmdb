@@ -23,11 +23,11 @@ export type { Schema, SchemaChange, OpenReport, BatchResult, CheckReport, IndexS
  */
 export declare const __napiBindingTarget: 'native' | 'wasm32-wasi' | 'wasm32-wasip1'
 
-/** Handle to an open elmdb v3 database directory. */
+/** Handle to an open elmdb database directory. */
 export declare class Database {
-  /** Opens an existing elmdb v3 database or creates a new one in `dir`. */
+  /** Opens an existing elmdb database or creates a new one in `dir`. */
   static open(dir: string, options?: OpenOptions | undefined | null): Database
-  /** Opens an elmdb v3 database on another thread. */
+  /** Opens an elmdb database on another thread. */
   static openAsync(dir: string, options?: OpenOptions | undefined | null): Promise<Database>
   /** Loads a portable JSON dump file into a brand-new database directory. */
   static load(dumpFile: string, targetDir: string): DumpReport

@@ -33,7 +33,7 @@ if (platformTarballs.length > 0 && !(expected in overrides)) {
 
 const project = fs.mkdtempSync(path.join(os.tmpdir(), 'elmdb-release-smoke-'));
 fs.writeFileSync(path.join(project, 'package.json'), JSON.stringify({ private: true, type: 'module', overrides }));
-// elmdb v2 and @elmdb/ears v2 have zero runtime dependencies (no msgpackr!).
+// elmdb and @elmdb/ears have zero runtime dependencies (no msgpackr!).
 const packages = [resolved(tarball), resolved(earsTarball)];
 execFileSync('npm', ['install', '--no-audit', '--no-fund', '--loglevel=error', '--strict-peer-deps', ...packages], {
   cwd: project,
@@ -66,7 +66,7 @@ assert.ok(loaded.startsWith(fs.realpathSync('node_modules/elmdb')), 'elmdb resol
 const db = Database.open('db', {
   buildPolicy: 'eager',
   schema: {
-    $schema: 'https://elmdb.dev/schema/2.json',
+    $schema: 'https://elmdb.dev/schema/1.json',
     types: {
       Note: {
         fields: { title: { type: 'string' } },

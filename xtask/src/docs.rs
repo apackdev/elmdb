@@ -96,17 +96,10 @@ pub(crate) fn verify_model_parity(ci: &str, models: &str, model_mutants: &str, s
     if errs.is_empty() { Ok(()) } else { Err(format!("concurrency model list mismatch:\n  {}", errs.join("\n  "))) }
 }
 
-/// Verifies every repo-relative file path and `cargo xtask <cmd>` cited in active v2 documentation
-/// (`CLAUDE.md` and `docs/**/*.md` excluding legacy v1 archives/roadmaps/evidence/design logs)
+/// Verifies every repo-relative file path and `cargo xtask <cmd>` cited in the live documentation
+/// (`CLAUDE.md` and `docs/**/*.md` without the archive, the roadmap, the reviews and most of the evidence)
 /// actually exists in the repository.
 pub(crate) fn check_docs(root: &Path) -> Result<(), String> {
-    const LEGACY_V1_DOCS: &[&str] = &[
-        "docs/architecture/design.md",
-        "docs/architecture/engine.md",
-        "docs/architecture/format.md",
-        "docs/architecture/schema.md",
-        "docs/architecture/search.md",
-    ];
     let mut files = Vec::new();
     let claude = root.join("CLAUDE.md");
     if claude.is_file() {
@@ -125,12 +118,9 @@ pub(crate) fn check_docs(root: &Path) -> Result<(), String> {
                     }
                     pending.push(p);
                 } else if p.extension().is_some_and(|e| e == "md") {
-                    if LEGACY_V1_DOCS.contains(&rel.as_str()) {
-                        continue;
-                    }
                     if rel.starts_with("docs/evidence/")
-                        && rel != "docs/evidence/scale-baseline-v2.md"
-                        && rel != "docs/evidence/v1-vs-v2-performance.md"
+                        && rel != "docs/evidence/scale-baseline-on-lmdb.md"
+                        && rel != "docs/evidence/lmdb-engines-compared.md"
                     {
                         continue;
                     }

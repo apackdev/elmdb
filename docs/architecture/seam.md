@@ -1,12 +1,12 @@
-# elmdb v3 storage seam
+# The storage seam
 
-For the current API and file format, start with the [accepted storage contract](#42-accepted-contract-for-v3). For upgrades from LMDB, see [Moving data to v3](api-decisions.md#moving-data-to-v3).
+For the current API and file format, start with the [accepted storage contract](#42-the-accepted-contract).
 
-Elmdb pins [Hardwood `09977a8c`](https://github.com/apackdev/hardwood/commit/09977a8ce4cc904d90e2844c8da438832fa29daf) with [#482](https://github.com/apackdev/hardwood/pull/482) and [#483](https://github.com/apackdev/hardwood/pull/483). Keep [Cargo.toml](../../Cargo.toml) and both lockfiles in sync.
+Elmdb pins one commit of [Hardwood](https://github.com/apackdev/hardwood), which [Cargo.toml](../../Cargo.toml) names. Keep it and both lockfiles in sync.
 
 ## 1. From LMDB to Hardwood
 
-| Area | LMDB baseline | V3 implementation |
+| Area | elmdb on LMDB | elmdb on Hardwood |
 | --- | --- | --- |
 | Storage | Fixed sub-database pool, map growth and durability sidecar | [Storage traits](../../crates/elmdb-storage/src/lib.rs) with a [Hardwood adapter](../../crates/elmdb-hardwood/src/lib.rs) and a [deterministic simulator](../../crates/elmdb-sim/src/lib.rs) |
 | Transactions | Application-managed savepoints and sync batching | Lazy writer upgrade, nested `Tx::unit` savepoints and sequence-based durability receipts |
@@ -14,7 +14,7 @@ Elmdb pins [Hardwood `09977a8c`](https://github.com/apackdev/hardwood/commit/099
 | Projections and vectors | Pool slots shared across index tables | Named trees with atomic replacement on rebuild or compaction |
 | Query execution | Separate counts and manual read dependencies | Snapshot counts inform filtered Top-K. Structured watches keep operator-level dependency recording |
 | Watch delivery | Persisted JSON `commit_log` for catch-up | The Hardwood journal supplies changes. The [two watch paths](#23-tracked-reads-live-watches-and-cross-process-wake) use different kinds of dependencies |
-| Public API | LMDB-specific settings and recovery state | [V3 API decisions](api-decisions.md) cover receipts, cursors, replacement and cross-process notification |
+| Public API | LMDB-specific settings and recovery state | [API decisions](api-decisions.md) cover receipts, cursors, replacement and cross-process notification |
 
 ## 2. How elmdb uses Hardwood
 
@@ -29,7 +29,7 @@ Elmdb pins [Hardwood `09977a8c`](https://github.com/apackdev/hardwood/commit/099
 ### 2.2 Transactions, Savepoints, and Durability
 - **Write transactions:** `Db::write(|tx| ...)` returns `Result<(T, Commit), E>` (with `Commit { seq }`).
 - **Nested savepoints:** `Tx::unit(|tx| ...)` replaces `SavepointGuard` / `with_savepoint` (nested `transact()` and `beforeCommit` hook rollback).
-- **Durability outside the writer lock (`apackdev/apack-state#187` §4):** `Db::durable(seq) -> Result<Durability, Error>` (`Durable` / `NotYet` / `Lost`) and `Db::wait_durable(seq) -> Result<Durability, Error>` replace `DurabilityMode::{Strict, Grouped, Unsafe}`, `GroupCommitQueue`, and the `synced.v2` sidecar.
+- **Durability outside the writer lock (`apackdev/apack-state#187` §4):** `Db::durable(seq) -> Result<Durability, Error>` (`Durable` / `NotYet` / `Lost`) and `Db::wait_durable(seq) -> Result<Durability, Error>` replace `DurabilityMode::{Strict, Grouped, Unsafe}`, `GroupCommitQueue`, and the sidecar file of the last synced commit.
   - `Database` surfaces `{ value, seq, readSeq, durable }` on `transactWithReceipt` (with `readSeq` = exact snapshot root sequence per `hardwood/docs/design.md:116`, JS safe-integer guard `epoch < 2^21`, blocking `waitDurable` kept in Rust only and removed from JS `TransactOptions`), exposes read-only `admin.durable(seq): 'durable' | 'not_yet' | 'lost'` (re-attaches on `Expired` only; returns `'not_yet'` on `Poisoned` without syncing), and exposes async `admin.waitDurable(seq): Promise<{ state: 'durable'; durableSeq: number } | { state: 'lost' }>` backed by a lazy per-database coalescing `DurabilityWorker` in `crates/elmdb-hardwood` (≤ 2 syncs per waiter, `durableSeq` in `seq`'s epoch, rejects on unknown/refusal, clean-close final sync then `CLOSED` for leftovers) ([api-decisions.md](api-decisions.md) §2).
   - `Db::checkpoint_failed()` surfaces background checkpoint errors to health/diagnostics.
 
@@ -51,11 +51,11 @@ Elmdb pins [Hardwood `09977a8c`](https://github.com/apackdev/hardwood/commit/099
   - For filtered Top-K (`openLowestTen`, #303), an untracked snapshot can count type rows N and filter candidates F. When 2KN < F² the first pull requests ceil(KN/F) ordered candidates, capped at 256. The probe uses only the ordered prefix before the first truncated key. If a truncated key or the F/2 probe bound interrupts the page, a bounded heap streams the exact filter range at the original cursor, retaining only K candidates. Tracked reads and writes skip speculation. For a nonempty page limit without a cursor, `Exists` needs only the first filter match.
 - `Snap::rank(tree, key) -> Result<u64, Error>` and `Snap::select(tree, n) -> Result<Option<Row>, Error>` give O(log N) rank/offset queries on ordered value/rank trees.
 - `Db::stage(len)` + `Staged::{fill, seal}` + `Tx::link` allow large blobs/embeddings to be written outside the writer lock and linked atomically at commit; inside an open write (`#220`), `Tx::put` spills operations whose framed size exceeds `Record::OPS` (~1 MiB) directly into write-owned pages (synced and read back immediately, leasing nothing), while `Tx::append` chunks payloads exceeding `Record::OPS` into record-sized append operations inside a savepoint.
-- For whole-database replacement, `Tx::load` and `Tx::plant` let elmdb prepare multiple trees and publish them in one transaction. Logical dump import instead stages a new directory and rebuilds derived indexes before [publishing the directory](api-decisions.md#moving-data-to-v3).
+- For whole-database replacement, `Tx::load` and `Tx::plant` let elmdb prepare multiple trees and publish them in one transaction. Logical dump import instead stages a new directory and rebuilds derived indexes before [publishing the directory](api-decisions.md#moving-data).
 - `Db::restored() -> Option<Commit>` (`#218`, designed in `#217`'s journal model) backs `database.openReport.restored` while keeping `open` sync-free (`open.syncs-nothing`): detection is evidence-based (non-zero bytes within `Record::MOST` past where journal replay stopped), cut-short recovery writes zeros past the tail without syncing (deferred to first write / clean close), and re-opening the same path on the same thread while a handle is alive reuses that handle's `restored` value.
 
 ### 2.6 Live Replacement & `DATA_REPLACED` Fence (§16)
-- Instead of v1's directory-rename swap, `replaceWith` / `clear` / `reset` builds replacement trees and commits them in one atomic `Db::write` that drops old trees (`Tx::drop_tree`, including `feed`), plants the new trees (`Tx::plant`), sets `meta["feed_deleted_through"] = replace_commit_seq` (so pre-replacement `changedSince` positions always receive `complete: false`), and increments `meta["replacement_epoch"]`.
+- Instead of swapping directories by renaming them, `replaceWith` / `clear` / `reset` builds replacement trees and commits them in one atomic `Db::write` that drops old trees (`Tx::drop_tree`, including `feed`), plants the new trees (`Tx::plant`), sets `meta["feed_deleted_through"] = replace_commit_seq` (so pre-replacement `changedSince` positions always receive `complete: false`), and increments `meta["replacement_epoch"]`.
 - Every open handle caches the `replacement_epoch` it opened (or last adopted) on; any handle observing a newer `replacement_epoch` returns that new `epoch` token from `admin.replacedElsewhere()` (or `undefined` when current), refuses writes with `DATA_REPLACED` (distinct from `WRITE_CONFLICT`) universally at `elmdb`'s write-transaction open boundary, and resumes after `admin.adoptReplacement(epoch)` verifies `meta["replacement_epoch"] === epoch` (returning `false` if another replacement landed during shutdown hooks; [api-decisions.md](api-decisions.md) §16).
 - **Ordering against read-to-write upgrade refusal:** Because a replacement commit's `drop_tree` + `plant` meets every range read by an in-flight unit, a unit that has read anything hits `hardwood`'s upgrade refusal *before* reaching `elmdb`'s write body. Whenever the door refuses an upgrade as stale, `elmdb` reads `meta["replacement_epoch"]` at head before surfacing the error — if it moved past `handle.known_replacement_epoch`, `elmdb` throws `EarsError('DATA_REPLACED')` instead of `WRITE_CONFLICT`, ensuring `apack-host` detects and adopts the replacement cleanly.
 
@@ -64,17 +64,17 @@ Elmdb pins [Hardwood `09977a8c`](https://github.com/apackdev/hardwood/commit/099
 ## 3. Removed LMDB components
 
 - The LMDB adapter, map resizing, fixed `SubDbPool` and slot recycling are gone. Hardwood handles growth and named trees.
-- Hardwood owns recovery and durability. Elmdb no longer writes the `synced.v2` sidecar or maintains a separate group commit queue.
+- Hardwood owns recovery and durability. Elmdb writes no sidecar file and keeps no group commit queue.
 - The five-domain LMDB lock hierarchy and `UnitSlot` are gone. Elmdb keeps [three lock domains](../../crates/elmdb-storage/src/locks.rs) for schema, writer and metadata access. The [concurrency models](../architecture/testing.md) exercise writer exclusion and replacement claim and drain.
 - The persisted JSON `commit_log` is gone. The in-memory `CommitRing` and the projection change feed serve separate purposes described in sections 2.3 and 2.4.
 
 ## 4. Hardwood integration
 
-Section 4.1 preserves the original requests and the decisions made at the time. [Section 4.2](#42-accepted-contract-for-v3) records what v3 uses today.
+Section 4.1 preserves the original requests and the decisions made at the time. [Section 4.2](#42-the-accepted-contract) records what elmdb uses today.
 
 ### 4.1 Decided in `apackdev/hardwood#202` (in `hardwood/docs/plan.md` on `master` `82f2845`)
 
-Each item below records the `hardwood` session's decision in [apackdev/hardwood#202](https://github.com/apackdev/hardwood/pull/202) (merged; *"What v3 asks of the door"* and *"What v3's write path asks besides"* in `hardwood/docs/plan.md`, Owed; all stage 5 unless noted).
+Each item below records the `hardwood` session's decision in [apackdev/hardwood#202](https://github.com/apackdev/hardwood/pull/202) (merged; *"What elmdb asks of the door"* and *"What elmdb's write path asks besides"* in `hardwood/docs/plan.md`, Owed; all stage 5 unless noted).
 
 #### Ask 1 — Lazy Read-to-Write Unit Upgrade with Range-Precise Conflict Check (`api-decisions.md` §2)
 - **What `82f2845` provides:** `Db::read_tracked(|snap| ...)` returns `Result<(T, Seq, Ranges), E>` inside a closure, `Db::changes(after)` returns `Result<Option<Vec<(Seq, Ranges)>>, Error>` per commit since `after`, `Snap::changed_since` checks stamps when behind the journal, and `Db::write(|tx| ...)` takes the writer lock.
@@ -89,13 +89,13 @@ Each item below records the `hardwood` session's decision in [apackdev/hardwood#
 - **What `elmdb` needs:**
   1. **Multi-thread access (already owed in `hardwood`):** `hardwood/docs/plan.md`'s decision row *"A door database is one thread's"* already names the code index's worker thread at stage 5 as what changes this. `elmdb`'s worker threads (`queryAsync`, `checkAsync`, background HNSW/Rank/build maintenance, and cross-process watch wake) are a second consumer of that same stage 5 change.
   2. **Bounded `wait_for_commit`:** A deadline on `wait_for_commit` so `Database::close()` can stop its cross-process wake thread promptly without leaking a permanently blocked OS thread.
-- **Decided in `apackdev/hardwood#202` (merged, stage 5):** `elmdb` v3 is recorded as a second consumer of *"A door database is one thread's"*. `wait_for_commit` gets a deadline; an immediate interrupt is declined because it would require a second wake mechanism.
+- **Decided in `apackdev/hardwood#202` (merged, stage 5):** `elmdb` is recorded as a second consumer of *"A door database is one thread's"*. `wait_for_commit` gets a deadline; an immediate interrupt is declined because it would require a second wake mechanism.
 
 #### Ask 3 — Closure/Visitor Reads Without Per-Row `Vec<u8>` Cloning (Step 4 & Step 5 Performance)
 - **What `82f2845` provides:** `Snap::get` and `Tx::get` allocate and return `Result<Option<Vec<u8>>, Error>`; `Snap::scan` and `Tx::scan` allocate and return `Result<Vec<Row>, Error>`.
 - **What `elmdb` needs:**
   1. A closure/visitor read path on `Snap` and `Tx` that hands `&[u8]` (borrowed from `hardwood`'s page copy for the duration of the call, never outliving the call — fitting `hardwood/docs/plan.md`, Decisions, *"A read is answered from a page's bytes"*, and [apackdev/hardwood#192](https://github.com/apackdev/hardwood/pull/192)) for point lookups and forward/reverse range scans with early stop and a seek.
-  2. Preserves the pre-cutover allocation & latency wins (`field`: 2,700 B / 100 reads; `page_projected`: 9.81 MB / 100 reads; `graph/similar` & `similarAdamicAdar`: 0 B/entity heap, 86 / 59 µs under load; `pageByNumberNearEnd`: ~0.05 ms; `openLowestTen`: 1.69 ms; see PRs `#301`, `#302`, `#304`, `#305`, `#312`, `#314`, `#315`, `#316` and [v1-vs-v2-remeasurement.md](v1-vs-v2-remeasurement.md) §8).
+  2. Preserves the pre-cutover allocation & latency wins (`field`: 2,700 B / 100 reads; `page_projected`: 9.81 MB / 100 reads; `graph/similar` & `similarAdamicAdar`: 0 B/entity heap, 86 / 59 µs under load; `pageByNumberNearEnd`: ~0.05 ms; `openLowestTen`: 1.69 ms; see PRs `#301`, `#302`, `#304`, `#305`, `#312`, `#314`, `#315`, `#316` and [the measurements of both LMDB engines](../evidence/lmdb-engines-remeasured.md) §8).
 - **Decided in `apackdev/hardwood#202` (merged, stage 5):** Closure reads are in — the page copy is borrowed for the length of the call, with early stop and a seek. A borrow that outlives the call is declined (`apackdev/hardwood#192`).
 
 #### Ask 4 — Cursor Lifecycle & Change-Feed Retention Semantics (`api-decisions.md` §14)
@@ -114,11 +114,11 @@ Each item below records the `hardwood` session's decision in [apackdev/hardwood#
 - **Decided in `apackdev/hardwood#202` (merged, stage 5 unless noted):**
   - Read-only open: refused where there is no database (`NO_DATABASE`); on a writable directory it attaches, refuses writes, and writes only reader slots; on an unwritable directory it recovers into memory with no slot.
   - `stat` provides the numbers for `admin.stats()`: **file length, pages kept, free and waiting, journal length, and readers**.
-  - The proposed `Db::vacuum` was left out of the [accepted contract](#42-accepted-contract-for-v3).
+  - The proposed `Db::vacuum` was left out of the [accepted contract](#42-the-accepted-contract).
   - Hot backup is `Db::read_kept` + export.
 
 #### Ask 6 — Write-Path Spike Additions (`apackdev/hardwood#204`, all 10 points decided in `#202`)
-- **Decided in `apackdev/hardwood#202` (stage 5; `hardwood/docs/plan.md`, *"What v3's write path asks besides"*):**
+- **Decided in `apackdev/hardwood#202` (stage 5; `hardwood/docs/plan.md`, *"What elmdb's write path asks besides"*):**
   - Owned `Db::begin` unit (read snapshot -> first-write upgrade, imperative savepoints, commit/abort, empty-write skip, double-write refusal).
   - Concurrent read snapshot beside an open write, `Tx::cursor(name)` + `cursors()` / `trees()` (filtering `0x00` kernel trees).
   - `Tx::seq()` and order-preserving `Seq::to_be_bytes` / `Seq::from_be_bytes`.
@@ -127,9 +127,9 @@ Each item below records the `hardwood` session's decision in [apackdev/hardwood#
 
 ---
 
-### 4.2 Accepted contract for v3
+### 4.2 The accepted contract
 
-Elmdb v3 accepts **Hardwood format 8 and the 4 KiB creation default**. [Elmdb #382](https://github.com/apackdev/elmdb/pull/382) recorded the design decision. The integration revision above adds the exact catalog check needed to implement it. Elmdb needs no further API or file-format change for this scope. Hardwood's owner decides stage 5 separately. The format freezes when v3 ships.
+Elmdb accepts **Hardwood format 1 and the 4 KiB creation default**. [Elmdb #382](https://github.com/apackdev/elmdb/pull/382) recorded the design decision. The integration revision above adds the exact catalog check needed to implement it. Elmdb needs no further API or file-format change for this scope. Hardwood's owner decides stage 5 separately. The format freezes when a release has users.
 
 **Opening a database.** Read the elmdb metadata. If it is missing, `Snap::has_user_trees` distinguishes a fresh store from a foreign catalog. Before creating anything, reread the metadata under the writer. If another opener initialized the store, use the existing metadata checks. Otherwise require `Tx::started_with_user_trees` to return false. Only the kernel's epoch history is exempt. Empty named trees and cursor state count. A conservative change query cannot establish emptiness. Read-only opens include journal replay and never initialize.
 
@@ -149,7 +149,7 @@ Elmdb v3 accepts **Hardwood format 8 and the 4 KiB creation default**. [Elmdb #3
 - `admin.stats()` reports the header page size. A writable handle samples reusable pages separately via `Db::stat`. A read-only handle reports `null` for this unavailable count. `Snap::read_counts` separates whole-page, partial and overflow copies. These counters cannot establish physical I/O.
 - Writable sources use `Db::read_kept` for backup. Read-only sources use `ReadOnly::read` and can expire during checkpoint turnover. Elmdb exports into a new database. There is no on-demand Hardwood vacuum.
 - Hardwood provides physical `verify`. Elmdb's `check()` continues to check logical rows and indexes. It gives no assurance about all pages of the file.
-- Hardwood format 8, elmdb database version 10 and dump version 4 are independent. See [Moving data to v3](api-decisions.md#moving-data-to-v3) for import and rollback.
+- Hardwood's format, elmdb's database format and its dump format each have a version of their own. See [Moving data](api-decisions.md#moving-data).
 
 **Upgrade check.** Keep `maintenance_heap_bounds` at 256 bytes per additional entity. Between Hardwood #460 and the fix in #475 the engine retained up to 8 MiB of page buffers after a write. The full rebuild at `ee89f428` grew by 296 bytes per entity. Recheck the release fixture on each pin.
 
@@ -160,10 +160,10 @@ Elmdb v3 accepts **Hardwood format 8 and the 4 KiB creation default**. [Elmdb #3
 - **§2 (`WRITE_CONFLICT` census & caller contract):** Closed in [apackdev/apack-state#165](https://github.com/apackdev/apack-state/pull/165) (historical caller census).
 - **§14 (projection cursor ownership):** Closed in [api-decisions.md](api-decisions.md) §14 (no lease in `elmdb`; `Tx::advance` CAS + same-unit read requirement + direct `Tx::reads_from()` + rename to `cursor(name)`; single-consumer enforcement and bounded silent retry in `apack-host`/`apack-sdk`).
 - [Filtered Top-K #303](https://github.com/apackdev/elmdb/issues/303). [#378](https://github.com/apackdev/elmdb/pull/378) added snapshot counts and a bounded fallback for skew to the planner introduced in #316. See section 2.5.
-- [PageRank convergence and order writes #306](https://github.com/apackdev/elmdb/issues/306). [#375](https://github.com/apackdev/elmdb/pull/375) added the global L1 budget. [#380](https://github.com/apackdev/elmdb/pull/380) added score cells for `TAG_ORDER`. Both apply to new and rebuilt indexes.
+- [PageRank convergence and order writes #306](https://github.com/apackdev/elmdb/issues/306). [#375](https://github.com/apackdev/elmdb/pull/375) added the global L1 budget. [#380](https://github.com/apackdev/elmdb/pull/380) added score cells for `TAG_ORDER`.
 - [PageRank queue ordering #313](https://github.com/apackdev/elmdb/issues/313). [#379](https://github.com/apackdev/elmdb/pull/379) prioritizes large residuals during partial drains. `TAG_DIRTY` sorts by decreasing magnitude (32 buckets per octave), then entity key. These buckets affect work order only.
 
-### 5.1 PageRank convergence and compatibility
+### 5.1 PageRank convergence
 
 With damping `α = 0.85`, residual mass `R = Σ|r(v)|` and estimate sum `S = Σx(v)`, the normalized L1 error is at most `2R / ((1 − α) S)` for a nonempty graph with positive `S`. The incremental drain stops at `R ≤ 1e-5 (1 − α) S / 2` or when it has exhausted the caller's push limit. Queued nodes retain their residuals so later mutations can resume work. A settled index reports zero **pending** residual mass and needs no maintenance write. The exact unnormalized error bound remains available through `l1_error_bound`.
 
@@ -171,24 +171,12 @@ The queue holds nodes above a local threshold of `1e-7`. This is below `toleranc
 
 An eager rebuild performs at most `min(500 × node_count, 1,000,000)` pushes. It sums a single outgoing self-loop as a geometric series and checks the same fixed-point budget before stopping early. `Ready` means the index is queryable. A rebuild that reaches the cap can still have pending residuals. Background maintenance resumes from the stored queue, and `flush()` drives it to convergence.
 
-The 24-byte `TAG_META` prefix holds damping, local threshold and node count. Indexes with a global budget append a signed 128-bit little-endian fixed-point balance with 48 fractional bits. Each node contributes its absolute residual rounded up minus its share of the allowed budget rounded down. Changes to nodes and the balance commit together. Integer differences prevent drift across drains and updates. The index checker independently recomputes the balance.
+The 24-byte `TAG_META` prefix holds damping, local threshold and node count. After it comes a signed 128-bit little-endian fixed-point balance with 48 fractional bits. Each node contributes its absolute residual rounded up minus its share of the allowed budget rounded down. Changes to nodes and the balance commit together. Integer differences prevent drift across drains and updates. The index checker independently recomputes the balance.
 
-Reads, updates and drains preserve the stored layout. A rebuild replaces the whole index. Every layout uses 17-byte order keys containing the indexed score and entity key. The three earlier supported layouts store an exact score and a 24-byte node.
+An order key has 17 bytes: the tag, the indexed score and the entity key. A dirty key has 11: the tag, the inverted bucket of the residual and the entity key.
 
-The out weight of a node is kept by adding and subtracting, so that a changed link does not cost a read of all the others. Sums of whole weights are exact. Where a sum had to be rounded, in any layout, the node takes 40 bytes and ends with its indexed score and a bound on that error. Once the bound passes `1e-10` of the out weight, the next change of a link reads all of them again.
-
-| Rank metadata | Dirty key (including tag) | When written | Reader compatibility |
-| --- | --- | --- | --- |
-| 24 bytes, per-node threshold | 9 bytes, entity key | Existing threshold indexes | All supported readers |
-| 40 bytes, global budget | 9 bytes, entity key | Existing unversioned budget indexes | Requires a reader with global budget support |
-| 41 bytes, global budget and v1 tag | 11 bytes, inverted residual bucket then entity key | Existing bucketed indexes | Requires v1 for metadata and queue access |
-| 49 bytes, v2 preview | 11 bytes, bucketed | Unmerged #380 preview only | Rebuild the index before use with v3 |
-| 49 bytes plus 8 per occupied slot, v3. The tag is 3, or 4 until a drain has settled scores | 11 bytes, bucketed | New or rebuilt indexes | Requires a reader that understands `RankCellsV3Ready` |
+The out weight of a node is kept by adding and subtracting, so that a changed link does not cost a read of all the others. Sums of whole weights are exact. Where a sum had to be rounded, the node takes 40 bytes and ends with its indexed score and a bound on that error. Once the bound passes `1e-10` of the out weight, the next change of a link reads all of them again.
 
 [Score cells](../../crates/elmdb-projections/src/rank/cells.rs) round the sortable score to nine mantissa bits, a precision fixed by the format from the default tolerance. A correction inside a cell updates the node and preserves its original physical order key. An unmarked group supports direct Top-K and ordinal seeks. For marked groups, reads fetch exact scores in batches of 32 and keep the best remaining rows at the page boundary. Up to 64 reciprocal rank fusion contenders can share a prefix count and scan per marked cell.
 
-In v3, a node stores the original physical score in eight extra bytes only while its current score differs. The metadata stores one little-endian u64 live count per set mask bit in increasing bit order. Cells that share a slot may add reads. Returning to the indexed score, crossing into a different cell or deleting a corrected node releases its count. The last release restores direct reads for that slot. The index checker recomputes the counts.
-
-Creation and rebuild publish the cell index and the `RankCellsV3Ready` marker in the same transaction. The public index state is still `Ready`. Earlier query engines reject that marker before treating the physical keys as current scores. The unmerged v2 preview lacked both the marker and the counts, even on a freshly built index.
-
-A reader that only understands 24- and 40-byte metadata can still scan v1 order keys directly, but fails when decoding v1 metadata. A successful ranking query alone cannot establish downgrade compatibility. Keep a backup from before creating or rebuilding a rank index if rollback is required.
+A node stores the original physical score in eight extra bytes only while its current score differs. The metadata stores one little-endian u64 live count per set mask bit in increasing bit order. Cells that share a slot may add reads. Returning to the indexed score, crossing into a different cell or deleting a corrected node releases its count. The last release restores direct reads for that slot. The index checker recomputes the counts.

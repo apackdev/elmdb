@@ -28,7 +28,7 @@ use crate::layout::{
 };
 use crate::tx::Tx;
 
-const ENVELOPE_FORMAT_V1: u8 = 1;
+const ENVELOPE_FORMAT: u8 = 1;
 const ENV_FLAG_HAS_POS_KEY: u8 = 0x01;
 const ENV_FLAG_HAS_PASS: u8 = 0x02;
 const ENV_FLAG_HAS_NATIVE_PIN: u8 = 0x04;
@@ -120,7 +120,7 @@ fn encode_envelope(env: &CursorEnvelope) -> Result<Vec<u8>, HardwoodError> {
     }
 
     let mut buf = Vec::with_capacity(40);
-    buf.push(ENVELOPE_FORMAT_V1);
+    buf.push(ENVELOPE_FORMAT);
     buf.push(flags);
     buf.extend_from_slice(&env.rev.to_le_bytes());
     buf.extend_from_slice(&env.version.to_le_bytes());
@@ -144,7 +144,7 @@ fn decode_envelope(raw: &[u8]) -> Result<CursorEnvelope, HardwoodError> {
     if raw.len() < 22 {
         return Err(HardwoodError::Corrupted(format!("cursor envelope too short ({} bytes)", raw.len())));
     }
-    if raw[0] != ENVELOPE_FORMAT_V1 {
+    if raw[0] != ENVELOPE_FORMAT {
         return Err(HardwoodError::Corrupted(format!("unsupported cursor envelope version {}", raw[0])));
     }
     let flags = raw[1];
@@ -604,12 +604,12 @@ mod tests {
         let position = ChangedPosition::at(Seq::new(2, 5));
         let least = CursorEnvelope { rev: 1, version: 7, position, pass: None, native_pin: None };
         let most = CursorEnvelope {
-            position: ChangedPosition { sequence: Seq::new(2, 5), key: Some("0001:note".to_owned()) },
+            position: ChangedPosition { sequence: Seq::new(2, 5), key: Some("0001@0000000200000005:note".to_owned()) },
             pass: Some(Seq::new(2, 4)),
             native_pin: Some(Seq::new(2, 3)),
             ..least.clone()
         };
-        for (envelope, len) in [(least, 22), (most, 22 + 4 + 9 + 8 + 8)] {
+        for (envelope, len) in [(least, 22), (most, 22 + 4 + 26 + 8 + 8)] {
             let whole = encode_envelope(&envelope).unwrap();
             assert_eq!(whole.len(), len);
             assert_eq!(decode_envelope(&whole).unwrap(), envelope);

@@ -1,6 +1,6 @@
 # Testing
 
-elmdb v3 runs on Hardwood. The suites below cover application behavior, storage integration,
+elmdb runs on Hardwood. The suites below cover application behavior, storage integration,
 concurrent operations and recovery. See [filesystem support](filesystems.md) for the deployment
 assumptions behind these checks.
 
@@ -19,7 +19,7 @@ unsafe code. The workspace isolates platform FFI in `crates/elmdb-os` and N-API 
 |---|---|
 | `cargo xtask check-layers` and `check-workspace-deps` | Allowed dependency directions and use of workspace dependencies |
 | `cargo xtask check-sync` | Synchronization in modeled code goes through `elmdb-storage::locks`. Exceptions need a reason in `xtask/src/sync.rs`, and stale exceptions fail the check. |
-| `cargo xtask check-commits` | Production code under `crates/` cannot reintroduce the legacy raw commit entry points. |
+| `cargo xtask check-commits` | Production code under `crates/` cannot call LMDB's raw commit entry points. |
 | `cargo xtask check-napi-vecs` | Binding functions use bounded array extraction in place of bare `Vec<T>` parameters. |
 | `cargo xtask check-model-parity` | CI, deep runs and mutation testing agree on the Shuttle model list. |
 | `cargo xtask check-docs` | Repository paths, relative links and xtask names in the documents selected by `xtask/src/docs.rs` resolve. |
@@ -69,7 +69,7 @@ journal recovery and interactions among processes need separate tests against Ha
   recovery of missing or empty targets, ambiguous ownership and complete-file dump publication.
 - [Backup fidelity](../../crates/elmdb/tests/backup_fidelity.rs) covers open readers and values hidden by
   schema changes. [Replacement tests](../../crates/elmdb-hardwood/tests/replace_and_backup.rs) exercise
-  atomic tree replacement and write fencing. [The facade suite](../../crates/elmdb/tests/v2_e2e.rs)
+  atomic tree replacement and write fencing. [The facade suite](../../crates/elmdb/tests/e2e.rs)
   retains its historical filename and runs on Hardwood. [CLI tests](../../crates/elmdb-cli/tests/cli.rs)
   cover inspect, check, rebuild, backup, dump and load.
 
@@ -247,7 +247,7 @@ only compile the targets (`cargo xtask check-fuzz-compile`).
   `cargo xtask check-model-parity` enforces exact model-list parity across `ci.yml`, `models.yml`,
   `model-mutants.yml`, and `scripts/mutants-models.py`.
 
-For [#327](https://github.com/apackdev/elmdb/issues/327), the v3 models are `locks::model` for writer
+For [#327](https://github.com/apackdev/elmdb/issues/327), the models are `locks::model` for writer
 exclusion and `lifecycle::model` for the replacement claim and drain.
 
 ```sh
@@ -305,9 +305,9 @@ See [transfer resource requirements](filesystems.md#portable-dump-and-load).
   It measures relational queries, vector search under churn, text search, graph algorithms, concurrent
   writers with and without an explicit sync after each batch, and watch fanout.
 
-The [v2 scale baseline](../evidence/scale-baseline-v2.md) and
-[v1 versus v2 measurements](../evidence/v1-vs-v2-performance.md) are historical. The older
-`scripts/measure-recovery.mjs` assumes the v2 data filename and open options. Use the Hardwood suites
+The [scale baseline on LMDB](../evidence/scale-baseline-on-lmdb.md) and
+[comparison of both LMDB engines](../evidence/lmdb-engines-compared.md) are historical. The older
+`scripts/measure-recovery.mjs` assumes LMDB's data filename and open options. Use the Hardwood suites
 above for current recovery evidence.
 
 ## Instruction counts
@@ -329,7 +329,7 @@ above for current recovery evidence.
 
 - [Opt-in diagnostics](../../crates/elmdb/src/diagnostics.rs) emit one span per write, transaction or
   rebuild. Fields include outcome, elapsed time, error code and, where applicable, the durability flag
-  or index name. The legacy `growths` field is omitted at zero. Entity values, IDs, query payloads and
+  or index name. The `growths` field is omitted at zero. Entity values, IDs, query payloads and
   filesystem paths stay out of these spans.
 - **Zero-cost default builds:** `cargo xtask check-diagnostics-off` proves default workspace builds do not depend on
   `tracing` in `elmdb`.

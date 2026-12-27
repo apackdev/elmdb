@@ -61,7 +61,6 @@ fn stack3_protocol_cursor_codec_index_status_and_bounds() {
     let ord_f = OrderSpec::Field { field: FieldId(1), dir: OrderDir::Asc, locale: None };
 
     for dir in [OrderDir::Asc, OrderDir::Desc] {
-        let legacy = OrderSpec::Field { field: FieldId(u16::MAX), dir, locale: None };
         let nested = |order| LogicalNode::Distinct {
             input: Box::new(LogicalNode::OrderSlice {
                 input: Box::new(src.clone()),
@@ -74,15 +73,15 @@ fn stack3_protocol_cursor_codec_index_status_and_bounds() {
         // order must never resume the unfiltered source or the reverse order.
         let nested_hash = |dir| plan_cursor_fingerprint(&schema, &nested(OrderSpec::ExternalId(dir)), &ord_sc);
         let hash = nested_hash(dir);
-        // Freeze the ec1 bytes in both directions and both positions.
+        // The bytes of a token in both directions and both positions.
         let (nested_token, direct_token) = match dir {
             OrderDir::Asc => (
-                "ec1:b21588d6535444658f67db6fd99113a2020700000000000000000000000000f03f",
-                "ec1:a65b622d8084ca70c752b6e13db0e9f80307000000000000000802000000c3a9",
+                "ec1:782b8248d35c01a0d9f6d98266179196020700000000000000000000000000f03f",
+                "ec1:3c9d09763cbb8702a66f933dfc70bdfb0307000000000000000802000000c3a9",
             ),
             OrderDir::Desc => (
-                "ec1:ea3e376c298b43b59d9f2680c39f3242020700000000000000000000000000f03f",
-                "ec1:3045a1259da01801d8c9435b15a7d0830307000000000000000802000000c3a9",
+                "ec1:72680d53ef2238fc9ad74af445956abd020700000000000000000000000000f03f",
+                "ec1:861e1083707a283752f01394688b342d0307000000000000000802000000c3a9",
             ),
         };
         let direct = OrderSpec::ExternalId(dir);
@@ -90,17 +89,12 @@ fn stack3_protocol_cursor_codec_index_status_and_bounds() {
         let boundary = Cursor::Field { value: CanonicalValue::String("é".into()), key: EntityKey(7) };
         assert_eq!(decode_opaque_cursor(direct_token, &fingerprint, &direct).unwrap(), boundary);
         assert_eq!(encode_opaque_cursor(&fingerprint, &boundary), direct_token);
-        assert_eq!(hash, plan_cursor_fingerprint(&schema, &nested(legacy.clone()), &ord_sc));
         let token = encode_opaque_cursor(&hash, &Cursor::Score { score: 1.0, key: EntityKey(7) });
         assert_eq!(token, nested_token);
         assert!(decode_opaque_cursor(&token, &plan_cursor_fingerprint(&schema, &src, &ord_sc), &ord_sc).is_err());
         if dir == OrderDir::Asc {
             assert!(decode_opaque_cursor(&token, &nested_hash(OrderDir::Desc), &ord_sc).is_err());
         }
-        assert_eq!(
-            plan_cursor_fingerprint(&schema, &src, &legacy),
-            plan_cursor_fingerprint(&schema, &src, &OrderSpec::ExternalId(dir))
-        );
     }
     // Every page of every ordered query builds a token, so the definitions are hashed only once.
     schema.logical_digest(|_| panic!("the first token must cache the digest"));
@@ -1458,7 +1452,7 @@ fn resume_reserves_scratch_and_retains_only_the_decoded_key() {
         let run = |max| {
             let mut used = 0;
             let mut budget = elmdb_wire::ScanBudget::new(&mut used, max, None);
-            let value = decode_cursor_budgeted(&token, OPAQUE_CURSOR_PREFIX, &hash, &order, &mut budget, |_| Ok(None))?;
+            let value = decode_cursor_budgeted(&token, OPAQUE_CURSOR_PREFIX, &hash, &order, &mut budget)?;
             Ok::<_, ElmdbError>((value, used))
         };
         assert_eq!(run(scratch + retained - 1).unwrap_err().code, ErrorCode::ResourceLimit);

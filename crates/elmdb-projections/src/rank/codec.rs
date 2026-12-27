@@ -23,20 +23,9 @@ impl RankMeta {
     }
 
     pub(super) fn decode(raw: &[u8]) -> Result<(Self, RankBudget)> {
-        let layout = match raw.len() {
-            24 | 40 => RankLayout::Legacy,
-            41 if raw[40] == 1 => RankLayout::Bucketed,
-            49 if raw[40] == 2 => {
-                return Err(ElmdbError::new(
-                    ErrorCode::Corrupted,
-                    "unsupported preview rank layout v2, rebuild the rank index",
-                ));
-            }
-            49.. if matches!(raw[40], CELLS_SCORED | CELLS_UNSCORED) => {
-                RankLayout::Cells(u64::from_le_bytes(raw[41..49].try_into().expect("8")))
-            }
-            _ => return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt rank meta")),
-        };
+        if raw.len() < 49 || raw[40] > 1 {
+            return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt rank meta"));
+        }
         let damping = f64::from_le_bytes(raw[0..8].try_into().expect("8"));
         let epsilon = f64::from_le_bytes(raw[8..16].try_into().expect("8"));
         let node_count = u64::from_le_bytes(raw[16..24].try_into().expect("8"));
@@ -44,42 +33,23 @@ impl RankMeta {
             return Err(ElmdbError::new(ErrorCode::Corrupted, "invalid rank meta parameters"));
         }
         let meta = Self { damping, epsilon, node_count };
-        let balance = raw.get(24..40).map(|bytes| i128::from_le_bytes(bytes.try_into().expect("16")));
+        let balance = i128::from_le_bytes(raw[24..40].try_into().expect("16"));
+        let scored = raw[40] == 1;
+        let changed = u64::from_le_bytes(raw[41..49].try_into().expect("8"));
         let mut counts = [0; 64];
-        if let RankLayout::Cells(mut bits) = layout {
-            if raw.len() != 49 + 8 * bits.count_ones() as usize {
-                return Err(ElmdbError::new(ErrorCode::Corrupted, "invalid rank cell count table"));
-            }
-            for &bytes in raw[49..].as_chunks::<8>().0 {
-                let count = u64::from_le_bytes(bytes);
-                if count == 0 {
-                    return Err(ElmdbError::new(ErrorCode::Corrupted, "empty marked rank cell"));
-                }
-                counts[bits.trailing_zeros() as usize] = count;
-                bits &= bits - 1;
-            }
+        if raw.len() != 49 + 8 * changed.count_ones() as usize {
+            return Err(ElmdbError::new(ErrorCode::Corrupted, "invalid rank cell count table"));
         }
-        let scored = raw.get(40) != Some(&CELLS_UNSCORED);
-        Ok((meta, RankBudget { rate: RankBudget::rate(damping), balance, layout, counts, scored }))
-    }
-}
-
-/// Layout byte of an index with score cells, and whether it has been [`RankBudget::scored`].
-const CELLS_SCORED: u8 = 3;
-const CELLS_UNSCORED: u8 = 4;
-
-/// An unversioned index keeps its physical keys and metadata width until
-/// an explicit rebuild. No bounded mutation ever has to rewrite the tree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum RankLayout {
-    Legacy,
-    Bucketed,
-    Cells(u64),
-}
-
-impl RankLayout {
-    pub(super) fn bucketed(self) -> bool {
-        self != Self::Legacy
+        let mut bits = changed;
+        for &bytes in raw[49..].as_chunks::<8>().0 {
+            let count = u64::from_le_bytes(bytes);
+            if count == 0 {
+                return Err(ElmdbError::new(ErrorCode::Corrupted, "empty marked rank cell"));
+            }
+            counts[bits.trailing_zeros() as usize] = count;
+            bits &= bits - 1;
+        }
+        Ok((meta, RankBudget { rate: RankBudget::rate(damping), balance, changed, counts, scored }))
     }
 }
 
@@ -88,14 +58,12 @@ impl RankLayout {
 /// rate = tolerance * (1 - damping) / 2. Round per-node costs up and credits
 /// down on a fixed-point grid. Updating by old/new contributions then has
 /// exactly zero drift, including across commits, deletion and cancellation.
-///
-/// A legacy 24-byte index keeps its per-node drain until rebuilt. This avoids
-/// an unbounded scan of the existing graph in an otherwise bounded write.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct RankBudget {
     rate: f64,
-    balance: Option<i128>,
-    pub(super) layout: RankLayout,
+    balance: i128,
+    /// The mask slots of cells that hold a node whose score has moved since its order key was written.
+    pub(super) changed: u64,
     // Live exceptions per mask slot. Only occupied slots go on disk.
     pub(super) counts: [u64; 64],
     /// A drain or an eager build has settled the scores of some nodes since the index was built. It stays set when
@@ -111,18 +79,12 @@ impl RankBudget {
     }
 
     pub(super) fn new(meta: RankMeta) -> Self {
-        Self {
-            rate: Self::rate(meta.damping),
-            balance: Some(0),
-            layout: RankLayout::Cells(0),
-            counts: [0; 64],
-            scored: false,
-        }
+        Self { rate: Self::rate(meta.damping), balance: 0, changed: 0, counts: [0; 64], scored: false }
     }
 
     #[inline]
     pub(super) fn settled(&self) -> bool {
-        self.balance.is_some_and(|balance| balance <= 0)
+        self.balance <= 0
     }
 
     /// See [`is_unscored`]. An index within its error bound can be read whoever brought it there.
@@ -138,14 +100,11 @@ impl RankBudget {
 
     #[inline]
     pub(super) fn replace(&mut self, x: f64, r: f64, new_x: f64, new_r: f64) -> Result<()> {
-        if let Some(balance) = self.balance {
-            self.balance = Some(
-                balance
-                    .checked_sub(self.cost(x, r))
-                    .and_then(|v| v.checked_add(self.cost(new_x, new_r)))
-                    .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "rank budget overflow"))?,
-            );
-        }
+        self.balance = self
+            .balance
+            .checked_sub(self.cost(x, r))
+            .and_then(|v| v.checked_add(self.cost(new_x, new_r)))
+            .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "rank budget overflow"))?;
         Ok(())
     }
 
@@ -159,39 +118,24 @@ impl RankBudget {
     }
 
     pub(super) fn save<W: KvMut>(&self, txn: &mut W, db: SubDbHandle, meta: RankMeta) -> Result<()> {
-        if let Some(balance) = self.balance {
-            let mut raw = [0; 49 + 64 * 8];
-            raw[..24].copy_from_slice(&meta.encode());
-            raw[24..40].copy_from_slice(&balance.to_le_bytes());
-            let bytes = match self.layout {
-                RankLayout::Legacy => &raw[..40],
-                RankLayout::Bucketed => {
-                    raw[40] = 1;
-                    &raw[..41]
-                }
-                RankLayout::Cells(changed) => {
-                    raw[40] = if self.scored { CELLS_SCORED } else { CELLS_UNSCORED };
-                    raw[41..49].copy_from_slice(&changed.to_le_bytes());
-                    let mut bits = changed;
-                    let mut end = 49;
-                    while bits != 0 {
-                        let count = self.counts[bits.trailing_zeros() as usize];
-                        raw[end..end + 8].copy_from_slice(&count.to_le_bytes());
-                        end += 8;
-                        bits &= bits - 1;
-                    }
-                    &raw[..end]
-                }
-            };
-            txn.put(db, &[TAG_META], bytes)?;
-        } else {
-            txn.put(db, &[TAG_META], &meta.encode())?;
+        let mut raw = [0; 49 + 64 * 8];
+        raw[..24].copy_from_slice(&meta.encode());
+        raw[24..40].copy_from_slice(&self.balance.to_le_bytes());
+        raw[40] = u8::from(self.scored);
+        raw[41..49].copy_from_slice(&self.changed.to_le_bytes());
+        let mut bits = self.changed;
+        let mut end = 49;
+        while bits != 0 {
+            let count = self.counts[bits.trailing_zeros() as usize];
+            raw[end..end + 8].copy_from_slice(&count.to_le_bytes());
+            end += 8;
+            bits &= bits - 1;
         }
-        Ok(())
+        Ok(txn.put(db, &[TAG_META], &raw[..end])?)
     }
 
     pub(super) fn matches(self, actual: Self) -> bool {
-        self.balance.is_none() || self.balance == actual.balance
+        self.balance == actual.balance
     }
 }
 
@@ -281,47 +225,29 @@ pub(super) fn inv_dirty_bucket(r: f64) -> u16 {
     !((r.abs().to_bits() >> 47) as u16)
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum DirtyKey {
-    Legacy([u8; 9]),
-    Bucketed([u8; 11]),
+pub(super) type DirtyKey = [u8; 11];
+
+pub(super) fn dirty_key(r: f64, key: EntityKey) -> DirtyKey {
+    let mut k = [TAG_DIRTY; 11];
+    k[1..3].copy_from_slice(&inv_dirty_bucket(r).to_be_bytes());
+    k[3..].copy_from_slice(&key.to_be_bytes());
+    k
 }
 
-impl DirtyKey {
-    pub(super) fn new(layout: RankLayout, key: EntityKey, r: f64) -> Self {
-        if layout.bucketed() {
-            let mut raw = [TAG_DIRTY; 11];
-            raw[1..3].copy_from_slice(&inv_dirty_bucket(r).to_be_bytes());
-            raw[3..].copy_from_slice(&key.to_be_bytes());
-            Self::Bucketed(raw)
-        } else {
-            let mut raw = [TAG_DIRTY; 9];
-            raw[1..].copy_from_slice(&key.to_be_bytes());
-            Self::Legacy(raw)
-        }
-    }
+/// The key a node is queued under, if its residual has to be pushed.
+pub(super) fn queued_key(r: f64, key: EntityKey, epsilon: f64) -> Option<DirtyKey> {
+    (r.abs() > epsilon).then(|| dirty_key(r, key))
+}
 
-    pub(super) fn bytes(&self) -> &[u8] {
-        match self {
-            Self::Legacy(raw) => raw,
-            Self::Bucketed(raw) => raw,
-        }
-    }
+pub(super) fn parse_dirty_key(raw: &[u8]) -> Result<EntityKey> {
+    let [TAG_DIRTY, _, _, key @ ..] = raw else {
+        return Err(corrupt_dirty_key());
+    };
+    key.try_into().map(EntityKey::from_be_bytes).map_err(|_| corrupt_dirty_key())
+}
 
-    pub(super) fn parse(layout: RankLayout, raw: &[u8]) -> Result<EntityKey> {
-        let suffix = match (layout.bucketed(), raw) {
-            (true, [TAG_DIRTY, _, _, tail @ ..]) | (false, [TAG_DIRTY, tail @ ..]) => tail,
-            _ => &[][..],
-        };
-        suffix
-            .try_into()
-            .map(EntityKey::from_be_bytes)
-            .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "corrupt dirty rank key"))
-    }
-
-    pub(super) fn queued(layout: RankLayout, key: EntityKey, r: f64, epsilon: f64) -> Option<Self> {
-        (r.abs() > epsilon).then(|| Self::new(layout, key, r))
-    }
+fn corrupt_dirty_key() -> ElmdbError {
+    ElmdbError::new(ErrorCode::Corrupted, "corrupt dirty rank key")
 }
 
 /// Both mutation paths compare physical keys, so neither an unchanged
@@ -335,10 +261,10 @@ pub(super) fn update_dirty<W: KvMut>(
 ) -> Result<()> {
     if old != new || repair {
         if let Some(key) = old {
-            txn.remove(db, key.bytes())?;
+            txn.remove(db, &key)?;
         }
         if let Some(key) = new {
-            txn.put(db, key.bytes(), &[])?;
+            txn.put(db, &key, &[])?;
         }
     }
     Ok(())
@@ -476,8 +402,8 @@ pub(super) fn save_node<W: KvMut>(
         return Err(ElmdbError::new(ErrorCode::Internal, "non-finite Push PageRank node state"));
     }
     cells::write(txn, db, budget, key, old.map(|n| (n.indexed_x, n.x)), node)?;
-    let before = old.and_then(|n| DirtyKey::queued(budget.layout, key, n.r, epsilon));
-    update_dirty(txn, db, before, DirtyKey::queued(budget.layout, key, node.r, epsilon), false)
+    let before = old.and_then(|n| queued_key(n.r, key, epsilon));
+    update_dirty(txn, db, before, queued_key(node.r, key, epsilon), false)
 }
 
 /// Computes overflow- and underflow-proof normalized transition probabilities `(dst, prob)` summing to `1.0`,

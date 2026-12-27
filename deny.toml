@@ -32,7 +32,7 @@ ignore = []
 [bans]
 multiple-versions = "warn"
 
-# crates.io plus the pinned pre-release hardwood storage kernel repository for v3 cutover
+# crates.io plus the pinned pre-release hardwood storage kernel repository
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"

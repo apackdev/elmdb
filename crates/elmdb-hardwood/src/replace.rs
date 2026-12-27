@@ -21,9 +21,9 @@ use serde::Deserialize;
 use crate::cursors::end_all_cursors_for_replacement_tx;
 use crate::error::HardwoodError;
 use crate::layout::{
-    META_CURSOR_ENV_PREFIX, META_CURSOR_REV_HWM, META_FEED_DELETED_THROUGH, META_FORMAT_VERSION,
-    META_REPLACEMENT_EPOCH, META_TREE_MANIFEST, PRIMARY_TREES, TREE_BLOBS, TREE_FEED, TREE_META, decode_tree_manifest,
-    encode_meta_u64, encode_tree_manifest, seq_to_be_bytes, validate_tree_name,
+    META_CURSOR_ENV_PREFIX, META_CURSOR_REV_HWM, META_FEED_DELETED_THROUGH, META_REPLACEMENT_EPOCH, META_TREE_MANIFEST,
+    PRIMARY_TREES, TREE_BLOBS, TREE_FEED, TREE_META, decode_tree_manifest, encode_meta_u64, encode_tree_manifest,
+    seq_to_be_bytes, validate_tree_name,
 };
 use crate::store::HardwoodStore;
 use crate::tx::Tx;
@@ -331,9 +331,8 @@ impl HardwoodStore {
     }
 
     /// Empties this open database in place while preserving `preserve_trees` (typically
-    /// `&[TREE_CATALOG]` for `engine.admin.clear()`) and automatically preserving
-    /// [`META_FORMAT_VERSION`], advancing `replacement_epoch` and dropping `TREE_FEED` in one
-    /// fenced atomic commit (`api-decisions.md` §16).
+    /// `&[TREE_CATALOG]` for `engine.admin.clear()`), advancing `replacement_epoch` and dropping
+    /// `TREE_FEED` in one fenced atomic commit (`api-decisions.md` §16).
     pub fn clear(&self, preserve_trees: &[&[u8]], extra_drop_trees: &[&[u8]]) -> Result<ReplaceReceipt, HardwoodError> {
         self.clear_with_meta(preserve_trees, &[], extra_drop_trees)
     }
@@ -341,9 +340,8 @@ impl HardwoodStore {
     /// Like [`HardwoodStore::clear`], also carrying caller-specified keys from `TREE_META`
     /// (`preserve_meta_keys`, e.g., engine schema/format keys) across the atomic clear.
     ///
-    /// [`META_FORMAT_VERSION`] is always preserved when present; internal fence/manifest keys
-    /// (`META_REPLACEMENT_EPOCH`, `META_FEED_DELETED_THROUGH`, `META_TREE_MANIFEST`) cannot be
-    /// passed in `preserve_meta_keys`.
+    /// Internal fence/manifest keys (`META_REPLACEMENT_EPOCH`, `META_FEED_DELETED_THROUGH`,
+    /// `META_TREE_MANIFEST`) cannot be passed in `preserve_meta_keys`.
     pub fn clear_with_meta(
         &self,
         preserve_trees: &[&[u8]],
@@ -408,9 +406,6 @@ impl HardwoodStore {
             let preserved_cursor_rev_hwm = end_all_cursors_for_replacement_tx(tx)?;
 
             let mut meta_rows: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-            if let Some(fmt_val) = tx.get(TREE_META, META_FORMAT_VERSION)? {
-                meta_rows.insert(META_FORMAT_VERSION.to_vec(), fmt_val);
-            }
             for &meta_key in preserve_meta_keys {
                 if let Some(val) = tx.get(TREE_META, meta_key)? {
                     meta_rows.insert(meta_key.to_vec(), val);
@@ -440,9 +435,8 @@ impl HardwoodStore {
         Ok(ReplaceReceipt { seq: commit.seq, replacement_epoch: next_epoch, planted_trees, dropped_trees })
     }
 
-    /// Empties the entire open database in place (including schema/catalog, while retaining
-    /// [`META_FORMAT_VERSION`] if set), advancing `replacement_epoch` and dropping `TREE_FEED` in
-    /// one fenced atomic commit (`api-decisions.md` §16).
+    /// Empties the entire open database in place (including schema/catalog), advancing
+    /// `replacement_epoch` and dropping `TREE_FEED` in one fenced atomic commit (`api-decisions.md` §16).
     pub fn reset(&self, extra_drop_trees: &[&[u8]]) -> Result<ReplaceReceipt, HardwoodError> {
         self.clear_with_meta(&[], &[], extra_drop_trees)
     }
@@ -507,14 +501,6 @@ impl HardwoodStore {
                     }
 
                     // Author a clean, self-consistent backup metadata timeline.
-                    // Capture the legacy cursor generation before resetting the backup's
-                    // physical fence. Newer sources already carry a logical cursor_epoch.
-                    if meta_rows.contains_key(b"format_magic".as_slice())
-                        && !meta_rows.contains_key(b"cursor_epoch".as_slice())
-                    {
-                        let source_epoch = crate::store::read_replacement_epoch_snap(snap)?;
-                        meta_rows.insert(b"cursor_epoch".to_vec(), encode_meta_u64(source_epoch).to_vec());
-                    }
                     meta_rows.insert(META_REPLACEMENT_EPOCH.to_vec(), encode_meta_u64(0).to_vec());
                     meta_rows
                         .insert(META_FEED_DELETED_THROUGH.to_vec(), seq_to_be_bytes(backup_deleted_through).to_vec());
@@ -899,7 +885,7 @@ mod tests {
         let source_dir = tempdir()?;
         let source = HardwoodStore::open(source_dir.path())?;
         let (_, commit) = source.write(|tx| {
-            tx.put(TREE_META, b"format_magic", b"ELMDBV2\0")?;
+            tx.put(TREE_META, b"format_magic", b"ELMDB\0\0\0")?;
             tx.put(TREE_META, b"schema", schema)?;
             // Even a stale registration must not suppress a live index or primary data.
             tx.put(TREE_META, b"staging_trees", br#"["idx/2/3","idx/2/4","entities"]"#)?;
@@ -954,7 +940,7 @@ mod tests {
         let import = |elmdb: bool| {
             let mut meta = Vec::new();
             if elmdb {
-                meta.push((b"format_magic".to_vec(), b"ELMDBV2\0".to_vec()));
+                meta.push((b"format_magic".to_vec(), b"ELMDB\0\0\0".to_vec()));
                 meta.push((b"schema".to_vec(), br#"{"types":[],"indexes":[]}"#.to_vec()));
             }
             meta.push((b"staging_trees".to_vec(), br#"["idx/5/1"]"#.to_vec()));

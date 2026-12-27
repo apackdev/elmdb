@@ -10,8 +10,13 @@ use elmdb_hardwood::{
     ChangedPosition, CursorAdvanceSpec, CursorPassTarget, CursorPositionTarget, FeedDeltaEntry, HardwoodError,
     HardwoodStore, Seq, TREE_ENTITIES, advance_cursor_tx, changed_since_snap, changed_since_tx,
     prune_feed_to_active_cursors_tx, read_cursor_snap, read_cursor_tx, read_feed_deleted_through_snap, reset_cursor_tx,
-    tx_commit_seq, write_feed_entries_tx,
+    seq_to_u64, tx_commit_seq, write_feed_entries_tx,
 };
+
+/// The key a page of the feed ends with, for one of type 1 read at `read_at` whose last row was `entity_id`.
+fn continuation(read_at: Seq, entity_id: &str) -> String {
+    format!("0001@{:016x}:{entity_id}", seq_to_u64(read_at))
+}
 
 #[test]
 fn tx_commit_seq_matches_actual_commit_across_fresh_db_same_epoch_and_reopen_epochs() {
@@ -255,7 +260,7 @@ fn cursors_native_pin_symbolic_targets_pass_rev_cas_and_soft_reset() {
                     &CursorAdvanceSpec {
                         position: CursorPositionTarget::Concrete(ChangedPosition {
                             sequence: c2.seq,
-                            key: Some("0001:chunk-1".into()),
+                            key: Some(continuation(c2.seq, "chunk-1")),
                         }),
                         pass: CursorPassTarget::Concrete(c1.seq),
                         version: 2,
@@ -274,7 +279,7 @@ fn cursors_native_pin_symbolic_targets_pass_rev_cas_and_soft_reset() {
                 &CursorAdvanceSpec {
                     position: CursorPositionTarget::Concrete(ChangedPosition {
                         sequence: c2.seq,
-                        key: Some("0001:clobber".into()),
+                        key: Some(continuation(c2.seq, "clobber")),
                     }),
                     pass: CursorPassTarget::Concrete(c1.seq),
                     version: 2,
@@ -544,7 +549,11 @@ fn two_part_feed_pruning_exact_watermarks_and_maintains_flag() {
     assert!(!from_zero.complete);
 
     let mid_deleted = store
-        .changed_since(&[TYPE_NOTE], &ChangedPosition { sequence: commits[0], key: Some("0001:e1".into()) }, 10)
+        .changed_since(
+            &[TYPE_NOTE],
+            &ChangedPosition { sequence: commits[0], key: Some(continuation(commits[0], "e1")) },
+            10,
+        )
         .expect("mid deleted");
     assert!(!mid_deleted.complete);
 

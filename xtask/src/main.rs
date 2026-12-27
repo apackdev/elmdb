@@ -16,7 +16,7 @@
 //!   workspace member crate references via `workspace = true`.
 //! - `check-layers`: enforces the workspace crate dependency DAG (no inverted storage layer, no concrete storage
 //!   backends in middle crates' `[dependencies]`, and no Layer 6 facade bypasses).
-//! - `check-no-lmdb`: fails if the dependency tree holds any LMDB `-sys` crate (v3 runs solely on Hardwood).
+//! - `check-no-lmdb`: fails if the dependency tree holds any LMDB `-sys` crate (elmdb runs solely on Hardwood).
 //! - `check-exact`: fails unless every ICU crate the lockfile holds, and each crate whose output an index stores
 //!   (`INDEXED`), is a dependency of `elmdb` required at exactly the locked version, so whoever builds elmdb builds the
 //!   collator its stored sort keys are stamped with, and the tokenizer, stemmer and graph its indexes were built by.

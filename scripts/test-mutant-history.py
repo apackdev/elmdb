@@ -91,7 +91,7 @@ class HistoryTests(unittest.TestCase):
             call(["gh", "api", f"{ROOT}/artifacts?name=mutant-replay-299&per_page=100", "--paginate", "--slurp"]),
             call(["gh", "api", f"{ROOT}/runs/42"]),
             call(["gh", "api", f"{ROOT}/artifacts/99/zip"]),
-            call(["gh", "api", f"{ROOT}/workflows/mutants.yml/runs?branch=feat%2Felmdb-v3&event=pull_request&created=%3E%3D2026-12-20&per_page=100",
+            call(["gh", "api", f"{ROOT}/workflows/mutants.yml/runs?branch=feat%2Fa-change&event=pull_request&created=%3E%3D2026-12-20&per_page=100",
                   "--paginate", "--slurp"]),
         ])
 

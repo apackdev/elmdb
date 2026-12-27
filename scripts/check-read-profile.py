@@ -22,7 +22,7 @@ def validate_reports(allocations, codecs):
         assert report["measurement"] == kind, "wrong measurement kind"
         integer(report["fixture"]["version"], 1)
         integer(report["fixture"]["rows"], 1)
-        assert report["fixture"]["version"] == 2 and report["fixture"]["rows"] == 10000
+        assert report["fixture"]["version"] == 1 and report["fixture"]["rows"] == 10000
         rows = report["workloads"]
         assert len(rows) == 4 and {row["workload"] for row in rows} == WORKLOADS
         for row in rows:

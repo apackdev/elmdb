@@ -252,7 +252,7 @@ try {
     console.log(JSON.stringify({
       schemaVersion: 1,
       measurement: 'node-read-and-decode',
-      fixture: { version: 2, rows: ROWS, perChannel: PER_CHANNEL, syncs: false },
+      fixture: { version: 1, rows: ROWS, perChannel: PER_CHANNEL, syncs: false },
       binary,
       source,
       runtime: {

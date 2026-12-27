@@ -12,7 +12,11 @@ const { Database } = require('../index.js');
 const { buildWireBatch } = require('../client.js');
 
 const source = { kind: 'type', typeName: 'Doc' };
-// Seconds of work unless it is stopped: with this damping no round of it comes to rest.
+const ROWS = 10_000;
+// How many of them are linked in a ring
+const RING = 1000;
+// Goes through all its rounds unless it is stopped, since what goes around a ring never comes to rest. Every round is
+// over all the rows, which is what makes it last.
 const slow = { source, steps: [{ kind: 'graphPpr', seeds: [['d0', 1]], damping: 0.9999, iterations: 10_000, tolerance: 0 }] };
 
 const schema = {
@@ -27,8 +31,8 @@ before(() => {
   dir = mkdtempSync(join(tmpdir(), 'elmdb-cancel-'));
   db = Database.open(dir, { schema, unsafeTestNoSync: true });
   db.executeWireBatch(buildWireBatch((b) => {
-    for (let i = 0; i < 1000; i++) b.create('Doc', { title: `t${i}` }, `d${i}`);
-    for (let i = 0; i < 4000; i++) b.link(`d${i % 1000}`, 'cites', `d${(i * 7 + (i >> 8)) % 1000}`);
+    for (let i = 0; i < ROWS; i++) b.create('Doc', { title: `t${i}` }, `d${i}`);
+    for (let i = 0; i < RING; i++) b.link(`d${i}`, 'cites', `d${(i + 1) % RING}`);
   }));
 });
 after(() => {
@@ -57,7 +61,7 @@ test('a query whose signal does not abort is as without one, and leaves no liste
   const count = { source, terminal: { kind: 'count' } };
   const answers = await Promise.all([signal, undefined, null].map((given) => db.queryAsync(count, { signal: given })));
   answers.push(await db.queryAsync(count, undefined), await db.queryAsync(count, null), await db.queryAsync(count));
-  for (const answer of answers) assert.equal(answer.count, 1000);
+  for (const answer of answers) assert.equal(answer.count, ROWS);
 
   await assert.rejects(db.queryAsync({ source: { kind: 'type', typeName: 'Nope' }, terminal: { kind: 'count' } }, { signal }), { code: 'UNKNOWN_TYPE' });
   assert.throws(() => db.queryAsync({ source: { kind: 'nope' } }, { signal }), { code: 'INVALID_ARGUMENT' });

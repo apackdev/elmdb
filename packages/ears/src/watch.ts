@@ -236,7 +236,7 @@ const WATCH_ERROR_POLICY: Readonly<Record<EarsErrorCode, WatchErrorPolicy>> = Ob
 
 const INITIAL_TRANSIENT_BACKOFF_MS = 50;
 const MAX_TRANSIENT_BACKOFF_MS = 30_000;
-const DEFAULT_TURN_SLICE_MS = 8;
+export const DEFAULT_TURN_SLICE_MS = 8;
 const UNHANDLED_WATCH_ERROR = 'a watch failed (its onError or the engine\'s onWatchError would get this instead):';
 
 type DeliverAnswer = (answer: QueryAnswer, watch: WatchHandle) => void;

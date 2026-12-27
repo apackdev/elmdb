@@ -81,6 +81,59 @@ test('caughtUp inside heard includes a commit on an independently opened handle'
   await expect(barrier).resolves.toBe(target);
 });
 
+test('one turn of the event loop delivers a commit to all the watches it touches, and starts none that has no time left', async t => {
+  const { a, b, clock, db } = fixture(t);
+  const heard: string[] = [];
+  const turns = (engine: typeof a, names: readonly string[], ran: (name: string) => void) => {
+    for (const name of names) {
+      engine.watch(() => engine.get('d')!.fields.n, n => {
+        ran(name);
+        heard.push(`${name}${String(n)}`);
+        queueMicrotask(() => { if (heard.at(-1) !== '|') heard.push('|'); });
+      });
+    }
+  };
+  // On the clock of the system, whose timers let microtasks run between two of them.
+  const real = createEarsEngine({ database: db });
+  turns(real, ['a', 'b', 'c'], () => {});
+  await real.watches.settledAsync();
+  b.patch('d', { n: 1 });
+  await real.watches.settledAsync();
+  await Promise.resolve();
+  expect(heard).toEqual(['a0', 'b0', 'c0', '|', 'a1', 'b1', 'c1', '|']);
+  real.watches.stopAll();
+
+  // Each takes 5 ms of a turn of 8. A commit in the middle has none of those left over wait any longer.
+  heard.length = 0;
+  let now = 0;
+  const timers: Array<() => void> = [];
+  const slow = createEarsEngine({
+    database: db,
+    watchTurnSliceMs: 8,
+    clock: {
+      now: clock.now,
+      monotonic: () => now,
+      after(_delay, run) {
+        timers.push(run);
+        return () => { timers.splice(timers.indexOf(run) >>> 0, 1); };
+      },
+    },
+  });
+  turns(slow, ['a', 'b', 'c', 'd', 'e'], () => { now += 5; });
+  const turn = async () => {
+    heard.length = 0;
+    timers.shift()?.();
+    await Promise.resolve();
+    return heard.join(' ');
+  };
+  expect(await turn()).toBe('a1 b1 |');
+  b.patch('d', { n: 2 });
+  expect(await turn()).toBe('c2 d2 |');
+  expect(await turn()).toBe('e2 a2 |');
+  expect(await turn()).toBe('b2 |');
+  expect(await turn()).toBe('');
+});
+
 test('throwing from heard preserves the next delivery and its barrier', async t => {
   const { a, b, read, clock, errors } = fixture(t);
   const values: unknown[] = [];

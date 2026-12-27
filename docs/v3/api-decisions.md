@@ -233,6 +233,7 @@ The database keeps the most recent catalog transition and at most 65,535 eligibl
   - `read()` runs **synchronously inside a single tracked hardwood snapshot** (so all reads inside `read()` observe one consistent commit sequence `commit` and record their exact touched key ranges in the kernel).
   - A `read()` closure that returns a Promise / thenable is **refused synchronously** with `EarsError('ASYNC_CALLBACK_FORBIDDEN')`, matching `transact()` and `beforeCommit()`.
   - `heard(value, commit)` is delivered asynchronously after commit with the snapshot's `commit` sequence.
+  - The watches of an engine that wait when one of them is due run in the same turn of the event loop, one after the other, so nothing is drawn in between that has a commit in one view and lacks it in another. A turn starts no watch once it has taken `watchTurnSliceMs`. The rest are the first of a later turn.
 - **Dependency tracking.** Structured queries retain operator-level read sets and Top-K watermarks. Closure watches use Hardwood tracked reads, journal changes and snapshot range checks. See [watch invalidation](seam.md#23-tracked-reads-live-watches-and-cross-process-wake).
 - **Reason:** `apack-host/src/views/index.ts` and `20` files (`34` call sites) subscribe to multi-query JS view closures, and `apack-state` + `apack-host` (`18` call sites) depend on per-watch `caughtUp({ soon: true })` to hold step outputs until subscribed views show the commit. Tracked reads eliminate the per-operator `ReadSet` proof burden that prevented closure watches on LMDB.
 

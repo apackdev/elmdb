@@ -1708,6 +1708,30 @@ mod tests {
     }
 
     #[test]
+    fn a_seek_within_a_prefix_stays_there_until_the_cursor_is_sent_elsewhere() {
+        let store = SimKvStore::default();
+        let mut rw = store.begin_write().unwrap();
+        let db = rw.open_subdb("kv", DbFlags::DEFAULT).unwrap();
+        for key in ["a9", "b1", "b2", "b3", "c1"] {
+            rw.put(db, key.as_bytes(), b"v").unwrap();
+        }
+        let mut cur = rw.cursor(db).unwrap();
+        let key = |entry: Result<Option<KvEntry<'_>>, StorageError>| {
+            entry.unwrap().map(|(key, _)| String::from_utf8(key.into_owned()).unwrap())
+        };
+        assert_eq!(key(cur.seek_within(b"b", b"b2")).as_deref(), Some("b2"));
+        assert_eq!(key(cur.next()).as_deref(), Some("b3"));
+        assert_eq!(key(cur.next()), None);
+        assert_eq!(key(cur.prev()).as_deref(), Some("b3"));
+        assert_eq!(key(cur.seek_within(b"b", b"b")).as_deref(), Some("b1"));
+        assert_eq!(key(cur.prev()), None);
+        assert_eq!(key(cur.next()).as_deref(), Some("b1"));
+        assert_eq!(key(cur.seek_within(b"b", b"b4")), None);
+        assert_eq!(key(cur.seek_ge(b"b3")).as_deref(), Some("b3"));
+        assert_eq!(key(cur.next()).as_deref(), Some("c1"));
+    }
+
+    #[test]
     fn commit_fault_injections_and_power_loss_rollback() {
         let store = SimKvStore::default();
 

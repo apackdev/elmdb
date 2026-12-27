@@ -970,6 +970,29 @@ mod kv_read_default_tests {
     }
 
     #[test]
+    fn a_prefix_ends_where_the_next_one_begins() {
+        for (prefix, next) in [
+            (&b"ab"[..], Some(b"ac".to_vec())),
+            (&[0], Some(vec![1])),
+            (&[1, 0xfe], Some(vec![1, 0xff])),
+            (&[1, 0xff, 0xff], Some(vec![2])),
+            (&[0xff, 0xff], None),
+            (&[], None),
+        ] {
+            assert_eq!(next_prefix(prefix), next, "after {prefix:?}");
+        }
+
+        let within = |prefix: &[u8], from: &[u8]| range_within(DbFlags::DEFAULT, prefix, from);
+        let from = Bound::Included(b"ab7".to_vec());
+        assert_eq!(within(b"ab", b"ab7").unwrap(), (from.clone(), Bound::Excluded(b"ac".to_vec())));
+        assert_eq!(within(b"", b"ab7").unwrap(), (from, Bound::Unbounded));
+        for (prefix, from) in [(&b"ab"[..], &b"a"[..]), (b"ab", b"ac")] {
+            assert!(matches!(within(prefix, from), Err(StorageError::InvalidArgument(_))), "{prefix:?} from {from:?}");
+        }
+        assert!(matches!(range_within(DbFlags::INTEGER_KEY, b"ab", b"ab"), Err(StorageError::InvalidArgument(_))));
+    }
+
+    #[test]
     fn a_store_without_its_own_remove_deletes_the_key() {
         let sub = SubDbHandle::from_raw(1);
         let mut rw = MemRw::empty();

@@ -652,6 +652,12 @@ fn names_after_of_types_are_those_of_its_types() {
         found.sort();
         assert_eq!(found, ["t1", "t2", "t2"]);
         assert_eq!(run(json!([of_types(&["Nothing"])])).unwrap_err().code, ErrorCode::UnknownType);
+        let unknown = json!({"kind":"filter","expr":{"op":"eq","field":"status","value":"done"}});
+        let error = run(json!([of_types(&["Task"]), unknown])).unwrap_err();
+        assert_eq!(
+            (error.code, &error.message[..]),
+            (ErrorCode::UnknownField, "unknown field 'status' on type 'Task'")
+        );
 
         let rows = |steps: Value| {
             let spec: QuerySpec = serde_json::from_value(json!({

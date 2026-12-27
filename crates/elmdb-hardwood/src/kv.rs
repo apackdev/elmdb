@@ -1516,6 +1516,120 @@ impl HardwoodStore {
 
 #[cfg(test)]
 #[cfg(not(loom))]
+mod cursor_tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    /// A tree in memory, which remembers how many rows each scan of it asked for.
+    struct Rows {
+        rows: BTreeMap<Vec<u8>, Vec<u8>>,
+        asked: RefCell<Vec<usize>>,
+    }
+
+    impl Rows {
+        fn new(keys: impl IntoIterator<Item = String>) -> Self {
+            let rows = keys.into_iter().map(|key| (key.clone().into_bytes(), format!("of {key}").into_bytes()));
+            Self { rows: rows.collect(), asked: RefCell::default() }
+        }
+
+        fn cursor(&self) -> HardwoodCursor<'_, Self> {
+            HardwoodCursor::new(self, Arc::new(b"rows".to_vec()), DbFlags::DEFAULT)
+        }
+    }
+
+    impl HardwoodAccess for Rows {
+        fn hw_get(&self, _tree: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+            Ok(self.rows.get(key).cloned())
+        }
+
+        fn hw_scan(
+            &self,
+            _tree: &[u8],
+            range: &KeyRange,
+            reverse: bool,
+            limit: usize,
+        ) -> Result<Vec<Row>, StorageError> {
+            self.asked.borrow_mut().push(limit);
+            let found = self.rows.range(range.clone()).map(|(key, value)| (key.clone(), value.clone()));
+            Ok(if reverse { found.rev().take(limit).collect() } else { found.take(limit).collect() })
+        }
+    }
+
+    /// The key it stopped at, once its value has been held to it.
+    fn key(entry: Result<Option<KvEntry<'_>>, StorageError>) -> Option<String> {
+        let (key, value) = entry.unwrap()?;
+        let key = String::from_utf8(key.into_owned()).unwrap();
+        assert_eq!(&*value, format!("of {key}").as_bytes());
+        Some(key)
+    }
+
+    #[test]
+    fn a_cursor_goes_both_ways_and_past_each_end() {
+        let rows = Rows::new(["a1", "b1", "b2", "b3", "c1"].map(String::from));
+        let mut cur = rows.cursor();
+        let at = |key: &str| Some(key.to_owned());
+        assert_eq!(key(cur.first()), at("a1"));
+        assert_eq!(key(cur.prev()), None);
+        assert_eq!(key(cur.prev()), None);
+        assert_eq!(key(cur.next()), at("a1"));
+        assert_eq!(key(cur.last()), at("c1"));
+        assert_eq!(key(cur.prev()), at("b3"));
+        assert_eq!(key(cur.next()), at("c1"));
+        assert_eq!(key(cur.next()), None);
+        assert_eq!(key(cur.next()), None);
+        assert_eq!(key(cur.prev()), at("c1"));
+        assert_eq!(key(cur.seek_ge(b"b11")), at("b2"));
+        assert_eq!(key(cur.prev()), at("b1"));
+        assert_eq!(key(cur.seek_ge(b"d")), None);
+
+        assert_eq!(key(cur.seek_within(b"b", b"b2")), at("b2"));
+        assert_eq!(key(cur.next()), at("b3"));
+        assert_eq!(key(cur.next()), None);
+        assert_eq!(key(cur.prev()), at("b3"));
+        assert_eq!(key(cur.seek_within(b"b", b"b")), at("b1"));
+        assert_eq!(key(cur.prev()), None);
+        assert_eq!(key(cur.next()), at("b1"));
+
+        assert_eq!(cur.seek_exact(b"b3").unwrap().as_deref(), Some(&b"of b3"[..]));
+        assert_eq!(key(cur.next()), at("c1"));
+        assert_eq!(cur.seek_exact(b"b4").unwrap(), None);
+    }
+
+    #[test]
+    fn a_cursor_reads_further_ahead_the_longer_it_goes_one_way() {
+        let rows = Rows::new((0..200).map(|n| format!("k{n:03}")));
+        type Start = fn(&mut HardwoodCursor<'_, Rows>);
+        let starts: [(&str, Start, &[usize]); 4] = [
+            ("first", |cur| assert_eq!(key(cur.first()).unwrap(), "k000"), &[16, 64, 64]),
+            ("seek_ge", |cur| assert_eq!(key(cur.seek_ge(b"k")).unwrap(), "k000"), &[2, 8, 32, 64]),
+            ("seek_within", |cur| assert_eq!(key(cur.seek_within(b"k", b"k")).unwrap(), "k000"), &[2, 8, 32, 64]),
+            ("seek_exact", |cur| assert!(cur.seek_exact(b"k000").unwrap().is_some()), &[2, 8, 32, 64]),
+        ];
+        for (name, start, asked) in starts {
+            let mut cur = rows.cursor();
+            start(&mut cur);
+            for n in 1..106 {
+                assert_eq!(key(cur.next()), Some(format!("k{n:03}")), "{name}");
+            }
+            assert_eq!(rows.asked.take(), asked, "{name}");
+            // Turning round starts over
+            for n in (90..105).rev() {
+                assert_eq!(key(cur.prev()), Some(format!("k{n:03}")), "{name}");
+            }
+            assert_eq!(rows.asked.take(), [2, 8, 32], "{name}, back");
+        }
+        let mut cur = rows.cursor();
+        assert_eq!(key(cur.last()).unwrap(), "k199");
+        for n in (100..199).rev() {
+            assert_eq!(key(cur.prev()), Some(format!("k{n:03}")));
+        }
+        assert_eq!(rows.asked.take(), [16, 64, 64]);
+    }
+}
+
+#[cfg(test)]
+#[cfg(not(loom))]
 mod borrowed_read_expiry_tests {
     use super::*;
 

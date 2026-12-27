@@ -843,7 +843,7 @@ fn only_typed_hooks_need_an_unbroken_catalog_history() {
     register(wants);
     assert_eq!(engine.validate_hook_adoption(3, false).unwrap_err().code, ErrorCode::DataReplaced);
 
-    // A legacy clear is recognizable only with the same dataset and no previous catalog.
+    // A clear without a catalog is recognizable only with the same dataset and no previous catalog.
     publish_replacement(&engine, 4, dataset, None);
     engine.validate_hook_adoption(4, false).unwrap();
     assert_eq!(current.validate_hook_adoption(4, true).unwrap_err().code, ErrorCode::DataReplaced);

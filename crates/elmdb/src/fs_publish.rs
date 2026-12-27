@@ -356,7 +356,7 @@ const RUN_PREFIX: &str = ".elmdb-backup-run-";
 /// names as bytes so recovery never trims, decodes or guesses a pathname.
 fn owner_record(run_key: &str, target: &Path) -> Vec<u8> {
     let name = target.file_name().expect("normalized backup target");
-    [b"elmdb-backup-run-v1\0".as_slice(), run_key.as_bytes(), b"\0", name.as_encoded_bytes(), b"\0"].concat()
+    [b"elmdb-backup-run\0".as_slice(), run_key.as_bytes(), b"\0", name.as_encoded_bytes(), b"\0"].concat()
 }
 
 /// Whether a run that ended early left the backup it displaced in `old`, of which the file system says `found`. `None`
@@ -479,7 +479,7 @@ mod tests {
 
     fn generation(path: &Path, data: &[u8]) {
         fs::create_dir(path).unwrap();
-        fs::write(path.join(BACKUP_MARKER), b"elmdb-v2-backup\n").unwrap();
+        fs::write(path.join(BACKUP_MARKER), b"elmdb-backup\n").unwrap();
         fs::write(path.join("data"), data).unwrap();
     }
 

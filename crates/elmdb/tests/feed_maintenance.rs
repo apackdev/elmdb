@@ -6,7 +6,7 @@ use elmdb::{
 };
 use elmdb_hardwood::{
     Db, HardwoodError, HardwoodStore, TREE_FEED, decode_feed_key, encode_feed_key, encode_feed_value,
-    read_feed_deleted_through_snap, tx_commit_seq,
+    read_feed_deleted_through_snap, seq_to_u64, tx_commit_seq,
 };
 use serde_json::json;
 
@@ -226,7 +226,8 @@ fn abandoned_cursor_keeps_the_exact_floor_and_its_continuations() {
     })
     .unwrap();
     let tid = db.schema().unwrap().type_by_name("Doc").unwrap().id.0;
-    let resume = ChangedPosition { sequence: first, key: Some(format!("{tid:04x}:batch-1-00")) };
+    let resume =
+        ChangedPosition { sequence: first, key: Some(format!("{tid:04x}@{:016x}:batch-1-00", seq_to_u64(first))) };
     assert_eq!(db.changed_since(&["Doc"], &resume, 1).unwrap().ids, ["batch-1-01"]);
     db.close().unwrap();
 }

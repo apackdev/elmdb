@@ -1,4 +1,4 @@
-//! Single-pass binary batch wire framing (`elmdb-wire`, `EWB2`).
+//! Single-pass binary batch wire framing (`elmdb-wire`, `EWB1`).
 //!
 //! Write frames support intra-batch entity references (`EntityTarget::BatchSlot(u32)`),
 //! allowing `create + link` flows inside one N-API crossing without dropping to `transact()`.
@@ -6,7 +6,7 @@
 use crate::error::{ElmdbError, ErrorCode, Result};
 use crate::value::{CanonicalValue, decode_value, encode_value};
 
-const BATCH_MAGIC: [u8; 4] = *b"EWB2";
+const BATCH_MAGIC: [u8; 4] = *b"EWB1";
 
 /// Bitflags controlling what data `execute_batch` serializes back to the caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -191,7 +191,7 @@ pub fn encode_batch(return_flags: CommitReturnFlags, ops: &[WireOp]) -> Vec<u8> 
     out
 }
 
-/// Maximum allowed size of an `EWB2` binary batch wire frame (`256 MiB`).
+/// Maximum allowed size of an `EWB1` binary batch wire frame (`256 MiB`).
 pub const MAX_WIRE_BATCH_BYTES: usize = 256 * 1024 * 1024;
 
 /// Decodes a binary batch frame in one single pass.
@@ -460,7 +460,7 @@ mod tests {
     }
 
     #[test]
-    fn golden_bytes_ewb2_frame() {
+    fn golden_bytes_of_a_frame() {
         let ops = vec![WireOp::Create {
             type_name: "T".into(),
             external_id: Some("t1".into()),
@@ -468,7 +468,7 @@ mod tests {
         }];
         let batch_bytes = encode_batch(CommitReturnFlags::NONE, &ops);
         let expected_batch: &[u8] = &[
-            b'E', b'W', b'B', b'2', // magic
+            b'E', b'W', b'B', b'1', // magic
             0,    // return flags (u8)
             1, 0, 0, 0, // op count
             1, // OpTag::Create

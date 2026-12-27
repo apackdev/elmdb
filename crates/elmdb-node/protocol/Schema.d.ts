@@ -3,6 +3,6 @@ import type { RelationDefinition } from "./RelationDefinition.js";
 import type { TypeDefinition } from "./TypeDefinition.js";
 
 /**
- * Top-level elmdb v2 schema definition (exported to TS & JSON Schema).
+ * Top-level elmdb schema definition (exported to TS & JSON Schema).
  */
 export type Schema = { $schema?: string, types?: { [key in string]: TypeDefinition }, relations?: { [key in string]: RelationDefinition }, };

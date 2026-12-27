@@ -24,7 +24,7 @@ env:
 
 jobs:
   miri:
-    name: Miri (pure-Rust v3 unit tests)
+    name: Miri (pure-Rust unit tests)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -36,7 +36,7 @@ jobs:
           key: miri
       - name: prepare miri sysroot
         run: cargo +nightly miri setup
-      - name: run pure-Rust v3 unit tests under Miri
+      - name: run pure-Rust unit tests under Miri
         run: |
           set -euo pipefail
           run_miri() {

@@ -198,7 +198,7 @@ struct TrackedWatchEntry {
     ranges: Option<Arc<Ranges>>,
 }
 
-/// Unified embedded elmdb v3 database handle (thread-safe, MVCC lock-free reads, serialized writes).
+/// Unified embedded elmdb database handle (thread-safe, MVCC lock-free reads, serialized writes).
 ///
 /// Holding `engine` inside `DbLifecycle<EngineHandle>` with a `SeqCst` handshake + `Condvar` drain
 /// guarantees `close()` / `close_at_exit()` drops `HardwoodKvStore` deterministically once active

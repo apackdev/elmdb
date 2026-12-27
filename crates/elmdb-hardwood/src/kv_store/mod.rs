@@ -4,7 +4,7 @@
 //! lazy read-to-write `Unit`, `Tx::unit`) into `elmdb`'s `Engine<S, OsVfs, SystemClock>` with
 //! `#![forbid(unsafe_code)]`, native nested savepoints, exact `hardwood::Seq` (`reads_from_seq`,
 //! `Snap::seq`, `Tx::seq`), durability that hardwood itself reports (`Db::durable`,
-//! `Db::wait_durable`), and direct access to all v3 hardwood capabilities (durability worker,
+//! `Db::wait_durable`), and direct access to all hardwood capabilities (durability worker,
 //! replacement/clear/reset/backup, `TREE_FEED` + `changedSince`, native projection cursors, and
 //! cross-process wake).
 
@@ -69,7 +69,7 @@ pub use self::txns::{HardwoodActorReadTxn, HardwoodActorWriteTxn, HardwoodDirect
 /// so a long read never holds up a write.
 ///
 /// Directly powers `elmdb_engine::Engine<HardwoodKvStore, OsVfs, SystemClock>` while exposing all
-/// native v3 `hardwood` operations without `synced.v2` sidecars or `unsafe` code.
+/// native `hardwood` operations without sidecar files or `unsafe` code.
 #[derive(Clone)]
 pub struct HardwoodKvStore {
     actor: Arc<HardwoodActorHandle>,

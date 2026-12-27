@@ -6,9 +6,9 @@ use thiserror::Error;
 
 /// Errors returned by `HardwoodStore` operations.
 ///
-/// Upper v3 layers should match [`HardwoodError`] directly to preserve the full `UNREADABLE_CODES`
+/// Upper layers should match [`HardwoodError`] directly to preserve the full `UNREADABLE_CODES`
 /// (`WrongFormat`, `NotADatabase`, `Corrupted`), `DataReplaced`, `WriteConflict`, and `CursorMoved`
-/// distinctions; `From<HardwoodError> for StorageError` is a transitional adapter for v2-era crates.
+/// distinctions; `From<HardwoodError> for StorageError` serves the crates that know the storage traits alone.
 #[derive(Debug, Error)]
 pub enum HardwoodError {
     /// Another handle or process replaced/cleared/reset the database (`api-decisions.md` §16).
@@ -31,7 +31,7 @@ pub enum HardwoodError {
     #[error("tree name begins with reserved 0x00 byte")]
     ReservedTreeName,
 
-    /// Directory contains a database in an incompatible format (such as legacy v2 LMDB `data.mdb`
+    /// Directory contains a database in an incompatible format (such as an LMDB `data.mdb`
     /// or an unsupported hardwood format version).
     #[error("incompatible database storage format: {0}")]
     WrongFormat(String),

@@ -38,7 +38,7 @@ fn c2_backup_to_rewrites_engine_commit_seq_for_multi_epoch_source() {
     {
         let s1 = HardwoodStore::open(src_dir.path()).expect("open epoch 1");
         s1.write(|tx| {
-            tx.put(TREE_META, b"format_magic", b"ELMDBV2\0")?;
+            tx.put(TREE_META, b"format_magic", b"ELMDB\0\0\0")?;
             tx.put(TREE_ENTITIES, b"k1", b"v1")?;
             Ok::<_, HardwoodError>(())
         })

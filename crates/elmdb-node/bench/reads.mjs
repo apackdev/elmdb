@@ -1,4 +1,4 @@
-// The four canonical read workloads through the elmdb v2 Node binding:
+// The four canonical read workloads through the elmdb Node binding:
 // `node crates/elmdb-node/bench/reads.mjs [--json] [--runs N]` after `npm run build:binding`.
 // Builds the identical 10,000-row message store as `crates/elmdb/tests/support/reads.rs`, checks
 // every answer against the oracle, emits canonical answer SHA-256 digests so
@@ -237,7 +237,7 @@ try {
       const t1 = process.hrtime.bigint();
       assert.ok(res && typeof res === 'object');
       readSyncNs.push(Number(t1 - t0));
-      // v2 returns native JS objects directly across N-API with zero JS codec/MsgPack step.
+      // The binding returns native JS objects directly across N-API with zero JS codec/MsgPack step.
       decodeNs.push(0);
     }
 

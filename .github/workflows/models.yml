@@ -1,6 +1,6 @@
 # Concurrency models with deeper bounds than a pull request's run (daily schedule + `workflow_dispatch`):
 # Loom one preemption further (`LOOM_MAX_PREEMPTIONS=4`), Shuttle a hundred times the schedules
-# (`10_000_000`) across all four v3 models, sharded across 4 parallel Shuttle runners
+# (`10_000_000`) across all four models, sharded across 4 parallel Shuttle runners
 # (`docs/architecture/testing.md`).
 name: models
 

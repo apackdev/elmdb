@@ -30,7 +30,7 @@ use elmdb_hardwood::{Durability, HardwoodError, HardwoodStore, Seq, TREE_ENTITIE
 use tempfile::tempdir;
 
 /// `hardwood-kernel` lockfile layout constants (`crates/kernel/src/lockfile.rs`).
-const LOCKFILE_LAYOUT_V5: u64 = u64::from_le_bytes(*b"hwlock\x05\x00");
+const LOCKFILE_LAYOUT: u64 = u64::from_le_bytes(*b"hwlock\x01\x00");
 const LOCKFILE_GENERATION_WORD: u64 = 3;
 const LOCKFILE_POISONED_BIT: u64 = 1u64 << 63;
 
@@ -77,14 +77,14 @@ impl Drop for ChildGuard {
     }
 }
 
-/// Reads `(generation_number, is_poisoned)` from `dir/lock` after verifying `hwlock\x05\x00`.
+/// Reads `(generation_number, is_poisoned)` from `dir/lock` after verifying `hwlock\x01\x00`.
 fn read_lockfile_generation(dir: &Path) -> (u64, bool) {
     let mut file = std::fs::OpenOptions::new().read(true).open(dir.join("lock")).expect("open lockfile");
     let mut header = [0u8; 32];
     file.read_exact(&mut header).expect("read lockfile words 0..4");
     let layout = u64::from_ne_bytes(header[0..8].try_into().unwrap());
     assert_eq!(
-        layout, LOCKFILE_LAYOUT_V5,
+        layout, LOCKFILE_LAYOUT,
         "unexpected hardwood lockfile layout word {layout:#x}; update lockfile constants for newer hardwood format"
     );
     let gen_word = u64::from_ne_bytes(header[24..32].try_into().unwrap());
@@ -93,7 +93,7 @@ fn read_lockfile_generation(dir: &Path) -> (u64, bool) {
 
 /// Sets the `POISONED` flag on word 3 (`GENERATION`) of `dir/lock`, matching `LockFile::poison()`.
 ///
-/// Opens `dir/lock` once, verifies `hwlock\x05\x00`, sets bit 63 on word 3, and returns the
+/// Opens `dir/lock` once, verifies `hwlock\x01\x00`, sets bit 63 on word 3, and returns the
 /// generation number observed in that read.
 fn poison_lockfile(dir: &Path) -> u64 {
     let mut file = std::fs::OpenOptions::new().read(true).write(true).open(dir.join("lock")).expect("open lockfile rw");
@@ -101,7 +101,7 @@ fn poison_lockfile(dir: &Path) -> u64 {
     file.read_exact(&mut header).expect("read lockfile words 0..4");
     let layout = u64::from_ne_bytes(header[0..8].try_into().unwrap());
     assert_eq!(
-        layout, LOCKFILE_LAYOUT_V5,
+        layout, LOCKFILE_LAYOUT,
         "unexpected hardwood lockfile layout word {layout:#x}; update lockfile constants for newer hardwood format"
     );
     let current = u64::from_ne_bytes(header[24..32].try_into().unwrap());

@@ -1,6 +1,6 @@
 //! Deterministic CI operation-count assertions for `elmdb` v3 on `hardwood`.
 //!
-//! Holds the v3 efficiency invariants by exact storage/crossing counts rather than wall-clock
+//! Holds the efficiency invariants by exact storage/crossing counts rather than wall-clock
 //! timings:
 //! - One snapshot and zero actor-thread hops per read operation on the reading thread.
 //! - Zero redundant `meta["schema_epoch"]` descents when the snapshot sequence has not changed.
@@ -1240,7 +1240,7 @@ fn posting_ext_id_opt_out_rename_type_rewrite_ids_and_order_offset_counts() {
     db.close().expect("close");
 }
 
-/// Step 5 target assertions (`docs/v3/clustering-and-covering.md` §1.6):
+/// Step 5 target assertions (`docs/architecture/clustering-and-covering.md` §1.6):
 /// Whole thread open across all 3 query groups (`Message`, `Block`, plus 3 empty streaming-child probes:
 /// `BlockText`, `ToolEntry`, `MessageText`) over 20 interleaved threads (2,000 messages + 2,000 blocks)
 /// inside ONE `read_scoped()` snapshot with inline-capped (`<= 900 B`) covering `INCLUDE` indexes.

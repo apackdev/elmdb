@@ -1,7 +1,7 @@
 //! Deterministic graph analytics suite (zero-alloc `EntityKey(u64)` CSR projections)
 //! and Shewchuk's exact order-independent floating-point expansion `ExactSum`.
 //!
-//! Preserves all 7 v1 graph algorithms:
+//! The 7 graph algorithms:
 //! `Ppr`, `WeakComponents`, `Scc` (iterative Tarjan), `TopoSort` (Kahn over condensation),
 //! `Leiden` (`leiden-rs 0.8.1`), `Jaccard`, and `AdamicAdar` (`libm::log`).
 

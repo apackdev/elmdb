@@ -1,5 +1,5 @@
 /**
- * `@elmdb/ears/database` — native elmdb v3 database openers (`openDatabase`, `openEngine`,
+ * `@elmdb/ears/database` — native elmdb database openers (`openDatabase`, `openEngine`,
  * `loadDump`, `createTemporaryDatabases`).
  *
  * This is the sole entrypoint in `@elmdb/ears` that loads the native `elmdb` addon.

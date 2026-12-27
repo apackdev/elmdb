@@ -96,17 +96,17 @@ fn open_report_torn_tail_recovery_then_shorter_write_and_clean_reopen() {
 }
 
 #[test]
-fn refuses_legacy_v2_lmdb_directory_with_wrong_format_without_creating_hardwood_data() {
+fn refuses_an_lmdb_directory_with_wrong_format_without_creating_hardwood_data() {
     let dir = tempdir().expect("tempdir");
     let lmdb_file = dir.path().join("data.mdb");
-    std::fs::write(&lmdb_file, b"simulated-lmdb-v2-bytes").expect("write data.mdb");
+    std::fs::write(&lmdb_file, b"simulated-lmdb-bytes").expect("write data.mdb");
 
-    let err = HardwoodStore::open(dir.path()).expect_err("must refuse v2 data.mdb");
+    let err = HardwoodStore::open(dir.path()).expect_err("must refuse data.mdb");
     assert!(matches!(err, HardwoodError::WrongFormat(_)), "got: {err:?}");
-    assert!(!dir.path().join("data").exists(), "refusing v2 data.mdb must not create a hardwood data file beside it");
+    assert!(!dir.path().join("data").exists(), "refusing data.mdb must not create a hardwood data file beside it");
     assert_eq!(
         std::fs::read(&lmdb_file).expect("read data.mdb"),
-        b"simulated-lmdb-v2-bytes",
+        b"simulated-lmdb-bytes",
         "must not mutate existing data.mdb"
     );
 }
@@ -479,7 +479,7 @@ fn header_validation_handles_not_yet_made_wrong_version_corruption_and_open_mode
 
     // 11. `data.mdb` beside 0-byte `data` -> WrongFormat (must not treat as NotYetMade).
     let lmdb_plus_zero = tempdir().expect("tempdir");
-    std::fs::write(lmdb_plus_zero.path().join("data.mdb"), b"v2").expect("write data.mdb");
+    std::fs::write(lmdb_plus_zero.path().join("data.mdb"), b"lmdb").expect("write data.mdb");
     std::fs::write(lmdb_plus_zero.path().join("data"), b"").expect("write 0-byte data");
     assert!(matches!(HardwoodStore::open(lmdb_plus_zero.path()), Err(HardwoodError::WrongFormat(_))));
 

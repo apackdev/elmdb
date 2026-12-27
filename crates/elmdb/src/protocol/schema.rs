@@ -209,7 +209,7 @@ pub struct RelationDefinition {
     pub declared_by: Option<String>,
 }
 
-/// Top-level elmdb v2 schema definition (exported to TS & JSON Schema).
+/// Top-level elmdb schema definition (exported to TS & JSON Schema).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(TS, JsonSchema))]
 #[cfg_attr(feature = "codegen", ts(export))]

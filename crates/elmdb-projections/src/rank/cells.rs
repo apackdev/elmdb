@@ -40,25 +40,22 @@ pub(super) fn same(a: f64, b: f64) -> bool {
     prefix(a) == prefix(b)
 }
 
-pub(super) fn marked(layout: RankLayout, x: f64) -> bool {
-    matches!(layout, RankLayout::Cells(changed) if changed & mask(prefix(x)) != 0)
+pub(super) fn marked(changed: u64, x: f64) -> bool {
+    changed & mask(prefix(x)) != 0
 }
 
 /// Count only transitions between an exact and a divergent physical score.
 /// Successive corrections in the same cell do not change the count.
 pub(super) fn track(budget: &mut RankBudget, indexed: f64, add: bool) -> Result<()> {
-    let RankLayout::Cells(bits) = &mut budget.layout else {
-        return Err(corrupt());
-    };
     let bit = mask(prefix(indexed));
     let count = &mut budget.counts[bit.trailing_zeros() as usize];
     if add {
         *count = count.checked_add(1).ok_or_else(corrupt)?;
-        *bits |= bit;
+        budget.changed |= bit;
     } else {
         *count = count.checked_sub(1).ok_or_else(corrupt)?;
         if *count == 0 {
-            *bits &= !bit;
+            budget.changed &= !bit;
         }
     }
     Ok(())
@@ -75,7 +72,7 @@ pub(super) fn write<W: KvMut>(
     node: RankNode,
 ) -> Result<()> {
     if let Some((indexed, previous)) = old {
-        let shifted = matches!(budget.layout, RankLayout::Cells(_)) && indexed != node.x && same(indexed, node.x);
+        let shifted = indexed != node.x && same(indexed, node.x);
         if (previous != indexed) != shifted {
             track(budget, indexed, shifted)?;
         }

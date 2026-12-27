@@ -583,7 +583,7 @@ impl CanonicalQueryAnswer {
         }
 
         let mut h = Sha256::new();
-        h.update(b"elmdb-watch-canonical-v1");
+        h.update(b"elmdb-watch-canonical");
         match &self.body {
             CanonicalQueryAnswerBody::Ids { ids } => {
                 h.update([1u8]);

@@ -29,7 +29,7 @@ pub const RANGE_DATA: (&[u8], &[u8]) = (&[TAG_ORDER], &[TAG_MISSING + 1]);
 /// Sort-key byte cap. A longer key is cut, and rows with equal cut keys are compared by their full text when read.
 pub const MAX_SORT_KEY_BYTES: usize = 240;
 
-const LAYOUT_VERSION: u32 = 2;
+const LAYOUT_VERSION: u32 = 1;
 
 const PROBES: [&str; 24] = [
     "", "a", "A", "b", "z", "ab", "a b", "a-b", "é", "e\u{301}", "ö", "å", "ß", "ı", "İ", "10", "9", "α", "я", "あ",

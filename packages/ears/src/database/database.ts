@@ -11,8 +11,8 @@ import type { EarsOperationObserver } from '../observer.ts';
 import { checkOptions, type KeysOf } from '../options.ts';
 import type { AfterClock, CrossProcessWakeSource, EarsClock, EarsWarnOptions } from '../watch.ts';
 
-/** Canonical elmdb v3 on-disk format identifier. */
-export const DATABASE_FORMAT = 'elmdb/3';
+/** Canonical elmdb on-disk format identifier. */
+export const DATABASE_FORMAT = 'elmdb/1';
 
 /**
  * Non-writing OS directory wake source used ONLY for `readOnly: true` handles (where hardwood
@@ -52,7 +52,7 @@ function createReadOnlyFsWake(dir: string): CrossProcessWakeSource {
   };
 }
 
-/** Options for opening an elmdb v3 database via `@elmdb/ears/database`. */
+/** Options for opening an elmdb database via `@elmdb/ears/database`. */
 export interface DatabaseOptions {
   /** Database directory path (created unless `readOnly` is `true`). */
   readonly path: string;
@@ -124,7 +124,7 @@ function toNativeOpenOptions(options: DatabaseOptions): OpenOptions {
 }
 
 /**
- * Opens an elmdb v3 database at `options.path` and returns it as an `EarsDatabase` with zero casts.
+ * Opens an elmdb database at `options.path` and returns it as an `EarsDatabase` with zero casts.
  */
 export function openDatabase(options: DatabaseOptions): EarsDatabase {
   checkOptions(options, DATABASE_KEYS, 'openDatabase() options');
@@ -144,7 +144,7 @@ function openNative(options: DatabaseOptions): EarsDatabase {
 }
 
 /**
- * Opens an elmdb v3 database on another thread.
+ * Opens an elmdb database on another thread.
  */
 export async function openDatabaseAsync(options: DatabaseOptions): Promise<EarsDatabase> {
   checkOptions(options, DATABASE_KEYS, 'openDatabaseAsync() options');
@@ -159,7 +159,7 @@ async function openNativeAsync(options: DatabaseOptions): Promise<EarsDatabase> 
   }
 }
 
-/** Opens an elmdb v3 database and wraps it in an `EarsEngine` in a single call. */
+/** Opens an elmdb database and wraps it in an `EarsEngine` in a single call. */
 export function openEngine(options: OpenEngineOptions): EarsEngine {
   checkOptions(options, OPEN_ENGINE_KEYS, 'openEngine() options');
   const database = openNative(options);
@@ -184,7 +184,7 @@ export function openEngine(options: OpenEngineOptions): EarsEngine {
   }
 }
 
-/** Opens an elmdb v3 database asynchronously and wraps it in an `EarsEngine`. */
+/** Opens an elmdb database asynchronously and wraps it in an `EarsEngine`. */
 export async function openEngineAsync(options: OpenEngineOptions): Promise<EarsEngine> {
   checkOptions(options, OPEN_ENGINE_KEYS, 'openEngineAsync() options');
   const database = await openNativeAsync(options);
@@ -209,7 +209,7 @@ export async function openEngineAsync(options: OpenEngineOptions): Promise<EarsE
   }
 }
 
-/** Loads a portable elmdb v3 JSON dump file into a brand-new database directory. */
+/** Loads a portable elmdb JSON dump file into a brand-new database directory. */
 export function loadDump(dumpFile: string, targetDir: string): DumpReport {
   try {
     return Database.load(dumpFile, targetDir);
@@ -230,7 +230,7 @@ export interface TemporaryDatabaseHandle {
   [Symbol.dispose](): void;
 }
 
-/** Factory for isolated temporary elmdb v3 databases (tests & ephemeral tooling). */
+/** Factory for isolated temporary elmdb databases (tests & ephemeral tooling). */
 export interface TemporaryDatabases {
   /** Opens a new, empty database in a temporary directory. */
   open(options?: Omit<DatabaseOptions, 'path'>): TemporaryDatabaseHandle;
@@ -293,7 +293,7 @@ export function createTemporaryDatabases(): TemporaryDatabases {
 
   return {
     open(options?: Omit<DatabaseOptions, 'path'>): TemporaryDatabaseHandle {
-      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ears-v3-'));
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ears-'));
       let database: EarsDatabase;
       try {
         database = openDatabase({

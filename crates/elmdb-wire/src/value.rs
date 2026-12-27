@@ -1062,7 +1062,7 @@ mod tests {
     }
 
     #[test]
-    fn golden_bytes_canonical_value_v2() {
+    fn golden_bytes_canonical_value() {
         let cases: &[(&str, CanonicalValue, &[u8])] = &[
             ("null", CanonicalValue::Null, &[0x00]),
             ("false", CanonicalValue::Bool(false), &[0x01]),

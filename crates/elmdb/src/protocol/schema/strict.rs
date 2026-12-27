@@ -67,11 +67,10 @@ impl<'de> Deserialize<'de> for FieldDefinition {
     }
 }
 
-/// What to use instead of a key that is not a misspelling: one people reach for, or one an elmdb 1 schema has. Each part
-/// of a schema passes its own.
-type Replaced = &'static [(&'static str, &'static str)];
+/// What to use instead of a key that is not a misspelling but one people reach for. Each part of a schema passes its own.
+type Instead = &'static [(&'static str, &'static str)];
 
-const SCHEMA_REPLACED: Replaced = &[
+const SCHEMA_INSTEAD: Instead = &[
     ("collation", "each order index has its own, in \"locale\""),
     (
         "ranks",
@@ -79,7 +78,7 @@ const SCHEMA_REPLACED: Replaced = &[
     ),
 ];
 
-const RELATION_REPLACED: Replaced = &[
+const RELATION_INSTEAD: Instead = &[
     (
         "key",
         "info fields do not tell links apart: a manyToMany relation keeps every link made between two entities, and \
@@ -89,7 +88,7 @@ const RELATION_REPLACED: Replaced = &[
     ("to", "a relation's types are its endpoints: \"endpoints\": [{ \"source\": \"A\", \"target\": \"B\" }]"),
 ];
 
-const INDEX_REPLACED: Replaced = &[
+const INDEX_INSTEAD: Instead = &[
     ("from", "a vector index names the fields it embeds in \"fields\""),
     ("metric", "a vector index always measures cosine distance, so leave it out"),
     ("precision", "use \"quantization\": \"sq8\" (the default), \"sq4\", \"f16\" or \"f32\""),
@@ -103,7 +102,7 @@ enum Problem {
 
 impl Problem {
     /// `extra` are the keys the part takes beyond the ones serde lists
-    fn new(place: &str, error: &serde_json::Error, extra: &[&str], replaced: Replaced) -> (String, Self) {
+    fn new(place: &str, error: &serde_json::Error, extra: &[&str], others: Instead) -> (String, Self) {
         let error = error.to_string();
         // serde says which key it was only in its message. Were the wording to change, the message is passed on as it is.
         let Some((key, expected)) = error.strip_prefix("unknown field `").and_then(|rest| rest.split_once("`, "))
@@ -111,7 +110,7 @@ impl Problem {
             return (place.to_owned(), Self::Other { place: place.to_owned(), error });
         };
         let known = expected.split('`').skip(1).step_by(2).chain(extra.iter().copied()).map(str::to_owned).collect();
-        let instead = replaced.iter().find(|(old, _)| *old == key).map(|(_, instead)| *instead);
+        let instead = others.iter().find(|(other, _)| *other == key).map(|(_, instead)| *instead);
         (join(place, key), Self::UnknownKey { key: key.to_owned(), place: place.to_owned(), known, instead })
     }
 
@@ -141,17 +140,17 @@ fn part<T: for<'de> Deserialize<'de>>(value: &Value, place: &str, parts: impl Fn
     part_with::<T>(value, place, &[], &[], parts)
 }
 
-/// `part`, for one that takes keys serde does not list (`extra`) or has keys to answer with what replaced them
+/// `part`, for one that takes keys serde does not list (`extra`) or knows what to use instead of some (`others`)
 fn part_with<T: for<'de> Deserialize<'de>>(
     value: &Value,
     place: &str,
     extra: &[&str],
-    replaced: Replaced,
+    others: Instead,
     parts: impl FnOnce() -> Located,
 ) -> Located {
     let Err(error) = T::deserialize(value) else { return Ok(()) };
     parts()?;
-    Err(Problem::new(place, &error, extra, replaced))
+    Err(Problem::new(place, &error, extra, others))
 }
 
 fn join(place: &str, key: &str) -> String {
@@ -174,7 +173,7 @@ fn each(value: &Value, key: &str, place: &str, read: impl Fn(&Value, &str) -> Lo
 }
 
 fn schema(value: &Value, place: &str) -> Located {
-    part_with::<Schema>(value, place, &[], SCHEMA_REPLACED, || {
+    part_with::<Schema>(value, place, &[], SCHEMA_INSTEAD, || {
         each(value, "types", place, |value, place| {
             part::<TypeDefinition>(value, place, || {
                 each(value, "fields", place, |value, place| {
@@ -183,12 +182,12 @@ fn schema(value: &Value, place: &str) -> Located {
                     })
                 })?;
                 each(value, "indexes", place, |value, place| {
-                    part_with::<IndexDefinition>(value, place, &[], INDEX_REPLACED, || Ok(()))
+                    part_with::<IndexDefinition>(value, place, &[], INDEX_INSTEAD, || Ok(()))
                 })
             })
         })?;
         each(value, "relations", place, |value, place| {
-            part_with::<RelationDefinition>(value, place, &[], RELATION_REPLACED, || {
+            part_with::<RelationDefinition>(value, place, &[], RELATION_INSTEAD, || {
                 each(value, "endpoints", place, |value, place| part::<RelationEndpoint>(value, place, || Ok(())))
             })
         })
@@ -344,8 +343,8 @@ mod tests {
     }
 
     #[test]
-    fn a_relation_key_of_an_elmdb_1_schema_is_refused_because_nothing_enforces_it() {
-        // elmdb 1 kept one edge per value of `key` and updated it. Dropping the key would keep every link instead.
+    fn a_key_of_a_relation_is_refused_because_nothing_enforces_it() {
+        // It reads as one edge for each value of `key`. Dropping the key would keep every link instead.
         let (path, message) = schema_error(json!({ "relations": {
             "references": { "cardinality": "manyToMany", "key": ["via"], "endpoints": [{ "source": "A", "target": "A" }] }
         } }));
@@ -354,13 +353,13 @@ mod tests {
     }
 
     #[test]
-    fn the_top_level_of_an_elmdb_1_schema_is_told_where_each_key_went() {
+    fn a_top_level_key_people_reach_for_is_told_what_to_use_instead() {
         for (key, says) in [("collation", "\"locale\""), ("ranks", "\"kind\": \"rank\""), ("roles", "known keys")] {
             let (path, message) = schema_error(json!({ "types": {}, key: {} }));
             assert_eq!(path, key);
             assert!(message.contains(says), "{message}");
         }
-        // Both replacements are what the schema takes.
+        // Both are what the schema takes.
         parse_schema(&json!({ "relations": { "cites": {} }, "types": { "A": {
             "fields": { "title": { "type": "string" } },
             "indexes": {
@@ -372,8 +371,8 @@ mod tests {
     }
 
     #[test]
-    fn the_vector_index_of_an_elmdb_1_schema_is_told_what_replaced_each_key() {
-        // docs/architecture/schema.md, one key at a time in the order they are met.
+    fn a_key_of_a_vector_index_people_reach_for_is_told_what_to_use_instead() {
+        // One key at a time, in the order they are met.
         let mut index = json!({
             "kind": "vector", "metric": "cosine", "precision": "f32", "from": ["title", "body"], "chunk": "paragraph",
             "dims": 384, "model": "bge-small-en-v1.5"
@@ -386,7 +385,7 @@ mod tests {
             assert!(message.contains(says), "{message}");
             index.as_object_mut().unwrap().shift_remove(key);
         }
-        // Nothing in elmdb 3 does what these did, so they are only refused.
+        // Nothing does what these ask for, so they are only refused.
         for key in ["chunk", "model"] {
             let (path, message) = schema_error(json!({ "types": { "Note": { "indexes": { "meaning": index } } } }));
             assert_eq!(path, format!("types.Note.indexes.meaning.{key}"));

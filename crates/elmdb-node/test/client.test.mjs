@@ -1,5 +1,5 @@
 // @ts-check
-// Verifies elmdb/client zero-dependency binary wire batch encoder (`elmdb-wire` EWB2).
+// Verifies elmdb/client zero-dependency binary wire batch encoder (`elmdb-wire` EWB1).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -69,7 +69,7 @@ test('WireBatchBuilder encodes all value types, BatchSlot refs, and executes in 
   assert.equal(frame[0], 0x45); // 'E'
   assert.equal(frame[1], 0x57); // 'W'
   assert.equal(frame[2], 0x42); // 'B'
-  assert.equal(frame[3], 0x32); // '2'
+  assert.equal(frame[3], 0x31); // '1'
 
   const res = db.executeWireBatch(frame);
   assert.deepEqual(res.createdIds, ['item-a', 'item-b']);

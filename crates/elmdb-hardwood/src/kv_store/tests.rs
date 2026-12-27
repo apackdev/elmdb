@@ -725,7 +725,7 @@ fn stage1c2b_list_cursors_for_dump_tracks_caught_up_behind_pass_reset_and_foreig
             &CursorAdvanceSpec {
                 position: crate::CursorPositionTarget::Concrete(crate::ChangedPosition {
                     sequence: c_caught.position.sequence,
-                    key: Some("0001:e2".into()),
+                    key: Some(format!("0001@{:016x}:e2", crate::layout::seq_to_u64(c_caught.position.sequence))),
                 }),
                 pass: crate::CursorPassTarget::None,
                 version: 5,

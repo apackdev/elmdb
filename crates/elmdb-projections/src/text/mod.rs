@@ -259,7 +259,7 @@ fn query_words(text: &str) -> (Vec<QueryWord>, bool) {
 }
 
 /// Single-pass `O(L + S log S)` UTF-8 byte-span to UTF-16 code-unit span mapper for highlights.
-/// Eliminates v1's `O(S * L)` quadratic UTF-16 counting loop.
+/// One pass, where counting the UTF-16 units before each span anew would take `O(S * L)`.
 pub fn map_utf8_spans_to_utf16(text: &str, byte_spans: &[(usize, usize)]) -> Vec<(usize, usize)> {
     if byte_spans.is_empty() {
         return Vec::new();

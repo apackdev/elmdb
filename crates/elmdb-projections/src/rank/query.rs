@@ -24,14 +24,14 @@ pub fn rank_health_in_txn<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<RankHea
         if k.first() != Some(&TAG_DIRTY) {
             break;
         }
-        let ek = DirtyKey::parse(budget.layout, &k)?;
+        let ek = parse_dirty_key(&k)?;
         if let Some(node) = load_node(txn, db, ek)?
-            && let Some(expected) = DirtyKey::queued(budget.layout, ek, node.r, meta.epsilon)
+            && let Some(expected) = queued_key(node.r, ek, meta.epsilon)
         {
-            if expected.bytes() == k.as_ref() {
+            if expected == k.as_ref() {
                 dirty_count += 1;
                 residual_l1 += node.r.abs();
-            } else if txn.get(db, expected.bytes())?.is_none() {
+            } else if txn.get(db, &expected)?.is_none() {
                 // A stale duplicate is harmless here. A lone misplaced
                 // entry would hide pending work from health reports.
                 return Err(ElmdbError::new(ErrorCode::Corrupted, format!("wrong TAG_DIRTY bucket for {ek:?}")));
@@ -59,11 +59,11 @@ pub fn l1_error_bound<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<f64> {
     Ok(sum_abs_r / (1.0 - meta.damping))
 }
 
-/// Layout of an index whose scores can be read. Until they have been computed once they are zeros, or halfway
-/// to their values, and reading them fails.
-fn readable_layout<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<RankLayout> {
+/// The changed cells of an index whose scores can be read. Until they have been computed once they are zeros, or
+/// halfway to their values, and reading them fails.
+fn changed_cells<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<u64> {
     let Some((meta, budget)) = txn.get_with(db, &[TAG_META], RankMeta::decode)? else {
-        return Ok(RankLayout::Legacy);
+        return Ok(0);
     };
     if budget.unscored(meta) {
         return Err(ElmdbError::new(
@@ -71,7 +71,7 @@ fn readable_layout<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<RankLayout> {
             "rank scores have not been computed yet, a flush or background maintenance computes them",
         ));
     }
-    Ok(budget.layout)
+    Ok(budget.changed)
 }
 
 /// Returns the exact top `k`, highest PageRank first unless reversed.
@@ -98,9 +98,8 @@ pub fn scan_ranked_budgeted<R: KvRead>(
         return Ok(Vec::new());
     }
     budget.check_cancel()?;
-    if let RankLayout::Cells(changed) = readable_layout(txn, db)?
-        && changed != 0
-    {
+    let changed = changed_cells(txn, db)?;
+    if changed != 0 {
         return cells::ranked(txn, db, changed, reverse, cap, budget);
     }
     let mut out = Vec::new();
@@ -122,7 +121,7 @@ pub fn scan_ranked_budgeted<R: KvRead>(
 
 /// Fails with `IndexNotReady` until the scores have been computed once. Call this once before a series of [`rank_of`].
 pub fn require_scores<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<()> {
-    readable_layout(txn, db).map(drop)
+    changed_cells(txn, db).map(drop)
 }
 
 /// Returns a single entity's current PageRank score `x` (or `None` if not in the rank index).
@@ -159,7 +158,7 @@ pub fn ordinal_ranks_budgeted<R: KvRead>(
 ) -> Result<()> {
     use std::ops::Bound;
     budget.check_cancel()?;
-    let layout = readable_layout(txn, db)?;
+    let changed = changed_cells(txn, db)?;
     for batch in keys.chunks(ORDINAL_BATCH) {
         let mut marked = [(EntityKey(0), 0.0); ORDINAL_BATCH];
         let mut len = 0;
@@ -169,7 +168,7 @@ pub fn ordinal_ranks_budgeted<R: KvRead>(
                 visit(key, None);
                 continue;
             };
-            if cells::marked(layout, node.x) {
+            if cells::marked(changed, node.x) {
                 marked[len] = (key, node.x);
                 len += 1;
             } else {
@@ -318,7 +317,7 @@ pub fn check_rank<R: KvRead>(
                 step = cur.next()?;
                 continue;
             };
-            if k[1..9] != inv_sortable_f64(n.indexed_x) || (n.x != n.indexed_x && !cells::marked(budget.layout, n.x)) {
+            if k[1..9] != inv_sortable_f64(n.indexed_x) || (n.x != n.indexed_x && !cells::marked(budget.changed, n.x)) {
                 push_mismatch(&mut mismatches, format!("rank order score key mismatch for {ek:?}"));
             }
             step = cur.next()?;
@@ -346,7 +345,7 @@ pub fn check_rank<R: KvRead>(
                 break;
             }
             dirty_entry_count += 1;
-            let Ok(ek) = DirtyKey::parse(budget.layout, &k) else {
+            let Ok(ek) = parse_dirty_key(&k) else {
                 push_mismatch(&mut mismatches, "corrupt dirty rank key".into());
                 step = cur.next()?;
                 continue;
@@ -364,7 +363,7 @@ pub fn check_rank<R: KvRead>(
                         format!("spurious clean node {ek:?} (|r|={}) in TAG_DIRTY", n.r.abs()),
                     );
                 }
-                Some(n) if DirtyKey::new(budget.layout, ek, n.r).bytes() != k.as_ref() => {
+                Some(n) if dirty_key(n.r, ek) != k.as_ref() => {
                     push_mismatch(&mut mismatches, format!("wrong TAG_DIRTY bucket for {ek:?}"));
                 }
                 Some(_) => {

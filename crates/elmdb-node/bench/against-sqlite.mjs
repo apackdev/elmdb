@@ -1,4 +1,4 @@
-// Head-to-head workload on elmdb v2 and SQLite (Node's built-in `node:sqlite`, FTS5 and WAL):
+// Head-to-head workload on elmdb and SQLite (Node's built-in `node:sqlite`, FTS5 and WAL):
 // `node crates/elmdb-node/bench/against-sqlite.mjs [--json] [--notes N] [--dir PATH] [--require-text]`
 // after `npm run build:binding`. Neither engine syncs. Both engines must produce identical answers
 // for every shared read before timing is accepted.
@@ -468,7 +468,7 @@ function measureAndClose(name, engine) {
 const git = (...words) => execFileSync('git', words, { cwd: fileURLToPath(new URL('../../../', import.meta.url)), encoding: 'utf8' }).trim();
 const report = {
   benchmark: 'against-sqlite',
-  fixtureVersion: 4,
+  fixtureVersion: 1,
   notes: NOTES,
   source: { commit: git('rev-parse', 'HEAD'), dirty: Boolean(git('status', '--porcelain', '--untracked-files=normal')) },
   host: {

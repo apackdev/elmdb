@@ -10,7 +10,7 @@
 //!   `poll()` / wake-thread scans and aborted local writes never rewind `last_observed`, duplicate
 //!   notifications, or swallow concurrent external commits.
 //! - Stops cleanly and immediately on `close()` / `Drop` without leaking threads or hanging on
-//!   `hardwood`'s currently non-cancellable `Db::wait_for_commit` (`docs/v3/seam.md` §4.1 Ask 2).
+//!   `hardwood`'s currently non-cancellable `Db::wait_for_commit` (`docs/architecture/seam.md` §4.1 Ask 2).
 
 use std::collections::{HashSet, VecDeque};
 use std::ops::Bound;

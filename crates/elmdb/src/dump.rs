@@ -28,7 +28,8 @@ use crate::protocol::{DumpReport, FieldDefinition, Schema, compiled_to_protocol_
 #[cfg(test)]
 use crate::protocol::{FieldSpec, ProtocolCardinality};
 
-const DUMP_FORMAT_VERSION: u32 = 4;
+/// 1 until a release has users, like the format of the database.
+const DUMP_FORMAT_VERSION: u32 = 1;
 
 /// Lossless tagged JSON representation of every `CanonicalValue` variant.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -859,7 +860,7 @@ mod stage1c2b_dump_tests {
     }
 
     #[test]
-    fn dump_v3_roundtrips_caught_up_cursors_omits_stale_and_enforces_active_constraints() {
+    fn dump_roundtrips_caught_up_cursors_omits_stale_and_enforces_active_constraints() {
         let dir = tempfile::tempdir().unwrap();
         let src_dir = dir.path().join("src");
         let dump_file = dir.path().join("dump.json");
@@ -1027,12 +1028,12 @@ mod stage1c2b_dump_tests {
         assert_eq!(page.ids, ["later"]);
         copy.close().unwrap();
 
-        // Tampered formatVersion 2 must fail with InvalidArgument:
-        let mut v2_json = raw_json.clone();
-        v2_json["formatVersion"] = serde_json::json!(2);
-        let v2_path = dir.path().join("dump_v2.json");
-        fs::write(&v2_path, serde_json::to_vec(&v2_json).unwrap()).unwrap();
-        assert_eq!(load(&v2_path, dir.path().join("dst_v2")).unwrap_err().code, ErrorCode::InvalidArgument);
+        // Another formatVersion must fail with InvalidArgument:
+        let mut other_json = raw_json.clone();
+        other_json["formatVersion"] = serde_json::json!(2);
+        let other_path = dir.path().join("dump_other.json");
+        fs::write(&other_path, serde_json::to_vec(&other_json).unwrap()).unwrap();
+        assert_eq!(load(&other_path, dir.path().join("dst_other")).unwrap_err().code, ErrorCode::InvalidArgument);
 
         // Tampered Null on non-nullable active field `title` must fail with ValidationFailed:
         let mut null_json = raw_json.clone();

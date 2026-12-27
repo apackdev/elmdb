@@ -506,7 +506,7 @@ dependencies = [
 [[package]]
 name = "hardwood"
 version = "0.0.0"
-source = "git+https://github.com/apackdev/hardwood?rev=09977a8ce4cc904d90e2844c8da438832fa29daf#09977a8ce4cc904d90e2844c8da438832fa29daf"
+source = "git+https://github.com/apackdev/hardwood?rev=bdd2f973a64a437444411e41e7500384ab144a9d#bdd2f973a64a437444411e41e7500384ab144a9d"
 dependencies = [
  "hardwood-format",
  "hardwood-kernel",
@@ -516,12 +516,12 @@ dependencies = [
 [[package]]
 name = "hardwood-format"
 version = "0.0.0"
-source = "git+https://github.com/apackdev/hardwood?rev=09977a8ce4cc904d90e2844c8da438832fa29daf#09977a8ce4cc904d90e2844c8da438832fa29daf"
+source = "git+https://github.com/apackdev/hardwood?rev=bdd2f973a64a437444411e41e7500384ab144a9d#bdd2f973a64a437444411e41e7500384ab144a9d"
 
 [[package]]
 name = "hardwood-kernel"
 version = "0.0.0"
-source = "git+https://github.com/apackdev/hardwood?rev=09977a8ce4cc904d90e2844c8da438832fa29daf#09977a8ce4cc904d90e2844c8da438832fa29daf"
+source = "git+https://github.com/apackdev/hardwood?rev=bdd2f973a64a437444411e41e7500384ab144a9d#bdd2f973a64a437444411e41e7500384ab144a9d"
 dependencies = [
  "hardwood-format",
 ]
@@ -529,7 +529,7 @@ dependencies = [
 [[package]]
 name = "hardwood-sys"
 version = "0.0.0"
-source = "git+https://github.com/apackdev/hardwood?rev=09977a8ce4cc904d90e2844c8da438832fa29daf#09977a8ce4cc904d90e2844c8da438832fa29daf"
+source = "git+https://github.com/apackdev/hardwood?rev=bdd2f973a64a437444411e41e7500384ab144a9d#bdd2f973a64a437444411e41e7500384ab144a9d"
 dependencies = [
  "hardwood-kernel",
  "libc",

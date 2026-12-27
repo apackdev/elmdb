@@ -1,4 +1,4 @@
-// Full v2 Database binding lifecycle: open/openAsync, schema + O(1) rename + archive/purge,
+// Full Database binding lifecycle: open/openAsync, schema + O(1) rename + archive/purge,
 // binary wire batches, beforeCommit savepoint rollback & cascade, backup, dump/load, check/rebuild/flush.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -35,7 +35,7 @@ const baseSchema = {
 };
 
 test('open, schema evolution, O(1) rename, archive & purge, backup, dump/load, and async ops', async (t) => {
-  const tmp = mkdtempSync(join(tmpdir(), 'elmdb-v2-db-'));
+  const tmp = mkdtempSync(join(tmpdir(), 'elmdb-db-'));
   const dir = join(tmp, 'main');
   const db = await Database.openAsync(dir, { schema: baseSchema, buildPolicy: 'eager' });
   t.after(() => {
@@ -165,7 +165,7 @@ test('open, schema evolution, O(1) rename, archive & purge, backup, dump/load, a
 });
 
 test('transact nested savepoints, RYOW, counters, runBeforeCommit: false, and Promise rejection', (t) => {
-  const tmp = mkdtempSync(join(tmpdir(), 'elmdb-v2-txn-'));
+  const tmp = mkdtempSync(join(tmpdir(), 'elmdb-txn-'));
   const dir = join(tmp, 'main');
   const db = Database.open(dir, { schema: baseSchema, buildPolicy: 'eager' });
   t.after(() => {
@@ -346,7 +346,7 @@ test('transact nested savepoints, RYOW, counters, runBeforeCommit: false, and Pr
 });
 
 test('PR #268 Batch 3: unified JSON-to-JS numbers (> u32::MAX, no BigInt) and beforeCommit ASYNC_CALLBACK_FORBIDDEN', async (t) => {
-  const tmp = mkdtempSync(join(tmpdir(), 'elmdb-v2-b3-'));
+  const tmp = mkdtempSync(join(tmpdir(), 'elmdb-b3-'));
   const dir = join(tmp, 'main');
   const numSchema = {
     types: {
@@ -582,13 +582,12 @@ test('transact() and beforeCommit direct writes auto-grow map on STORAGE_FULL ac
   assert.ok(db.query({ source: { kind: 'type', typeName: 'Blob' }, steps: [], terminal: { kind: 'ids' } }).ids.includes('hook-big-node'));
   db.unregisterBeforeCommit(hReal);
 
-  // 4. Hardwood writes no `synced.v2` sidecar, and corrupting `data` header fails closed with `CORRUPTED`.
+  // 4. Corrupting `data` header fails closed with `CORRUPTED`.
   const grpDir = join(tmp, 'grouped-grow-err');
   const g1 = Database.open(grpDir);
   g1.setSchema(blobSchema);
   g1.sync();
   g1.close();
-  assert.equal(existsSync(join(grpDir, 'synced.v2')), false);
   const dataPath = join(grpDir, 'data');
   const dataBytes = readFileSync(dataPath);
   dataBytes[32] ^= 0xff;

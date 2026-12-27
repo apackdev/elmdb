@@ -3,7 +3,7 @@
 //! Phase 1.3 Real-Scale & Churn Benchmark Suite (`cargo xtask bench-scale`).
 //!
 //! Measures p50 / p95 / p99 latency, peak RSS, data file size, ops/sec, and vector recall@10
-//! across all 5 v2 scale workloads:
+//! across all 5 scale workloads:
 //! 1. Relational / Filter scale (Zipfian selectivity, compound Eq+Range+Order+Limit, deep keyset walk, projections)
 //! 2. Vector scale & churn (clustered embeddings, filtered ANN across 0.5%..50% selectivity pre/post 50% churn)
 //! 3. Full-Text & Fuzzy scale (Zipfian vocabulary BM25F AND/OR/phrase/prefix + FuzzyLabel)
@@ -1181,7 +1181,7 @@ fn main() {
     }
 
     let run = |name: &str| only.as_deref().is_none_or(|o| o == name);
-    println!("# elmdb v2 Scale & Churn Benchmark");
+    println!("# elmdb Scale & Churn Benchmark");
     if run("relational") {
         bench_relational(cfg);
     }

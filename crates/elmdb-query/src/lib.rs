@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Clean-room elmdb v2 algebraic query IR, cost/rule optimizer, shape-normalized LRU plan cache,
+//! elmdb's algebraic query IR, cost/rule optimizer, shape-normalized LRU plan cache,
 //! 256-key batched pull executor with hard resource/cancellation budgets, and deterministic graph analytics.
 
 pub mod cache;

@@ -171,7 +171,7 @@ test('misspelled transact, watch, position and cursor options are refused before
 });
 
 test('the published JSON Schema forbids the keys the engine refuses', () => {
-  const schema = JSON.parse(readFileSync(new URL('../protocol/schema-2.json', import.meta.url), 'utf8'));
+  const schema = JSON.parse(readFileSync(new URL('../protocol/schema-1.json', import.meta.url), 'utf8'));
   assert.equal(schema.additionalProperties, false);
   const closed = (/** @type {any} */ node) => node.additionalProperties === false || node.unevaluatedProperties === false;
   for (const name of ['TypeDefinition', 'RelationDefinition', 'RelationEndpoint']) {

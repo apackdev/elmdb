@@ -1823,26 +1823,26 @@ fn stack2_review_hardening_format_catalog_loaded_validation_and_all_delta_undo_a
     });
     run_corrupt_meta("missing_version", &|w| {
         let meta = w.open_subdb("meta", DbFlags::DEFAULT).unwrap();
-        w.put(meta, b"format_magic", b"ELMDBV2\0").unwrap();
+        w.put(meta, b"format_magic", b"ELMDB\0\0\0").unwrap();
     });
     run_corrupt_meta("short_version", &|w| {
         let meta = w.open_subdb("meta", DbFlags::DEFAULT).unwrap();
-        w.put(meta, b"format_magic", b"ELMDBV2\0").unwrap();
+        w.put(meta, b"format_magic", b"ELMDB\0\0\0").unwrap();
         w.put(meta, b"format_version", &[2u8, 0u8]).unwrap();
     });
-    let legacy_err = run_bad_meta(ErrorCode::WrongFormat, "legacy_v2_refused", &|w| {
+    let other_err = run_bad_meta(ErrorCode::WrongFormat, "another_version_refused", &|w| {
         let meta = w.open_subdb("meta", DbFlags::DEFAULT).unwrap();
-        w.put(meta, b"format_magic", b"ELMDBV2\0").unwrap();
+        w.put(meta, b"format_magic", b"ELMDB\0\0\0").unwrap();
         w.put(meta, b"format_version", &2u32.to_le_bytes()).unwrap();
     });
     assert!(
-        legacy_err.message.contains("format_version 2"),
+        other_err.message.contains("format_version 2"),
         "expected version-mismatch message, got: {}",
-        legacy_err.message
+        other_err.message
     );
     let missing_subdbs_err = run_corrupt_meta("missing_system_subdbs", &|w| {
         let meta = w.open_subdb("meta", DbFlags::DEFAULT).unwrap();
-        w.put(meta, b"format_magic", b"ELMDBV2\0").unwrap();
+        w.put(meta, b"format_magic", b"ELMDB\0\0\0").unwrap();
         w.put(meta, b"format_version", &cur_fmt_ver).unwrap();
     });
     assert!(

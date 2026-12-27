@@ -5,9 +5,9 @@
 mod handles;
 
 use elmdb_hardwood::{
-    HardwoodError, HardwoodStore, META_FEED_DELETED_THROUGH, META_FORMAT_VERSION, META_REPLACEMENT_EPOCH,
-    META_TREE_MANIFEST, PRIMARY_TREES, TREE_BLOBS, TREE_CATALOG, TREE_ENTITIES, TREE_FEED, TREE_META, decode_meta_u64,
-    decode_tree_manifest, index_tree_name, register_dynamic_trees_tx, seq_from_be_bytes, unregister_dynamic_trees_tx,
+    HardwoodError, HardwoodStore, META_FEED_DELETED_THROUGH, META_REPLACEMENT_EPOCH, META_TREE_MANIFEST, PRIMARY_TREES,
+    TREE_BLOBS, TREE_CATALOG, TREE_ENTITIES, TREE_FEED, TREE_META, decode_meta_u64, decode_tree_manifest,
+    index_tree_name, register_dynamic_trees_tx, seq_from_be_bytes, unregister_dynamic_trees_tx,
 };
 use tempfile::tempdir;
 
@@ -250,9 +250,9 @@ fn clear_preserves_catalog_while_reset_empties_everything_and_backup_roundtrips(
     let store = HardwoodStore::open(dir.path()).expect("open");
     store
         .write(|tx| {
-            tx.put(TREE_META, META_FORMAT_VERSION, b"v3")?;
+            tx.put(TREE_META, b"unnamed", b"dropped")?;
             tx.put(TREE_META, b"schema_json", b"{\"v\":1}")?;
-            tx.put(TREE_CATALOG, b"schema", b"v3-schema-bytes")?;
+            tx.put(TREE_CATALOG, b"schema", b"schema-bytes")?;
             tx.put(TREE_ENTITIES, b"n1", b"hello")?;
             tx.put(TREE_FEED, b"\x00\x00\x00\x00\x00\x00\x00\x01", b"delta")?;
             tx.put(&idx_tree, b"idx-k", b"idx-v")?;
@@ -290,13 +290,13 @@ fn clear_preserves_catalog_while_reset_empties_everything_and_backup_roundtrips(
             .expect("verify backup");
     }
 
-    // 2. clear_with_meta preserves catalog + META_FORMAT_VERSION + requested meta keys, bumps epoch.
+    // 2. clear_with_meta preserves catalog + requested meta keys and no others, bumps epoch.
     let c_receipt = store.clear_with_meta(&[TREE_CATALOG], &[b"schema_json"], &[]).expect("clear_with_meta");
     assert_eq!(c_receipt.replacement_epoch, 1);
     store
         .read(|snap| {
-            assert_eq!(snap.get(TREE_CATALOG, b"schema")?.as_deref(), Some(&b"v3-schema-bytes"[..]));
-            assert_eq!(snap.get(TREE_META, META_FORMAT_VERSION)?.as_deref(), Some(&b"v3"[..]));
+            assert_eq!(snap.get(TREE_CATALOG, b"schema")?.as_deref(), Some(&b"schema-bytes"[..]));
+            assert_eq!(snap.get(TREE_META, b"unnamed")?, None);
             assert_eq!(snap.get(TREE_META, b"schema_json")?.as_deref(), Some(&b"{\"v\":1}"[..]));
             assert_eq!(snap.count(TREE_ENTITIES)?, 0);
             assert_eq!(snap.count(TREE_FEED)?, 0);
@@ -305,14 +305,13 @@ fn clear_preserves_catalog_while_reset_empties_everything_and_backup_roundtrips(
         })
         .expect("verify clear");
 
-    // 3. reset() drops catalog and user meta keys while keeping META_FORMAT_VERSION, bumps epoch to 2.
+    // 3. reset() drops catalog and user meta keys, bumps epoch to 2.
     let r_receipt = store.reset(&[extra_tree.as_slice()]).expect("reset");
     assert_eq!(r_receipt.replacement_epoch, 2);
     store
         .read(|snap| {
             assert_eq!(snap.count(TREE_CATALOG)?, 0);
             assert_eq!(snap.count(TREE_ENTITIES)?, 0);
-            assert_eq!(snap.get(TREE_META, META_FORMAT_VERSION)?.as_deref(), Some(&b"v3"[..]));
             assert_eq!(snap.get(TREE_META, b"schema_json")?, None);
             Ok::<_, HardwoodError>(())
         })
@@ -324,7 +323,7 @@ fn clear_preserves_catalog_while_reset_empties_everything_and_backup_roundtrips(
     assert_eq!(restore_receipt.replacement_epoch, 3);
     store
         .read(|snap| {
-            assert_eq!(snap.get(TREE_CATALOG, b"schema")?.as_deref(), Some(&b"v3-schema-bytes"[..]));
+            assert_eq!(snap.get(TREE_CATALOG, b"schema")?.as_deref(), Some(&b"schema-bytes"[..]));
             assert_eq!(snap.get(TREE_ENTITIES, b"n1")?.as_deref(), Some(&b"hello"[..]));
             assert_eq!(snap.get(&idx_tree, b"idx-k")?.as_deref(), Some(&b"idx-v"[..]));
             assert_eq!(snap.get(&extra_tree, b"ex-k")?.as_deref(), Some(&b"ex-v"[..]));
@@ -350,7 +349,7 @@ fn replace_and_backup_errors_leave_original_database_untouched() {
     assert!(matches!(store.replace_with_dir(dir.path(), &[]), Err(HardwoodError::InvalidArgument(_))));
     assert!(matches!(store.backup_to(dir.path(), &[]), Err(HardwoodError::InvalidArgument(_))));
 
-    // C1 regression: replace_with_dir on nonexistent, empty, or legacy v2 dir MUST fail without
+    // C1 regression: replace_with_dir on nonexistent, empty, or LMDB dir MUST fail without
     // creating any files at the typo path or wiping the live target database!
     let parent = tempdir().expect("parent");
     let typo_dir = parent.path().join("nonexistent-backup-path");
@@ -362,9 +361,9 @@ fn replace_and_backup_errors_leave_original_database_untouched() {
     assert!(matches!(store.replace_with_dir(&empty_dir, &[]), Err(HardwoodError::NotADatabase(_))));
     assert!(std::fs::read_dir(&empty_dir).expect("read_dir").next().is_none());
 
-    let lmdb_dir = parent.path().join("legacy-lmdb");
+    let lmdb_dir = parent.path().join("lmdb");
     std::fs::create_dir(&lmdb_dir).expect("mkdir lmdb");
-    std::fs::write(lmdb_dir.join("data.mdb"), b"lmdb-v2").expect("write data.mdb");
+    std::fs::write(lmdb_dir.join("data.mdb"), b"an lmdb database").expect("write data.mdb");
     assert!(matches!(store.replace_with_dir(&lmdb_dir, &[]), Err(HardwoodError::WrongFormat(_))));
 
     // C2 regression: backup_to into an existing non-empty directory MUST fail without merging!
@@ -463,7 +462,7 @@ fn the_owner_thread_keeps_its_reader_of_a_restored_backup_open_between_reads() {
     let copy = temp.path().join("copy");
     let source = HardwoodKvStore::open(temp.path().join("source"), false).expect("open source");
     source.backup_to(&copy).expect("backup");
-    std::fs::write(copy.join(BACKUP_MARKER), b"elmdb-v2-backup\n").expect("mark");
+    std::fs::write(copy.join(BACKUP_MARKER), b"elmdb-backup\n").expect("mark");
 
     let restored = HardwoodKvStore::open(&copy, false).expect("open the copy for writing");
     assert_eq!(open_handles(&copy), 1, "the actor's");

@@ -55,7 +55,7 @@ It prints `[ 'Note-1', 'Note-2' ]` and `Database backups`.
   have up to 64 bits with its sign. A smaller one comes back as a number.
 - Every error of elmdb has a `code`, such as `UNIQUE_VIOLATION`. `ErrorCode` lists them. An argument of another type than
   the one declared can fail with a code of Node-API instead, such as `NumberExpected`.
-- An option, a schema key or a query key that elmdb does not know is an error, never ignored. `protocol/schema-2.json` is
+- An option, a schema key or a query key that elmdb does not know is an error, never ignored. `protocol/schema-1.json` is
   the JSON Schema of a schema.
 - Several processes can have one database open. In one process, load only one copy of this package.
 - Call `close()` when you are done. It waits up to five seconds for calls that still run on other threads, then closes the

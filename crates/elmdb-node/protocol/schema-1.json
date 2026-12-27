@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://elmdb.dev/schema/2.json",
+  "$id": "https://elmdb.dev/schema/1.json",
   "title": "Schema",
-  "description": "Top-level elmdb v2 schema definition (exported to TS & JSON Schema).",
+  "description": "Top-level elmdb schema definition (exported to TS & JSON Schema).",
   "type": "object",
   "properties": {
     "$schema": {

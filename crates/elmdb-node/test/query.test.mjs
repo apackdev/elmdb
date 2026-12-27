@@ -1,4 +1,4 @@
-// v2 Query engine over N-API: Value/Order/Text(BM25F)/Trigram/Vector/Rank + Graph analytics + Aggregates + queryAsync.
+// Query engine over N-API: Value/Order/Text(BM25F)/Trigram/Vector/Rank + Graph analytics + Aggregates + queryAsync.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -35,7 +35,7 @@ const schema = {
 };
 
 test('queries cover filters, ICU order, BM25F, trigram, vector, PPR, Leiden, aggregates, and queryAsync', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'elmdb-v2-q-'));
+  const dir = mkdtempSync(join(tmpdir(), 'elmdb-q-'));
   const db = Database.open(dir, { schema, buildPolicy: 'eager' });
   t.after(() => {
     try { db.close(); } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -174,7 +174,7 @@ test('an embedding can be a Float32Array, which reads the same as the numbers in
 });
 
 test('pages in the order of a field go on after a row without a value', (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'elmdb-v2-q-pages-'));
+  const dir = mkdtempSync(join(tmpdir(), 'elmdb-q-pages-'));
   const fields = { score: { type: 'integer', optional: true } };
   for (const [name, indexes] of Object.entries({ indexed: { byScore: { kind: 'value', fields: ['score'] } }, sorted: {} })) {
     const db = Database.open(join(dir, name), { schema: { types: { Doc: { fields, indexes } } }, buildPolicy: 'eager', unsafeTestNoSync: true });

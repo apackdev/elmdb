@@ -1,5 +1,5 @@
 // @ts-check
-// Verifies generated v2 protocol declarations and JSON Schema (`protocol/schema-2.json`).
+// Verifies generated protocol declarations and JSON Schema (`protocol/schema-1.json`).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 /** @type {import('../protocol/Schema.js').Schema} */
 const validSchema = {
-  $schema: 'https://elmdb.dev/schema/2.json',
+  $schema: 'https://elmdb.dev/schema/1.json',
   types: {
     Note: {
       fields: {
@@ -34,10 +34,10 @@ const validSchema = {
   },
 };
 
-test('protocol/schema-2.json declares the canonical v2 $id and draft-2020-12 dialect', () => {
-  const path = fileURLToPath(new URL('../protocol/schema-2.json', import.meta.url));
+test('protocol/schema-1.json declares the canonical $id and draft-2020-12 dialect', () => {
+  const path = fileURLToPath(new URL('../protocol/schema-1.json', import.meta.url));
   const json = JSON.parse(readFileSync(path, 'utf8'));
-  assert.equal(json.$id, 'https://elmdb.dev/schema/2.json');
+  assert.equal(json.$id, 'https://elmdb.dev/schema/1.json');
   assert.equal(json.$schema, 'https://json-schema.org/draft/2020-12/schema');
   assert.equal(validSchema.$schema, json.$id);
 });

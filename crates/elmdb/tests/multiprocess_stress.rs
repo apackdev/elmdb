@@ -1,10 +1,9 @@
-//! Real multi-process child-process stress tests exercising cross-process LMDB + `DurabilityGate`
-//! + `LiveQueryHub` contracts:
-//! 1. Grouped cross-process pin-txnid window (concurrent writers + flushes across 3 processes).
-//! 2. Concurrent `MAP_RESIZED` adoption across 2 child writers + 2 child readers + parent while the
-//!    map doubles repeatedly from `256 KiB` -> `4+ MiB`.
-//! 3. Same-process claim collision (`DatabaseLocked`), cross-process concurrent open isolation, and
-//!    `SIGKILL`/hard-kill mid-write lock & stale-reader-slot recovery.
+//! Real multi-process stress tests of Hardwood storage, durability and `LiveQueryHub`:
+//! 1. Concurrent commits and flushes from 3 processes.
+//! 2. Growth of the data file while 2 child writers, 2 child readers and the parent use it.
+//! 3. A second handle in the same process, whose reads are refused inside a transaction on the first, a
+//!    concurrent open from another process, and commits after a child is killed with the database open
+//!    or while it holds the writer lock.
 //! 4. Cross-process `LiveQueryHub` watch catch-up across creates, patches, destroys, and schema bumps.
 
 use std::io::{BufRead, BufReader, Write};
@@ -88,8 +87,8 @@ impl Drop for ChildGuard {
     }
 }
 
-/// Deterministic incompressible ASCII payload so Zstd compression cannot collapse it below a
-/// single LMDB page and map growth past 2 MiB is guaranteed on every OS and page size.
+/// Deterministic incompressible ASCII payload, so that zstd cannot collapse it and the data file has
+/// to grow on every OS and page size.
 fn incompressible_ascii(seed: u64, len: usize) -> String {
     let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
     let mut out = String::with_capacity(len);
@@ -126,7 +125,7 @@ fn wait_child_ok(child: ChildGuard, label: &str) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Grouped cross-process pin-txnid window stress
+// 1. Concurrent commits and flushes from several processes
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -150,7 +149,7 @@ fn child_grouped_writer_worker() {
             ],
         }])
         .unwrap();
-        // Flush frequently so processes race on the `active_receipt -> prepare_durable_pin -> seal` window.
+        // Flush often, so that each process syncs while the others commit.
         if i % 3 == 0 {
             db.flush().unwrap();
         }
@@ -281,7 +280,7 @@ fn child_map_resize_reader() {
     let mut reads = 0usize;
     let deadline = Instant::now() + Duration::from_secs(240);
     while Instant::now() < deadline {
-        // Every read must transparently adopt any external `MDB_MAP_RESIZED` without error!
+        // Every read must succeed while other processes grow the data file!
         let seed = db.get_row("seed-0").unwrap();
         assert!(seed.is_some(), "seed-0 must stay readable across map resizes");
         let _ans = db.execute_query_spec(&spec, ExecBudgets::default()).unwrap();
@@ -324,7 +323,7 @@ fn concurrent_map_resized_adoption_across_readers_and_writers() {
     let w1 = spawn_helper("child_map_resize_writer", dir.path(), &[("ELMDB_MP_WORKER", "1")]);
     let w2 = spawn_helper("child_map_resize_writer", dir.path(), &[("ELMDB_MP_WORKER", "2")]);
 
-    // Parent also reads & writes concurrently while the map grows from 256 KiB -> 4+ MiB.
+    // Parent also reads & writes concurrently while the data file grows.
     for chunk in (0..24usize).collect::<Vec<_>>().chunks(4) {
         assert!(db.get_row("seed-0").unwrap().is_some());
         let ops: Vec<WireOp> = chunk
@@ -402,7 +401,7 @@ fn child_killed_mid_write() {
         }])?;
         println!("holding-write-lock");
         let _ = std::io::stdout().flush();
-        // Hold LMDB's inter-process robust write mutex until parent hard-kills us.
+        // Hold Hardwood's writer lock until the parent hard-kills us.
         std::thread::sleep(Duration::from_secs(60));
         Ok(())
     });
@@ -435,8 +434,8 @@ fn process_claim_collision_and_killed_writer_lock_recovery() {
     wait_child_ok(peer, "peer process open+write");
     assert!(db.get_row("from-peer-proc").unwrap().is_some());
 
-    // 3. Hard-killing a child holding `synced.v2.lock` (OS flock) + an LMDB reader slot must release
-    //    the OS lock and allow immediate commits & stale-slot reclamation on all platforms.
+    // 3. Hard-killing a child that has the database open, and so holds its session's lock file and reader
+    //    slots, must not keep others from committing on any platform.
     {
         let mut doomed = spawn_helper("child_killed_holding_reader_and_flock", dir.path(), &[]);
         let mut stdout = BufReader::new(doomed.child_mut().stdout.take().unwrap());
@@ -461,10 +460,8 @@ fn process_claim_collision_and_killed_writer_lock_recovery() {
         assert!(db.get_row("after-flock-kill").unwrap().is_some());
     }
 
-    // 4. On all platforms (Linux `PTHREAD_MUTEX_ROBUST`, Windows `WAIT_ABANDONED`, and macOS
-    //    `writer.lock` flock + POSIX semaphore dead-owner recovery), hard-killing a child while
-    //    it holds LMDB's inter-process write mutex must auto-recover cleanly without wedging
-    //    or persisting uncommitted data.
+    // 4. Hard-killing a child while it holds the writer lock must release the lock, as the OS does for a
+    //    dead process on every platform, and must not persist uncommitted data.
     {
         let mut doomed = spawn_helper("child_killed_mid_write", dir.path(), &[]);
         let mut stdout = BufReader::new(doomed.child_mut().stdout.take().unwrap());

@@ -121,7 +121,7 @@ try {
   console.log(
     `boot: opened and counted ${totalEntities} entities in ${openMs.toFixed(1)} ms, `
     + `heap ${mb(process.memoryUsage().heapUsed - heapBefore)} after; stats ${statsMs.toFixed(1)} ms; `
-    + `${mb(fs.statSync(path.join(dbPath, 'data.mdb')).size)} on disk`,
+    + `${mb(fs.statSync(path.join(dbPath, 'data')).size)} on disk`,
   );
   again.close();
   again = undefined;

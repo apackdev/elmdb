@@ -96,7 +96,7 @@ fn commit_internal_helpers_blob_unchanged_log_pruning_and_concurrent_open_write_
     assert_eq!(store.last_txnid().unwrap(), txnid_before, "concurrent open must not commit a redundant write txn");
 
     // 4. `validate_field_kind_with_resolver`: Timestamp-from-Int, Integer safe-range Int & Float guards, Enum membership!
-    let mut no_ref = |_targets: &[TypeId], _ext: &str| -> Result<EntityKey> {
+    let mut no_ref = |_targets: &[TypeId], _ext: &str| -> Result<Option<EntityKey>> {
         Err(ElmdbError::new(ErrorCode::EntityNotFound, "unused"))
     };
     assert_eq!(
@@ -5058,7 +5058,7 @@ impl<S: KvStore> ProjectionSink<S> for RecordingSink {
         entity_deltas: &[EntityDelta],
         _edge_deltas: &[EdgeDelta],
     ) -> Result<()> {
-        let id = |row: &Option<PackedRow>| row.as_ref().map(|row| row.header.ext_id.clone());
+        let id = |row: &Option<Arc<PackedRow>>| row.as_ref().map(|row| row.header.ext_id.clone());
         self.0.lock().unwrap().push(entity_deltas.iter().map(|d| (id(&d.before), id(&d.after))).collect());
         Ok(())
     }
@@ -5656,4 +5656,87 @@ fn after_a_hook_round_the_whole_transaction_is_in_view_again() {
     txn.finish_hook_round().unwrap();
     assert_eq!(sink.take(), [[(None, Some("by-hook".into()))]]);
     assert_eq!(ids(&txn), ["first", "by-hook"]);
+}
+
+#[test]
+fn the_rows_of_a_change_are_shared_and_not_copied() {
+    let (engine, _) = recording_engine(serde_json::json!({
+        "types": { "Doc": { "fields": { "body": { "type": "string" }, "other": { "type": "string" } } } }
+    }));
+    let long = |text: &str| CanonicalValue::String(text.repeat(10_000));
+    engine
+        .execute_batch(&["gone", "kept"].map(|id| create("Doc", id, &[("body", long("a")), ("other", long("b"))])))
+        .unwrap();
+    let schema = engine.schema();
+    let doc = schema.type_by_name("Doc").unwrap();
+    let [body, other] = ["body", "other"].map(|name| doc.field_by_name(name).unwrap().id);
+    let kept = || EntityTarget::ExternalId("kept".into());
+    let patch = |name: &str, text: &str| WireOp::Patch { target: kept(), fields: vec![(name.into(), long(text))] };
+
+    let mut txn = engine.begin_owned_txn().unwrap();
+    txn.exec(&WireOp::Destroy { target: EntityTarget::ExternalId("gone".into()) }).unwrap();
+    txn.exec(&patch("body", "c")).unwrap();
+    txn.exec(&patch("other", "d")).unwrap();
+    let first = txn.take_hook_round().unwrap().unwrap();
+    txn.finish_hook_round().unwrap();
+    // This one belongs to the next round alone, and to the change of the whole transaction.
+    txn.exec(&patch("other", "e")).unwrap();
+    let second = txn.take_hook_round().unwrap().unwrap();
+    txn.finish_hook_round().unwrap();
+    let (_, _, summary) = txn.finish_and_commit(true).unwrap().unwrap();
+    let whole = summary.unwrap().entity_deltas;
+
+    let same =
+        |a: &Option<Arc<PackedRow>>, b: &Option<Arc<PackedRow>>| Arc::ptr_eq(a.as_ref().unwrap(), b.as_ref().unwrap());
+    let [gone, patched] = &first.entity_deltas[..] else { panic!() };
+    assert!(same(&gone.before, &whole[0].before) && gone.after.is_none() && whole[0].after.is_none());
+    assert!(same(&patched.before, &whole[1].before));
+    let fields = |row: &Option<Arc<PackedRow>>| row.as_ref().unwrap().fields.clone();
+    assert_eq!(fields(&patched.before), BTreeMap::from([(body, long("a")), (other, long("b"))]));
+    assert_eq!(fields(&patched.after), BTreeMap::from([(body, long("c")), (other, long("d"))]));
+    let [again] = &second.entity_deltas[..] else { panic!() };
+    assert_eq!(fields(&again.before)[&other], long("d"));
+    assert!(again.changed_fields.contains(other) && !again.changed_fields.contains(body));
+    assert_eq!(fields(&whole[1].after), BTreeMap::from([(body, long("c")), (other, long("e"))]));
+    assert!(whole[1].changed_fields.contains(other) && whole[1].changed_fields.contains(body));
+}
+
+#[test]
+fn a_hook_round_and_the_whole_transaction_each_keep_what_a_row_was_before() {
+    let (engine, _) = recording_engine(serde_json::json!({
+        "types": { "Doc": { "fields": { "body": { "type": "string" } } }, "Mark": {} }
+    }));
+    let text = |text: &str| CanonicalValue::String(text.into());
+    let target = |id: &str| EntityTarget::ExternalId(id.into());
+    let patch = |body: &str| WireOp::Patch { target: target("doc"), fields: vec![("body".into(), text(body))] };
+    engine.execute_batch(&[create("Doc", "doc", &[("body", text("a"))])]).unwrap();
+    let body = engine.schema().type_by_name("Doc").unwrap().field_by_name("body").unwrap().id;
+    let state = |row: &Option<Arc<PackedRow>>| {
+        row.as_ref().map(|row| (row.fields.get(&body).cloned(), row.header.is_trashed()))
+    };
+    let live = |body: &str| Some((Some(text(body)), false));
+    let mark = |trashed| Some((None, trashed));
+
+    let mut txn = engine.begin_owned_txn().unwrap();
+    txn.exec(&patch("b")).unwrap();
+    txn.exec(&create("Mark", "mark", &[])).unwrap();
+    txn.take_hook_round().unwrap().unwrap();
+    txn.finish_hook_round().unwrap();
+    // Both changes touch the same field again, or none, and only what each row was before tells the two accounts apart.
+    for op in [
+        patch("c"),
+        patch("d"),
+        WireOp::Trash { target: target("mark") },
+        WireOp::Restore { target: target("mark") },
+        WireOp::Trash { target: target("mark") },
+    ] {
+        txn.exec(&op).unwrap();
+    }
+    let round = txn.take_hook_round().unwrap().unwrap().entity_deltas;
+    txn.finish_hook_round().unwrap();
+    let (_, _, summary) = txn.finish_and_commit(true).unwrap().unwrap();
+    let whole = summary.unwrap().entity_deltas;
+    let told = |deltas: &[EntityDelta]| deltas.iter().map(|d| (state(&d.before), state(&d.after))).collect::<Vec<_>>();
+    assert_eq!(told(&round), [(live("b"), live("d")), (mark(false), mark(true))]);
+    assert_eq!(told(&whole), [(live("a"), live("d")), (None, mark(true))]);
 }

@@ -1,8 +1,10 @@
 # The code the Shuttle models hold, mutated and tested against those models, which the pull request's
 # mutation gate (mutants.yml) doesn't run: runs on a weekly schedule and via `workflow_dispatch`.
-# It gates nothing. Where a model lets a mutant through, the run fails and the issue labelled
-# `mutants-model` lists it, opened or brought up to date; a run that catches them all closes that
-# issue (`scripts/mutants-models.py`, `docs/architecture/testing.md`).
+# Where a model lets a mutant through, the run fails and its log and its `model-mutants-<model>`
+# artifact list it. On main, a run of every model also files what it found: the issue labelled
+# `mutants-model` lists the mutants, opened or brought up to date, and a run that catches them all
+# closes it. `release.yml` refuses a `v*` tag while that issue is open, so a run on another branch
+# leaves it alone (`scripts/mutants-models.py`, `docs/architecture/testing.md`).
 #
 #   gh workflow run model-mutants.yml                 # every model
 #   gh workflow run model-mutants.yml -f model=durability
@@ -23,8 +25,9 @@ on:
 permissions:
   contents: read
 
+# A branch has a group of its own, so a dispatch there never takes the place of main's waiting run.
 concurrency:
-  group: model-mutants
+  group: model-mutants-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -62,7 +65,9 @@ jobs:
   report:
     name: model mutants' issue
     needs: mutants
-    if: always() && !cancelled() && (inputs.model == '' || inputs.model == 'all')
+    if: >-
+      always() && !cancelled() && github.ref == 'refs/heads/main' &&
+      (inputs.model == '' || inputs.model == 'all')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

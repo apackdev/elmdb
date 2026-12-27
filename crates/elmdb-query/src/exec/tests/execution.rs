@@ -111,7 +111,7 @@ impl Fixture {
             raw_row_cache: FxHashMap::default(),
             visibility_cache: FxHashMap::default(),
             resolved_ext_ids: FxHashMap::default(),
-            collect_ext_ids: false,
+            ext_ids: Default::default(),
             cache_raw_rows: false,
             regex_cache: FxHashMap::default(),
             cached_strategy: None,
@@ -521,7 +521,7 @@ fn an_external_id_is_counted_as_a_read_until_it_is_kept() {
     fx.apply([create("Item", "one", []), create("Item", "two", [])]);
     let (one, two) = (fx.key("one"), fx.key("two"));
     fx.with_ctx(|ctx| {
-        ctx.collect_ext_ids = true;
+        ctx.ext_ids = ExtIdRoom::ALL;
         let read = |ctx: &mut ExecCtx<'_, _>, key| {
             let id = ctx.read_external_id(key).unwrap();
             (id, ctx.explain.rows_scanned)

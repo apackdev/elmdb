@@ -66,7 +66,7 @@ pub const META_CURSOR_ENV_PREFIX: &[u8] = b"cursor_env/";
 /// `cursor_env/<name>` while preserving global ABA CAS monotonicity across cursor re-creation.
 pub const META_CURSOR_REV_HWM: &[u8] = b"cursor_rev_hwm";
 
-/// Prefix for per-index named trees (`idx/<index_id>/<subtable>`).
+/// Prefix for per-index named trees (`idx/<index_id>/<tree_gen>`).
 pub const INDEX_TREE_PREFIX: &[u8] = b"idx/";
 
 /// Maximum validated tree name length in bytes (well below `hardwood`'s `Record::OPS` framing limit).

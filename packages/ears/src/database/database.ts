@@ -144,7 +144,7 @@ function openNative(options: DatabaseOptions): EarsDatabase {
 }
 
 /**
- * Opens an elmdb v3 database asynchronously on Node's worker pool.
+ * Opens an elmdb v3 database on another thread.
  */
 export async function openDatabaseAsync(options: DatabaseOptions): Promise<EarsDatabase> {
   checkOptions(options, DATABASE_KEYS, 'openDatabaseAsync() options');

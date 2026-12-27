@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { cpSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'vitest';
@@ -384,8 +384,11 @@ test('repeated IDs continue from a manual keyset, including across changes befor
   const { engine } = fixture(t);
   for (const id of ['a', 'b', 'c']) engine.create('Doc', { title: id }, id);
   const source = engine.query.ids(['a', 'b', 'b', 'b', 'c']);
-  for (const ordered of [source.orderById(), source.orderBy('title')]) {
-    const page1 = ordered.after({ id: 'a', value: 'a' }).limit(2).page();
+  for (const [ordered, start] of [
+    [source.orderById(), { id: 'a' }],
+    [source.orderBy('title'), { id: 'a', value: 'a' }],
+  ] as const) {
+    const page1 = ordered.after(start).limit(2).page();
     assert.deepEqual(page1.rows.map(r => r.id), ['b', 'b']);
     assert.deepEqual(ordered.afterCursor(page1.nextCursor!).limit(2).ids(), ['b', 'c']);
     const offset = ordered.offset(2).limit(1).page();
@@ -395,4 +398,28 @@ test('repeated IDs continue from a manual keyset, including across changes befor
   const first = sorted.limit(2).page();
   engine.patch('a', { title: 'z' });
   assert.deepEqual(sorted.afterCursor(first.nextCursor!).limit(4).ids(), ['b', 'b', 'c', 'a']);
+});
+
+test('a copy outside the database knows from the read receipt what a crash can still take back', async t => {
+  const { engine, dir, path, open } = fixture(t);
+  const start = { sequence: engine.lastCommit() };
+  engine.create('Doc', { title: 'first' }, 'a');
+  engine.create('Doc', { title: 'other' }, 'b');
+  await engine.admin.waitDurable(engine.lastCommit());
+  // What a crash leaves that takes back all that comes from here on.
+  const crashed = join(dir, 'crashed');
+  cpSync(path, crashed, { recursive: true });
+  engine.patch('a', { title: 'second' });
+  const { value, readSeq, durable } = engine.transactWithReceipt(() => {
+    const page = engine.admin.changedSince(['Doc'], start, 1);
+    return { page, titles: page.ids.map(id => engine.get(id)!.fields['title']) };
+  }, { readOnly: true });
+  assert.deepEqual(value.titles, ['second']);
+  assert.equal(value.page.done, false);
+  assert.equal(durable, false);
+
+  const after = make(open(crashed));
+  assert.equal(after.get('a')!.fields['title'], 'first');
+  assert.equal((await engine.admin.waitDurable(readSeq)).state, 'durable');
+  assert.equal(engine.lastCommit(), readSeq);
 });

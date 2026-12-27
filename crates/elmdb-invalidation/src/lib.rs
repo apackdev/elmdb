@@ -243,6 +243,8 @@ impl LiveQueryHub {
 
     /// Single-snapshot registration: compiles, executes with `ReadSet` tracking, and materializes
     /// the watch answer inside **ONE single pinned MVCC `RoTxn`** (zero multi-snapshot TOCTOU!).
+    ///
+    /// `cost_ms` is asked when the run is over, so that it can say what this run took.
     #[allow(clippy::too_many_arguments)]
     pub fn register_query_watch_in_snapshot<S: KvStore, C: Clock, A>(
         &self,
@@ -251,7 +253,7 @@ impl LiveQueryHub {
         budgets: ExecBudgets<'_>,
         policy: WatchPolicy,
         now_ms: u64,
-        cost_ms: u64,
+        cost_ms: impl FnOnce() -> u64,
         compile_and_materialize: impl FnOnce(
             &S::DirectRoTxn<'_>,
             &CompiledSchema,
@@ -297,7 +299,7 @@ impl LiveQueryHub {
         }
         let snapshot = (read_seq, read_maint_seq, read_epoch);
         guard.see_loss(snapshot, heard, now_ms);
-        guard.scheduler.register(watch_id, policy, now_ms, cost_ms, true, hash);
+        guard.scheduler.register(watch_id, policy, now_ms, cost_ms(), true, hash);
         guard.scheduler.seed_snapshot(watch_id, snapshot);
         let (stale, other_dirty) = guard.index.register_after_read_with_maint(
             watch_id,
@@ -316,6 +318,8 @@ impl LiveQueryHub {
 
     /// Single-snapshot rerun: compiles, executes with `ReadSet` tracking, and materializes inside
     /// **ONE single pinned MVCC `RoTxn`**, aborting `running = false` on ANY compile/exec/materialize error!
+    ///
+    /// `cost_ms` is asked when the run is over, so that it can say what this run took.
     #[allow(clippy::too_many_arguments)]
     pub fn rerun_query_watch_in_snapshot<S: KvStore, C: Clock, A>(
         &self,
@@ -324,7 +328,7 @@ impl LiveQueryHub {
         query_engine: &QueryEngine,
         budgets: ExecBudgets<'_>,
         now_ms: u64,
-        cost_ms: u64,
+        cost_ms: impl FnOnce() -> u64,
         compile_and_materialize: impl FnOnce(
             &S::DirectRoTxn<'_>,
             &CompiledSchema,
@@ -403,7 +407,7 @@ impl LiveQueryHub {
             &current_schema,
         );
         guard.scheduler.mark_dirty(&other_dirty, now_ms);
-        let should_deliver = guard.scheduler.finish_rerun(watch_id, run_id, snapshot, stale, now_ms, cost_ms, hash);
+        let should_deliver = guard.scheduler.finish_rerun(watch_id, run_id, snapshot, stale, now_ms, cost_ms(), hash);
         Ok((answer, should_deliver))
     }
 

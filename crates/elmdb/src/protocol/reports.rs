@@ -186,6 +186,7 @@ pub struct DatabaseStats {
     pub schema_epoch: u64,
     pub commit_seq: u64,
     pub txnid: u64,
+    /// The entities of each type, trashed ones included. A `count` query leaves those out.
     pub type_counts: BTreeMap<String, u64>,
     pub index_count: usize,
     pub active_watches: usize,

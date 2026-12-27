@@ -162,3 +162,16 @@ export function checkOptions<T extends object>(
     });
   }
 }
+
+/**
+ * The `targetId` of `options`. Throws `INVALID_ARGUMENT` when it is there and holds nothing. Other options that hold
+ * `undefined` are taken as left out, but this one names an entity: without it, relations to every entity match.
+ */
+export function readTargetId(options: { readonly targetId?: string } | null | undefined, of: string): string | undefined {
+  if (!options || !('targetId' in options)) return undefined;
+  const { targetId } = options;
+  if (targetId !== undefined && targetId !== null) return targetId;
+  throw new EarsError('INVALID_ARGUMENT', `targetId in ${of} is ${String(targetId)}; leave the key out to accept any entity`, {
+    path: 'targetId',
+  });
+}

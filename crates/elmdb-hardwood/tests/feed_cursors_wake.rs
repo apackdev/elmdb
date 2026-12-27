@@ -157,6 +157,14 @@ fn feed_same_commit_dedup_type_filter_pagination_and_bounded_scan() {
     assert_eq!(bounded_snap.destroyed, vec!["n2"]);
     assert_eq!(bounded_snap.next, ChangedPosition::at(c1.seq));
 
+    // A reader that has more than the bound shows keeps its place, and is told that the page can't be relied on.
+    let ahead = ChangedPosition::at(c2.seq);
+    let (page, _) = store
+        .read(|snap| changed_since_snap(snap, &[TYPE_NOTE], &ahead, c1.seq, 10, None))
+        .expect("snap behind the reader");
+    assert!(!page.complete && page.done && page.ids.is_empty() && page.destroyed.is_empty());
+    assert_eq!(page.next, ahead);
+
     // Bounded scan inside `Db::write` (`changed_since_tx`) works with zero re-entrancy panic and
     // respects `upper_seq = c1.seq` even while c3 is being written in the same tx.
     let (bounded_tx, _) = store

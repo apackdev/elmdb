@@ -5,15 +5,21 @@
 //!   where `block = entity_key.0 >> 16` and `offset = (entity_key.0 & 0xFFFF) as u32`
 //! - `0x02 || trigram_utf8` -> `u32 LE` exact document frequency (`trig_df`, O(1) rarest-first planning!)
 //! - `0x03 || EntityKey(8B BE)` -> sorted compact list of the entity's indexed trigrams
+//! - `0x04 || EntityKey(8B BE)` -> empty; the entity has more than `MAX_TRIGRAMS_PER_DOC` trigrams, and only the first ones are indexed
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
+use std::io::BufWriter;
 
-use elmdb_engine::{EntityKey, FieldId, PackedRow, SystemDbs, TypeId, read_packed_row, scan_type_keys};
+use elmdb_engine::{EntityKey, FieldId, PackedRow, SystemDbs, TypeId, read_packed_row, scan_type_keys_in_range};
 use elmdb_storage::{KvRead, SubDbHandle};
 use elmdb_wire::{CanonicalValue, ElmdbError, ErrorCode, Result};
 use roaring::RoaringBitmap;
 
-use crate::state::KvMut;
+use crate::state::{KvMut, StoredEntry};
+use crate::text::{
+    HitSorter, KvFileIter, REBUILD_IO_BUF_BYTES, REBUILD_SCAN_CHUNK, RebuildTermHit, finish_kv_file, io_err,
+    write_kv_record,
+};
 
 pub const TAG_TRIGRAM: u8 = 0x01;
 pub const TAG_TRIG_DF: u8 = 0x02;
@@ -313,37 +319,86 @@ pub fn apply_delta<W: KvMut>(
     Ok(())
 }
 
-/// All entries that an index over the live rows of `type_id` must hold. Computed from the rows as a whole, not
-/// with [`apply_delta`], so that `check()` also finds mistakes that a single change makes.
-pub(crate) fn expected_entries<R: KvRead>(
+/// All entries that an index over the live rows of `type_id` must hold, in key order. Computed from the rows as a
+/// whole, not with [`apply_delta`], so that `check()` also finds mistakes that a single change makes. The memory it
+/// takes is bounded, by way of temporary files.
+pub(crate) fn sorted_entries<R: KvRead>(
     txn: &R,
     dbs: &SystemDbs,
     type_id: TypeId,
     fields: &[FieldId],
-) -> Result<BTreeMap<Vec<u8>, Vec<u8>>> {
-    let mut entries = BTreeMap::new();
-    let mut documents: BTreeMap<String, BTreeMap<u64, RoaringBitmap>> = BTreeMap::new();
-    for key in scan_type_keys(txn, dbs, type_id)? {
-        let Some(row) = read_packed_row(txn, dbs, key)?.filter(|row| !row.header.is_trashed()) else { continue };
-        let (trigrams, overflowed) = extract_row_trigrams(&row, fields);
-        if overflowed {
-            entries.insert(overflow_key(key).to_vec(), Vec::new());
-        }
-        if !trigrams.is_empty() {
-            entries.insert(doc_trigs_key(key).to_vec(), encode_doc_trigs(&trigrams));
-        }
-        for trigram in trigrams {
-            documents.entry(trigram).or_default().entry(key.0 >> 16).or_default().insert((key.0 & 0xFFFF) as u32);
+) -> Result<impl Iterator<Item = StoredEntry> + use<R>> {
+    sorted_entries_from(HitSorter::new(), txn, dbs, type_id, fields)
+}
+
+fn sorted_entries_from<R: KvRead>(
+    mut hits: HitSorter,
+    txn: &R,
+    dbs: &SystemDbs,
+    type_id: TypeId,
+    fields: &[FieldId],
+) -> Result<impl Iterator<Item = StoredEntry> + use<R>> {
+    let scratch =
+        || tempfile::tempfile().map(|file| BufWriter::with_capacity(REBUILD_IO_BUF_BYTES, file)).map_err(io_err);
+    let (mut bitmaps, mut counts, mut documents, mut overflows) = (scratch()?, scratch()?, scratch()?, scratch()?);
+
+    let mut after = None;
+    loop {
+        let keys = scan_type_keys_in_range(txn, dbs, type_id, after, None, REBUILD_SCAN_CHUNK)?;
+        let Some(&last) = keys.last() else { break };
+        after = Some(last);
+        for key in keys {
+            let Some(row) = read_packed_row(txn, dbs, key)?.filter(|row| !row.header.is_trashed()) else { continue };
+            let (trigrams, overflowed) = extract_row_trigrams(&row, fields);
+            if overflowed {
+                write_kv_record(&mut overflows, &overflow_key(key), &[])?;
+            }
+            if !trigrams.is_empty() {
+                write_kv_record(&mut documents, &doc_trigs_key(key), &encode_doc_trigs(&trigrams))?;
+            }
+            for term in trigrams {
+                hits.push(RebuildTermHit { term, key, wtf: 0, fpos: Vec::new() })?;
+            }
         }
     }
-    for (trigram, blocks) in documents {
-        let count: u64 = blocks.values().map(RoaringBitmap::len).sum();
-        entries.insert(df_key(&trigram), u32::try_from(count).unwrap_or(u32::MAX).to_le_bytes().to_vec());
-        for (block, offsets) in blocks {
-            entries.insert(trigram_key(&trigram, block), encode_bitmap(&offsets)?);
+
+    let mut current: Option<Posting> = None;
+    let mut finish = |posting: Posting, next: Option<&str>, count: &mut u32| -> Result<()> {
+        *count = count.saturating_add(posting.offsets.len() as u32);
+        write_kv_record(
+            &mut bitmaps,
+            &trigram_key(&posting.trigram, posting.block),
+            &encode_bitmap(&posting.offsets)?,
+        )?;
+        if next != Some(posting.trigram.as_str()) {
+            write_kv_record(&mut counts, &df_key(&posting.trigram), &std::mem::take(count).to_le_bytes())?;
         }
+        Ok(())
+    };
+    let mut count = 0u32;
+    hits.consume_sorted(|hit| {
+        let (block, offset) = (hit.key.0 >> 16, (hit.key.0 & 0xFFFF) as u32);
+        if let Some(done) = current.take_if(|posting| posting.trigram != hit.term || posting.block != block) {
+            finish(done, Some(&hit.term), &mut count)?;
+        }
+        let posting =
+            current.get_or_insert_with(|| Posting { trigram: hit.term, block, offsets: RoaringBitmap::new() });
+        posting.offsets.insert(offset);
+        Ok(())
+    })?;
+    if let Some(last) = current {
+        finish(last, None, &mut count)?;
     }
-    Ok(entries)
+
+    let read = |file| finish_kv_file(file).map(|reader| KvFileIter { reader });
+    Ok(read(bitmaps)?.chain(read(counts)?).chain(read(documents)?).chain(read(overflows)?))
+}
+
+/// The entities of one block that hold a trigram.
+struct Posting {
+    trigram: String,
+    block: u64,
+    offsets: RoaringBitmap,
 }
 
 // ---------------------------------------------------------------------------
@@ -490,4 +545,74 @@ pub fn intersect_trigrams_budgeted<R: KvRead>(
         out.dedup();
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elmdb_engine::{Engine, RawSchema};
+    use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
+    use elmdb_storage::{DbFlags, KvCursor};
+    use elmdb_wire::{EntityTarget, WireOp};
+
+    /// `check()` compares an index with these entries, so they are those that writes make, however little memory it has.
+    #[test]
+    fn sorted_entries_are_those_that_writes_make_with_any_memory() {
+        let engine = Engine::open(SimKvStore::new(SimKvConfig::default()), SimClock::new(1000)).unwrap();
+        let schema: RawSchema =
+            serde_json::from_value(serde_json::json!({"types": {"Doc": {"fields": {"body": {"type": "string"}}}}}))
+                .unwrap();
+        engine.set_schema(&schema).unwrap();
+        let create = |id: String, body: String| WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some(id),
+            fields: vec![("body".into(), CanonicalValue::String(body))],
+        };
+        let ops: Vec<WireOp> =
+            (0..60).map(|i| create(format!("a{i}"), format!("Shared word{} straße", i % 7))).collect();
+        engine.execute_batch(&ops).unwrap();
+        // The rest are of another block of the bitmaps.
+        engine.restore_loaded_entities(&[], (1 << 16) - 20).unwrap();
+        let mut ops: Vec<WireOp> = (0..60).map(|i| create(format!("b{i}"), format!("shared word{}", i % 5))).collect();
+        ops.push(create("short".into(), "ab".into()));
+        ops.push(create(
+            "long".into(),
+            (0..MAX_TRIGRAMS_PER_DOC as u32 + 9).filter_map(|i| char::from_u32(0x4E00 + i)).collect(),
+        ));
+        ops.push(WireOp::Trash { target: EntityTarget::ExternalId("a3".into()) });
+        engine.execute_batch(&ops).unwrap();
+
+        let compiled = engine.schema();
+        let doc = compiled.type_by_name("Doc").unwrap();
+        let fields = [doc.field_by_name("body").unwrap().id];
+        engine
+            .run_maintenance_write(|txn, _, dbs| {
+                let db = txn.open_subdb("written", DbFlags::DEFAULT)?;
+                for key in elmdb_engine::scan_type_keys(txn, dbs, doc.id)? {
+                    let row = read_packed_row(txn, dbs, key)?.unwrap();
+                    if !row.header.is_trashed() {
+                        apply_delta(txn, db, &fields, key, None, Some(&row))?;
+                    }
+                }
+                let mut written = Vec::new();
+                {
+                    let mut cursor = txn.cursor(db)?;
+                    let mut entry = cursor.first()?;
+                    while let Some((key, value)) = entry {
+                        written.push((key.into_owned(), value.into_owned()));
+                        entry = cursor.next()?;
+                    }
+                }
+                let of_tag = |tag| written.iter().filter(|(key, _)| key[0] == tag).count();
+                assert_eq!(of_tag(TAG_OVERFLOW), 1);
+                assert!(of_tag(TAG_TRIGRAM) > of_tag(TAG_TRIG_DF), "some trigrams are in both blocks");
+                for hits in [HitSorter::new(), HitSorter::with_limits(50_000, 2), HitSorter::with_limits(200_000, 3)] {
+                    let entries = sorted_entries_from(hits, txn, dbs, doc.id, &fields)?;
+                    let entries: Vec<_> = entries.collect::<std::result::Result<_, _>>()?;
+                    assert!(entries == written, "{} entries, {} written", entries.len(), written.len());
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
 }

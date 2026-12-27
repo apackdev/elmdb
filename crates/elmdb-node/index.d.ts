@@ -27,7 +27,7 @@ export declare const __napiBindingTarget: 'native' | 'wasm32-wasi' | 'wasm32-was
 export declare class Database {
   /** Opens an existing elmdb v3 database or creates a new one in `dir`. */
   static open(dir: string, options?: OpenOptions | undefined | null): Database
-  /** Opens an elmdb v3 database asynchronously on Node's worker pool. */
+  /** Opens an elmdb v3 database on another thread. */
   static openAsync(dir: string, options?: OpenOptions | undefined | null): Promise<Database>
   /** Loads a portable JSON dump file into a brand-new database directory. */
   static load(dumpFile: string, targetDir: string): DumpReport
@@ -121,7 +121,10 @@ export declare class Database {
   queryAsync(spec: QuerySpec, options?: QueryAsyncOptions | undefined | null): Promise<QueryAnswer>
   registerWatch(spec: QuerySpec, policy?: WatchPolicyOptions | undefined | null, nowMs?: number | undefined | null): WatchRegistration
   rerunWatch(watchId: number, spec: QuerySpec, nowMs?: number | undefined | null, costMs?: number | undefined | null): WatchRerun
-  /** Reruns a registered watch using its stored canonical query spec (zero JS QuerySpec re-parse). */
+  /**
+   * Reruns a registered watch using its stored canonical query spec (zero JS QuerySpec re-parse).
+   * Without `costMs`, this run is timed. The next one waits a multiple of the cost.
+   */
   rerunStoredWatch(watchId: number, nowMs?: number | undefined | null, costMs?: number | undefined | null): WatchRerun
   /**
    * Single-crossing watch drain: claims the next due watch and executes its stored query in one

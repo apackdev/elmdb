@@ -151,7 +151,7 @@ pub(super) fn bulk_load_sorted_tx(
             BulkLoadMsg::Chunk { rows, ack } => {
                 let mut err_out = None;
                 for (k, v) in rows {
-                    match crate::kv::encode_key(flags, &k)
+                    match encode_put_key(flags, &k)
                         .and_then(|enc| loader.put(&enc, &v).map_err(|e| StorageError::from(HardwoodError::from(e))))
                     {
                         Ok(()) => {}
@@ -203,6 +203,9 @@ pub(super) fn apply_deferred(tx: &mut Tx<'_, '_>, writes: &[DeferredWrite]) -> R
 }
 
 pub(super) enum WriteCmd {
+    /// Fails the storage thread as a bug would.
+    #[cfg(test)]
+    Panic,
     StartedNonEmpty {
         reply: ReplyTx<Result<bool, HardwoodError>>,
     },
@@ -376,6 +379,8 @@ impl WriteCmd {
     /// Answers the command with the failure of an earlier write.
     pub(super) fn refuse(self, why: &UnitPoison) {
         match self {
+            #[cfg(test)]
+            Self::Panic => {}
             Self::Apply { reply, .. } => {
                 if let Some(reply) = reply {
                     reply.refuse(why);
@@ -436,11 +441,6 @@ pub(super) struct WriteStartInfo {
 pub(super) type ReplaceSourceValidator = Box<dyn FnOnce(&mut hardwood::Snap<'_>) -> Result<(), HardwoodError> + Send>;
 
 pub(super) enum ActorCmd {
-    BeginRead {
-        kept: bool,
-        ro_queue: Arc<Queue<RoCmd>>,
-        reply: ReplyTx<Result<u64, StorageError>>,
-    },
     BeginWrite {
         unit_queue: Arc<Queue<WriteCmd>>,
         reply: ReplyTx<Result<WriteStartInfo, StorageError>>,
@@ -475,10 +475,6 @@ pub(super) enum ActorCmd {
     },
     ResetAll {
         reply: ReplyTx<Result<ReplaceReceipt, HardwoodError>>,
-    },
-    BackupTo {
-        target_dir: PathBuf,
-        reply: ReplyTx<Result<BackupReceipt, HardwoodError>>,
     },
     ReplacedElsewhere {
         reply: ReplyTx<Result<Option<u64>, HardwoodError>>,

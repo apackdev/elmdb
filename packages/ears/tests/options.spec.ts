@@ -3,7 +3,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createEarsEngine, isEarsError, type EarsDatabase, type EarsEngine, type Schema } from '../src/index.ts';
+import { asEntityId, createEarsEngine, defineEars, isEarsError, type EarsDatabase, type EarsEngine, type Schema } from '../src/index.ts';
 import {
   createTemporaryDatabases,
   openDatabase,
@@ -174,6 +174,42 @@ describe('@elmdb/ears options', () => {
     let reads = 0;
     engine.transact(() => 1, { get readOnly() { reads++; return true; } });
     expect(reads).toBe(1);
+  });
+
+  it('refuses a targetId that holds nothing, and takes the other options of a relation holding undefined as omitted', async () => {
+    const { database } = temps.open({ schema });
+    const engine = opened(database);
+    const typed = defineEars(() => engine);
+    engine.create('Doc', { title: 'c' }, 'c');
+    engine.link('a', 'cites', 'b');
+    engine.link('a', 'seeAlso', 'c');
+    engine.link('c', 'cites', 'a');
+    const docs = engine.query.of('Doc').orderById();
+    // An ID that was looked up and not found.
+    const missing = engine.query.of('Doc').where('title', 'z').ids()[0];
+    for (const [value, targetId] of [['undefined', missing], ['null', null as never]] as const) {
+      const calls = [
+        ['hasLink', () => docs.hasLink({ targetId }).ids()],
+        ['hasLink', () => docs.hasLink({ relKinds: ['cites'], dir: 'both', targetId }).ids()],
+        ['getEdges', () => engine.getEdges('a', { targetId })],
+        ['getEdges', () => typed.getEdges(asEntityId('a'), { relKind: 'cites', targetId: targetId as never })],
+      ] as const;
+      for (const [method, run] of calls) {
+        expect(await refusal(run)).toEqual({
+          code: 'INVALID_ARGUMENT',
+          path: 'targetId',
+          message: `targetId in ${method}() options is ${value}; leave the key out to accept any entity`,
+        });
+      }
+    }
+    expect(docs.hasLink({ targetId: 'b' }).ids()).toEqual(['a']);
+    expect(engine.getEdges('a', { targetId: 'b' }).map((edge) => edge.targetId)).toEqual(['b']);
+
+    expect(docs.hasLink({ relKinds: undefined, dir: undefined }).ids()).toEqual(docs.hasLink().ids());
+    expect(docs.hasLink().ids()).toEqual(['a', 'c']);
+    const every = engine.getEdges('a').map((edge) => edge.targetId).sort();
+    expect(every).toEqual(['b', 'c']);
+    expect(engine.getEdges('a', { relKind: undefined, dir: undefined }).map((edge) => edge.targetId).sort()).toEqual(every);
   });
 
   it('refuses unknown keys of a query part that ears passes on or copies', async () => {

@@ -218,6 +218,18 @@ pub struct RawSchema {
     pub relations: BTreeMap<String, RawRelation>,
 }
 
+impl RawSchema {
+    /// Names each relation of a rank index once, as a compiled schema does, so that the two compare equal.
+    pub(crate) fn drop_repeated_relations(&mut self) {
+        for index in self.types.values_mut().flat_map(|ty| ty.indexes.values_mut()) {
+            if let RawIndexKind::Rank { relations, .. } = &mut index.kind {
+                let mut seen = BTreeSet::new();
+                relations.retain(|name| seen.insert(name.clone()));
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Compiled, invariant-bearing schema (integer catalog IDs, persisted in `meta`)
 // ---------------------------------------------------------------------------
@@ -615,6 +627,14 @@ impl TypeDef {
     pub fn field_by_id(&self, id: FieldId) -> Option<&FieldDef> {
         self.field_lookup().index_by_id(id).and_then(|idx| self.fields.get(idx))
     }
+
+    /// The field that a row of this type shows as `name`: the declared one, or else the one that was dropped,
+    /// whose values stay stored.
+    pub fn shown_field(&self, name: &str) -> Option<&FieldDef> {
+        let lookup = self.field_lookup();
+        let dropped = || lookup.archived_by_name.get(name)?.first();
+        lookup.active_by_name.get(name).or_else(dropped).and_then(|&idx| self.fields.get(idx))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -849,13 +869,14 @@ impl CompiledSchema {
         field.0 > self.lookup().max_slot
     }
 
+    /// The field of type `ty` that a query reads for `binding`. A row can match only by a value that it also shows.
     pub fn physical_field(&self, ty: TypeId, binding: FieldId) -> Option<FieldId> {
         if !self.is_query_binding(binding) {
             return Some(binding);
         }
         let idx = usize::from((u16::MAX - 1).checked_sub(binding.0)?);
         let name = self.lookup().alias_names.get(idx)?;
-        self.type_by_id(ty)?.field_by_name(name).map(|f| f.id)
+        self.type_by_id(ty)?.shown_field(name).map(|f| f.id)
     }
 
     pub fn projects_field(&self, ty: TypeId, mask: &FieldMask, slot: FieldId) -> bool {
@@ -866,8 +887,7 @@ impl CompiledSchema {
             || (self.types.len() > 1
                 && self
                     .type_by_id(ty)
-                    .and_then(|t| t.field_by_id(slot))
-                    .filter(|f| !f.archived)
+                    .and_then(|t| t.field_by_id(slot).filter(|f| t.shown_field(&f.name).is_some_and(|s| s.id == slot)))
                     .and_then(|f| self.query_field(&f.name))
                     .is_some_and(|id| mask.contains(id)))
     }
@@ -1019,6 +1039,12 @@ impl CompiledSchema {
         }
 
         let active_type_ids: BTreeSet<TypeId> = type_name_to_id.values().copied().collect();
+        let returning: BTreeSet<TypeId> = prev
+            .iter()
+            .flat_map(|prev| &prev.types)
+            .filter(|t| t.archived && active_type_ids.contains(&t.id))
+            .map(|t| t.id)
+            .collect();
         // (type, retired field, field that took over its name)
         let mut replaced_fields: Vec<(TypeId, FieldId, FieldId)> = Vec::new();
 
@@ -1055,7 +1081,13 @@ impl CompiledSchema {
                     .or_else(|| tdef.fields.iter().rposition(|f| f.name == *fname));
                 if let Some(idx) = existing_idx {
                     preserve_archived_ref_targets(&tdef.fields[idx].kind, &mut kind, &active_type_ids);
-                    let compatible = field_kind_compatible(&tdef.fields[idx].kind, &kind);
+                    let mut old_kind = tdef.fields[idx].kind.clone();
+                    if !tdef.fields[idx].archived {
+                        // The schema stopped naming these targets while their types were gone. Whether a value still
+                        // needs one of them is for `validate_schema_tightening` to say, which sees the data.
+                        remove_ref_targets(&mut old_kind, &returning);
+                    }
+                    let compatible = field_kind_compatible(&old_kind, &kind);
                     if !tdef.fields[idx].archived && !compatible {
                         errors.push(format!(
                             "types.{type_name}.fields.{fname}: incompatible field kind change on existing field"
@@ -1714,6 +1746,14 @@ fn preserve_archived_ref_targets(old_kind: &FieldKind, new_kind: &mut FieldKind,
         (FieldKind::List(old_inner), FieldKind::List(new_inner)) => {
             preserve_archived_ref_targets(old_inner, new_inner, active_type_ids);
         }
+        _ => {}
+    }
+}
+
+fn remove_ref_targets(kind: &mut FieldKind, gone: &BTreeSet<TypeId>) {
+    match kind {
+        FieldKind::Ref { to, .. } => to.retain(|tid| !gone.contains(tid)),
+        FieldKind::List(inner) => remove_ref_targets(inner, gone),
         _ => {}
     }
 }
@@ -4216,7 +4256,7 @@ mod capability_tests {
     }
 
     #[test]
-    fn a_shared_binding_projects_the_live_field_of_that_name_in_each_type() {
+    fn a_shared_binding_projects_the_field_that_each_type_shows_by_that_name() {
         let text = || FieldKind::String;
         let doc = vec![field_def(1, "title", text(), false), field_def(2, "note", text(), true)];
         let task = vec![field_def(1, "note", text(), false), field_def(2, "title", text(), false)];
@@ -4228,8 +4268,10 @@ mod capability_tests {
             [(1, 1), (1, 2), (2, 1), (2, 2)].map(|(ty, slot)| schema.projects_field(TypeId(ty), &mask, FieldId(slot)))
         };
         assert_eq!(projected(&schema, schema.query_field("title").unwrap()), [true, false, false, true]);
-        // Doc's own `note` is archived, so the name means only Task's.
-        assert_eq!(projected(&schema, schema.query_field("note").unwrap()), [false, false, true, false]);
+        // Doc has dropped its `note`, but its rows go on showing the values.
+        let note = schema.query_field("note").unwrap();
+        assert_eq!(projected(&schema, note), [false, true, true, false]);
+        assert_eq!([1, 2].map(|ty| schema.physical_field(TypeId(ty), note)), [Some(FieldId(2)), Some(FieldId(1))]);
         // A stored ID selects itself, whatever the type calls it.
         assert_eq!(projected(&schema, FieldId(2)), [false, true, false, true]);
         assert_eq!(projected(&schema_of(vec![doc]), FieldId(2)), [false, true, false, true]);

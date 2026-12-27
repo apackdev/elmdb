@@ -2,9 +2,10 @@ use super::*;
 
 /// Read-only transaction passed to [`KvStore::with_read`] and [`KvStore::with_read_kept`].
 ///
-/// Uses a zero-hop thread-local `hardwood::Snap` on the owner thread (`Snap`) and routes every
-/// other thread through the actor (`Actor`) so foreign threads never leak cached `hardwood::Db`
-/// handles, memory maps, or `own-*` session files.
+/// On the owner thread, the one that opened the store, it reads a thread-local `hardwood::Snap`
+/// directly (`Snap`). On any other thread it holds a queue to the thread that keeps its snapshot
+/// (`Actor`): one of the store's reader threads. So foreign threads never leak cached
+/// `hardwood::Db` handles, memory maps, or `own-*` session files.
 pub enum HardwoodDirectReadTxn<'a> {
     Snap(HardwoodSnapTxn<'a>),
     Actor(HardwoodActorReadTxn),
@@ -534,6 +535,8 @@ pub struct HardwoodActorWriteTxn {
     pub(super) finished: bool,
     pub(super) registry: Arc<RwLock<SubDbRegistry>>,
     pub(super) deferred: std::cell::RefCell<Deferred>,
+    /// The registry still has the handles of that tree, so only the actor can say which are good.
+    pub(super) dropped_a_tree: bool,
     pub(super) _not_send: std::marker::PhantomData<*const ()>,
 }
 
@@ -588,10 +591,12 @@ impl HardwoodActorWriteTxn {
         if let Some((tree, flags)) = self.deferred.get_mut().trees.get(&db) {
             return Ok((Arc::clone(tree), *flags));
         }
-        let known = self.registry.read().unwrap_or_else(|e| e.into_inner()).resolve_arc(db);
+        let known = (!self.dropped_a_tree)
+            .then(|| self.registry.read().unwrap_or_else(|e| e.into_inner()).resolve_for_write(db).ok())
+            .flatten();
         let (tree, flags) = match known {
-            Ok(known) => known,
-            Err(_) => {
+            Some(known) => known,
+            None => {
                 let (tree, flags) = self.call(|reply| WriteCmd::ResolveSubDb { db, reply })??;
                 (Arc::new(tree), flags)
             }
@@ -868,7 +873,12 @@ impl KvMut for HardwoodActorWriteTxn {
 
     fn drop_subdb(&mut self, name: &str) -> Result<bool, StorageError> {
         self.ensure_write_upgraded()?;
-        self.call(|reply| WriteCmd::DropSubDb { name: name.to_owned(), reply })?
+        let dropped = self.call(|reply| WriteCmd::DropSubDb { name: name.to_owned(), reply })??;
+        if dropped {
+            self.dropped_a_tree = true;
+            self.deferred.get_mut().trees.clear();
+        }
+        Ok(dropped)
     }
 
     fn delete_range(&mut self, db: SubDbHandle, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<u64, StorageError> {

@@ -710,7 +710,7 @@ fn tier2_range_coalescing_compaction_and_commit_ring_catchup_plus_overflow() {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Real Cross-Process `commit_log` Catch-Up on Two OS Processes
+// 4. Real Cross-Process Journal Catch-Up on Two OS Processes
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -800,7 +800,7 @@ fn cross_process_lmdb_selective_catchup_schema_bump_and_window_overflow() {
     // Real child process B mutates ONLY a Note!
     run_xproc_child(&db_dir, "create_note");
 
-    // Process A catches up via persisted `commit_log` -> ONLY `w_note` invalidated, `w_author` untouched!
+    // Process A catches up from the storage journal -> ONLY `w_note` invalidated, `w_author` untouched!
     let dirty_selective = hub_a.catch_up_cross_process(&eng_a, 100).unwrap();
     assert!(dirty_selective.contains(&w_note), "cross-process Note create MUST invalidate Note watch");
     assert!(!dirty_selective.contains(&w_author), "cross-process Note create must NOT invalidate Author watch");
@@ -1165,7 +1165,7 @@ fn batch3_out_of_order_notify_commit_and_subdb_seq_gap_monotonicity() {
     let (s2, m2, e2, _o2, rs2) = run_tracked_snapshot(&engine, &qe, &note_plan, ExecBudgets::default()).unwrap();
     assert!(!idx.register_after_read_with_maint(WatchId(1), s2, m2, e2, &rs2, &engine.schema()).0);
 
-    // Standalone counter writes advance LMDB txnid without bumping commit_seq or maint_seq:
+    // Standalone counter writes raise commit_seq, touch no type and leave maint_seq alone:
     // neither catch_up_cross_process nor a subsequent unrelated Author commit may falsely invalidate WatchId(1)!
     assert_eq!(engine.next_counter("TICKET").unwrap(), 1);
     engine.set_counter("TICKET", 50).unwrap();
@@ -1576,7 +1576,7 @@ fn batch_e_scheduler_abort_backoff_and_monotonic_snapshot_fence() {
             ExecBudgets::default(),
             WatchPolicy::default(),
             10,
-            1,
+            || 1,
             |_ro, _schema, exec, _unres| {
                 let out = exec(&count_plan)?;
                 let QueryResult::Count(c) = out.result else { panic!("expected Count") };
@@ -1595,7 +1595,7 @@ fn batch_e_scheduler_abort_backoff_and_monotonic_snapshot_fence() {
             &qe,
             ExecBudgets::default(),
             20,
-            1,
+            || 1,
             |_ro, _schema, _exec, _unres| {
                 calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok((0u64, None))
@@ -1625,7 +1625,7 @@ fn batch_e_scheduler_abort_backoff_and_monotonic_snapshot_fence() {
                 &t_qe,
                 ExecBudgets::default(),
                 30,
-                1,
+                || 1,
                 |_ro, _schema, exec, _unres| {
                     let out = exec(&t_plan)?;
                     let QueryResult::Count(c) = out.result else { panic!("expected Count") };
@@ -1656,7 +1656,7 @@ fn batch_e_scheduler_abort_backoff_and_monotonic_snapshot_fence() {
             &qe,
             ExecBudgets::default(),
             50,
-            1,
+            || 1,
             |_ro, _schema, exec, _unres| {
                 let out = exec(&count_plan)?;
                 let QueryResult::Count(c) = out.result else { panic!("expected Count") };
@@ -1682,7 +1682,7 @@ fn batch_e_scheduler_abort_backoff_and_monotonic_snapshot_fence() {
             &qe,
             ExecBudgets::default(),
             100,
-            1,
+            || 1,
             |_ro, _schema, exec, _unres| {
                 let out = exec(&count_plan)?;
                 let QueryResult::Count(c) = out.result else { panic!("expected Count") };
@@ -1710,7 +1710,7 @@ fn batch_e_scheduler_abort_backoff_and_monotonic_snapshot_fence() {
                 &u_qe,
                 ExecBudgets::default(),
                 120,
-                1,
+                || 1,
                 |_ro, _schema, exec, _unres| {
                     let out = exec(&u_plan)?;
                     let QueryResult::Count(c) = out.result else { panic!("expected Count") };
@@ -1821,7 +1821,7 @@ fn pr268_batch2_cross_proc_schema_epoch_self_advances_and_dirties_sibling_watche
             ExecBudgets::default(),
             WatchPolicy::default(),
             10,
-            1,
+            || 1,
             |_ro, _sc, exec, _| {
                 let out = exec(&count_plan)?;
                 let QueryResult::Count(c) = out.result else { panic!("count") };
@@ -1856,11 +1856,19 @@ fn pr268_batch2_cross_proc_schema_epoch_self_advances_and_dirties_sibling_watche
         Some(hash_result_128(&c.to_le_bytes()))
     })
     .unwrap();
-    hub.rerun_query_watch_in_snapshot(w_b, &engine, &qe, ExecBudgets::default(), 30, 1, |_ro, _sc, exec, _| {
-        let out = exec(&count_plan)?;
-        let QueryResult::Count(c) = out.result else { panic!("count") };
-        Ok((c, Some(hash_result_128(&c.to_le_bytes()))))
-    })
+    hub.rerun_query_watch_in_snapshot(
+        w_b,
+        &engine,
+        &qe,
+        ExecBudgets::default(),
+        30,
+        || 1,
+        |_ro, _sc, exec, _| {
+            let out = exec(&count_plan)?;
+            let QueryResult::Count(c) = out.result else { panic!("count") };
+            Ok((c, Some(hash_result_128(&c.to_le_bytes()))))
+        },
+    )
     .unwrap();
     assert!(hub.watches_settled(), "all watches must settle after rerunning against the new schema epoch");
 

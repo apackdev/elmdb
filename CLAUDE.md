@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-elmdb v3 is an embedded database for Node.js and Electron, written in Rust on top of `hardwood` (pure Rust storage kernel — no LMDB, no `heed`, no `hannoy`, no MsgPack). The historical v2 design lives in [`docs/architecture/v2-design.md`](docs/architecture/v2-design.md) and the v3 cutover notes in [`docs/v3/seam.md`](docs/v3/seam.md).
+elmdb v3 is an embedded database for Node.js and Electron, written in Rust on top of `hardwood` (pure Rust storage kernel — no LMDB, no `heed`, no `hannoy`, no MsgPack). The historical v2 design lives in [`docs/architecture/v2-design.md`](docs/architecture/v2-design.md), the v3 cutover notes in [`docs/v3/seam.md`](docs/v3/seam.md) and the on-disk format in [`docs/v3/format.md`](docs/v3/format.md).
 
 ## Layout (6-Layer Crate Topology + `@elmdb/ears`)
 

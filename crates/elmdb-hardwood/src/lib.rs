@@ -2,9 +2,9 @@
 
 //! Hardwood storage backend for elmdb v3.
 //!
-//! Pins `apackdev/hardwood` (`master` @ `82f2845`) and adapts its public door
-//! (`Db`, `Snap`, `Tx`, `TxLoading`, `Ranges`, `Seq`, `Durability`) to `elmdb`'s
-//! v3 storage seam (`docs/v3/seam.md`).
+//! Adapts the public door of `apackdev/hardwood` (`Db`, `Snap`, `Tx`, `TxLoading`,
+//! `Ranges`, `Seq`, `Durability`) to `elmdb`'s v3 storage seam (`docs/v3/seam.md`).
+//! The workspace's `Cargo.toml` pins its revision.
 
 pub mod backup;
 pub mod cursors;

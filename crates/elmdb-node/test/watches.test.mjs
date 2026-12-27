@@ -41,7 +41,7 @@ test('live watches invalidate selectively, dedup unchanged results, and catch up
   });
   db1 = Database.open(dir, { schema, buildPolicy: 'eager' });
 
-  // Hardwood v3 permits multiple independent handles in the same process without LMDB fcntl hazards.
+  // Hardwood v3 permits multiple independent handles in the same process.
   const db2 = Database.open(dir);
   db2.close();
 

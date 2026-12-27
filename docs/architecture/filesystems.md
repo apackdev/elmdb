@@ -64,14 +64,14 @@ and [marker lease](../../crates/elmdb-hardwood/src/backup.rs) govern this operat
 
 ### Portable dump and load
 
-`elmdb dump SOURCE FILE` writes version 3 JSON from a pinned snapshot to a temporary sibling file and
+`elmdb dump SOURCE FILE` writes version 4 JSON from a pinned snapshot to a temporary sibling file and
 syncs it before publication. Choose a new filename. `persist_noclobber` uses a no-overwrite move or a hard
 link. If the filesystem supports neither operation, publication fails without copying into the final name.
 
-`elmdb load FILE TARGET` accepts a version 3 dump and an absent or empty target directory. The
-[loader](../../crates/elmdb/src/dump.rs) builds a sibling database, restores primary data and rebuilds
-derived indexes before moving the finished directory into place. On Windows, preparation can briefly
-remove an existing empty target. A nonempty target is refused.
+`elmdb load FILE TARGET` accepts a version 4 dump, and no other version, and an absent or empty target
+directory. The [loader](../../crates/elmdb/src/dump.rs) builds a sibling database, restores primary data and
+rebuilds derived indexes before moving the finished directory into place. On Windows, preparation can
+briefly remove an existing empty target. A nonempty target is refused.
 
 Allow space on the destination volume for the staged database and its indexes. The loader also needs
 writable space in the system temporary directory for entities, relations and embeddings used in multiple

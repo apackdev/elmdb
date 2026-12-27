@@ -45,7 +45,10 @@ fn keyset_pages_preserve_the_exact_multiset_for_every_order() {
     with_db(|db| {
         for by in ["entityKey", "externalId", "field", "score"] {
             for dir in ["asc", "desc"] {
-                let order = json!({"kind":"orderSlice","by":by,"field":"title","dir":dir});
+                let mut order = json!({"kind":"orderSlice","by":by,"dir":dir});
+                if by == "field" {
+                    order["field"] = json!("title");
+                }
                 let (expected, _) = page(db, &order);
                 assert_eq!(expected.len(), 7);
                 if dir == "asc" {
@@ -514,6 +517,49 @@ fn unused_order_index_cannot_expand_tracked_or_upgradable_reads() {
     assert!(db.tracked_watch_changed(1).unwrap());
 }
 
+/// Two types declare `done` in different slots. `A` then drops it, but its rows go on showing the value.
+#[test]
+fn a_mixed_query_sees_the_value_that_a_row_shows_for_a_dropped_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    let optional = |kind: &str| json!({"type":kind,"optional":true});
+    // `name` moves B's `done` to a slot that A doesn't have.
+    for name in [json!({}), json!({"name": optional("string")})] {
+        let mut fields = name.as_object().unwrap().clone();
+        fields.insert("done".into(), optional("boolean"));
+        let schema = |a: serde_json::Value| -> Schema {
+            serde_json::from_value(json!({"types":{"A":{"fields":a},"B":{"fields":fields}}})).unwrap()
+        };
+        db.clear().unwrap();
+        db.set_schema(&schema(json!({"done": optional("boolean"), "n": optional("integer")}))).unwrap();
+        let create = |ty: &str, id: &str, done: Option<bool>| WireOp::Create {
+            type_name: ty.into(),
+            external_id: Some(id.into()),
+            fields: done.map(|done| ("done".into(), CanonicalValue::Bool(done))).into_iter().collect(),
+        };
+        let rows =
+            [("A", "a-yes", Some(true)), ("A", "a-none", None), ("B", "b-no", Some(false)), ("B", "b-none", None)];
+        db.execute_batch(&rows.map(|(ty, id, done)| create(ty, id, done))).unwrap();
+        db.set_schema(&schema(json!({"n": optional("integer")}))).unwrap();
+
+        for source in [json!({"kind":"allEntities"}), json!({"kind":"types","typeNames":["A","B"]})] {
+            let ids = |expr| run_ids(&db, source.clone(), json!([{"kind":"filter","expr":expr}])).unwrap().0;
+            assert_eq!(ids(json!({"op":"eq","field":"done","value":true})), ["a-yes"]);
+            assert_eq!(ids(json!({"op":"isPresent","field":"done"})), ["a-yes", "b-no"]);
+            assert_eq!(ids(json!({"op":"isNull","field":"done"})), ["a-none", "b-none"]);
+            let sorted = json!([{"kind":"orderSlice","by":"field","field":"done","dir":"desc","limit":1}]);
+            assert_eq!(run_ids(&db, source.clone(), sorted).unwrap().0, ["a-yes"]);
+            for terminal in [json!({"kind":"rows"}), json!({"kind":"rows","fields":["done"]})] {
+                let spec = json!({"source":source,"steps":[],"terminal":terminal});
+                let spec = serde_json::from_value(spec).unwrap();
+                let answer = db.execute_query_spec(&spec, ExecBudgets::default()).unwrap();
+                let rows = serde_json::to_value(answer.body).unwrap();
+                assert_eq!(rows["rows"][0]["fields"], json!({"done": true}), "{rows}");
+            }
+        }
+    }
+}
+
 #[test]
 fn mixed_filters_find_archived_fields_even_when_the_live_slot_is_absent() {
     let dir = tempfile::tempdir().unwrap();
@@ -581,6 +627,120 @@ fn input_order_uses_positions_for_interleaved_literal_duplicates() {
             assert_eq!(run(step).unwrap_err().code, ErrorCode::InvalidArgument);
         }
     });
+}
+
+/// Every row is read once from its last one, whether or not that row has a value.
+#[test]
+fn a_page_continues_after_a_row_only_with_the_value_of_that_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    let schema: Schema = serde_json::from_value(json!({"types":{"Doc":{"fields":{
+        "n":{"type":"integer","optional":true},
+        "at":{"type":"timestamp","optional":true},
+        "title":{"type":"string","optional":true}
+    }}},"relations":{}}))
+    .unwrap();
+    db.set_schema(&schema).unwrap();
+    let values = [("a", json!(null)), ("b", json!(2)), ("c", json!(null)), ("d", json!(1))];
+    for (id, n) in &values {
+        let fields = n.as_i64().map(|n| ("n".to_owned(), CanonicalValue::Int(n))).into_iter().collect();
+        db.execute_batch(&[WireOp::Create { type_name: "Doc".into(), external_id: Some((*id).into()), fields }])
+            .unwrap();
+    }
+    let source = json!({"kind":"type","typeName":"Doc"});
+    let run = |step: Value| run_ids(&db, source.clone(), json!([step]));
+    let refused = |step: Value| {
+        let error = run(step).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+        error.message
+    };
+    for dir in ["asc", "desc"] {
+        let order = json!({"kind":"orderSlice","by":"field","field":"n","dir":dir});
+        let (all, _) = run(order.clone()).unwrap();
+        let mut step = order.clone();
+        step["limit"] = json!(1);
+        let mut read = Vec::new();
+        while let Some(id) = run(step.clone()).unwrap().0.pop() {
+            assert!(read.len() < all.len(), "{dir}: {read:?} and then {id}");
+            step["afterId"] = json!(id);
+            step["afterValue"] = values.iter().find(|(known, _)| *known == id).unwrap().1.clone();
+            read.push(id);
+        }
+        assert_eq!(read, all, "{dir}");
+
+        let mut without_value = order.clone();
+        without_value["afterId"] = json!("b");
+        assert!(refused(without_value).contains("requires afterValue"));
+        let mut without_id = order.clone();
+        without_id["afterValue"] = json!(2);
+        assert!(refused(without_id).contains("need the afterId"));
+        // Code that copies an empty start sends nulls. They start at the first row.
+        let mut empty = order;
+        empty["afterId"] = json!(null);
+        empty["afterValue"] = json!(null);
+        assert_eq!(run(empty).unwrap().0, all);
+    }
+    assert!(refused(json!({"kind":"orderSlice","by":"score","dir":"desc","afterScore":1.0})).contains("afterId"));
+    // Each part of a position beside another way to give one, which the message names
+    for part in [json!({"afterId":"b"}), json!({"afterScore":1.0}), json!({"afterValue":2})] {
+        for (other, message) in [
+            (json!({"afterCursor":"ec2:token"}), "cannot combine afterCursor with"),
+            (json!({"offset":1}), "cannot combine offset with"),
+        ] {
+            let mut step = json!({"kind":"orderSlice","by":"score","dir":"desc"});
+            for more in [&part, &other] {
+                step.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            }
+            let refusal = refused(step);
+            assert!(refusal.contains(message), "{part} {other}: {refusal}");
+        }
+    }
+    for option in [json!({"locale":"en"}), json!({"field":"title"})] {
+        for by in ["externalId", "id", "score", "input"] {
+            let mut step = json!({"kind":"orderSlice","by":by,"dir":"asc"});
+            step.as_object_mut().unwrap().extend(option.as_object().unwrap().clone());
+            assert!(refused(step).contains("takes no field or locale"));
+        }
+    }
+}
+
+#[test]
+fn a_score_needs_a_field_that_can_hold_what_it_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    let kinds = [
+        ("number", json!({"type":"number"}), "recencyDecay"),
+        ("integer", json!({"type":"integer"}), "recencyDecay"),
+        ("int64", json!({"type":"int64"}), "recencyDecay"),
+        ("time", json!({"type":"timestamp"}), "recencyDecay"),
+        ("string", json!({"type":"string"}), "fuzzyLabel"),
+        ("state", json!({"type":"enum","values":["on","off"]}), "fuzzyLabel"),
+        ("any", json!({"type":"any"}), ""),
+        ("flag", json!({"type":"boolean"}), "none"),
+        ("data", json!({"type":"bytes"}), "none"),
+        ("tags", json!({"type":"list","of":{"type":"string"}}), "none"),
+        ("object", json!({"type":"object"}), "none"),
+        ("owner", json!({"type":"ref","to":["Doc"]}), "none"),
+    ];
+    let fields: serde_json::Map<_, _> =
+        kinds.iter().map(|(name, kind, _)| ((*name).to_owned(), kind.clone())).collect();
+    db.set_schema(&serde_json::from_value(json!({"types":{"Doc":{"fields":fields}},"relations":{}})).unwrap()).unwrap();
+    for (field, _, takes) in kinds {
+        for (score, spec) in [
+            ("recencyDecay", json!({"kind":"recencyDecay","field":field,"nowMs":1,"halfLifeMs":1.0})),
+            ("fuzzyLabel", json!({"kind":"fuzzyLabel","field":field,"query":"on","maxDistance":1})),
+        ] {
+            let ran = run_ids(&db, json!({"kind":"type","typeName":"Doc"}), json!([{"kind":"score","spec":spec}]));
+            match ran {
+                Ok(_) => assert!(takes.is_empty() || takes == score, "{score} takes {field}"),
+                Err(e) => {
+                    assert_eq!(e.code, ErrorCode::InvalidArgument);
+                    assert!(e.message.starts_with(score) && e.message.contains(field), "{}", e.message);
+                    assert!(!takes.is_empty() && takes != score, "{score} refuses {field}");
+                }
+            }
+        }
+    }
 }
 
 /// `Task` and `Page` hold `state` as different kinds, and each has an index named `words`.

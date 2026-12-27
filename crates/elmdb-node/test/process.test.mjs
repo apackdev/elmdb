@@ -1,5 +1,5 @@
-// One elmdb binary per process (src/process.rs): two copies of LMDB in one process share no locks, so an open from a
-// second binary is refused. A child process has an independent claim.
+// One elmdb binary per process (src/process.rs): an open from a second binary in the same process is refused. A child
+// process has an independent claim.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';

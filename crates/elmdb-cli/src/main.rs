@@ -3,6 +3,8 @@
 //! The `elmdb` command: inspect, check, rebuild, back up, dump, load, and purge what the schema no longer declares.
 //! Each opens the database itself; `inspect`, `check`, `backup`, `dump` and `retained` open it read-only.
 
+use std::fmt::Display;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -68,6 +70,28 @@ enum Outcome {
     UsageError,
 }
 
+/// What a write of an answer came to. A reader that has gone, as `head` goes, is no failure: the work is done, and the exit
+/// code says how it went.
+fn printed(wrote: io::Result<()>) -> elmdb::Result<()> {
+    match wrote {
+        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => {
+            Err(elmdb::Error::new(elmdb::ErrorCode::Io, format!("cannot write the answer: {error}")))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `println!`, which panics when it can't write
+fn print(answer: impl Display) -> elmdb::Result<()> {
+    let mut out = io::stdout().lock();
+    printed(writeln!(out, "{answer}").and_then(|()| out.flush()))
+}
+
+/// `eprintln!`, which panics when it can't write. There is nobody left to tell.
+fn tell(message: impl Display) {
+    let _ = writeln!(io::stderr(), "{message}");
+}
+
 fn read_only(dir: &PathBuf) -> elmdb::Result<Database> {
     told(Database::open(dir, OpenOptions { read_only: true, ..Default::default() })?)
 }
@@ -85,7 +109,7 @@ fn rollback_notice(report: &elmdb::OpenReport) -> Option<String> {
 
 fn told(db: Database) -> elmdb::Result<Database> {
     if let Some(msg) = rollback_notice(db.open_report()) {
-        eprintln!("{msg}");
+        tell(msg);
     }
     Ok(db)
 }
@@ -96,73 +120,73 @@ fn run(command: Command) -> elmdb::Result<Outcome> {
             let db = read_only(&dir)?;
             let stats = db.stats()?;
             db.close()?;
-            println!("{}", serde_json::to_string_pretty(&stats).expect("stats serialize"));
+            print(serde_json::to_string_pretty(&stats).expect("stats serialize"))?;
             Ok(Outcome::Ok)
         }
         Command::Check { dir, index } => {
             let db = read_only(&dir)?;
             let report = db.check(index.as_deref())?;
             db.close()?;
-            println!("{}", serde_json::to_string_pretty(&report).expect("report serializes"));
+            print(serde_json::to_string_pretty(&report).expect("report serializes"))?;
             Ok(if report.is_clean() { Outcome::Ok } else { Outcome::CheckFailed })
         }
         Command::Rebuild { dir, index } => {
             let db = existing(&dir)?;
             db.rebuild(index.as_deref())?;
             db.close()?;
-            println!("Rebuilt indexes of {}", dir.display());
+            print(format_args!("Rebuilt indexes of {}", dir.display()))?;
             Ok(Outcome::Ok)
         }
         Command::Backup { dir, target } => {
             let db = read_only(&dir)?;
             db.backup_into(&target, elmdb::BackupInto::Backups)?;
             db.close()?;
-            println!("{} copied to {}", dir.display(), target.display());
+            print(format_args!("{} copied to {}", dir.display(), target.display()))?;
             Ok(Outcome::Ok)
         }
         Command::Dump { dir, target } => {
             let db = read_only(&dir)?;
             let report = elmdb::dump::dump(&db, &target)?;
             db.close()?;
-            println!("{}", serde_json::to_string_pretty(&report).expect("report serializes"));
+            print(serde_json::to_string_pretty(&report).expect("report serializes"))?;
             Ok(Outcome::Ok)
         }
         Command::Load { dump, target } => {
             let report = elmdb::dump::load(&dump, &target)?;
-            println!("{}", serde_json::to_string_pretty(&report).expect("report serializes"));
+            print(serde_json::to_string_pretty(&report).expect("report serializes"))?;
             Ok(Outcome::Ok)
         }
         Command::Purge { dir, type_name, yes } => {
             if !yes {
-                eprintln!(
+                tell(format_args!(
                     "Refusing to permanently destroy archived '{type_name}' entities without --yes confirmation."
-                );
+                ));
                 return Ok(Outcome::UsageError);
             }
             let db = existing(&dir)?;
             let count = db.purge_archived(&type_name)?;
             db.close()?;
-            println!("Purged {count} archived '{type_name}' entities");
+            print(format_args!("Purged {count} archived '{type_name}' entities"))?;
             Ok(Outcome::Ok)
         }
         Command::Retained { dir } => {
             let db = read_only(&dir)?;
             let retained = db.retained_vectors()?;
             db.close()?;
-            println!("{}", serde_json::to_string_pretty(&retained).expect("list serializes"));
+            print(serde_json::to_string_pretty(&retained).expect("list serializes"))?;
             Ok(Outcome::Ok)
         }
         Command::PurgeRetained { dir, type_name, index_name, yes } => {
             if !yes {
-                eprintln!(
+                tell(format_args!(
                     "Refusing to permanently delete the embeddings kept for '{type_name}.{index_name}' without --yes confirmation."
-                );
+                ));
                 return Ok(Outcome::UsageError);
             }
             let db = existing(&dir)?;
             let count = db.purge_retained_vectors(&type_name, &index_name)?;
             db.close()?;
-            println!("Deleted {count} embeddings kept for '{type_name}.{index_name}'");
+            print(format_args!("Deleted {count} embeddings kept for '{type_name}.{index_name}'"))?;
             Ok(Outcome::Ok)
         }
     }
@@ -179,7 +203,7 @@ fn outcome_exit_code(res: elmdb::Result<Outcome>) -> ExitCode {
         Ok(Outcome::CheckFailed) => ExitCode::from(1),
         Ok(Outcome::UsageError) => ExitCode::from(2),
         Err(error) => {
-            eprintln!("{error}");
+            tell(error);
             ExitCode::from(3)
         }
     }
@@ -203,6 +227,16 @@ mod tests {
         assert!(rollback_notice(&rb_empty).is_some_and(|s| s.contains("empty")));
         let clean = elmdb::OpenReport { restored: None };
         assert!(rollback_notice(&clean).is_none());
+    }
+
+    #[test]
+    fn an_answer_nobody_reads_is_no_failure_and_one_that_is_lost_is() {
+        use std::io::{Error, ErrorKind};
+        assert!(super::printed(Ok(())).is_ok());
+        assert!(super::printed(Err(Error::from(ErrorKind::BrokenPipe))).is_ok());
+        let lost = super::printed(Err(Error::from(ErrorKind::StorageFull))).unwrap_err();
+        assert_eq!(lost.code, elmdb::ErrorCode::Io);
+        assert_eq!(outcome_exit_code(Err(lost)), ExitCode::from(3));
     }
 
     #[test]

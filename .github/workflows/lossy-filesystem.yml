@@ -1,10 +1,11 @@
-# The engine over a filesystem that loses what wasn't synced (docs/roadmap/synced-commit.md, phase 5): LazyFS keeps what
+# The engine over a filesystem that loses what wasn't synced (docs/architecture/testing.md, Power loss): LazyFS keeps what
 # a process writes in a cache of its own until it is synced, and drops it on a command, as a power loss would. A writer
 # dies part way through its syncs, what it didn't sync is dropped, and the database opened after must hold what its last
-# finished sync held (`crates/elmdb/tests/power_loss.rs`, a_filesystem_that_drops_what_was_not_synced_...). Run again with the
-# writer's durability turned off, the test must fail: so each run shows it can. Then LazyFS tears a write in the middle, part of
-# it persisted, and crashes, and the same holds (a_filesystem_that_tears_a_write_...). Each night, on a dispatch, and on
-# a pull request that changes this job, the test, or durability/LMDB storage code.
+# finished sync held (`crates/elmdb/tests/power_loss.rs`, a_filesystem_that_drops_what_was_not_synced_leaves_...). The same
+# holds of a commit that a wait for durability confirmed (..._honors_wait_durable_barrier). Run again with the writer's
+# syncs left out, the first test must fail: so each run shows it can. Then LazyFS tears a write to the journal in the
+# middle, part of it persisted, and crashes, and the same holds (a_filesystem_that_tears_a_write_...). Each night, on a
+# dispatch, and on every pull request, whatever it changes.
 name: lossy filesystem
 
 on:

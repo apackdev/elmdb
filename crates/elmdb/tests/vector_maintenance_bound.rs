@@ -2,7 +2,7 @@
 use std::collections::BTreeMap;
 
 use elmdb::protocol::*;
-use elmdb::{CanonicalValue, Database, EntityTarget, ExecBudgets, OpenOptions, WatchPolicy, WireOp};
+use elmdb::{CanonicalValue, Database, EntityTarget, ErrorCode, ExecBudgets, OpenOptions, WatchPolicy, WireOp};
 
 const NOTES: usize = 1_100;
 
@@ -112,4 +112,31 @@ fn background_work_drains_and_compacts_vectors_within_its_bound() {
     let report = db.check(None).unwrap();
     assert!(report.clean, "{:?}", report.mismatches);
     assert_eq!(nearest(&db, 500), "n500");
+}
+
+#[test]
+fn vector_maintenance_asks_for_the_type_when_two_types_share_an_index_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    let mut shared = schema();
+    shared.types.insert("Memo".into(), shared.types["Note"].clone());
+    db.set_schema(&shared).unwrap();
+    let create = |ty: &str, id: &str| WireOp::Create {
+        type_name: ty.into(),
+        external_id: Some(id.into()),
+        fields: vec![("body".into(), CanonicalValue::String(id.into()))],
+    };
+    db.execute_batch(&[create("Note", "n"), create("Memo", "m")]).unwrap();
+    db.set_embeddings_batch(&[("Note.emb", "n", &[vector(1)][..]), ("Memo.emb", "m", &[vector(2)][..])]).unwrap();
+
+    for refused in [db.drain_vector_pending("emb", 8).map(|_| ()), db.compact_vector_index("emb")] {
+        let error = refused.unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+        assert!(error.message.contains("Memo.emb") && error.message.contains("Note.emb"), "{}", error.message);
+    }
+    for name in ["Memo.emb", "Note.emb"] {
+        assert_eq!(db.drain_vector_pending(name, 8).unwrap(), 1, "{name}");
+        db.compact_vector_index(name).unwrap();
+    }
+    assert!(db.index_status().unwrap().iter().all(|index| index.pending_count == Some(0)));
 }

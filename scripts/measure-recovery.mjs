@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Measures elmdb v2 recovery and maintenance operations in isolated fresh Node processes:
+// Measures elmdb recovery and maintenance operations in isolated fresh Node processes:
 // `node scripts/measure-recovery.mjs <seed|check|rebuild|rebuild-value|rebuild-text|rebuild-vector|backup|dump|load> <dir> [--rows N] [--body-bytes N] [--profile text|vector] [--vector-dims N] [--observe-disk]`
 import fs from 'node:fs';
 import { join } from 'node:path';
@@ -230,7 +230,7 @@ console.log(JSON.stringify({
   preparationMs,
   operationElapsedMs: operationElapsedMs ?? elapsedMs,
   maxRssKiB: process.resourceUsage().maxRSS,
-  sourceFileBytes: fs.statSync(join(source, 'data.mdb')).size,
+  sourceFileBytes: fs.statSync(join(source, 'data')).size,
   logicalDiskBefore: beforeBytes,
   logicalDiskAfter: diskBytes(root),
   conditions: 'fresh Node process; filesystem cache uncontrolled; synthetic data',

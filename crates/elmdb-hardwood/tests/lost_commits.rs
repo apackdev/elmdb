@@ -10,7 +10,7 @@ use std::sync::mpsc::channel;
 use std::time::Duration;
 
 use elmdb_hardwood::{
-    ChangedPosition, Durability, FeedDeltaEntry, HardwoodError, HardwoodKvStore, HardwoodStore, Seq,
+    ChangedEntities, ChangedPosition, Durability, FeedDeltaEntry, HardwoodError, HardwoodKvStore, HardwoodStore, Seq,
     write_feed_entries_tx,
 };
 use elmdb_storage::{DbFlags, KvMut, KvStore, KvWrite, StorageError};
@@ -123,35 +123,40 @@ fn a_feed_position_at_a_lost_commit_cannot_be_read_on_from() {
     let (kv, writer, old) = reopened(dir.path());
     let kept = put(&writer, "kept");
     writer.wait_durable(kept).expect("sync");
-    let lost = lose(dir.path(), || put(&writer, "lost"));
+    let first_page = || {
+        let page = writer.changed_since(&[1], &ChangedPosition::at(Seq::NONE), 1).expect("page");
+        assert_eq!((page.ids.as_slice(), page.done), (&["first".to_owned()][..], false));
+        page.next
+    };
+    let kept_page = first_page();
+    let (lost, lost_page) = lose(dir.path(), || (put(&writer, "lost"), first_page()));
     let next = put(&writer, "next");
 
-    let page_of = |since: Seq| ChangedPosition::at(since);
-    let outside = |since| writer.changed_since(&[1], &page_of(since), 10).expect("page");
-    let direct = |since| {
-        kv.with_read(|ro| Ok::<_, StorageError>(ro.changed_since(&[1], &page_of(since), next, 10)?)).expect("page")
+    let outside = |since: &ChangedPosition| writer.changed_since(&[1], since, 10).expect("page");
+    let direct = |since: &ChangedPosition| {
+        kv.with_read(|ro| Ok::<_, StorageError>(ro.changed_since(&[1], since, next, 10)?)).expect("page")
     };
-    let on_a_reader = |since| {
+    let on_a_reader = |since: &ChangedPosition| {
         std::thread::scope(|threads| {
-            let read = || kv.begin_read().expect("read").changed_since(&[1], &page_of(since), next, 10).expect("page");
+            let read = || kv.begin_read().expect("read").changed_since(&[1], since, next, 10).expect("page");
             threads.spawn(read).join().expect("join")
         })
     };
-    let in_a_unit = |since, writes: bool| {
+    let in_a_unit = |since: &ChangedPosition, writes: bool| {
         let mut unit = kv.begin_lazy_write().expect("begin");
         if writes {
             let tree = unit.open_subdb("t", DbFlags::DEFAULT).expect("tree");
             unit.put(tree, b"k", b"v").expect("put");
         }
-        unit.changed_since_in_tx(&[1], &page_of(since), next, 10).expect("page")
+        unit.changed_since_in_tx(&[1], since, next, 10).expect("page")
     };
-    let in_a_write = |since| {
+    let in_a_write = |since: &ChangedPosition| {
         let write = kv.begin_write().expect("begin");
-        let page = write.changed_since_in_tx(&[1], &page_of(since), next, 10).expect("page");
+        let page = write.changed_since_in_tx(&[1], since, next, 10).expect("page");
         write.abort();
         page
     };
-    type Read<'a> = (&'a str, &'a dyn Fn(Seq) -> elmdb_hardwood::ChangedEntities);
+    type Read<'a> = (&'a str, &'a dyn Fn(&ChangedPosition) -> ChangedEntities);
     let reads: [Read<'_>; 6] = [
         ("outside", &outside),
         ("direct", &direct),
@@ -161,15 +166,23 @@ fn a_feed_position_at_a_lost_commit_cannot_be_read_on_from() {
         ("in a write", &in_a_write),
     ];
     for (how, read) in reads {
-        let page = read(lost);
-        assert!(!page.complete, "{how}: the reader has a row that is gone");
-        assert_eq!(page.next, page_of(lost), "{how}");
-        for (since, ids) in [(old, &["kept", "next"][..]), (kept, &["next"]), (next, &[])] {
-            let page = read(since);
+        for gone in [&ChangedPosition::at(lost), &lost_page] {
+            let page = read(gone);
+            assert!(!page.complete, "{how}: the reader may have a row that is gone since {gone:?}");
+            assert_eq!(&page.next, gone, "{how}");
+        }
+        let at = ChangedPosition::at;
+        for (since, ids) in [
+            (at(old), &["kept", "next"][..]),
+            (at(kept), &["next"]),
+            (at(next), &[]),
+            (kept_page.clone(), &["old", "kept", "next"]),
+        ] {
+            let page = read(&since);
             assert!(page.complete, "{how}: {since:?} is still there");
             assert_eq!(page.ids, ids, "{how}");
         }
-        assert!(read(Seq::NONE).complete, "{how}: the beginning is always there");
+        assert!(read(&at(Seq::NONE)).complete, "{how}: the beginning is always there");
     }
     writer.close();
     kv.close();

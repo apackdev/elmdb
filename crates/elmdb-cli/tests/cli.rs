@@ -153,3 +153,30 @@ fn cli_lists_and_purges_retained_embeddings() {
     assert!(String::from_utf8_lossy(&purged.stdout).contains("Deleted 2 embeddings"));
     assert_eq!(retained(), serde_json::json!([]));
 }
+
+#[test]
+fn a_reader_that_has_gone_does_not_change_the_exit_code() {
+    let gone = || std::io::pipe().unwrap().1;
+    let tmp = tempdir().unwrap();
+    let db_dir = tmp.path().join("db");
+    seed_db(&db_dir);
+    let run = |args: &[&std::ffi::OsStr]| {
+        let out = cli().args(args).stdout(gone()).output().unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let ok = (Some(0), String::new());
+    for command in ["inspect", "check", "rebuild", "retained"] {
+        assert_eq!(run(&[command.as_ref(), db_dir.as_ref()]), ok, "{command}");
+    }
+    let (backup, dump) = (tmp.path().join("backup"), tmp.path().join("dump.json"));
+    assert_eq!(run(&["backup".as_ref(), db_dir.as_ref(), backup.as_ref()]), ok);
+    assert_eq!(run(&["dump".as_ref(), db_dir.as_ref(), dump.as_ref()]), ok);
+    assert_eq!(run(&["load".as_ref(), dump.as_ref(), tmp.path().join("loaded").as_ref()]), ok);
+
+    // Nor does an error that nobody reads.
+    let missing = tmp.path().join("missing");
+    let status = cli().arg("inspect").arg(&missing).stdout(gone()).stderr(gone()).status().unwrap();
+    assert_eq!(status.code(), Some(3));
+    let status = cli().args(["purge", "db", "doc"]).stderr(gone()).status().unwrap();
+    assert_eq!(status.code(), Some(2));
+}

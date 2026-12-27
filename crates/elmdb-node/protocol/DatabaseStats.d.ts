@@ -4,7 +4,11 @@ export type DatabaseStats = {
 /**
  * Rises with every change of the schema, but not by one.
  */
-schemaEpoch: number, commitSeq: number, txnid: number, typeCounts: { [key in string]: number }, indexCount: number, activeWatches: number, tier2LiveRanges: number, tier2SlabBytes: number, planCacheHits: number, planCacheMisses: number, mapSizeBytes: number, pageSizeBytes: number, hnswPendingCount: number, hnswTombstoneRatio: number, rankResidualL1: number, freelistPages: number | null, backgroundFailures: { 
+schemaEpoch: number, commitSeq: number, txnid: number, 
+/**
+ * The entities of each type, trashed ones included. A `count` query leaves those out.
+ */
+typeCounts: { [key in string]: number }, indexCount: number, activeWatches: number, tier2LiveRanges: number, tier2SlabBytes: number, planCacheHits: number, planCacheMisses: number, mapSizeBytes: number, pageSizeBytes: number, hnswPendingCount: number, hnswTombstoneRatio: number, rankResidualL1: number, freelistPages: number | null, backgroundFailures: { 
 /**
  * Taking a checkpoint. Until one succeeds the journal keeps growing.
  */

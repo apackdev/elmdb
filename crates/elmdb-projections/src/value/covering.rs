@@ -365,6 +365,44 @@ pub(super) fn decode_optional_ext_id(v: &[u8]) -> Result<Option<String>> {
     Ok(Some(s.to_owned()))
 }
 
+/// How many external IDs a scan may still collect, and how many bytes they may take. A scan leaves out what does not fit,
+/// for the query to read once it knows its rows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExtIdRoom {
+    pub ids: usize,
+    pub bytes: usize,
+}
+
+impl ExtIdRoom {
+    /// Room for the ID of every row.
+    pub const ALL: Self = Self { ids: usize::MAX, bytes: usize::MAX };
+    /// What an ID takes besides its text.
+    pub const OVERHEAD: usize = 48;
+
+    pub fn is_left(self) -> bool {
+        self.ids > 0
+    }
+
+    /// Whether an ID of `len` bytes fits, which then takes its room. The first that does not leaves none for others.
+    pub fn take(&mut self, len: usize) -> bool {
+        let bytes = len.saturating_add(Self::OVERHEAD);
+        if !self.is_left() || bytes > self.bytes {
+            *self = Self::default();
+            return false;
+        }
+        self.ids -= 1;
+        self.bytes -= bytes;
+        true
+    }
+
+    pub(super) fn decode(&mut self, v: &[u8], is_covering: bool) -> Result<Option<String>> {
+        if !self.is_left() {
+            return Ok(None);
+        }
+        Ok(decode_ext_id_from_main_value(v, is_covering)?.filter(|id| self.take(id.len())))
+    }
+}
+
 pub fn decode_ext_id_from_main_value(v: &[u8], is_covering: bool) -> Result<Option<String>> {
     if is_covering { Ok(Some(decode_covering_ext_id(v)?)) } else { decode_optional_ext_id(v) }
 }

@@ -108,6 +108,54 @@ fn field_order(
     ordered_pair(compare_with_collator(a.0, b.0, collator), a.1, b.1, desc)
 }
 
+/// Rows that a sort goes through before it looks whether the query is cancelled.
+const SORT_RUN: usize = 256;
+
+/// The positions `0..len` in the order of `compare`, equal ones ascending. A locale takes long enough to compare two texts
+/// for a sort of many to keep a cancelled query going for seconds, so `check` can end it on the way.
+fn sorted_positions(
+    len: usize,
+    compare: impl Fn(usize, usize) -> Ordering,
+    check: impl Fn() -> Result<()>,
+) -> Result<Vec<usize>> {
+    let mut sorted: Vec<usize> = (0..len).collect();
+    for run in sorted.chunks_mut(SORT_RUN) {
+        check()?;
+        run.sort_by(|&a, &b| compare(a, b));
+    }
+    let mut merged = Vec::with_capacity(len);
+    let mut width = SORT_RUN;
+    while width < len {
+        merged.clear();
+        for pair in sorted.chunks(2 * width) {
+            check()?;
+            let (mut left, mut right) = pair.split_at(width.min(pair.len()));
+            // Rows that are in order already are not compared one by one.
+            if let (Some(&last), Some(&first)) = (left.last(), right.first())
+                && compare(last, first).is_gt()
+            {
+                while let (&[a, ref after_a @ ..], &[b, ref after_b @ ..]) = (left, right) {
+                    if merged.len() % SORT_RUN == 0 {
+                        check()?;
+                    }
+                    if compare(a, b).is_gt() {
+                        merged.push(b);
+                        right = after_b;
+                    } else {
+                        merged.push(a);
+                        left = after_a;
+                    }
+                }
+            }
+            merged.extend_from_slice(left);
+            merged.extend_from_slice(right);
+        }
+        std::mem::swap(&mut sorted, &mut merged);
+        width *= 2;
+    }
+    Ok(sorted)
+}
+
 impl Ord for TopKFieldEntry {
     fn cmp(&self, other: &Self) -> Ordering {
         field_order((&self.val, self.key), (&other.val, other.key), self.coll.as_deref(), self.desc)
@@ -631,7 +679,7 @@ fn probe_filtered_order<R: KvRead>(
             // Reuse the predicate read. Rejected rows never retain an ID or a cache entry.
             ctx.charge_heap(size_of::<(EntityKey, f64)>())?;
             if let LazyPackedRow::Loaded { raw, layout } = row {
-                if ctx.collect_ext_ids {
+                if ctx.ext_ids.is_left() {
                     ctx.record_resolved_ext_id(key, Some(layout.bind(&raw)?.header().ext_id))?;
                 }
                 ctx.cache_raw_row(key, raw);
@@ -736,7 +784,34 @@ impl BoundaryTies {
     }
 }
 
+/// IDs that a page collects from the rows it looks at, before it is known which of them it returns. A page of many rows
+/// may collect eight for each.
+const PAGE_EXT_IDS: usize = 4096;
+
 pub(super) fn eval_order_slice<R: KvRead>(
+    ctx: &mut ExecCtx<'_, R>,
+    input: &LogicalNode,
+    order: &OrderSpec,
+    after: Option<&Cursor>,
+    limit: Option<u64>,
+) -> Result<StreamOp> {
+    let Some(rows) = limit else {
+        return eval_slice(ctx, input, order, after, limit);
+    };
+    // Millions of rows may match for a page of ten. Their IDs would take the memory that sorting them needs.
+    let given = ctx.ext_ids;
+    let page = ExtIdRoom {
+        ids: given.ids.min(usize::try_from(rows).unwrap_or(usize::MAX).saturating_mul(8).max(PAGE_EXT_IDS)),
+        bytes: given.bytes.min(ctx.remaining_heap() / 2),
+    };
+    ctx.ext_ids = page;
+    let stream = eval_slice(ctx, input, order, after, limit);
+    let left = ctx.ext_ids;
+    ctx.ext_ids = ExtIdRoom { ids: given.ids - (page.ids - left.ids), bytes: given.bytes - (page.bytes - left.bytes) };
+    stream
+}
+
+fn eval_slice<R: KvRead>(
     ctx: &mut ExecCtx<'_, R>,
     input: &LogicalNode,
     order: &OrderSpec,
@@ -768,7 +843,7 @@ pub(super) fn eval_order_slice<R: KvRead>(
         ctx.explain.order_pushdown = Some(name);
     }
 
-    let mut defer_ids = false;
+    let mut deferred_ids = ExtIdRoom::default();
     let (mut stream, use_top_k_heap) = match bound {
         BoundOrderPlan::Input { skip } => {
             // An ordered input has no sort key. Consume the prefix one batch
@@ -866,7 +941,7 @@ pub(super) fn eval_order_slice<R: KvRead>(
                 reverse,
                 offset,
                 keyset_after,
-                ctx.collect_ext_ids,
+                ctx.ext_ids.is_left(),
             )?;
             let stream = StreamOp::OrderIndex { cursor: Box::new(cursor), tmp: Vec::with_capacity(BATCH_SIZE) };
             return Ok(stream.with_limit(limit));
@@ -930,7 +1005,7 @@ pub(super) fn eval_order_slice<R: KvRead>(
                 );
                 let mut keys = Vec::with_capacity(cap.min(BATCH_SIZE));
                 let mut chunk = Vec::with_capacity(BATCH_SIZE);
-                // mutant-skip: replace < with <= in eval_order_slice
+                // mutant-skip: replace < with <= in eval_slice
                 // When `keys.len() == cap`, `want == 0` so `next_keys_with_ext_ids(..., 0)` immediately returns `0` and breaks.
                 while keys.len() < cap {
                     ctx.check_cancel()?;
@@ -1100,7 +1175,7 @@ pub(super) fn eval_order_slice<R: KvRead>(
             ctx.reads_index(filter.idx);
             // The fallback may now touch a very broad filter. Keep IDs for
             // the K winners only, including any already found in the prefix.
-            defer_ids = std::mem::take(&mut ctx.collect_ext_ids);
+            deferred_ids = std::mem::take(&mut ctx.ext_ids);
             ctx.recorder.record_subdb_range(filter.idx.id, &filter.start, &filter.end);
             ctx.explain.pushed_filters.push(format!("ValueStream({})", filter.idx.name));
             let postings = StreamOp::ValueIndex {
@@ -1140,7 +1215,7 @@ pub(super) fn eval_order_slice<R: KvRead>(
                             ctx.charge_heap(24)?;
                             heap.push(entry);
                         } else if let Some(worst) = heap.peek()
-                            // mutant-skip: replace < with <= in eval_order_slice
+                            // mutant-skip: replace < with <= in eval_slice
                             // Replacing `worst` with an equal-key entry leaves the Top-K heap contents identical.
                             && entry < *worst
                         {
@@ -1170,7 +1245,7 @@ pub(super) fn eval_order_slice<R: KvRead>(
                             ctx.charge_heap(24)?;
                             heap.push(entry);
                         } else if let Some(worst) = heap.peek()
-                            // mutant-skip: replace < with <= in eval_order_slice
+                            // mutant-skip: replace < with <= in eval_slice
                             // Replacing `worst` with an equal `(score, key)` entry leaves the Top-K heap contents identical.
                             && entry < *worst
                         {
@@ -1229,8 +1304,8 @@ pub(super) fn eval_order_slice<R: KvRead>(
                     ctx.retain_boundary(last.key, field, std::borrow::Cow::Owned(value))?;
                 }
                 let out: Vec<_> = sorted.into_iter().map(|e| (e.key, e.score)).collect();
-                if defer_ids {
-                    ctx.collect_ext_ids = true;
+                if deferred_ids.is_left() {
+                    ctx.ext_ids = deferred_ids;
                     for &(key, _) in &out {
                         if !ctx.resolved_ext_ids.contains_key(&key) {
                             let id = ctx.read_external_id(key)?;
@@ -1277,15 +1352,24 @@ pub(super) fn eval_order_slice<R: KvRead>(
             for (ek, sc) in pairs {
                 ctx.check_cancel()?;
                 let val = source.read(ctx, ek)?;
-                ctx.charge_heap(24 + estimate_value_bytes(&val))?;
+                ctx.charge_heap(24 + 2 * size_of::<usize>() + estimate_value_bytes(&val))?;
                 keyed.push((ek, sc, val));
             }
             let desc = *dir == OrderDir::Desc;
-            keyed.sort_by(|a, b| field_order((&a.2, a.0), (&b.2, b.0), coll.as_deref(), desc));
-            if let Some(Cursor::Field { value: cv, key: ck }) = after {
-                keyed.retain(|(k, _, v)| ties.admits(field_order((v, *k), (cv, *ck), coll.as_deref(), desc)));
+            let compare = |a: usize, b: usize| {
+                let ((a_key, _, a), (b_key, _, b)) = (&keyed[a], &keyed[b]);
+                field_order((a, *a_key), (b, *b_key), coll.as_deref(), desc)
+            };
+            let sorted = sorted_positions(keyed.len(), compare, || ctx.check_cancel())?;
+            pairs = Vec::with_capacity(keyed.len());
+            for (key, score, value) in sorted.into_iter().map(|at| &keyed[at]) {
+                if let Some(Cursor::Field { value: cv, key: ck }) = after
+                    && !ties.admits(field_order((value, *key), (cv, *ck), coll.as_deref(), desc))
+                {
+                    continue;
+                }
+                pairs.push((*key, *score));
             }
-            pairs = keyed.into_iter().map(|(k, s, _)| (k, s)).collect();
         }
     }
 

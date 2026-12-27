@@ -24,7 +24,7 @@ With trash state encoded directly in the key tag:
 
 ## 1.1 Mandatory Invariants (Implemented & Asserted)
 
-1. **Single authoritative writer (`apply_entity_trash_state`):** One function in `crates/elmdb-engine/src/commit/ops.rs` mutates both `RowHeader.flags` (`FLAG_TRASHED`) and the `TAG_TYPE_LIVE` / `TAG_TYPE_TRASHED` membership keys in `dbs.adj` in the same call (`Create`, `BulkLoad`, `Trash`, `Restore`, `Destroy`). Nothing else in `commit/` calls `make_trashed_flags` or writes `TAG_TYPE_LIVE` / `TAG_TYPE_TRASHED`.
+1. **Single authoritative writer (`apply_entity_trash_state`):** One function in `crates/elmdb-engine/src/commit/ops.rs` mutates both `RowHeader.flags` (`FLAG_TRASHED`) and the `TAG_TYPE_LIVE` / `TAG_TYPE_TRASHED` membership keys in `dbs.adj` in the same call (`Create`, `BulkLoad`, `Trash`, `Restore`, `Destroy`). Nothing else in `commit/` calls `RowHeader::set_trashed` or writes `TAG_TYPE_LIVE` / `TAG_TYPE_TRASHED`.
 2. **Bijection verification & savepoint rollback:** `check_primary_integrity` verifies exact bijection (live <-> `TAG_TYPE_LIVE` and absent from `TAG_TYPE_TRASHED`; trashed <-> `TAG_TYPE_TRASHED` and absent from `TAG_TYPE_LIVE`; zero orphans or tag mismatches). `crates/elmdb/tests/oracle_state_machine.rs` exercises `Trash -> Restore -> Destroy` across nested inner rollbacks, outer rollbacks, and outer commits after rolled-back inner savepoints.
 3. **Watch invalidation:** `Trash` and `Restore` invalidate watches on **both** live (`includeTrashed: false`) and with-trashed (`includeTrashed: true`) type counts, asserted in `crates/elmdb/tests/trash_in_key.rs`.
 
@@ -38,7 +38,7 @@ With trash state encoded directly in the key tag:
 | :---: | :--- | :--- | :---: | :--- |
 | `0x01` | `TAG_ADJ_OUT` | `0x01 \|\| src(8B BE) \|\| rel_kind(2B BE) \|\| rel_key(8B BE)` | `dst(8B BE) \|\| weight(8B LE)` | Outgoing edges (unchanged) |
 | `0x02` | `TAG_ADJ_IN` | `0x02 \|\| dst(8B BE) \|\| rel_kind(2B BE) \|\| rel_key(8B BE)` | `src(8B BE) \|\| weight(8B LE)` | Incoming edges (unchanged) |
-| `0x03` | `TAG_ADJ_BY_KIND` | `0x03 \|\| rel_kind(2B BE) \|\| rel_key(8B BE)` | `src(8B BE) \|\| dst(8B BE) \|\| weight(8B LE)` | Edges by kind (unchanged) |
+| `0x03` | `TAG_ADJ_BY_KIND` | `0x03 \|\| rel_kind(2B BE) \|\| rel_key(8B BE)` | `""` | Edges by kind (unchanged) |
 | `0x04` | `TAG_REF_IN` | `0x04 \|\| target(8B BE) \|\| src(8B BE) \|\| field(2B BE)` | `""` | Referential integrity back-refs (unchanged) |
 | `0x05` | `TAG_TYPE_LIVE` (renamed from `TAG_TYPE_LIST`) | `0x05 \|\| TypeId(2B BE) \|\| EntityKey(8B BE)` | `""` | **Live (non-trashed) entities of `TypeId`** |
 | `0x06` | `TAG_TYPE_TRASHED` | `0x06 \|\| TypeId(2B BE) \|\| EntityKey(8B BE)` | `""` | **Soft-trashed entities of `TypeId`** |

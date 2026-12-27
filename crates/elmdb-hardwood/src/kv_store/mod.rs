@@ -3,9 +3,10 @@
 //! Bridges `hardwood`'s single-threaded door (`!Send` `Db`, `Db::read`, `Db::write`, `Db::begin`
 //! lazy read-to-write `Unit`, `Tx::unit`) into `elmdb`'s `Engine<S, OsVfs, SystemClock>` with
 //! `#![forbid(unsafe_code)]`, native nested savepoints, exact `hardwood::Seq` (`reads_from_seq`,
-//! `Snap::seq`, `Tx::seq`), zero `synced.v2` sidecars (`has_native_durability() == true`), and
-//! direct access to all v3 hardwood capabilities (durability worker, replacement/clear/reset/backup,
-//! `TREE_FEED` + `changedSince`, native projection cursors, and cross-process wake).
+//! `Snap::seq`, `Tx::seq`), durability that hardwood itself reports (`Db::durable`,
+//! `Db::wait_durable`), and direct access to all v3 hardwood capabilities (durability worker,
+//! replacement/clear/reset/backup, `TREE_FEED` + `changedSince`, native projection cursors, and
+//! cross-process wake).
 
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
@@ -33,7 +34,7 @@ use crate::feed::{
 use crate::journal::{After, ChangeWindow};
 use crate::kv::{
     HardwoodAccess, HardwoodCursor, HardwoodSnapTxn, HardwoodWriteTxn, SubDbRegistry, WriteSubDbOverlay, encode_key,
-    encode_put_key,
+    encode_put_key, read_ahead,
 };
 use crate::layout::{seq_to_js_safe, seq_to_u64};
 use crate::replace::{BackupReceipt, ReplaceReceipt};
@@ -206,6 +207,7 @@ impl HardwoodKvStore {
                     durability_worker: info.durability_worker,
                     readers: info.readers,
                     questions: info.questions,
+                    newest_shown: info.newest_shown,
                     canonical_dir: info.canonical_dir,
                     open_report: info.open_report,
                     was_fresh: info.was_fresh,
@@ -352,21 +354,20 @@ impl HardwoodKvStore {
         .unwrap_or(Err(StorageError::Closed))
     }
 
-    fn refresh_owner_readonly_if_expired(
-        &self,
-        guard: &mut thread_reader::ThreadReaderGuard,
-    ) -> Result<(), HardwoodError> {
+    fn refresh_stale_owner_readonly(&self, guard: &mut thread_reader::ThreadReaderGuard) -> Result<(), HardwoodError> {
         let reader = guard.reader.as_mut().expect("reader present");
-        if let ThreadReaderHandle::ReadOnly(ro) = &mut reader.handle
-            && matches!(ro.read(|_| Ok::<_, hardwood::Error>(())), Err(hardwood::Error::Expired))
-        {
+        let ThreadReaderHandle::ReadOnly(ro) = &mut reader.handle else { return Ok(()) };
+        if matches!(ro.read(|_| Ok::<_, hardwood::Error>(())), Err(hardwood::Error::Expired)) {
             **ro = hardwood::ReadOnly::open(&self.actor.canonical_dir)?;
             if self.ensure_not_in_actor_read().is_ok() {
                 let _ = self.actor.cmd_queue.call(|reply| ActorCmd::RefreshReadOnly { reply });
             }
             reader.epoch_gen = self.actor.epoch_gen.load(Ordering::Acquire);
         }
-        Ok(())
+        self.actor.newest_shown.keep_up(ro.seq(), || {
+            **ro = hardwood::ReadOnly::open(&self.actor.canonical_dir)?;
+            Ok(ro.seq())
+        })
     }
 
     fn ensure_not_in_actor_write(&self) -> Result<(), HardwoodError> {
@@ -601,12 +602,8 @@ impl HardwoodKvStore {
         }
         let target_dir = target_dir.as_ref().to_path_buf();
         let (tx, rx) = oneshot();
-        if self.actor.read_only {
-            self.actor.cmd_queue.send(ActorCmd::BackupTo { target_dir, reply: tx })
-        } else {
-            ReaderPool::submit(&self.actor.readers, ReaderCmd::Backup { target_dir, reply: tx })
-        }
-        .map_err(|_| HardwoodError::Closed)?;
+        ReaderPool::submit(&self.actor.readers, ReaderCmd::Backup { target_dir, reply: tx })
+            .map_err(|_| HardwoodError::Closed)?;
         rx.recv().map_err(|_| HardwoodError::Closed)?
     }
 
@@ -821,14 +818,10 @@ impl HardwoodKvStore {
 
         let ro_queue = Queue::new();
         let (tx, rx) = oneshot();
-        // A read-only database has no writer to hold up, and its actor is what moves the snapshot its handle is pinned to.
-        if self.actor.read_only {
-            self.actor.cmd_queue.send(ActorCmd::BeginRead { kept, ro_queue: Arc::clone(&ro_queue), reply: tx })?;
-        } else if self.actor.closed.load(Ordering::Acquire) {
+        if self.actor.closed.load(Ordering::Acquire) {
             return Err(StorageError::Closed);
-        } else {
-            ReaderPool::submit(&self.actor.readers, ReaderCmd::Read { ro_queue: Arc::clone(&ro_queue), reply: tx })?;
         }
+        ReaderPool::submit(&self.actor.readers, ReaderCmd::Read { ro_queue: Arc::clone(&ro_queue), reply: tx })?;
         let txnid = rx.recv()??;
         let _ = try_with_actor_reads(|map| {
             if let Ok(mut map) = map.try_borrow_mut() {
@@ -947,9 +940,9 @@ impl HardwoodKvStore {
         }
 
         let mut guard = self.acquire_owner_reader().map_err(E::from)?;
-        // H6: pre-flight 0-page probe on cached `ReadOnly` handles so an already-expired snapshot
-        // refreshes transparently before invoking the caller's closure (keeping `epoch_gen` in sync).
-        self.refresh_owner_readonly_if_expired(&mut guard).map_err(|e| E::from(StorageError::from(e)))?;
+        // H6: pre-flight 0-page probe on cached `ReadOnly` handles so an already-expired snapshot, or one behind what
+        // a worker was shown, refreshes transparently before invoking the caller's closure (keeping `epoch_gen` in sync).
+        self.refresh_stale_owner_readonly(&mut guard).map_err(|e| E::from(StorageError::from(e)))?;
         let registry = &self.actor.registry;
         let reader = &guard.reader.as_ref().expect("reader present").handle;
         let journal = match reader {
@@ -1161,6 +1154,7 @@ impl KvStore for HardwoodKvStore {
             finished: false,
             registry: Arc::clone(&self.actor.registry),
             deferred: std::cell::RefCell::default(),
+            dropped_a_tree: false,
             _not_send: std::marker::PhantomData,
         })
     }
@@ -1183,6 +1177,7 @@ impl KvStore for HardwoodKvStore {
             finished: false,
             registry: Arc::clone(&self.actor.registry),
             deferred: std::cell::RefCell::default(),
+            dropped_a_tree: false,
             _not_send: std::marker::PhantomData,
         })
     }

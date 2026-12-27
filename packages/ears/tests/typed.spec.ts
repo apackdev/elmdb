@@ -3,6 +3,7 @@ import {
   asEntityId,
   createEarsEngine,
   defineEars,
+  type DecodedValue,
   type EARS,
   type EarsSchemaShape,
   type Schema,
@@ -273,6 +274,47 @@ describe('@elmdb/ears defineEars typed facade', () => {
       void reached;
     };
     expect(typeof _typeChecks).toBe('function');
+  });
+
+  it('decodes a branded primitive to its own type, so that an ID read from a field is an ID', () => {
+    type Same<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
+    type Email = string & { readonly __brand: 'Email' };
+    type Cents = number & { readonly __brand: 'Cents' };
+    type Flag = boolean & { readonly __brand: 'Flag' };
+    type Serial = bigint & { readonly __brand: 'Serial' };
+    // `tsc` checks these: a line whose type differs from the expected one doesn't compile.
+    const same: true[] = [
+      true satisfies Same<DecodedValue<EARS.EntityId<'Project'>>, EARS.EntityId<'Project'>>,
+      true satisfies Same<DecodedValue<Email>, Email>,
+      true satisfies Same<DecodedValue<Cents>, Cents>,
+      true satisfies Same<DecodedValue<Flag>, Flag>,
+      // A stored Int64 comes back as a number when one can hold it, and a number has no brand of a bigint.
+      true satisfies Same<DecodedValue<Serial>, number | bigint>,
+      true satisfies Same<DecodedValue<Email | Cents | Date | bigint | null | undefined>, Email | Cents | Date | number | bigint | null | undefined>,
+      true satisfies Same<DecodedValue<'open' | 'done' | (string & {})>, 'open' | 'done' | (string & {})>,
+      true satisfies Same<DecodedValue<`t-${number}`>, `t-${number}`>,
+      true satisfies Same<DecodedValue<Email[]>, readonly Email[]>,
+      true satisfies Same<DecodedValue<{ to: Email; at?: Date }>, { readonly to: Email; readonly at?: Date }>,
+      true satisfies Same<DecodedValue<unknown>, unknown>,
+      true satisfies Same<DecodedValue<never>, never>,
+    ];
+    expect(same.every((held) => held)).toBe(true);
+
+    const { database } = temps.open({ schema: runtimeSchema });
+    const typed = defineEars<WorkspaceSchema>(() => createEarsEngine({ database }));
+    const project = typed.create('Project', { name: 'elmdb' });
+    const issue = typed.create('Issue', { title: 'Types', points: 5, projectId: project });
+    // Each read gives an ID that the typed calls take, with no cast.
+    const read: Array<EARS.EntityId<'Project'> | null | undefined> = [
+      typed.get(issue)!.fields.projectId,
+      typed.getField(issue, 'projectId'),
+      typed.query.of('Issue').first()!.fields.projectId,
+      typed.query.of('Issue').minMax('projectId').min,
+    ];
+    for (const id of read) expect(typed.get(id!)!.fields.name).toBe('elmdb');
+    typed.link(issue, 'belongsTo', typed.get(issue)!.fields.projectId!);
+    const text: string = typed.get(issue)!.fields.projectId!;
+    expect(text.toUpperCase()).toBe(project.toUpperCase());
   });
 
   it('Stack 4: derives TypedEntityRow fields from DecodedValue and matches runtime Date / Uint8Array / BigInt decoding', () => {

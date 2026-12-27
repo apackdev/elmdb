@@ -197,18 +197,32 @@ where
                         return Err(ElmdbError::new(ErrorCode::InvalidArgument, format!("invalid order by '{other}'")));
                     }
                 };
-                if after_cursor.is_some() && (after_id.is_some() || after_score.is_some() || after_value.is_some()) {
+                if order_field_kind.is_none() && (field.is_some() || locale.is_some()) {
+                    return Err(ElmdbError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("OrderSlice by='{by}' takes no field or locale; use by='field'"),
+                    ));
+                }
+                // A null is the value that the last row has. Without `afterId` it says no more than an absent key.
+                let starts_after_value = after_value.as_ref().is_some_and(|value| !value.is_null());
+                if after_cursor.is_some() && (after_id.is_some() || after_score.is_some() || starts_after_value) {
                     return Err(ElmdbError::new(
                         ErrorCode::InvalidArgument,
                         "OrderSlice cannot combine afterCursor with afterId, afterScore, or afterValue",
                     ));
                 }
                 if offset.is_some()
-                    && (after_cursor.is_some() || after_id.is_some() || after_score.is_some() || after_value.is_some())
+                    && (after_cursor.is_some() || after_id.is_some() || after_score.is_some() || starts_after_value)
                 {
                     return Err(ElmdbError::new(
                         ErrorCode::InvalidArgument,
                         "OrderSlice cannot combine offset with afterCursor, afterId, afterScore, or afterValue",
+                    ));
+                }
+                if after_id.is_none() && (after_score.is_some() || starts_after_value) {
+                    return Err(ElmdbError::new(
+                        ErrorCode::InvalidArgument,
+                        "OrderSlice afterScore and afterValue need the afterId of the same row",
                     ));
                 }
                 let mut consumed_after_value = false;
@@ -274,14 +288,14 @@ where
                             Some(Cursor::Field { value: CanonicalValue::String(aid.clone()), key })
                         }
                         OrderSpec::Field { .. } => {
-                            let val = match after_value.as_ref() {
-                                Some(v) => {
-                                    consumed_after_value = true;
-                                    lit.coerce(v, order_field_kind, &mut resolve)?
-                                }
-                                None => CanonicalValue::Null,
-                            };
-                            Some(Cursor::Field { value: val, key })
+                            let last = after_value.as_ref().ok_or_else(|| {
+                                ElmdbError::new(
+                                    ErrorCode::InvalidArgument,
+                                    "field cursor requires afterValue, which is null if the last row has no value",
+                                )
+                            })?;
+                            consumed_after_value = true;
+                            Some(Cursor::Field { value: lit.coerce(last, order_field_kind, &mut resolve)?, key })
                         }
                     }
                 } else {
@@ -578,6 +592,24 @@ where
     })
 }
 
+/// The field that a score reads. A field that never holds what the score needs would leave every row without one.
+fn resolve_scored_field(
+    schema: &CompiledSchema,
+    scope: TypeScope<'_>,
+    field: &str,
+    score: &str,
+    needs: &str,
+    holds: impl Fn(&FieldKind) -> bool,
+) -> Result<FieldId> {
+    let (id, kind) = resolve_field_def(schema, scope, field)?;
+    if holds(kind) || matches!(kind, FieldKind::Any) {
+        return Ok(id);
+    }
+    let kind = kind_name(kind);
+    let message = format!("{score} needs a field that holds {needs}, but '{field}' is {kind}");
+    Err(ElmdbError::new(ErrorCode::InvalidArgument, message))
+}
+
 pub(super) fn compile_score<F>(
     schema: &CompiledSchema,
     scope: TypeScope<'_>,
@@ -615,13 +647,17 @@ where
                 ));
             }
             ScoreSpec::FuzzyLabel {
-                field: resolve_field_id(schema, scope, field)?,
+                field: resolve_scored_field(schema, scope, field, "fuzzyLabel", "text", |kind| {
+                    matches!(kind, FieldKind::String | FieldKind::Enum(_))
+                })?,
                 query: query.clone(),
                 max_distance: *max_distance,
             }
         }
         QueryScore::RecencyDecay { field, now_ms, half_life_ms } => ScoreSpec::RecencyDecay {
-            field: resolve_field_id(schema, scope, field)?,
+            field: resolve_scored_field(schema, scope, field, "recencyDecay", "a timestamp or a number", |kind| {
+                matches!(kind, FieldKind::Timestamp | FieldKind::Number | FieldKind::Integer | FieldKind::Int64)
+            })?,
             now_ms: *now_ms,
             half_life_ms: *half_life_ms,
         },

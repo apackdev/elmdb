@@ -640,21 +640,18 @@ impl HardwoodStore {
         })
     }
 
-    /// Opens another handle of a database this process already has open, resolving sub-database handles through that
-    /// handle's catalog and adding to what it knows of the retained journal.
-    pub(crate) fn open_sharing_catalog(
-        dir: &Path,
-        options: hardwood::Options,
-        test_no_sync: bool,
+    /// Makes this another handle of a database that this process already has open. It resolves sub-database handles
+    /// through that handle's catalog and adds to what it knows of the retained journal.
+    pub(crate) fn sharing_catalog(
+        mut self,
         registry: elmdb_storage::locks::sync::Arc<elmdb_storage::locks::sync::RwLock<SubDbRegistry>>,
         known_trimmed_through: elmdb_storage::locks::sync::Arc<elmdb_storage::locks::sync::Mutex<Option<Seq>>>,
         last_reading: elmdb_storage::locks::sync::Arc<crate::journal::LastReading>,
-    ) -> Result<Self, HardwoodError> {
-        let mut store = Self::open_with_mode_options_and_no_sync(dir, OpenMode::OpenExisting, options, test_no_sync)?;
-        store.registry = registry;
-        store.known_trimmed_through = known_trimmed_through;
-        store.last_reading = last_reading;
-        Ok(store)
+    ) -> Self {
+        self.registry = registry;
+        self.known_trimmed_through = known_trimmed_through;
+        self.last_reading = last_reading;
+        self
     }
 
     fn require_rw(&self) -> Result<&Db, HardwoodError> {

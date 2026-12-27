@@ -20,7 +20,7 @@ Elmdb pins [Hardwood `09977a8c`](https://github.com/apackdev/hardwood/commit/099
 
 ### 2.1 Named Trees & Catalog
 
-Hardwood reserves tree names beginning with `0x00`. Elmdb owns its [named tree layout](../../crates/elmdb-hardwood/src/layout.rs) and records dynamic trees in a manifest for replacement and backup.
+[The format](format.md) gives each tree's keys and values byte by byte. Hardwood reserves tree names beginning with `0x00`. Elmdb owns its [named tree layout](../../crates/elmdb-hardwood/src/layout.rs) and records dynamic trees in a manifest for replacement and backup.
 
 - [Primary state](../../crates/elmdb-engine/src/commit/mod.rs) includes entities, external IDs, large fields in `blobs`, relations, adjacency, embeddings, sequences and metadata. The `feed` tree records projection changes in the same commit as the affected rows.
 - The [catalog](../../crates/elmdb-engine/src/catalog.rs) maps each logical index to a physical tree named `idx/<id>/<tree_gen>`. Tags distinguish records within the tree.
@@ -139,7 +139,7 @@ Elmdb v3 accepts **Hardwood format 8 and the 4 KiB creation default**. [Elmdb #3
 
 - Hardwood validates a lazy upgrade after acquiring the writer and checking the original reader. An unchanged head skips the history scan while preserving savepoints. A tracked native cursor lookup depends on the requested pin and its elmdb envelope. The adapter never opens a reserved tree.
 - Read-only verification distinguishes the checkpoint walked (`Verified.seq`) from the replayed snapshot (`Verified.visible`). A report's page count belongs to the checkpoint.
-- Sorted `get_many_with` batches share descents (#273). Direct `get_with` and `scan_with` callbacks can borrow inline bytes (#274). Overflow assembly and actor transfers can still allocate. The opening thread has a reader. Worker threads queue on a single actor.
+- Sorted `get_many_with` batches share descents (#273). Direct `get_with` and `scan_with` callbacks can borrow inline bytes (#274). Overflow assembly and actor transfers can still allocate. One actor thread does every write. The thread that opened the database reads for itself. What any other thread reads, a backup included, is served by up to four reader threads (`MAX_READER_THREADS`), each with its own `Db`, or its own `ReadOnly` if the database was opened read-only.
 - A tracked read overlapping a maintenance change can receive `WRITE_CONFLICT` on upgrade. A maintenance marker does not remove a dependency. Retry only where the entire operation is safe to replay. The [apack-state commit path](https://github.com/apackdev/apack-state/blob/634de9ed/host/index.ts#L1476-L1498) can stop on a failed commit.
 - Elmdb owns the tree manifest and cursor envelopes, checks native cursors with `Snap::cursor` and uses `Db::changes_floor` for feed maintenance. [API decisions §14](api-decisions.md) describes the deletion watermark and retention policy.
 - `Db::restored` reports recovery. `Tx::load`, `drop_tree` and `plant` support atomic replacement. Durability receipts use `Db::durable` and `Db::wait_durable`.
@@ -183,7 +183,7 @@ The out weight of a node is kept by adding and subtracting, so that a changed li
 | 40 bytes, global budget | 9 bytes, entity key | Existing unversioned budget indexes | Requires a reader with global budget support |
 | 41 bytes, global budget and v1 tag | 11 bytes, inverted residual bucket then entity key | Existing bucketed indexes | Requires v1 for metadata and queue access |
 | 49 bytes, v2 preview | 11 bytes, bucketed | Unmerged #380 preview only | Rebuild the index before use with v3 |
-| 49 bytes plus 8 per occupied slot, v3 | 11 bytes, bucketed | New or rebuilt indexes | Requires a reader that understands `RankCellsV3Ready` |
+| 49 bytes plus 8 per occupied slot, v3. The tag is 3, or 4 until a drain has settled scores | 11 bytes, bucketed | New or rebuilt indexes | Requires a reader that understands `RankCellsV3Ready` |
 
 [Score cells](../../crates/elmdb-projections/src/rank/cells.rs) round the sortable score to nine mantissa bits, a precision fixed by the format from the default tolerance. A correction inside a cell updates the node and preserves its original physical order key. An unmarked group supports direct Top-K and ordinal seeks. For marked groups, reads fetch exact scores in batches of 32 and keep the best remaining rows at the page boundary. Up to 64 reciprocal rank fusion contenders can share a prefix count and scan per marked cell.
 

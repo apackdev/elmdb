@@ -80,29 +80,14 @@ impl<'a, 's> ReadView<'a, 's> {
         }
     }
 
-    /// Reads edges for `ext_id` within this pinned snapshot.
+    /// Reads edges for `ext_id` within this pinned snapshot. With [`EdgeDir::Both`], a link of the entity to itself
+    /// is one edge.
     pub fn get_edges(&self, ext_id: &str, rel_kind: Option<&str>, dir: EdgeDir) -> Result<Vec<StoredEdge>> {
         let dbs = self.eng.dbs();
-        let mut out = Vec::new();
         match self.txn {
-            ReadViewTxn::Direct(ro) => {
-                if matches!(dir, EdgeDir::Out | EdgeDir::Both) {
-                    out.extend(read_relations_out_in_txn(ro, self.schema, &dbs, ext_id, rel_kind)?);
-                }
-                if matches!(dir, EdgeDir::In | EdgeDir::Both) {
-                    out.extend(read_relations_in_in_txn(ro, self.schema, &dbs, ext_id, rel_kind)?);
-                }
-            }
-            ReadViewTxn::Active(tx) => {
-                if matches!(dir, EdgeDir::Out | EdgeDir::Both) {
-                    out.extend(read_relations_out_in_txn(tx, self.schema, &dbs, ext_id, rel_kind)?);
-                }
-                if matches!(dir, EdgeDir::In | EdgeDir::Both) {
-                    out.extend(read_relations_in_in_txn(tx, self.schema, &dbs, ext_id, rel_kind)?);
-                }
-            }
+            ReadViewTxn::Direct(ro) => read_edges_in_txn(ro, self.schema, &dbs, ext_id, rel_kind, dir, None),
+            ReadViewTxn::Active(tx) => read_edges_in_txn(tx, self.schema, &dbs, ext_id, rel_kind, dir, None),
         }
-        Ok(out)
     }
 
     /// Reads edges for `ext_id` with resolved endpoint string IDs within this pinned snapshot.
@@ -453,35 +438,18 @@ impl Database {
         retry_on_snapshot_expired(|| eng.get_field(ext_id, field_name))
     }
 
-    /// Reads edges for `ext_id` inside ONE single pinned snapshot (or active txn).
+    /// Reads edges for `ext_id` inside ONE single pinned snapshot (or active txn). With [`EdgeDir::Both`], a link of
+    /// the entity to itself is one edge.
     pub fn get_edges(&self, ext_id: &str, rel_kind: Option<&str>, dir: EdgeDir) -> Result<Vec<StoredEdge>> {
         let eng = self.enter_op()?;
         if self.has_active_txn() {
             return self.with_active_ctx(|ctx| {
-                let dbs = ctx.dbs();
-                let mut out = Vec::new();
-                if matches!(dir, EdgeDir::Out | EdgeDir::Both) {
-                    out.extend(read_relations_out_in_txn(ctx.txn(), ctx.schema(), &dbs, ext_id, rel_kind)?);
-                }
-                if matches!(dir, EdgeDir::In | EdgeDir::Both) {
-                    out.extend(read_relations_in_in_txn(ctx.txn(), ctx.schema(), &dbs, ext_id, rel_kind)?);
-                }
-                Ok(out)
+                read_edges_in_txn(ctx.txn(), ctx.schema(), &ctx.dbs(), ext_id, rel_kind, dir, None)
             });
         }
         self.forbid_same_path_other_handle_read("getEdges")?;
         retry_on_snapshot_expired(|| {
-            eng.with_read_pinned(|ro, schema| {
-                let dbs = eng.dbs();
-                let mut out = Vec::new();
-                if matches!(dir, EdgeDir::Out | EdgeDir::Both) {
-                    out.extend(read_relations_out_in_txn(ro, schema, &dbs, ext_id, rel_kind)?);
-                }
-                if matches!(dir, EdgeDir::In | EdgeDir::Both) {
-                    out.extend(read_relations_in_in_txn(ro, schema, &dbs, ext_id, rel_kind)?);
-                }
-                Ok(out)
-            })
+            eng.with_read_pinned(|ro, schema| read_edges_in_txn(ro, schema, &eng.dbs(), ext_id, rel_kind, dir, None))
         })
     }
 
@@ -564,6 +532,27 @@ pub(super) fn read_canonical_row_resolved_in_txn<R: KvRead>(
     }))
 }
 
+fn read_edges_in_txn<R: KvRead>(
+    ro: &R,
+    schema: &CompiledSchema,
+    dbs: &elmdb_engine::SystemDbs,
+    ext_id: &str,
+    rel_kind: Option<&str>,
+    dir: EdgeDir,
+    target: Option<EntityKey>,
+) -> Result<Vec<StoredEdge>> {
+    let mut edges = match dir {
+        EdgeDir::In => Vec::new(),
+        EdgeDir::Out | EdgeDir::Both => read_relations_out_filtered_in_txn(ro, schema, dbs, ext_id, rel_kind, target)?,
+    };
+    if matches!(dir, EdgeDir::In | EdgeDir::Both) {
+        let incoming = read_relations_in_filtered_in_txn(ro, schema, dbs, ext_id, rel_kind, target)?;
+        // Only a link of the entity to itself is among the outgoing ones already.
+        edges.extend(incoming.into_iter().filter(|edge| dir == EdgeDir::In || edge.src != edge.dst));
+    }
+    Ok(edges)
+}
+
 pub(super) fn read_canonical_edges_resolved_in_txn<R: KvRead>(
     ro: &R,
     schema: &CompiledSchema,
@@ -580,20 +569,7 @@ pub(super) fn read_canonical_edges_resolved_in_txn<R: KvRead>(
         },
         None => None,
     };
-    let mut raw = Vec::new();
-    if matches!(dir, EdgeDir::Out | EdgeDir::Both) {
-        raw.extend(read_relations_out_filtered_in_txn(ro, schema, dbs, ext_id, rel_kind, target_key)?);
-    }
-    if matches!(dir, EdgeDir::In | EdgeDir::Both) {
-        let in_edges = read_relations_in_filtered_in_txn(ro, schema, dbs, ext_id, rel_kind, target_key)?;
-        if !raw.is_empty() {
-            // `raw` is non-empty only when `dir == EdgeDir::Both`; deduplicate self-loops (`src == dst`).
-            let seen: FxHashSet<RelKey> = raw.iter().map(|e| e.key).collect();
-            raw.extend(in_edges.into_iter().filter(|e| !seen.contains(&e.key)));
-        } else {
-            raw.extend(in_edges);
-        }
-    }
+    let raw = read_edges_in_txn(ro, schema, dbs, ext_id, rel_kind, dir, target_key)?;
     let mut needed: Vec<EntityKey> = Vec::with_capacity(raw.len().saturating_mul(2));
     for e in &raw {
         needed.push(e.src);
@@ -635,6 +611,31 @@ pub(super) fn read_canonical_edges_resolved_in_txn<R: KvRead>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_link_of_an_entity_to_itself_is_one_edge_in_every_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path(), OpenOptions { unsafe_test_no_sync: true, ..Default::default() }).unwrap();
+        let schema = serde_json::json!({ "types": { "Doc": { "fields": {} } }, "relations": { "sees": {} } });
+        db.set_schema(&serde_json::from_value(schema).unwrap()).unwrap();
+        let ext = |id: &str| EntityTarget::ExternalId(id.into());
+        let create =
+            |id: &str| WireOp::Create { type_name: "Doc".into(), external_id: Some(id.into()), fields: Vec::new() };
+        let link = |from: &str, to: &str| WireOp::Link {
+            rel_kind: "sees".into(),
+            source: ext(from),
+            target: ext(to),
+            weight: None,
+            info: None,
+        };
+        db.execute_batch(&[create("a"), create("b"), link("a", "a"), link("a", "b"), link("b", "a")]).unwrap();
+        for (dir, count) in [(EdgeDir::Out, 2), (EdgeDir::In, 2), (EdgeDir::Both, 3)] {
+            let edges = || db.get_edges("a", None, dir).map(|edges| edges.len());
+            assert_eq!(edges().unwrap(), count, "{dir:?}");
+            assert_eq!(db.transact_scoped(TransactOptions::default(), edges).unwrap(), count, "{dir:?}");
+            assert_eq!(db.read_scoped(|view| view.get_edges("a", None, dir)).unwrap().len(), count, "{dir:?}");
+        }
+    }
 
     #[test]
     fn a_feed_read_that_names_no_type_is_refused_in_every_scope() {

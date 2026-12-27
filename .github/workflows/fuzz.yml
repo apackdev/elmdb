@@ -1,0 +1,103 @@
+# The fuzz targets (`fuzz/fuzz_targets`), each run for twenty minutes: weekly, and on a dispatch. ci.yml only compiles
+# them (`cargo xtask check-fuzz-compile`).
+#
+# Each is built with AddressSanitizer, debug assertions and overflow checks, which is what `cargo fuzz` does by default.
+# A run starts from the inputs that the last run on main kept, its `fuzz-corpus-<target>` artifact, and keeps its own
+# for the next one, even where it ends in a crash. They are an artifact and not a cache because the repository's caches
+# fill GitHub's limit within days, and one that is used once a week would be evicted. A run on another branch starts
+# from main's inputs too, and no run reads what it leaves.
+#
+# An input that crashes a target fails the run and is its `fuzz-crash-<target>-attempt-<n>` artifact. With that file:
+#
+#   cargo +nightly fuzz run <target> <file>          # the crash again
+#   cargo +nightly fuzz tmin <target> <file>         # a smaller input that still crashes
+name: fuzz
+
+on:
+  schedule:
+    - cron: "13 6 * * 6"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  targets:
+    name: list the fuzz targets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      targets: ${{ steps.list.outputs.targets }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # From the manifest, so that a new target runs with no change here
+      - id: list
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, tomllib
+          with open("fuzz/Cargo.toml", "rb") as manifest:
+              targets = [target["name"] for target in tomllib.load(manifest)["bin"]]
+          print(f"targets={json.dumps(targets)}")
+          PY
+
+  fuzz:
+    name: fuzz (${{ matrix.target }})
+    needs: targets
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJson(needs.targets.outputs.targets) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+    env:
+      TARGET: ${{ matrix.target }}
+      # As in sanitizers.yml: LeakSanitizer reports parking_lot's globals
+      ASAN_OPTIONS: detect_leaks=0
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: install nightly toolchain
+        run: rustup toolchain install nightly --profile minimal
+      - run: cargo +nightly install cargo-fuzz --version 0.13.2 --locked
+      # Only what this repository's own runs on main kept: a fork's run can give an artifact any name
+      - id: corpus
+        name: fetch the inputs that the last run on main kept
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p "fuzz/corpus/$TARGET"
+          run=$(gh api "repos/$GH_REPO/actions/artifacts?name=fuzz-corpus-$TARGET&per_page=100" --jq '
+            [.artifacts[] | select((.expired | not) and .workflow_run.head_branch == "main"
+              and .workflow_run.head_repository_id == .workflow_run.repository_id)]
+            | max_by(.created_at) | .workflow_run.id // empty')
+          if [ -n "$run" ]; then
+            gh run download "$run" --name "fuzz-corpus-$TARGET" --dir "fuzz/corpus/$TARGET"
+          fi
+          echo "$(find "fuzz/corpus/$TARGET" -type f | wc -l) inputs, from run ${run:-(none)}"
+      # An input that takes a minute is a hang, and is reported as a crash
+      - name: fuzz for twenty minutes
+        run: cargo +nightly fuzz run "$TARGET" -- -max_total_time=1200 -timeout=60 -print_final_stats=1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always() && steps.corpus.outcome == 'success'
+        with:
+          name: fuzz-corpus-${{ matrix.target }}
+          path: fuzz/corpus/${{ matrix.target }}
+          retention-days: 90
+          overwrite: true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: failure()
+        with:
+          name: fuzz-crash-${{ matrix.target }}-attempt-${{ github.run_attempt }}
+          path: fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore

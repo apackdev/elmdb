@@ -158,7 +158,7 @@ fn kinds_agree(a: &FieldKind, b: &FieldKind) -> bool {
     }
 }
 
-fn kind_name(kind: &FieldKind) -> String {
+pub(super) fn kind_name(kind: &FieldKind) -> String {
     const MAX_NAMED_MEMBERS: usize = 12;
     match kind {
         FieldKind::String => "string".into(),
@@ -230,11 +230,12 @@ pub(super) fn resolve_field_def<'a>(
         .iter()
         .filter(|ty| scope.includes(ty.id))
         // Live declarations take precedence for literal coercion, but an
-        // unscoped source can still return archived types. A shorter layout
-        // may have the right name in another slot and no entry at `slot`.
+        // unscoped source can still return archived types, and a type's rows
+        // go on showing a field that it dropped. A shorter layout may have
+        // the right name in another slot and no entry at `slot`.
         .any(|ty| match ty.field_by_id(slot) {
             Some(f) => f.archived || f.name != field,
-            None => ty.field_by_name(field).is_some(),
+            None => ty.shown_field(field).is_some(),
         })
     {
         let binding = schema.query_field(field).ok_or_else(|| {

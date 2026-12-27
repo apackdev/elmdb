@@ -1196,3 +1196,82 @@ fn a_posting_key_with_bytes_to_spare_is_corrupt() {
     let refused = cursor.block_end_covering(&ro, db, EntityKey(2 * 128)).unwrap_err();
     assert_eq!(refused.code, ErrorCode::Corrupted);
 }
+
+/// The words of `text`, as an index stores them.
+fn words(text: &str) -> Vec<String> {
+    analyze_text(text).into_iter().map(|token| token.term).collect()
+}
+
+/// charabia gives characters whose script it doesn't know the script next to them, such as digits, the ligature `ﬁ`, the
+/// `ʻ` of `ʻokina` and Greek letters with a breathing. The words are the same ones beside any other word.
+#[test]
+fn words_read_the_same_beside_any_script() {
+    let one_word =
+        ["3d", "4k", "12ab", "3печать", "2x4", "2024年", "100万円", "5번방", "ﬁnal", "ʻokina", "ἀρχή", "ᾠδή", "ὁ"];
+    let several = ["٣d", "3ab漢字", "東京3x東京", "3.5倍", "3D-модель", "x3 y4", "🙂hello 7", "ﬁnalCut", "2024 год"];
+    for before in ["print", "печать", "프린트", "אבג", "年", "42"] {
+        for text in one_word.iter().chain(&several) {
+            for (first, second) in [(before, *text), (*text, before)] {
+                let mut expected = analyze_text(first);
+                let (words, bytes) = (expected.iter().map(|token| token.position + token.width).max(), first.len() + 1);
+                expected.extend(analyze_text(second).into_iter().map(|token| AnalyzedToken {
+                    position: token.position + words.unwrap(),
+                    byte_start: token.byte_start + bytes,
+                    byte_end: token.byte_end + bytes,
+                    ..token
+                }));
+                assert_eq!(analyze_text(&format!("{first} {second}")), expected, "{first} {second}");
+            }
+        }
+    }
+    for text in one_word {
+        assert_eq!(words(text).len(), 1, "{text}");
+    }
+    assert_eq!(words("печать ﬁnal"), ["печать", "final"]);
+    assert_eq!(words("печать 3d на 4k или 5g, 60 fps"), ["печать", "3d", "на", "4k", "или", "5g", "60", "fps"]);
+    assert_eq!(words("печать ٣d"), ["печать", "٣", "d"], "by itself, too, charabia cuts it");
+    assert_eq!(words("печать 3 d"), ["печать", "3", "d"]);
+    // A word too long to be stored is none in either place.
+    let long = format!("3{}", "d".repeat(MAX_TERM_BYTES));
+    assert_eq!(words(&long), words(&format!("печать {long}"))[1..]);
+}
+
+#[test]
+fn a_stored_text_that_another_zstd_compressed_is_the_same() {
+    let words = (0..4000).map(|i| (format!("word{i:05}"), 1, vec![(0, words_at(&[i]))])).collect();
+    let doc = StoredDoc { weighted_doc_len: 4000, field_lens: vec![4000], terms: words };
+    let stored = doc.encode().unwrap();
+    assert_eq!(stored[0], DOC_ZSTD);
+    let raw = zstd::bulk::decompress(&stored[5..], MAX_DOC_BYTES).unwrap();
+    let mut other = stored[..5].to_vec();
+    other.extend(zstd::bulk::compress(&raw, 19).unwrap());
+    assert_ne!(stored, other);
+    let key = doc_key(EntityKey(1));
+    assert!(same_value(&key, &stored, &other));
+    let uncompressed: Vec<u8> = std::iter::once(DOC_RAW).chain(raw).collect();
+    assert!(same_value(&key, &stored, &uncompressed));
+
+    let mut changed = doc.clone();
+    changed.terms[7].1 = 2;
+    assert!(!same_value(&key, &stored, &changed.encode().unwrap()));
+    assert!(!same_value(&key, &stored, &stored[..stored.len() - 1]), "damage is not the same");
+    assert!(!same_value(&block_key("word", 0), &stored, &other), "other entries hold no compressed text");
+    assert!(same_value(&block_key("word", 0), &stored, &stored));
+}
+
+#[test]
+fn a_scan_for_the_largest_frequency_ends_at_one_that_none_exceeds() {
+    use elmdb_sim::{SimKvConfig, SimKvStore};
+    use elmdb_storage::{DbFlags, KvStore as _};
+    let store = SimKvStore::new(SimKvConfig::default());
+    let mut txn = store.begin_write().unwrap();
+    let db = txn.open_subdb("words", DbFlags::DEFAULT).unwrap();
+    for (bucket, weighted_tf) in [(0, 2), (1, 5), (2, 9)] {
+        let block = PostingBlock { max_weighted_tf: weighted_tf, postings: vec![Posting { offset: 0, weighted_tf }] };
+        txn.put(db, &block_key("word", bucket), &block.encode()).unwrap();
+    }
+    for (most, found) in [(1, 2), (2, 2), (3, 5), (5, 5), (6, 9), (9, 9), (20, 9)] {
+        assert_eq!(max_tf_from_blocks(&txn, db, "word", most).unwrap(), found, "at most {most}");
+    }
+    assert_eq!(max_tf_from_blocks(&txn, db, "wor", 9).unwrap(), 0);
+}

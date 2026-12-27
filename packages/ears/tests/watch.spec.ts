@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import * as vm from 'node:vm';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -197,7 +198,7 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
     expect(snapshots).toHaveLength(3); // rows changed (title changed)
     expect(counts).toEqual([0, 1]); // count stayed 1 -> deduplicated!
 
-    // Real cross-process commit caught up via persisted commit_log
+    // Real cross-process commit caught up from the storage journal
     execFileSync(
       process.execPath,
       [
@@ -273,8 +274,12 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
 
   it('gives every query watch callback its handle, so that even the first delivery can stop the watch', () => {
     const clock = createFakeClock();
-    const engine = createEarsEngine({ database: temps.open({ schema: watchSchema }).database, clock });
-    engine.create('Task', { title: 'a', done: false }, 'a');
+    const schema: Schema = {
+      types: { Task: { fields: { title: { type: 'string' }, at: { type: 'timestamp' } } } },
+      relations: {},
+    };
+    const engine = createEarsEngine({ database: temps.open({ schema }).database, clock });
+    engine.create('Task', { title: 'a', at: new Date(1) }, 'a');
     const tasks = engine.query.of('Task');
     const heard: string[] = [];
     const stopFirst = (name: string) => (answer: unknown, watch: WatchHandle): void => {
@@ -287,7 +292,7 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
       tasks.watch(stopFirst('rows')),
       tasks.filterLocal(() => true).watch(stopFirst('local')),
       tasks.watchIds(stopFirst('ids')),
-      tasks.recency('done', { nowMs: 1, halfLifeMs: 1 }).watchHits(stopFirst('hits')),
+      tasks.recency('at', { nowMs: 1, halfLifeMs: 1 }).watchHits(stopFirst('hits')),
       tasks.watchCount(stopFirst('count')),
     ];
     expect(watches.map(watch => watch.active)).toEqual([false, false, false, false, false]);
@@ -295,7 +300,7 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
     // A later delivery gets the handle that watch() returned.
     const handles: WatchHandle[] = [];
     const lasting = tasks.watchCount((_count, watch) => { handles.push(watch); });
-    engine.create('Task', { title: 'b', done: false }, 'b');
+    engine.create('Task', { title: 'b', at: new Date(2) }, 'b');
     clock.advance(1000);
     expect(handles).toEqual([lasting, lasting]);
     lasting.stop();
@@ -668,19 +673,19 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
       expect(w2Errors).toHaveLength(1);
     }
 
-    // 2. Handle-fatal PANICKED or CLOSED thrown directly from nextDueWatch (pump-level read)
+    // 2. Handle-fatal PANICKED or CLOSED thrown directly from tickWatches (pump-level read)
     //    must also fail-stop, notify every active watch's onError, clear timers, and fire onSettled!
     for (const pumpCode of ['PANICKED', 'CLOSED'] as const) {
       const clock = createFakeClock(30_000);
       const handle = temps.open({ schema: watchSchema });
       const realDb = handle.database;
-      let latchNextDue = false;
+      let latchTick = false;
       const wrappedDb = new Proxy(realDb, {
         get(target, prop, receiver) {
           const value = Reflect.get(target, prop, receiver);
           if (typeof value !== 'function') return value;
           return (...args: unknown[]) => {
-            if (latchNextDue && (prop === 'nextDueWatch' || prop === 'watchesSettled' || prop === 'tickWatches')) {
+            if (latchTick && (prop === 'watchesSettled' || prop === 'tickWatches')) {
               throw new EarsError(pumpCode, `pump-level ${pumpCode}`);
             }
             return (value as (...a: unknown[]) => unknown).apply(target, args);
@@ -699,7 +704,7 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
       engine.watches.onSettled(() => {
         settled++;
       });
-      latchNextDue = true;
+      latchTick = true;
       clock.advance(10);
       expect(errs).toHaveLength(1);
       expect(errs[0]!.code).toBe(pumpCode);
@@ -761,6 +766,55 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
 
     wDecl.stop();
     wImp.stop();
+  });
+
+  it('delivers a filterLocal watch when only a date or bytes change, whatever realm made the values', () => {
+    const noteSchema: Schema = {
+      types: { Note: { fields: { at: { type: 'timestamp' }, raw: { type: 'bytes' } } } },
+      relations: {},
+    };
+    // Jest runs a test in a realm of its own, while the native module makes its values in Node's.
+    const foreign = vm.runInNewContext('({ date: (ms) => new Date(ms), bytes: (list) => Uint8Array.from(list) })') as {
+      date(ms: number): Date;
+      bytes(list: Uint8Array): Uint8Array;
+    };
+    const fromOutside = (value: unknown): unknown => {
+      if (value instanceof Date) return foreign.date(value.getTime());
+      if (value instanceof Uint8Array) return foreign.bytes(value);
+      if (Array.isArray(value)) return value.map(fromOutside);
+      if (typeof value !== 'object' || value === null) return value;
+      return Object.fromEntries(Object.entries(value).map(([key, held]) => [key, fromOutside(held)]));
+    };
+    const answering = new Set<string | symbol>(['registerWatch', 'rerunWatch', 'rerunStoredWatch', 'drainDueWatch']);
+    const valuesFromOutside = (database: EarsDatabase): EarsDatabase => new Proxy(database, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop, target) as unknown;
+        if (typeof value !== 'function') return value;
+        const call = (value as (...args: unknown[]) => unknown).bind(target);
+        return answering.has(prop) ? (...args: unknown[]) => fromOutside(call(...args)) : call;
+      },
+    });
+    for (const inside of [true, false]) {
+      const { database } = temps.open({ schema: noteSchema });
+      const clock = createFakeClock(45_000);
+      const engine = createEarsEngine({ database: inside ? database : valuesFromOutside(database), clock });
+      engine.create('Note', { at: new Date(1), raw: new Uint8Array([1]) }, 'n');
+      const seen: Array<readonly [at: number, raw: string]> = [];
+      using watch = engine.query.of('Note').filterLocal(() => true).watch((rows) => {
+        const { at, raw } = rows[0]!.fields as { at: Date; raw: Uint8Array };
+        expect([at instanceof Date, raw instanceof Uint8Array]).toEqual([inside, inside]);
+        seen.push([at.getTime(), String(raw)]);
+      }, { minGapMs: 0 });
+      engine.patch('n', { at: new Date(2) });
+      clock.advance(20);
+      engine.patch('n', { raw: new Uint8Array([2]) });
+      clock.advance(20);
+      // The same values again are no change.
+      engine.patch('n', { at: new Date(2), raw: new Uint8Array([2]) });
+      clock.advance(20);
+      expect(seen).toEqual([[1, '1'], [2, '1'], [2, '2']]);
+      expect(watch.active).toBe(true);
+    }
   });
 
   it('PR #268 Batch 3: #computeNextDelay & register watchesSettled route fatal/CLOSED errors and settle onSettled (3.3)', () => {
@@ -910,7 +964,7 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
     expect(engine.watches.settled()).toBe(true);
     w.stop();
 
-    // 2. Throwing clock.now() right after nextDueWatch() calls abortWatchRun so watch never wedges!
+    // 2. Throwing clock.now() right after beginWatchRun() calls abortWatchRun so watch never wedges!
     const baseClock = createFakeClock(80_000);
     let armClockThrowOnce = true;
     let throwOnNextNow = false;
@@ -930,14 +984,14 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
     let abortCalls = 0;
     const wrappedDb2 = new Proxy(rawDb2, {
       get(target, prop, receiver) {
-        if (prop === 'nextDueWatch') {
-          return (nowMs: number, elapsedMs: number) => {
-            const res = target.nextDueWatch(nowMs, elapsedMs);
-            if (armClockThrowOnce && res.watchId !== undefined) {
+        if (prop === 'beginWatchRun') {
+          return (watchId: number) => {
+            const began = target.beginWatchRun(watchId);
+            if (armClockThrowOnce && began) {
               armClockThrowOnce = false;
               throwOnNextNow = true;
             }
-            return res;
+            return began;
           };
         }
         if (prop === 'abortWatchRun') {
@@ -960,7 +1014,7 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
     const w2 = engine2.query.of('Task').watchCount((c) => counts2.push(c), { minGapMs: 0, adaptiveMultiplier: 0 });
     expect(counts2).toEqual([0]);
     engine2.create('Task', { title: 'after-clock-throw', done: false });
-    // Run flushSync once: nextDueWatch succeeds, then clock.now() at runStart throws -> abortWatchRun runs!
+    // Run flushSync once: beginWatchRun succeeds, then clock.now() at runStart throws -> abortWatchRun runs!
     baseClock.advance(10);
     engine2.watches.flushSync(baseClock.now());
     expect(abortCalls).toBe(1);
@@ -1373,6 +1427,191 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
     w6.stop();
   });
 
+  it('runs all due watches from one list, with an observer or a second engine, and keeps their order', () => {
+    for (const shared of [false, true]) {
+      const clock = createFakeClock();
+      const { database } = temps.open({ schema: watchSchema });
+      const native = countNativeCalls(database);
+      const engine = createEarsEngine({ database, clock, ...(!shared && { observer: { start: () => () => {} } }) });
+      const other = createEarsEngine({ database, clock });
+      const theirs: number[] = [];
+      if (shared) other.query.of('Task').watchCount((count) => theirs.push(count), { minGapMs: 0, adaptiveMultiplier: 0 });
+      const ran: number[] = [];
+      const watches = Array.from({ length: 200 }, (_, i) => engine.query.of('Task').watchCount(() => {
+        ran.push(i);
+        // One that is stopped while it is in the list doesn't run, and one that a callback makes due again does.
+        if (i === 10) watches[20]!.stop();
+        if (i === 199 && ran.length < 300) engine.create('Task', { title: 'again', done: false });
+      }, { immediate: false, minGapMs: 0, adaptiveMultiplier: 0 }));
+      engine.create('Task', { title: 'a', done: false });
+      native.reset();
+      engine.watches.flushSync();
+      const once = Array.from({ length: 200 }, (_, i) => i).filter((i) => i !== 20);
+      expect(ran).toEqual([...once, ...once]);
+      expect(native.calls['beginWatchRun']).toBe(398);
+      // As many as there are lists, and some to find that nothing is left.
+      expect(native.calls['tickWatches']).toBeLessThan(10);
+      expect(theirs).toEqual(shared ? [0] : []);
+      clock.advance(10);
+      expect(theirs).toEqual(shared ? [0, 2] : []);
+      expect(engine.watches.settled()).toBe(true);
+    }
+  });
+
+  it('does not look at all watches again for each run of a single engine with many', () => {
+    for (const watches of [20, 600]) {
+      const clock = createFakeClock();
+      const database = temps.open({ schema: watchSchema }).database as EarsDatabase & { drainDueWatch(...args: unknown[]): unknown };
+      let calls = 0;
+      const { drainDueWatch } = database;
+      database.drainDueWatch = (...args) => {
+        calls++;
+        return drainDueWatch.apply(database, args);
+      };
+      const engine = createEarsEngine({ database, clock });
+      const ran: number[] = [];
+      for (let i = 0; i < watches; i++) {
+        engine.query.of('Task').watchCount(() => ran.push(i), { immediate: false, minGapMs: 0, adaptiveMultiplier: 0 });
+      }
+      engine.create('Task', { title: 'a', done: false });
+      engine.watches.flushSync();
+      expect(ran).toEqual(Array.from({ length: watches }, (_, i) => i));
+      expect(engine.watches.settled()).toBe(true);
+      expect(calls).toBeLessThan(50);
+    }
+  });
+
+  it('runs healthy watches once each beside many that fail, without asking for the due ones after each failure', () => {
+    const clock = createFakeClock();
+    const { database } = temps.open({ schema: watchSchema });
+    const native = countNativeCalls(database);
+    const failing = new Set<number>();
+    const rerun = database.rerunWatch.bind(database);
+    database.rerunWatch = (watchId, ...rest) => {
+      if (failing.has(watchId)) throw new EarsError('IO', 'disk unplugged');
+      return rerun(watchId, ...rest);
+    };
+    const errors: string[] = [];
+    const engine = createEarsEngine({ database, clock, onWatchError: (error) => errors.push(error.message) });
+    const counts = Array.from({ length: 100 }, () => [] as number[]);
+    counts.forEach((seen, i) => {
+      const watch = engine.query.of('Task').watchCount((count) => seen.push(count), { minGapMs: 0, adaptiveMultiplier: 0 });
+      if (i % 2 === 0) failing.add(watch.id);
+    });
+    engine.create('Task', { title: 'a', done: false });
+    native.reset();
+    engine.watches.flushSync();
+    expect(errors).toHaveLength(50);
+    expect(counts.filter((seen) => seen.length === 2)).toHaveLength(50);
+    expect(native.calls['tickWatches']).toBeLessThan(10);
+    failing.clear();
+    clock.advance(100);
+    expect(counts.every((seen) => seen.join() === '0,1')).toBe(true);
+    expect(errors).toHaveLength(50);
+  });
+
+  it('goes on with watches when the clock is set back or ahead, and does not wait for it to return', () => {
+    const minute = 60_000;
+    const day = 24 * 60 * minute;
+    // Each clock is off by the first amount for a while, and by the second from then on.
+    const steps: Record<string, readonly [first: number, then: number]> = {
+      'back by 40 s': [-40_000, -40_000],
+      'back by 2 h': [-120 * minute, -120 * minute],
+      'back to 1970': [-10 * day, -10 * day],
+      'ahead by a day, and back': [day, 0],
+      'far past every date, and back': [Number.MAX_SAFE_INTEGER, 0],
+      'far past every date for good': [Number.MAX_SAFE_INTEGER / 2, Number.MAX_SAFE_INTEGER / 2],
+    };
+    for (const [name, [first, then]] of Object.entries(steps)) {
+      const base = createFakeClock(10 * day);
+      let offBy = 0;
+      const clock: EarsClock = { now: () => base.now() + offBy, setTimeout: base.setTimeout, clearTimeout: base.clearTimeout };
+      const { database } = temps.open({ schema: watchSchema });
+      const engine = createEarsEngine({ database, clock });
+      const counts: number[] = [];
+      using watch = engine.query.of('Task').watchCount((count) => counts.push(count), { minGapMs: 100, adaptiveMultiplier: 0 });
+      const add = (): void => { engine.create('Task', { title: 't', done: false }); };
+      base.advance(100);
+      add();
+      base.advance(100);
+      expect(counts, name).toEqual([0, 1]);
+
+      offBy = first;
+      add();
+      base.advance(200);
+      offBy = then;
+      add();
+      base.advance(200);
+      add();
+      base.advance(200);
+      expect(counts, name).toEqual([0, 1, 2, 3, 4]);
+
+      // A time passed to flushSync() is one of this clock, wherever it stands.
+      add();
+      expect(engine.watches.flushSync(clock.now()), name).toBe(1);
+      add();
+      expect(engine.watches.flushSync(clock.now() + 99), name).toBe(0);
+      expect(engine.watches.flushSync(clock.now() + 100), name).toBe(1);
+      expect(counts, name).toEqual([0, 1, 2, 3, 4, 5, 6]);
+      expect([watch.active, engine.watches.settled(), base.pendingTimers], name).toEqual([true, true, 0]);
+    }
+  });
+
+  it('lets the database time a run, and does not charge a run with the cost of the one before', () => {
+    // An observer or an adapter turns off the native call that does all in one.
+    for (const method of ['rerunStoredWatch', 'rerunWatch'] as const) {
+      const clock = createFakeClock();
+      const database = temps.open({ schema: watchSchema }).database as EarsDatabase & {
+        rerunStoredWatch(watchId: number, nowMs: number, costMs?: number): ReturnType<EarsDatabase['rerunWatch']>;
+      };
+      const costs: Array<number | null | undefined> = [];
+      const { rerunStoredWatch, rerunWatch } = database;
+      if (method === 'rerunStoredWatch') {
+        database.rerunStoredWatch = (watchId, nowMs, costMs) => {
+          costs.push(costMs);
+          clock.advance(500);
+          return rerunStoredWatch.call(database, watchId, nowMs, costMs);
+        };
+      } else {
+        database.rerunWatch = (watchId, spec, nowMs, costMs) => {
+          costs.push(costMs);
+          clock.advance(500);
+          return rerunWatch.call(database, watchId, spec, nowMs, costMs);
+        };
+      }
+      const engine = createEarsEngine({ database, clock, observer: { start: () => () => {} } });
+      const counts: number[] = [];
+      engine.query.of('Task').watchCount((count) => counts.push(count));
+      for (const title of ['a', 'b', 'c']) {
+        engine.create('Task', { title, done: false });
+        clock.advance(10_000);
+      }
+      expect(counts).toEqual([0, 1, 2, 3]);
+      expect(costs, method).toEqual([undefined, undefined, undefined]);
+    }
+  });
+
+  it('does not make a watch wait for days when the clock is set ahead during its run', () => {
+    const base = createFakeClock(50_000);
+    let offBy = 0;
+    let jump = 0;
+    const { database } = temps.open({ schema: watchSchema });
+    const engine = createEarsEngine({
+      database,
+      clock: { now: () => base.now() + offBy, setTimeout: base.setTimeout, clearTimeout: base.clearTimeout },
+      observer: { start: (op) => () => { if (op.watch) offBy += jump; } },
+    });
+    const counts: number[] = [];
+    using _watch = engine.query.of('Task').watchCount((count) => counts.push(count));
+    jump = 24 * 60 * 60 * 1000;
+    for (let i = 0; i < 3; i++) {
+      engine.create('Task', { title: 't', done: false });
+      base.advance(5 * 60_000);
+      jump = 0;
+    }
+    expect(counts).toEqual([0, 1, 2, 3]);
+  });
+
   it('Stack 4: per-handle watch ownership isolates sibling engines, TimerSlot survives sync clocks, and openEngine wakes cross-process automatically', async () => {
     // 1. Two `createEarsEngine` instances sharing ONE `Database`: second engine draining or stopping
     //    MUST NEVER unregister or disturb the first engine's watches!
@@ -1605,10 +1844,10 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
     let failTick = false;
     const flakyDb = new Proxy(handle2.database, {
       get(target, prop) {
-        if (prop === 'nextDueWatch') {
-          return (nowMs: number, elapsedMs: number) => {
+        if (prop === 'beginWatchRun') {
+          return (watchId: number) => {
             if (failTick) throw new EarsError('PANICKED', 'fatal pump failure');
-            return target.nextDueWatch(nowMs, elapsedMs);
+            return target.beginWatchRun(watchId);
           };
         }
         const val = Reflect.get(target, prop, target);
@@ -1655,8 +1894,8 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
     });
     expect(resolved).toBe(true);
 
-    // M1: Calling `watches.flushSync()` inside `engine.read()` triggers transient `READ_ONLY` on
-    // `rerunWatch`, and MUST NOT permanently unregister a dirty query watch!
+    // M1: Calling `watches.flushSync()` inside `engine.read()` is refused, and neither fails nor
+    // unregisters a dirty query watch.
     const handle4 = temps.open({ schema: watchSchema });
     const clock4 = createFakeClock(40_000);
     const errors4: EarsError[] = [];
@@ -1666,13 +1905,11 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
     expect(counts4).toEqual([0]);
     engine4.create('Task', { title: 't1', done: false });
     engine4.read(() => {
-      engine4.watches.flushSync();
+      expect(() => engine4.watches.flushSync()).toThrowError(expect.objectContaining({ code: 'INVALID_ARGUMENT' }));
     });
-    expect(errors4.some((e) => e.code === 'READ_ONLY')).toBe(true);
+    expect(errors4).toEqual([]);
     expect(qw4.active).toBe(true);
-    // Once outside `engine.read()` (and after the transient backoff window), the watch must still
-    // be registered and deliver the update cleanly!
-    clock4.advance(100);
+    // Once outside `engine.read()` the watch delivers the update, with no backoff to wait for.
     engine4.watches.flushSync();
     expect(counts4).toEqual([0, 1]);
     qw4.stop();

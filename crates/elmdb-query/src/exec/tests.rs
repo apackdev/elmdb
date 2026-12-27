@@ -471,7 +471,7 @@ fn estimate_conjunct_cost_covers_all_filter_variants() {
         raw_row_cache: FxHashMap::default(),
         visibility_cache: FxHashMap::default(),
         resolved_ext_ids: FxHashMap::default(),
-        collect_ext_ids: false,
+        ext_ids: Default::default(),
         cache_raw_rows: false,
         regex_cache: FxHashMap::default(),
         cached_strategy: None,
@@ -690,7 +690,7 @@ fn stack3_cached_strategy_cursor_prefix_hits_and_bounds() {
         raw_row_cache: FxHashMap::default(),
         visibility_cache: FxHashMap::default(),
         resolved_ext_ids: FxHashMap::default(),
-        collect_ext_ids: false,
+        ext_ids: Default::default(),
         cache_raw_rows: false,
         regex_cache: FxHashMap::default(),
         cached_strategy: Some(&strat),
@@ -2697,7 +2697,7 @@ fn try_bind_filtered_value_order_selects_matching_single_field_index() {
         raw_row_cache: FxHashMap::default(),
         visibility_cache: FxHashMap::default(),
         resolved_ext_ids: FxHashMap::default(),
-        collect_ext_ids: false,
+        ext_ids: Default::default(),
         cache_raw_rows: false,
         regex_cache: FxHashMap::default(),
         cached_strategy: None,
@@ -3235,7 +3235,7 @@ fn read_header_meta_caches_live_rows_and_skips_caching_trashed_rows() {
         raw_row_cache: FxHashMap::default(),
         visibility_cache: FxHashMap::default(),
         resolved_ext_ids: FxHashMap::default(),
-        collect_ext_ids: false,
+        ext_ids: Default::default(),
         cache_raw_rows: true,
         regex_cache: FxHashMap::default(),
         force_unoptimized: false,
@@ -3450,7 +3450,7 @@ fn eval_terminal_batch_fetch_cursor_field_fuzzy_dfa_and_rank_not_ready() {
             last_page_ordinal: 0,
             last_emitted_pair: None,
             last_cursor_field_value: None,
-            collect_ext_ids: false,
+            ext_ids: Default::default(),
             resolved_ext_ids: FxHashMap::default(),
         };
         let _ = eval_terminal(
@@ -3535,7 +3535,7 @@ fn eval_terminal_batch_fetch_cursor_field_fuzzy_dfa_and_rank_not_ready() {
         last_page_ordinal: 0,
         last_emitted_pair: None,
         last_cursor_field_value: None,
-        collect_ext_ids: false,
+        ext_ids: Default::default(),
         resolved_ext_ids: FxHashMap::default(),
     };
     let _ = eval_terminal(
@@ -3577,7 +3577,7 @@ fn eval_terminal_batch_fetch_cursor_field_fuzzy_dfa_and_rank_not_ready() {
         last_page_ordinal: 0,
         last_emitted_pair: None,
         last_cursor_field_value: None,
-        collect_ext_ids: false,
+        ext_ids: Default::default(),
         resolved_ext_ids: FxHashMap::default(),
     };
     let _ = eval_terminal(
@@ -3613,7 +3613,7 @@ fn eval_terminal_batch_fetch_cursor_field_fuzzy_dfa_and_rank_not_ready() {
         last_page_ordinal: 0,
         last_emitted_pair: None,
         last_cursor_field_value: None,
-        collect_ext_ids: false,
+        ext_ids: Default::default(),
         resolved_ext_ids: FxHashMap::default(),
     };
     let fuzzy = ScoreSpec::FuzzyLabel { field: title_fid, query: "alpha".into(), max_distance: 1 };
@@ -3664,7 +3664,7 @@ fn eval_terminal_batch_fetch_cursor_field_fuzzy_dfa_and_rank_not_ready() {
         last_page_ordinal: 0,
         last_emitted_pair: None,
         last_cursor_field_value: None,
-        collect_ext_ids: false,
+        ext_ids: Default::default(),
         resolved_ext_ids: FxHashMap::default(),
     };
     let ready_hits =
@@ -5454,7 +5454,7 @@ fn stage_d2_scan_budgets_count_pushdown_and_rrf_ta_exactness() {
             raw_row_cache: FxHashMap::default(),
             visibility_cache: FxHashMap::default(),
             resolved_ext_ids: FxHashMap::default(),
-            collect_ext_ids: false,
+            ext_ids: Default::default(),
             cache_raw_rows: false,
             regex_cache: FxHashMap::default(),
             force_unoptimized: false,
@@ -5575,7 +5575,7 @@ fn stage_d2_scan_budgets_count_pushdown_and_rrf_ta_exactness() {
             raw_row_cache: FxHashMap::default(),
             visibility_cache: FxHashMap::default(),
             resolved_ext_ids: FxHashMap::default(),
-            collect_ext_ids: false,
+            ext_ids: Default::default(),
             cache_raw_rows: false,
             regex_cache: FxHashMap::default(),
             force_unoptimized: false,
@@ -6104,7 +6104,7 @@ fn stage_d2_spilled_blobs_covering_no_ext_id_dup_rows_and_ext_id_budgets() {
             raw_row_cache: FxHashMap::default(),
             visibility_cache: FxHashMap::default(),
             resolved_ext_ids: FxHashMap::default(),
-            collect_ext_ids: false,
+            ext_ids: Default::default(),
             cache_raw_rows: false,
             regex_cache: FxHashMap::default(),
             force_unoptimized: false,

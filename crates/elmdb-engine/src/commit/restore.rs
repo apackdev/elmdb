@@ -62,7 +62,7 @@ pub(super) fn validate_field_kind_with_resolver<F>(
     resolve_ref: &mut F,
 ) -> Result<CanonicalValue>
 where
-    F: FnMut(&[TypeId], &str) -> Result<EntityKey>,
+    F: FnMut(&[TypeId], &str) -> Result<Option<EntityKey>>,
 {
     match (kind, val) {
         (FieldKind::String, CanonicalValue::String(_))
@@ -103,10 +103,10 @@ where
         (FieldKind::Enum(allowed), CanonicalValue::String(s)) if allowed.iter().any(|a| a == s) => {
             Ok(CanonicalValue::String(s.clone()))
         }
-        (FieldKind::Ref { to, .. }, CanonicalValue::String(ext_id)) => {
-            let target_key = resolve_ref(to, ext_id)?;
-            Ok(CanonicalValue::EntityRef(target_key.0))
-        }
+        (FieldKind::Ref { to, .. }, CanonicalValue::String(ext_id)) => Ok(match resolve_ref(to, ext_id)? {
+            Some(target) => CanonicalValue::EntityRef(target.0),
+            None => CanonicalValue::DanglingRef(ext_id.clone()),
+        }),
         (FieldKind::Ref { .. }, CanonicalValue::DanglingRef(ext)) if allow_dangling => {
             Ok(CanonicalValue::DanglingRef(ext.clone()))
         }
@@ -155,7 +155,7 @@ pub(super) fn validate_and_resolve_loaded_field<R: KvRead>(
                 format!("reference target '{ext_id}' has a type that is not allowed"),
             ));
         }
-        Ok(target_key)
+        Ok(Some(target_key))
     })
 }
 
@@ -455,7 +455,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
     }
 
     /// Restores primary relations with their exact `RelKey`s, `SEQ_REL_KEY` high-water mark,
-    /// `adj` out/in/by_kind entries, and timestamps inside `retry_on_map_full`.
+    /// `adj` out/in/by_kind entries, and timestamps.
     pub fn restore_loaded_relations(&self, relations: &[LoadedRelationSpec], next_rel_key_hwm: u64) -> Result<()> {
         for r in relations {
             if r.key.0 == 0 {
@@ -556,8 +556,8 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
     }
 
     /// Restores retired `__archived_*` declared field definitions, their per-entity values, and
-    /// per-field `archived: true` flags on archived types during lossless `dump::load` inside
-    /// `retry_on_map_full` with fresh on-disk schema reads and monotonic schema publication.
+    /// per-field `archived: true` flags on archived types during lossless `dump::load`, with fresh
+    /// on-disk schema reads and monotonic schema publication.
     pub fn restore_loaded_retired_fields(
         &self,
         retired_defs: &[(String, String, crate::catalog::RawField)],

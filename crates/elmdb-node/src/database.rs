@@ -12,6 +12,7 @@ use crate::read_view::*;
 pub struct Database {
     pub(crate) inner: Held,
     health: Health,
+    writers: Arc<Writers>,
     async_checker: AsyncChecker,
     /// Tracks `(engine_hook_id, js_hook_key)` registered on this JS thread so `close()`/`Drop` cleans them up.
     js_hooks: RefCell<Vec<(u64, u64)>>,
@@ -35,59 +36,53 @@ impl Drop for Database {
     }
 }
 
-/// Async open task executed on Node's libuv worker pool.
-pub struct OpenTask {
-    dir: PathBuf,
+/// Opens `dir` and gives it `schema`. `registrar` closes the database if the process ends meanwhile.
+fn open_with(
+    dir: &str,
     opts: elmdb::OpenOptions,
-    schema: Option<Schema>,
-    exit_registrar: exit::ExitRegistrar,
-    failed: Option<elmdb::Error>,
+    schema: Option<&Schema>,
+    registrar: &exit::ExitRegistrar,
+) -> elmdb::Result<Arc<elmdb::Database>> {
+    let db = Arc::new(elmdb::Database::open(dir, opts)?);
+    registrar.register(&db);
+    if let Some(schema) = schema
+        && let Err(err) = db.set_schema(schema)
+    {
+        let _ = db.close();
+        return Err(err);
+    }
+    Ok(db)
 }
 
-impl Task for OpenTask {
-    type Output = Arc<elmdb::Database>;
-    type JsValue = Database;
-
-    fn compute(&mut self) -> napi::Result<Self::Output> {
-        let ran = panics::caught("Database.openAsync", || {
-            let db = Arc::new(elmdb::Database::open(&self.dir, self.opts.clone())?);
-            // Register for `close_at_exit` immediately upon opening (not only in `resolve()`),
-            // so a process exit while the worker task is completing still syncs and closes `db`.
-            self.exit_registrar.register(&db);
-            if let Some(ref s) = self.schema {
-                if self.opts.read_only {
-                    let _ = db.close();
-                    return Err(ElmdbError::new(ErrorCode::ReadOnly, "cannot apply schema when opening read-only"));
-                }
-                if let Err(err) = db.set_schema(s) {
-                    let _ = db.close();
-                    return Err(err);
-                }
-            }
-            Ok(db)
-        });
-        ran.and_then(|res| res).map_err(|err| {
-            let reason = err.message.clone();
-            self.failed = Some(err);
-            napi::Error::from_reason(reason)
-        })
-    }
-
-    fn resolve(&mut self, env: Env, db: Self::Output) -> napi::Result<Self::JsValue> {
-        Ok(Database {
+impl Database {
+    fn of(env: &Env, db: Arc<elmdb::Database>) -> napi::Result<Self> {
+        Ok(Self {
             inner: Held::new(db),
-            health: Health::new(&env),
-            async_checker: AsyncChecker::new(&env)?,
+            health: Health::new(env),
+            writers: Arc::default(),
+            async_checker: AsyncChecker::new(env)?,
             js_hooks: RefCell::new(Vec::new()),
             found_elsewhere_subs: RefCell::new(Vec::new()),
         })
     }
 
-    fn reject(&mut self, env: Env, err: napi::Error) -> napi::Result<Self::JsValue> {
-        match self.failed.take() {
-            Some(failed) => Err(to_js_error_raw(&env, failed)),
-            None => Err(err),
-        }
+    /// Does `work`, which writes or waits for a write, on another thread, for a promise of nothing
+    fn write_off_thread(
+        &self,
+        env: &Env,
+        export: &'static str,
+        work: impl FnOnce(&elmdb::Database) -> elmdb::Result<()> + Send + 'static,
+    ) -> Result<Unknown<'static>, Code> {
+        let (db, health) = (self.inner.again(), self.health.clone());
+        let work = move || {
+            let ran = health.caught(export, || work(&db)).and_then(|done| done);
+            (db, ran)
+        };
+        self.writers.promise(env, work, |env, (db, ran)| {
+            // The last hold closes the database, which is for the thread that opened it.
+            drop(db);
+            ran.map_err(|error| code_err_to_raw(env, to_js(error)))
+        })
     }
 }
 
@@ -107,40 +102,21 @@ impl Database {
             if schema.is_some() {
                 elmdb::Database::check_schema_open().map_err(|e| to_js_error_raw(&env, e))?;
             }
-            let db = Arc::new(elmdb::Database::open(&dir, opts.clone()).map_err(|e| to_js_error_raw(&env, e))?);
-            if let Some(s) = schema {
-                if opts.read_only {
-                    let _ = db.close();
-                    return Err(to_js_error_raw(
-                        &env,
-                        ElmdbError::new(ErrorCode::ReadOnly, "cannot apply schema when opening read-only"),
-                    ));
-                }
-                if let Err(err) = db.set_schema(&s) {
-                    let _ = db.close();
-                    return Err(to_js_error_raw(&env, err));
-                }
-            }
-            exit::close_at_exit(&env, &db).map_err(|e| {
+            let registrar = exit::prepare_close_at_exit(&env).map_err(|e| {
                 code_err_to_raw(&env, napi::Error::new(Code::from(ErrorCode::Internal), e.reason.clone()))
             })?;
-            Ok(Database {
-                inner: Held::new(db),
-                health: Health::new(&env),
-                async_checker: AsyncChecker::new(&env)?,
-                js_hooks: RefCell::new(Vec::new()),
-                found_elsewhere_subs: RefCell::new(Vec::new()),
-            })
+            let db = open_with(&dir, opts, schema.as_ref(), &registrar).map_err(|e| to_js_error_raw(&env, e))?;
+            Database::of(&env, db)
         })
     }
 
-    /// Opens an elmdb v3 database asynchronously on Node's worker pool.
+    /// Opens an elmdb v3 database on another thread.
     #[napi(ts_return_type = "Promise<Database>")]
     pub fn open_async(
         env: Env,
         #[napi(ts_arg_type = "string")] dir: napi::JsString<'_>,
         #[napi(ts_arg_type = "OpenOptions | undefined | null")] options: Option<Strict<OpenOptions<'_>>>,
-    ) -> Result<AsyncTask<OpenTask>, Code> {
+    ) -> Result<Unknown<'static>, Code> {
         guarded(&env, "Database.openAsync", || {
             process::claim()?;
             let dir = strict_str(dir)?;
@@ -148,13 +124,20 @@ impl Database {
             if schema.is_some() {
                 elmdb::Database::check_schema_open().map_err(to_js)?;
             }
-            // Pin `owner_thread` to the JS event-loop thread (not the libuv worker thread that
-            // runs `OpenTask::compute`) so synchronous JS reads use zero-hop direct snapshots and
-            // libuv worker threads never cache leaked `ThreadReader` handles.
+            // Pin `owner_thread` to the JS event-loop thread (not the thread that opens the database)
+            // so synchronous JS reads use zero-hop direct snapshots and no other thread caches
+            // leaked `ThreadReader` handles.
             opts.owner_thread = Some(std::thread::current().id());
             let exit_registrar = exit::prepare_close_at_exit(&env)
                 .map_err(|e| napi::Error::new(Code::from(ErrorCode::Internal), e.reason.clone()))?;
-            Ok(AsyncTask::new(OpenTask { dir: PathBuf::from(dir), opts, schema, exit_registrar, failed: None }))
+            let work = move || {
+                panics::caught("Database.openAsync", || open_with(&dir, opts, schema.as_ref(), &exit_registrar))
+                    .and_then(|opened| opened)
+            };
+            jobs::OPENINGS.promise(&env, work, |env, opened| match opened {
+                Ok(db) => Database::of(env, db),
+                Err(error) => Err(to_js_error_raw(env, error)),
+            })
         })
     }
 
@@ -299,11 +282,11 @@ impl Database {
     pub fn read(
         &self,
         env: Env,
-        #[napi(ts_arg_type = "() => unknown")] callback: Function<(), Unknown<'static>>,
+        #[napi(ts_arg_type = "() => unknown")] callback: Callback<'_, (), Unknown<'static>>,
     ) -> napi::Result<Unknown<'static>> {
         self.run_transact_inner(
             &env,
-            callback,
+            callback.0,
             Some(TransactOptions { run_before_commit: None, read_only: Some(true), holds: None }),
             false,
         )
@@ -321,10 +304,10 @@ impl Database {
     pub fn transact(
         &self,
         env: Env,
-        #[napi(ts_arg_type = "() => unknown")] callback: Function<(), Unknown<'static>>,
+        #[napi(ts_arg_type = "() => unknown")] callback: Callback<'_, (), Unknown<'static>>,
         #[napi(ts_arg_type = "TransactOptions | undefined | null")] options: Option<Strict<TransactOptions>>,
     ) -> napi::Result<Unknown<'static>> {
-        self.run_transact_inner(&env, callback, options.map(|Strict(o)| o), false)
+        self.run_transact_inner(&env, callback.0, options.map(|Strict(o)| o), false)
     }
 
     /// Executes a strictly-synchronous callback inside a write transaction (or native savepoint when nested)
@@ -335,10 +318,10 @@ impl Database {
     pub fn transact_with_receipt(
         &self,
         env: Env,
-        #[napi(ts_arg_type = "() => unknown")] callback: Function<(), Unknown<'static>>,
+        #[napi(ts_arg_type = "() => unknown")] callback: Callback<'_, (), Unknown<'static>>,
         #[napi(ts_arg_type = "TransactOptions | undefined | null")] options: Option<Strict<TransactOptions>>,
     ) -> napi::Result<Unknown<'static>> {
-        self.run_transact_inner(&env, callback, options.map(|Strict(o)| o), true)
+        self.run_transact_inner(&env, callback.0, options.map(|Strict(o)| o), true)
     }
 
     fn invoke_sync_js_callback(
@@ -686,8 +669,9 @@ impl Database {
         #[napi(
             ts_arg_type = "(delta: { entities: Array<{ id: string; typeName: string; op: 'create' | 'update' | 'trash' | 'restore' | 'destroy' }>; edges: Array<{ relKind: string; op: 'link' | 'unlink' | 'update'; sourceId: string; targetId: string }> }) => unknown"
         )]
-        callback: Function<serde_json::Value, Unknown<'static>>,
+        callback: Callback<'_, serde_json::Value, Unknown<'static>>,
     ) -> Result<f64, Code> {
+        let callback = callback.0;
         self.health.guarded("Database.registerBeforeCommit", || {
             self.forbid_inside_read_view("registerBeforeCommit")?;
             ensure_js_hook_env_cleanup(&env)?;
@@ -1033,7 +1017,7 @@ impl Database {
             let id = WatchId(whole("watchId", Some(watch_id), 1.0)?.expect("present"));
             let parsed = parse_query_spec_js(&env, spec)?;
             let now = whole("nowMs", now_ms, 0.0)?.unwrap_or_else(now_unix_ms);
-            let cost = whole("costMs", cost_ms, 0.0)?.unwrap_or(1);
+            let cost = whole("costMs", cost_ms, 0.0)?;
             let (ans, changed) = self.inner.rerun_query_watch_canonical(id, &parsed, now, cost).map_err(to_js)?;
             let answer = canonical_answer_to_js_code(&env, &ans)?;
             Ok(WatchRerun { answer, changed })
@@ -1041,6 +1025,7 @@ impl Database {
     }
 
     /// Reruns a registered watch using its stored canonical query spec (zero JS QuerySpec re-parse).
+    /// Without `costMs`, this run is timed. The next one waits a multiple of the cost.
     #[napi]
     pub fn rerun_stored_watch(
         &self,
@@ -1053,7 +1038,7 @@ impl Database {
             self.forbid_inside_read_view("rerunStoredWatch")?;
             let id = WatchId(whole("watchId", Some(watch_id), 1.0)?.expect("present"));
             let now = whole("nowMs", now_ms, 0.0)?.unwrap_or_else(now_unix_ms);
-            let cost = whole("costMs", cost_ms, 0.0)?.unwrap_or(1);
+            let cost = whole("costMs", cost_ms, 0.0)?;
             let (ans, changed) = self.inner.rerun_registered_watch(id, now, cost).map_err(to_js)?;
             let answer = canonical_answer_to_js_code(&env, &ans)?;
             Ok(WatchRerun { answer, changed })
@@ -1254,8 +1239,9 @@ impl Database {
         &self,
         env: &Env,
         watch_id: f64,
-        callback: Function<'_, (), Unknown<'_>>,
+        #[napi(ts_arg_type = "() => unknown")] callback: Callback<'_, (), Unknown<'_>>,
     ) -> napi::Result<Unknown<'static>> {
+        let callback = callback.0;
         self.health.guarded_raw(env, "Database.readTrackedWatch", || {
             let wid = whole("watchId", Some(watch_id), 1.0).map_err(|e| code_err_to_raw(env, e))?.expect("required");
             let raw_env = env.raw();
@@ -1373,16 +1359,10 @@ impl Database {
     }
 
     #[napi(ts_return_type = "Promise<void>")]
-    pub fn sync_async(&self) -> Result<AsyncTask<Job<(), ()>>, Code> {
+    pub fn sync_async(&self, env: Env) -> Result<Unknown<'static>, Code> {
         self.health.guarded("Database.syncAsync", || {
             self.inner.forbid_inside_txn("syncAsync").map_err(to_js)?;
-            Ok(AsyncTask::new(Job::new(
-                self.inner.again(),
-                self.health.clone(),
-                "Database.syncAsync",
-                |db| db.sync(),
-                jobs::nothing,
-            )))
+            self.write_off_thread(&env, "Database.syncAsync", |db| db.sync())
         })
     }
 
@@ -1395,16 +1375,10 @@ impl Database {
     }
 
     #[napi(ts_return_type = "Promise<void>")]
-    pub fn flush_async(&self) -> Result<AsyncTask<Job<(), ()>>, Code> {
+    pub fn flush_async(&self, env: Env) -> Result<Unknown<'static>, Code> {
         self.health.guarded("Database.flushAsync", || {
             self.inner.forbid_inside_txn("flushAsync").map_err(to_js)?;
-            Ok(AsyncTask::new(Job::new(
-                self.inner.again(),
-                self.health.clone(),
-                "Database.flushAsync",
-                |db| db.flush(),
-                jobs::nothing,
-            )))
+            self.write_off_thread(&env, "Database.flushAsync", |db| db.flush())
         })
     }
 
@@ -1460,18 +1434,13 @@ impl Database {
     #[napi(ts_return_type = "Promise<void>")]
     pub fn rebuild_async(
         &self,
+        env: Env,
         #[napi(ts_arg_type = "string | null | undefined")] index_name: Option<napi::JsString<'_>>,
-    ) -> Result<AsyncTask<Job<(), ()>>, Code> {
+    ) -> Result<Unknown<'static>, Code> {
         self.health.guarded("Database.rebuildAsync", || {
             self.inner.forbid_inside_txn("rebuildAsync").map_err(to_js)?;
             let index_name = strict_opt_str(index_name)?;
-            Ok(AsyncTask::new(Job::new(
-                self.inner.again(),
-                self.health.clone(),
-                "Database.rebuildAsync",
-                move |db| db.rebuild(index_name.as_deref()),
-                jobs::nothing,
-            )))
+            self.write_off_thread(&env, "Database.rebuildAsync", move |db| db.rebuild(index_name.as_deref()))
         })
     }
 
@@ -1857,13 +1826,14 @@ impl Database {
     #[napi]
     pub fn register_found_elsewhere(
         &self,
-        #[napi(ts_arg_type = "() => void")] callback: Function<'_, (), ()>,
+        #[napi(ts_arg_type = "() => void")] callback: Callback<'_, (), ()>,
     ) -> Result<f64, Code> {
         self.health.guarded("Database.registerFoundElsewhere", || {
             self.forbid_inside_read_view("registerFoundElsewhere")?;
             // Build a weak (unref'd) TSFN so an active `onFoundElsewhere` listener never keeps
             // Node.js's event loop alive on natural process exit (`exit.test.mjs`).
             let tsfn: ThreadsafeFunction<(), (), (), Status, false, true> = callback
+                .0
                 .build_threadsafe_function()
                 .callee_handled::<false>()
                 .weak::<true>()

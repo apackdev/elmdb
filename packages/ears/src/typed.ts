@@ -60,10 +60,12 @@ export type RelationKindName<TSchema extends EarsSchemaShape> =
  * - `Date` (`Timestamp`) round-trips losslessly as `Date`
  * - `Uint8Array` (`Bytes`) round-trips losslessly as `Uint8Array`
  * - `bigint` (`Int64`) decodes as `number` within JS safe integers and `bigint` outside
+ * - other primitives keep their type, with its brand if it has one, as `EARS.EntityId` does
  * - arrays and plain objects decode recursively
  */
 export type DecodedValue<T> =
-  T extends Date ? Date
+  T extends string | number | boolean ? T
+  : T extends Date ? Date
   : T extends Uint8Array ? Uint8Array
   : T extends bigint ? number | bigint
   : T extends readonly (infer U)[] ? readonly DecodedValue<U>[]
@@ -96,13 +98,13 @@ export type TypedBeforeCommitHook<TSchema extends EarsSchemaShape> = (
   delta: CommitDelta,
 ) => void | Uint8Array | ((batch: TypedBatchWriter<TSchema>) => void);
 
-/** Strongly typed options for `TypedEars.getEdges`. */
+/** Strongly typed options for `TypedEars.getEdges`. One that holds `undefined` counts as left out, except `targetId`. */
 export interface TypedGetEdgesOptions<TSchema extends EarsSchemaShape> {
   /** The kind of relation. Default: every kind. */
   readonly relKind?: RelationKindName<TSchema>;
   /** Whether the relations leave the entity, arrive at it, or either. Default: `'out'`. */
   readonly dir?: EdgeDirection;
-  /** The entity at the other end. Default: any. */
+  /** The entity at the other end. Default: any. `undefined` throws, since it may be an ID that wasn't found. */
   readonly targetId?: EARS.EntityId<EntityTypeName<TSchema>>;
 }
 

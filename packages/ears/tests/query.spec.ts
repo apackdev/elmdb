@@ -1,7 +1,7 @@
 import { getEventListeners } from 'node:events';
 import * as vm from 'node:vm';
 import { afterEach, describe, expect, it } from 'vitest';
-import { EarsError, createEarsEngine, isEarsError, type AsyncQueryOptions, type EntityRow, type QueryAnswer, type Schema } from '../src/index.ts';
+import { EarsError, createEarsEngine, isEarsError, type AsyncQueryOptions, type EntityRow, type FieldPredicate, type QueryAnswer, type Schema } from '../src/index.ts';
 import { createTemporaryDatabases } from '../src/database/index.ts';
 
 const querySchema: Schema = {
@@ -57,6 +57,80 @@ describe('@elmdb/ears algebraic QueryBuilder', () => {
     let reads = 0;
     docs.where('score', { get lte() { reads++; return 5; } });
     expect(reads).toBe(1);
+  });
+
+  it('refuses a cursor without what its order reads, and one with a value that the order does not read', () => {
+    const { database } = temps.open({ schema: querySchema });
+    const engine = createEarsEngine({ database });
+    const scores: Array<[id: string, score: number, publishedAt?: number]> = [['d1', 10, 7], ['d2', 20], ['d3', 30, 8], ['d4', 40], ['d5', 50, 9]];
+    for (const [id, score, publishedAt] of scores) {
+      engine.create('Doc', { title: `guide ${id}`, body: '', category: 'eng', score, ...(publishedAt !== undefined && { publishedAt }) }, id);
+    }
+    const docs = engine.query.of('Doc');
+    const refused = (message: string) => expect.objectContaining({ code: 'INVALID_ARGUMENT', message });
+    const needsValue = (field: string) => refused(
+      `after() in the order by field '${field}' needs { id, value }: the last row's ID and its value of '${field}', or null when it has none`,
+    );
+    const takesNoValue = refused('after() takes a value only in the order by a field: call orderBy(field) before it, or leave the value out');
+    const needsScore = refused('after() in the order by score needs { id, score }, which the last hit has');
+
+    // A row and a hit hold the fields under `fields` and `row`, so the order by one of them can't take either as it is.
+    const row = docs.orderBy('score').limit(2).all().at(-1)!;
+    const found = docs.search('searchIdx', 'guide');
+    const hit = found.hits().at(-1)!;
+    for (const cursor of [{ id: 'd2' }, { id: 'd2', score: 20 }, row, hit]) {
+      for (const ordered of [
+        docs.orderBy('score'),
+        docs.orderBy('score', 'desc'),
+        docs.orderBy('score').limit(2),
+        docs.orderBy('score').where('category', 'eng'),
+        found.orderBy('score'),
+      ]) {
+        expect(() => ordered.after(cursor)).toThrowError(needsValue('score'));
+      }
+    }
+    // An order by a field has to come first, and then its value is taken.
+    expect(() => docs.after({ id: 'd2', value: 20 })).toThrowError(takesNoValue);
+    expect(() => docs.orderById().after({ id: 'd2', value: null })).toThrowError(takesNoValue);
+    expect(() => docs.after({ id: 'd2' }).orderBy('score')).toThrowError(expect.objectContaining({ code: 'INVALID_ARGUMENT' }));
+    expect(() => found.after({ id: hit.id, score: hit.score, value: 20 })).toThrowError(takesNoValue);
+    expect(() => found.after(row)).toThrowError(needsScore);
+    expect(() => docs.orderBy('score').search('searchIdx', 'guide').after({ id: 'd2', value: 20 })).toThrowError(takesNoValue);
+
+    // What the order reads is enough, before and after limit().
+    expect(docs.orderBy('score').limit(2).after({ id: row.id, value: row.fields['score'] }).ids()).toEqual(['d3', 'd4']);
+    expect(docs.orderBy('score', 'desc').after({ id: 'd2', value: 20 }).limit(2).ids()).toEqual(['d1']);
+    expect(docs.after({ ...row }).ids()).toEqual(['d3', 'd4', 'd5']);
+    expect(docs.orderById('desc').after(docs.orderById('desc').hits()[1]!).ids()).toEqual(['d3', 'd2', 'd1']);
+    expect(found.after(found.hits()[1]!).ids()).toEqual(found.ids().slice(2));
+
+    // Rows without the field sort as null does, so each way to say so goes on from them.
+    const byDate = docs.orderBy('publishedAt');
+    expect(byDate.ids()).toEqual(['d2', 'd4', 'd1', 'd3', 'd5']);
+    const undated = byDate.limit(2).all();
+    expect(undated[1]!.fields['publishedAt']).toBeUndefined();
+    expect(byDate.after({ id: 'd4', value: undated[1]!.fields['publishedAt'] }).ids()).toEqual(['d1', 'd3', 'd5']);
+    expect(byDate.after({ id: 'd2', value: null }).ids()).toEqual(['d4', 'd1', 'd3', 'd5']);
+  });
+
+  it('ignores case in contains, and not in startsWith and regex', () => {
+    const { database } = temps.open({ schema: querySchema });
+    const engine = createEarsEngine({ database });
+    engine.create('Doc', { title: 'Alpha Guide', body: '', category: 'eng', score: 1 }, 'd1');
+    const matches = (predicate: FieldPredicate): boolean => engine.query.of('Doc').where('title', predicate).exists();
+    expect([matches({ contains: 'alpha g' }), matches({ contains: 'PHA' })]).toEqual([true, true]);
+    expect([matches({ startsWith: 'Alpha' }), matches({ startsWith: 'alpha' })]).toEqual([true, false]);
+    expect([matches({ regex: '^Alpha' }), matches({ regex: '^alpha' }), matches({ regex: '(?i)^alpha' })]).toEqual([true, false, true]);
+  });
+
+  it('scores recency by half for each half-life, and leaves out entities without a time', () => {
+    const { database } = temps.open({ schema: querySchema });
+    const engine = createEarsEngine({ database });
+    for (const [id, publishedAt] of [['later', 1500], ['now', 1000], ['half', 900], ['quarter', 800], ['none', undefined]] as const) {
+      engine.create('Doc', { title: id, body: '', category: 'eng', score: 1, ...(publishedAt !== undefined && { publishedAt }) }, id);
+    }
+    const hits = engine.query.of('Doc').recency('publishedAt', { nowMs: 1000, halfLifeMs: 100 }).hits();
+    expect(Object.fromEntries(hits.map(({ id, score }) => [id, score]))).toEqual({ later: 1, now: 1, half: 0.5, quarter: 0.25 });
   });
 
   it('reads the in shorthand once and gives both spellings one aggregate node budget', () => {
@@ -859,6 +933,26 @@ it('local predicates read complete rows before projection, explanation and watch
   engine.patch('d', { score: 1 });
   engine.watches.flushSync();
   expect(seen).toEqual([projected, [], projected]);
+});
+
+it('refuses toSpec() after filterLocal(), whose spec would match more than the query', () => {
+  const { database } = temps.open({ schema: querySchema });
+  const engine = createEarsEngine({ database });
+  for (const id of ['a', 'b']) engine.create('Doc', { title: id, category: 'eng', score: 1, body: '' }, id);
+  const docs = engine.query.of('Doc').orderById();
+  const local = docs.filterLocal((row) => row.id === 'b');
+  const refused = expect.objectContaining({
+    code: 'INVALID_ARGUMENT',
+    message: 'toSpec() cannot be called after filterLocal(): a spec cannot hold its function',
+  });
+  expect(() => local.toSpec()).toThrowError(refused);
+  expect(() => local.toSpec({ kind: 'rows' }, true)).toThrowError(refused);
+
+  // The query before the filter still has a spec, and a watch of the filtered one its rows.
+  expect(engine.query.raw(docs.toSpec({ kind: 'ids' }))).toMatchObject({ ids: ['a', 'b'] });
+  const seen: string[][] = [];
+  using _watch = local.watch((rows) => { seen.push(rows.map((row) => row.id)); });
+  expect(seen).toEqual([['b']]);
 });
 
 it('snapshots an explicit local projection before a read observer can change it', () => {

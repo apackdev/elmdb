@@ -1,5 +1,12 @@
 use super::*;
 
+fn vector_index<'a>(schema: &'a CompiledSchema, name: &str) -> Result<&'a IndexDef> {
+    schema
+        .index_by_id(resolve_unique_index_id(schema, name)?)
+        .filter(|def| matches!(def.kind, IndexKind::Vector { .. }))
+        .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown vector index '{name}'")))
+}
+
 impl Database {
     // -----------------------------------------------------------------------
     // Maintenance, Integrity, Stats & Backup
@@ -125,16 +132,14 @@ impl Database {
 
     /// Drains up to `max_batch` pending vector index entries for `index_name` WITHOUT triggering
     /// automatic HNSW compaction. Returns the number of drained entries.
+    ///
+    /// `index_name` is a name or `Type.name`, as for [`Self::check`].
     pub fn drain_vector_pending(&self, index_name: &str, max_batch: usize) -> Result<usize> {
         let eng = self.enter_op()?;
         self.forbid_inside_txn("drain_vector_pending")?;
         self.require_writable()?;
         let schema = self.fresh_schema(&eng)?;
-        let def = schema
-            .indexes
-            .iter()
-            .find(|i| i.name == index_name && matches!(i.kind, IndexKind::Vector { .. }))
-            .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown vector index '{index_name}'")))?;
+        let def = vector_index(&schema, index_name)?;
         let (dr, receipt) = drain_pending_batch_with_receipt(&eng, def.id, max_batch.max(1))?;
         if let Some(mr) = receipt {
             self.hub.notify_subdb_write_with_maint(
@@ -151,16 +156,14 @@ impl Database {
 
     /// Explicitly compacts a vector index in-place via shadow HNSW slot swap (`compact_now`),
     /// reclaiming tombstoned nodes without rebuilding from scratch.
+    ///
+    /// `index_name` is a name or `Type.name`, as for [`Self::check`].
     pub fn compact_vector_index(&self, index_name: &str) -> Result<()> {
         let eng = self.enter_op()?;
         self.forbid_inside_txn("compact_vector_index")?;
         self.require_writable()?;
         let schema = self.fresh_schema(&eng)?;
-        let def = schema
-            .indexes
-            .iter()
-            .find(|i| i.name == index_name && matches!(i.kind, IndexKind::Vector { .. }))
-            .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown vector index '{index_name}'")))?;
+        let def = vector_index(&schema, index_name)?;
         let (_, cmr) = elmdb_vec::compact_now_with_receipt(&eng, def.id)?;
         self.hub.notify_schema_change_with_maint(cmr.seq, cmr.schema_epoch, cmr.maint.1, self.watch_clock_ms());
         Ok(())
@@ -364,26 +367,26 @@ impl Database {
         self.require_writable()?;
         self.forbid_inside_txn("purgeArchived")?;
         self.forbid_cross_db_write("purgeArchived")?;
-        let (count, _, _) = self.transact_scoped_with_receipt(&eng, TransactOptions::default(), || {
-            self.with_active_ctx_mut(|tx| {
-                let td =
-                    tx.schema().types.iter().find(|t| t.name == type_name).ok_or_else(|| {
+        let (count, _, _) =
+            self.transact_scoped_with_receipt(&eng, TransactOptions::default(), Begin::Writing, || {
+                self.with_active_ctx_mut(|tx| {
+                    let td = tx.schema().types.iter().find(|t| t.name == type_name).ok_or_else(|| {
                         ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{type_name}'"))
                     })?;
-                if !td.archived {
-                    return Err(ElmdbError::new(
-                        ErrorCode::InvalidArgument,
-                        format!("type '{type_name}' is active; only archived types can be purged"),
-                    ));
-                }
-                let rows = tx.list_by_type(type_name, true)?;
-                let count = rows.len() as u64;
-                for row in rows {
-                    tx.exec(&WireOp::Destroy { target: EntityTarget::ExternalId(row.id) })?;
-                }
-                Ok(count)
-            })
-        })?;
+                    if !td.archived {
+                        return Err(ElmdbError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("type '{type_name}' is active; only archived types can be purged"),
+                        ));
+                    }
+                    let ids = tx.external_ids_by_type(type_name)?;
+                    let count = ids.len() as u64;
+                    for id in ids {
+                        tx.exec(&WireOp::Destroy { target: EntityTarget::ExternalId(id) })?;
+                    }
+                    Ok(count)
+                })
+            })?;
         if let Some(compiled) = eng.release_archived_type(type_name)? {
             self.schema_change_committed(&eng, &compiled);
         }

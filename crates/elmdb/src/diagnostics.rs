@@ -57,7 +57,7 @@ pub(crate) struct Op {
 struct LiveOp {
     span: tracing::Span,
     started: Instant,
-    durable: bool,
+    durable: Cell<bool>,
     growths: Cell<u64>,
 }
 
@@ -69,7 +69,7 @@ impl Op {
             live: (!span.is_disabled()).then(|| LiveOp {
                 span,
                 started: Instant::now(),
-                durable,
+                durable: Cell::new(durable),
                 growths: Cell::new(0),
             }),
         }
@@ -164,6 +164,19 @@ impl Op {
         }
     }
 
+    /// Tells whether the commit is durable. An operation that asked for a sync stands even if that sync failed.
+    #[inline(always)]
+    pub(crate) fn record_durable(&self, durable: bool) {
+        #[cfg(feature = "diagnostics")]
+        if let Some(live) = &self.live {
+            live.durable.set(live.durable.get() && durable);
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            let _ = durable;
+        }
+    }
+
     /// Runs `f` inside the span when collected, so child spans inherit it as parent.
     #[inline(always)]
     pub(crate) fn in_scope<T>(&self, f: impl FnOnce() -> T) -> T {
@@ -194,7 +207,7 @@ impl Op {
             }
             match &result {
                 Ok(_) => {
-                    live.span.record(names::OUTCOME, if live.durable { "durable" } else { "committed" });
+                    live.span.record(names::OUTCOME, if live.durable.get() { "durable" } else { "committed" });
                 }
                 Err(error) => {
                     live.span.record(names::OUTCOME, "failed");
@@ -412,6 +425,21 @@ mod tests {
 
         fn heard(collector: &Collector) -> Vec<Value> {
             collector.take().spans.iter().map(|s| serde_json::from_str(s).unwrap()).collect()
+        }
+
+        #[test]
+        fn an_operation_is_durable_only_if_it_asked_for_a_sync_that_succeeded() {
+            for (asked, synced, outcome) in
+                [(true, true, "durable"), (true, false, "committed"), (false, true, "committed")]
+            {
+                let collector = Arc::new(Collector::new(1));
+                tracing::subscriber::with_default(Arc::clone(&collector), || {
+                    let op = Op::transact(asked);
+                    op.record_durable(synced);
+                    op.ended(Ok(())).unwrap();
+                });
+                assert_eq!(heard(&collector)[0][names::OUTCOME], outcome, "asked {asked}, synced {synced}");
+            }
         }
 
         #[test]

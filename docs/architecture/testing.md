@@ -159,6 +159,26 @@ The Linux `repo` job also runs two independent controls.
   zstd C FFI.
 - Nightly Linux **ASan + UBSan** (`CC=clang`) across Rust and the bundled C library (`zstd-sys`).
 
+## Fuzzing
+
+`.github/workflows/fuzz.yml` runs every target in `fuzz/Cargo.toml` for twenty minutes, weekly and on dispatch. The
+targets use a nightly toolchain and [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz), with AddressSanitizer, debug
+assertions and overflow checks.
+
+| Target | What it feeds with arbitrary input |
+|---|---|
+| `fuzz_wire_decode` | The batch and value decoders of `elmdb-wire` |
+| `fuzz_row_decompress` | Packed row and edge decoders, and the bounded zstd decompression of stored blobs |
+| `fuzz_projection_codecs` | Value index keys, covering values and page cursors. Text input also goes through the text and trigram analyzers. |
+| `fuzz_protocol_coerce` | JSON values and query specifications against a schema with every field kind |
+| `fuzz_dump_load` | The dump parser and its value conversion |
+| `fuzz_query_equivalence` | Queries over a small database, which must give the same answer optimized and unoptimized |
+
+A run starts from the inputs that the last run on `main` kept (its `fuzz-corpus-<target>` artifact). A crash, or an input
+that takes a minute, fails the job and uploads the input as `fuzz-crash-<target>-attempt-<n>`. Pass that file to
+`cargo +nightly fuzz run <target> <file>` to reproduce it, and add a regular test for the case with the fix. Pull requests
+only compile the targets (`cargo xtask check-fuzz-compile`).
+
 ## Mutation testing
 
 - **Per-PR diff gate** (`.github/workflows/mutants.yml`, `scripts/mutants-in-diff.py`). The planner lists the
@@ -222,8 +242,10 @@ The Linux `repo` job also runs two independent controls.
 - **Concurrency-model mutants (`.github/workflows/model-mutants.yml`, `scripts/mutants-models.py`):** runs on a weekly
   cron schedule and on demand (`workflow_dispatch`); mutates the code covered by the four Shuttle models (`locks`,
   `durability`, `lifecycle`, `invalidation`) under `--cfg shuttle` and tests each mutant against its
-  Shuttle model alone (200,000 schedules, re-tested at 2,000,000 schedules if missed). `cargo xtask check-model-parity`
-  enforces exact model-list parity across `ci.yml`, `models.yml`, `model-mutants.yml`, and `scripts/mutants-models.py`.
+  Shuttle model alone (200,000 schedules, re-tested at 2,000,000 schedules if missed). Each run lists its misses in
+  its log and artifacts. Only a run of every model on `main` opens, updates or closes the `mutants-model` issue.
+  `cargo xtask check-model-parity` enforces exact model-list parity across `ci.yml`, `models.yml`,
+  `model-mutants.yml`, and `scripts/mutants-models.py`.
 
 For [#327](https://github.com/apackdev/elmdb/issues/327), the v3 models are `locks::model` for writer
 exclusion and `lifecycle::model` for the replacement claim and drain.
@@ -341,9 +363,10 @@ above for current recovery evidence.
   CycloneDX SBOMs, and runs `scripts/release-smoke.mjs` on every target.
 - **`advisories.yml`** checks RustSec and npm advisories daily.
 - **`cla.yml`** runs the read-only `CLAAssistant` check on each pull request, including drafts and forks. It checks
-  every commit author against individual signatures, corporate coverage, and the maintainer and bot exemptions.
+  the account that opened the pull request and every commit author against individual signatures, corporate coverage,
+  and the maintainer and bot exemptions. The opener counts because a commit's author is whatever email its maker wrote.
   A maintainer can start a check on an existing PR by adding a label.
-- **`cla-signatures.yml`** uses the default branch to prompt unsigned authors and record their exact signature
+- **`cla-signatures.yml`** uses the default branch to prompt unsigned accounts and record their exact signature
   comments in `signatures/version1/cla.json` on `cla-signatures`. A signature or a separate `recheck` comment
   retries a failed check on the same PR head. See [CONTRIBUTING.md](../../CONTRIBUTING.md) for the signature.
   Run `python3 -B scripts/cla.py PR_NUMBER HEAD_SHA` to verify a revision with GitHub CLI access, or

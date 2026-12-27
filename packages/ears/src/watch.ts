@@ -39,8 +39,8 @@ export interface EarsWarnOptions {
 }
 
 /**
- * Pure cross-process change notification source subscribed lazily by `WatchPump` whenever at least
- * one watch is active, and unsubscribed immediately when the last watch stops or the engine closes.
+ * Pure cross-process change notification source. An engine subscribes to it once, while at least one watch is active or
+ * `autoMaintain` is on, and unsubscribes as soon as neither holds or the engine closes.
  */
 export interface CrossProcessWakeSource {
   /** Calls `onWake` whenever another process may have committed. Returns what ends that. */
@@ -51,7 +51,10 @@ export interface CrossProcessWakeSource {
  * Clock interface matching `@apackdev/clock` / `@apackdev/state` (`now()` + `after(ms, run) => cancel`).
  */
 export interface AfterClock {
-  /** The time in milliseconds since 1970. */
+  /**
+   * The time in milliseconds since 1970. It may be set back or ahead: watches then go on from the time they had, as if
+   * only what the clock advances afterwards had passed.
+   */
   now(): number;
   /** Optional monotonic clock in ms used for watch elapsed-time and cooldown calculations when provided. */
   monotonic?(): number;
@@ -67,7 +70,10 @@ export interface AfterClock {
  * Works identically in Node.js, Electron renderers, browsers, and deterministic unit tests.
  */
 export interface EarsClock {
-  /** The time in milliseconds since 1970. */
+  /**
+   * The time in milliseconds since 1970. It may be set back or ahead: watches then go on from the time they had, as if
+   * only what the clock advances afterwards had passed.
+   */
   now(): number;
   /** Optional monotonic clock in ms used for watch elapsed-time and cooldown calculations when provided. */
   monotonic?(): number;
@@ -118,7 +124,11 @@ export interface WatchController {
   readonly activeCount: number;
   /** Polls persisted cross-process commits, dirties affected watches, and schedules a pump pass. */
   catchUpCrossProcess(): number[];
-  /** Synchronously drains all watches currently due at `nowMs` (defaults to `clock.monotonic() ?? clock.now()`). */
+  /**
+   * Synchronously drains all watches currently due at `nowMs`, a time of the engine's clock (defaults to
+   * `clock.monotonic() ?? clock.now()`). Throws `INVALID_ARGUMENT` inside a transaction or a `read()`, as a watch reads
+   * the database after it.
+   */
   flushSync(nowMs?: number): number;
   /** True when no watches are dirty or currently running. */
   settled(): boolean;
@@ -135,6 +145,44 @@ export interface WatchController {
   stopAll(): void;
 }
 
+/** The latest time that the native watch scheduler takes. It takes a later one for this one. */
+const LATEST_NOW_MS = 7_258_118_400_000;
+
+/**
+ * The time of a clock that can be set back, as one that only goes on. After a step back it goes on from the last time, by
+ * what the clock advances from there. Were it to wait for the clock to get back to that time, so would every watch.
+ */
+class SteadyTime {
+  readonly #read: () => unknown;
+  #lastMs = 0;
+  /** What to add to a reading of the clock. */
+  #offsetMs = 0;
+
+  constructor(read: () => unknown) {
+    this.#read = read;
+  }
+
+  get lastMs(): number {
+    return this.#lastMs;
+  }
+
+  now(): number {
+    const raw = this.#read();
+    if (typeof raw !== 'number' || !Number.isFinite(raw)) return this.#lastMs;
+    const readMs = Math.trunc(raw);
+    const nowMs = readMs + this.#offsetMs;
+    // Past the latest time, time would stand still for the scheduler until the clock is back from there.
+    if (nowMs >= this.#lastMs && nowMs <= LATEST_NOW_MS) this.#lastMs = nowMs;
+    else this.#offsetMs = this.#lastMs - readMs;
+    return this.#lastMs;
+  }
+
+  /** The time here when the clock reads `readMs`. */
+  at(readMs: number): number {
+    return Math.max(0, readMs + this.#offsetMs);
+  }
+}
+
 /**
  * Creates the default monotonic system clock backed by `performance.now()` (when available, falling
  * back to monotonic `Date.now()`) and global timers, with zero Node-specific type dependencies.
@@ -144,15 +192,8 @@ export function createSystemClock(): EarsClock & AfterClock {
   const hasPerf = typeof perf?.now === 'function';
   const startWallMs = Math.max(0, Math.trunc(Date.now()));
   const startPerfMs = hasPerf ? (perf!.now as () => number)() : 0;
-  let lastMs = startWallMs;
-  const now = (): number => {
-    const raw = hasPerf ? startWallMs + ((perf!.now as () => number)() - startPerfMs) : Date.now();
-    const normalized = typeof raw === 'number' && Number.isFinite(raw) ? Math.max(0, Math.trunc(raw)) : lastMs;
-    if (normalized > lastMs) {
-      lastMs = normalized;
-    }
-    return lastMs;
-  };
+  const time = new SteadyTime(() => (hasPerf ? startWallMs + ((perf!.now as () => number)() - startPerfMs) : Date.now()));
+  const now = (): number => time.now();
   return {
     now,
     monotonic: now,
@@ -237,6 +278,14 @@ const WATCH_ERROR_POLICY: Readonly<Record<EarsErrorCode, WatchErrorPolicy>> = Ob
 const INITIAL_TRANSIENT_BACKOFF_MS = 50;
 const MAX_TRANSIENT_BACKOFF_MS = 30_000;
 export const DEFAULT_TURN_SLICE_MS = 8;
+/** With more watches than this, a list of the due ones is faster than `drainDueWatch`, which looks at all for each run. */
+const MAX_WATCHES_TO_DRAIN_SINGLY = 256;
+
+/** How long to wait after one more failure in a row, given the wait after the one before, or 0 if it is the first. */
+export function nextBackoffMs(previousMs: number): number {
+  return previousMs === 0 ? INITIAL_TRANSIENT_BACKOFF_MS : Math.min(MAX_TRANSIENT_BACKOFF_MS, previousMs * 2);
+}
+
 const UNHANDLED_WATCH_ERROR = 'a watch failed (its onError or the engine\'s onWatchError would get this instead):';
 
 type DeliverAnswer = (answer: QueryAnswer, watch: WatchHandle) => void;
@@ -247,8 +296,6 @@ interface WatchEntry {
   readonly deliver: (answer: QueryAnswer) => void;
   readonly onError: ((error: EarsError) => void) | undefined;
   active: boolean;
-  /** Measured wall-clock duration (ms) of the previous rerun, fed into Rust's adaptive backoff. */
-  lastCostMs: number;
   /** Backoff state for transient rerun failures so a broken watch never spins at 0ms. */
   backoffMs: number;
   backoffUntilMs: number;
@@ -258,7 +305,7 @@ interface WatchEntry {
  * Instance-scoped sans-I/O watch pump.
  *
  * All invalidation tracking, coalescing, adaptive throttling, and turn-slicing state lives inside
- * Rust's `LiveQueryHub` on `EarsDatabase`; this pump drives `nextDueWatch` / `rerunWatch` using
+ * Rust's `LiveQueryHub` on `EarsDatabase`; this pump drives `tickWatches` / `rerunWatch` using
  * a single injectable `EarsClock` timer (zero hidden Rust background timer threads).
  */
 /** Internal bridge connecting closure `engine.watch(read, heard)` watches to `WatchPump`. */
@@ -269,6 +316,7 @@ export interface ClosureWatchBridge {
   readonly resumePending: () => void;
   readonly flushSync: () => number;
   readonly stopAll: (permanent?: boolean, failure?: EarsError) => void;
+  readonly inScope?: () => boolean;
   readonly ownsOuterUnit?: () => boolean;
   readonly deferUntilScopeExit?: (callback: () => void) => boolean;
 }
@@ -320,12 +368,24 @@ function hasDirectNativeWatchMethods(db: EarsDatabase): boolean {
   );
 }
 
-/** Shared by all pumps attached to one database. Keep only active owners and pending listeners alive. */
+/**
+ * Why index maintenance may have work: this handle committed, or something else may have, such as another handle or
+ * process.
+ */
+export type MaintenanceWork = 'written' | 'found';
+
+/** The index maintenance of one engine. */
+export interface Maintainer {
+  wake(work: MaintenanceWork): void;
+  stop(): void;
+}
+
+/** Shared by all pumps attached to one database. Keep only active owners, maintainers and pending listeners alive. */
 export class WatchGroup {
   readonly owners = new Set<WatchPump>();
   readonly waiting = new Set<WatchPump>();
   readonly unscheduledQueries = new Set<WatchPump>();
-  readonly maintenance = new Set<TimerSlot>();
+  readonly maintainers = new Set<Maintainer>();
   closed = false;
   stopped = false;
 
@@ -334,6 +394,17 @@ export class WatchGroup {
     for (const owner of [...this.owners]) {
       if (owner !== except) owner.scheduleQueryWatches();
     }
+  }
+
+  /** Whether anything here wants to hear of a commit. */
+  get listening(): boolean {
+    return this.owners.size > 0 || this.maintainers.size > 0;
+  }
+
+  /** Not for the commits of maintenance itself, which knows whether it left work. */
+  notifyMaintainers(work: MaintenanceWork): void {
+    if (this.maintainers.size === 0) return;
+    for (const maintainer of [...this.maintainers]) maintainer.wake(work);
   }
 
   notifyMutation(): void {
@@ -352,8 +423,8 @@ export class WatchGroup {
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    for (const timer of this.maintenance) timer.dispose();
-    this.maintenance.clear();
+    for (const maintainer of [...this.maintainers]) maintainer.stop();
+    this.maintainers.clear();
     this.stopWatches();
   }
 
@@ -374,7 +445,6 @@ interface WakeSubscription {
 
 export class WatchPump implements WatchController {
   readonly #db: EarsDatabase;
-  readonly #clock: EarsClock | AfterClock;
   readonly #onWatchError: ((error: EarsError) => void) | undefined;
   readonly #observer: EarsOperationObserver | undefined;
   readonly #turnSliceMs: number;
@@ -385,6 +455,8 @@ export class WatchPump implements WatchController {
   readonly #slowWatchThresholdMs: number;
   readonly #timer: TimerSlot;
   readonly #entries = new Map<number, WatchEntry>();
+  /** The entries that wait out a failure, or did until a while ago. */
+  readonly #backedOff = new Set<WatchEntry>();
   readonly #group: WatchGroup;
   readonly #settledListeners = new Set<{ readonly run: () => void; readonly fail?: (err: EarsError) => void }>();
   readonly #wakeRetry: TimerSlot;
@@ -394,7 +466,7 @@ export class WatchPump implements WatchController {
   #rescheduleAfterPump = false;
   #stopped = false;
   #stopGeneration = 0;
-  #lastNowMs = 0;
+  readonly #time: SteadyTime;
 
   constructor(
     db: EarsDatabase,
@@ -416,7 +488,7 @@ export class WatchPump implements WatchController {
     }
     this.#db = db;
     this.#group = group;
-    this.#clock = clock;
+    this.#time = new SteadyTime(() => (typeof clock.monotonic === 'function' ? clock.monotonic() : clock.now()));
     this.#timer = new TimerSlot(clock, error => this.#queryScheduleFailed(error));
     this.#wakeRetry = new TimerSlot(clock, error => {
       if (this.#subscription?.pending) {
@@ -497,9 +569,7 @@ export class WatchPump implements WatchController {
     }
     // A native wake advances its cursor before notifying us. Keep this hint
     // until catch-up succeeds, even if no further external writes arrive.
-    source.backoffMs = source.backoffMs === 0
-      ? INITIAL_TRANSIENT_BACKOFF_MS
-      : Math.min(MAX_TRANSIENT_BACKOFF_MS, source.backoffMs * 2);
+    source.backoffMs = nextBackoffMs(source.backoffMs);
     this.#wakeRetry.arm(source.backoffMs, () => this.#processWake(source));
   }
 
@@ -521,15 +591,7 @@ export class WatchPump implements WatchController {
   }
 
   #nowMs(): number {
-    const raw = typeof this.#clock.monotonic === 'function' ? this.#clock.monotonic() : this.#clock.now();
-    if (typeof raw !== 'number' || !Number.isFinite(raw)) {
-      return this.#lastNowMs;
-    }
-    const clamped = Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.trunc(raw)));
-    if (clamped > this.#lastNowMs) {
-      this.#lastNowMs = clamped;
-    }
-    return this.#lastNowMs;
+    return this.#time.now();
   }
 
   #emitSlowWatch(entry: WatchEntry, costMs: number): void {
@@ -599,7 +661,6 @@ export class WatchPump implements WatchController {
         },
         onError,
         active: true,
-        lastCostMs: 1,
         backoffMs: 0,
         backoffUntilMs: 0,
       };
@@ -765,6 +826,12 @@ export class WatchPump implements WatchController {
         'watches.flushSync() cannot be called inside an active write transaction or beforeCommit hook',
       );
     }
+    if (this.#closureBridge?.inScope?.()) {
+      throw new EarsError(
+        'INVALID_ARGUMENT',
+        'watches.flushSync() cannot be called inside read(), a read-only transaction or the read of a watch: call it after that returns',
+      );
+    }
     if (this.#stopped || !this.#hasAnyWatches()) return 0;
     let startMs: number;
     if (nowMs === undefined) {
@@ -781,7 +848,12 @@ export class WatchPump implements WatchController {
           `nowMs must be a non-negative safe integer timestamp, got ${String(nowMs)}`,
         );
       }
-      startMs = Math.trunc(nowMs);
+      try {
+        this.#nowMs();
+      } catch {
+        // The time given stands in for a clock that throws.
+      }
+      startMs = this.#time.at(Math.trunc(nowMs));
     }
     let totalRan = 0;
     for (let pass = 0; pass < 16; pass++) {
@@ -957,6 +1029,7 @@ export class WatchPump implements WatchController {
     if (!entry) return;
     entry.active = false;
     this.#entries.delete(watchId);
+    this.#backedOff.delete(entry);
     try {
       this.#db.unregisterWatch(watchId);
     } catch {
@@ -975,7 +1048,7 @@ export class WatchPump implements WatchController {
   #armTimer(nowMs: number, delayMs: number): void {
     this.#timer.arm(delayMs, () => {
       if (this.#stopped) return;
-      let fireNow = this.#lastNowMs;
+      let fireNow = this.#time.lastMs;
       try {
         fireNow = this.#nowMs();
       } catch (clockErr) {
@@ -1042,6 +1115,7 @@ export class WatchPump implements WatchController {
     this.#closureBridge?.stopAll(true, error);
     const remaining = [...this.#entries.values()];
     this.#entries.clear();
+    this.#backedOff.clear();
     if (firstEntry !== undefined) {
       firstEntry.active = false;
     }
@@ -1081,11 +1155,15 @@ export class WatchPump implements WatchController {
 
   #applyTransientBackoff(entry: WatchEntry, nowMs: number, failedThisTurn: Set<number>): void {
     failedThisTurn.add(entry.id);
-    entry.backoffMs =
-      entry.backoffMs === 0
-        ? INITIAL_TRANSIENT_BACKOFF_MS
-        : Math.min(MAX_TRANSIENT_BACKOFF_MS, entry.backoffMs * 2);
+    entry.backoffMs = nextBackoffMs(entry.backoffMs);
     entry.backoffUntilMs = nowMs + entry.backoffMs;
+    this.#backedOff.add(entry);
+  }
+
+  #clearBackoff(entry: WatchEntry): void {
+    entry.backoffMs = 0;
+    entry.backoffUntilMs = 0;
+    this.#backedOff.delete(entry);
   }
 
   #drain(startNowMs: number, scheduleTail: boolean): number {
@@ -1101,6 +1179,9 @@ export class WatchPump implements WatchController {
     try {
       const turnStart = startNowMs;
       const maxIterations = Math.max(64, this.#entries.size * 8);
+      // Due watches from the last tick, the next one at the end. A tick looks at every watch of the database, so there is
+      // one for all that are due, not one for each.
+      const due: number[] = [];
       for (let i = 0; i < maxIterations; i++) {
         if (this.#stopped || this.#entries.size === 0) break;
         let nowMs = startNowMs;
@@ -1117,15 +1198,16 @@ export class WatchPump implements WatchController {
           nextWakeDelayMs = 0;
           break;
         }
-        let watchId: number | undefined;
         const fastDb = this.#db as FastWatchDatabase;
         const directNative = hasDirectNativeWatchMethods(this.#db);
 
         // Single-crossing native fast path (`drainDueWatch`): claims & runs the next due watch
         // using its stored compiled spec in ONE N-API call (down from 3 crossings + JS QuerySpec re-parse).
-        let useOwnerFiltered = this.#hasBlockedEntries(nowMs, failedThisTurn);
+        // It cannot tell which watches wait out a failure here.
         if (
-          !useOwnerFiltered &&
+          due.length === 0 &&
+          this.#entries.size <= MAX_WATCHES_TO_DRAIN_SINGLY &&
+          !this.#hasBackedOffEntries(nowMs, failedThisTurn) &&
           directNative &&
           this.#observer === undefined &&
           typeof fastDb.drainDueWatch === 'function'
@@ -1164,10 +1246,8 @@ export class WatchPump implements WatchController {
               // Keep `runStart` if custom clock throws.
             }
             const actualElapsedMs = Math.max(0, runEnd - runStart);
-            fastEntry.lastCostMs = Math.max(1, drained.costMs, actualElapsedMs);
             this.#emitSlowWatch(fastEntry, actualElapsedMs);
-            fastEntry.backoffMs = 0;
-            fastEntry.backoffUntilMs = 0;
+            this.#clearBackoff(fastEntry);
             ran++;
             if (fastEntry.active && drained.changed) {
               try {
@@ -1207,81 +1287,30 @@ export class WatchPump implements WatchController {
               sawBackoff = true;
             }
             this.#reportError(fastEntry, earsErr, true);
-            if (this.#allDueBlocked(nowMs, failedThisTurn)) break;
             continue;
           }
           // `drained.kind === 'ownerFilter'`: shared DB handle -> fall into owner-filtered path below.
-          useOwnerFiltered = true;
         }
 
-        // Peek read-only via `tickWatches` when needed to detect sibling engines' watches on a shared
-        // `EarsDatabase` handle so we NEVER claim, abort, or unregister another engine's watches!
-        let peekedTick: ReturnType<EarsDatabase['tickWatches']> | undefined;
-        if (!useOwnerFiltered) {
+        if (due.length === 0) {
+          let tick;
           try {
-            peekedTick = this.#db.tickWatches(nowMs);
-            for (const candidate of peekedTick.dueIds) {
-              const e = this.#entries.get(candidate);
-              if (!e || !e.active) {
-                useOwnerFiltered = true;
-                break;
-              }
+            tick = this.#db.tickWatches(nowMs);
+          } catch (tickErr) {
+            if (!this.#handlePumpReadError(tickErr)) {
+              nextWakeDelayMs =
+                nextWakeDelayMs === undefined
+                  ? INITIAL_TRANSIENT_BACKOFF_MS
+                  : Math.min(nextWakeDelayMs, INITIAL_TRANSIENT_BACKOFF_MS);
             }
-          } catch {
-            // Fall through to `nextDueWatch` so single-engine error handling / mock traps remain identical.
-            peekedTick = undefined;
-          }
-        }
-
-        if (useOwnerFiltered) {
-          let tick = peekedTick;
-          if (tick === undefined) {
-            try {
-              tick = this.#db.tickWatches(nowMs);
-            } catch (tickErr) {
-              if (!this.#handlePumpReadError(tickErr)) {
-                nextWakeDelayMs =
-                  nextWakeDelayMs === undefined
-                    ? INITIAL_TRANSIENT_BACKOFF_MS
-                    : Math.min(nextWakeDelayMs, INITIAL_TRANSIENT_BACKOFF_MS);
-              }
-              break;
-            }
-          }
-          let dbFailed = false;
-          for (const candidate of tick.dueIds) {
-            const candidateEntry = this.#entries.get(candidate);
-            // Skip watches owned by sibling `EarsEngine` instances on the same `Database` handle!
-            if (!candidateEntry || !candidateEntry.active) {
-              continue;
-            }
-            if (!failedThisTurn.has(candidate) && candidateEntry.backoffUntilMs <= nowMs) {
-              // Mark running & clear dirty atomically (matching nextDueWatch) so rerunWatch
-              // does not leave the watch permanently dirty after completing!
-              let began: boolean;
-              try {
-                began = this.#db.beginWatchRun(candidate);
-              } catch (beginErr) {
-                if (!this.#handlePumpReadError(beginErr)) {
-                  nextWakeDelayMs =
-                    nextWakeDelayMs === undefined
-                      ? INITIAL_TRANSIENT_BACKOFF_MS
-                      : Math.min(nextWakeDelayMs, INITIAL_TRANSIENT_BACKOFF_MS);
-                }
-                dbFailed = true;
-                break;
-              }
-              if (!began) {
-                continue;
-              }
-              watchId = candidate;
-              break;
-            }
-          }
-          if (dbFailed) {
             break;
           }
-          if (watchId === undefined) {
+          for (const id of tick.dueIds) {
+            // Never claim, abort, or unregister a watch of a sibling `EarsEngine` on the same `Database` handle!
+            const owned = this.#entries.get(id);
+            if (owned?.active && !failedThisTurn.has(id) && owned.backoffUntilMs <= nowMs) due.push(id);
+          }
+          if (due.length === 0) {
             sawBackoff = true;
             if (tick.nextWakeDelayMs !== null) {
               nextWakeDelayMs =
@@ -1291,33 +1320,24 @@ export class WatchPump implements WatchController {
             }
             break;
           }
-        } else {
-          let due;
-          try {
-            due = this.#db.nextDueWatch(nowMs, elapsedTurnMs);
-          } catch (dueErr) {
-            if (!this.#handlePumpReadError(dueErr)) {
-              nextWakeDelayMs =
-                nextWakeDelayMs === undefined
-                  ? INITIAL_TRANSIENT_BACKOFF_MS
-                  : Math.min(nextWakeDelayMs, INITIAL_TRANSIENT_BACKOFF_MS);
-            }
-            break;
-          }
-          if (due.watchId === undefined) {
-            nextWakeDelayMs = due.nextWakeDelayMs;
-            break;
-          }
-          watchId = due.watchId;
+          due.reverse();
         }
 
-        const entry = this.#entries.get(watchId);
-        if (!entry || !entry.active) {
-          // Never unregister a watch we don't own; release its `running` slot if claimed via fallback `nextDueWatch`.
-          if (!useOwnerFiltered) {
-            this.#safeAbortWatchRun(watchId, nowMs);
+        // A callback may have stopped it since the tick.
+        const entry = this.#entries.get(due.pop()!);
+        if (!entry?.active) continue;
+        // Mark running & clear dirty atomically so rerunWatch does not leave the watch
+        // permanently dirty after completing!
+        try {
+          if (!this.#db.beginWatchRun(entry.id)) continue;
+        } catch (beginErr) {
+          if (!this.#handlePumpReadError(beginErr)) {
+            nextWakeDelayMs =
+              nextWakeDelayMs === undefined
+                ? INITIAL_TRANSIENT_BACKOFF_MS
+                : Math.min(nextWakeDelayMs, INITIAL_TRANSIENT_BACKOFF_MS);
           }
-          continue;
+          break;
         }
 
         let needsAbort = true;
@@ -1333,7 +1353,6 @@ export class WatchPump implements WatchController {
             this.#applyTransientBackoff(entry, nowMs, failedThisTurn);
             sawBackoff = true;
             this.#reportError(entry, toEarsError(clockErr), true);
-            if (this.#allDueBlocked(nowMs, failedThisTurn)) break;
             continue;
           }
           try {
@@ -1351,10 +1370,11 @@ export class WatchPump implements WatchController {
             continue;
           }
           try {
+            // Without a cost the database times the run, and waits a multiple of that before the next one.
             rerun =
               directNative && typeof fastDb.rerunStoredWatch === 'function'
-                ? fastDb.rerunStoredWatch(entry.id, nowMs, entry.lastCostMs)
-                : this.#db.rerunWatch(entry.id, entry.spec, nowMs, entry.lastCostMs);
+                ? fastDb.rerunStoredWatch(entry.id, nowMs)
+                : this.#db.rerunWatch(entry.id, entry.spec, nowMs);
             needsAbort = false;
           } catch (rerunErr) {
             const earsErr = toEarsError(rerunErr);
@@ -1384,8 +1404,6 @@ export class WatchPump implements WatchController {
               sawBackoff = true;
             }
             this.#reportError(entry, earsErr, true);
-            // Break if all remaining due watches are backed off so we don't pop the same watch again in this turn.
-            if (this.#allDueBlocked(nowMs, failedThisTurn)) break;
             continue;
           }
         } finally {
@@ -1405,10 +1423,8 @@ export class WatchPump implements WatchController {
           this.#reportError(entry, toEarsError(clockErr), true);
         }
         const actualElapsedMs = Math.max(0, runEnd - runStart);
-        entry.lastCostMs = Math.max(1, actualElapsedMs);
         this.#emitSlowWatch(entry, actualElapsedMs);
-        entry.backoffMs = 0;
-        entry.backoffUntilMs = 0;
+        this.#clearBackoff(entry);
         ran++;
         if (entry.active && rerun.changed) {
           try {
@@ -1463,29 +1479,14 @@ export class WatchPump implements WatchController {
     return ran;
   }
 
-  #hasBlockedEntries(nowMs: number, failedThisTurn: ReadonlySet<number>): boolean {
+  /** Whether a watch waits out a failure at `nowMs`, or failed in this turn. Forgets those that have waited. */
+  #hasBackedOffEntries(nowMs: number, failedThisTurn: ReadonlySet<number>): boolean {
     if (failedThisTurn.size > 0) return true;
-    for (const entry of this.#entries.values()) {
+    for (const entry of this.#backedOff) {
       if (entry.backoffUntilMs > nowMs) return true;
+      this.#backedOff.delete(entry);
     }
     return false;
-  }
-
-  #allDueBlocked(nowMs: number, failedThisTurn: ReadonlySet<number>): boolean {
-    try {
-      const tick = this.#db.tickWatches(nowMs);
-      if (tick.dueIds.length === 0) return true;
-      return tick.dueIds.every((id) => {
-        const entry = this.#entries.get(id);
-        // Ignore watches owned by sibling engines on the same `Database` handle.
-        if (!entry || !entry.active) return true;
-        if (failedThisTurn.has(id)) return true;
-        return entry.backoffUntilMs > nowMs;
-      });
-    } catch (err) {
-      this.#handlePumpReadError(err);
-      return true;
-    }
   }
 
   #reportError(entry: WatchEntry, error: EarsError, isolateHandler: boolean): void {

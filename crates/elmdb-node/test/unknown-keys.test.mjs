@@ -2,7 +2,7 @@
 // A key nobody reads is refused by name, wherever an object crosses into elmdb: a misspelled option is never dropped.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
@@ -85,6 +85,42 @@ test('a misspelled open option is refused instead of opening the database anothe
   await assert.rejects(async () => Database.openAsync(join(dir, 'x'), /** @type {any} */ ({ readonly: true })), refused);
   // A key that is present but undefined asks for nothing.
   Database.open(join(dir, 'y'), /** @type {any} */ ({ readonly: undefined, unsafeTestNoSync: true })).close();
+});
+
+test('options that are no object are refused, not read as an object without keys', async (t) => {
+  const { db, dir } = open(t);
+  let ran = 0;
+  const run = () => { ran += 1; };
+  const spec = /** @type {any} */ ({ source: { kind: 'type', typeName: 'User' } });
+  const refused = (/** @type {string} */ name) => refusal('INVALID_ARGUMENT', /** @type {any} */ (undefined), new RegExp(`the ${name} must be an object`));
+  for (const options of /** @type {any[]} */ ([true, 'readOnly', 1, 1n, Symbol('readOnly'), () => {}, [], [{ readOnly: true }]])) {
+    assert.throws(() => Database.open(join(dir, 'x'), options), refused('open options'));
+    await assert.rejects(async () => Database.openAsync(join(dir, 'x'), options), refused('open options'));
+    assert.throws(() => db.transact(run, options), refused('transact options'));
+    assert.throws(() => db.transactWithReceipt(run, options), refused('transact options'));
+    assert.throws(() => db.registerWatch(spec, options), refused('watch policy'));
+    await assert.rejects(async () => db.queryAsync(spec, options), refused('queryAsync options'));
+  }
+  assert.equal(ran, 0);
+  assert.equal(existsSync(join(dir, 'x')), false);
+  for (const options of /** @type {any[]} */ ([undefined, null])) {
+    db.transact(run, options);
+    assert.deepEqual((await db.queryAsync({ ...spec, terminal: { kind: 'count' } }, options)), { kind: 'count', count: 0 });
+  }
+  assert.equal(ran, 2);
+});
+
+test('a callback that is no function is refused by every call that takes one', (t) => {
+  const { db } = open(t);
+  const refused = refusal('INVALID_ARGUMENT', /** @type {any} */ (undefined), /^the callback must be a function$/);
+  for (const callback of /** @type {any[]} */ ([undefined, null, 5, 'x', {}])) {
+    assert.throws(() => db.read(callback), refused);
+    assert.throws(() => db.transact(callback), refused);
+    assert.throws(() => db.transactWithReceipt(callback), refused);
+    assert.throws(() => db.registerBeforeCommit(null, callback), refused);
+    assert.throws(() => db.readTrackedWatch(1, callback), refused);
+    assert.throws(() => db.registerFoundElsewhere(callback), refused);
+  }
 });
 
 test('a misspelled key in a query spec is refused with its path, in every call that takes one', async (t) => {

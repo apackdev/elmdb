@@ -13,8 +13,8 @@ impl DeltaBatch {
         &mut self,
         key: EntityKey,
         type_id: TypeId,
-        before: Option<PackedRow>,
-        mut after: Option<PackedRow>,
+        before: Option<Arc<PackedRow>>,
+        mut after: Option<Arc<PackedRow>>,
         changed_fields: FieldMask,
         liveness_changed: bool,
     ) {
@@ -27,7 +27,7 @@ impl DeltaBatch {
                     if let (Some(eb), Some(nb)) = (&mut existing.before, before.as_ref()) {
                         for (&fid, val) in &nb.fields {
                             if !existing.changed_fields.contains(fid) && !eb.fields.contains_key(&fid) {
-                                eb.fields.insert(fid, val.clone());
+                                Arc::make_mut(eb).fields.insert(fid, val.clone());
                             }
                         }
                     }
@@ -41,9 +41,12 @@ impl DeltaBatch {
                         && next.fields.len() < usize::from(next.header.field_count)
                         && let Some(previous) = existing.after.take()
                     {
-                        for (fid, value) in previous.fields {
-                            if existing.changed_fields.contains(fid) && !changed_fields.contains(fid) {
-                                next.fields.entry(fid).or_insert(value);
+                        for (fid, value) in Arc::unwrap_or_clone(previous).fields {
+                            if existing.changed_fields.contains(fid)
+                                && !changed_fields.contains(fid)
+                                && !next.fields.contains_key(&fid)
+                            {
+                                Arc::make_mut(next).fields.insert(fid, value);
                             }
                         }
                     }
@@ -111,12 +114,29 @@ impl DeltaBatch {
     }
 }
 
-// Projection sinks accept slices. Reuse the contiguous copies for one of
-// the two accumulators instead of cloning every changed value again.
+// Projection sinks accept slices. Reuse the contiguous copies of the edges for one of
+// the two accumulators instead of cloning every changed value again. The rows of entities are shared.
 #[derive(Default)]
 struct AppliedDeltas {
     entities: Vec<EntityDelta>,
     edges: Vec<EdgeDelta>,
+}
+
+/// Whether both accumulators hold the same change of an entity, as they do until a hook takes its round.
+fn same_change(round: Option<&EntityDelta>, total: Option<&EntityDelta>) -> bool {
+    let same_row = |a: &Option<Arc<PackedRow>>, b: &Option<Arc<PackedRow>>| match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (a, b) => a.is_none() && b.is_none(),
+    };
+    match (round, total) {
+        (Some(a), Some(b)) => {
+            same_row(&a.before, &b.before)
+                && same_row(&a.after, &b.after)
+                && a.changed_fields == b.changed_fields
+                && a.liveness_changed == b.liveness_changed
+        }
+        (a, b) => a.is_none() && b.is_none(),
+    }
 }
 
 type EdgeImage = (EdgeDelta, (Option<TypeId>, Option<TypeId>));
@@ -262,12 +282,33 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
 
     /// Begins an owned `'static` (but `!Send`) write `TxnCtx` for callback-scoped synchronous
     /// `Database::transact(fn)` with native nested savepoints and full read-your-own-writes.
+    ///
+    /// It takes the writer lock at its first write. That write fails with `WriteConflict` if another writer
+    /// has changed the schema or an index, or anything else that this one read, in the meantime.
     pub fn begin_owned_txn(self: &Arc<Self>) -> Result<TxnCtx<'static, S, C>>
     where
         S: 'static,
         C: 'static,
     {
-        let (txn, schema) = self.begin_write_with_fresh_schema_mode(true)?;
+        self.own_txn(true)
+    }
+
+    /// Like [`Self::begin_owned_txn`], but waits for the writer lock first and reads the schema under it. For a
+    /// caller that is certain to write and has read nothing, so no other writer can make it fail.
+    pub fn begin_owned_write_txn(self: &Arc<Self>) -> Result<TxnCtx<'static, S, C>>
+    where
+        S: 'static,
+        C: 'static,
+    {
+        self.own_txn(false)
+    }
+
+    fn own_txn(self: &Arc<Self>, lazy: bool) -> Result<TxnCtx<'static, S, C>>
+    where
+        S: 'static,
+        C: 'static,
+    {
+        let (txn, schema) = self.begin_write_with_fresh_schema_mode(lazy)?;
         let (txn, _writer_guard) = txn.into_parts();
         let (prev_commit_seq, phase) = match (txn.reads_from_seq(), txn.commit_seq_override()) {
             (Some(read_seq), None) => (0, elmdb_storage::UnitPhase::Reading { read_seq }),
@@ -510,6 +551,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
         if let Some(mark) = self.saved_marks.last_mut() {
             mark.pending.entity(&self.pending_deltas, key);
         }
+        let (before, after) = (before.map(Arc::new), after.map(Arc::new));
         self.pending_deltas.record_entity(key, type_id, before, after, changed_fields, liveness_changed);
     }
 
@@ -760,6 +802,18 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
         Ok(out)
     }
 
+    /// The external IDs of all entities of a type, trashed ones included, without decoding their fields.
+    pub fn external_ids_by_type(&self, type_name: &str) -> Result<Vec<String>> {
+        let tdef = self
+            .schema
+            .type_by_name_any(type_name)
+            .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{type_name}'")))?;
+        let dbs = &self.engine.dbs;
+        let keys = scan_type_keys(&self.txn, dbs, tdef.id)?;
+        let headers = keys.into_iter().map(|key| read_row_header(&self.txn, dbs, key));
+        headers.filter_map(|header| header.map(|row| row.map(|row| row.ext_id)).transpose()).collect()
+    }
+
     /// Executes a single `WireOp` atomically inside a native nested savepoint and flushes its
     /// coalesced delta to `ProjectionSink` so subsequent reads inside the same transaction see fresh indexes.
     pub fn exec(&mut self, op: &WireOp) -> Result<Option<String>> {
@@ -823,11 +877,22 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                 mark.total.edge(&self.total_deltas, key);
             }
         }
+        // Each row that is still shared here would be copied to add an earlier change to it.
+        drop(applied.entities);
         for d in batch.entities.into_values() {
-            self.round_deltas.record_entity(d.key, d.type_id, d.before, d.after, d.changed_fields, d.liveness_changed);
-        }
-        for d in applied.entities {
-            self.total_deltas.record_entity(d.key, d.type_id, d.before, d.after, d.changed_fields, d.liveness_changed);
+            let (round, total) = (&mut self.round_deltas, &mut self.total_deltas);
+            if same_change(round.entities.get(&d.key), total.entities.get(&d.key)) {
+                let key = d.key;
+                total.entities.remove(&key);
+                round.record_entity(key, d.type_id, d.before, d.after, d.changed_fields, d.liveness_changed);
+                if let Some(both) = round.entities.get(&key) {
+                    total.entities.insert(key, both.clone());
+                }
+            } else {
+                let EntityDelta { key, type_id, before, after, changed_fields, liveness_changed } = d.clone();
+                round.record_entity(key, type_id, before, after, changed_fields, liveness_changed);
+                total.record_entity(d.key, d.type_id, d.before, d.after, d.changed_fields, d.liveness_changed);
+            }
         }
         for e in batch.edges.into_values() {
             self.round_deltas.record_edge(e.key, e.kind, e.before, e.after, batch.edge_endpoint_types[&e.key]);

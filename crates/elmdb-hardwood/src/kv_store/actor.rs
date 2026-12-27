@@ -31,12 +31,7 @@ pub(super) fn run_ro_loop(
                 reply.send(res);
             }
             RoCmd::HwScan { tree, range, reverse, limit, reply } => {
-                let res =
-                    snap.scan(&tree, &range, reverse, limit).map_err(|e| StorageError::from(HardwoodError::from(e)));
-                if let Ok(ref rows) = res {
-                    crate::op_counts::record_hw_scan(rows.len());
-                }
-                reply.send(res);
+                reply.send(read_ahead(limit, |each| snap.scan_with(&tree, &range, reverse, each).map(drop)));
             }
             RoCmd::ResolveSubDb { db, reply } => {
                 reply.send(registry.read().unwrap_or_else(|e| e.into_inner()).resolve(db));
@@ -84,7 +79,7 @@ pub(super) fn run_ro_loop(
                 reply.send(txn.is_integer_key(db));
             }
             RoCmd::ChangedSince { type_ids, position, upper_seq, limit, reply } => {
-                reply.send(store.feed_unreadable_through(position.sequence).and_then(|unreadable| {
+                reply.send(store.feed_unreadable_through(&position).and_then(|unreadable| {
                     changed_since_snap(snap, &type_ids, &position, upper_seq, limit, unreadable)
                 }));
             }
@@ -147,12 +142,7 @@ pub(super) fn run_write_loop(
                 reply.send(res);
             }
             WriteCmd::HwScan { tree, range, reverse, limit, reply } => {
-                let res =
-                    tx.scan(&tree, &range, reverse, limit).map_err(|e| StorageError::from(HardwoodError::from(e)));
-                if let Ok(ref rows) = res {
-                    crate::op_counts::record_hw_scan(rows.len());
-                }
-                reply.send(res);
+                reply.send(read_ahead(limit, |each| tx.scan_with(&tree, &range, reverse, each).map(drop)));
             }
             WriteCmd::ResolveSubDb { db, reply } => {
                 reply.send(overlay.resolve_arc_with_registry(registry, db).map(|(t, f)| (t.to_vec(), f)));
@@ -320,6 +310,8 @@ pub(super) fn run_write_loop(
                 }
                 return Ok(WriteLoopExit::CommitRoot(reply));
             }
+            #[cfg(test)]
+            WriteCmd::Panic => std::panic::resume_unwind(Box::new("in a write")),
             WriteCmd::AbortRoot => {
                 return Err(WriteLoopErr::AbortRoot);
             }
@@ -380,6 +372,7 @@ pub(super) struct ActorStartupInfo {
     pub(super) durability_worker: Arc<Mutex<Option<crate::durability::DurabilityWorker>>>,
     pub(super) readers: Arc<ReaderPool>,
     pub(super) questions: Arc<LockedQuestions>,
+    pub(super) newest_shown: Arc<NewestShown>,
 }
 
 /// Ensures that any exit from `run_actor_thread` (normal shutdown OR panic unwind) marks
@@ -469,13 +462,16 @@ pub(super) fn run_actor_thread(
     };
     let source = ReaderSource {
         dir: store.dir().to_path_buf(),
+        read_only,
         feed_cap_segments,
         test_no_sync,
         registry: Arc::clone(store.registry()),
         known_trimmed_through: store.known_trimmed_through_handle(),
         last_reading: Arc::clone(store.last_reading()),
         epoch_gen: Arc::clone(&epoch_gen),
+        newest_shown: Arc::default(),
     };
+    let newest_shown = Arc::clone(&source.newest_shown);
     let readers = ReaderPool::new(source.clone(), MAX_READER_THREADS);
     let questions = Arc::new(LockedQuestions::new(source));
     exit_guard.readers = Some((Arc::clone(&readers), Arc::clone(&questions)));
@@ -492,6 +488,7 @@ pub(super) fn run_actor_thread(
         durability_worker: store.durability_worker_handle(),
         readers: Arc::clone(&readers),
         questions,
+        newest_shown,
     };
     startup_reply.send(Ok(info));
 
@@ -507,8 +504,8 @@ pub(super) fn run_actor_thread(
     while let Some(cmd) = cmd_queue.recv() {
         let mut published = false;
         match cmd {
-            ActorCmd::BeginRead { kept, ro_queue, reply } => serve_read(&store, kept, &ro_queue, reply, &epoch_gen),
             ActorCmd::BeginWrite { unit_queue, reply } => {
+                let _close = CloseOnExit(&unit_queue);
                 if read_only {
                     reply.send(Err(StorageError::ReadOnly));
                     continue;
@@ -584,6 +581,7 @@ pub(super) fn run_actor_thread(
                 }
             }
             ActorCmd::BeginLazyUnit { unit_queue, reply } => {
+                let _close = CloseOnExit(&unit_queue);
                 if read_only {
                     reply.send(Err(StorageError::ReadOnly));
                     continue;
@@ -641,9 +639,6 @@ pub(super) fn run_actor_thread(
                 }
                 let _paused = readers.pause();
                 reply.send(store.reset(&[]));
-            }
-            ActorCmd::BackupTo { target_dir, reply } => {
-                reply.send(store.backup_to(&target_dir, &[]));
             }
             ActorCmd::ReplacedElsewhere { reply } => {
                 let result = store.replaced_elsewhere();
@@ -759,6 +754,7 @@ pub(super) struct HardwoodActorHandle {
     pub(super) durability_worker: Arc<Mutex<Option<crate::durability::DurabilityWorker>>>,
     pub(super) readers: Arc<ReaderPool>,
     pub(super) questions: Arc<LockedQuestions>,
+    pub(super) newest_shown: Arc<NewestShown>,
     pub(super) canonical_dir: PathBuf,
     pub(super) open_report: HardwoodOpenReport,
     pub(super) was_fresh: bool,

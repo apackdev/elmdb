@@ -120,6 +120,10 @@ describe('@elmdb/ears engine, batches, hooks, schema evolution & durability', ()
 
     engine.trash('t-2');
     expect(engine.get('t-2')?.trashed).toBe(true);
+    // stats() counts a trashed entity, and count() only when asked to.
+    expect(engine.admin.stats().typeCounts['Task']).toBe(2);
+    expect(engine.query.of('Task', { includeTrashed: true }).count()).toBe(2);
+    expect(engine.query.of('Task').count()).toBe(1);
     engine.restore('t-2');
     expect(engine.get('t-2')?.trashed).toBe(false);
 
@@ -1071,13 +1075,13 @@ describe('@elmdb/ears engine, batches, hooks, schema evolution & durability', ()
       expect(timers.size).toBe(1);
       expect([...timers.values()][0]!.due).toBe(10);
 
-      // First tick throws transient error & throwing onError is contained; idle timer is rescheduled!
+      // First tick throws transient error & throwing onError is contained; it is tried again before the idle timer's time!
       advance(10);
       expect(seenErrors.length).toBe(1);
       expect(timers.size).toBe(1);
-      expect([...timers.values()][0]!.due).toBe(60_010);
+      expect([...timers.values()][0]!.due).toBe(60);
 
-      // Next mutation preempts idle timer again and succeeds cleanly!
+      // Next mutation preempts that timer and succeeds cleanly!
       const id = engine.create('Note', { title: 'hi' }, 'n1');
       engine.setEmbeddings('emb', id, [[1, 0, 0, 0]]);
       expect([...timers.values()][0]!.due).toBe(20);

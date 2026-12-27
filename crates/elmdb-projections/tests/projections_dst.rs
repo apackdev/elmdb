@@ -688,8 +688,7 @@ fn live_hardwood_projections_and_600_index_churn_succeeds() {
         .unwrap();
     assert!(reg.check(&engine, None).unwrap().is_ok());
 
-    // Churn index definitions 550 times (> LMDB's 512 max_dbs!) to prove SubDbPool recycling + O(1) truncate
-    // prevents MDB_DBS_FULL forever!
+    // Churn index definitions 550 times: each round retires one named tree and makes another.
     for round in 0..550 {
         let mut s = full_schema();
         s.types.get_mut("Note").unwrap().indexes.clear();
@@ -710,14 +709,14 @@ fn live_hardwood_projections_and_600_index_churn_succeeds() {
     let rep = reg.check(&engine, None).unwrap();
     assert!(rep.is_ok(), "mismatches after 550 index churns: {:?}", rep.mismatches);
 
-    // Verify lookup still finds l-2 (score == 9) on live LMDB!
+    // Verify lookup still finds l-2 (score == 9) on real storage!
     let (txn, schema) = engine.begin_read_pinned().unwrap();
     let idx = &schema.indexes[0];
     let db = txn.open_subdb_existing(&idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
     let keys = value::lookup_eq(&txn, db, &[&CanonicalValue::Float(9.0)]).unwrap();
     assert_eq!(keys, vec![EntityKey(2)]);
 
-    // Regression: NUL-rich prefix > 503 escaped bytes on live LMDB must return empty cleanly (no MDB_BAD_VALSIZE!).
+    // Regression: a NUL-rich prefix of > 503 escaped bytes on real storage must return empty cleanly.
     let nul_prefix = "\0".repeat(300);
     let pref = value::scan_prefix_string(&txn, db, &nul_prefix, None).unwrap();
     assert!(pref.is_empty());

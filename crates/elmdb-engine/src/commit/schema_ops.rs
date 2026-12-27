@@ -16,7 +16,11 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
     ///
     /// Installing the schema that is already active writes nothing and keeps the epoch.
     pub fn set_schema(&self, raw: &RawSchema) -> Result<(Arc<CompiledSchema>, SchemaDiff)> {
-        self.apply_schema_evolution(|_| Ok(raw.clone()))
+        self.apply_schema_evolution(|_| {
+            let mut raw = raw.clone();
+            raw.drop_repeated_relations();
+            Ok(raw)
+        })
     }
 
     /// Monotonically merges `partial` into the active schema in one atomic write transaction,
@@ -235,8 +239,8 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                     rewritten_deltas.push(EntityDelta {
                         key,
                         type_id,
-                        before: Some(before_row),
-                        after: Some(row),
+                        before: Some(Arc::new(before_row)),
+                        after: Some(Arc::new(row)),
                         changed_fields: FieldMask::empty(),
                         liveness_changed: false,
                     });
@@ -696,6 +700,50 @@ pub(super) fn cardinality_tightened(prev: Cardinality, next: Cardinality) -> boo
     }
 }
 
+/// Fails if an entity still references one of the types that `new` no longer names as a target.
+///
+/// [`CompiledSchema::compile`] lets a field drop only the targets that were archived. They count again when their
+/// type returns.
+fn refuse_references_to_dropped_targets<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    schema: &CompiledSchema,
+    ty: &TypeDef,
+    old: &FieldDef,
+    new: &FieldDef,
+) -> Result<()> {
+    let (Some((before, _)), Some((after, _))) = (old.kind.ref_policy(), new.kind.ref_policy()) else {
+        return Ok(());
+    };
+    let mut cur = txn.cursor(dbs.adj)?;
+    for &dropped in before.iter().filter(|id| !after.contains(id)) {
+        for target in scan_type_keys(txn, dbs, dropped)? {
+            let mut referrers = Vec::new();
+            visit_referrers_with_cursor(&mut cur, target, |row, field| {
+                if field == new.id {
+                    referrers.push(row);
+                }
+            })?;
+            for referrer in referrers {
+                // Fields are numbered per type, so another type's field can have the same number.
+                let Some(header) = read_row_header(txn, dbs, referrer)?.filter(|row| row.type_id == ty.id) else {
+                    continue;
+                };
+                let name = schema.type_by_id(dropped).map_or("", |t| &t.name);
+                return Err(ElmdbError::new(
+                    ErrorCode::ValidationFailed,
+                    format!(
+                        "type '{name}' returns, but '{}.{}' no longer lists it as a target, and entity '{}' still references \
+                         an entity of that type",
+                        ty.name, new.name, header.ext_id
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validates tightened field and relation constraints against all existing primary rows and edges
 /// before `Engine::set_schema` mutates or persists the new schema.
 pub(super) fn validate_schema_tightening<R: KvRead>(
@@ -712,6 +760,9 @@ pub(super) fn validate_schema_tightening<R: KvRead>(
         let mut checks: Vec<(&FieldDef, bool, bool, bool)> = Vec::new();
         for nf in nt.fields().iter().filter(|f| !f.archived) {
             let pf = pt.fields().iter().find(|f| f.id == nf.id);
+            if let Some(pf) = pf {
+                refuse_references_to_dropped_targets(txn, dbs, next, nt, pf, nf)?;
+            }
             // Entities written before the field existed, or while it was archived, may lack it. Nothing writes
             // to an archived type, and an adopted value has been validated already.
             let need_present = !nf.optional && pf.is_none_or(|p| p.archived || p.optional);

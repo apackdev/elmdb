@@ -22,6 +22,15 @@ pub(super) fn value_has_dangling_ref(val: &CanonicalValue) -> bool {
     }
 }
 
+/// Whether the value is, or lists, a dangling reference to `ext_id`.
+pub(super) fn value_dangles_at(val: &CanonicalValue, ext_id: &str) -> bool {
+    match val {
+        CanonicalValue::DanglingRef(id) => id == ext_id,
+        CanonicalValue::Array(items) => items.iter().any(|item| value_dangles_at(item, ext_id)),
+        _ => false,
+    }
+}
+
 /// The header of an entity that something else points to. `None` if it is missing or damaged, which the
 /// check of the pointing or the damaged entry reports.
 fn neighbor<R: KvRead>(ro: &R, dbs: &SystemDbs, key: EntityKey) -> Result<Option<RowHeader>> {

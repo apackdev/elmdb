@@ -12,11 +12,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use elmdb_engine::{
     BatchOutcome, BeforeCommitHook, CompiledSchema, DB_FORMAT_MAGIC, DB_FORMAT_VERSION, Engine, EntityKey,
-    HookRoundSnapshot, IndexId, IndexKind, MAX_HOOK_ROUNDS, RawSchema, RelKey, StoredEdge, StoredRow, TxnCtx, TypeMask,
-    check_primary_integrity, count_type_keys, get_counter_in_txn, list_counters_in_txn, lookup_ext_id_in_txn,
-    read_commit_seq, read_maint_seq, read_relations_in_filtered_in_txn, read_relations_in_in_txn,
-    read_relations_out_filtered_in_txn, read_relations_out_in_txn, read_single_field, read_stored_row,
-    row::decode_row_header_ref, scan_type_keys,
+    HookRoundSnapshot, IndexDef, IndexId, IndexKind, MAX_HOOK_ROUNDS, RawSchema, StoredEdge, StoredRow, TxnCtx,
+    TypeMask, check_primary_integrity, count_type_keys, get_counter_in_txn, list_counters_in_txn, lookup_ext_id_in_txn,
+    read_commit_seq, read_maint_seq, read_relations_in_filtered_in_txn, read_relations_out_filtered_in_txn,
+    read_relations_out_in_txn, read_single_field, read_stored_row, row::decode_row_header_ref, scan_type_keys,
 };
 use elmdb_hardwood::{
     ChangedEntities, ChangedPosition, CursorAdvanceSpec, Durability, DurabilityCallback, ExternalChangeListener,
@@ -199,12 +198,6 @@ struct TrackedWatchEntry {
     ranges: Option<Arc<Ranges>>,
 }
 
-/// Stored compiled watch spec + last measured run cost for single-crossing `drain_due_watch`.
-struct StoredWatchSpec {
-    spec: Arc<CanonicalQuerySpec>,
-    last_cost_ms: u64,
-}
-
 /// Unified embedded elmdb v3 database handle (thread-safe, MVCC lock-free reads, serialized writes).
 ///
 /// Holding `engine` inside `DbLifecycle<EngineHandle>` with a `SeqCst` handshake + `Condvar` drain
@@ -223,7 +216,7 @@ pub struct Database {
     host_hooks: Mutex<Option<Vec<RegisteredHostHook>>>,
     next_host_hook_id: AtomicU64,
     tracked_watches: Mutex<FxHashMap<u64, TrackedWatchEntry>>,
-    watch_specs: Mutex<FxHashMap<WatchId, StoredWatchSpec>>,
+    watch_specs: Mutex<FxHashMap<WatchId, Arc<CanonicalQuerySpec>>>,
     dir: PathBuf,
     canonical_dir: PathBuf,
     read_only: bool,

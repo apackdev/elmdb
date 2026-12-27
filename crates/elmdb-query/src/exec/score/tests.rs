@@ -145,6 +145,27 @@ fn an_id_given_twice_is_scored_twice_in_a_row() {
 }
 
 #[test]
+fn a_time_may_have_a_fraction_and_only_a_time_has_an_age() {
+    use CanonicalValue::{Bool, Float, Int, Timestamp};
+    let docs = Docs::new([("at", RawFieldKind::Any)], []);
+    let scored_times = [
+        (Int(-2), 0.25),
+        (Float(-1.5), libm::pow(0.5, 1.5)),
+        (Float(-1.25), libm::pow(0.5, 1.25)),
+        (Timestamp { ms: -1, ns: 0 }, 0.5),
+        (Float(0.5), 1.0),
+        (Float(1e300), 1.0),
+        (Float(-1e300), 0.0),
+    ];
+    let keys = docs.add(scored_times.clone().map(|(at, _)| [("at", at)]));
+    docs.add([Bool(true), text("-1")].map(|at| [("at", at)]));
+    docs.add([[]]);
+    let mut found = scores(docs.run(scored(docs.all(), halving(docs.field("at"))), HITS));
+    found.sort_by_key(|&(key, _)| key);
+    assert_eq!(found, keys.into_iter().zip(scored_times.map(|(_, score)| score)).collect::<Vec<_>>());
+}
+
+#[test]
 fn a_text_search_of_a_type_starts_at_its_index() {
     let docs = Docs::new(
         [("title", RawFieldKind::String)],

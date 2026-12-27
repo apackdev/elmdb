@@ -291,7 +291,7 @@ pub(crate) fn advance_cursor_in_unit(
     if let CursorPositionTarget::Concrete(p) = &spec.position
         && let Some(key) = &p.key
     {
-        crate::feed::parse_continuation_key(key)?;
+        crate::feed::ContinuationKey::parse(key)?;
     }
     let reads_from = tx.reads_from()?;
     let this_commit = crate::store::tx_commit_seq(tx)?;

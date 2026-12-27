@@ -16,7 +16,17 @@ export interface ChangedPosition {
   key?: string;
 }
 
-/** Bounded change-feed page returned by `admin.changedSince(...)` (`api-decisions.md` §14). */
+/**
+ * Bounded change-feed page returned by `admin.changedSince(...)` (`api-decisions.md` §14).
+ *
+ * A copy outside the database, such as a search service, must take over only what is durable, since a crash can take the
+ * latest commits back. `next` is no help there: the page and its entities can show commits after it. So read both in one
+ * `transactWithReceipt(fn, { readOnly: true })`, and store them with `next` once `admin.waitDurable(receipt.readSeq)` says
+ * `'durable'`. If it says `'lost'`, drop them and ask again from the position before.
+ *
+ * A copy inside the database needs no wait if `admin.advanceCursor()` moves its cursor in the unit that writes it. A crash
+ * then takes back both.
+ */
 export interface ChangedEntities {
   /** The entities that were changed and still exist, one entry for each commit that changed one. */
   ids: string[];
@@ -26,11 +36,11 @@ export interface ChangedEntities {
   destroyed: string[];
   /** Whether these are the last changes so far. If not, ask again from `next`. */
   done: boolean;
-  /** Where the next call starts. */
+  /** Where the next call starts. If `done` is `false`, it can be before the commit that the page was read from. */
   next: ChangedPosition;
   /**
-   * `false` when changes after the position are no longer kept. The only way to catch up is then to read everything
-   * again.
+   * `false` when changes after the position are no longer kept, or a crash took back the commit of the position. The only
+   * way to catch up is then to read everything again.
    */
   complete: boolean;
 }

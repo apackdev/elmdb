@@ -221,22 +221,19 @@ pub(crate) fn js_to_query_step_with_literals(
                     return Ok(());
                 }
                 if key_str == "afterValue" {
-                    if et == napi::sys::ValueType::napi_null {
-                        map.insert(key_str, serde_json::Value::Null);
-                    } else {
-                        // Parse into owned `CanonicalValue` BEFORE `extract_bounded_array`'s handle scope closes!
-                        deferred_after_val = Some(js_to_canonical_value(env, val_raw, 0, budget)?);
-                    }
+                    // Parse into owned `CanonicalValue` BEFORE `extract_bounded_array`'s handle scope closes!
+                    deferred_after_val = Some(js_to_canonical_value(env, val_raw, 0, budget)?);
                 } else {
                     map.insert(key_str, js_to_strict_json(env, val_raw, depth + 1, budget)?);
                 }
                 Ok(())
             })?;
             if let Some(cv) = deferred_after_val {
+                // The literal is what `compile_query_spec_canonical` reads. It needs to know here only whether that is null.
+                let given =
+                    if cv == CanonicalValue::Null { serde_json::Value::Null } else { serde_json::Value::Bool(true) };
                 literals.push(cv);
-                // Non-null placeholder ensures `serde_json::from_value` sets `after_value = Some(...)`
-                // so `compile_query_spec_canonical` consumes the canonical literal cleanly.
-                map.insert("afterValue".into(), serde_json::Value::Bool(true));
+                map.insert("afterValue".into(), given);
             }
             Ok(serde_json::Value::Object(map))
         }

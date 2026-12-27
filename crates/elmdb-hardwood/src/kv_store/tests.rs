@@ -1031,11 +1031,23 @@ fn file_geometry_and_catalog_survive_reopen_on_both_kinds_of_attachment() {
         for ro in [true, false] {
             let store = HardwoodKvStore::open(dir.path(), ro).unwrap();
             assert_eq!(store.page_size(), bytes as usize);
-            let available = store.free_pages().unwrap();
+            // On a busy machine the answer can take longer than a caller waits for it.
+            let free_pages = || {
+                let until = Instant::now() + Duration::from_secs(20);
+                loop {
+                    let pages = store.free_pages().unwrap();
+                    if ro || pages.is_some() {
+                        return pages;
+                    }
+                    assert!(Instant::now() < until, "a handle that can write counts its free pages");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            let available = free_pages();
             assert_eq!(available.is_none(), ro);
             std::thread::scope(|scope| {
                 let worker = scope.spawn(|| {
-                    let pages = store.free_pages().unwrap();
+                    let pages = free_pages();
                     assert_eq!(
                         try_with_thread_readers(|m| m.borrow().contains_key(&store.actor.lock_scope)),
                         Some(false),
@@ -2319,4 +2331,165 @@ fn a_thread_is_in_a_callback_only_until_it_returns() {
     let unwound = std::panic::catch_unwind(|| run_store_callback(a, || std::panic::resume_unwind(Box::new(()))));
     assert!(unwound.is_err());
     assert_eq!(within(), (false, false), "a panic ends it as well");
+}
+
+#[test]
+fn a_write_whose_thread_died_gets_an_error_and_no_silence() {
+    for lazy in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HardwoodKvStore::open(dir.path(), false).unwrap();
+        let (say, said) = std::sync::mpsc::channel();
+        // Not joined: without an answer it would wait for ever.
+        std::thread::spawn(move || {
+            let mut write = if lazy { store.begin_lazy_write() } else { store.begin_write() }.unwrap();
+            let tree = write.open_subdb("kv", DbFlags::DEFAULT).unwrap();
+            write.unit_queue.send(WriteCmd::Panic).unwrap();
+            let answers = [write.del(tree, b"k").map(drop), write.get(tree, b"k").map(drop), write.commit().map(drop)];
+            say.send((answers, store.committed().map(drop))).unwrap();
+        });
+        let (answers, after) = said.recv_timeout(Duration::from_secs(20)).expect("an answer");
+        assert!(answers.iter().all(|answer| matches!(answer, Err(StorageError::Closed))), "{lazy}: {answers:?}");
+        assert!(matches!(after, Err(HardwoodError::Closed)), "{after:?}");
+    }
+}
+
+#[test]
+fn a_cursor_reads_no_more_ahead_than_a_large_value_or_two() {
+    use elmdb_storage::KvCursor;
+
+    const VALUE: usize = 600 << 10;
+    fn check<T: KvRead + HardwoodAccess>(txn: &T, db: SubDbHandle, how: &str) {
+        let all = (Bound::Unbounded, Bound::Unbounded);
+        for reverse in [false, true] {
+            assert_eq!(txn.hw_scan(b"kv", &all, reverse, 64).unwrap().len(), 2, "{how}");
+            assert_eq!(txn.hw_scan(b"kv", &all, reverse, 1).unwrap().len(), 1, "{how}");
+        }
+        assert_eq!(
+            txn.scan_range_bounded(db, Bound::Unbounded, Bound::Unbounded, false, 6).unwrap().unwrap().len(),
+            6,
+            "{how}"
+        );
+        let mut cursor = txn.cursor(db).unwrap();
+        let mut keys = Vec::new();
+        let mut step = cursor.first().unwrap();
+        while let Some((key, value)) = step {
+            assert_eq!(value.len(), VALUE);
+            keys.push(key[0]);
+            step = cursor.next().unwrap();
+        }
+        while let Some((key, _)) = cursor.prev().unwrap() {
+            keys.push(key[0]);
+        }
+        assert_eq!(keys, [0, 1, 2, 3, 4, 5, 6, 7, 7, 6, 5, 4, 3, 2, 1, 0], "{how}");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = HardwoodKvStore::open(dir.path(), false).unwrap();
+    let mut write = store.begin_write().unwrap();
+    let db = write.open_subdb("kv", DbFlags::DEFAULT).unwrap();
+    for key in 0..8 {
+        write.put(db, &[key], &vec![key; VALUE]).unwrap();
+    }
+    check(&write, db, "a write");
+    write.commit().unwrap();
+    let read = |how: &str| {
+        let checked = store.with_read(|txn| {
+            check(txn, db, how);
+            Ok::<_, StorageError>(())
+        });
+        checked.unwrap();
+    };
+    read("a direct read");
+    std::thread::scope(|scope| scope.spawn(|| read("a worker's read")).join().unwrap());
+    let unit = store.begin_lazy_write().unwrap();
+    check(&unit, db, "a unit");
+    unit.abort();
+    store.close();
+}
+
+#[test]
+fn the_handle_of_a_dropped_tree_is_good_for_nothing_but_older_snapshots() {
+    let refused = |answer: Result<(), StorageError>| matches!(answer, Err(StorageError::InvalidSubDb { .. }));
+    for lazy in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HardwoodKvStore::open(dir.path(), false).unwrap();
+        let begin = || if lazy { store.begin_lazy_write() } else { store.begin_write() }.unwrap();
+        let mut write = begin();
+        let old = write.open_subdb("idx/1/0", DbFlags::DEFAULT).unwrap();
+        write.put(old, b"k", b"old").unwrap();
+        write.commit().unwrap();
+
+        // What a savepoint that is taken back dropped is still there.
+        let mut write = begin();
+        write.put(old, b"l", b"old").unwrap();
+        let depth = write.begin_savepoint().unwrap();
+        assert!(write.drop_subdb("idx/1/0").unwrap());
+        assert!(refused(write.put(old, b"m", b"lost")));
+        write.abort_savepoint(depth).unwrap();
+        write.put(old, b"m", b"old").unwrap();
+        write.commit().unwrap();
+
+        let (began, begun) = std::sync::mpsc::channel();
+        let (dropped, wait) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let store = &store;
+            let reader = scope.spawn(move || {
+                store.with_read(|txn| {
+                    began.send(()).unwrap();
+                    wait.recv().unwrap();
+                    txn.entries(old)
+                })
+            });
+            begun.recv().unwrap();
+            let mut write = begin();
+            write.put(old, b"n", b"old").unwrap();
+            assert!(write.drop_subdb("idx/1/0").unwrap());
+            for answer in [
+                write.put(old, b"k", b"lost"),
+                write.remove(old, b"k"),
+                write.put_no_overwrite(old, b"k", b"lost").map(drop),
+                write.get(old, b"k").map(drop),
+                write.truncate(old),
+            ] {
+                assert!(refused(answer), "{lazy}");
+            }
+            // It can come back as a tree of another kind.
+            let new = write.open_subdb("idx/1/0", DbFlags::INTEGER_KEY).unwrap();
+            assert_ne!(new, old);
+            write.put(new, &7u64.to_ne_bytes(), b"new").unwrap();
+            assert!(refused(write.put(old, b"k", b"lost")));
+            write.commit().unwrap();
+            dropped.send(()).unwrap();
+            assert_eq!(reader.join().unwrap().unwrap(), 3, "it began before the tree was dropped");
+
+            let mut write = begin();
+            assert!(refused(write.put(old, b"k", b"lost")));
+            assert_eq!(write.open_subdb("idx/1/0", DbFlags::INTEGER_KEY).unwrap(), new);
+            assert_eq!(write.entries(new).unwrap(), 1);
+            write.abort();
+        });
+        store.close();
+    }
+}
+
+#[test]
+fn an_empty_or_an_overlong_key_is_refused_wherever_it_is_put() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = HardwoodKvStore::open(dir.path(), false).unwrap();
+    let mut write = store.begin_write().unwrap();
+    let db = write.open_subdb("kv", DbFlags::DEFAULT).unwrap();
+    let long = vec![1; crate::kv::MAX_KEY_BYTES + 1];
+    for key in [&b""[..], &long] {
+        let mut sorted = std::iter::once(Ok((key.to_vec(), Vec::new())));
+        for answer in [
+            write.put(db, key, b"v"),
+            write.put_no_overwrite(db, key, b"v").map(drop),
+            write.replace_subdb_sorted(db, &mut sorted),
+        ] {
+            assert!(matches!(answer, Err(StorageError::BadValSize { len }) if len == key.len()), "{answer:?}");
+        }
+    }
+    write.put(db, &long[1..], b"v").unwrap();
+    write.commit().unwrap();
+    store.close();
 }

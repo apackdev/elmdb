@@ -56,8 +56,9 @@ pub(super) fn build_doc_from_row(row: &PackedRow, fields: &[(FieldId, u16)]) -> 
     Ok(Some(StoredDoc { weighted_doc_len: weighted_doc_len.max(1), field_lens, terms }))
 }
 
-/// Largest weighted term frequency in any block of `term`.
-pub(super) fn max_tf_from_blocks<R: KvRead>(txn: &R, db: SubDbHandle, term: &str) -> Result<u32> {
+/// Largest weighted term frequency in any block of `term`, none being above `most`. Another posting that has it ends
+/// the scan.
+pub(super) fn max_tf_from_blocks<R: KvRead>(txn: &R, db: SubDbHandle, term: &str, most: u32) -> Result<u32> {
     let mut prefix = Vec::with_capacity(2 + term.len());
     prefix.push(TAG_BLOCK);
     prefix.extend_from_slice(term.as_bytes());
@@ -70,6 +71,9 @@ pub(super) fn max_tf_from_blocks<R: KvRead>(txn: &R, db: SubDbHandle, term: &str
             break;
         }
         max_tf = max_tf.max(PostingBlock::decode_header(&v)?.0);
+        if max_tf >= most {
+            break;
+        }
         step = cur.next()?;
     }
     Ok(max_tf)
@@ -136,7 +140,7 @@ pub(super) fn remove_term_posting<W: KvMut>(
             txn.remove(db, &dk)?;
         } else {
             if posting.weighted_tf >= entry.max_weighted_tf {
-                entry.max_weighted_tf = max_tf_from_blocks(txn, db, term)?;
+                entry.max_weighted_tf = max_tf_from_blocks(txn, db, term, posting.weighted_tf)?;
             }
             txn.put(db, &dk, &entry.encode())?;
         }
@@ -317,8 +321,10 @@ pub(super) fn update_stored_doc_diff<W: KvMut>(
                     let dk = dict_key(term);
                     if let Some(raw) = txn.get(db, &dk)?.map(std::borrow::Cow::into_owned) {
                         let mut entry = TermDictEntry::decode(&raw)?;
+                        // mutant-skip: replace < with <= in update_stored_doc_diff
+                        // The two frequencies differ here.
                         let max_tf = if *new_wtf < *old_wtf && *old_wtf >= entry.max_weighted_tf {
-                            max_tf_from_blocks(txn, db, term)?
+                            max_tf_from_blocks(txn, db, term, *old_wtf)?
                         } else {
                             entry.max_weighted_tf.max(*new_wtf)
                         };
@@ -406,17 +412,17 @@ pub fn apply_delta<W: KvMut>(
 // O(1)-heap streaming sorted rebuild (`hardwood::Tx::load()` + `Tx::plant()`)
 // ---------------------------------------------------------------------------
 
-pub(super) const REBUILD_SCAN_CHUNK: usize = 256;
+pub(crate) const REBUILD_SCAN_CHUNK: usize = 256;
 pub(super) const REBUILD_HIT_SPILL_BYTES: usize = 4_194_304;
 pub(super) const REBUILD_MAX_MERGE_FANIN: usize = 32;
-pub(super) const REBUILD_IO_BUF_BYTES: usize = 8 * 1024;
+pub(crate) const REBUILD_IO_BUF_BYTES: usize = 8 * 1024;
 
 #[derive(Eq, PartialEq)]
-pub(super) struct RebuildTermHit {
-    pub(super) term: String,
-    pub(super) key: EntityKey,
-    pub(super) wtf: u32,
-    pub(super) fpos: TermFieldPositions,
+pub(crate) struct RebuildTermHit {
+    pub(crate) term: String,
+    pub(crate) key: EntityKey,
+    pub(crate) wtf: u32,
+    pub(crate) fpos: TermFieldPositions,
 }
 
 impl Ord for RebuildTermHit {
@@ -455,11 +461,65 @@ impl HitBuffer {
     }
 }
 
-pub(super) fn io_err(err: std::io::Error) -> ElmdbError {
-    ElmdbError::new(ErrorCode::Io, format!("text index rebuild scratch I/O failed: {err}"))
+/// Sorts any number of term hits with bounded memory and open files, by way of sorted runs on disk.
+pub(crate) struct HitSorter {
+    buffer: HitBuffer,
+    run_levels: Vec<Vec<File>>,
+    spill_bytes: usize,
+    max_fanin: usize,
 }
 
-pub(super) fn write_kv_record(w: &mut BufWriter<File>, key: &[u8], val: &[u8]) -> Result<()> {
+impl HitSorter {
+    pub(crate) fn new() -> Self {
+        Self::with_limits(REBUILD_HIT_SPILL_BYTES, REBUILD_MAX_MERGE_FANIN)
+    }
+
+    pub(crate) fn with_limits(spill_bytes: usize, max_merge_fanin: usize) -> Self {
+        let max_fanin = max_merge_fanin.max(2);
+        Self { buffer: HitBuffer::default(), run_levels: vec![Vec::new()], spill_bytes, max_fanin }
+    }
+
+    pub(crate) fn push(&mut self, hit: RebuildTermHit) -> Result<()> {
+        self.buffer.push(hit);
+        if let Some(run) = self.buffer.spill_at(self.spill_bytes)? {
+            self.run_levels[0].push(run);
+            compact_run_levels(&mut self.run_levels, self.max_fanin)?;
+        }
+        Ok(())
+    }
+
+    /// Calls `consume` with every hit, sorted by term and then by entity.
+    pub(crate) fn consume_sorted(mut self, mut consume: impl FnMut(RebuildTermHit) -> Result<()>) -> Result<()> {
+        let mut run_files: Vec<File> = self.run_levels.into_iter().flatten().collect();
+        if run_files.is_empty() {
+            self.buffer.hits.sort_unstable();
+            return self.buffer.hits.into_iter().try_for_each(consume);
+        }
+        run_files.extend(self.buffer.spill_at(1)?);
+        reduce_run_fanin(&mut run_files, self.max_fanin)?;
+        let mut readers: Vec<BufReader<File>> =
+            run_files.into_iter().map(|f| BufReader::with_capacity(REBUILD_IO_BUF_BYTES, f)).collect();
+        let mut heap: BinaryHeap<Reverse<(RebuildTermHit, usize)>> = BinaryHeap::with_capacity(readers.len());
+        for (idx, r) in readers.iter_mut().enumerate() {
+            if let Some(hit) = read_hit_record(r)? {
+                heap.push(Reverse((hit, idx)));
+            }
+        }
+        while let Some(Reverse((hit, idx))) = heap.pop() {
+            consume(hit)?;
+            if let Some(next_hit) = read_hit_record(&mut readers[idx])? {
+                heap.push(Reverse((next_hit, idx)));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn io_err(err: std::io::Error) -> ElmdbError {
+    ElmdbError::new(ErrorCode::Io, format!("scratch I/O for an index failed: {err}"))
+}
+
+pub(crate) fn write_kv_record(w: &mut BufWriter<File>, key: &[u8], val: &[u8]) -> Result<()> {
     let klen = u32::try_from(key.len()).map_err(|_| ElmdbError::new(ErrorCode::ResourceLimit, "key too large"))?;
     let vlen = u32::try_from(val.len()).map_err(|_| ElmdbError::new(ErrorCode::ResourceLimit, "value too large"))?;
     w.write_all(&klen.to_le_bytes()).map_err(io_err)?;
@@ -541,14 +601,14 @@ pub(super) fn spill_hit_run(hits: &mut Vec<RebuildTermHit>) -> Result<File> {
     Ok(file)
 }
 
-pub(super) fn finish_kv_file(writer: BufWriter<File>) -> Result<BufReader<File>> {
+pub(crate) fn finish_kv_file(writer: BufWriter<File>) -> Result<BufReader<File>> {
     let mut file = writer.into_inner().map_err(|e| io_err(e.into_error()))?;
     file.seek(SeekFrom::Start(0)).map_err(io_err)?;
     Ok(BufReader::with_capacity(REBUILD_IO_BUF_BYTES, file))
 }
 
-pub(super) struct KvFileIter<R: std::io::Read = BufReader<File>> {
-    pub(super) reader: R,
+pub(crate) struct KvFileIter<R: std::io::Read = BufReader<File>> {
+    pub(crate) reader: R,
 }
 
 impl<R: std::io::Read> Iterator for KvFileIter<R> {
@@ -684,15 +744,13 @@ fn sorted_entries_with_limits<R: KvRead>(
     spill_bytes: usize,
     max_merge_fanin: usize,
 ) -> Result<impl Iterator<Item = StoredEntry> + use<R>> {
-    let max_fanin = max_merge_fanin.max(2);
     let mut stats = TextStats::empty(fields.len());
     let mut docs_w = BufWriter::with_capacity(REBUILD_IO_BUF_BYTES, tempfile::tempfile().map_err(io_err)?);
     let mut lengths_w = BufWriter::with_capacity(REBUILD_IO_BUF_BYTES, tempfile::tempfile().map_err(io_err)?);
 
     let mut cur_len_bucket: Option<u64> = None;
     let mut cur_lengths: Vec<(u8, u64)> = Vec::new();
-    let mut buffer = HitBuffer::default();
-    let mut run_levels: Vec<Vec<File>> = vec![Vec::new()];
+    let mut hits = HitSorter::with_limits(spill_bytes, max_merge_fanin);
 
     // Pass 1: stream primary rows in ascending `EntityKey` order.
     let mut after: Option<EntityKey> = None;
@@ -733,11 +791,7 @@ fn sorted_entries_with_limits<R: KvRead>(
             write_kv_record(&mut docs_w, &doc_key(ek), &doc.encode()?)?;
 
             for (term, wtf, fpos) in doc.terms {
-                buffer.push(RebuildTermHit { term, key: ek, wtf, fpos });
-            }
-            if let Some(run) = buffer.spill_at(spill_bytes)? {
-                run_levels[0].push(run);
-                compact_run_levels(&mut run_levels, max_fanin)?;
+                hits.push(RebuildTermHit { term, key: ek, wtf, fpos })?;
             }
         }
     }
@@ -776,7 +830,7 @@ fn sorted_entries_with_limits<R: KvRead>(
         Ok(())
     };
 
-    let mut consume_hit = |hit: RebuildTermHit| -> Result<()> {
+    hits.consume_sorted(|hit| {
         let bucket = hit.key.0 >> BLOCK_SHIFT;
         let offset = (hit.key.0 & ((1u64 << BLOCK_SHIFT) - 1)) as u8;
         if cur_term.as_deref() != Some(hit.term.as_str()) {
@@ -801,32 +855,8 @@ fn sorted_entries_with_limits<R: KvRead>(
         cur_block.postings.push(Posting { offset, weighted_tf: hit.wtf });
         cur_pos.entries.push((offset, hit.fpos));
         Ok(())
-    };
+    })?;
 
-    let mut run_files: Vec<File> = run_levels.into_iter().flatten().collect();
-    if run_files.is_empty() {
-        buffer.hits.sort_unstable();
-        for hit in buffer.hits {
-            consume_hit(hit)?;
-        }
-    } else {
-        run_files.extend(buffer.spill_at(1)?);
-        reduce_run_fanin(&mut run_files, max_fanin)?;
-        let mut readers: Vec<BufReader<File>> =
-            run_files.into_iter().map(|f| BufReader::with_capacity(REBUILD_IO_BUF_BYTES, f)).collect();
-        let mut heap: BinaryHeap<Reverse<(RebuildTermHit, usize)>> = BinaryHeap::with_capacity(readers.len());
-        for (idx, r) in readers.iter_mut().enumerate() {
-            if let Some(hit) = read_hit_record(r)? {
-                heap.push(Reverse((hit, idx)));
-            }
-        }
-        while let Some(Reverse((hit, idx))) = heap.pop() {
-            consume_hit(hit)?;
-            if let Some(next_hit) = read_hit_record(&mut readers[idx])? {
-                heap.push(Reverse((next_hit, idx)));
-            }
-        }
-    }
     if let Some(prev_term) = cur_term.take() {
         if let Some(prev_b) = cur_bucket.take() {
             flush_bucket(&prev_term, prev_b, &mut cur_block, &mut cur_pos, &mut block_w, &mut pos_w)?;

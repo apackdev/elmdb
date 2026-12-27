@@ -22,6 +22,7 @@ import {
   LEIDEN_KEYS,
   ORDER_BY_KEYS,
   PPR_KEYS,
+  readTargetId,
   RECENCY_KEYS,
   RESULT_KEYS,
   SEARCH_KEYS,
@@ -237,13 +238,13 @@ export interface FieldPredicate {
   readonly lt?: unknown;
   /** Less than or equal to this value. */
   readonly lte?: unknown;
-  /** A string that starts with this one. */
+  /** A string that starts with this one, in the same case. */
   readonly startsWith?: string;
-  /** A string that this one is part of, or a list with such a string. */
+  /** A string that this one is part of in any case, or a list with such a string. */
   readonly contains?: string;
   /**
-   * A string that this regular expression matches, or a list with such a string. It can't look ahead or behind, nor
-   * refer back to a group.
+   * A string that this regular expression matches, or a list with such a string. Case counts, unless it starts with
+   * `(?i)`. It can't look ahead or behind, nor refer back to a group.
    */
   readonly regex?: string;
   /** `true` for entities whose value is `null` or missing, `false` for the others. */
@@ -355,13 +356,13 @@ export interface ShortestPathOptions {
   readonly maxHops: number;
 }
 
-/** Options for `QueryBuilder.hasLink(...)`. */
+/** Options for `QueryBuilder.hasLink(...)`. One that holds `undefined` counts as left out, except `targetId`. */
 export interface HasLinkOptions {
   /** The kinds of relation that count. Default: every kind. */
   readonly relKinds?: readonly string[];
   /** Whether the relation leaves the entity, arrives at it, or either. Default: `'out'`. */
   readonly dir?: EdgeDirection;
-  /** The entity at the other end. Default: any. */
+  /** The entity at the other end. Default: any. `undefined` throws, since it may be an ID that wasn't found. */
   readonly targetId?: string;
 }
 
@@ -371,13 +372,16 @@ export interface OrderByOptions {
   readonly locale?: string;
 }
 
-/** Keyset pagination cursor for `QueryBuilder.after(...)`. `id` is required as the tie-breaker key. */
+/** Keyset pagination cursor for `QueryBuilder.after(...)`: what the order reads of the last row that was seen. */
 export interface KeysetCursor {
-  /** The ID of the last row that was seen. */
+  /** Its ID, which every order needs. */
   readonly id: string;
-  /** Its score, when the order is by score. */
+  /** Its score. An order by score needs it, and the others ignore it. */
   readonly score?: number;
-  /** Its value of the field that the order is by. */
+  /**
+   * Its value of the field that the order is by. An order by a field needs this key, with `null` or `undefined` for a row
+   * that has no value. The others refuse a value.
+   */
   readonly value?: unknown;
 }
 
@@ -821,7 +825,11 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
   ranked(index: string): QueryBuilder<TResult>;
   /** Scores by how few edits, at most `maxDistance`, turn `query` into the field's text. A value index on the field helps. */
   fuzzy(field: EntityFieldKey<TResult>, query: string, maxDistance: 0 | 1 | 2): QueryBuilder<TResult>;
-  /** Exponential recency decay scoring step over a timestamp/numeric field. */
+  /**
+   * Scores by how recent the time in `field` is: 1 at `nowMs` or after it, and half as much for each `halfLifeMs` before
+   * it. The time is a timestamp, or any number of milliseconds since 1970, with a fraction or without. Entities that have
+   * neither are left out, and a field that can hold neither is refused.
+   */
   recency(field: EntityFieldKey<TResult>, opts: RecencyOptions): QueryBuilder<TResult>;
   /** Multi-signal score fusion (Reciprocal Rank Fusion or normalized linear blend). */
   fuse(inputs: ReadonlyArray<readonly [QueryScore, number]>, opts?: FuseOptions): QueryBuilder<TResult>;
@@ -863,8 +871,9 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
   /** Orders results by external ID (default `'asc'`). */
   orderById(dir?: SortDirection): QueryBuilder<TResult>;
   /**
-   * Keyset pagination cursor applied to the current ordering. The last hit of a page can be passed as it is, and so can
-   * its last row when the order is by ID.
+   * Starts after the last row that was seen, in the order that the query has at this point. By score, the last hit of a
+   * page can be passed as it is. By ID, its last row or hit can. By a field, neither holds what the order reads: pass
+   * `{ id, value }`, where `value` is what the row has in that field.
    */
   after(cursor: KeysetCursor): QueryBuilder<TResult>;
   /** Opaque keyset pagination cursor returned by `page().nextCursor` / `QueryAnswer.nextCursor`. */
@@ -892,7 +901,10 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
    */
   filterLocal(predicate: (row: TResult) => boolean): QueryBuilder<TResult>;
 
-  /** Compiles this builder into the wire `QuerySpec` without executing it. */
+  /**
+   * Compiles this builder into the wire `QuerySpec` without executing it. A query with a `filterLocal()` throws
+   * `INVALID_ARGUMENT`: a spec can't hold a function, and without it the query would match more.
+   */
   toSpec(terminal?: QueryTerminal, explain?: boolean): QuerySpec;
   /** Executes this query with `explain: true` and returns the full `QueryAnswer` including its plan. */
   explain(terminal?: QueryTerminal): QueryAnswer;
@@ -1160,6 +1172,18 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     return this.#withStep(step, false);
   }
 
+  // The order at this point, and the step that chose it, if one did. A traversal defines a new order. Filters preserve
+  // the upstream one, including a user sort, literal list, or score order.
+  #currentOrder(): { readonly by: string; readonly step?: Extract<QueryStep, { kind: 'orderSlice' }> } {
+    for (let i = this.#steps.length - 1; i >= 0; i--) {
+      const s = this.#steps[i];
+      if (s?.kind === 'score') return { by: 'score' };
+      if (s?.kind === 'orderSlice') return { by: s.by, step: s };
+      if (s?.kind === 'hops' || s?.kind === 'shortestPath') return { by: 'input' };
+    }
+    return { by: this.#source.kind === 'ids' ? 'input' : 'id' };
+  }
+
   #withUpdatedOrderSlice(
     patch: {
       readonly resetCursor?: boolean;
@@ -1221,30 +1245,11 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
         this.#warnUnindexedWalk,
       );
     }
-    // A traversal defines a new order. Filters preserve the upstream one,
-    // including a user sort, literal list, or score order.
-    let priorOrder: Extract<QueryStep, { kind: 'orderSlice' }> | undefined;
-    let order = this.#source.kind === 'ids' ? 'input' : 'id';
-    for (let i = this.#steps.length - 1; i >= 0; i--) {
-      const s = this.#steps[i];
-      if (!s) continue;
-      if (s.kind === 'score') {
-        order = 'score';
-        break;
-      }
-      if (s.kind === 'orderSlice') {
-        priorOrder = s;
-        break;
-      }
-      if (s.kind === 'hops' || s.kind === 'shortestPath') {
-        order = 'input';
-        break;
-      }
-    }
+    const { step: priorOrder, by } = this.#currentOrder();
     const created: Extract<QueryStep, { kind: 'orderSlice' }> = {
       kind: 'orderSlice',
-      by: priorOrder?.by ?? order,
-      dir: priorOrder?.dir ?? (order === 'score' ? 'desc' : 'asc'),
+      by,
+      dir: priorOrder?.dir ?? (by === 'score' ? 'desc' : 'asc'),
       ...(priorOrder?.field !== undefined && { field: priorOrder.field }),
       ...(priorOrder?.locale !== undefined && { locale: priorOrder.locale }),
       ...(patch.afterId !== undefined && { afterId: patch.afterId }),
@@ -1377,13 +1382,14 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
 
   hasLink(opts?: HasLinkOptions): QueryBuilder<TResult> {
     checkOptions(opts, HAS_LINK_KEYS, 'hasLink() options');
+    const targetId = readTargetId(opts, 'hasLink() options');
     return this.#withStep({
       kind: 'filter',
       expr: {
         op: 'hasLink',
         dir: opts?.dir ?? 'out',
         ...(opts?.relKinds !== undefined && { relKinds: copyBoundedArray(opts.relKinds, 'hasLink() relKinds') }),
-        ...(opts?.targetId !== undefined && { targetId: opts.targetId }),
+        ...(targetId !== undefined && { targetId }),
       },
     });
   }
@@ -1568,11 +1574,30 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     if (cursor.score !== undefined && !Number.isFinite(cursor.score)) {
       throw new EarsError('INVALID_ARGUMENT', 'Keyset cursor score must be a finite number');
     }
+    const { by, step } = this.#currentOrder();
+    const value: unknown = cursor.value;
+    if (by === 'field') {
+      const field = `'${step?.field ?? ''}'`;
+      if (!('value' in cursor)) {
+        throw new EarsError(
+          'INVALID_ARGUMENT',
+          `after() in the order by field ${field} needs { id, value }: the last row's ID and its value of ${field}, or null when it has none`,
+        );
+      }
+    } else if (value !== undefined) {
+      throw new EarsError(
+        'INVALID_ARGUMENT',
+        'after() takes a value only in the order by a field: call orderBy(field) before it, or leave the value out',
+      );
+    }
+    if (by === 'score' && cursor.score === undefined) {
+      throw new EarsError('INVALID_ARGUMENT', 'after() in the order by score needs { id, score }, which the last hit has');
+    }
     return this.#withUpdatedOrderSlice({
       resetCursor: true,
       afterId: cursor.id,
       ...(cursor.score !== undefined && { afterScore: cursor.score }),
-      ...(cursor.value !== undefined && { afterValue: normalizeQueryValue(cursor.value) }),
+      ...(by === 'field' && { afterValue: value === undefined ? null : normalizeQueryValue(value) }),
     });
   }
 
@@ -1700,6 +1725,13 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   toSpec(terminal?: QueryTerminal, explain?: boolean): QuerySpec {
+    if (this.#localFilters.length > 0) {
+      throw new EarsError('INVALID_ARGUMENT', 'toSpec() cannot be called after filterLocal(): a spec cannot hold its function');
+    }
+    return this.#ownSpec(terminal, explain);
+  }
+
+  #ownSpec(terminal?: QueryTerminal, explain?: boolean): QuerySpec {
     return structuredClone(this.#spec(terminal, explain));
   }
 
@@ -2140,7 +2172,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     checkOptions(opts, WATCH_ROWS_KEYS, 'watch() options');
     const deliver = callback as unknown as (rows: TResult[], watch: WatchHandle) => void;
     const { terminal: term, project } = this.#prepareRows(this.#rowsTerminal(opts?.fields, 'watch()'));
-    const spec = this.toSpec(term);
+    const spec = this.#ownSpec(term);
     const dedupPostFilter = this.#localFilters.length > 0 && opts?.mode !== 'imperative';
     let lastFilteredJson: string | undefined;
     const computeFiltered = (answer: QueryAnswer, watch: Pick<WatchHandle, 'active'>): TResult[] => {
@@ -2165,11 +2197,14 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
           if (Array.isArray(value)) {
             return `A:[${value.map((item) => serializeForDedup(item)).join(',')}]`;
           }
-          if (value instanceof Uint8Array) {
-            return `Y:[${Array.from(value).join(',')}]`;
+          // The database's values can come from another realm than this module's, as they do under Jest.
+          const bytes = asRealUint8Array(value);
+          if (bytes !== null) {
+            return `Y:[${bytes.join(',')}]`;
           }
-          if (value instanceof Date) {
-            return `D:${String(value.getTime())}`;
+          const dateMs = asRealDateMs(value);
+          if (dateMs !== null) {
+            return `D:${String(dateMs)}`;
           }
           const rec = value as Record<string, unknown>;
           const keys = Object.keys(rec).sort();

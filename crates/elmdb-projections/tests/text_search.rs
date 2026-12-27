@@ -124,6 +124,24 @@ fn set(ids: &[&str]) -> BTreeSet<String> {
     ids.iter().map(|id| (*id).to_owned()).collect()
 }
 
+/// The tokenizer cuts these differently within a longer text.
+#[test]
+fn a_word_that_begins_with_digits_is_found_after_words_in_another_script() {
+    let notes = Notes::with(&[
+        ("ru", "печать 3d модели"),
+        ("ja", "印刷 3d"),
+        ("ko", "프린트 3D"),
+        ("id", "заказ 12ab34cd-5ef6"),
+        ("en", "print 3d models"),
+        ("other", "печать 3 модели"),
+    ]);
+    notes.assert_clean();
+    assert_eq!(notes.ids(&Search::all("3d")), set(&["en", "ja", "ko", "ru"]));
+    assert_eq!(notes.ids(&Search::all("печать 3d")), set(&["ru"]));
+    assert_eq!(notes.ids(&Search::all("12ab34cd")), set(&["id"]));
+    assert_eq!(notes.ids(&Search::all("5ef6")), set(&["id"]));
+}
+
 #[test]
 fn a_camel_case_word_is_found_in_any_casing() {
     for (camel, plain, part) in [

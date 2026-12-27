@@ -437,7 +437,7 @@ impl PosBlock {
 /// Where a term stands in a field: `width` words from word `start`. Only `thr-12` and camelCase words
 /// kept whole cover more than one, and a term has one width at any given start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct WordSpan {
+pub(crate) struct WordSpan {
     pub(super) start: u32,
     pub(super) width: u32,
 }
@@ -528,6 +528,11 @@ impl StoredDoc {
         out.push(DOC_RAW);
         out.extend_from_slice(&raw);
         Ok(out)
+    }
+
+    /// Whether two encodings hold the same document. Another version of zstd may compress it to other bytes.
+    fn same(a: &[u8], b: &[u8]) -> bool {
+        matches!((Self::decode(a), Self::decode(b)), (Ok(a), Ok(b)) if a == b)
     }
 
     pub(super) fn decode(bytes: &[u8]) -> Result<Self> {
@@ -657,6 +662,11 @@ pub(super) fn pos_key(term: &str, bucket: u64) -> Vec<u8> {
     k.push(0x00);
     k.extend_from_slice(&bucket.to_be_bytes());
     k
+}
+
+/// Whether an index may hold `actual` where `expected` was computed for `key`.
+pub(crate) fn same_value(key: &[u8], expected: &[u8], actual: &[u8]) -> bool {
+    expected == actual || (key.first() == Some(&TAG_DOCS) && StoredDoc::same(expected, actual))
 }
 
 pub(super) fn doc_key(key: EntityKey) -> [u8; 9] {

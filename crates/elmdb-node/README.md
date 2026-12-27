@@ -47,17 +47,20 @@ It prints `[ 'Note-1', 'Note-2' ]` and `Database backups`.
 
 - `executeWireBatch()` makes all writes of a batch in one commit. `transact(callback)` also lets you read in between, and a
   throw rolls it back. Its callback can't be `async`.
-- `queryAsync(spec, { signal })` and the other `Async` methods run on Node's worker pool. `signal` stops the query.
+- `queryAsync(spec, { signal })` and the other `Async` methods work on another thread. `signal` stops the query.
 - Vector and rank indexes do part of their work after the commit, in `flush()` or `driveBackgroundWork()`. Until that has
   happened once, a query that uses a rank index fails with `INDEX_NOT_READY`. A vector search is right without it, only
   slower.
-- `Date`, `Uint8Array` and `bigint` values come back as what they were. Whole numbers beyond `Number.MAX_SAFE_INTEGER` come
-  back as `bigint`.
-- Every error has a `code`, such as `UNIQUE_VIOLATION`. `ErrorCode` lists them.
+- `Date` and `Uint8Array` values come back as what they were. So does a `bigint` beyond `Number.MAX_SAFE_INTEGER`, which can
+  have up to 64 bits with its sign. A smaller one comes back as a number.
+- Every error of elmdb has a `code`, such as `UNIQUE_VIOLATION`. `ErrorCode` lists them. An argument of another type than
+  the one declared can fail with a code of Node-API instead, such as `NumberExpected`.
 - An option, a schema key or a query key that elmdb does not know is an error, never ignored. `protocol/schema-2.json` is
   the JSON Schema of a schema.
 - Several processes can have one database open. In one process, load only one copy of this package.
-- Call `close()` when you are done. A process that ends without it closes its databases as it exits.
+- Call `close()` when you are done. It waits up to five seconds for calls that still run on other threads, then closes the
+  database under them and throws. Await those calls first. A process that ends without `close()` closes its databases as it
+  exits.
 
 It needs Node 22.17 or later, or Electron. There are builds for macOS and Linux (glibc and musl) on x64 and arm64, and for
 Windows on x64.

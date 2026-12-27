@@ -138,8 +138,9 @@ impl SystemDbs {
 pub struct EntityDelta {
     pub key: EntityKey,
     pub type_id: TypeId,
-    pub before: Option<PackedRow>,
-    pub after: Option<PackedRow>,
+    /// Shared, as the changes of a transaction are kept for its hooks, its indexes and its watches.
+    pub before: Option<Arc<PackedRow>>,
+    pub after: Option<Arc<PackedRow>>,
     pub changed_fields: FieldMask,
     pub liveness_changed: bool,
 }

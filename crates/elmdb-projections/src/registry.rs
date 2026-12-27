@@ -500,7 +500,7 @@ impl<S: KvStore> ProjectionRegistry<S> {
                                     key: ek,
                                     type_id: def.type_id,
                                     before: None,
-                                    after: Some(row),
+                                    after: Some(Arc::new(row)),
                                     changed_fields: def.field_mask(),
                                     liveness_changed: true,
                                 };
@@ -671,11 +671,12 @@ impl<S: KvStore> ProjectionRegistry<S> {
                 let mut m = match &def.kind {
                     IndexKind::Text { fields } => {
                         let expected = text::sorted_entries(txn, &dbs, def.type_id, fields)?;
-                        diff_subdb_against_expected(txn, actual_db, expected, def.id, &def.name, 16)?
+                        diff_subdb_against_expected(txn, actual_db, expected, text::same_value, def.id, &def.name, 16)?
                     }
                     IndexKind::Trigram { fields } => {
-                        let expected = trigram::expected_entries(txn, &dbs, def.type_id, fields)?.into_iter().map(Ok);
-                        diff_subdb_against_expected(txn, actual_db, expected, def.id, &def.name, 16)?
+                        let expected = trigram::sorted_entries(txn, &dbs, def.type_id, fields)?;
+                        let same_bytes = |_: &[u8], expected: &[u8], actual: &[u8]| expected == actual;
+                        diff_subdb_against_expected(txn, actual_db, expected, same_bytes, def.id, &def.name, 16)?
                     }
                     _ => vec![IndexMismatch {
                         index_id: def.id,
@@ -980,10 +981,10 @@ impl<S: KvStore> ProjectionSink<S> for ProjectionRegistry<S> {
                     preview_field: *preview_field,
                 };
                 for delta in &matched {
-                    value::remove_row(txn, spec, delta.key, Self::live_view(delta.before.as_ref()))?;
+                    value::remove_row(txn, spec, delta.key, Self::live_view(delta.before.as_deref()))?;
                 }
                 for delta in &matched {
-                    value::insert_row(txn, dbs, spec, delta.key, Self::live_view(delta.after.as_ref()))?;
+                    value::insert_row(txn, dbs, spec, delta.key, Self::live_view(delta.after.as_deref()))?;
                 }
                 continue;
             }
@@ -998,7 +999,7 @@ impl<S: KvStore> ProjectionSink<S> for ProjectionRegistry<S> {
                         def,
                         db,
                         delta.key,
-                        (delta.before.as_ref(), delta.after.as_ref()),
+                        (delta.before.as_deref(), delta.after.as_deref()),
                     )?;
                 }
             }
@@ -1099,9 +1100,9 @@ impl<S: KvStore> ProjectionSink<S> for ProjectionRegistry<S> {
 }
 
 /// Allowlist of deterministic data/schema errors that genuinely fail an index build.
-/// Infrastructure and transient errors (`StorageFull`/`MapFull`, `Io`, `ResourceLimit`,
-/// `DurabilityFailed`, `Cancelled`, `Poisoned`, etc.) are NOT in this allowlist and propagate
-/// so `retry_on_map_full()` can auto-grow and transient failures never poison healthy indexes.
+/// Infrastructure and transient errors (`StorageFull`, `Io`, `ResourceLimit`, `DurabilityFailed`,
+/// `Cancelled`, `Poisoned`, etc.) are NOT in this allowlist and propagate, so that a transient
+/// failure never poisons a healthy index.
 fn is_deterministic_build_failure(code: ErrorCode) -> bool {
     matches!(
         code,

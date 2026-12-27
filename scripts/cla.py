@@ -1,4 +1,4 @@
-"""Check the PR's authors. Only default-branch events can prompt or record a signature."""
+"""Check the PR's opener and commit authors. Only default-branch events can prompt or record a signature."""
 import base64
 import json
 import os
@@ -30,16 +30,20 @@ def api(path, *, pages=False, method=None, data=None):
 
 def revision(number):
     pr = api(f"{ROOT}/pulls/{number}")
-    return pr["base"]["sha"], pr["head"]["sha"], pr["commits"]
+    return pr["base"]["sha"], pr["head"]["sha"], pr["commits"], pr["user"]
 
 
-def authors(number, head):
+def contributors(number, head):
     # The PR commit list can stop at 250. Compare immutable SHAs in the base
     # repository so pagination also works for forks and moving branch names.
-    base, current, total = revision(number)
+    before = base, current, total, opener = revision(number)
     if head != current:
         raise ValueError("The PR changed before the CLA check. Check its latest revision.")
-    accounts = {}
+    # Whoever makes a commit writes its author's email, which can be anyone's.
+    # Only the account that opened the PR is one that GitHub signed in.
+    if not opener or not opener["id"] or not opener["login"]:
+        raise ValueError("GitHub names no account that opened the PR. Cannot establish CLA coverage.")
+    accounts = {opener["id"]: opener["login"]}
     seen = set()
     for page in api(f"{ROOT}/compare/{base}...{head}?per_page=100", pages=True):
         if page["total_commits"] != total:
@@ -55,9 +59,10 @@ def authors(number, head):
             accounts[user["id"]] = user["login"]
     if len(seen) != total or head not in seen:
         raise ValueError(f"Read {len(seen)} of {total} commits. Cannot establish CLA coverage.")
-    if revision(number) != (base, head, total):
+    if revision(number) != before:
         raise ValueError("The PR changed during the CLA check. Check its latest revision.")
-    print(f"PR #{number} at {head} — commits checked: {total}, authors: {len(accounts)}")
+    print(f"PR #{number} at {head} — opened by {opener['login']}, commits checked: {total}, "
+          f"accounts: {len(accounts)}")
     return accounts
 
 
@@ -76,7 +81,7 @@ def unsigned(accounts, corporate, ledger):
 
 
 def review(number, head):
-    accounts = authors(number, head)
+    accounts = contributors(number, head)
     _, corporate = contents(f"{ROOT}/contents/.github/cla-corporate.json?ref=main")
     sha, ledger = contents(f"{LEDGER}?ref={BRANCH}")
     return unsigned(accounts, corporate, ledger), sha, ledger
@@ -96,7 +101,7 @@ def prompt(run):
         if any(c["user"]["login"] == "github-actions[bot]" and MARKER in c["body"] for c in page):
             return
     body = (f"{MARKER}\nPlease read the [Contributor License Agreement](https://github.com/{REPO}/blob/main/CLA.md). "
-            f"Each author listed in the CLAAssistant check can sign by posting the following comment on its own."
+            f"Each account listed in the CLAAssistant check can sign by posting the following comment on its own."
             f"\n\n```text\n{SIGN}\n```\n\nIf you have already signed, comment `recheck`.")
     api(path, method="POST", data={"body": body})
 
@@ -173,7 +178,7 @@ def main():
     if missing:
         raise SystemExit("Please sign CLA.md as described in CONTRIBUTING.md. Missing accounts: "
                          + ", ".join(sorted(missing.values())))
-    print("All commit authors are covered.")
+    print("The account that opened the PR and all commit authors are covered.")
 
 
 if __name__ == "__main__":

@@ -173,8 +173,8 @@ export interface EarsDatabase {
     nowMs?: number | undefined | null,
   ): WatchRegistration;
   /**
-   * Runs a watch's query again, and says whether its answer changed. `costMs` is what the last run took. `nowMs` is the
-   * clock's time.
+   * Runs a watch's query again, and says whether its answer changed. `costMs` is what this run costs, of which the watch
+   * waits a multiple before the next one. Without it the run is timed. `nowMs` is the clock's time.
    */
   rerunWatch(
     watchId: number,
@@ -238,7 +238,7 @@ export interface EarsDatabase {
   checkAsync(indexName?: string | undefined | null): Promise<CheckReport>;
   /** Builds an index, or every one, again from the entities. */
   rebuild(indexName?: string | undefined | null): void;
-  /** As `rebuild()`, on Node's worker pool. It writes, so other writes wait for it. */
+  /** As `rebuild()`, on another thread. It writes, so other writes wait for it. */
   rebuildAsync(indexName?: string | undefined | null): Promise<void>;
   /** Counts and sizes of the database. */
   stats(): DatabaseStats;

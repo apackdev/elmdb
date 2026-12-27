@@ -21,8 +21,24 @@ impl<T: Options + FromNapiValue> FromNapiValue for Strict<T> {
     }
 }
 
-/// Refuses an object with a key that is not one of `known`, unless its value is `undefined`. What is not an object is left
-/// to the conversion that follows.
+/// A callback. napi-rs takes any value for one, and the call that follows then fails without a message.
+pub struct Callback<'env, Args: JsValuesTupleIntoVec, Return>(pub Function<'env, Args, Return>);
+
+impl<Args: JsValuesTupleIntoVec, Return> FromNapiValue for Callback<'_, Args, Return> {
+    unsafe fn from_napi_value(raw_env: napi::sys::napi_env, raw_val: napi::sys::napi_value) -> napi::Result<Self> {
+        let mut vtype = napi::sys::ValueType::napi_undefined;
+        // SAFETY: `raw_env` and `raw_val` are valid handles on the current JS thread.
+        let st = unsafe { napi::sys::napi_typeof(raw_env, raw_val, &mut vtype) };
+        if st != napi::sys::Status::napi_ok || vtype != napi::sys::ValueType::napi_function {
+            return Err(code_err_to_raw(&Env::from_raw(raw_env), bad_arg("the callback must be a function")));
+        }
+        // SAFETY: the caller vouches for both handles, and they are passed on as they came.
+        Ok(Self(unsafe { Function::from_napi_value(raw_env, raw_val) }?))
+    }
+}
+
+/// Refuses what is not an object, which napi-rs takes as one without keys, so that `true` or `'readOnly'` would open a
+/// database for writing. Refuses an object with a key that is not one of `known` too, unless its value is `undefined`.
 fn refuse_unknown_keys(
     raw_env: napi::sys::napi_env,
     raw_val: napi::sys::napi_value,
@@ -32,8 +48,15 @@ fn refuse_unknown_keys(
     let mut vtype = napi::sys::ValueType::napi_undefined;
     // SAFETY: `raw_env` and `raw_val` are valid handles on the current JS thread.
     let st = unsafe { napi::sys::napi_typeof(raw_env, raw_val, &mut vtype) };
-    if st != napi::sys::Status::napi_ok || vtype != napi::sys::ValueType::napi_object {
-        return Ok(());
+    let mut is_array = false;
+    // SAFETY: as above.
+    let array_st = unsafe { napi::sys::napi_is_array(raw_env, raw_val, &mut is_array) };
+    if st != napi::sys::Status::napi_ok
+        || array_st != napi::sys::Status::napi_ok
+        || vtype != napi::sys::ValueType::napi_object
+        || is_array
+    {
+        return Err(bad_arg(format!("the {owner} must be an object")));
     }
     let keys = own_keys(raw_env, raw_val)?;
     extract_bounded_array(raw_env, keys, MAX_JS_JSON_NODES, owner, |env, key| {

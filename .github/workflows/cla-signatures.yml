@@ -1,6 +1,6 @@
 name: CLA signatures
 
-# Both events use the default branch. Resolve authors and agreements through
+# Both events use the default branch. Resolve accounts and agreements through
 # GitHub. These jobs never check out a PR or download its artifacts.
 on:
   workflow_run:
@@ -24,7 +24,7 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: scripts
-      - name: Ask unsigned authors to sign
+      - name: Ask unsigned accounts to sign
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B scripts/cla.py

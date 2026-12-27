@@ -486,7 +486,7 @@ fn review_hardening_savepoint_delta_rollback_nested_proto_and_archived_purge() {
     let nested = CanonicalValue::Object(vec![("__proto__".into(), CanonicalValue::Int(1))]);
     assert!(nested.contains_proto_key());
 
-    // 2. Savepoint rollback inside `transact` must roll back BOTH LMDB and delta/hook accumulators!
+    // 2. Savepoint rollback inside `transact` must roll back BOTH the storage writes and the delta/hook accumulators!
     let store = SimKvStore::default();
     let engine = Engine::open(store, SimClock::default()).unwrap();
     let schema = engine.set_schema(&sample_schema()).unwrap().0;
@@ -884,7 +884,7 @@ fn batch_c_declared_over_extra_precedence_and_no_phantom_commit_seq() {
         (read_commit_seq(&ro, &engine.dbs()).unwrap(), ro.txnid())
     };
     assert_eq!(seq_after, seq_before, "empty batch and read-only transact must not bump commit_seq");
-    assert_eq!(txnid_after, txnid_before, "empty batch and read-only transact must not commit an LMDB txn");
+    assert_eq!(txnid_after, txnid_before, "empty batch and read-only transact must not commit a transaction");
 
     // P2-4: Raw write via `tx.txn_mut()` marks the transaction dirty automatically so it commits cleanly.
     let (_, raw_receipt) = engine
@@ -1751,7 +1751,7 @@ fn stack2_format_version_foreign_lmdb_auto_id_refs_patch_tag_and_linear_savepoin
     assert!(r.fields.get("any_f").unwrap().identical_repr(&blob_flt));
     assert!(r.fields.get("ext_blob").unwrap().identical_repr(&blob_flt));
 
-    // `next_counter_bounded` must NOT mutate LMDB when hitting bound!
+    // `next_counter_bounded` must NOT write when hitting bound!
     eng.set_counter("bounded", 10).unwrap();
     assert_eq!(eng.next_counter_bounded("bounded", 10).unwrap_err().code, ErrorCode::ResourceLimit);
     assert_eq!(eng.get_counter("bounded").unwrap(), 10);

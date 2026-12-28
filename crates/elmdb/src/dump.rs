@@ -839,6 +839,28 @@ mod stage1c2b_dump_tests {
     }
 
     #[test]
+    fn load_refuses_an_undeclared_value_that_has_the_name_of_a_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut payload = full_dump(dir.path());
+        let file = dir.path().join("dump.json");
+        let mut load_with = |name: &str, target: &str| {
+            let extra = payload["entities"][0]["extra"].as_object_mut().unwrap();
+            extra.insert(name.into(), serde_json::json!({"t":"string","v":"b"}));
+            fs::write(&file, payload.to_string()).unwrap();
+            load(&file, dir.path().join(target))
+        };
+        load_with("free", "good").unwrap();
+        let loaded = Database::open(dir.path().join("good"), OpenOptions::default()).unwrap();
+        assert!(loaded.check(None).unwrap().clean);
+        // One field the entity has and one that it lacks
+        for field in ["title", "note"] {
+            let refused = load_with(field, field).unwrap_err();
+            assert_eq!(refused.code, ErrorCode::ValidationFailed);
+            assert!(refused.message.contains(&format!("'{field}'")) && refused.message.contains("'d'"), "{refused:?}");
+        }
+    }
+
+    #[test]
     fn dump_round_trips_the_full_wire_depth() {
         let dir = tempfile::tempdir().unwrap();
         let source = Database::open(dir.path().join("src"), OpenOptions::default()).unwrap();

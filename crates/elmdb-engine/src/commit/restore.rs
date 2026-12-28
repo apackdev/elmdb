@@ -366,6 +366,12 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                             ));
                         }
                     }
+                    if let Some(name) = e.extra.keys().find(|name| tdef.field_by_name(name).is_some()) {
+                        return Err(ElmdbError::new(
+                            ErrorCode::ValidationFailed,
+                            format!("extra field '{name}' of loaded entity '{}' is declared by its type", e.id),
+                        ));
+                    }
                     let mut declared = BTreeMap::new();
                     let mut seen_fields: FxHashSet<&str> = FxHashSet::default();
                     for (fname, raw_val) in &e.fields {

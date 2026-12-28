@@ -73,4 +73,69 @@ describe('watches and time', () => {
       expect(counts).toEqual([0, 1, 2, 3]);
     });
   }
+
+  it('reads a closure watch again after a failure of the database, later each time, and is not settled until then', async () => {
+    for (const code of ['IO', 'SNAPSHOT_EXPIRED']) {
+      const clock = createFakeClock(START);
+      const { database } = temps.open({ schema });
+      let fails = false;
+      const reads = failing(database, 'readTrackedWatch', code, () => fails);
+      const errors: string[] = [];
+      const engine = createEarsEngine({ database, clock, onWatchError: error => errors.push(error.code) });
+      const counts: number[] = [];
+      const watch = engine.watch(() => engine.query.of('Task').count(), count => { counts.push(count); });
+      clock.advance(10);
+      expect(counts).toEqual([0]);
+
+      fails = true;
+      const before = reads();
+      engine.create('Task', {});
+      clock.advance(1000);
+      // After 1, 51, 151, 351 and 751 ms. An expired snapshot is tried five times at once.
+      expect(errors, code).toEqual(Array.from({ length: 5 }, () => code));
+      expect(reads() - before).toBe(code === 'IO' ? 5 : 25);
+      expect(engine.watches.settled()).toBe(false);
+      expect(engine.watches.flushSync()).toBe(0);
+
+      fails = false;
+      clock.advance(1000);
+      expect(counts).toEqual([0, 1]);
+      await engine.watches.settledAsync();
+
+      // The wait starts from the shortest again, and a commit or caughtUp() ends it.
+      fails = true;
+      engine.create('Task', {});
+      clock.advance(1);
+      fails = false;
+      const caughtUp = watch.caughtUp({ soon: true });
+      clock.advance(0);
+      await caughtUp;
+      expect(counts).toEqual([0, 1, 2]);
+      expect(clock.pendingTimers).toBe(0);
+    }
+  });
+
+  it('leaves a closure watch whose own code throws until the next commit', () => {
+    for (const thrown of [new Error('a bug'), Object.assign(new Error('gone'), { code: 'ENTITY_NOT_FOUND' })]) {
+      const clock = createFakeClock(START);
+      const errors: unknown[] = [];
+      const engine = createEarsEngine({
+        database: temps.open({ schema }).database, clock, onWatchError: error => errors.push(error.cause),
+      });
+      const counts: number[] = [];
+      engine.watch(() => {
+        const count = engine.query.of('Task').count();
+        if (count === 1) throw thrown;
+        return count;
+      }, count => { counts.push(count); });
+      clock.advance(10);
+      engine.create('Task', {});
+      clock.advance(600_000);
+      expect(errors).toEqual([thrown]);
+      expect(engine.watches.settled()).toBe(true);
+      engine.create('Task', {});
+      clock.advance(10);
+      expect(counts).toEqual([0, 2]);
+    }
+  });
 });

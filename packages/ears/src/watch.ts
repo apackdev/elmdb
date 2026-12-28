@@ -2,7 +2,7 @@
 import type { QueryAnswer, QuerySpec, WatchPolicyOptions } from 'elmdb';
 import type { EarsDatabase } from './database.ts';
 import { observeRejection } from './batch.ts';
-import { EarsError, isFatalHandleError, reportUnhandled, toEarsError, type EarsErrorCode } from './errors.ts';
+import { EarsError, hasKnownErrorCode, isFatalHandleError, reportUnhandled, toEarsError, type EarsErrorCode } from './errors.ts';
 import type { EarsOperationObserver } from './observer.ts';
 import { TimerSlot, unrefTimer } from './timer.ts';
 
@@ -275,6 +275,16 @@ const WATCH_ERROR_POLICY: Readonly<Record<EarsErrorCode, WatchErrorPolicy>> = Ob
   DURABILITY_LOST: 'transient',
   NOT_IN_HISTORY: 'transient',
 });
+
+/**
+ * Whether a closure's read that threw `error` can work later without a commit in between. That is so for failures of the
+ * database itself. What else it can throw comes from what it read or from its own code, and a retry would find it again.
+ */
+export function isPassingReadFailure(error: unknown): boolean {
+  if (!hasKnownErrorCode(error)) return false;
+  const { code } = toEarsError(error);
+  return code === 'IO' || code === 'INTERNAL' || code === 'INDEX_NOT_READY' || code === 'SNAPSHOT_EXPIRED';
+}
 
 const INITIAL_TRANSIENT_BACKOFF_MS = 50;
 const MAX_TRANSIENT_BACKOFF_MS = 30_000;

@@ -39,6 +39,7 @@ import { createQueryRoot, type EmbeddingVector, type EntityRow, type QueryRoot }
 import { TimerSlot } from './timer.ts';
 import {
   createSystemClock,
+  isPassingReadFailure,
   nextBackoffMs,
   WatchGroup,
   WatchPump,
@@ -350,7 +351,9 @@ export interface EarsEngine {
   /**
    * Subscribes a closure-based view watch delivering `(value, commit)` after each committing change
    * with a per-watch `caughtUp({ soon })` barrier (`api-decisions.md` §13). The watches that a commit touches run in one
-   * turn of the event loop, as far as `watchTurnSliceMs` goes.
+   * turn of the event loop, as far as `watchTurnSliceMs` goes. If the database itself fails a read, as with `IO`, it is
+   * tried again after 50 ms, and then after twice as long each time, up to 30 s. What else a read throws is not: it runs
+   * again with the next commit.
    */
   watch<T>(read: SyncCallback<T>, heard: (value: T, commit: number) => void): ClosureWatchHandle;
 }
@@ -707,6 +710,8 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     hasTracked: boolean;
     dirty: boolean;
     running: boolean;
+    /** Its timer waits out a failure of its last read. */
+    retrying: boolean;
     stopped: boolean;
     lastCommit: number;
     readonly timer: TimerSlot;
@@ -751,6 +756,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
   const scheduleClosureWatch = (entry: ClosureWatchEntry, delayMs: 0 | 1): void => {
     if (entry.stopped || closureWatchesClosed) return;
     waitingClosures.add(entry);
+    entry.retrying = false;
     entry.timer.arm(delayMs, () => runClosureTurn(entry));
   };
 
@@ -866,7 +872,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       flushSync: () => {
         let ran = 0;
         for (const entry of [...closureWatches]) {
-          if (!entry.stopped && entry.dirty && !entry.running) {
+          if (!entry.stopped && entry.dirty && !entry.running && !(entry.retrying && entry.timer.armed)) {
             entry.timer.cancel();
             entry.run();
             ran++;
@@ -1777,11 +1783,13 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         pump.reportWatchError(error);
       });
       const watchId = shared.nextWatchId++;
+      let backoffMs = 0;
       const entry: ClosureWatchEntry = {
         watchId,
         hasTracked: false,
         dirty: true,
         running: false,
+        retrying: false,
         stopped: false,
         lastCommit: -1,
         timer,
@@ -1809,6 +1817,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
           entry.dirty = false;
           let readError: EarsError | undefined;
           let readCompleted = false;
+          let retryMs: number | undefined;
           try {
             const slowWatch = options.warn?.slowWatch;
             const slowThreshold =
@@ -1839,6 +1848,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
             }
             const commit = receipt.readSeq;
             readCompleted = true;
+            backoffMs = 0;
             entry.hasTracked = true;
             entry.lastCommit = commit;
             if (slowWatch !== undefined && runStart !== null) {
@@ -1861,8 +1871,8 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
           } catch (error) {
             const earsErr = toEarsError(error);
             if (!readCompleted) {
-              if (earsErr.code === 'SNAPSHOT_EXPIRED') entry.dirty = true;
-              else readError = earsErr;
+              if (isPassingReadFailure(error)) retryMs = backoffMs = nextBackoffMs(backoffMs);
+              if (earsErr.code !== 'SNAPSHOT_EXPIRED') readError = earsErr;
             }
             if (!readCompleted && isFatalHandleError(earsErr.code)) {
               entry.stopped = true;
@@ -1878,10 +1888,15 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
           } finally {
             entry.running = false;
             const delay = settleBarriers(entry, readError);
-            // A second handle may have committed without sending a local wake.
-            // An unmet target is itself sufficient reason to run again.
-            if (entry.waiters.size > 0) entry.dirty = true;
-            if (entry.dirty) scheduleClosureWatch(entry, delay);
+            if (retryMs !== undefined && !entry.dirty && !entry.stopped) {
+              entry.dirty = entry.retrying = true;
+              entry.timer.arm(retryMs, () => runClosureTurn(entry));
+            } else {
+              // A second handle may have committed without sending a local wake.
+              // An unmet target is itself sufficient reason to run again.
+              if (entry.waiters.size > 0) entry.dirty = true;
+              if (entry.dirty) scheduleClosureWatch(entry, delay);
+            }
             pump.notifyClosureSettled();
           }
         },

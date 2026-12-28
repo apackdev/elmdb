@@ -169,8 +169,12 @@ export function createBatchWriter(): BatchWriter {
   return new WireBatchWriterImpl();
 }
 
-/** A synchronous operation cannot consume a Promise returned from its callback. */
-export type SyncCallback<T> = () => T & (T extends Promise<unknown> ? never : unknown);
+/** A callback that returns no promise, not even sometimes: a synchronous operation cannot wait for one. */
+export type SyncCallback<T> = () => T & (
+  0 extends 1 & T ? unknown // `any`, which may be anything
+  : [Extract<T, PromiseLike<unknown>>] extends [never] ? unknown
+  : never
+);
 
 // Browser-compatible. Checking before invocation stops declared async functions,
 // including bound callbacks, from scheduling writes beyond the unit's lifetime.

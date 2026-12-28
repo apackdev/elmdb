@@ -36,6 +36,15 @@ const created: EARS.EntityId<'Note'> = typed.create('Note', { title: 'held' });
 export const createdId: string = created;
 const parent: EARS.EntityId<'Note'> | undefined = note.fields.parent;
 export const parentTitle: string | undefined = parent && typed.get(parent)?.fields.title;
+typed.patch(noteId, { pinned: undefined });
+typed.upsert('Note', { id: noteId, title: undefined });
+typed.create('Note', { title: 'held', pinned: undefined });
+// @ts-expect-error a required field
+typed.unset(noteId, ['title']);
+// @ts-expect-error a boolean is compared with booleans
+typed.query.of('Note').where('pinned', 'yes');
+// @ts-expect-error a promise, if only sometimes
+typed.transact(() => (noteId === 'a' ? 1 : Promise.resolve(1)));
 engine.admin.flush();
 `;
 

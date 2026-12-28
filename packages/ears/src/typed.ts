@@ -93,6 +93,19 @@ export type TypedEntityRow<
     }
   : never;
 
+/** The names of the fields of `TFields` that an entity can do without. */
+export type OptionalFieldKey<TFields extends object> = {
+  [K in keyof TFields]-?: {} extends Pick<TFields, K> ? K : undefined extends TFields[K] ? K : never;
+}[keyof TFields] & string;
+
+/** `TFields` with any of them left out. One that holds `undefined` counts as left out. */
+export type PartialOrUndefined<TFields extends object> = { [K in keyof TFields]?: TFields[K] | undefined };
+
+/** `TFields`, whose optional ones may also hold `undefined`, which counts as left out. */
+export type OptionalOrUndefined<TFields extends object> = {
+  [K in keyof TFields]: {} extends Pick<TFields, K> ? TFields[K] | undefined : TFields[K];
+};
+
 /** Synchronous `beforeCommit` hook whose derived batch builder is typed to `TSchema`. */
 export type TypedBeforeCommitHook<TSchema extends EarsSchemaShape> = (
   delta: CommitDelta,
@@ -123,7 +136,7 @@ export interface TypedBatchWriter<TSchema extends EarsSchemaShape> {
    */
   create<TName extends EntityTypeName<TSchema>>(
     typeName: TName,
-    fields: TSchema['entities'][TName],
+    fields: OptionalOrUndefined<TSchema['entities'][TName]>,
     externalId?: EARS.UpsertId<NoInfer<TName>>,
   ): EARS.TypedBatchSlot<TName>;
   /**
@@ -132,7 +145,7 @@ export interface TypedBatchWriter<TSchema extends EarsSchemaShape> {
    */
   patch<TName extends EntityTypeName<TSchema>>(
     target: EARS.EntityId<TName> | EARS.TypedBatchSlot<TName>,
-    fields: Partial<TSchema['entities'][TName]>,
+    fields: PartialOrUndefined<TSchema['entities'][TName]>,
   ): this;
   /**
    * Creates the entity `row.id` with the other fields of `row`, or changes those fields if it exists. Fields that `row`
@@ -140,12 +153,12 @@ export interface TypedBatchWriter<TSchema extends EarsSchemaShape> {
    */
   upsert<TName extends EntityTypeName<TSchema>>(
     typeName: TName,
-    row: { readonly id: EARS.UpsertId<NoInfer<TName>> } & Omit<Partial<TSchema['entities'][TName]>, 'id'>,
+    row: { readonly id: EARS.UpsertId<NoInfer<TName>> } & Omit<PartialOrUndefined<TSchema['entities'][TName]>, 'id'>,
   ): this;
   /** Removes these fields. Only optional ones can be removed. */
   unset<TName extends EntityTypeName<TSchema>>(
     target: EARS.EntityId<TName> | EARS.TypedBatchSlot<TName>,
-    fields: ReadonlyArray<Extract<keyof TSchema['entities'][TName], string>>,
+    fields: ReadonlyArray<OptionalFieldKey<TSchema['entities'][TName]>>,
   ): this;
   /** Hides an entity from queries until `restore()`. `get()` still returns it, with `trashed: true`. */
   trash(target: EARS.EntityId<EntityTypeName<TSchema>> | EARS.TypedBatchSlot<EntityTypeName<TSchema>>): this;
@@ -236,7 +249,7 @@ export interface TypedEars<TSchema extends EarsSchemaShape> {
   /** Creates an entity and returns its ID, which is generated unless `externalId` gives one. */
   create<TName extends EntityTypeName<TSchema>>(
     typeName: TName,
-    fields: TSchema['entities'][TName],
+    fields: OptionalOrUndefined<TSchema['entities'][TName]>,
     externalId?: EARS.UpsertId<NoInfer<TName>>,
   ): EARS.EntityId<TName>;
   /**
@@ -245,7 +258,7 @@ export interface TypedEars<TSchema extends EarsSchemaShape> {
    */
   patch<TName extends EntityTypeName<TSchema>>(
     id: EARS.EntityId<TName>,
-    fields: Partial<TSchema['entities'][TName]>,
+    fields: PartialOrUndefined<TSchema['entities'][TName]>,
   ): BatchResult;
   /**
    * Creates the entity `row.id` with the other fields of `row`, or changes those fields if it exists. Fields that `row`
@@ -253,12 +266,12 @@ export interface TypedEars<TSchema extends EarsSchemaShape> {
    */
   upsert<TName extends EntityTypeName<TSchema>>(
     typeName: TName,
-    row: { readonly id: EARS.UpsertId<NoInfer<TName>> } & Omit<Partial<TSchema['entities'][TName]>, 'id'>,
+    row: { readonly id: EARS.UpsertId<NoInfer<TName>> } & Omit<PartialOrUndefined<TSchema['entities'][TName]>, 'id'>,
   ): BatchResult;
   /** Removes these fields. Only optional ones can be removed. */
   unset<TName extends EntityTypeName<TSchema>>(
     id: EARS.EntityId<TName>,
-    fields: ReadonlyArray<Extract<keyof TSchema['entities'][TName], string>>,
+    fields: ReadonlyArray<OptionalFieldKey<TSchema['entities'][TName]>>,
   ): BatchResult;
   /** Hides an entity from queries until `restore()`. `get()` still returns it, with `trashed: true`. */
   trash(id: EARS.EntityId<EntityTypeName<TSchema>>): BatchResult;
@@ -370,7 +383,7 @@ export function defineEars<TSchema extends EarsSchemaShape>(
     },
     create<TName extends EntityTypeName<TSchema>>(
       typeName: TName,
-      fields: TSchema['entities'][TName],
+      fields: OptionalOrUndefined<TSchema['entities'][TName]>,
       externalId?: EARS.EntityId<TName> | string,
     ): EARS.EntityId<TName> {
       return getEngine().create(typeName, fields as Record<string, unknown>, externalId) as EARS.EntityId<TName>;

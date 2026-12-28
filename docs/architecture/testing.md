@@ -154,9 +154,10 @@ The Linux `repo` job also runs two independent controls.
 ## Sanitizers (Miri, ASan, UBSan)
 
 `.github/workflows/sanitizers.yml` runs weekly and on dispatch:
-- Nightly **Miri** on pure-Rust unit tests across `elmdb-wire`, `elmdb-storage`, `elmdb-projections`, `elmdb-vec`,
-  `elmdb-query`, `elmdb-invalidation` (unit tests + sans-I/O scheduler suite), and `elmdb-sim` without crossing
-  zstd C FFI.
+- Nightly **Miri** on pure-Rust unit tests, with one job for each of `elmdb-wire`, `elmdb-storage`,
+  `elmdb-projections`, `elmdb-vec`, `elmdb-query`, `elmdb-invalidation` (unit tests + sans-I/O scheduler suite) and
+  `elmdb-sim`. Miri can't run C, so nothing is compressed with zstd there. A test that goes on for five minutes ends
+  there and counts as passed (`miri` in `.config/nextest.toml`).
 - Nightly Linux **ASan + UBSan** (`CC=clang`) across Rust and the bundled C library (`zstd-sys`).
 
 ## Fuzzing

@@ -1105,6 +1105,7 @@ fn the_range_that_a_search_reads_holds_every_entry_of_the_index() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "Miri cannot run zstd, which is C")]
 fn a_stored_text_may_take_32_mib_and_no_more() {
     let doc = |bytes: usize| StoredDoc {
         weighted_doc_len: 1,
@@ -1284,6 +1285,17 @@ fn an_accented_word_reads_the_same_beside_an_unknown_alphabet() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "Miri cannot run zstd, which is C")]
+fn a_short_text_is_stored_as_it_is() {
+    for (letters, tag) in [(DOC_ZSTD_THRESHOLD / 2, DOC_RAW), (DOC_ZSTD_THRESHOLD, DOC_ZSTD)] {
+        let terms = vec![("a".repeat(letters), 1, vec![(0, words_at(&[0]))])];
+        let stored = StoredDoc { weighted_doc_len: 1, field_lens: vec![1], terms }.encode().unwrap();
+        assert_eq!(stored[0], tag, "{letters} letters");
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri cannot run zstd, which is C")]
 fn a_stored_text_that_another_zstd_compressed_is_the_same() {
     let words = (0..4000).map(|i| (format!("word{i:05}"), 1, vec![(0, words_at(&[i]))])).collect();
     let doc = StoredDoc { weighted_doc_len: 4000, field_lens: vec![4000], terms: words };

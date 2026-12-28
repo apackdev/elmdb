@@ -1021,7 +1021,11 @@ pub(crate) fn test_zstd_decompress_calls() -> usize {
 }
 
 /// Level-1 zstd compression reusing a thread-local `zstd::bulk::Compressor` (avoids per-field `ZSTD_CCtx` churn).
+/// `None` if it failed, and always under Miri, which cannot run C: the value is stored as it is then.
 fn compress_zstd_level1(raw: &[u8]) -> Option<Vec<u8>> {
+    if cfg!(miri) {
+        return None;
+    }
     #[cfg(test)]
     TEST_ZSTD_COMPRESS_CALLS.with(|c| c.set(c.get() + 1));
     ZSTD_COMPRESSOR.with(|cell| {

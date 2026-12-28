@@ -513,7 +513,8 @@ impl StoredDoc {
                 format!("encoded text doc {} B exceeds {} B cap", raw.len(), MAX_DOC_BYTES),
             ));
         }
-        if raw.len() >= DOC_ZSTD_THRESHOLD {
+        // Miri cannot run zstd, which is C.
+        if raw.len() >= DOC_ZSTD_THRESHOLD && !cfg!(miri) {
             let compressed =
                 zstd::bulk::compress(&raw, 1).map_err(|e| ElmdbError::new(ErrorCode::Internal, e.to_string()))?;
             if compressed.len() + 5 < raw.len() {

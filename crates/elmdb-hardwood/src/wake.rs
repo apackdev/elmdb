@@ -287,11 +287,6 @@ impl WakeShared {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).own_commits
     }
 
-    /// This handle made the database, up to `head`.
-    pub(crate) fn note_made(&self, head: Seq) {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).own_commits = Some((Seq::NONE, head));
-    }
-
     pub(crate) fn unsubscribe(&self, id: u64) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let before = state.listeners.len();
@@ -319,7 +314,7 @@ impl LocalCommitGuard {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         state.in_flight_local = Some(seq);
         if self.head.epoch() < seq.epoch() && seq.place() == 2 {
-            // The write has begun the epoch, with a commit that stays whatever becomes of the write.
+            // The epoch has begun since the write asked for the lock, with a commit that stays whatever becomes of the write.
             state.own_commits = Some((Seq::NONE, Seq::new(seq.epoch(), 1)));
         }
     }

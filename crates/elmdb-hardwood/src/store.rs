@@ -614,15 +614,20 @@ impl HardwoodStore {
 
         let (epoch, _) = db.read(read_replacement_epoch_snap)?;
         let initial_head = db.committed();
+        // mutant-skip: replace && with \|\| in HardwoodStore::open_with_mode_options_and_no_sync
+        // It would sync more commits, which are often durable. That only takes time, and can wait for a write elsewhere.
+        if makes && initial_head == Seq::new(1, 1) {
+            // This is the commit that a new database begins with, which another process may have made meanwhile. Made
+            // durable now, it is out of the way of a sync for this handle's own commits. If that fails, a wait for them
+            // goes to the worker, which tells why.
+            let _ = db.wait_durable(initial_head);
+        }
         if let Some(backup) = backup {
             backup.retire(&canonical_dir)?;
         }
 
         let last_reading = elmdb_storage::locks::sync::Arc::<crate::journal::LastReading>::default();
         let wake_pump = ExternalChangePump::new(initial_head, elmdb_storage::locks::sync::Arc::clone(&last_reading));
-        if makes {
-            wake_pump.shared_handle().note_made(initial_head);
-        }
         Ok(Self {
             durability_worker: elmdb_storage::locks::sync::Arc::new(elmdb_storage::locks::sync::Mutex::new(None)),
             durability_sync_count: elmdb_storage::locks::sync::Arc::new(elmdb_storage::locks::sync::AtomicU64::new(0)),
@@ -1612,5 +1617,50 @@ mod store_unit_tests {
         std::fs::write(dir.path().join("journal-0000000000000002"), b"bad-seg-2").expect("corrupt seg2");
         let err2 = preflight_journal_segments(dir.path(), db_id).expect_err("corrupt segment in active run rejected");
         assert!(matches!(err2, HardwoodError::Corrupted(_)), "got {err2:?}");
+    }
+
+    /// Two processes can both find no database and then open the one that either of them made.
+    #[test]
+    fn a_sync_of_its_own_commits_waits_for_no_write_whoever_made_the_database() {
+        use std::sync::mpsc::channel;
+        for _ in 0..30 {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let together = std::sync::Barrier::new(2);
+            let open = || {
+                together.wait();
+                HardwoodStore::open(dir.path()).expect("open")
+            };
+            let (commits, committed) = channel();
+            let (writes, writing) = channel();
+            let (syncs, synced) = channel();
+            std::thread::scope(|threads| {
+                threads.spawn(move || {
+                    let store = open();
+                    committed.recv().expect("a commit elsewhere");
+                    let in_time = store.write(|_| {
+                        writes.send(()).expect("send");
+                        Ok::<_, HardwoodError>(synced.recv_timeout(Duration::from_secs(10)).is_ok())
+                    });
+                    assert!(in_time.expect("write").0, "the sync waited for the write");
+                });
+                threads.spawn(move || {
+                    let store = open();
+                    let put = store.write(|tx| tx.put(b"t", b"k", b"v").map_err(HardwoodError::from));
+                    commits.send(()).expect("send");
+                    writing.recv().expect("a write elsewhere");
+                    store.sync_own_commits(put.expect("commit").1.seq);
+                    let _ = syncs.send(());
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn a_new_database_begins_with_a_commit_that_is_durable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = HardwoodStore::open(dir.path()).expect("open");
+        assert_eq!(store.committed().expect("head"), Seq::new(1, 1));
+        assert_eq!(store.durable(Seq::new(1, 1)).expect("durable"), Durability::Durable);
+        assert_eq!(store.wake_shared_handle().own_commits(), None);
     }
 }

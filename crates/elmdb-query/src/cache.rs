@@ -370,7 +370,7 @@ fn shape_node(node: &LogicalNode) -> NodeShape {
             },
             limit: match limit {
                 None => LimitShape::None,
-                Some(l) if *l <= TOP_K_HEAP_THRESHOLD as u64 => LimitShape::BoundedTopK,
+                Some(_) if crate::optimizer::fits_top_k_heap(after.as_ref(), *limit) => LimitShape::BoundedTopK,
                 Some(_) => LimitShape::Large,
             },
         },

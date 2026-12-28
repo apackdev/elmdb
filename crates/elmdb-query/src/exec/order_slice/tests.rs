@@ -442,3 +442,27 @@ fn a_page_has_its_ids_from_the_index_unless_many_more_rows_match() {
     let all = docs.run(open.clone(), TerminalSpec::Ids);
     assert_eq!(all.resolved_ext_ids.len(), keys.len());
 }
+
+#[test]
+fn a_heap_holds_the_page_and_what_its_offset_skips() {
+    let largest = TOP_K_HEAP_THRESHOLD as u64;
+    let fits = |offset: Option<u64>, limit| fits_top_k_heap(offset.map(Cursor::Offset).as_ref(), limit);
+    assert!(fits(None, Some(largest)) && !fits(None, Some(largest + 1)) && !fits(None, None));
+    assert!(fits(Some(1), Some(largest - 1)) && !fits(Some(1), Some(largest)));
+    assert!(!fits(Some(u64::MAX), Some(1)) && !fits(Some(1), None));
+    // A place in the order skips nothing.
+    assert!(fits_top_k_heap(Some(&Cursor::EntityKey(EntityKey(7))), Some(largest)));
+
+    let docs = Docs::new([("at", RawFieldKind::Integer)], []);
+    docs.add([5, 1, 4, 2, 3].map(|at| [("at", int(at))]));
+    let source = LogicalNode::Source(SourceSpec::Type { type_id: docs.type_id, include_trashed: false });
+    let sorted_by = |offset, limit| {
+        let order =
+            page(source.clone(), by(docs.field("at"), OrderDir::Asc), Some(Cursor::Offset(offset)), Some(limit));
+        docs.run(order, TerminalSpec::Ids).explain.pushed_filters
+    };
+    // Plans are cached by shape, so the same one runs first with an offset that fits and then with one that does not.
+    assert_eq!(sorted_by(1, 2), ["TopKHeap"]);
+    assert!(sorted_by(largest, 2).is_empty());
+    assert_eq!(sorted_by(2, 2), ["TopKHeap"]);
+}

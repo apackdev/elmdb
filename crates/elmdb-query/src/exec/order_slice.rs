@@ -319,18 +319,14 @@ pub(super) fn bind_order_plan<'a, R: KvRead>(
     if ctx.force_unoptimized {
         return Ok(BoundOrderPlan::FullSort);
     }
-    let offset = match after {
-        Some(Cursor::Offset(o)) => *o,
-        _ => 0,
-    };
+    let offset = offset_of(after);
     let is_none_or_offset = after.is_none() || matches!(after, Some(Cursor::Offset(_)));
     let supports_field_after = is_none_or_offset || matches!(after, Some(Cursor::Field { .. }));
     let field_keyset = || match after {
         Some(Cursor::Field { value, key }) => Some((value.clone(), *key)),
         _ => None,
     };
-    let fallback =
-        if offset == 0 && cap <= TOP_K_HEAP_THRESHOLD { BoundOrderPlan::TopKHeap } else { BoundOrderPlan::FullSort };
+    let fallback = if fits_top_k_heap(after, limit) { BoundOrderPlan::TopKHeap } else { BoundOrderPlan::FullSort };
 
     let chosen = if !ctx.order_plan_consumed
         && let Some(cached) = ctx.cached_strategy.and_then(|s| s.order_plan)
@@ -1196,8 +1192,11 @@ fn eval_slice<R: KvRead>(
     // Fast path #3: Bounded Top-K BinaryHeap pushdown (`O(N log K)` time, `O(K)` memory!).
     if use_top_k_heap {
         ctx.explain.pushed_filters.push("TopKHeap".to_string());
+        // The heap also holds the rows before the page, which the offset skips.
+        let skip = offset_of(after) as usize;
+        let cap = cap + skip;
         let mut batch = KeyBatch::default();
-        match order {
+        let mut out: Vec<(EntityKey, f64)> = match order {
             OrderSpec::Input => unreachable!("input order never uses a heap"),
             OrderSpec::EntityKey(dir) => {
                 let desc = *dir == OrderDir::Desc;
@@ -1224,9 +1223,7 @@ fn eval_slice<R: KvRead>(
                         }
                     }
                 }
-                let out: Vec<(EntityKey, f64)> = heap.into_sorted_vec().into_iter().map(|e| (e.key, e.score)).collect();
-                ctx.last_page_ordinal = ties.ordinal(&out);
-                return Ok(StreamOp::from_vec(out));
+                heap.into_sorted_vec().into_iter().map(|e| (e.key, e.score)).collect()
             }
             OrderSpec::Score(dir) => {
                 let desc = *dir == OrderDir::Desc;
@@ -1254,9 +1251,7 @@ fn eval_slice<R: KvRead>(
                         }
                     }
                 }
-                let out: Vec<(EntityKey, f64)> = heap.into_sorted_vec().into_iter().map(|e| (e.key, e.score)).collect();
-                ctx.last_page_ordinal = ties.ordinal(&out);
-                return Ok(StreamOp::from_vec(out));
+                heap.into_sorted_vec().into_iter().map(|e| (e.key, e.score)).collect()
             }
             OrderSpec::Field { dir, .. } | OrderSpec::ExternalId(dir) => {
                 let desc = *dir == OrderDir::Desc;
@@ -1313,10 +1308,13 @@ fn eval_slice<R: KvRead>(
                         }
                     }
                 }
-                ctx.last_page_ordinal = ties.ordinal(&out);
-                return Ok(StreamOp::from_vec(out));
+                out
             }
-        }
+        };
+        // Include occurrences skipped by a manual offset in the boundary run.
+        ctx.last_page_ordinal = ties.ordinal(&out);
+        out.drain(..skip.min(out.len()));
+        return Ok(StreamOp::from_vec(out));
     }
 
     let mut pairs = collect_all_pairs(ctx, stream, BATCH_SIZE as u16)?;
@@ -1373,10 +1371,7 @@ fn eval_slice<R: KvRead>(
         }
     }
 
-    let skip = match after {
-        Some(Cursor::Offset(off)) => (*off).min(pairs.len() as u64) as usize,
-        _ => 0,
-    };
+    let skip = offset_of(after).min(pairs.len() as u64) as usize;
     pairs.truncate(skip.saturating_add(cap));
     // Include occurrences skipped by a manual offset in the boundary run.
     ctx.last_page_ordinal = ties.ordinal(&pairs);

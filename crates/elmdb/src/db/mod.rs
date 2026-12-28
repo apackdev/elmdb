@@ -324,40 +324,31 @@ impl Database {
 }
 
 fn resolve_unique_index_id(schema: &CompiledSchema, name: &str) -> Result<IndexId> {
-    // Check exact unqualified matches first so dotted index names (e.g. `v1.emb`) resolve cleanly.
-    let exact: Vec<_> = schema.indexes.iter().filter(|i| i.name == name).collect();
-    match exact.as_slice() {
-        [one] => return Ok(one.id),
-        [] => {}
+    // An index may itself be called `v1.emb`, so its own name goes first.
+    let mut found: Vec<_> = schema.indexes.iter().filter(|i| i.name == name).collect();
+    if found.is_empty() {
+        found = schema.indexes.iter().filter(|i| schema.qualifies(i, name)).collect();
+    }
+    match found.as_slice() {
+        [one] => Ok(one.id),
+        [] => Err(ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index '{name}'"))),
         _ => {
-            let qualified: Vec<String> = exact
+            let qualified: Vec<String> = found
                 .iter()
                 .map(|i| {
                     let tn = schema.type_by_id(i.type_id).map_or("?", |t| t.name.as_str());
                     format!("{tn}.{}", i.name)
                 })
                 .collect();
-            return Err(ElmdbError::new(
+            Err(ElmdbError::new(
                 ErrorCode::InvalidArgument,
                 format!(
                     "ambiguous index name '{name}' matches multiple types ({}); qualify as 'TypeName.{name}'",
                     qualified.join(", ")
                 ),
-            ));
+            ))
         }
     }
-    if let Some((type_name, idx_name)) = name.split_once('.') {
-        let tdef = schema
-            .type_by_name_any(type_name)
-            .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{type_name}'")))?;
-        return schema
-            .indexes
-            .iter()
-            .find(|i| i.type_id == tdef.id && i.name == idx_name)
-            .map(|i| i.id)
-            .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index '{name}'")));
-    }
-    Err(ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index '{name}'")))
 }
 
 // The Hardwood adapter stages up to 32 lookup keys on the stack.

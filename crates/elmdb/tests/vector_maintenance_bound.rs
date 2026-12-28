@@ -115,6 +115,45 @@ fn background_work_drains_and_compacts_vectors_within_its_bound() {
 }
 
 #[test]
+fn an_index_is_named_by_its_type_even_if_either_name_has_a_dot() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    let mut shared = schema();
+    let mut note = shared.types.remove("Note").unwrap();
+    let emb = note.indexes["emb"].clone();
+    note.indexes.insert("v1.emb".into(), emb);
+    for name in ["Note", "app.Doc", "app"] {
+        shared.types.insert(name.into(), note.clone());
+    }
+    db.set_schema(&shared).unwrap();
+    let create = |ty: &str| WireOp::Create {
+        type_name: ty.into(),
+        external_id: Some(ty.to_lowercase()),
+        fields: vec![("body".into(), CanonicalValue::String("text".into()))],
+    };
+    db.execute_batch(&[create("Note"), create("app.Doc"), create("app")]).unwrap();
+    for (ty, id) in [("Note", "note"), ("app.Doc", "app.doc"), ("app", "app")] {
+        for index in ["emb", "v1.emb"] {
+            let name = format!("{ty}.{index}");
+            db.set_embeddings(&name, id, &[vector(1)]).unwrap();
+            assert_eq!(db.drain_vector_pending(&name, 8).unwrap(), 1, "{name}");
+            db.compact_vector_index(&name).unwrap();
+            db.rebuild(Some(&name)).unwrap();
+            assert!(db.check(Some(&name)).unwrap().clean, "{name}");
+        }
+    }
+    for unknown in ["app.Do.emb", "app.Doc", "Doc.emb", "app.Doc.", "Nope.emb", "app.Doc.emb.x"] {
+        assert_eq!(db.rebuild(Some(unknown)).unwrap_err().code, ErrorCode::UnknownIndex, "{unknown}");
+        let refused = db.set_embeddings(unknown, "note", &[vector(1)]).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::UnknownIndex, "{unknown}");
+    }
+    let refused = db.set_embeddings("app.Doc.emb", "note", &[vector(1)]).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::EndpointMismatch);
+    assert!(refused.message.contains("'Note'") && refused.message.contains("'app.Doc'"), "{}", refused.message);
+    assert!(db.check(None).unwrap().clean);
+}
+
+#[test]
 fn vector_maintenance_asks_for_the_type_when_two_types_share_an_index_name() {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(dir.path(), OpenOptions::default()).unwrap();

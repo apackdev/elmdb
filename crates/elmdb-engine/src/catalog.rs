@@ -914,6 +914,13 @@ impl CompiledSchema {
             .and_then(|nz| self.types.get((nz.get() - 1) as usize))
     }
 
+    /// Whether `name` is `<type>.<index>` of `def`. Both parts may hold dots, so `name` alone does not show where one ends.
+    pub fn qualifies(&self, def: &IndexDef, name: &str) -> bool {
+        self.type_by_id(def.type_id)
+            .and_then(|tdef| name.strip_prefix(tdef.name.as_str())?.strip_prefix('.'))
+            .is_some_and(|index| index == def.name)
+    }
+
     pub fn relation_by_name(&self, name: &str) -> Option<&RelKindDef> {
         self.lookup().active_rels_by_name.get(name).and_then(|&i| self.relations.get(i))
     }

@@ -907,8 +907,9 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
   filterLocal(predicate: (row: TResult) => boolean): QueryBuilder<TResult>;
 
   /**
-   * Compiles this builder into the wire `QuerySpec` without executing it. A query with a `filterLocal()` throws
-   * `INVALID_ARGUMENT`: a spec can't hold a function, and without it the query would match more.
+   * Compiles this builder into the wire `QuerySpec` without executing it. Without a `terminal` it asks for IDs. A `rows`
+   * terminal also gets the `preview()`s of this query, except for fields that its own `previewFields` has. A query with
+   * a `filterLocal()` throws `INVALID_ARGUMENT`: a spec can't hold a function, and without it the query would match more.
    */
   toSpec(terminal?: QueryTerminal, explain?: boolean): QuerySpec;
   /** Executes this query with `explain: true` and returns the full `QueryAnswer` including its plan. */
@@ -1681,6 +1682,12 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     };
   }
 
+  /** `terminal`, with the previews of this query if it gives rows. */
+  #withPreviews(terminal: QueryTerminal | undefined): QueryTerminal | undefined {
+    if (terminal?.kind !== 'rows' || this.#previewFields === undefined) return terminal;
+    return { ...terminal, previewFields: { ...this.#previewFields, ...terminal.previewFields } };
+  }
+
   #canTriggerUnindexedWalk(): boolean {
     if (this.#warnUnindexedWalk === undefined || this.#source.kind === 'ids') return false;
     for (const step of this.#steps) {
@@ -1733,7 +1740,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     if (this.#localFilters.length > 0) {
       throw new EarsError('INVALID_ARGUMENT', 'toSpec() cannot be called after filterLocal(): a spec cannot hold its function');
     }
-    return this.#ownSpec(terminal, explain);
+    return this.#ownSpec(this.#withPreviews(terminal), explain);
   }
 
   #ownSpec(terminal?: QueryTerminal, explain?: boolean): QuerySpec {
@@ -1798,7 +1805,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
 
   explain(terminal?: QueryTerminal): QueryAnswer {
     const last = this.#steps[this.#steps.length - 1];
-    const effectiveTerminal = terminal ?? (isGraphAnalyzeStep(last) ? undefined : this.#rowsTerminal(undefined, 'explain()'));
+    const effectiveTerminal = this.#withPreviews(terminal ?? (isGraphAnalyzeStep(last) ? undefined : this.#rowsTerminal()));
     if (this.#localFilters.length === 0) return this.#run(effectiveTerminal, true);
     if (effectiveTerminal?.kind !== 'rows') {
       throw new EarsError('INVALID_ARGUMENT', 'filterLocal() requires a rows terminal for explain()');

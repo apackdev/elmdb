@@ -353,7 +353,8 @@ above for current recovery evidence.
 
 - On pull requests with code changes, `ci.yml` runs Linux checks (`checks`, `heap`, `repo`, `loom`,
   `shuttle`), macOS arm64 and Windows x64 via `platforms.yml`, and `@elmdb/ears` on Linux x64,
-  macOS arm64 and Windows x64. The aggregate check is `ci-pass`.
+  macOS arm64 and Windows x64. On a pull request with documentation alone, it runs what reads that (`docs`):
+  `cargo xtask check-docs`, the README examples and the packed package. The aggregate check is `ci-pass`.
 - **`full.yml`** runs the remaining five shipping targets beyond `ci.yml`'s fast tier (Linux glibc x64/arm64 and macOS
   x64 via `platforms.yml` across Node 22.17.0, Node 24, and Electron 37.2.4 via `scripts/runtime-binding.cjs`, plus
   Linux musl x64/arm64 inside `node:24-alpine`). The full tier also runs the deep oracles, Callgrind

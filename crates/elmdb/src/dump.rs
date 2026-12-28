@@ -223,7 +223,7 @@ pub fn dump(db: &Database, target: impl AsRef<Path>) -> Result<DumpReport> {
     let parent = crate::fs_publish::parent_dir(target);
     let (run, file, report) = db.with_dump_snapshot(|ro, schema, dbs| {
         fs::create_dir_all(parent).map_err(dump_io)?;
-        let run = PublishRun::acquire(target)?;
+        let run = PublishRun::acquire_for_file(target)?;
         let mut file = tempfile::NamedTempFile::new_in(run.path()).map_err(dump_io)?;
         let mut writer = BufWriter::new(file.as_file_mut());
         let report = write_snapshot(ro, schema, dbs, &mut writer)?;

@@ -24,6 +24,22 @@ pub fn is_swap_unsupported(err: &io::Error) -> bool {
     false
 }
 
+/// Whether an error from locking a file says that its filesystem has no locks, as some network shares do not.
+pub fn is_lock_unsupported(err: &io::Error) -> bool {
+    #[cfg(unix)]
+    // On Linux ENOTSUP == EOPNOTSUPP; on macOS they differ. NFS without a lock service answers ENOLCK.
+    #[allow(unreachable_patterns)]
+    if matches!(err.raw_os_error(), Some(libc::ENOLCK | libc::ENOSYS | libc::ENOTSUP | libc::EOPNOTSUPP)) {
+        return true;
+    }
+    #[cfg(windows)]
+    // ERROR_INVALID_FUNCTION and ERROR_NOT_SUPPORTED
+    if matches!(err.raw_os_error(), Some(1 | 50)) {
+        return true;
+    }
+    err.kind() == io::ErrorKind::Unsupported
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn path_to_cstring(path: &Path) -> io::Result<std::ffi::CString> {
     use std::os::unix::ffi::OsStrExt;
@@ -141,5 +157,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn only_a_filesystem_without_locks_is_said_to_have_none() {
+        assert!(is_lock_unsupported(&io::ErrorKind::Unsupported.into()));
+        for held in [io::ErrorKind::WouldBlock, io::ErrorKind::PermissionDenied] {
+            assert!(!is_lock_unsupported(&held.into()), "{held}");
+        }
+        #[cfg(unix)]
+        {
+            for code in [libc::ENOLCK, libc::ENOSYS, libc::ENOTSUP, libc::EOPNOTSUPP] {
+                assert!(is_lock_unsupported(&io::Error::from_raw_os_error(code)), "{code}");
+            }
+            for code in [libc::EWOULDBLOCK, libc::EACCES, libc::EIO, libc::EINTR, libc::EINVAL] {
+                assert!(!is_lock_unsupported(&io::Error::from_raw_os_error(code)), "{code}");
+            }
+        }
+        // ERROR_LOCK_VIOLATION is what a file answers that another has locked.
+        #[cfg(windows)]
+        assert_eq!(
+            [1, 50, 33].map(|code| is_lock_unsupported(&io::Error::from_raw_os_error(code))),
+            [true, true, false]
+        );
     }
 }

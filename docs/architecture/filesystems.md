@@ -63,6 +63,8 @@ and [marker lease](../../crates/elmdb-hardwood/src/backup.rs) govern this operat
   or ambiguous ownership. Avoid deleting leftover directories based on a name prefix.
 - A dump and a load have a run directory of the same kind. If one is killed, its directory stays until the
   next backup, dump or load to the same destination succeeds.
+- A backup and a load need file locks at the destination, as every database does. A dump goes on without them.
+  If it is killed on such a filesystem, remove its run directory by hand.
 
 ### Portable dump and load
 

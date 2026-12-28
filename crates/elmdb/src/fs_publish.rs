@@ -380,7 +380,17 @@ pub(crate) struct PublishRun {
 }
 
 impl PublishRun {
+    /// For a database, which needs the locks of its filesystem as this does.
     pub(crate) fn acquire(target: &Path) -> Result<Self> {
+        Self::acquire_with(target, false, fs::File::lock)
+    }
+
+    /// For a file, which a filesystem without locks can hold as well. If the run is killed there, its directory stays.
+    pub(crate) fn acquire_for_file(target: &Path) -> Result<Self> {
+        Self::acquire_with(target, true, fs::File::lock)
+    }
+
+    fn acquire_with(target: &Path, for_file: bool, lock: impl Fn(&fs::File) -> std::io::Result<()>) -> Result<Self> {
         let parent = parent_dir(target);
         let name = target.file_name().map(std::ffi::OsStr::as_encoded_bytes);
         if name.is_none_or(|name| name.starts_with(RUN_PREFIX.as_bytes())) {
@@ -397,13 +407,20 @@ impl PublishRun {
         })?;
         let owner = fs::File::create_new(dir.path().join("owner"))
             .map_err(|e| ElmdbError::new(ErrorCode::Io, format!("cannot create the run's record: {e}")))?;
-        owner.lock().map_err(|e| ElmdbError::new(ErrorCode::Io, format!("cannot lock the run: {e}")))?;
+        let locked = match lock(&owner) {
+            Ok(()) => true,
+            Err(e) if for_file && elmdb_os::is_lock_unsupported(&e) => false,
+            Err(e) => return Err(ElmdbError::new(ErrorCode::Io, format!("cannot lock the run: {e}"))),
+        };
         let mut run = Self { owner, dir, target: target.to_owned(), abandoned: Vec::new() };
-        let record = owner_record(run.run_key(), target);
-        run.owner
-            .write_all(&record)
-            .and_then(|()| run.owner.sync_all())
-            .map_err(|e| ElmdbError::new(ErrorCode::Io, format!("cannot write the run's record: {e}")))?;
+        // Without a lock nothing shows that the run goes on. Without a record no other run takes its directory.
+        if locked {
+            let record = owner_record(run.run_key(), target);
+            run.owner
+                .write_all(&record)
+                .and_then(|()| run.owner.sync_all())
+                .map_err(|e| ElmdbError::new(ErrorCode::Io, format!("cannot write the run's record: {e}")))?;
+        }
         sync_dir(run.dir.path())?;
         sync_dir(parent)?;
         run.recover()?;
@@ -626,6 +643,33 @@ mod tests {
         let loaded = Database::open_existing(path("loaded"), OpenOptions::default()).unwrap();
         assert_eq!(loaded.get_counter("generation").unwrap(), 1);
         assert_eq!(crate::dump::dump(&db, path(".elmdb-run-mine")).unwrap_err().code, ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn only_a_file_is_published_where_the_filesystem_has_no_locks() {
+        let parent = tempfile::tempdir().unwrap();
+        let target = parent.path().join("dump.json");
+        let no_locks = |_: &fs::File| Err(ErrorKind::Unsupported.into());
+        for (for_file, lock) in
+            [(false, &no_locks as &dyn Fn(&fs::File) -> _), (true, &|_| Err(ErrorKind::PermissionDenied.into()))]
+        {
+            let refused = PublishRun::acquire_with(&target, for_file, lock).err().unwrap();
+            assert_eq!(refused.code, ErrorCode::Io);
+            assert!(refused.message.contains("cannot lock the run"), "{}", refused.message);
+        }
+        assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 0);
+
+        let run = PublishRun::acquire_with(&target, true, no_locks).unwrap();
+        let path = run.path().to_owned();
+        let mut file = tempfile::NamedTempFile::new_in(run.path()).unwrap();
+        file.write_all(b"complete").unwrap();
+        // It looks abandoned to a run that can lock, for the same target.
+        PublishRun::acquire_for_file(&target).unwrap().finish();
+        assert!(path.exists());
+        atomic_publish_file_no_overwrite(file.into_temp_path(), &target).unwrap();
+        run.finish();
+        assert_eq!(fs::read(&target).unwrap(), b"complete");
+        assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 1);
     }
 
     #[test]

@@ -1236,6 +1236,53 @@ fn words_read_the_same_beside_any_script() {
     assert_eq!(words(&long), words(&format!("печать {long}"))[1..]);
 }
 
+/// By itself charabia reads Arabic letters as the language that it guesses, and one word is another guess than a
+/// sentence. A word has to give the terms that it has in a text, or a search for it misses the text.
+#[test]
+fn a_word_in_arabic_letters_reads_the_same_alone_and_in_a_sentence() {
+    let sentences = [
+        // Arabic
+        "قرأت الكتاب الجديد أمس وكان رائعا",
+        "الشركة تعلن عن منتج جديد في السوق العربية",
+        "يعمل المهندس في شركة كبيرة لتطوير البرامج",
+        "سافرت إلى مدينة دبي في الصيف الماضي مع عائلتي",
+        // Persian
+        "علي و كتاب در ايران",
+        "من دیروز به کتابخانه رفتم و یک کتاب خریدم که خیلی خوب بود",
+        "قیمت آن ۱۲۵۰ تومان است و او نمی‌داند",
+        // Urdu
+        "البتہ یہ بات درست ہے کہ الگ الگ لوگ مختلف سوچتے ہیں",
+        "پاکستان کی معیشت اور عوام کے مسائل",
+    ];
+    for sentence in sentences {
+        let beside_others = format!("print {sentence} печать");
+        for word in sentence.split(' ') {
+            let alone = words(word);
+            assert!(!alone.is_empty(), "{word}");
+            for text in [sentence, &beside_others] {
+                let all = words(text);
+                assert!(all.windows(alone.len()).any(|terms| terms == alone), "{word} of {text}: {alone:?} in {all:?}");
+            }
+        }
+    }
+    assert_eq!(words("الكتاب"), ["ال", "کتاب"]);
+    // One word from an Arabic and from a Persian keyboard.
+    assert_eq!(words("علي كتاب"), words("علی کتاب"));
+    assert_eq!(words("۰ ۹ ۱۲۳"), ["0", "9", "123"]);
+}
+
+/// charabia knows no Armenian or Georgian letter, and takes the words beside them for another script.
+#[test]
+fn an_accented_word_reads_the_same_beside_an_unknown_alphabet() {
+    for unknown in ["Հայաստանի", "საქართველო", "ⴰⵎⴰⵣⵉⵖ"] {
+        for word in ["café", "ÉCOLE", "naïve", "ἀρχή", "книги", "الشركة", "שלום", "東京"] {
+            let expected = [words(unknown), words(word), words(unknown)].concat();
+            assert_eq!(words(&format!("{unknown} {word} {unknown}")), expected, "{word} beside {unknown}");
+        }
+        assert_eq!(words(&format!("café {unknown}"))[0], "cafe");
+    }
+}
+
 #[test]
 fn a_stored_text_that_another_zstd_compressed_is_the_same() {
     let words = (0..4000).map(|i| (format!("word{i:05}"), 1, vec![(0, words_at(&[i]))])).collect();

@@ -487,8 +487,10 @@ this list, 4 LE. The content is the number of fields as a varint, and for each f
 A list of positions is a count, then for each position a varint: twice the distance from the one before, plus 1 if the term
 covers more than one word there. In that case a varint with the number of words follows.
 
-Words come from charabia. A term longer than 128 bytes is not indexed. Elements of a list are 64 positions apart. The crates
-whose output is stored are required at exact versions, which `cargo xtask check-exact` holds.
+Words come from charabia, which reads every text as Arabic, the only language that changes how it reads Arabic letters. The
+Persian yeh, kaf and digits then stand for the Arabic yeh and kaf and for `0` to `9`. A term longer than 128 bytes is not
+indexed. Elements of a list are 64 positions apart. The crates whose output is stored are required at exact versions, which
+`cargo xtask check-exact` holds.
 
 ### 8.6 Trigram
 

@@ -2,7 +2,7 @@ use std::path::Path;
 
 use crate::rust_scan::{expand_use_trees, strip_cfg_test_items, strip_comments_and_strings};
 
-/// v2 engine crates scanned by `check-sync` to keep direct locking outside `elmdb-storage::locks` explicit and audited.
+/// Engine crates scanned by `check-sync` to keep direct locking outside `elmdb-storage::locks` explicit and audited.
 pub(crate) const SYNC_CHECKED_CRATES: &[&str] = &[
     "elmdb",
     "elmdb-engine",

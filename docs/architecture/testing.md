@@ -69,9 +69,9 @@ journal recovery and interactions among processes need separate tests against Ha
   recovery of missing or empty targets, ambiguous ownership and complete-file dump publication.
 - [Backup fidelity](../../crates/elmdb/tests/backup_fidelity.rs) covers open readers and values hidden by
   schema changes. [Replacement tests](../../crates/elmdb-hardwood/tests/replace_and_backup.rs) exercise
-  atomic tree replacement and write fencing. [The facade suite](../../crates/elmdb/tests/e2e.rs)
-  retains its historical filename and runs on Hardwood. [CLI tests](../../crates/elmdb-cli/tests/cli.rs)
-  cover inspect, check, rebuild, backup, dump and load.
+  atomic tree replacement and write fencing. [The facade suite](../../crates/elmdb/tests/e2e.rs) calls
+  `Database` as an app does. [CLI tests](../../crates/elmdb-cli/tests/cli.rs) cover inspect, check, rebuild,
+  backup, dump and load.
 
 ## Concurrency models (Loom & Shuttle)
 

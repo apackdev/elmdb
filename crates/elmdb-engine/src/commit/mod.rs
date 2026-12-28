@@ -76,7 +76,7 @@ pub const DB_FORMAT_MAGIC: &[u8; 8] = b"ELMDB\0\0\0";
 /// On-disk database format version stored in `meta["format_version"]`.
 ///
 /// It is 1 until a release has users: a change to what is stored edits the format in place, together with
-/// `docs/format.md`, and a database from before the change is made again.
+/// `docs/architecture/format.md`, and a database from before the change is made again.
 pub const DB_FORMAT_VERSION: u32 = 1;
 
 const META_FORMAT_MAGIC_KEY: &[u8] = b"format_magic";

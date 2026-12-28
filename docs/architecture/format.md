@@ -369,7 +369,6 @@ The value of `idx_state:` in `meta` is the JSON of `BuildState` in [state.rs](..
 | `{"Rebuilding":{"built_up_to":…,"high_water":…}}` | The index has to be rebuilt. Commits leave it alone |
 | `{"Degraded":{"code":…,"message":…}}` | The build failed repeatedly and is paused |
 | `{"Failed":{"code":…,"message":…}}` | The data doesn't allow the index, such as duplicates in a unique one |
-| `"RankCellsV3Ready"` | Ready. Only for a rank index, which has [score cells](#87-rank) |
 
 ### 8.2 Value and unique
 
@@ -614,7 +613,7 @@ is no cursor, about the newest 65,536 are kept (`prune_feed_below_tx`, `prune_un
 | 8 LE | Revision. Rises with each move |
 | 4 LE | Version that the projection gave |
 | 8 BE | Position: the Seq up to which it has processed changes |
-| 4 LE and text | If `0x01`: where it stopped within a commit, as `<TypeId, 4 hexadecimal digits>@<Seq, 16 hexadecimal digits>:<external ID>`. The Seq is that of the snapshot in which it read. Older versions wrote no `@` and Seq |
+| 4 LE and text | If `0x01`: where it stopped within a commit, as `<TypeId, 4 hexadecimal digits>@<Seq, 16 hexadecimal digits>:<external ID>`. The Seq is that of the snapshot in which it read |
 | 8 BE | If `0x02`: Seq at which its full pass started |
 | 8 BE | If `0x04`: the Seq that Hardwood's own cursor of this name has |
 

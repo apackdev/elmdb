@@ -264,8 +264,8 @@ pub trait KvRead {
     }
     fn cursor(&self, db: SubDbHandle) -> Result<Self::Cursor<'_>, StorageError>;
     fn entries(&self, db: SubDbHandle) -> Result<u64, StorageError>;
-    /// Optional O(log N) exact key count within `(start, end)` when natively supported by the backend
-    /// (`Some(n)` on Hardwood via `Snap::count_in` / `Tx::count_in`; `None` on Sim).
+    /// Optional exact key count within `(start, end)`, in O(log N), for a store whose trees count their keys: Hardwood
+    /// (`Snap::count_in`, `Tx::count_in`), and the simulator, which answers alike. `None` for any other.
     fn count_in(
         &self,
         _db: SubDbHandle,
@@ -275,12 +275,12 @@ pub trait KvRead {
         Ok(None)
     }
     /// Optional O(log N) 0-based positional rank of `key` in `db` (number of keys strictly `< key`)
-    /// when natively supported by order-statistic B-trees (`Some(rank)` on Hardwood; `None` on Sim).
+    /// for a store that has [`Self::count_in`].
     fn rank(&self, _db: SubDbHandle, _key: &[u8]) -> Result<Option<u64>, StorageError> {
         Ok(None)
     }
     /// Optional O(log N) positional lookup returning the `n`-th (0-based) `(key, value)` entry in `db`
-    /// when natively supported by order-statistic B-trees (`Some(opt_entry)` on Hardwood; `None` on Sim).
+    /// for a store that has [`Self::count_in`].
     fn select(&self, _db: SubDbHandle, _n: u64) -> Result<Option<Option<KvEntry<'_>>>, StorageError> {
         Ok(None)
     }
@@ -327,7 +327,7 @@ pub trait KvRead {
 
     /// Optional single-call bounded range scan returning up to `limit` `(key, value)` entries inside
     /// `(start, end)` in ascending (`reverse = false`) or descending (`reverse = true`) order without
-    /// geometric cursor prefetch ramp or overshoot past `end` (`Some(rows)` on Hardwood; `None` on Sim).
+    /// geometric cursor prefetch ramp or overshoot past `end`. Hardwood and the simulator have it.
     fn scan_range_bounded(
         &self,
         _db: SubDbHandle,

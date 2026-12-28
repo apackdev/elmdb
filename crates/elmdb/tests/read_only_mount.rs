@@ -1,7 +1,7 @@
 //! Real Linux read-only bind-mount verification (`scripts/check-read-only-mount.py`).
 //!
 //! Proves inside a private Linux mount namespace (`sudo -n unshare --mount --propagation private`)
-//! that v3 `read_only: true` opens succeed cleanly on an `EROFS` mount through `hardwood::ReadOnly`
+//! that `read_only: true` opens succeed cleanly on an `EROFS` mount through `hardwood::ReadOnly`
 //! without creating `own-*` session files or modifying directory contents, serve queries &
 //! `check(None)` cleanly, reject mutations with `ErrorCode::ReadOnly`, and that writable opens
 //! fail closed with `ErrorCode::Io`.

@@ -153,6 +153,28 @@ fn an_index_is_named_by_its_type_even_if_either_name_has_a_dot() {
     assert!(db.check(None).unwrap().clean);
 }
 
+/// The type may end before or after a dot of the name.
+#[test]
+fn an_index_name_that_names_two_in_full_is_refused_with_advice_that_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    let mut shared = schema();
+    let mut note = shared.types.remove("Note").unwrap();
+    shared.types.insert("app.Doc".into(), note.clone());
+    let emb = note.indexes.remove("emb").unwrap();
+    note.indexes.insert("Doc.emb".into(), emb);
+    shared.types.insert("app".into(), note);
+    db.set_schema(&shared).unwrap();
+    let refused = db.compact_vector_index("app.Doc.emb").unwrap_err();
+    assert_eq!(refused.code, ErrorCode::InvalidArgument);
+    for part in ["index 'Doc.emb' of type 'app'", "index 'emb' of type 'app.Doc'", "use the index name alone"] {
+        assert!(refused.message.contains(part), "{part}: {}", refused.message);
+    }
+    for alone in ["Doc.emb", "emb"] {
+        db.compact_vector_index(alone).unwrap();
+    }
+}
+
 #[test]
 fn vector_maintenance_asks_for_the_type_when_two_types_share_an_index_name() {
     let dir = tempfile::tempdir().unwrap();

@@ -325,28 +325,30 @@ impl Database {
 
 fn resolve_unique_index_id(schema: &CompiledSchema, name: &str) -> Result<IndexId> {
     // An index may itself be called `v1.emb`, so its own name goes first.
-    let mut found: Vec<_> = schema.indexes.iter().filter(|i| i.name == name).collect();
-    if found.is_empty() {
-        found = schema.indexes.iter().filter(|i| schema.qualifies(i, name)).collect();
-    }
+    let own: Vec<_> = schema.indexes.iter().filter(|i| i.name == name).collect();
+    let qualified = own.is_empty();
+    let found = if qualified { schema.indexes.iter().filter(|i| schema.qualifies(i, name)).collect() } else { own };
     match found.as_slice() {
         [one] => Ok(one.id),
         [] => Err(ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index '{name}'"))),
         _ => {
-            let qualified: Vec<String> = found
-                .iter()
-                .map(|i| {
-                    let tn = schema.type_by_id(i.type_id).map_or("?", |t| t.name.as_str());
-                    format!("{tn}.{}", i.name)
-                })
-                .collect();
-            Err(ElmdbError::new(
-                ErrorCode::InvalidArgument,
+            let each = |say: fn(&str, &str) -> String, between: &str| {
+                let type_of = |i: &IndexDef| schema.type_by_id(i.type_id).map_or("?", |t| t.name.as_str());
+                found.iter().map(|i| say(type_of(i), &i.name)).collect::<Vec<_>>().join(between)
+            };
+            let message = if qualified {
+                // Types `app` and `app.Doc` can both have an index that `app.Doc.emb` names in full.
+                format!(
+                    "ambiguous index name '{name}': it is {}; use the index name alone if no other type has it, or rename one",
+                    each(|of, index| format!("index '{index}' of type '{of}'"), " and ")
+                )
+            } else {
                 format!(
                     "ambiguous index name '{name}' matches multiple types ({}); qualify as 'TypeName.{name}'",
-                    qualified.join(", ")
-                ),
-            ))
+                    each(|of, index| format!("{of}.{index}"), ", ")
+                )
+            };
+            Err(ElmdbError::new(ErrorCode::InvalidArgument, message))
         }
     }
 }

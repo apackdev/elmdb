@@ -118,8 +118,9 @@ impl DumpValue {
     }
 }
 
+// A key that nobody reads is an error: it is a damaged name, and what it held would be lost.
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DumpEntity {
     key: u64,
     id: String,
@@ -137,7 +138,7 @@ struct DumpEntity {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DumpRelation {
     key: u64,
     rel_kind: String,
@@ -150,7 +151,7 @@ struct DumpRelation {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DumpEmbedding {
     index: String,
     id: String,
@@ -162,7 +163,7 @@ struct DumpEmbedding {
 
 /// A vector index that is no longer declared but whose embeddings are still stored.
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DumpRetainedVectors {
     type_name: String,
     name: String,
@@ -172,7 +173,7 @@ struct DumpRetainedVectors {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DumpCursor {
     name: String,
     version: u32,
@@ -180,7 +181,7 @@ struct DumpCursor {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DumpPayload<E = Vec<DumpEntity>, R = Vec<DumpRelation>, V = Vec<DumpEmbedding>> {
     format_version: u32,
     schema: Schema,
@@ -736,6 +737,105 @@ mod stage1c2b_dump_tests {
         assert!(current.contains("expected an array of dump records"), "{current}");
         assert!(refusal(r#"{"entities":[]}"#).contains("invalid dump file"));
         assert!(refusal(r#"{"formatVersion":99,"#).contains("invalid dump file"));
+    }
+
+    /// Every record of a dump, with every key it can have.
+    fn full_dump(dir: &Path) -> serde_json::Value {
+        let db = Database::open(dir.join("src"), OpenOptions::default()).unwrap();
+        let schema = |indexes: serde_json::Value| -> Schema {
+            serde_json::from_value(serde_json::json!({
+                "types": {
+                    "Doc": {
+                        "fields": { "title": { "type": "string" }, "note": { "type": "string", "optional": true } },
+                        "indexes": indexes,
+                        "additionalFields": true,
+                        "shortCode": "DOC"
+                    },
+                    "Old": { "fields": { "x": { "type": "string", "optional": true } } }
+                },
+                "relations": { "cites": { "weighted": true } }
+            }))
+            .unwrap()
+        };
+        let vector = |name: &str| (name.to_owned(), serde_json::json!({"kind":"vector","fields":["title"],"dims":2}));
+        db.set_schema(&schema([vector("kept"), vector("emb")].into_iter().collect())).unwrap();
+        let text = |s: &str| CanonicalValue::String(s.into());
+        let create = |id: Option<&str>| WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: id.map(str::to_owned),
+            fields: vec![("title".into(), text("a")), ("more".into(), text("undeclared"))],
+        };
+        let target = |id: &str| EntityTarget::ExternalId(id.into());
+        let link = WireOp::Link {
+            source: target("d"),
+            rel_kind: "cites".into(),
+            target: target("e"),
+            weight: Some(2.0f64.to_bits()),
+            info: Some(CanonicalValue::Object(vec![("page".into(), CanonicalValue::Int(3))])),
+        };
+        db.execute_batch(&[create(Some("d")), create(Some("e")), create(None), link]).unwrap();
+        db.execute_batch(&[WireOp::Trash { target: target("e") }]).unwrap();
+        for index in ["kept", "emb"] {
+            db.set_embeddings(index, "d", &[vec![1.0, 0.0]]).unwrap();
+        }
+        db.set_schema(&schema([vector("emb")].into_iter().collect())).unwrap();
+        db.set_counter("jobs", 4).unwrap();
+        db.transact_scoped(TransactOptions::default(), || {
+            let spec = CursorAdvanceSpec {
+                position: CursorPositionTarget::ThisCommit,
+                pass: CursorPassTarget::None,
+                version: 1,
+            };
+            db.advance_cursor("seen", None, &spec)
+        })
+        .unwrap();
+        let file = dir.join("dump.json");
+        dump(&db, &file).unwrap();
+        serde_json::from_slice(&fs::read(file).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_damaged_key_of_a_dump_is_an_error_and_not_a_value_less() {
+        use serde_json::Value;
+        // Each key that elmdb chose, as the path to it. The keys of these objects are names of the database instead.
+        fn paths(value: &Value, at: &str, out: &mut Vec<String>) {
+            let named = ["/fields", "/extra", "/counters", "/autoIdHwms", "/types", "/relations", "/indexes"];
+            match value {
+                Value::Object(entries) => {
+                    for (key, inner) in entries {
+                        let path = format!("{at}/{key}");
+                        if !(named.iter().any(|name| at.ends_with(name))) {
+                            out.push(path.clone());
+                        }
+                        paths(inner, &path, out);
+                    }
+                }
+                Value::Array(items) => {
+                    (0..).zip(items).for_each(|(i, item): (usize, _)| paths(item, &format!("{at}/{i}"), out))
+                }
+                _ => {}
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let whole = full_dump(dir.path());
+        let mut found = Vec::new();
+        paths(&whole, "", &mut found);
+        let seen = |key: &str| found.iter().any(|path| path.ends_with(key));
+        for key in
+            ["/extra", "/info", "/createdAtMs", "/trashedAtMs", "/retained", "/caughtUp", "/counters", "/autoIdHwms"]
+        {
+            assert!(seen(key), "no {key} in {whole:#}");
+        }
+
+        assert!(parse_dump(whole.to_string().as_bytes()).is_ok());
+        for path in found {
+            let mut damaged = whole.clone();
+            let (parent, key) = path.rsplit_once('/').unwrap();
+            let entries = damaged.pointer_mut(parent).unwrap().as_object_mut().unwrap();
+            let value = entries.shift_remove(key).unwrap();
+            entries.insert(format!("{}~", &key[..key.len() - 1]), value);
+            assert!(parse_dump(damaged.to_string().as_bytes()).is_err(), "{path}");
+        }
     }
 
     #[test]

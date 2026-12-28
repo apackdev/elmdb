@@ -62,7 +62,9 @@ It prints `[ 'Note-1', 'Note-2' ]` and `Database backups`.
   the JSON Schema of a schema.
 - Several processes can have one database open. In one process, load only one copy of this package.
 - Call `close()` when you are done. It waits up to five seconds for calls that still run on other threads, then closes the
-  database under them and throws. Await those calls first. A process that ends without `close()` closes its databases as it
+  database under them and throws. Await those calls first. A `waitDurable()` that a write in another process holds up is
+  rejected with `CLOSED`. If that write also keeps the newest commits of this process from becoming durable, `close()`
+  closes the database and throws `DURABILITY_FAILED`. A process that ends without `close()` closes its databases as it
   exits.
 
 It needs Node 22.17 or later, or Electron. There are builds for macOS and Linux (glibc and musl) on x64 and arm64, and for

@@ -1,5 +1,9 @@
 use super::*;
 
+/// What the last steps of a close get when the calls before them took all its time. Nothing holding them up, they take
+/// far less.
+const LAST_STEPS: Duration = Duration::from_millis(250);
+
 impl Database {
     /// Opens an existing database or creates a new one in `dir` backed by `HardwoodKvStore`.
     pub fn open(dir: impl AsRef<Path>, opts: OpenOptions) -> Result<Self> {
@@ -290,7 +294,8 @@ impl Database {
         Ok(compiled.epoch)
     }
 
-    /// Drains admitted work and waits for the database workers to finish.
+    /// Drains admitted work and waits for the database workers to finish, for five seconds at most. A durability wait
+    /// that is not over by then, since a write in another process holds it up, settles as `Closed`.
     /// Calling this synchronously from an external-change listener or queued
     /// durability completion returns `InvalidArgument`. Request close on another
     /// thread and return from the callback before waiting for completion.
@@ -363,6 +368,7 @@ impl Database {
                 timeout
             }
         };
+        let last_steps = || remaining_budget().map(|left| left.max(LAST_STEPS));
         let mut closed_store = false;
         let close_res = self.lifecycle.close(
             remaining_budget(),
@@ -387,9 +393,20 @@ impl Database {
                         self.store.sync_at_exit(sync_budget).map_err(ElmdbError::from)
                     }
                 } else {
-                    eng.sync()
+                    match self.store.sync_own(last_steps()) {
+                        Ok(Some(())) => Ok(()),
+                        Ok(None) => Err(ElmdbError::new(
+                            ErrorCode::DurabilityFailed,
+                            "a write in another process held up the last sync, so the newest commits may not be durable",
+                        )),
+                        Err(err) => Err(err.into()),
+                    }
                 };
-                self.store.close_with_timeout(if propagate_sync_err { None } else { remaining_budget() });
+                if propagate_sync_err {
+                    self.store.close_within(last_steps());
+                } else {
+                    self.store.close_with_timeout(remaining_budget());
+                }
                 closed_store = true;
                 drop(eng);
                 sync_res

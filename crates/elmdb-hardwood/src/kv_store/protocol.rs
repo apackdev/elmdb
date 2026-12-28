@@ -463,6 +463,10 @@ pub(super) enum ActorCmd {
     SyncOwnCommits {
         seq: Seq,
     },
+    /// The last sync before a close
+    SyncOwn {
+        reply: ReplyTx<Result<(), StorageError>>,
+    },
     SyncSeq {
         seq: Seq,
         reply: ReplyTx<Result<(), StorageError>>,

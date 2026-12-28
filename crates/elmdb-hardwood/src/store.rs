@@ -1034,6 +1034,18 @@ impl HardwoodStore {
         handle
     }
 
+    /// Waits until the newest commit of this handle is durable, and with it all of its others.
+    pub(crate) fn sync_newest_own_commit(&self) -> Result<(), HardwoodError> {
+        let own = self.wake_pump.borrow().shared_handle().own_commits();
+        let Some((_, last)) = own else { return Ok(()) };
+        // An earlier epoch was over, and what became of its commits settled, when the next began.
+        let head = self.committed()?;
+        // mutant-skip: replace == with != in HardwoodStore::sync_newest_own_commit
+        // Within an epoch a sync for either takes in both, and needs the writer lock for both or neither: hardwood asks
+        // for it only while a commit made before this handle was opened is not durable, and then `last` is not either.
+        self.wait_durable_strict(if last.epoch() == head.epoch() { last } else { head })
+    }
+
     /// Returns the total number of sync rounds issued by this store's lazy durability worker
     /// (`0` if the worker has never been spawned).
     #[must_use]
@@ -1059,9 +1071,10 @@ impl HardwoodStore {
     /// Idempotent; safe to call before closing or dropping the store.
     pub fn shutdown_durability_worker(&self) {
         self.closed.set(true);
-        let taken = self.durability_worker.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(mut worker) = taken {
-            worker.shutdown();
+        // It stays where it is, for a close that does not wait for the end of this one to give up on.
+        let ending = self.durability_worker.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(|w| w.begin_end());
+        if let Some(ending) = ending {
+            ending.finish();
         }
     }
 

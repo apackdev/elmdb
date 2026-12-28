@@ -42,7 +42,10 @@ const create = (db, title) => db.executeWireBatch(buildWireBatch((b) => { b.crea
 
 test('the cause of HOOK_ABORTED is what the hook threw, for a batch and for a transaction', (t) => {
   const db = opened(t);
-  for (const thrown of [new QuotaError(3), 'just a string', { reason: 'an object' }, 7]) {
+  const circular = new Error('its own cause');
+  circular.cause = circular;
+  const unprintable = { toString() { throw new Error('unprintable'); } };
+  for (const thrown of [new QuotaError(3), 'just a string', { reason: 'an object' }, 7, Symbol('s'), circular, unprintable]) {
     const hook = db.registerBeforeCommit(['Doc'], () => { throw thrown; });
     for (const run of [() => create(db, 'a'), () => db.transact(() => create(db, 'b'))]) {
       const error = caught(run);

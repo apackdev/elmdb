@@ -18,7 +18,8 @@ export interface LinkOptions {
  * Fluent builder encoding atomic `elmdb-wire` (`EWB1`) binary batch frames for `Database.executeWireBatch`.
  *
  * Each call encodes its values before it returns, so changing an object afterwards does not change the batch. A call
- * that throws adds nothing.
+ * that throws adds nothing. A batch holds at most 1,000,000 values, those inside lists and objects included, and 256 MiB.
+ * A call beyond that throws `RESOURCE_LIMIT`.
  */
 export declare class WireBatchBuilder {
   constructor()

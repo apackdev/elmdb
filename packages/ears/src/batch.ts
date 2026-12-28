@@ -13,7 +13,8 @@ export type { EntityTarget, LinkOptions };
  * in the same batch can target without waiting for a commit.
  *
  * Each call encodes its values before it returns, so changing an object afterwards does not change the batch. A call
- * that throws adds nothing.
+ * that throws adds nothing. A batch holds at most 1,000,000 values, those inside lists and objects included, and 256 MiB.
+ * A call beyond that throws `RESOURCE_LIMIT`.
  */
 export interface BatchWriter {
   /**

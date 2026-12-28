@@ -10,7 +10,7 @@ const MAX_SAFE_I64_BIGINT = 9007199254740991n;
 const MIN_SAFE_I64_BIGINT = -9007199254740991n;
 const MAX_WIRE_UINT32 = 0xffff_ffff;
 const MAX_WIRE_BATCH_BYTES = 256 * 1024 * 1024;
-const MAX_JS_JSON_NODES = 1_000_000;
+const MAX_VALUES = 1_000_000;
 const MAX_ECMA_DATE_MS = 8_640_000_000_000_000;
 const MAX_ECMA_DATE_MS_BIGINT = 8_640_000_000_000_000n;
 const TYPED_ARRAY_PROTO = Object.getPrototypeOf(Uint8Array.prototype);
@@ -110,7 +110,11 @@ class BatchSlot {
   }
 }
 
-const MAX_WIRE_ARRAY_LEN = 1_000_000;
+/** @param {string} message */
+function limitError(message) {
+  return Object.assign(new RangeError(message), { code: 'RESOURCE_LIMIT' });
+}
+
 const ARRAY_BUFFER_BYTE_LENGTH = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength')?.get;
 const SHARED_ARRAY_BUFFER_BYTE_LENGTH =
   typeof SharedArrayBuffer === 'function'
@@ -167,7 +171,7 @@ class WireWriter {
     }
     const needed = this.len + extra;
     if (needed > MAX_WIRE_BATCH_BYTES) {
-      throw new RangeError(`Wire frame size ${needed} exceeds maximum ${MAX_WIRE_BATCH_BYTES} bytes`);
+      throw limitError(`Wire frame size ${needed} exceeds maximum ${MAX_WIRE_BATCH_BYTES} bytes`);
     }
     if (needed <= this.buf.length) return;
     let next = Math.max(this.buf.length, 64);
@@ -274,8 +278,8 @@ class WireWriter {
   /** @param {unknown} value @param {number} depth */
   value(value, depth = 0) {
     this.nodes += 1;
-    if (this.nodes > MAX_JS_JSON_NODES) {
-      throw new RangeError(`Wire payload exceeds maximum node count ${MAX_JS_JSON_NODES}`);
+    if (this.nodes > MAX_VALUES) {
+      throw limitError(`A batch or a value holds at most ${MAX_VALUES} values, those inside lists and objects included`);
     }
     if (depth > 64) {
       throw new RangeError('Value nesting depth exceeds 64');
@@ -337,9 +341,7 @@ class WireWriter {
       return;
     }
     if (Array.isArray(value)) {
-      if (value.length > MAX_WIRE_ARRAY_LEN) {
-        throw new RangeError(`Array length ${value.length} exceeds maximum ${MAX_WIRE_ARRAY_LEN}`);
-      }
+      if (value.length > MAX_VALUES) throw limitError(`Array length ${value.length} exceeds maximum ${MAX_VALUES}`);
       this.u8(10); // Array
       const lenPos = this.len;
       this.u32(0);
@@ -448,7 +450,8 @@ function requireTarget(v, message) {
  * Supports intra-batch references via `BatchSlot` handles returned by `create(...)`.
  *
  * Each call encodes its values before it returns, so changing an object afterwards does not change the batch. A call
- * that throws adds nothing.
+ * that throws adds nothing. A batch holds at most 1,000,000 values, those inside lists and objects included, and 256 MiB.
+ * A call beyond that throws `RESOURCE_LIMIT`.
  */
 class WireBatchBuilder {
   constructor() {
@@ -789,8 +792,8 @@ class WireReader {
    */
   value(depth = 0) {
     this.nodes += 1;
-    if (this.nodes > MAX_JS_JSON_NODES) {
-      throw new RangeError(`Wire payload exceeds maximum node count ${MAX_JS_JSON_NODES}`);
+    if (this.nodes > MAX_VALUES) {
+      throw limitError(`Wire payload exceeds maximum node count ${MAX_VALUES}`);
     }
     if (depth > 64) {
       throw new RangeError('Wire value nesting depth exceeds 64');
@@ -846,7 +849,7 @@ class WireReader {
         }
         const endPos = this.pos + byteLen;
         const count = this.u32();
-        if (count > byteLen - 4 || count > MAX_WIRE_ARRAY_LEN) {
+        if (count > byteLen - 4 || count > MAX_VALUES) {
           throw new RangeError('Array wire count invalid');
         }
         const out = [];

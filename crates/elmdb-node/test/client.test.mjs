@@ -454,6 +454,35 @@ test('encode() can be repeated, and an earlier frame does not change as the batc
   assert.equal(new DataView(second.buffer, second.byteOffset).getUint32(4, true), 2);
 });
 
+test('a batch refuses its 1,000,001st value with a code, and the database refuses such a frame of another encoder', (t) => {
+  const b = new WireBatchBuilder();
+  // The list is a value as well.
+  b.create('Item', { tags: Array(999_998).fill('') }, 'item-1');
+  b.create('Item', { title: 'the last one' }, 'item-2');
+  assert.throws(() => b.create('Item', { title: 'x' }), { name: 'RangeError', code: 'RESOURCE_LIMIT' });
+  b.create('Item', {}, 'item-3');
+  assert.equal(b.length, 3);
+
+  const dir = mkdtempSync(join(tmpdir(), 'elmdb-batch-limit-'));
+  const db = Database.open(dir, { schema, unsafeTestNoSync: true });
+  t.after(() => {
+    try { db.close(); } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  // A null takes one byte in a frame, so `meta` is lengthened by `count` of them: an object, a key and a list in 9 bytes.
+  const op = buildWireBatch((x) => x.create('Item', { title: '', meta: { nulls: [] } }));
+  const list = op.length - 9;
+  const object = list - 1 - 4 - 4 - 4 - 'nulls'.length;
+  assert.deepEqual([op[object], op[list]], [11, 10]);
+  for (const count of [999_997, 999_998]) {
+    const frame = new Uint8Array(op.length + count);
+    frame.set(op);
+    const view = new DataView(frame.buffer);
+    for (const at of [object + 1, list + 1, list + 5]) view.setUint32(at, view.getUint32(at, true) + count, true);
+    if (count === 999_997) assert.equal(db.executeWireBatch(frame).createdIds.length, 1);
+    else assert.throws(() => db.executeWireBatch(frame), { code: 'RESOURCE_LIMIT' });
+  }
+});
+
 test('unlink needs all three arguments, and a missing one throws instead of removing more', () => {
   const b = new WireBatchBuilder();
   const missing = /** @type {any} */ (undefined);

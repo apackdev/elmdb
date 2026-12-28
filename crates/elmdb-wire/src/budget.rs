@@ -4,12 +4,18 @@ pub struct ScanBudget<'a> {
     heap_used: Option<&'a mut usize>,
     max_heap_bytes: usize,
     cancel: Option<&'a std::sync::atomic::AtomicBool>,
+    values_left: usize,
 }
 
 impl<'a> ScanBudget<'a> {
     #[inline]
     pub const fn unbounded() -> Self {
-        Self { heap_used: None, max_heap_bytes: usize::MAX, cancel: None }
+        Self::for_values(usize::MAX)
+    }
+
+    /// No limit but that on how many values are decoded with it
+    pub(crate) const fn for_values(max: usize) -> Self {
+        Self { heap_used: None, max_heap_bytes: usize::MAX, cancel: None, values_left: max }
     }
 
     #[inline]
@@ -18,7 +24,7 @@ impl<'a> ScanBudget<'a> {
         max_heap_bytes: usize,
         cancel: Option<&'a std::sync::atomic::AtomicBool>,
     ) -> Self {
-        Self { heap_used: Some(heap_used), max_heap_bytes, cancel }
+        Self { heap_used: Some(heap_used), max_heap_bytes, cancel, values_left: usize::MAX }
     }
 
     #[inline]
@@ -28,6 +34,15 @@ impl<'a> ScanBudget<'a> {
         {
             return Err(crate::ElmdbError::new(crate::ErrorCode::Cancelled, "query cancelled"));
         }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn count_value(&mut self) -> crate::Result<()> {
+        self.values_left = self.values_left.checked_sub(1).ok_or_else(|| {
+            let message = format!("a batch holds at most {} values", crate::MAX_WIRE_BATCH_VALUES);
+            crate::ElmdbError::new(crate::ErrorCode::ResourceLimit, message)
+        })?;
         Ok(())
     }
 

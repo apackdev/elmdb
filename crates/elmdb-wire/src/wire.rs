@@ -3,8 +3,9 @@
 //! Write frames support intra-batch entity references (`EntityTarget::BatchSlot(u32)`),
 //! allowing `create + link` flows inside one N-API crossing without dropping to `transact()`.
 
+use crate::budget::ScanBudget;
 use crate::error::{ElmdbError, ErrorCode, Result};
-use crate::value::{CanonicalValue, decode_value, encode_value};
+use crate::value::{CanonicalValue, decode_value_budgeted, encode_value};
 
 const BATCH_MAGIC: [u8; 4] = *b"EWB1";
 
@@ -158,19 +159,23 @@ pub fn encode_batch(ops: &[WireOp]) -> Vec<u8> {
 /// Maximum allowed size of an `EWB1` binary batch wire frame (`256 MiB`).
 pub const MAX_WIRE_BATCH_BYTES: usize = 256 * 1024 * 1024;
 
+/// Maximum number of values in a batch frame, those inside lists and objects included. A value of one byte takes 32 in
+/// memory, so the size of the frame alone is no limit.
+pub const MAX_WIRE_BATCH_VALUES: usize = 1_000_000;
+
 /// Decodes a binary batch frame in one single pass.
 pub fn decode_batch(buf: &[u8]) -> Result<Vec<WireOp>> {
-    decode_batch_with_max_bytes(buf, MAX_WIRE_BATCH_BYTES)
+    decode_batch_within(buf, MAX_WIRE_BATCH_BYTES, MAX_WIRE_BATCH_VALUES)
 }
 
-fn decode_batch_with_max_bytes(buf: &[u8], max_bytes: usize) -> Result<Vec<WireOp>> {
+fn decode_batch_within(buf: &[u8], max_bytes: usize, max_values: usize) -> Result<Vec<WireOp>> {
     if buf.len() > max_bytes {
         return Err(ElmdbError::new(
             ErrorCode::InvalidWireFrame,
             format!("wire batch frame size {} exceeds maximum {max_bytes} bytes", buf.len()),
         ));
     }
-    let mut r = SliceReader::new(buf);
+    let mut r = SliceReader { buf, pos: 0, budget: ScanBudget::for_values(max_values) };
     if r.take(4)? != BATCH_MAGIC {
         return Err(ElmdbError::new(ErrorCode::InvalidWireFrame, "bad batch wire magic"));
     }
@@ -310,13 +315,10 @@ fn read_field_pairs(r: &mut SliceReader<'_>) -> Result<Vec<(String, CanonicalVal
 struct SliceReader<'a> {
     buf: &'a [u8],
     pos: usize,
+    budget: ScanBudget<'static>,
 }
 
 impl<'a> SliceReader<'a> {
-    fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
-    }
-
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         let end = self
             .pos
@@ -360,7 +362,7 @@ impl<'a> SliceReader<'a> {
             .buf
             .get(self.pos..)
             .ok_or_else(|| ElmdbError::new(ErrorCode::InvalidWireFrame, "unexpected EOF in wire frame"))?;
-        let (val, consumed) = decode_value(tail)?;
+        let (val, consumed) = decode_value_budgeted(tail, &mut self.budget)?;
         self.pos = self
             .pos
             .checked_add(consumed)
@@ -445,11 +447,36 @@ mod tests {
         ];
         let encoded = encode_batch(&ops);
         assert_eq!(MAX_WIRE_BATCH_BYTES, 256 * 1024 * 1024);
-        assert_eq!(decode_batch_with_max_bytes(&encoded, encoded.len()).unwrap(), ops);
+        assert_eq!(decode_batch_within(&encoded, encoded.len(), MAX_WIRE_BATCH_VALUES).unwrap(), ops);
         assert_eq!(
-            decode_batch_with_max_bytes(&encoded, encoded.len() - 1).unwrap_err().code,
+            decode_batch_within(&encoded, encoded.len() - 1, MAX_WIRE_BATCH_VALUES).unwrap_err().code,
             ErrorCode::InvalidWireFrame
         );
+    }
+
+    #[test]
+    fn a_batch_counts_the_values_inside_values_and_refuses_too_many_before_it_makes_them() {
+        let nulls = |n| CanonicalValue::Array(vec![CanonicalValue::Null; n]);
+        let patch = |value| WireOp::Patch {
+            target: EntityTarget::ExternalId("a".into()),
+            fields: vec![("v".into(), value), ("w".into(), CanonicalValue::Bool(true))],
+        };
+        let info = Some(CanonicalValue::Object(vec![("k".into(), CanonicalValue::Int(1))]));
+        let (source, target) = (EntityTarget::BatchSlot(0), EntityTarget::BatchSlot(1));
+        // 1 + 3 + 1, then 2, then 1 + 1
+        let ops = [
+            patch(nulls(3)),
+            WireOp::Link { source, rel_kind: "IN".into(), target, weight: None, info },
+            WireOp::Upsert { type_name: "T".into(), external_id: "b".into(), fields: vec![("v".into(), nulls(1))] },
+        ];
+        let frame = encode_batch(&ops);
+        assert_eq!(decode_batch_within(&frame, usize::MAX, 9).unwrap(), ops);
+        assert_eq!(decode_batch_within(&frame, usize::MAX, 8).unwrap_err().code, ErrorCode::ResourceLimit);
+
+        let most = MAX_WIRE_BATCH_VALUES - 2;
+        assert_eq!(decode_batch(&encode_batch(&[patch(nulls(most))])).unwrap().len(), 1);
+        let refused = decode_batch(&encode_batch(&[patch(nulls(most + 1))])).unwrap_err();
+        assert_eq!((refused.code, refused.message.contains("1000000")), (ErrorCode::ResourceLimit, true));
     }
 
     #[test]

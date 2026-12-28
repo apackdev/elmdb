@@ -524,6 +524,27 @@ fn purging_an_archived_type_releases_its_definition() {
     }
 }
 
+#[test]
+fn purging_a_type_without_fields_releases_its_definition_too() {
+    let dir = tempdir().unwrap();
+    let db = open(dir.path());
+    let other = json!({ "fields": {} });
+    db.set_schema(&schema(json!({ "types": {
+        "Other": other,
+        "Pack": { "fields": {}, "additionalFields": true, "declaredBy": "old" }
+    } })))
+    .unwrap();
+    db.set_schema(&schema(json!({ "types": { "Other": other } }))).unwrap();
+    assert_eq!(db.purge_archived("Pack").unwrap(), 0);
+
+    let pack = json!({ "fields": { "title": { "type": "string", "optional": true } }, "declaredBy": "new" });
+    db.declare_schema(&schema(json!({ "types": { "Pack": pack } }))).unwrap();
+    assert_eq!(db.schema().unwrap().type_by_name("Pack").unwrap().declared_by.as_deref(), Some("new"));
+    let misspelled = db.execute_batch(&[create("Pack", "one", &[("titel", text("a"))])]).unwrap_err();
+    assert_eq!(misspelled.code, ErrorCode::UnknownField);
+    assert_clean(&db);
+}
+
 fn tasks_beside_other_code() -> Schema {
     schema(json!({ "types": {
         "Other": { "shortCode": "TSK", "fields": {} },

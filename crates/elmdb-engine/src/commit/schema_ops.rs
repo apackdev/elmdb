@@ -49,8 +49,11 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
             .find(|tdef| tdef.name == type_name)
             .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{type_name}'")))?;
         let type_id = tdef.id;
-        let released = tdef.fields().is_empty() && tdef.short_code.is_none();
-        if !tdef.archived || released || !scan_type_keys_in_range(&*txn, &self.dbs, type_id, None, None, 1)?.is_empty()
+        let mut released = tdef.clone();
+        released.release_definition();
+        if !tdef.archived
+            || *tdef == released
+            || !scan_type_keys_in_range(&*txn, &self.dbs, type_id, None, None, 1)?.is_empty()
         {
             return Ok(None);
         }

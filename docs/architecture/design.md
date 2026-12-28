@@ -309,6 +309,8 @@ Every query — structured filter, text search, regex, vector/hybrid search, gra
 7. `OrderSlice { order: OrderSpec, after: Option<Cursor>, limit: Option<u64> }` (with `limit: u64`, NEVER `f64`!)
 8. `Terminal(Ids | Rows(FieldMask) | Hits(HighlightSpec) | Count | Exists | Sum(FieldId) | MinMax(FieldId) | GroupBy(FieldId, counts_only: bool) | Degrees)`
 
+References sort by the internal keys of their targets, which follow the age of the targets and not their IDs. A range or `MinMax` over references would show that order as a wrong answer, so both are refused. `OrderSlice` by a reference is allowed: it is stable and puts the rows of one target together. The rows that hold the bare ID of a destroyed target come after those with a reference, also if a new entity has taken the ID (`crates/elmdb/tests/reference_forms.rs`).
+
 ### 6.2 Optimizer Rewrites (Eliminating Every `Cell` Side-Channel)
 A clean set of deterministic tree rewrites runs in `< 5 µs` on `LogicalPlan`:
 1. **Universal Filter Pushdown:** Push `Filter` conjuncts into `Source` (multi-index `Spread`-adaptive Leapfrog over `EntityKey` posting streams), into `Score(Bm25f)` (BMW candidate bitmap), into `Score(VectorNear/Hybrid)` (predicate-filtered HNSW or exact SIMD scan if `|candidates| <= 2048`), and into `Filter(Contains/Regex)` (rarest-first trigram bitmap intersection — works even *after* `where` filters, fixing the first engine's `before == 0` cliff!).

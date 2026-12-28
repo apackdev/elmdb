@@ -422,7 +422,17 @@ where
             QueryTerminal::Count => TerminalSpec::Count,
             QueryTerminal::Exists => TerminalSpec::Exists,
             QueryTerminal::Sum { field } => TerminalSpec::Sum(resolve_field_id(schema, scope, field)?),
-            QueryTerminal::MinMax { field } => TerminalSpec::MinMax(resolve_field_id(schema, scope, field)?),
+            QueryTerminal::MinMax { field } => {
+                let (id, kind) = resolve_field_def(schema, scope, field)?;
+                if kind.contains_ref() {
+                    // References sort by the age of their targets, which no row shows.
+                    return Err(ElmdbError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("minMax of field '{field}': a {} has no least or greatest value", kind_name(kind)),
+                    ));
+                }
+                TerminalSpec::MinMax(id)
+            }
             QueryTerminal::GroupBy { field, counts_only } => {
                 TerminalSpec::GroupBy { field: resolve_field_id(schema, scope, field)?, counts_only: *counts_only }
             }

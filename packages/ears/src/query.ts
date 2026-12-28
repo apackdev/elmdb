@@ -864,7 +864,10 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
   /** Top-K Adamic-Adar neighborhood similarity graph step (consume via `hits()` / `hitsAsync()`). */
   adamicAdar(seedId: string, topK: number, opts?: SimilarityOptions): QueryBuilder<EntityRow>;
 
-  /** Orders results by a field (with optional ICU collation `locale`). */
+  /**
+   * Orders results by a field (with optional ICU collation `locale`). A field of references has a stable order that keeps
+   * the entities with the same target together, but it is not the order of the IDs.
+   */
   orderBy(field: EntityFieldKey<TResult>, dir?: SortDirection, opts?: OrderByOptions): QueryBuilder<TResult>;
   /** Orders results by computed score (default `'desc'`). */
   orderByScore(dir?: SortDirection): QueryBuilder<TResult>;
@@ -995,9 +998,9 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
   sum(field: EntityFieldKey<TResult>): number;
   /** Computes numeric sum of `field` asynchronously. */
   sumAsync(field: EntityFieldKey<TResult>, opts?: AsyncQueryOptions): Promise<number>;
-  /** Computes `{ min, max }` of `field` synchronously. */
+  /** Computes `{ min, max }` of `field` synchronously. A field of references has neither, and throws `INVALID_ARGUMENT`. */
   minMax<TField extends EntityFieldKey<TResult>>(field: TField): MinMaxResult<EntityFieldValue<TResult, TField>>;
-  /** Computes `{ min, max }` of `field` asynchronously. */
+  /** Computes `{ min, max }` of `field` asynchronously. A field of references has neither, and throws `INVALID_ARGUMENT`. */
   minMaxAsync<TField extends EntityFieldKey<TResult>>(
     field: TField,
     opts?: AsyncQueryOptions,

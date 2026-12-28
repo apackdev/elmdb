@@ -309,7 +309,6 @@ describe('@elmdb/ears defineEars typed facade', () => {
       typed.get(issue)!.fields.projectId,
       typed.getField(issue, 'projectId'),
       typed.query.of('Issue').first()!.fields.projectId,
-      typed.query.of('Issue').minMax('projectId').min,
     ];
     for (const id of read) expect(typed.get(id!)!.fields.name).toBe('elmdb');
     typed.link(issue, 'belongsTo', typed.get(issue)!.fields.projectId!);

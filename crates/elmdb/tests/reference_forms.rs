@@ -512,3 +512,27 @@ fn a_watch_of_a_later_page_follows_how_the_last_row_stores_its_id() {
     assert_eq!(db.tick_watches(1_010).due_ids, [watch]);
     assert_eq!(ids(db.rerun_registered_watch(watch, 1_010, Some(1)).unwrap().0.into_json().body), ["m2"]);
 }
+
+#[test]
+fn a_reference_has_no_range_and_no_least_or_greatest_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path(), json!({"chat":{"kind":"value","fields":["chat"]}}));
+    db.execute_batch(&[chat("c3"), chat("c1"), message("m1", "c1", 1), message("m3", "c3", 3)]).unwrap();
+    let failure = |steps: Value, terminal: Value| {
+        let source = json!({"kind":"type","typeName":"Message"});
+        let spec = serde_json::from_value(json!({"source":source,"steps":steps,"terminal":terminal})).unwrap();
+        let error = db.execute_query_spec(&spec, ExecBudgets::default()).unwrap_err();
+        assert_eq!(error.code, elmdb::ErrorCode::InvalidArgument);
+        error.message
+    };
+    let range = |field: &str, bound: Value| {
+        let expr = json!({"op":"range","field":field,"low":[bound, true]});
+        failure(json!([{"kind":"filter","expr":expr}]), json!({"kind":"ids"}))
+    };
+    let compares = "a range compares only strings, numbers, booleans and timestamps";
+    assert_eq!(range("chat", json!("c1")), format!("filter on field 'chat' expects ref, got \"c1\"; {compares}"));
+    assert_eq!(range("chat", json!("gone")), format!("filter on field 'chat' expects ref, got \"gone\"; {compares}"));
+    let min_max = |field: &str| failure(json!([]), json!({"kind":"minMax","field":field}));
+    assert_eq!(min_max("chat"), "minMax of field 'chat': a ref has no least or greatest value");
+    assert_eq!(min_max("also"), "minMax of field 'also': a list of ref has no least or greatest value");
+}

@@ -1731,7 +1731,7 @@ fn a_refused_range_says_what_has_an_order_only_if_the_field_has_none() {
         let literals = &mut LiteralCursor::new(&literals);
         compile::compile_filter(&schema, scope, &filter, literals, &mut |_| Ok(None)).unwrap_err().message
     };
-    let note = "; a range compares only strings, numbers, booleans, timestamps and refs";
+    let note = "; a range compares only strings, numbers, booleans and timestamps";
     let time = refusal("size", CanonicalValue::Timestamp { ms: 5, ns: 0 });
     assert_eq!(time, "filter on field 'size' expects number, got 5");
     let list = refusal("extra", CanonicalValue::Array(vec![CanonicalValue::Int(1)]));

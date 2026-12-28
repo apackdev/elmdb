@@ -381,11 +381,12 @@ impl FilterField<'_> {
         if matches!(value, CanonicalValue::Null) || self.kinds().any(|kind| can_bound(kind, &value)) {
             return Ok(value);
         }
-        let has_order = |v| !matches!(v, &FieldKind::Bytes | &FieldKind::List(_) | &FieldKind::Object);
+        let has_order =
+            |v| !matches!(v, &FieldKind::Bytes | &FieldKind::List(_) | &FieldKind::Object | &FieldKind::Ref { .. });
         let note = if self.kinds().any(has_order) && !matches!(self.kind, FieldKind::Any) {
             ""
         } else {
-            "; a range compares only strings, numbers, booleans, timestamps and refs"
+            "; a range compares only strings, numbers, booleans and timestamps"
         };
         Err(self.unexpected(ErrorCode::InvalidArgument, given, note))
     }
@@ -472,8 +473,8 @@ fn can_bound(kind: &FieldKind, value: &CanonicalValue) -> bool {
         }
         V::Bool(_) => matches!(kind, FieldKind::Boolean | FieldKind::Any),
         V::Timestamp { .. } => matches!(kind, FieldKind::Timestamp | FieldKind::Any),
-        V::EntityRef(_) | V::DanglingRef(_) => matches!(kind, FieldKind::Ref { .. }),
-        V::Null | V::Bytes(_) | V::Array(_) | V::Object(_) => false,
+        // References sort by the age of their targets, which no row shows.
+        V::Null | V::EntityRef(_) | V::DanglingRef(_) | V::Bytes(_) | V::Array(_) | V::Object(_) => false,
     }
 }
 

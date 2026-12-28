@@ -3600,17 +3600,18 @@ fn a_search_finds_what_lies_beyond_a_crowd_it_can_not_return() {
 fn a_search_compares_every_vector_only_if_that_is_faster() {
     const HIDDEN: EntityKey = EntityKey(1 << 40);
     let entity = |i: u32| EntityKey(u64::from(i) + 1);
-    // Each case has nodes, chunks for each entity, every how manieth entity is deleted or passes the filter, and whether
-    // the search compares all.
+    // Each case has nodes, chunks for each entity, every how manieth entity is deleted or passes the filter, how many
+    // pass that have no vector, and whether the search compares all.
     let cases = [
-        ("no filter", 6_000, 1, None, None, false),
-        ("a fifth deleted", 6_000, 1, Some(5), None, false),
-        ("half pass", 12_000, 1, None, Some(2), false),
-        ("half pass, with few of them", 10_000, 1, None, Some(2), true),
-        ("a third pass", 12_000, 1, None, Some(3), true),
-        ("half of the entities pass, with three chunks each", 12_600, 3, None, Some(2), false),
+        ("no filter", 6_000, 1, None, None, 0, false),
+        ("a fifth deleted", 6_000, 1, Some(5), None, 0, false),
+        ("half pass", 12_000, 1, None, Some(2), 0, false),
+        ("half pass, with few of them", 10_000, 1, None, Some(2), 0, true),
+        ("a third pass", 12_000, 1, None, Some(3), 0, true),
+        ("half of the entities pass, with three chunks each", 12_600, 3, None, Some(2), 0, false),
+        ("half pass, among many without a vector", 4_000, 1, None, Some(2), 50_000, true),
     ];
-    for (case, nodes, chunks, deleted, passes, compares) in cases {
+    for (case, nodes, chunks, deleted, passes, without, compares) in cases {
         let every = |nth: Option<u32>, i: u32| nth.is_some_and(|nth| (i / chunks).is_multiple_of(nth));
         let vectors: Vec<_> = (0..nodes)
             .map(|i| (entity(i / chunks), i % chunks, [1.0, 1.0 + i as f32 * 1e-3, 0.0, 0.0], !every(deleted, i)))
@@ -3622,8 +3623,9 @@ fn a_search_compares_every_vector_only_if_that_is_faster() {
         w.put(db, &live_map_key(HIDDEN, 0), &LiveMapping::new(1, None).encode()).unwrap();
         w.put(dbs.embeddings, &primary_emb_key(def.id, HIDDEN, 0), &encode_primary_emb(1, &query)).unwrap();
         w.commit().unwrap();
-        let allowed: Option<FxHashSet<EntityKey>> = passes
-            .map(|_| (0..nodes).filter(|&i| every(passes, i)).map(|i| entity(i / chunks)).chain([HIDDEN]).collect());
+        let passing = (0..nodes).filter(|&i| every(passes, i)).map(|i| entity(i / chunks));
+        let allowed: Option<FxHashSet<EntityKey>> =
+            passes.map(|_| passing.chain([HIDDEN]).chain((nodes..nodes + without).map(entity)).collect());
         let ro = store.begin_read().unwrap();
         let opts = SearchNearOpts { top_k: 10, candidates: allowed.as_ref(), best_chunk_per_entity: true };
         let hits = search_near(&ro, &dbs, &def, db, &query, opts).unwrap();
@@ -3649,6 +3651,10 @@ fn the_vectors_of_a_filter_are_counted_from_a_few_of_its_entities() {
     (1..=100).for_each(|entity| chunks(entity, 3));
     (201..=300).for_each(|entity| chunks(entity, 1));
     chunks(1000, 5000);
+    chunks(1001, 5000);
+    // The first that is looked at has far more than the others.
+    let uneven: FxHashSet<_> = (20_001..=20_100).map(EntityKey).collect();
+    chunks(uneven.iter().next().unwrap().0, 64);
     let count = |allowed: &mut dyn Iterator<Item = u64>| vectors_of(&w, db, &allowed.map(EntityKey).collect()).unwrap();
     assert_eq!(count(&mut (1..=100)), 300);
     assert_eq!(count(&mut (1..=10)), 30);
@@ -3656,6 +3662,8 @@ fn the_vectors_of_a_filter_are_counted_from_a_few_of_its_entities() {
     assert_eq!(count(&mut (101..=200)), 0);
     assert_eq!(count(&mut std::iter::empty()), 0);
     assert_eq!(count(&mut std::iter::once(1000)), 1024, "and reads no more than that");
+    assert_eq!(count(&mut (1000..=1001)), 2048, "nor of a second entity");
+    assert_eq!(vectors_of(&w, db, &uneven).unwrap(), 200, "judged by 32 entities at least");
     let rare = count(&mut (2000..12_000).chain(1..=100));
     assert!((100..900).contains(&rare), "one entity in a hundred has three vectors, 300 in all: {rare}");
 }

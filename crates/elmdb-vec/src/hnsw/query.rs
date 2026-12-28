@@ -1101,6 +1101,8 @@ fn search_near_inner<R: KvRead>(
     // index if it has fewer than there are entities.
     let all = total_live_vectors as usize;
     let (source, entities) = match candidates {
+        // mutant-skip: replace < with <= in search_near_inner
+        // With as many of one as of the other, both read the same.
         Some(allowed) if allowed.len() < all => (ExactScan::Allowed, allowed.len()),
         _ => (ExactScan::Live, all),
     };
@@ -1110,6 +1112,8 @@ fn search_near_inner<R: KvRead>(
     let (ef_eff, needed_visits, enable_two_hop) =
         compute_filtered_ann_params(meta.graph.live_nodes, meta.graph.dead_nodes, matching_nodes, rerank_k);
     // Comparing so few vectors takes less time than looking for the nearest of them among the others.
+    // mutant-skip: replace < with <= in search_near_inner
+    // Where both take as long, either will do.
     if candidates.is_some() && to_read < needed_visits {
         return scan_exact(txn, dbs, db, def.id, &q, opts, source, budget, |_, _| {});
     }

@@ -57,19 +57,21 @@ enum SimKey {
 }
 
 impl SimKey {
+    /// A key to look for, which may be one that no tree can hold.
     fn from_slice(flags: DbFlags, bytes: &[u8]) -> Result<Self, StorageError> {
-        if flags.integer_key {
-            if bytes.len() != 8 {
-                return Err(StorageError::BadValSize { len: bytes.len() });
-            }
-            let arr: [u8; 8] = bytes.try_into().expect("8 bytes");
-            Ok(Self::Int(u64::from_ne_bytes(arr), arr))
-        } else {
-            if bytes.is_empty() || bytes.len() > MAX_KEY_BYTES {
-                return Err(StorageError::BadValSize { len: bytes.len() });
-            }
-            Ok(Self::Bytes(bytes.to_vec()))
+        if !flags.integer_key {
+            return Ok(Self::Bytes(bytes.to_vec()));
         }
+        let arr: [u8; 8] = bytes.try_into().map_err(|_| StorageError::BadValSize { len: bytes.len() })?;
+        Ok(Self::Int(u64::from_ne_bytes(arr), arr))
+    }
+
+    /// [`Self::from_slice`] for a key to be put.
+    fn to_put(flags: DbFlags, bytes: &[u8]) -> Result<Self, StorageError> {
+        if bytes.is_empty() || bytes.len() > MAX_KEY_BYTES {
+            return Err(StorageError::BadValSize { len: bytes.len() });
+        }
+        Self::from_slice(flags, bytes)
     }
 
     fn as_bytes(&self) -> &[u8] {
@@ -630,13 +632,10 @@ impl<'txn> KvCursor<'txn> for SimCursor<'txn> {
 
 fn validate_subdb_name(name: &str) -> Result<(), StorageError> {
     if name.is_empty() || name.len() > MAX_TREE_NAME_BYTES {
-        return Err(StorageError::BadValSize { len: name.len() });
+        return Err(StorageError::InvalidArgument(format!("sub-DB name of {} bytes", name.len())));
     }
     if name.starts_with('\0') {
         return Err(StorageError::InvalidArgument("sub-DB name cannot start with reserved NUL byte".into()));
-    }
-    if name.as_bytes().contains(&0) {
-        return Err(StorageError::InvalidState("sub-DB name contains interior NUL".into()));
     }
     Ok(())
 }
@@ -688,17 +687,12 @@ where
     E: From<StorageError>,
 {
     let sub = snap.dbs.get(&db).ok_or_else(|| E::from(StorageError::InvalidSubDb { handle: db.raw() }))?;
-    let mut parsed = Vec::with_capacity(keys.len());
-    for k in keys {
-        let sk = SimKey::from_slice(sub.flags, k.as_ref()).map_err(E::from)?;
-        if let Some(prev) = parsed.last()
-            && sk < *prev
-        {
-            return Err(E::from(StorageError::InvalidArgument(
-                "get_many_with keys must be sorted in ascending sub-DB order".to_owned(),
-            )));
-        }
-        parsed.push(sk);
+    let parsed: Vec<SimKey> =
+        keys.iter().map(|k| SimKey::from_slice(sub.flags, k.as_ref())).collect::<Result<_, _>>().map_err(E::from)?;
+    if !parsed.is_sorted() {
+        return Err(E::from(StorageError::InvalidArgument(
+            "get_many_with keys must be sorted in ascending sub-DB order".to_owned(),
+        )));
     }
     if let Some(rs) = track {
         for sk in &parsed {
@@ -717,20 +711,8 @@ where
 fn parse_sim_bound(flags: DbFlags, bound: Bound<&[u8]>) -> Result<Bound<SimKey>, StorageError> {
     Ok(match bound {
         Bound::Unbounded => Bound::Unbounded,
-        Bound::Included(b) => {
-            if flags.integer_key {
-                Bound::Included(SimKey::from_slice(flags, b)?)
-            } else {
-                Bound::Included(SimKey::Bytes(b.to_vec()))
-            }
-        }
-        Bound::Excluded(b) => {
-            if flags.integer_key {
-                Bound::Excluded(SimKey::from_slice(flags, b)?)
-            } else {
-                Bound::Excluded(SimKey::Bytes(b.to_vec()))
-            }
-        }
+        Bound::Included(b) => Bound::Included(SimKey::from_slice(flags, b)?),
+        Bound::Excluded(b) => Bound::Excluded(SimKey::from_slice(flags, b)?),
     })
 }
 
@@ -807,7 +789,7 @@ fn read_rank(
     track: Option<&mut SimReadSet>,
 ) -> Result<Option<u64>, StorageError> {
     let sub = snap.dbs.get(&db).ok_or(StorageError::InvalidSubDb { handle: db.raw() })?;
-    let sk = if sub.flags.integer_key { SimKey::from_slice(sub.flags, key)? } else { SimKey::Bytes(key.to_vec()) };
+    let sk = SimKey::from_slice(sub.flags, key)?;
     if let Some(rs) = track {
         rs.record_full_tree(&sub.name);
     }
@@ -1262,7 +1244,7 @@ impl KvMut for SimRwTxn {
         let snap = self.top_mut();
         let (parsed, tree_name, next_bytes) = {
             let sub = snap.dbs.get(&db).ok_or(StorageError::InvalidSubDb { handle: db.raw() })?;
-            let parsed = SimKey::from_slice(sub.flags, key)?;
+            let parsed = SimKey::to_put(sub.flags, key)?;
             let prev_len = sub.entries.get(&parsed).map(|v| parsed.as_bytes().len() + v.len()).unwrap_or(0);
             let new_len = parsed.as_bytes().len() + val.len();
             let next_bytes = snap.approx_bytes.saturating_sub(prev_len).saturating_add(new_len);
@@ -1284,7 +1266,7 @@ impl KvMut for SimRwTxn {
         self.upgrade_if_lazy()?;
         let snap = self.top();
         let sub = snap.dbs.get(&db).ok_or(StorageError::InvalidSubDb { handle: db.raw() })?;
-        let parsed = SimKey::from_slice(sub.flags, key)?;
+        let parsed = SimKey::to_put(sub.flags, key)?;
         if sub.entries.contains_key(&parsed) {
             return Ok(false);
         }
@@ -1316,12 +1298,13 @@ impl KvMut for SimRwTxn {
         self.upgrade_if_lazy()?;
         let snap = self.top_mut();
         let sub = snap.dbs.get_mut(&db).ok_or(StorageError::InvalidSubDb { handle: db.raw() })?;
-        let tree_name = sub.name.clone();
-        if !sub.entries.is_empty() {
-            let freed: usize = sub.entries.iter().map(|(k, v)| k.as_bytes().len() + v.len()).sum();
-            sub.entries.clear();
-            snap.approx_bytes = snap.approx_bytes.saturating_sub(freed);
+        if sub.entries.is_empty() {
+            return Ok(());
         }
+        let tree_name = sub.name.clone();
+        let freed: usize = sub.entries.iter().map(|(k, v)| k.as_bytes().len() + v.len()).sum();
+        sub.entries.clear();
+        snap.approx_bytes = snap.approx_bytes.saturating_sub(freed);
         let is_feed = tree_name == "feed";
         snap.pending_write_log.broad_trees.insert(tree_name);
         if !is_feed {
@@ -1779,8 +1762,8 @@ mod tests {
         let store = SimKvStore::new(SimKvConfig { map_size: 100, ..SimKvConfig::default() });
         {
             let mut rw = store.begin_write().unwrap();
-            assert!(matches!(rw.drop_subdb(""), Err(StorageError::BadValSize { len: 0 })));
-            assert!(matches!(rw.drop_subdb("bad\0name"), Err(StorageError::InvalidState(_))));
+            assert!(matches!(rw.drop_subdb(""), Err(StorageError::InvalidArgument(_))));
+            assert!(matches!(rw.drop_subdb("\0reserved"), Err(StorageError::InvalidArgument(_))));
             assert!(!rw.drop_subdb("idx/1/0").unwrap());
 
             let h1 = rw.open_subdb("idx/1/0", DbFlags::DEFAULT).unwrap();
@@ -2270,10 +2253,7 @@ mod tests {
             let ok_1024 = "x".repeat(MAX_TREE_NAME_BYTES);
             let bad_1025 = "x".repeat(MAX_TREE_NAME_BYTES + 1);
             let _ = w_names.open_subdb(&ok_1024, DbFlags::DEFAULT).unwrap();
-            assert!(matches!(
-                w_names.open_subdb(&bad_1025, DbFlags::DEFAULT),
-                Err(StorageError::BadValSize { len: 1025 })
-            ));
+            assert!(matches!(w_names.open_subdb(&bad_1025, DbFlags::DEFAULT), Err(StorageError::InvalidArgument(_))));
             assert!(w_names.drop_subdb(&ok_1024).unwrap());
             w_names.abort();
         }
@@ -2617,17 +2597,17 @@ mod tests {
         assert_eq!(s1.lock_scope_id(), s1.lock_scope_id());
         assert_ne!(s1.lock_scope_id(), s2.lock_scope_id());
 
-        // 2. `SimKey::from_slice` boundary checks & `PartialEq`:
-        assert!(matches!(SimKey::from_slice(DbFlags::DEFAULT, b""), Err(StorageError::BadValSize { len: 0 })));
+        // 2. `SimKey::to_put` boundary checks & `PartialEq`:
+        assert!(matches!(SimKey::to_put(DbFlags::DEFAULT, b""), Err(StorageError::BadValSize { len: 0 })));
         let max_key = vec![b'k'; MAX_KEY_BYTES];
         let over_key = vec![b'k'; MAX_KEY_BYTES + 1];
-        let k_max = SimKey::from_slice(DbFlags::DEFAULT, &max_key).expect("exact MAX_KEY_BYTES must succeed");
+        let k_max = SimKey::to_put(DbFlags::DEFAULT, &max_key).expect("exact MAX_KEY_BYTES must succeed");
         assert!(matches!(
-            SimKey::from_slice(DbFlags::DEFAULT, &over_key),
+            SimKey::to_put(DbFlags::DEFAULT, &over_key),
             Err(StorageError::BadValSize { len }) if len == MAX_KEY_BYTES + 1
         ));
-        assert_eq!(k_max, SimKey::from_slice(DbFlags::DEFAULT, &max_key).unwrap());
-        assert_ne!(k_max, SimKey::from_slice(DbFlags::DEFAULT, b"other").unwrap());
+        assert_eq!(k_max, SimKey::to_put(DbFlags::DEFAULT, &max_key).unwrap());
+        assert_ne!(k_max, SimKey::to_put(DbFlags::DEFAULT, b"other").unwrap());
 
         // 3. `SimRwTxn::abort_savepoint(0)` & `commit_savepoint(0)` at depth 0, plus `truncate` clearing & byte accounting:
         {

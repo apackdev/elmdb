@@ -173,7 +173,7 @@ assertions and overflow checks.
 | `fuzz_projection_codecs` | Value index keys, covering values and page cursors. Text input also goes through the text and trigram analyzers. |
 | `fuzz_protocol_coerce` | JSON values and query specifications against a schema with every field kind |
 | `fuzz_dump_load` | The dump parser and its value conversion |
-| `fuzz_query_equivalence` | Queries over a small database, which must give the same answer optimized and unoptimized |
+| `fuzz_query_equivalence` | Queries over a small database, some of it in the trash, which must give the same answer optimized and unoptimized |
 
 A run starts from the inputs that the last run on `main` kept (its `fuzz-corpus-<target>` artifact). A crash, or an input
 that takes a minute, fails the job and uploads the input as `fuzz-crash-<target>-attempt-<n>`. Pass that file to

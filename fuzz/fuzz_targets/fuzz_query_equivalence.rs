@@ -11,7 +11,7 @@ use elmdb_query::{
     SourceSpec, TerminalSpec,
 };
 use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
-use elmdb_wire::{CanonicalValue, WireOp};
+use elmdb_wire::{CanonicalValue, EntityTarget, WireOp};
 use libfuzzer_sys::fuzz_target;
 
 #[derive(Debug, Arbitrary)]
@@ -27,7 +27,18 @@ struct FuzzQueryInput {
     limit: Option<u8>,
     terminal_kind: u8,
     preview_cap: Option<u8>,
+    rows: Vec<FuzzRow>,
 }
+
+#[derive(Debug, Arbitrary)]
+struct FuzzRow {
+    cat_pick: u8,
+    score: Option<i8>,
+    body_chars: Option<u8>,
+    trashed: bool,
+}
+
+const MAX_FUZZ_ROWS: usize = 12;
 
 fn pick_cat(v: u8) -> CanonicalValue {
     match v % 5 {
@@ -79,7 +90,7 @@ fuzz_target!(|input: FuzzQueryInput| {
     let engine = Engine::open_with_options(store, clock, reg as _, false).unwrap();
     engine.set_schema(&raw_schema).unwrap();
 
-    let ops = vec![
+    let mut ops = vec![
         WireOp::Create {
             type_name: "Item".into(),
             external_id: Some("i1".into()),
@@ -112,7 +123,32 @@ fuzz_target!(|input: FuzzQueryInput| {
                 ("body".into(), CanonicalValue::String("emoji 🚀 café boundary test".into())),
             ],
         },
+        WireOp::Create {
+            type_name: "Item".into(),
+            external_id: Some("trashed".into()),
+            fields: vec![
+                ("cat".into(), CanonicalValue::String("alpha".into())),
+                ("score".into(), CanonicalValue::Int(15)),
+                ("body".into(), CanonicalValue::String("in the trash".into())),
+            ],
+        },
+        WireOp::Trash { target: EntityTarget::ExternalId("trashed".into()) },
     ];
+    for (i, row) in input.rows.iter().take(MAX_FUZZ_ROWS).enumerate() {
+        let id = format!("fuzz-{i}");
+        let mut fields = vec![("cat".into(), pick_cat(row.cat_pick))];
+        if let Some(score) = row.score {
+            fields.push(("score".into(), CanonicalValue::Int(i64::from(score))));
+        }
+        if let Some(chars) = row.body_chars {
+            let body = "aé🚀".chars().cycle().take(usize::from(chars)).collect();
+            fields.push(("body".into(), CanonicalValue::String(body)));
+        }
+        ops.push(WireOp::Create { type_name: "Item".into(), external_id: Some(id.clone()), fields });
+        if row.trashed {
+            ops.push(WireOp::Trash { target: EntityTarget::ExternalId(id) });
+        }
+    }
     engine.execute_batch(&ops).unwrap();
 
     let schema = engine.schema();

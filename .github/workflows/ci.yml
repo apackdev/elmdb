@@ -83,6 +83,7 @@ jobs:
         run: |
           npm ci
           npm run build:binding
+          node --test crates/elmdb-node/test/readme.test.mjs
           npm run build:ears
           npm run test:integration -w @elmdb/ears
 

@@ -200,6 +200,15 @@ jobs:
           fetch-depth: 0
       - run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: ensure unzip is on PATH for taiki-e/install-action
+        run: |
+          if ! command -v unzip >/dev/null 2>&1; then
+            if [ -x "/c/Program Files/Git/usr/bin/unzip.exe" ]; then
+              printf '%s\n' 'C:\Program Files\Git\usr\bin' >> "$GITHUB_PATH"
+            else
+              choco install unzip --no-progress -y
+            fi
+          fi
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
         with:
           tool: cargo-mutants@27.1.0,cargo-nextest@0.9.148

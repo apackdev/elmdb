@@ -939,7 +939,7 @@ class TwoStageSamplingAndPlanTests(unittest.TestCase):
             return stopped.exception.code, json.loads(saved.read_text()) if saved.exists() else None
 
     def test_new_attempt_invalidates_cached_catch_before_resume(self):
-        name = next(pin for pin in mid.load_pins()[0] if "BackupRunLock::run_key" in pin)
+        name = next(pin for pin in mid.load_pins()[0] if "PublishRun::run_key" in pin)
         with tempfile.TemporaryDirectory() as workspace:
             def run(outcomes, *args):
                 return self.worker_result(name, outcomes, workspace=workspace, extra=args)
@@ -1075,7 +1075,7 @@ class TwoStageSamplingAndPlanTests(unittest.TestCase):
             self.assertFalse((out / "pending.json").exists())
 
     def test_planner_warns_about_unmatched_pins_only_in_touched_files(self):
-        name = next(pin for pin in mid.load_pins()[0] if "BackupRunLock::run_key" in pin)
+        name = next(pin for pin in mid.load_pins()[0] if "PublishRun::run_key" in pin)
         with contextlib.redirect_stderr(io.StringIO()) as errors:
             self.worker_result(name.replace("::run_key", "::staging_key"), [], extra=["--plan"])
         self.assertIn(name, errors.getvalue())

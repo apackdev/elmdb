@@ -3,6 +3,7 @@ use crate::*;
 use crate::cancel::{Cancel, QueryAsyncOptions};
 use crate::codec::*;
 use crate::hooks::*;
+use crate::js_tree::extract_bounded_array;
 use crate::options::*;
 use crate::query_parse::*;
 use crate::read_view::*;

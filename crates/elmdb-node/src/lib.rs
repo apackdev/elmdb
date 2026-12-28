@@ -36,6 +36,7 @@ pub mod diagnostics;
 mod exit;
 mod hooks;
 mod jobs;
+mod js_tree;
 mod options;
 mod panics;
 mod process;

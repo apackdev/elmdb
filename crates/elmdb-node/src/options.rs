@@ -1,4 +1,5 @@
-use crate::codec::{extract_bounded_array, get_own_prop_raw, own_keys, strict_raw_str};
+use crate::codec::{get_own_prop_raw, own_keys, strict_raw_str};
+use crate::js_tree::extract_bounded_array;
 use crate::query_parse::parse_schema_js;
 use crate::*;
 

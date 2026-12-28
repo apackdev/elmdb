@@ -1,6 +1,7 @@
 use crate::*;
 
 use crate::hooks::{clear_pending_exception, js_safe_seq_f64, read_failed};
+use crate::js_tree::*;
 
 /// Converts a raw N-API string handle to Rust `String` via UTF-16, rejecting unpaired surrogates.
 pub(crate) fn strict_raw_str(raw_env: napi::sys::napi_env, raw_val: napi::sys::napi_value) -> Result<String, Code> {
@@ -175,53 +176,6 @@ pub(crate) fn is_plain_js_object(raw_env: napi::sys::napi_env, raw_val: napi::sy
     Ok(has_own)
 }
 
-/// Single audited N-API array extractor: enforces `napi_is_array`, hard `max_len` BEFORE allocation,
-/// `.min(1024)` pre-allocation cap (defeating `new Array(0xffffffff)` OOM / SIGABRT), `RawHandleScope`
-/// chunking, and `read_failed` on any hostile getter / Proxy trap.
-pub(crate) fn extract_bounded_array<T>(
-    raw_env: napi::sys::napi_env,
-    raw_arr: napi::sys::napi_value,
-    max_len: usize,
-    label: &str,
-    mut parse_elem: impl FnMut(napi::sys::napi_env, napi::sys::napi_value) -> Result<T, Code>,
-) -> Result<Vec<T>, Code> {
-    let mut is_arr = false;
-    // SAFETY: `raw_env` and `raw_arr` are valid handles on the current JS thread.
-    let st = unsafe { napi::sys::napi_is_array(raw_env, raw_arr, &mut is_arr) };
-    if st != napi::sys::Status::napi_ok {
-        return Err(read_failed(raw_env, format!("failed to inspect {label} array")));
-    }
-    if !is_arr {
-        return Err(bad_arg(format!("{label} must be an Array")));
-    }
-    let mut len = 0u32;
-    // SAFETY: `raw_arr` is a JS array.
-    let st = unsafe { napi::sys::napi_get_array_length(raw_env, raw_arr, &mut len) };
-    if st != napi::sys::Status::napi_ok {
-        return Err(read_failed(raw_env, format!("failed to read {label} length")));
-    }
-    if (len as usize) > max_len {
-        return Err(bad_arg(format!("{label} length {len} exceeds maximum {max_len}")));
-    }
-    let mut out = Vec::with_capacity((len as usize).min(1024));
-    let mut idx = 0u32;
-    while idx < len {
-        let _scope = RawHandleScope::open(raw_env).map_err(|_| bad_arg("failed to open N-API handle scope"))?;
-        let end = len.min(idx.saturating_add(HANDLE_SCOPE_CHUNK as u32));
-        while idx < end {
-            let mut elem = std::ptr::null_mut();
-            // SAFETY: `idx < len` on JS array `raw_arr`.
-            let st = unsafe { napi::sys::napi_get_element(raw_env, raw_arr, idx, &mut elem) };
-            if st != napi::sys::Status::napi_ok {
-                return Err(read_failed(raw_env, format!("failed to read {label} element at index {idx}")));
-            }
-            out.push(parse_elem(raw_env, elem)?);
-            idx += 1;
-        }
-    }
-    Ok(out)
-}
-
 /// The elements of a JS typed array, as `napi_get_typedarray_info` describes them
 struct TypedArray {
     kind: napi::sys::napi_typedarray_type,
@@ -359,19 +313,104 @@ pub(crate) fn js_to_strict_json(
     depth: usize,
     budget: &mut usize,
 ) -> Result<serde_json::Value, Code> {
-    if depth > MAX_JS_JSON_DEPTH {
-        return Err(bad_arg(format!("JSON nesting exceeds max depth {MAX_JS_JSON_DEPTH}")));
+    read_tree(&mut JsonReader { raw_env, budget }, raw_val, depth)
+}
+
+/// Takes one node of `what` off the `budget` of an argument.
+pub(crate) fn spend_node(budget: &mut usize, what: &str) -> Result<(), Code> {
+    let left = budget.checked_sub(1);
+    *budget = left.ok_or_else(|| bad_arg(format!("{what} exceeds max node count {MAX_JS_JSON_NODES}")))?;
+    Ok(())
+}
+
+struct JsonReader<'a> {
+    raw_env: napi::sys::napi_env,
+    budget: &'a mut usize,
+}
+
+enum JsonBranch {
+    Array(Elements<'static>, Vec<serde_json::Value>),
+    Object(Properties<'static>, serde_json::Map<String, serde_json::Value>),
+}
+
+impl TreeReader for JsonReader<'_> {
+    type Value = serde_json::Value;
+    type Branch = JsonBranch;
+
+    fn read(&mut self, raw_val: napi::sys::napi_value, depth: usize) -> Result<Read<Self>, Code> {
+        let raw_env = self.raw_env;
+        if depth > MAX_JS_JSON_DEPTH {
+            return Err(bad_arg(format!("JSON nesting exceeds max depth {MAX_JS_JSON_DEPTH}")));
+        }
+        spend_node(self.budget, JSON_PAYLOAD)?;
+        let mut vtype = napi::sys::ValueType::napi_undefined;
+        // SAFETY: `raw_env` and `raw_val` are valid handles on the current JS thread.
+        let st = unsafe { napi::sys::napi_typeof(raw_env, raw_val, &mut vtype) };
+        if st != napi::sys::Status::napi_ok {
+            return Err(read_failed(raw_env, "failed to inspect JS argument type"));
+        }
+        if vtype != napi::sys::ValueType::napi_object {
+            return json_scalar(raw_env, raw_val, vtype).map(Read::Whole);
+        }
+        let mut is_arr = false;
+        // SAFETY: `raw_val` is a JS object.
+        let st = unsafe { napi::sys::napi_is_array(raw_env, raw_val, &mut is_arr) };
+        if st != napi::sys::Status::napi_ok {
+            return Err(read_failed(raw_env, "failed to inspect JS object"));
+        }
+        if is_arr {
+            let elements = Elements::of(raw_env, raw_val, *self.budget, "JSON array")?;
+            let items = Vec::with_capacity(elements.capacity());
+            return Ok(Read::Branch(JsonBranch::Array(elements, items)));
+        }
+        if !is_plain_js_object(raw_env, raw_val)? {
+            return Err(bad_arg("non-plain object is not valid JSON"));
+        }
+        let properties = Properties::of(raw_env, raw_val, *self.budget, "JSON object keys")?;
+        Ok(Read::Branch(JsonBranch::Object(properties, serde_json::Map::new())))
     }
-    if *budget == 0 {
-        return Err(bad_arg(format!("JSON payload exceeds max node count {MAX_JS_JSON_NODES}")));
+
+    fn next_part(&mut self, branch: &mut JsonBranch) -> Result<Option<napi::sys::napi_value>, Code> {
+        match branch {
+            JsonBranch::Array(elements, _) => elements.next(),
+            JsonBranch::Object(properties, _) => {
+                while properties.advance()? {
+                    if let Some(value) = properties.value()? {
+                        return Ok(Some(value));
+                    }
+                    spend_node(self.budget, JSON_PAYLOAD)?;
+                }
+                Ok(None)
+            }
+        }
     }
-    *budget -= 1;
-    let mut vtype = napi::sys::ValueType::napi_undefined;
-    // SAFETY: `raw_env` and `raw_val` are valid handles on the current JS thread.
-    let st = unsafe { napi::sys::napi_typeof(raw_env, raw_val, &mut vtype) };
-    if st != napi::sys::Status::napi_ok {
-        return Err(read_failed(raw_env, "failed to inspect JS argument type"));
+
+    fn add_part(&mut self, branch: &mut JsonBranch, part: serde_json::Value) {
+        match branch {
+            JsonBranch::Array(_, items) => items.push(part),
+            JsonBranch::Object(properties, map) => {
+                map.insert(std::mem::take(&mut properties.name), part);
+            }
+        }
     }
+
+    fn finish(&mut self, branch: JsonBranch) -> Result<serde_json::Value, Code> {
+        Ok(match branch {
+            JsonBranch::Array(_, items) => serde_json::Value::Array(items),
+            JsonBranch::Object(_, map) => serde_json::Value::Object(map),
+        })
+    }
+}
+
+pub(crate) const JSON_PAYLOAD: &str = "JSON payload";
+const QUERY_PAYLOAD: &str = "query payload";
+
+/// The JSON of a JS value that is no object
+fn json_scalar(
+    raw_env: napi::sys::napi_env,
+    raw_val: napi::sys::napi_value,
+    vtype: napi::sys::napi_valuetype,
+) -> Result<serde_json::Value, Code> {
     match vtype {
         napi::sys::ValueType::napi_null | napi::sys::ValueType::napi_undefined => Ok(serde_json::Value::Null),
         napi::sys::ValueType::napi_boolean => {
@@ -423,94 +462,6 @@ pub(crate) fn js_to_strict_json(
             Err(bad_arg("BigInt value is outside 64-bit integer range"))
         }
         napi::sys::ValueType::napi_string => Ok(serde_json::Value::String(strict_raw_str(raw_env, raw_val)?)),
-        napi::sys::ValueType::napi_object => {
-            let mut is_arr = false;
-            // SAFETY: `raw_val` is a JS object.
-            let st = unsafe { napi::sys::napi_is_array(raw_env, raw_val, &mut is_arr) };
-            if st != napi::sys::Status::napi_ok {
-                return Err(read_failed(raw_env, "failed to inspect JS object"));
-            }
-            if is_arr {
-                let mut len = 0u32;
-                // SAFETY: `raw_val` is a JS array.
-                let st = unsafe { napi::sys::napi_get_array_length(raw_env, raw_val, &mut len) };
-                if st != napi::sys::Status::napi_ok {
-                    return Err(read_failed(raw_env, "failed to read JS array length"));
-                }
-                if (len as usize) > *budget {
-                    return Err(bad_arg(format!("JSON payload exceeds max node count {MAX_JS_JSON_NODES}")));
-                }
-                let mut items = Vec::with_capacity((len as usize).min(1024));
-                let mut idx = 0u32;
-                while idx < len {
-                    let _scope =
-                        RawHandleScope::open(raw_env).map_err(|_| bad_arg("failed to open N-API handle scope"))?;
-                    let end = len.min(idx.saturating_add(HANDLE_SCOPE_CHUNK as u32));
-                    while idx < end {
-                        let mut elem = std::ptr::null_mut();
-                        // SAFETY: `idx < len` on JS array `raw_val`.
-                        let st = unsafe { napi::sys::napi_get_element(raw_env, raw_val, idx, &mut elem) };
-                        if st != napi::sys::Status::napi_ok {
-                            return Err(read_failed(raw_env, "failed to read JS array element"));
-                        }
-                        items.push(js_to_strict_json(raw_env, elem, depth + 1, budget)?);
-                        idx += 1;
-                    }
-                }
-                return Ok(serde_json::Value::Array(items));
-            }
-            if !is_plain_js_object(raw_env, raw_val)? {
-                return Err(bad_arg("non-plain object is not valid JSON"));
-            }
-            let keys_arr = own_keys(raw_env, raw_val)?;
-            let mut len = 0u32;
-            // SAFETY: `keys_arr` is the JS array `own_keys` made.
-            let st = unsafe { napi::sys::napi_get_array_length(raw_env, keys_arr, &mut len) };
-            if st != napi::sys::Status::napi_ok {
-                return Err(read_failed(raw_env, "failed to read JS object property count"));
-            }
-            if (len as usize) > *budget {
-                return Err(bad_arg(format!("JSON payload exceeds max node count {MAX_JS_JSON_NODES}")));
-            }
-            let mut map = serde_json::Map::with_capacity((len as usize).min(64));
-            let mut idx = 0u32;
-            while idx < len {
-                let _scope = RawHandleScope::open(raw_env).map_err(|_| bad_arg("failed to open N-API handle scope"))?;
-                let end = len.min(idx.saturating_add(HANDLE_SCOPE_CHUNK as u32));
-                while idx < end {
-                    let mut key_raw = std::ptr::null_mut();
-                    // SAFETY: `idx < len` on `keys_arr`.
-                    let st = unsafe { napi::sys::napi_get_element(raw_env, keys_arr, idx, &mut key_raw) };
-                    if st != napi::sys::Status::napi_ok {
-                        return Err(read_failed(raw_env, "failed to read JS object property name"));
-                    }
-                    let key_str = strict_raw_str(raw_env, key_raw)?;
-                    let mut val_raw = std::ptr::null_mut();
-                    // SAFETY: `raw_val` is a JS object and `key_raw` is a JS string key.
-                    let st = unsafe { napi::sys::napi_get_property(raw_env, raw_val, key_raw, &mut val_raw) };
-                    if st != napi::sys::Status::napi_ok {
-                        return Err(read_failed(raw_env, format!("failed to read property '{key_str}'")));
-                    }
-                    let mut elem_type = napi::sys::ValueType::napi_undefined;
-                    // SAFETY: `val_raw` is the property N-API just returned.
-                    let st = unsafe { napi::sys::napi_typeof(raw_env, val_raw, &mut elem_type) };
-                    if st != napi::sys::Status::napi_ok {
-                        return Err(read_failed(raw_env, format!("failed to inspect property '{key_str}'")));
-                    }
-                    if elem_type != napi::sys::ValueType::napi_undefined {
-                        let val_json = js_to_strict_json(raw_env, val_raw, depth + 1, budget)?;
-                        map.insert(key_str, val_json);
-                    } else {
-                        if *budget == 0 {
-                            return Err(bad_arg(format!("JSON payload exceeds max node count {MAX_JS_JSON_NODES}")));
-                        }
-                        *budget -= 1;
-                    }
-                    idx += 1;
-                }
-            }
-            Ok(serde_json::Value::Object(map))
-        }
         _ => Err(bad_arg("unsupported JS value type in JSON argument")),
     }
 }
@@ -647,19 +598,135 @@ pub(crate) fn js_to_canonical_value(
     depth: usize,
     budget: &mut usize,
 ) -> Result<CanonicalValue, Code> {
-    if depth > elmdb_wire::MAX_VALUE_DEPTH {
-        return Err(bad_arg(format!("query value nesting exceeds max depth {}", elmdb_wire::MAX_VALUE_DEPTH)));
+    read_tree(&mut CanonicalReader { raw_env, budget }, raw_val, depth)
+}
+
+struct CanonicalReader<'a> {
+    raw_env: napi::sys::napi_env,
+    budget: &'a mut usize,
+}
+
+enum CanonicalBranch {
+    Array(Elements<'static>, Vec<CanonicalValue>),
+    Object(Properties<'static>, Vec<(String, CanonicalValue)>),
+}
+
+impl TreeReader for CanonicalReader<'_> {
+    type Value = CanonicalValue;
+    type Branch = CanonicalBranch;
+
+    fn read(&mut self, raw_val: napi::sys::napi_value, depth: usize) -> Result<Read<Self>, Code> {
+        let raw_env = self.raw_env;
+        if depth > elmdb_wire::MAX_VALUE_DEPTH {
+            return Err(bad_arg(format!("query value nesting exceeds max depth {}", elmdb_wire::MAX_VALUE_DEPTH)));
+        }
+        spend_node(self.budget, QUERY_PAYLOAD)?;
+        let mut vtype = napi::sys::ValueType::napi_undefined;
+        // SAFETY: `raw_env` and `raw_val` are valid handles on the current JS thread.
+        let st = unsafe { napi::sys::napi_typeof(raw_env, raw_val, &mut vtype) };
+        if st != napi::sys::Status::napi_ok {
+            return Err(read_failed(raw_env, "failed to inspect JS query value type"));
+        }
+        if vtype != napi::sys::ValueType::napi_object {
+            return canonical_scalar(raw_env, raw_val, vtype).map(Read::Whole);
+        }
+        // 1. Genuine JS `Date` (including cross-realm `Date`, rejecting spoofed prototypes).
+        let mut is_date = false;
+        // SAFETY: `raw_env` and `raw_val` are valid handles on the current JS thread.
+        let st = unsafe { napi::sys::napi_is_date(raw_env, raw_val, &mut is_date) };
+        if st != napi::sys::Status::napi_ok {
+            return Err(read_failed(raw_env, "failed to inspect JS Date"));
+        }
+        if is_date {
+            let mut ms = 0.0f64;
+            // SAFETY: `raw_val` is a JS Date.
+            let st = unsafe { napi::sys::napi_get_date_value(raw_env, raw_val, &mut ms) };
+            if st != napi::sys::Status::napi_ok {
+                return Err(read_failed(raw_env, "failed to read JS Date timestamp"));
+            }
+            if !ms.is_finite()
+                || !((elmdb_wire::MIN_TIMESTAMP_MS as f64)..=(elmdb_wire::MAX_TIMESTAMP_MS as f64))
+                    .contains(&ms.trunc())
+            {
+                return Err(bad_arg("Invalid Date passed as query value"));
+            }
+            return Ok(Read::Whole(CanonicalValue::Timestamp { ms: ms.trunc() as i64, ns: 0 }));
+        }
+
+        // 2. Genuine JS `Uint8Array` (including Node `Buffer` and cross-realm `Uint8Array`).
+        if let Some(array) = typed_array(raw_env, raw_val)? {
+            if array.kind != napi::sys::TypedarrayType::uint8_array {
+                return Err(bad_arg("only Uint8Array is supported for binary query values"));
+            }
+            if array.len > MAX_FILTER_BYTES {
+                return Err(bad_arg(format!("binary query value exceeds maximum {MAX_FILTER_BYTES} bytes")));
+            }
+            // SAFETY: the kind was just checked, and no JavaScript ran since `typed_array` read `array`.
+            return Ok(Read::Whole(CanonicalValue::Bytes(unsafe { array.copy::<u8>() })));
+        }
+
+        // 3. JS `Array`.
+        let mut is_arr = false;
+        // SAFETY: `raw_env` and `raw_val` are valid handles on the current JS thread.
+        let st = unsafe { napi::sys::napi_is_array(raw_env, raw_val, &mut is_arr) };
+        if st != napi::sys::Status::napi_ok {
+            return Err(read_failed(raw_env, "failed to inspect JS array"));
+        }
+        if is_arr {
+            let elements = Elements::of(raw_env, raw_val, *self.budget, "query array")?;
+            let items = Vec::with_capacity(elements.capacity());
+            return Ok(Read::Branch(CanonicalBranch::Array(elements, items)));
+        }
+
+        // 4. Plain JS object only (rejects RegExp, Map, Set, class instances, spoofed prototypes).
+        if !is_plain_js_object(raw_env, raw_val)? {
+            return Err(bad_arg("non-plain object is not a supported query value"));
+        }
+        let properties = Properties::of(raw_env, raw_val, *self.budget, "query object keys")?;
+        Ok(Read::Branch(CanonicalBranch::Object(properties, Vec::new())))
     }
-    if *budget == 0 {
-        return Err(bad_arg(format!("query payload exceeds max node count {MAX_JS_JSON_NODES}")));
+
+    fn next_part(&mut self, branch: &mut CanonicalBranch) -> Result<Option<napi::sys::napi_value>, Code> {
+        match branch {
+            CanonicalBranch::Array(elements, _) => elements.next(),
+            CanonicalBranch::Object(properties, _) => {
+                while properties.advance()? {
+                    if properties.name == "__proto__" {
+                        return Err(bad_arg("reserved key '__proto__' is not permitted"));
+                    }
+                    if let Some(value) = properties.value()? {
+                        return Ok(Some(value));
+                    }
+                    spend_node(self.budget, QUERY_PAYLOAD)?;
+                }
+                Ok(None)
+            }
+        }
     }
-    *budget -= 1;
-    let mut vtype = napi::sys::ValueType::napi_undefined;
-    // SAFETY: `raw_env` and `raw_val` are valid handles on the current JS thread.
-    let st = unsafe { napi::sys::napi_typeof(raw_env, raw_val, &mut vtype) };
-    if st != napi::sys::Status::napi_ok {
-        return Err(read_failed(raw_env, "failed to inspect JS query value type"));
+
+    fn add_part(&mut self, branch: &mut CanonicalBranch, part: CanonicalValue) {
+        match branch {
+            CanonicalBranch::Array(_, items) => items.push(part),
+            CanonicalBranch::Object(properties, entries) => {
+                entries.push((std::mem::take(&mut properties.name), part));
+            }
+        }
     }
+
+    fn finish(&mut self, branch: CanonicalBranch) -> Result<CanonicalValue, Code> {
+        match branch {
+            CanonicalBranch::Array(_, items) => Ok(CanonicalValue::Array(items)),
+            CanonicalBranch::Object(_, entries) => CanonicalValue::object(entries).map_err(to_js),
+        }
+    }
+}
+
+/// The query value of a JS value that is no object
+fn canonical_scalar(
+    raw_env: napi::sys::napi_env,
+    raw_val: napi::sys::napi_value,
+    vtype: napi::sys::napi_valuetype,
+) -> Result<CanonicalValue, Code> {
     match vtype {
         napi::sys::ValueType::napi_null | napi::sys::ValueType::napi_undefined => Ok(CanonicalValue::Null),
         napi::sys::ValueType::napi_boolean => {
@@ -700,96 +767,6 @@ pub(crate) fn js_to_canonical_value(
             Err(bad_arg("BigInt query value is outside signed 64-bit integer range"))
         }
         napi::sys::ValueType::napi_string => Ok(CanonicalValue::String(strict_raw_str(raw_env, raw_val)?)),
-        napi::sys::ValueType::napi_object => {
-            // 1. Genuine JS `Date` (including cross-realm `Date`, rejecting spoofed prototypes).
-            let mut is_date = false;
-            // SAFETY: `raw_env` and `raw_val` are valid handles on the current JS thread.
-            let st = unsafe { napi::sys::napi_is_date(raw_env, raw_val, &mut is_date) };
-            if st != napi::sys::Status::napi_ok {
-                return Err(read_failed(raw_env, "failed to inspect JS Date"));
-            }
-            if is_date {
-                let mut ms = 0.0f64;
-                // SAFETY: `raw_val` is a JS Date.
-                let st = unsafe { napi::sys::napi_get_date_value(raw_env, raw_val, &mut ms) };
-                if st != napi::sys::Status::napi_ok {
-                    return Err(read_failed(raw_env, "failed to read JS Date timestamp"));
-                }
-                if !ms.is_finite()
-                    || !((elmdb_wire::MIN_TIMESTAMP_MS as f64)..=(elmdb_wire::MAX_TIMESTAMP_MS as f64))
-                        .contains(&ms.trunc())
-                {
-                    return Err(bad_arg("Invalid Date passed as query value"));
-                }
-                return Ok(CanonicalValue::Timestamp { ms: ms.trunc() as i64, ns: 0 });
-            }
-
-            // 2. Genuine JS `Uint8Array` (including Node `Buffer` and cross-realm `Uint8Array`).
-            if let Some(array) = typed_array(raw_env, raw_val)? {
-                if array.kind != napi::sys::TypedarrayType::uint8_array {
-                    return Err(bad_arg("only Uint8Array is supported for binary query values"));
-                }
-                if array.len > MAX_FILTER_BYTES {
-                    return Err(bad_arg(format!("binary query value exceeds maximum {MAX_FILTER_BYTES} bytes")));
-                }
-                // SAFETY: the kind was just checked, and no JavaScript ran since `typed_array` read `array`.
-                return Ok(CanonicalValue::Bytes(unsafe { array.copy::<u8>() }));
-            }
-
-            // 3. JS `Array`.
-            let mut is_arr = false;
-            // SAFETY: `raw_env` and `raw_val` are valid handles on the current JS thread.
-            let st = unsafe { napi::sys::napi_is_array(raw_env, raw_val, &mut is_arr) };
-            if st != napi::sys::Status::napi_ok {
-                return Err(read_failed(raw_env, "failed to inspect JS array"));
-            }
-            if is_arr {
-                let cap = *budget;
-                let items = extract_bounded_array(raw_env, raw_val, cap, "query array", |env, elem| {
-                    js_to_canonical_value(env, elem, depth + 1, budget)
-                })?;
-                return Ok(CanonicalValue::Array(items));
-            }
-
-            // 4. Plain JS object only (rejects RegExp, Map, Set, class instances, spoofed prototypes).
-            if !is_plain_js_object(raw_env, raw_val)? {
-                return Err(bad_arg("non-plain object is not a supported query value"));
-            }
-            let keys_arr = own_keys(raw_env, raw_val)?;
-            let cap = *budget;
-            let mut entries: Vec<(String, CanonicalValue)> = Vec::new();
-            let raw_keys = extract_bounded_array(raw_env, keys_arr, cap, "query object keys", |env, key_raw| {
-                let key_str = strict_raw_str(env, key_raw)?;
-                if key_str == "__proto__" {
-                    return Err(bad_arg("reserved key '__proto__' is not permitted"));
-                }
-                let mut val_raw = std::ptr::null_mut();
-                // SAFETY: `raw_val` is a JS object and `key_raw` one of its own string keys.
-                let st = unsafe { napi::sys::napi_get_property(env, raw_val, key_raw, &mut val_raw) };
-                if st != napi::sys::Status::napi_ok {
-                    return Err(read_failed(env, format!("failed to read property '{key_str}'")));
-                }
-                let mut elem_type = napi::sys::ValueType::napi_undefined;
-                // SAFETY: `val_raw` is the property N-API just returned.
-                let st = unsafe { napi::sys::napi_typeof(env, val_raw, &mut elem_type) };
-                if st != napi::sys::Status::napi_ok {
-                    return Err(read_failed(env, format!("failed to inspect property '{key_str}'")));
-                }
-                if elem_type == napi::sys::ValueType::napi_undefined {
-                    if *budget == 0 {
-                        return Err(bad_arg(format!("query payload exceeds max node count {MAX_JS_JSON_NODES}")));
-                    }
-                    *budget -= 1;
-                    Ok(None)
-                } else {
-                    Ok(Some((key_str, js_to_canonical_value(env, val_raw, depth + 1, budget)?)))
-                }
-            })?;
-            for pair in raw_keys.into_iter().flatten() {
-                entries.push(pair);
-            }
-            CanonicalValue::object(entries).map_err(to_js)
-        }
         _ => Err(bad_arg("unsupported JS value type in query value")),
     }
 }

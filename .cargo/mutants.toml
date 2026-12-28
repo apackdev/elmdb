@@ -21,6 +21,7 @@ exclude_globs = [
     "crates/elmdb-node/src/codec.rs",
     "crates/elmdb-node/src/database.rs",
     "crates/elmdb-node/src/hooks.rs",
+    "crates/elmdb-node/src/js_tree.rs",
     "crates/elmdb-node/src/options.rs",
     "crates/elmdb-node/src/query_parse.rs",
     "crates/elmdb-node/src/read_view.rs",

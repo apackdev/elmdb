@@ -11,7 +11,7 @@ use std::time::Duration;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use elmdb_engine::{
-    BatchOutcome, BeforeCommitHook, CompiledSchema, DB_FORMAT_MAGIC, DB_FORMAT_VERSION, Engine, EntityKey,
+    BatchOutcome, BeforeCommitHook, CompiledSchema, DB_FORMAT_MAGIC, DB_FORMAT_VERSION, Engine, EntityKey, FieldId,
     HookRoundSnapshot, IndexDef, IndexId, IndexKind, MAX_HOOK_ROUNDS, RawSchema, StoredEdge, StoredRow, TxnCtx,
     TypeMask, check_primary_integrity, count_type_keys, get_counter_in_txn, list_counters_in_txn, lookup_ext_id_in_txn,
     read_commit_seq, read_maint_seq, read_relations_in_filtered_in_txn, read_relations_out_filtered_in_txn,
@@ -454,6 +454,7 @@ impl<'s, 'a> QueryIds<'s, 'a> {
         {
             notes.resolved_ext_ids.reserve_exact(ids.len());
         }
+        let mut read_fields = Vec::new();
         let lookup = |name: &str| {
             let found = match self.source.binary_search_by_key(&Some(name), |id| id.name) {
                 Ok(i) => self.source[i].key,
@@ -467,7 +468,16 @@ impl<'s, 'a> QueryIds<'s, 'a> {
             }
             Ok(found)
         };
-        let plan = crate::protocol::compile_budgeted(schema, spec, literals, lookup, self.compile_budget)?;
+        let stored = |key: EntityKey, field: FieldId| {
+            let Some(header) = elmdb_engine::read_row_header(ro, dbs, key)? else { return Ok(None) };
+            let Some(slot) = schema.physical_field(header.type_id, field) else { return Ok(None) };
+            read_fields.push((key, slot));
+            Ok(elmdb_engine::read_packed_field(ro, dbs, key, slot)?.flatten())
+        };
+        let plan = crate::protocol::compile_budgeted(schema, spec, literals, lookup, stored, self.compile_budget)?;
+        if let Some(notes) = notes {
+            notes.read_fields = read_fields;
+        }
         if !self.keep_reverse {
             return Ok((plan, Vec::new()));
         }

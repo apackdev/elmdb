@@ -29,8 +29,9 @@ fn both_forms(expr: &FilterExpr) -> Option<BothForms<'_>> {
     }
 }
 
-/// Whether the stored list shows the IDs of a [`FilterExpr::SameIds`].
-pub(super) fn shows_same_ids(stored: &CanonicalValue, live: &CanonicalValue, bare: &CanonicalValue) -> bool {
+/// Whether a stored value shows the same IDs as `live`, which has a reference for each existing ID, and `bare`,
+/// which has the IDs themselves.
+pub fn shows_same_ids(stored: &CanonicalValue, live: &CanonicalValue, bare: &CanonicalValue) -> bool {
     match (stored, live, bare) {
         (CanonicalValue::Array(stored), CanonicalValue::Array(live), CanonicalValue::Array(bare)) => {
             stored.len() == live.len()

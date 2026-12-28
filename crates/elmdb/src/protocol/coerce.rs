@@ -812,6 +812,29 @@ impl<'a> LiteralCursor<'a> {
         }
     }
 
+    /// Reads the value that the last row of a page shows for the field that sorts the rows.
+    ///
+    /// A row shows a reference and a bare ID alike, but the two sort apart. Which one it has, only its `stored`
+    /// value tells. A row that shows something else by now gives no answer, and the ID counts as a reference.
+    pub(super) fn last_value<F, S>(
+        &mut self,
+        json: &serde_json::Value,
+        kind: Option<&FieldKind>,
+        resolve_ext_id: &mut F,
+        stored: S,
+    ) -> Result<CanonicalValue>
+    where
+        F: FnMut(&str) -> Result<Option<EntityKey>>,
+        S: FnOnce() -> Result<Option<CanonicalValue>>,
+    {
+        let given = self.next_literal(json);
+        let live = self.coerce(json, kind, resolve_ext_id)?;
+        let Some(kind) = kind.filter(|kind| kind.contains_ref()) else { return Ok(live) };
+        let bare = given.coerce(kind, &mut |_| Ok(None))?;
+        let stored = stored()?.filter(|stored| elmdb_query::shows_same_ids(stored, &live, &bare));
+        Ok(stored.unwrap_or(live))
+    }
+
     pub(super) fn skip_one(&mut self) -> Result<()> {
         if !self.literals.is_empty() {
             if self.pos >= self.literals.len() {

@@ -1,11 +1,14 @@
 use super::*;
 
 /// Parses a string-named `QuerySpec` into a typed integer-ID `LogicalPlan` once at the boundary!
+///
+/// It reads no rows, so `afterValue` on a field with references is taken for references to the entities that have
+/// the IDs now. Running the query through `Database` also covers a last row that keeps the bare ID.
 pub fn compile_query_spec<F>(schema: &CompiledSchema, spec: &QuerySpec, resolve_ext_id: F) -> Result<LogicalPlan>
 where
     F: FnMut(&str) -> Result<Option<EntityKey>>,
 {
-    compile_budgeted(schema, spec, &[], resolve_ext_id, Default::default())
+    compile_budgeted(schema, spec, &[], resolve_ext_id, |_, _| Ok(None), Default::default())
 }
 
 /// Parses a `CanonicalQuerySpec` (preserving native `Date`/`Uint8Array`/`BigInt` literals)
@@ -18,18 +21,21 @@ pub fn compile_query_spec_canonical<F>(
 where
     F: FnMut(&str) -> Result<Option<EntityKey>>,
 {
-    compile_budgeted(schema, &spec.spec, &spec.literals, resolve_ext_id, Default::default())
+    compile_budgeted(schema, &spec.spec, &spec.literals, resolve_ext_id, |_, _| Ok(None), Default::default())
 }
 
-pub(crate) fn compile_budgeted<F>(
+/// `stored_value` reads a field of a row that `resolve_ext_id` found.
+pub(crate) fn compile_budgeted<F, S>(
     schema: &CompiledSchema,
     spec: &QuerySpec,
     literals: &[CanonicalValue],
     mut resolve_ext_id: F,
+    mut stored_value: S,
     budgets: elmdb_query::ExecBudgets<'_>,
 ) -> Result<LogicalPlan>
 where
     F: FnMut(&str) -> Result<Option<EntityKey>>,
+    S: FnMut(EntityKey, FieldId) -> Result<Option<CanonicalValue>>,
 {
     // The binary cursor is scratch. Its decoded value remains in the plan
     // through execution, including when the query contains multiple slices.
@@ -241,7 +247,7 @@ where
                         OrderSpec::ExternalId(_) => {
                             Some(Cursor::Field { value: CanonicalValue::String(aid.clone()), key })
                         }
-                        OrderSpec::Field { .. } => {
+                        OrderSpec::Field { field, .. } => {
                             let last = after_value.as_ref().ok_or_else(|| {
                                 ElmdbError::new(
                                     ErrorCode::InvalidArgument,
@@ -249,7 +255,9 @@ where
                                 )
                             })?;
                             consumed_after_value = true;
-                            Some(Cursor::Field { value: lit.coerce(last, order_field_kind, &mut resolve)?, key })
+                            let value =
+                                lit.last_value(last, order_field_kind, &mut resolve, || stored_value(key, *field))?;
+                            Some(Cursor::Field { value, key })
                         }
                     }
                 } else {

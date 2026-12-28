@@ -80,6 +80,7 @@ use self::filter::*;
 use self::graph_eval::*;
 use self::hydrate::HydrationBatch;
 use self::order_slice::*;
+pub use self::ref_forms::shows_same_ids;
 use self::ref_forms::*;
 use self::score::*;
 use self::stream::*;

@@ -1043,12 +1043,12 @@ impl HardwoodStore {
     pub(crate) fn sync_newest_own_commit(&self) -> Result<(), HardwoodError> {
         let own = self.wake_pump.borrow().shared_handle().own_commits();
         let Some((_, last)) = own else { return Ok(()) };
-        // An earlier epoch was over, and what became of its commits settled, when the next began.
-        let head = self.committed()?;
-        // mutant-skip: replace == with != in HardwoodStore::sync_newest_own_commit
-        // Within an epoch a sync for either takes in both, and needs the writer lock for both or neither: hardwood asks
-        // for it only while a commit made before this handle was opened is not durable, and then `last` is not either.
-        self.wait_durable_strict(if last.epoch() == head.epoch() { last } else { head })
+        // An epoch begins with a sync of all that came before it, so what became of these commits is settled. The head may
+        // be another process's commit, and is none of this handle's concern.
+        if last.epoch() < self.committed()?.epoch() {
+            return Ok(());
+        }
+        self.wait_durable_strict(last)
     }
 
     /// Returns the total number of sync rounds issued by this store's lazy durability worker

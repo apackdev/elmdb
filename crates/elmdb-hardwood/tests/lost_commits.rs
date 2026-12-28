@@ -187,3 +187,26 @@ fn a_feed_position_at_a_lost_commit_cannot_be_read_on_from() {
     writer.close();
     kv.close();
 }
+
+/// The commits of an epoch are on the disk, or known to be lost, when the next epoch begins.
+#[test]
+fn a_last_sync_does_not_wait_for_commits_of_a_later_epoch() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (kv, writer, _) = reopened(dir.path());
+    let mut own = kv.begin_write().expect("begin");
+    let tree = own.open_subdb("t", DbFlags::DEFAULT).expect("tree");
+    own.put(tree, b"own", b"v").expect("put");
+    let own = own.commit().expect("commit").txnid;
+    writer.wait_durable(elmdb_hardwood::u64_to_seq(own)).expect("sync");
+    lose(dir.path(), || put(&writer, "lost"));
+    // Another process recovers the database, commits without a sync, and begins a long write.
+    let other = HardwoodKvStore::open(dir.path(), false).expect("open other");
+    assert!(put(&writer, "next").epoch() > elmdb_hardwood::u64_to_seq(own).epoch());
+    let write = other.begin_write().expect("begin elsewhere");
+    let synced = kv.sync_own(Some(Duration::from_secs(5)));
+    write.abort();
+    assert!(matches!(synced, Ok(Some(()))), "{synced:?}");
+    writer.close();
+    other.close();
+    kv.close();
+}

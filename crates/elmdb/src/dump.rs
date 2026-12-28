@@ -478,7 +478,8 @@ pub fn load(dump_file: impl AsRef<Path>, target_dir: impl AsRef<Path>) -> Result
         }
     }
 
-    let file = fs::File::open(dump_file).map_err(dump_io)?;
+    let file = fs::File::open(dump_file)
+        .map_err(|e| ElmdbError::new(ErrorCode::Io, format!("cannot open dump file '{}': {e}", dump_file.display())))?;
     // A dump of another version can have another shape, so its version explains why it does not parse.
     let mut payload = stage_dump(&file).map_err(|err| unsupported_version(&file).unwrap_or(err))?;
     check_dump_version(payload.format_version)?;
@@ -858,6 +859,15 @@ mod stage1c2b_dump_tests {
             assert_eq!(refused.code, ErrorCode::ValidationFailed);
             assert!(refused.message.contains(&format!("'{field}'")) && refused.message.contains("'d'"), "{refused:?}");
         }
+    }
+
+    #[test]
+    fn load_names_the_file_that_it_cannot_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let refused = load(dir.path().join("missing.json"), dir.path().join("loaded")).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Io);
+        assert!(refused.message.contains("missing.json"), "{}", refused.message);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]

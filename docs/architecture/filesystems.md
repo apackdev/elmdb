@@ -50,10 +50,10 @@ and [marker lease](../../crates/elmdb-hardwood/src/backup.rs) govern this operat
 
 - Use an absent or empty target for a new backup. The CLI also permits replacement of a marked backup.
   The Rust API distinguishes `BackupInto::New` and `BackupInto::Backups`. Close readers of the old backup
-  before replacement. Avoid the reserved `.elmdb-backup-run-` prefix for target names.
+  before replacement. Avoid the reserved `.elmdb-run-` prefix for target names.
 - Opening a backup for writing makes it a database of its own. It is no longer a marked backup then, so
   a later run refuses to replace it.
-- Each run creates a private sibling directory named `.elmdb-backup-run-<random>`. Its locked ownership
+- Each run creates a private sibling directory named `.elmdb-run-<random>`. Its locked ownership
   record identifies the run and the exact destination name. The copy is staged inside this directory.
 - When replacing a backup, elmdb exchanges directories atomically where supported. The fallback moves
   the prior copy aside, then moves the new copy into place. The target can briefly be absent.
@@ -61,17 +61,20 @@ and [marker lease](../../crates/elmdb-hardwood/src/backup.rs) govern this operat
   marked backup into a missing or empty target before copying again. A populated target alone does not
   prove publication succeeded. Cleanup waits for successful publication and skips runs with active locks
   or ambiguous ownership. Avoid deleting leftover directories based on a name prefix.
+- A dump and a load have a run directory of the same kind. If one is killed, its directory stays until the
+  next backup, dump or load to the same destination succeeds.
 
 ### Portable dump and load
 
-`elmdb dump SOURCE FILE` writes version 4 JSON from a pinned snapshot to a temporary sibling file and
-syncs it before publication. Choose a new filename. `persist_noclobber` uses a no-overwrite move or a hard
-link. If the filesystem supports neither operation, publication fails without copying into the final name.
+`elmdb dump SOURCE FILE` writes version 4 JSON from a pinned snapshot to a file in a run directory beside
+the target and syncs it before publication. Choose a new filename. `persist_noclobber` uses a no-overwrite
+move or a hard link. If the filesystem supports neither operation, publication fails without copying into
+the final name.
 
 `elmdb load FILE TARGET` accepts a version 4 dump, and no other version, and an absent or empty target
-directory. The [loader](../../crates/elmdb/src/dump.rs) builds a sibling database, restores primary data and
-rebuilds derived indexes before moving the finished directory into place. On Windows, preparation can
-briefly remove an existing empty target. A nonempty target is refused.
+directory. The [loader](../../crates/elmdb/src/dump.rs) builds the database in a run directory, restores
+primary data and rebuilds derived indexes before moving the finished directory into place. On Windows,
+preparation can briefly remove an existing empty target. A nonempty target is refused.
 
 Allow space on the destination volume for the staged database and its indexes. The loader also needs
 writable space in the system temporary directory for entities, relations and embeddings used in multiple

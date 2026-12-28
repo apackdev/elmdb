@@ -191,7 +191,7 @@ fn batch_b_fs_publish_guards_self_descendant_and_atomic_file_no_overwrite() {
 
     // A replacement accepts new or empty targets, and rejects unrelated data.
     let replace = |target: &Path| -> Result<()> {
-        let run = crate::fs_publish::BackupRunLock::acquire(target)?;
+        let run = crate::fs_publish::PublishRun::acquire(target)?;
         fs::create_dir(run.staging()).unwrap();
         fs::write(run.staging().join("ok.txt"), b"ok").unwrap();
         run.publish(BackupInto::Backups)
@@ -315,7 +315,7 @@ fn batch_b_fs_publish_guards_self_descendant_and_atomic_file_no_overwrite() {
     let stray_old = fs::read_dir(dir.path())
         .unwrap()
         .filter_map(|e| e.ok())
-        .any(|e| e.file_name().to_string_lossy().starts_with(".elmdb-backup-run-"));
+        .any(|e| e.file_name().to_string_lossy().starts_with(".elmdb-run-"));
     assert!(!stray_old, "replacement must remove its run directory");
 
     // `dump` refuses self/descendant target; `load` refuses overlapping or non-dir target; `backup_into` refuses regular file without leaking staging dir.
@@ -330,7 +330,7 @@ fn batch_b_fs_publish_guards_self_descendant_and_atomic_file_no_overwrite() {
     let stray_tmp = fs::read_dir(dir.path())
         .unwrap()
         .filter_map(|e| e.ok())
-        .any(|e| e.file_name().to_string_lossy().starts_with(".elmdb-backup-run-"));
+        .any(|e| e.file_name().to_string_lossy().starts_with(".elmdb-run-"));
     assert!(!stray_tmp, "backup must validate the target before creating a run");
     live_db.close().unwrap();
 }
@@ -660,13 +660,13 @@ fn read_only_open_propagates_and_backup_preserves_sibling_directories() {
     let weekly = parent.path().join(".elmdb-backup-tmp-weekly");
     db.backup_into(&weekly, BackupInto::New).unwrap();
     let latest = parent.path().join("latest");
-    let unrelated = [".elmdb-backup-tmp-999-1", ".elmdb-backup-old-999-1", ".elmdb-backup-run-999-1", "other"];
+    let unrelated = [".elmdb-backup-tmp-999-1", ".elmdb-backup-old-999-1", ".elmdb-run-999-1", "other"];
     for name in unrelated {
         let path = parent.path().join(name);
         fs::create_dir(&path).unwrap();
         fs::write(path.join("keep"), b"unrelated").unwrap();
     }
-    fs::write(parent.path().join(".elmdb-backup-run-999-1.lock"), b"").unwrap();
+    fs::write(parent.path().join(".elmdb-run-999-1.lock"), b"").unwrap();
     fs::write(parent.path().join(".elmdb-backup-old-999-1.target"), b"latest").unwrap();
     db.backup_into(&latest, BackupInto::New).unwrap();
     db.backup_into(&latest, BackupInto::Backups).unwrap();
@@ -679,7 +679,7 @@ fn read_only_open_propagates_and_backup_preserves_sibling_directories() {
         assert_eq!(fs::read(parent.path().join(name).join("keep")).unwrap(), b"unrelated");
     }
     assert_eq!(
-        db.backup_into(parent.path().join(".elmdb-backup-run-reserved"), BackupInto::New).unwrap_err().code,
+        db.backup_into(parent.path().join(".elmdb-run-reserved"), BackupInto::New).unwrap_err().code,
         ErrorCode::InvalidArgument
     );
     db.close().unwrap();

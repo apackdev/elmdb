@@ -24,6 +24,7 @@ use elmdb_wire::{EntityTarget, WireOp};
 use serde::{Deserialize, Serialize};
 
 use crate::db::{Database, OpenOptions, TransactOptions};
+use crate::fs_publish::PublishRun;
 use crate::protocol::{DumpReport, FieldDefinition, Schema, compiled_to_protocol_schema, field_kind_to_spec};
 #[cfg(test)]
 use crate::protocol::{FieldSpec, ProtocolCardinality};
@@ -220,17 +221,19 @@ pub fn dump(db: &Database, target: impl AsRef<Path>) -> Result<DumpReport> {
         ));
     }
     let parent = crate::fs_publish::parent_dir(target);
-    let (file, report) = db.with_dump_snapshot(|ro, schema, dbs| {
+    let (run, file, report) = db.with_dump_snapshot(|ro, schema, dbs| {
         fs::create_dir_all(parent).map_err(dump_io)?;
-        let mut file = tempfile::Builder::new().prefix(".elmdb-dump-tmp-").tempfile_in(parent).map_err(dump_io)?;
+        let run = PublishRun::acquire(target)?;
+        let mut file = tempfile::NamedTempFile::new_in(run.path()).map_err(dump_io)?;
         let mut writer = BufWriter::new(file.as_file_mut());
         let report = write_snapshot(ro, schema, dbs, &mut writer)?;
         writer.flush().map_err(dump_io)?;
         drop(writer);
-        Ok((file, report))
+        Ok((run, file, report))
     })?;
     file.as_file().sync_all().map_err(dump_io)?;
     crate::fs_publish::atomic_publish_file_no_overwrite(file.into_temp_path(), target)?;
+    run.finish();
     Ok(report)
 }
 
@@ -503,7 +506,8 @@ pub fn load(dump_file: impl AsRef<Path>, target_dir: impl AsRef<Path>) -> Result
 
     let parent = crate::fs_publish::parent_dir(target_dir);
     fs::create_dir_all(parent).map_err(|e| ElmdbError::new(ErrorCode::Io, e.to_string()))?;
-    let staging = tempfile::Builder::new().prefix(".elmdb-load-tmp-").tempdir_in(parent).map_err(dump_io)?;
+    let run = PublishRun::acquire(target_dir)?;
+    let staging = tempfile::tempdir_in(run.path()).map_err(dump_io)?;
 
     // Assemble and compile the exact target `CompiledSchema` once up front — preserving both
     // active constraints from `payload.schema` and exact archived type/field/relation constraints
@@ -644,6 +648,7 @@ pub fn load(dump_file: impl AsRef<Path>, target_dir: impl AsRef<Path>) -> Result
 
     crate::fs_publish::atomic_publish_dir_new(staging.path(), target_dir)?;
     let _ = staging.keep();
+    run.finish();
 
     Ok(DumpReport {
         entities: payload.entities.count,

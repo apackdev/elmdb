@@ -55,9 +55,8 @@ and `replaceWith` takes the source's.
 
 The content of `.elmdb-backup` is the text `elmdb-backup` and a newline. Only the presence of the file counts.
 
-While a backup, a dump or a load runs, its unfinished output is in a sibling of the target: `.elmdb-backup-run-<random>`,
-`.elmdb-dump-tmp-<random>` or `.elmdb-load-tmp-<random>`
-([fs_publish.rs](../../crates/elmdb/src/fs_publish.rs), [dump.rs](../../crates/elmdb/src/dump.rs)).
+While a backup, a dump or a load runs, its unfinished output is in `.elmdb-run-<random>`, a sibling of the target
+(`PublishRun` in [fs_publish.rs](../../crates/elmdb/src/fs_publish.rs)).
 
 Elmdb reads two of Hardwood's headers itself before it opens a directory, to give an exact error
 (`validate_hardwood_data_header` and `validate_hardwood_journal_header` in [layout.rs][layout]). Hardwood defines both.

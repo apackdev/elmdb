@@ -243,7 +243,9 @@ pub struct MaintReceipt {
 /// Result returned from `Engine::execute_batch`.
 #[derive(Debug, Clone)]
 pub struct BatchOutcome {
-    pub commit_seq: u64,
+    /// The commit that the batch made. `None` if it changed nothing or joined a transaction, which commits later.
+    pub commit_seq: Option<u64>,
+    /// `txnid` is 0 without a commit.
     pub receipt: CommitReceipt,
     /// External IDs created in slot order (`0..create_count`).
     pub created_ids: Vec<String>,

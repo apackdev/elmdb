@@ -919,10 +919,10 @@ fn review_regressions_atomic_batch_in_transact_lock_guards_noop_seq_cross_proc_a
             .unwrap();
     db.set_schema(&schema).unwrap();
 
-    // P1 #7: Empty no-op batch must NOT return a phantom incremented commit_seq!
+    // An empty batch commits nothing, and says so
     let seq_before = db.stats().unwrap().commit_seq;
-    let noop_out = db.execute_batch(&[]).unwrap();
-    assert_eq!(noop_out.commit_seq, seq_before, "empty batch must not return phantom commit_seq");
+    assert_eq!(db.execute_batch(&[]).unwrap().commit_seq, None);
+    assert_eq!(db.stats().unwrap().commit_seq, seq_before);
 
     db.execute_batch(&[WireOp::Create {
         type_name: "Ticket".into(),

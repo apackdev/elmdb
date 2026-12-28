@@ -868,8 +868,7 @@ fn batch_c_declared_over_extra_precedence_and_no_phantom_commit_seq() {
         (read_commit_seq(&ro, &engine.dbs()).unwrap(), ro.txnid())
     };
     let empty_batch = engine.execute_batch(&[]).unwrap();
-    assert_eq!(empty_batch.commit_seq, seq_before);
-    assert_eq!(empty_batch.receipt.txnid, txnid_before);
+    assert_eq!((empty_batch.commit_seq, empty_batch.receipt.txnid), (None, 0), "nothing was committed");
     assert!(empty_batch.summary.is_none());
 
     let (val, tx_receipt) = engine.transact(|tx| Ok(tx.get_row("e-patch-only")?.is_some())).unwrap();

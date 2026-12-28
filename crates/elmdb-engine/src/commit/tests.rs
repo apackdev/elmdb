@@ -1977,7 +1977,8 @@ fn stage1c2_commit_log_prev_seq_chain_trash_flags_preservation_and_unlink_archiv
             },
         ])
         .unwrap()
-        .commit_seq;
+        .commit_seq
+        .unwrap();
     // Standalone counter commit bumps `meta["commit_seq"]` (emitting an empty delta summary),
     // and a raw non-`commit_seq` non-entity/non-adj commit (`"blobs"`) is skipped cleanly without breaking chain!
     eng_j.next_counter("seq_counter").unwrap();
@@ -1996,7 +1997,8 @@ fn stage1c2_commit_log_prev_seq_chain_trash_flags_preservation_and_unlink_archiv
             fields: vec![("title".into(), CanonicalValue::String("one-v2".into()))],
         }])
         .unwrap()
-        .commit_seq;
+        .commit_seq
+        .unwrap();
     let c3 = eng_j
         .execute_batch(&[WireOp::Link {
             source: EntityTarget::ExternalId("j1".into()),
@@ -2006,11 +2008,18 @@ fn stage1c2_commit_log_prev_seq_chain_trash_flags_preservation_and_unlink_archiv
             info: None,
         }])
         .unwrap()
-        .commit_seq;
-    let c_trash =
-        eng_j.execute_batch(&[WireOp::Trash { target: EntityTarget::ExternalId("j2".into()) }]).unwrap().commit_seq;
-    let c_restore =
-        eng_j.execute_batch(&[WireOp::Restore { target: EntityTarget::ExternalId("j2".into()) }]).unwrap().commit_seq;
+        .commit_seq
+        .unwrap();
+    let c_trash = eng_j
+        .execute_batch(&[WireOp::Trash { target: EntityTarget::ExternalId("j2".into()) }])
+        .unwrap()
+        .commit_seq
+        .unwrap();
+    let c_restore = eng_j
+        .execute_batch(&[WireOp::Restore { target: EntityTarget::ExternalId("j2".into()) }])
+        .unwrap()
+        .commit_seq
+        .unwrap();
 
     let (_, _, got_tip, summaries_opt) = eng_j.read_cross_proc_catchup_snapshot(base_seq).unwrap();
     assert_eq!(got_tip, c_restore);
@@ -2122,15 +2131,21 @@ fn stage1c2_commit_log_prev_seq_chain_trash_flags_preservation_and_unlink_archiv
             fields: vec![("parent".into(), CanonicalValue::Null)],
         }])
         .unwrap();
-    let _c4 =
-        eng_j.execute_batch(&[WireOp::Destroy { target: EntityTarget::ExternalId("j1".into()) }]).unwrap().commit_seq;
+    let _c4 = eng_j
+        .execute_batch(&[WireOp::Destroy { target: EntityTarget::ExternalId("j1".into()) }])
+        .unwrap()
+        .commit_seq
+        .unwrap();
     let (_, _, _, after_destroy) = eng_j.read_cross_proc_catchup_snapshot(c1).unwrap();
     assert!(after_destroy.is_none(), "patched-then-destroyed entity must fail safe to None");
 
     // Destroying `j2` directly (without an intervening Patch) learns `TypeId` from `adj[TAG_TYPE_LIVE]`!
     let before_d2 = eng_j.with_read_pinned(|ro, _| read_commit_seq(ro, &eng_j.dbs())).unwrap();
-    let c5 =
-        eng_j.execute_batch(&[WireOp::Destroy { target: EntityTarget::ExternalId("j2".into()) }]).unwrap().commit_seq;
+    let c5 = eng_j
+        .execute_batch(&[WireOp::Destroy { target: EntityTarget::ExternalId("j2".into()) }])
+        .unwrap()
+        .commit_seq
+        .unwrap();
     let (_, _, _, d2_sums) = eng_j.read_cross_proc_catchup_snapshot(before_d2).unwrap();
     let d2_sums = d2_sums.expect("direct Destroy resolves TypeId from deleted adj key");
     assert_eq!(d2_sums.len(), 1);

@@ -492,7 +492,7 @@ impl Database {
             return self.with_active_ctx_mut(|ctx| {
                 let created_ids = ctx.exec_batch_and_flush(ops)?;
                 Ok(BatchOutcome {
-                    commit_seq: ctx.phase().reads_from(),
+                    commit_seq: None,
                     receipt: elmdb_storage::CommitReceipt { txnid: 0 },
                     created_ids,
                     summary: None,
@@ -516,14 +516,8 @@ impl Database {
                 self.with_active_ctx_mut(|ctx| ctx.exec_batch_and_flush(ops))
             })?;
         let (commit_seq, receipt) = match committed {
-            Some((seq, receipt, _durable)) => (seq, receipt),
-            None => retry_on_snapshot_expired(|| {
-                eng.with_read_pinned(|ro, _| {
-                    let seq = read_commit_seq(ro, &eng.dbs())?;
-                    let txnid = ro.txnid();
-                    Ok((seq, elmdb_storage::CommitReceipt { txnid }))
-                })
-            })?,
+            Some((seq, receipt, _durable)) => (Some(seq), receipt),
+            None => (None, elmdb_storage::CommitReceipt { txnid: 0 }),
         };
         Ok(BatchOutcome { commit_seq, receipt, created_ids, summary: None })
     }
@@ -532,7 +526,7 @@ impl Database {
     pub fn execute_wire_batch(&self, payload: &[u8]) -> Result<BatchResult> {
         let outcome = self.execute_batch(&decode_batch(payload)?)?;
         Ok(BatchResult {
-            commit_seq: (!self.has_active_txn()).then_some(outcome.commit_seq),
+            commit_seq: outcome.commit_seq,
             txnid: outcome.receipt.txnid,
             created_ids: outcome.created_ids,
         })

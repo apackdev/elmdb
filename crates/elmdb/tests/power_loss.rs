@@ -71,7 +71,7 @@ fn commit(db: &Database, model: &mut Model, n: usize) -> u64 {
         ops.push(WireOp::Destroy { target: EntityTarget::ExternalId(id(n - 3)) });
         model.remove(&id(n - 3));
     }
-    db.execute_batch(&ops).unwrap().commit_seq
+    db.execute_batch(&ops).unwrap().commit_seq.unwrap()
 }
 
 fn model_after(count: usize) -> Model {

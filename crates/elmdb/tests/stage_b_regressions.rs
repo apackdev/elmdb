@@ -124,16 +124,10 @@ fn c1b_in_txn_changed_since_last_commit_holds_and_m7_empty_batch_track_unit_phas
         .seq
         .expect("s1");
 
-    // 1. M7: Empty `execute_batch(&[])` inside an un-upgraded lazy `transact_scoped` must return
-    //    `commit_seq == read_seq` (never `0`).
+    // 1. An empty `execute_batch(&[])` inside a transaction that has written nothing starts no commit.
     db1.transact_scoped(TransactOptions::default(), || {
         let out = db1.execute_batch(&[])?;
-        assert_eq!(
-            out.commit_seq,
-            db1.last_commit()?,
-            "empty in-unit execute_batch(&[]) on un-upgraded lazy unit must report effective read_seq, not 0"
-        );
-        assert!(out.commit_seq >= s1);
+        assert_eq!((out.commit_seq, db1.pending_commit_seq(), db1.last_commit()?), (None, None, s1));
         Ok(())
     })
     .unwrap();

@@ -865,7 +865,7 @@ fn hardwood_feed_cursors_elsewhere_replace_and_close_at_exit_contract() {
     db.set_schema(&schema).unwrap();
 
     // 1. Feed entries across create, update, link/unlink (living endpoint), and destroy (destroyed endpoint skipped).
-    let r1 = db
+    let committed = db
         .execute_batch(&[
             WireOp::Create {
                 type_name: "Doc".into(),
@@ -878,6 +878,8 @@ fn hardwood_feed_cursors_elsewhere_replace_and_close_at_exit_contract() {
                 fields: vec![("title".into(), CanonicalValue::String("two".into()))],
             },
         ])
+        .unwrap()
+        .commit_seq
         .unwrap();
     let c1 = db.changed_since(&["Doc"], &ChangedPosition::at(Seq::NONE), 64).unwrap();
     assert_eq!(c1.ids, vec!["d1", "d2"]);
@@ -902,10 +904,10 @@ fn hardwood_feed_cursors_elsewhere_replace_and_close_at_exit_contract() {
     assert_eq!(c3.destroyed, vec!["d2"]);
 
     // 2. Durability queries + wait_durable_async settle.
-    assert_eq!(db.durable(r1.commit_seq).unwrap(), Durability::NotYet);
+    assert_eq!(db.durable(committed).unwrap(), Durability::NotYet);
     let (tx_d, rx_d) = std::sync::mpsc::channel();
     db.wait_durable_async(
-        r1.commit_seq,
+        committed,
         Box::new(move |res| {
             let _ = tx_d.send(res);
         }),
@@ -913,9 +915,9 @@ fn hardwood_feed_cursors_elsewhere_replace_and_close_at_exit_contract() {
     assert!(matches!(
         rx_d.recv().unwrap().unwrap(),
         elmdb_hardwood::WaitDurableOutcome::Durable { durable_seq }
-            if elmdb_hardwood::seq_to_u64(durable_seq) >= r1.commit_seq
+            if elmdb_hardwood::seq_to_u64(durable_seq) >= committed
     ));
-    assert_eq!(db.durable(r1.commit_seq).unwrap(), Durability::Durable);
+    assert_eq!(db.durable(committed).unwrap(), Durability::Durable);
 
     // 3. Cursors: read_cursor, advance_cursor (error outside txn, RYOW inside txn, prune), reset_cursor (in-txn & standalone).
     assert!(db.read_cursor("idx").unwrap().is_none());

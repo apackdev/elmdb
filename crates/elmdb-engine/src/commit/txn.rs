@@ -257,22 +257,11 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         ctx.run_before_commit_cascade()?;
 
         let created_ids: Vec<String> = batch_slots.into_iter().map(|(_, id)| id).collect();
-        match ctx.finish_and_commit(true)? {
-            Some((committed_seq, receipt, summary_out)) => {
-                Ok(BatchOutcome { commit_seq: committed_seq, receipt, created_ids, summary: summary_out })
-            }
-            None => {
-                let (current_seq, txnid) = self
-                    .store
-                    .with_read(|ro| -> Result<(u64, u64)> { Ok((read_commit_seq(ro, &self.dbs)?, ro.txnid())) })?;
-                Ok(BatchOutcome {
-                    commit_seq: current_seq,
-                    receipt: CommitReceipt { txnid },
-                    created_ids,
-                    summary: None,
-                })
-            }
-        }
+        let (commit_seq, receipt, summary) = match ctx.finish_and_commit(true)? {
+            Some((seq, receipt, summary)) => (Some(seq), receipt, summary),
+            None => (None, CommitReceipt { txnid: 0 }, None),
+        };
+        Ok(BatchOutcome { commit_seq, receipt, created_ids, summary })
     }
 
     /// Begins an owned `'static` (but `!Send`) write `TxnCtx` for callback-scoped synchronous

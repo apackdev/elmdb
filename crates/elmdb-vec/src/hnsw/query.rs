@@ -168,8 +168,11 @@ impl BeamHits {
 }
 
 /// Lists up to `limit` live vectors of a shared node in `(entity, chunk)` order, keeping only `allowed`
-/// entities. All of them are equally far from any query, so the first ones are the best ones.
-fn list_members<R: KvRead>(
+/// entities. Quantized, all of them are equally far from any query, so the first ones are as good as any.
+///
+/// When `best_chunk_per_entity`, up to `limit` entities, each with up to [`MAX_CLOSE_CHUNKS`] chunks besides its first.
+/// Only an exact comparison tells which chunk of an entity is the nearest.
+pub(super) fn list_members<R: KvRead>(
     txn: &R,
     db: SubDbHandle,
     node: u32,
@@ -180,16 +183,28 @@ fn list_members<R: KvRead>(
 ) -> Result<Vec<(EntityKey, u32)>> {
     use std::ops::{Bound, ControlFlow};
     let mut out: Vec<(EntityKey, u32)> = Vec::new();
+    let (mut listed, mut more_of_entity) = (0, 0);
     let (start, end) = (member_count_key(node), member_count_key(node + 1));
     txn.scan_with(db, Bound::Excluded(&start), Bound::Excluded(&end), false, |k, _| -> Result<ControlFlow<()>> {
         budget.check_cancel()?;
         let (_, entity, chunk) = decode_member_key(k)?;
-        let repeats_entity = best_chunk_per_entity && out.last().is_some_and(|&(last, _)| last == entity);
-        if !repeats_entity && allowed.is_none_or(|set| set.contains(&entity)) {
-            budget.charge(size_of::<(EntityKey, u32)>())?;
-            out.push((entity, chunk));
+        if allowed.is_some_and(|set| !set.contains(&entity)) {
+            return Ok(ControlFlow::Continue(()));
         }
-        Ok(if out.len() == limit { ControlFlow::Break(()) } else { ControlFlow::Continue(()) })
+        if best_chunk_per_entity && out.last().is_some_and(|&(last, _)| last == entity) {
+            if more_of_entity == MAX_CLOSE_CHUNKS {
+                return Ok(ControlFlow::Continue(()));
+            }
+            more_of_entity += 1;
+        } else {
+            if listed == limit {
+                return Ok(ControlFlow::Break(()));
+            }
+            (listed, more_of_entity) = (listed + 1, 0);
+        }
+        budget.charge(size_of::<(EntityKey, u32)>())?;
+        out.push((entity, chunk));
+        Ok(ControlFlow::Continue(()))
     })?;
     Ok(out)
 }

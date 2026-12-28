@@ -3460,6 +3460,35 @@ fn write_chain(store: &SimKvStore, vectors: &[(EntityKey, u32, [f32; 4], bool)])
     (dbs, def, db)
 }
 
+/// The limit counts entities, and only those that the filter lets through.
+#[test]
+fn a_shared_node_lists_the_entities_that_a_filter_allows() {
+    let store = SimKvStore::new(SimKvConfig::default());
+    let mut w = store.begin_write().unwrap();
+    let db = w.open_subdb("graph", DbFlags::DEFAULT).unwrap();
+    for (node, entity, chunk) in [(7, 1, 0), (7, 2, 0), (7, 2, 1), (7, 3, 4), (7, 4, 0), (7, 4, 2), (8, 2, 9)] {
+        w.put(db, &member_key(node, EntityKey(entity), chunk), &[]).unwrap();
+    }
+    let list = |allowed: Option<[u64; 2]>, limit, best_chunk_per_entity| {
+        let allowed = allowed.map(|keys| keys.into_iter().map(EntityKey).collect());
+        let budget = &mut ScanBudget::unbounded();
+        let found = list_members(&w, db, 7, limit, allowed.as_ref(), best_chunk_per_entity, budget).unwrap();
+        found.into_iter().map(|(entity, chunk)| (entity.0, chunk)).collect::<Vec<_>>()
+    };
+    assert_eq!(list(Some([2, 4]), 9, true), [(2, 0), (2, 1), (4, 0), (4, 2)]);
+    assert_eq!(list(Some([3, 4]), 1, true), [(3, 4)]);
+    assert_eq!(list(Some([2, 4]), 3, false), [(2, 0), (2, 1), (4, 0)]);
+    assert_eq!(list(None, 2, true), [(1, 0), (2, 0), (2, 1)]);
+
+    let most = MAX_CLOSE_CHUNKS as u32;
+    for (entity, chunk) in (0..most + 9).map(|chunk| (1, chunk)).chain([(2, 0)]) {
+        w.put(db, &member_key(9, EntityKey(entity), chunk), &[]).unwrap();
+    }
+    let found = list_members(&w, db, 9, 2, None, true, &mut ScanBudget::unbounded()).unwrap();
+    let first = (0..=most).map(|chunk| (EntityKey(1), chunk));
+    assert_eq!(found, first.chain([(EntityKey(2), 0)]).collect::<Vec<_>>());
+}
+
 /// Dead nodes make a search look at more vectors, but no more than 128 of those it finds are compared exactly.
 #[test]
 fn a_search_compares_a_bounded_number_of_vectors_exactly() {

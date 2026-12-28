@@ -157,10 +157,9 @@ test('buildWireBatch rejects async/thenable callbacks, __proto__, non-plain obje
   ownerC.create('Item', { title: 'c' });
   assert.throws(() => ownerC.link(new BatchSlot(0), 'links', 'other'), /does not belong to this WireBatchBuilder/);
 
-  // Invalid BatchSlot index and invalid returnFlags rejected
+  // An invalid BatchSlot index is rejected
   assert.throws(() => new BatchSlot(-1), RangeError);
   const b2 = new WireBatchBuilder();
-  assert.throws(() => b2.encode(0xff), RangeError);
 
   // WireBatchBuilder.upsert hostile inputs: __proto__ bypass, non-plain, missing/empty/inherited id
   assert.throws(
@@ -450,10 +449,9 @@ test('encode() can be repeated, and an earlier frame does not change as the batc
   const copy = Uint8Array.from(first);
   assert.deepEqual(b.encode(), first);
   b.create('Item', { title: 'two' }, 'item-2');
-  const flagged = b.encode(3);
+  const second = b.encode();
   assert.deepEqual(first, copy);
-  assert.equal(flagged[4], 3);
-  assert.equal(new DataView(flagged.buffer, flagged.byteOffset).getUint32(5, true), 2);
+  assert.equal(new DataView(second.buffer, second.byteOffset).getUint32(4, true), 2);
 });
 
 test('unlink needs all three arguments, and a missing one throws instead of removing more', () => {

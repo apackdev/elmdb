@@ -467,8 +467,8 @@ impl Database {
                     // `get`, `query`, `nextCounter`, `executeWireBatch`, and nested `transact`!
                     match cb(delta) {
                         Ok(Some(wire_bytes)) => {
-                            decode_batch(&wire_bytes).and_then(|dec| {
-                                self.with_active_ctx_mut(|ctx| ctx.exec_batch_and_flush(&dec.ops).map(|_| ()))
+                            decode_batch(&wire_bytes).and_then(|ops| {
+                                self.with_active_ctx_mut(|ctx| ctx.exec_batch_and_flush(&ops).map(|_| ()))
                             })?;
                         }
                         Ok(None) => {}
@@ -530,8 +530,7 @@ impl Database {
 
     /// Decodes a binary `elmdb-wire` batch buffer, executes it atomically, and returns `BatchResult`.
     pub fn execute_wire_batch(&self, payload: &[u8]) -> Result<BatchResult> {
-        let decoded = decode_batch(payload)?;
-        let outcome = self.execute_batch(&decoded.ops)?;
+        let outcome = self.execute_batch(&decode_batch(payload)?)?;
         Ok(BatchResult {
             commit_seq: (!self.has_active_txn()).then_some(outcome.commit_seq),
             txnid: outcome.receipt.txnid,

@@ -37,7 +37,7 @@ export declare class WireBatchBuilder {
   unlinkAll(source: EntityTarget, relKind: string): this
   upsert(typeName: string, row: { readonly id: string } & Record<string, unknown>): this
   readonly length: number
-  encode(returnFlags?: number): Uint8Array
+  encode(): Uint8Array
 }
 
 /**

@@ -7,8 +7,8 @@ use elmdb::protocol::{
     QueryStep, QueryTerminal, RelationDefinition, RelationEndpoint, Schema, TypeDefinition,
 };
 use elmdb::{
-    BackupInto, BuildPolicy, CanonicalValue, CommitReturnFlags, Database, EntityTarget, ErrorCode, ExecBudgets,
-    OpenOptions, WatchPolicy, WireOp, encode_batch,
+    BackupInto, BuildPolicy, CanonicalValue, Database, EntityTarget, ErrorCode, ExecBudgets, OpenOptions, WatchPolicy,
+    WireOp, encode_batch,
 };
 use tempfile::tempdir;
 
@@ -124,7 +124,7 @@ fn full_lifecycle_queries_watches_hooks_backup_dump_load() {
             info: None,
         },
     ];
-    let frame = encode_batch(CommitReturnFlags::default(), &ops);
+    let frame = encode_batch(&ops);
     let res = db.execute_wire_batch(&frame).unwrap();
     assert_eq!(res.created_ids, vec!["n-rust".to_owned(), "n-graph".to_owned()]);
     assert_eq!(hook_hits.load(Ordering::Relaxed), 1);

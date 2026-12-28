@@ -7,9 +7,7 @@ use elmdb_storage::{
     Clock, CommitReceipt, DbFlags, KvCursor, KvMut, KvRead, KvStore, KvWrite, LockScopeId, MetaLock,
     OrderedArcMutexGuard, SchemaEpochLock, StorageError, SubDbHandle, WriterLock,
 };
-use elmdb_wire::{
-    CanonicalValue, CommitReturnFlags, ElmdbError, EntityTarget, ErrorCode, Result, WireOp, decode_batch,
-};
+use elmdb_wire::{CanonicalValue, ElmdbError, EntityTarget, ErrorCode, Result, WireOp, decode_batch};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::catalog::{

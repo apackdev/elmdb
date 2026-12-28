@@ -427,7 +427,7 @@ sequenceDiagram
   1. JS encodes a single op or `batch(b => ...)` frame into a reusable `ArrayBuffer` (tag-prefixed binary frames, where entity targets are `EntityTarget::ExternalId(&str) | BatchSlot(u32)` so `create + link` flows stay in one frame!).
   2. Rust parses & validates in **one single pass** into typed `ParsedOp<'buf>` borrowing `&'buf [u8]` directly from the N-API buffer slice.
   3. Scalar/blob payloads are already in the canonical binary format — stored directly without `rmpv::Value` DOM construction or re-encoding!
-  4. Caller passes `CommitReturnFlags` (`RESULTS | TOUCHED_TOKENS | FULL_CHANGESET`). `@elmdb/ears` requests `RESULTS | TOUCHED_TOKENS` only — **eliminating serialization, copy, and V8 GC of unused `ChangeSet`s on every commit!**
+  4. The answer is a `BatchResult`: the commit's sequence and the IDs that the batch created. **It has no list of what changed**, which would cost serialization, a copy and V8 GC on every commit. `changedSince` gives that to a caller who needs it.
 - **Read Path (Interned Field Dictionary + O(unique_keys) `__proto__` Safety):**
   1. Rust writes query results into a compact binary frame with a **per-response string dictionary** for field names (`["id", "title", "status", "createdAt"]` written ONCE at the header, referenced by `u16` index per row → **3–5× smaller wire buffers** on multi-row reads!).
   2. JS `ResultDecoder` checks `key === '__proto__'` **once per unique dictionary key** (never scanning the whole byte buffer in Rust OR JS!), using `Object.defineProperty` only for that key.

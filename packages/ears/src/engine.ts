@@ -383,12 +383,12 @@ function asRealUint8Array(value: unknown): Uint8Array | null {
   }
 }
 
-/** Reads the `u32 LE` op count at byte offset `5..9` of an `EWB1` binary wire batch frame. */
+/** Reads the `u32 LE` op count at byte offset `4..8` of an `EWB1` binary wire batch frame. */
 function wireBatchOpCount(payload: Uint8Array): number {
   const real = asRealUint8Array(payload);
   if (
     real === null
-    || real.byteLength < 9
+    || real.byteLength < 8
     || real[0] !== 0x45
     || real[1] !== 0x57
     || real[2] !== 0x42
@@ -397,7 +397,7 @@ function wireBatchOpCount(payload: Uint8Array): number {
     return 0;
   }
   const view = new DataView(real.buffer, real.byteOffset, real.byteLength);
-  return view.getUint32(5, true);
+  return view.getUint32(4, true);
 }
 
 const HNSW_COMPACT_TOMBSTONE_RATIO = 0.25;

@@ -8,7 +8,7 @@ use std::hint::black_box;
 use std::time::Duration;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use elmdb::{CanonicalValue, CommitReturnFlags, EntityTarget, ExecBudgets, WireOp, encode_batch};
+use elmdb::{CanonicalValue, EntityTarget, ExecBudgets, WireOp, encode_batch};
 use elmdb_projections::value::encode_compound_values;
 use support::Fixture;
 
@@ -47,7 +47,7 @@ fn maintenance(c: &mut Criterion) {
         }];
         wire.throughput(Throughput::Bytes(size as u64));
         wire.bench_with_input(BenchmarkId::from_parameter(size), &ops, |b, ops| {
-            b.iter(|| black_box(encode_batch(CommitReturnFlags::NONE, black_box(ops))))
+            b.iter(|| black_box(encode_batch(black_box(ops))))
         });
     }
     wire.finish();

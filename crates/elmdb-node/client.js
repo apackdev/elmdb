@@ -434,8 +434,8 @@ function compareBytes(a, b) {
   return a.length - b.length;
 }
 
-/** Bytes before the first op: the magic `EWB1`, the return flags and the op count. */
-const FRAME_HEADER_LEN = 9;
+/** Bytes before the first op: the magic `EWB1` and the op count. */
+const FRAME_HEADER_LEN = 8;
 
 /** @param {unknown} v @param {string} message @returns {string | BatchSlot} */
 function requireTarget(v, message) {
@@ -676,17 +676,13 @@ class WireBatchBuilder {
   /**
    * Returns the calls made so far as one contiguous `elmdb-wire` (`EWB1`) frame. The frame is a copy: it does not change
    * if the batch is added to afterwards.
-   * @param {number} [returnFlags]
    * @returns {Uint8Array}
    */
-  encode(returnFlags = 0) {
+  encode() {
     this._requireIdle();
-    if (typeof returnFlags !== 'number' || !Number.isInteger(returnFlags) || returnFlags < 0 || returnFlags > 0x07) {
-      throw new RangeError(`returnFlags must be an integer in [0, 7], got ${String(returnFlags)}`);
-    }
     const frame = this._w.finish().slice();
-    frame.set([0x45, 0x57, 0x42, 0x31, returnFlags]); // Magic "EWB1", then the flags
-    new DataView(frame.buffer).setUint32(5, this._length, true);
+    frame.set([0x45, 0x57, 0x42, 0x31]); // Magic "EWB1"
+    new DataView(frame.buffer).setUint32(4, this._length, true);
     return frame;
   }
 }

@@ -218,17 +218,12 @@ pub(super) struct SavepointMark {
 impl<S: KvStore, C: Clock> Engine<S, C> {
     /// Executes a binary `elmdb-wire` batch frame in one atomic commit.
     pub fn execute_wire_batch(&self, frame: &[u8]) -> Result<BatchOutcome> {
-        let decoded = decode_batch(frame)?;
-        self.execute_batch_with_flags(&decoded.ops, decoded.return_flags)
+        self.execute_batch(&decode_batch(frame)?)
     }
 
     /// Executes a slice of `WireOp`s (supporting `EntityTarget::BatchSlot` intra-batch refs)
     /// in one atomic commit through `CommitPipeline` -> `ProjectionSink` -> `beforeCommit` cascade.
     pub fn execute_batch(&self, ops: &[WireOp]) -> Result<BatchOutcome> {
-        self.execute_batch_with_flags(ops, CommitReturnFlags::RESULTS.union(CommitReturnFlags::FULL_CHANGESET))
-    }
-
-    pub fn execute_batch_with_flags(&self, ops: &[WireOp], flags: CommitReturnFlags) -> Result<BatchOutcome> {
         let (txn, schema) = self.begin_write_with_fresh_schema()?;
         let (txn, _writer_guard) = txn.into_parts();
         let prev_commit_seq = read_commit_seq(&txn, &self.dbs)?;
@@ -262,7 +257,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         ctx.run_before_commit_cascade()?;
 
         let created_ids: Vec<String> = batch_slots.into_iter().map(|(_, id)| id).collect();
-        match ctx.finish_and_commit(flags.contains(CommitReturnFlags::FULL_CHANGESET))? {
+        match ctx.finish_and_commit(true)? {
             Some((committed_seq, receipt, summary_out)) => {
                 Ok(BatchOutcome { commit_seq: committed_seq, receipt, created_ids, summary: summary_out })
             }

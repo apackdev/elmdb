@@ -2850,7 +2850,7 @@ fn a_compaction_step_wakes_the_watches_of_its_index_if_it_gives_searches_another
 fn a_wire_batch_has_a_commit_of_its_own_only_outside_a_transaction() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_two_vector_indexes(dir.path());
-    let batch = |id: &str| elmdb_wire::encode_batch(Default::default(), &[create_doc(id)]);
+    let batch = |id: &str| elmdb_wire::encode_batch(&[create_doc(id)]);
     let alone = db.execute_wire_batch(&batch("a")).unwrap();
     assert_eq!(alone.created_ids, ["a"]);
     let first = alone.commit_seq.expect("it committed");

@@ -8,35 +8,6 @@ use crate::value::{CanonicalValue, decode_value, encode_value};
 
 const BATCH_MAGIC: [u8; 4] = *b"EWB1";
 
-/// Bitflags controlling what data `execute_batch` serializes back to the caller.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct CommitReturnFlags(u8);
-
-impl CommitReturnFlags {
-    pub const NONE: Self = Self(0);
-    // mutant-skip: replace << with >>
-    // A shift by zero places gives 1 in either direction.
-    pub const RESULTS: Self = Self(1 << 0);
-    pub const TOUCHED_TOKENS: Self = Self(1 << 1);
-    pub const FULL_CHANGESET: Self = Self(1 << 2);
-
-    pub const fn from_bits(bits: u8) -> Self {
-        Self(bits)
-    }
-
-    pub const fn bits(self) -> u8 {
-        self.0
-    }
-
-    pub const fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
-    }
-
-    pub const fn contains(self, flag: Self) -> bool {
-        (self.0 & flag.0) == flag.0
-    }
-}
-
 /// Target entity inside a wire operation: either an external string ID or a 0-based slot
 /// referencing an entity created earlier in the same batch frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,17 +62,10 @@ pub enum WireOp {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DecodedBatch {
-    pub return_flags: CommitReturnFlags,
-    pub ops: Vec<WireOp>,
-}
-
 /// Encodes a batch of write operations into a single contiguous binary wire frame.
-pub fn encode_batch(return_flags: CommitReturnFlags, ops: &[WireOp]) -> Vec<u8> {
+pub fn encode_batch(ops: &[WireOp]) -> Vec<u8> {
     let mut out = Vec::with_capacity(64 + ops.len() * 32);
     out.extend_from_slice(&BATCH_MAGIC);
-    out.push(return_flags.bits());
     write_u32(ops.len(), &mut out);
     for op in ops {
         match op {
@@ -195,11 +159,11 @@ pub fn encode_batch(return_flags: CommitReturnFlags, ops: &[WireOp]) -> Vec<u8> 
 pub const MAX_WIRE_BATCH_BYTES: usize = 256 * 1024 * 1024;
 
 /// Decodes a binary batch frame in one single pass.
-pub fn decode_batch(buf: &[u8]) -> Result<DecodedBatch> {
+pub fn decode_batch(buf: &[u8]) -> Result<Vec<WireOp>> {
     decode_batch_with_max_bytes(buf, MAX_WIRE_BATCH_BYTES)
 }
 
-fn decode_batch_with_max_bytes(buf: &[u8], max_bytes: usize) -> Result<DecodedBatch> {
+fn decode_batch_with_max_bytes(buf: &[u8], max_bytes: usize) -> Result<Vec<WireOp>> {
     if buf.len() > max_bytes {
         return Err(ElmdbError::new(
             ErrorCode::InvalidWireFrame,
@@ -210,20 +174,6 @@ fn decode_batch_with_max_bytes(buf: &[u8], max_bytes: usize) -> Result<DecodedBa
     if r.take(4)? != BATCH_MAGIC {
         return Err(ElmdbError::new(ErrorCode::InvalidWireFrame, "bad batch wire magic"));
     }
-    let raw_flags = r.read_u8()?;
-    let r_bits = CommitReturnFlags::RESULTS.bits();
-    let t_bits = CommitReturnFlags::TOUCHED_TOKENS.bits();
-    let f_bits = CommitReturnFlags::FULL_CHANGESET.bits();
-    // mutant-skip: replace \| with \^ in decode_batch_with_max_bytes
-    // `RESULTS` (`1`), `TOUCHED_TOKENS` (`2`), and `FULL_CHANGESET` (`4`) are distinct single-bit flags; `|` and `^` are identical.
-    let valid_mask = r_bits | t_bits | f_bits;
-    if (raw_flags & !valid_mask) != 0 {
-        return Err(ElmdbError::new(
-            ErrorCode::InvalidWireFrame,
-            format!("undefined CommitReturnFlags bits {raw_flags:#04x}"),
-        ));
-    }
-    let return_flags = CommitReturnFlags::from_bits(raw_flags);
     let op_count = r.read_u32()? as usize;
     if op_count > buf.len() {
         return Err(ElmdbError::new(ErrorCode::InvalidWireFrame, "corrupt batch op count"));
@@ -304,7 +254,7 @@ fn decode_batch_with_max_bytes(buf: &[u8], max_bytes: usize) -> Result<DecodedBa
     if r.pos != buf.len() {
         return Err(ElmdbError::new(ErrorCode::InvalidWireFrame, "trailing bytes in batch frame"));
     }
-    Ok(DecodedBatch { return_flags, ops })
+    Ok(ops)
 }
 
 fn write_u32(n: usize, out: &mut Vec<u8>) {
@@ -439,20 +389,15 @@ mod tests {
                 info: None,
             },
         ];
-        assert_eq!(CommitReturnFlags::RESULTS.union(CommitReturnFlags::RESULTS), CommitReturnFlags::RESULTS);
-        let flags = CommitReturnFlags::RESULTS.union(CommitReturnFlags::TOUCHED_TOKENS);
-        let bytes = encode_batch(flags, &ops);
-        let decoded = decode_batch(&bytes).unwrap();
-        assert_eq!(decoded.return_flags, flags);
-        assert_eq!(decoded.ops, ops);
+        assert_eq!(decode_batch(&encode_batch(&ops)).unwrap(), ops);
     }
 
     #[test]
     fn batch_distinguishes_missing_operations_from_an_excessive_count() {
-        let mut frame = encode_batch(CommitReturnFlags::NONE, &[]);
+        let mut frame = encode_batch(&[]);
         let len = frame.len() as u32;
         for (count, reason) in [(len, "EOF"), (len + 1, "op count")] {
-            frame[5..9].copy_from_slice(&count.to_le_bytes());
+            frame[4..8].copy_from_slice(&count.to_le_bytes());
             let err = decode_batch(&frame).unwrap_err();
             assert_eq!(err.code, ErrorCode::InvalidWireFrame);
             assert!(err.message.contains(reason), "{err}");
@@ -466,10 +411,9 @@ mod tests {
             external_id: Some("t1".into()),
             fields: vec![("n".into(), CanonicalValue::Int(7))],
         }];
-        let batch_bytes = encode_batch(CommitReturnFlags::NONE, &ops);
+        let batch_bytes = encode_batch(&ops);
         let expected_batch: &[u8] = &[
             b'E', b'W', b'B', b'1', // magic
-            0,    // return flags (u8)
             1, 0, 0, 0, // op count
             1, // OpTag::Create
             1, 0, 0, 0, b'T', // type_name
@@ -479,8 +423,7 @@ mod tests {
             0x03, 7, 0, 0, 0, 0, 0, 0, 0, // Int(7)
         ];
         assert_eq!(batch_bytes.as_slice(), expected_batch);
-        let decoded_batch = decode_batch(expected_batch).unwrap();
-        assert_eq!(decoded_batch.ops, ops);
+        assert_eq!(decode_batch(expected_batch).unwrap(), ops);
     }
 
     #[test]
@@ -500,31 +443,13 @@ mod tests {
                 fields: vec![("title".into(), CanonicalValue::String("x".into()))],
             },
         ];
-        let encoded = encode_batch(CommitReturnFlags::NONE, &ops);
-        let decoded = decode_batch(&encoded).unwrap();
-        assert_eq!(decoded.ops, ops);
+        let encoded = encode_batch(&ops);
         assert_eq!(MAX_WIRE_BATCH_BYTES, 256 * 1024 * 1024);
-        assert_eq!(decode_batch_with_max_bytes(&encoded, encoded.len()).unwrap().ops, ops);
+        assert_eq!(decode_batch_with_max_bytes(&encoded, encoded.len()).unwrap(), ops);
         assert_eq!(
             decode_batch_with_max_bytes(&encoded, encoded.len() - 1).unwrap_err().code,
             ErrorCode::InvalidWireFrame
         );
-    }
-
-    #[test]
-    fn return_flags_contain_what_they_were_made_of() {
-        use CommitReturnFlags as Flags;
-        let single = [Flags::RESULTS, Flags::TOUCHED_TOKENS, Flags::FULL_CHANGESET];
-        assert_eq!(single.map(Flags::bits), [1, 2, 4]);
-        for bits in 0..8 {
-            let flags = Flags::from_bits(bits);
-            for flag in single {
-                assert_eq!(flags.contains(flag), bits & flag.bits() != 0, "{flags:?} {flag:?}");
-            }
-            assert!(flags.contains(flags) && flags.contains(Flags::NONE));
-        }
-        // Part of a combination is not all of it.
-        assert!(!Flags::RESULTS.contains(Flags::RESULTS.union(Flags::FULL_CHANGESET)));
     }
 
     #[test]
@@ -557,21 +482,18 @@ mod tests {
         }
         // Each alone and all in one frame, where one that reads too much or too little spoils the next.
         for op in &ops {
-            let frame = encode_batch(CommitReturnFlags::NONE, std::slice::from_ref(op));
-            assert_eq!(decode_batch(&frame).unwrap().ops, std::slice::from_ref(op));
+            let frame = encode_batch(std::slice::from_ref(op));
+            assert_eq!(decode_batch(&frame).unwrap(), std::slice::from_ref(op));
         }
-        let frame = encode_batch(CommitReturnFlags::FULL_CHANGESET, &ops);
-        assert_eq!(
-            decode_batch(&frame).unwrap(),
-            DecodedBatch { return_flags: CommitReturnFlags::FULL_CHANGESET, ops }
-        );
+        let frame = encode_batch(&ops);
+        assert_eq!(decode_batch(&frame).unwrap(), ops);
 
         // An option is there or not. In these frames its tag is the last byte.
         for op in [
             WireOp::Unlink { source: slot(0), rel_kind: None, target: None },
             WireOp::Link { source: slot(0), rel_kind: "IN".into(), target: slot(1), weight: None, info: None },
         ] {
-            let mut frame = encode_batch(CommitReturnFlags::NONE, &[op]);
+            let mut frame = encode_batch(&[op]);
             *frame.last_mut().unwrap() = 2;
             assert_eq!(decode_batch(&frame).unwrap_err().code, ErrorCode::InvalidWireFrame);
         }

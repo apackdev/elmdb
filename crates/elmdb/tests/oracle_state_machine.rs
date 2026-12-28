@@ -23,8 +23,8 @@ use elmdb::protocol::{
     QueryAnswerBody, QueryFilter, QueryScore, QuerySource, QuerySpec, QueryStep, QueryTerminal, Schema,
 };
 use elmdb::{
-    BuildPolicy, CanonicalValue, CommitReturnFlags, Database, EdgeDir, EntityTarget, Error, ErrorCode, ExecBudgets,
-    OpenOptions, TransactOptions, TypeMask, WireOp, encode_batch,
+    BuildPolicy, CanonicalValue, Database, EdgeDir, EntityTarget, Error, ErrorCode, ExecBudgets, OpenOptions,
+    TransactOptions, TypeMask, WireOp, encode_batch,
 };
 use proptest::prelude::*;
 use proptest_state_machine::{ReferenceStateMachine, StateMachineTest, prop_state_machine};
@@ -722,7 +722,7 @@ impl StateMachineTest for OracleSut {
                         });
                     }
                 }
-                if ops.is_empty() { Ok(None) } else { Ok(Some(encode_batch(CommitReturnFlags::NONE, &ops))) }
+                if ops.is_empty() { Ok(None) } else { Ok(Some(encode_batch(&ops))) }
             }),
         )
         .unwrap();

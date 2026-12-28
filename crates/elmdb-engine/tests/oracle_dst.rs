@@ -9,7 +9,7 @@ use elmdb_engine::{
 use elmdb_hardwood::HardwoodKvStore;
 use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimRng};
 use elmdb_storage::{KvMut, KvStore, KvWrite};
-use elmdb_wire::{CanonicalValue, CommitReturnFlags, ElmdbError, EntityTarget, ErrorCode, WireOp, encode_batch};
+use elmdb_wire::{CanonicalValue, ElmdbError, EntityTarget, ErrorCode, WireOp, encode_batch};
 use tempfile::TempDir;
 
 fn sample_schema() -> RawSchema {
@@ -277,40 +277,37 @@ fn intra_batch_slot_create_plus_link_and_graph_constraints() {
 
     // Single binary wire frame: create Project (slot 0), Task A (slot 1), Task B (slot 2),
     // link Task A -> Project (IN_PROJECT), link Task A -> Task B (DEPENDS_ON)!
-    let frame = encode_batch(
-        CommitReturnFlags::RESULTS,
-        &[
-            WireOp::Create {
-                type_name: "Project".into(),
-                external_id: Some("Project-alpha".into()),
-                fields: vec![("name".into(), CanonicalValue::String("Alpha".into()))],
-            },
-            WireOp::Create {
-                type_name: "Task".into(),
-                external_id: Some("Task-a".into()),
-                fields: vec![("title".into(), CanonicalValue::String("A".into()))],
-            },
-            WireOp::Create {
-                type_name: "Task".into(),
-                external_id: Some("Task-b".into()),
-                fields: vec![("title".into(), CanonicalValue::String("B".into()))],
-            },
-            WireOp::Link {
-                source: EntityTarget::BatchSlot(1),
-                rel_kind: "IN_PROJECT".into(),
-                target: EntityTarget::BatchSlot(0),
-                weight: None,
-                info: None,
-            },
-            WireOp::Link {
-                source: EntityTarget::BatchSlot(1),
-                rel_kind: "DEPENDS_ON".into(),
-                target: EntityTarget::BatchSlot(2),
-                weight: Some(2.5f64.to_bits()),
-                info: None,
-            },
-        ],
-    );
+    let frame = encode_batch(&[
+        WireOp::Create {
+            type_name: "Project".into(),
+            external_id: Some("Project-alpha".into()),
+            fields: vec![("name".into(), CanonicalValue::String("Alpha".into()))],
+        },
+        WireOp::Create {
+            type_name: "Task".into(),
+            external_id: Some("Task-a".into()),
+            fields: vec![("title".into(), CanonicalValue::String("A".into()))],
+        },
+        WireOp::Create {
+            type_name: "Task".into(),
+            external_id: Some("Task-b".into()),
+            fields: vec![("title".into(), CanonicalValue::String("B".into()))],
+        },
+        WireOp::Link {
+            source: EntityTarget::BatchSlot(1),
+            rel_kind: "IN_PROJECT".into(),
+            target: EntityTarget::BatchSlot(0),
+            weight: None,
+            info: None,
+        },
+        WireOp::Link {
+            source: EntityTarget::BatchSlot(1),
+            rel_kind: "DEPENDS_ON".into(),
+            target: EntityTarget::BatchSlot(2),
+            weight: Some(2.5f64.to_bits()),
+            info: None,
+        },
+    ]);
     let outcome = engine.execute_wire_batch(&frame).unwrap();
     assert_eq!(outcome.created_ids, vec!["Project-alpha", "Task-a", "Task-b"]);
     assert_eq!(engine.relations_out("Task-a", Some("IN_PROJECT")).unwrap().len(), 1);

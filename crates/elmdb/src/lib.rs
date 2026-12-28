@@ -42,8 +42,7 @@ pub use elmdb_query::{
     TraverseSpec,
 };
 pub use elmdb_wire::{
-    CanonicalValue, CommitReturnFlags, ElmdbError as Error, EntityTarget, ErrorCode, Result, WireOp, decode_batch,
-    encode_batch,
+    CanonicalValue, ElmdbError as Error, EntityTarget, ErrorCode, Result, WireOp, decode_batch, encode_batch,
 };
 pub use protocol::{
     BackgroundFailures, BatchResult, CheckReport, DatabaseStats, DumpReport, Hit, IndexStatus, OpenReport, QueryAnswer,

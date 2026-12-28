@@ -54,7 +54,7 @@ export interface BatchWriter {
   /** The number of operations so far. */
   readonly length: number;
   /** The batch as bytes for `executeWireBatch()`. `engine.batch()` does this itself. */
-  encode(returnFlags?: number): Uint8Array;
+  encode(): Uint8Array;
 }
 
 const MAX_BATCH_INPUT_ARRAY_LEN = 1_000_000;
@@ -158,10 +158,8 @@ class WireBatchWriterImpl implements BatchWriter {
     return this.#inner.length;
   }
 
-  encode(returnFlags?: number): Uint8Array {
-    return wrapBuilderOp(() =>
-      returnFlags === undefined ? this.#inner.encode() : this.#inner.encode(returnFlags),
-    );
+  encode(): Uint8Array {
+    return wrapBuilderOp(() => this.#inner.encode());
   }
 }
 
@@ -226,12 +224,12 @@ export function runSyncCallback<TArg, TResult>(
  * Synchronously populates and encodes an atomic `elmdb-wire` binary batch.
  * Rejects Promises/thenables with `EarsError('ASYNC_CALLBACK_FORBIDDEN')`.
  */
-export function encodeBatch(fn: (batch: BatchWriter) => void, returnFlags?: number): Uint8Array {
+export function encodeBatch(fn: (batch: BatchWriter) => void): Uint8Array {
   const writer = createBatchWriter();
   runSyncCallback(
     fn,
     writer,
     'Batch callbacks must be synchronous (Promises and async callbacks are forbidden)',
   );
-  return writer.encode(returnFlags);
+  return writer.encode();
 }

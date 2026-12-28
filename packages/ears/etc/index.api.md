@@ -82,7 +82,7 @@ export { BatchSlot }
 export interface BatchWriter {
     create(typeName: string, fields: Record<string, unknown>, externalId?: string): BatchSlot;
     destroy(target: EntityTarget): this;
-    encode(returnFlags?: number): Uint8Array;
+    encode(): Uint8Array;
     readonly length: number;
     link(source: EntityTarget, relKind: string, target: EntityTarget, opts?: LinkOptions): this;
     patch(target: EntityTarget, fields: Record<string, unknown>): this;
@@ -469,7 +469,7 @@ export type EdgeDirection = 'out' | 'in' | 'both';
 export type EmbeddingVector = readonly number[] | Float32Array;
 
 // @public
-export function encodeBatch(fn: (batch: BatchWriter) => void, returnFlags?: number): Uint8Array;
+export function encodeBatch(fn: (batch: BatchWriter) => void): Uint8Array;
 
 // @public
 export interface EntityDeltaEvent {

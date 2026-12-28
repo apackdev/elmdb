@@ -483,6 +483,17 @@ test('a batch refuses its 1,000,001st value with a code, and the database refuse
   }
 });
 
+test('an array whose getter changes its length is written with the length it had', () => {
+  for (const change of [(/** @type {number[]} */ a) => a.push(9), (/** @type {number[]} */ a) => { a.length = 1; }]) {
+    const list = [1, 2];
+    Object.defineProperty(list, 0, { enumerable: true, get() { change(list); return 1; } });
+    const kept = list.length;
+    const [first, second, ...more] = /** @type {unknown[]} */ (decodeWireValue(encodeWireValue(list)));
+    assert.deepEqual([kept, first, more], [2, 1, []]);
+    assert.ok(second === 2 || second === null);
+  }
+});
+
 test('unlink needs all three arguments, and a missing one throws instead of removing more', () => {
   const b = new WireBatchBuilder();
   const missing = /** @type {any} */ (undefined);

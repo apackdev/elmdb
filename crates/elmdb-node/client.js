@@ -341,13 +341,15 @@ class WireWriter {
       return;
     }
     if (Array.isArray(value)) {
-      if (value.length > MAX_VALUES) throw limitError(`Array length ${value.length} exceeds maximum ${MAX_VALUES}`);
+      // A getter of an element can change the length.
+      const { length } = value;
+      if (length > MAX_VALUES) throw limitError(`Array length ${length} exceeds maximum ${MAX_VALUES}`);
       this.u8(10); // Array
       const lenPos = this.len;
       this.u32(0);
-      this.u32(value.length);
+      this.u32(length);
       const start = this.len;
-      for (let i = 0; i < value.length; i++) {
+      for (let i = 0; i < length; i++) {
         this.value(value[i], depth + 1);
       }
       this.patchU32(lenPos, this.len - start + 4);

@@ -376,14 +376,10 @@ fn random_unit(
         let at = rng.gen_range(dbs.len());
         let db = dbs[at];
         match rng.gen_range(16) {
-            0..=4 => tx.put(db, &key(rng), b"value")?,
+            0..=4 | 7 => tx.put(db, &key(rng), b"value")?,
             5 => tx.remove(db, &key(rng))?,
             6 => {
                 tx.del(db, &key(rng))?;
-            }
-            7 => {
-                let (start, end) = key_range(rng);
-                tx.delete_range(db, start.as_ref().map(Vec::as_slice), end.as_ref().map(Vec::as_slice))?;
             }
             8 => tx.truncate(db)?,
             9 => {

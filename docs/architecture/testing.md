@@ -330,7 +330,7 @@ above for current recovery evidence.
 
 - [Opt-in diagnostics](../../crates/elmdb/src/diagnostics.rs) emit one span per write, transaction or
   rebuild. Fields include outcome, elapsed time, error code and, where applicable, the durability flag
-  or index name. The `growths` field is omitted at zero. Entity values, IDs, query payloads and
+  or index name. Entity values, IDs, query payloads and
   filesystem paths stay out of these spans.
 - **Zero-cost default builds:** `cargo xtask check-diagnostics-off` proves default workspace builds do not depend on
   `tracing` in `elmdb`.

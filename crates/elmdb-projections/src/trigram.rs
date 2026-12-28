@@ -572,7 +572,7 @@ mod tests {
             (0..60).map(|i| create(format!("a{i}"), format!("Shared word{} straße", i % 7))).collect();
         engine.execute_batch(&ops).unwrap();
         // The rest are of another block of the bitmaps.
-        engine.restore_loaded_entities(&[], (1 << 16) - 20).unwrap();
+        engine.restore_staged_entity_batches((1 << 16) - 20, |apply| apply(&[])).unwrap();
         let mut ops: Vec<WireOp> = (0..60).map(|i| create(format!("b{i}"), format!("shared word{}", i % 5))).collect();
         ops.push(create("short".into(), "ab".into()));
         ops.push(create(

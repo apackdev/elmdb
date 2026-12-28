@@ -343,9 +343,7 @@ pub enum IndexKind {
         fields: Vec<FieldId>,
         unique: bool,
         store_ext_id: bool,
-        #[serde(default)]
         include: Vec<FieldId>,
-        #[serde(default)]
         preview_field: Option<(FieldId, u16)>,
     },
     Order {
@@ -540,10 +538,6 @@ impl TypeFieldLookup {
     }
 }
 
-fn yes() -> bool {
-    true
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TypeDef {
     pub id: TypeId,
@@ -551,7 +545,6 @@ pub struct TypeDef {
     pub archived: bool,
     pub additional_fields: bool,
     /// Whether `additional_fields` was ever on, so that stored entities may hold undeclared values.
-    #[serde(default = "yes")]
     pub may_hold_extras: bool,
     pub short_code: Option<String>,
     pub change_order: bool,

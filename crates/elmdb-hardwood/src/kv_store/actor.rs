@@ -240,13 +240,6 @@ pub(super) fn run_write_loop(
                 *overlay = txn.into_overlay();
                 reply.send(res);
             }
-            WriteCmd::DeleteRange { db, start, end, reply } => {
-                let ov = std::mem::take(overlay);
-                let mut txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, ov, commit_seq);
-                let res = txn.delete_range(db, ref_bound(&start), ref_bound(&end));
-                *overlay = txn.into_overlay();
-                reply.send(res);
-            }
             WriteCmd::BeginSavepoint { reply } => {
                 let ov_mark = overlay.checkpoint();
                 let next_depth = depth + 1;

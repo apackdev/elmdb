@@ -1335,37 +1335,6 @@ impl KvMut for SimRwTxn {
         snap.dirty = true;
         Ok(true)
     }
-
-    fn delete_range(&mut self, db: SubDbHandle, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<u64, StorageError> {
-        self.upgrade_if_lazy()?;
-        let snap = self.top_mut();
-        let sub = snap.dbs.get_mut(&db).ok_or(StorageError::InvalidSubDb { handle: db.raw() })?;
-        let lo = parse_sim_bound(sub.flags, start)?;
-        let hi = parse_sim_bound(sub.flags, end)?;
-        if sim_range_is_empty(&lo, &hi) {
-            return Ok(0);
-        }
-        let keys: Vec<SimKey> = sub.entries.range((lo, hi)).map(|(k, _)| k.clone()).collect();
-        if keys.is_empty() {
-            return Ok(0);
-        }
-        let tree_name = sub.name.clone();
-        let mut freed = 0usize;
-        for k in &keys {
-            if let Some(old) = sub.entries.remove(k) {
-                freed += k.as_bytes().len() + old.len();
-            }
-        }
-        snap.approx_bytes = snap.approx_bytes.saturating_sub(freed);
-        let is_feed = tree_name == "feed";
-        snap.pending_write_log.broad_trees.insert(tree_name);
-        if !is_feed {
-            snap.pending_broad_change = true;
-            snap.pending_point_keys.clear();
-        }
-        snap.dirty = true;
-        Ok(keys.len() as u64)
-    }
 }
 
 impl KvWrite for SimRwTxn {
@@ -2294,7 +2263,7 @@ mod tests {
         //    a non-conflicting external commit allows clean rebase upgrade, and a conflicting
         //    external commit fails upgrade with `StorageError::WriteConflict`.
         //    Also test `Bound::Excluded` range tracking (#249-#255), `record_full_tree` (`rank`) (#240),
-        //    and whole-tree mutation (`delete_range`) conflict (#243)!
+        //    and whole-tree mutation (`truncate`) conflict (#243)!
         let mut lazy_ok = store.begin_lazy_write().unwrap();
         let mut lazy_conflict = store.begin_lazy_write().unwrap();
         let mut lazy_range_conflict = store.begin_lazy_write().unwrap();
@@ -2348,11 +2317,11 @@ mod tests {
         assert!(matches!(lazy_full_tree.ensure_write_upgraded(), Err(StorageError::WriteConflict(_))));
         lazy_full_tree.abort();
 
-        // Whole-tree `delete_range` conflicts with a point read on `h0` even if no point_keys match (#243)
-        // AND accurately removes keys, returns deleted count, and reclaims `approx_bytes` (#397-#402)!
+        // `truncate` conflicts with a point read of its tree even if no point_keys match (#243), and with none of
+        // another tree. It gives back the `approx_bytes` of all keys and values (#397-#402).
         {
-            let mut lazy_vs_delrange = store.begin_lazy_write().unwrap();
-            assert_eq!(lazy_vs_delrange.get(h0, b"a").unwrap().as_deref(), Some(&b"1"[..]));
+            let mut lazy_elsewhere = store.begin_lazy_write().unwrap();
+            assert_eq!(lazy_elsewhere.get(h0, b"a").unwrap().as_deref(), Some(&b"1"[..]));
             let mut w_dr = store.begin_write().unwrap();
             let h_tmp = w_dr.open_subdb("dr_tree", DbFlags::DEFAULT).unwrap();
             w_dr.put(h_tmp, b"k1", &[b'x'; 256]).unwrap();
@@ -2368,11 +2337,8 @@ mod tests {
             assert!(matches!(w_dr2.commit_savepoint(1), Err(StorageError::SavepointMismatch { .. })));
             let sp_outer = w_dr2.begin_savepoint().unwrap();
             let sp_inner = w_dr2.begin_savepoint().unwrap();
-            let removed = w_dr2.delete_range(h_tmp, Bound::Included(b"k1"), Bound::Excluded(b"k3")).unwrap();
-            assert_eq!(removed, 2, "delete_range [k1, k3) must remove k1 and k2");
-            assert_eq!(w_dr2.get(h_tmp, b"k1").unwrap(), None);
-            assert_eq!(w_dr2.get(h_tmp, b"k2").unwrap(), None);
-            assert!(w_dr2.get(h_tmp, b"k3").unwrap().is_some());
+            w_dr2.truncate(h_tmp).unwrap();
+            assert_eq!(w_dr2.entries(h_tmp).unwrap(), 0);
             assert!(matches!(w_dr2.commit_savepoint(sp_outer), Err(StorageError::SavepointMismatch { .. })));
             w_dr2.commit_savepoint(sp_inner).unwrap();
             assert_eq!(w_dr2.savepoint_depth(), 1);
@@ -2381,14 +2347,14 @@ mod tests {
             let _ = w_dr2.commit().unwrap();
             assert_eq!(
                 bytes_before - store.inner.lock().mem_snap.approx_bytes,
-                2 * (2 + 256),
-                "delete_range must reclaim exact key+value approx_bytes"
+                3 * (2 + 256),
+                "truncate must reclaim exact key+value approx_bytes"
             );
 
             assert!(matches!(lazy_on_tmp.ensure_write_upgraded(), Err(StorageError::WriteConflict(_))));
             lazy_on_tmp.abort();
-            lazy_vs_delrange.ensure_write_upgraded().unwrap();
-            lazy_vs_delrange.abort();
+            lazy_elsewhere.ensure_write_upgraded().unwrap();
+            lazy_elsewhere.abort();
         }
 
         // Re-seed clean conflict scenario on `store` for `lazy_ok`, `lazy_conflict`, `lazy_range_conflict`:
@@ -2521,7 +2487,7 @@ mod tests {
             lazy_at_seed.abort();
         }
 
-        // 6. `TREE_FEED` (`"feed"`) `delete_range`, `truncate`, and `drop_subdb` must NOT mark
+        // 6. `TREE_FEED` (`"feed"`) `truncate` and `drop_subdb` must NOT mark
         //    `journal_changes_since` `has_broad_change = true` (whereas non-`"feed"` trees MUST).
         {
             let fstore = SimKvStore::new(SimKvConfig::default());
@@ -2537,15 +2503,7 @@ mod tests {
                 w.commit().unwrap().txnid
             };
 
-            // `delete_range`, `truncate`, `drop_subdb` on `"feed"` keep `has_broad_change == false` and preserve `meta` point keys:
-            {
-                let mut w = fstore.begin_write().unwrap();
-                let feed = w.open_subdb("feed", DbFlags::DEFAULT).unwrap();
-                let meta = w.open_subdb("meta", DbFlags::DEFAULT).unwrap();
-                w.put(meta, b"commit_seq", &1u64.to_le_bytes()).unwrap();
-                assert_eq!(w.delete_range(feed, Bound::Included(&b"f1"[..]), Bound::Excluded(&b"f2"[..])).unwrap(), 1);
-                w.commit().unwrap();
-            }
+            // `truncate` and `drop_subdb` on `"feed"` keep `has_broad_change == false` and preserve `meta` point keys:
             {
                 let mut w = fstore.begin_write().unwrap();
                 let feed = w.open_subdb("feed", DbFlags::DEFAULT).unwrap();
@@ -2562,20 +2520,20 @@ mod tests {
                 w.commit().unwrap();
             }
             let feed_commits = fstore.journal_changes_since(base).unwrap().unwrap();
-            assert_eq!(feed_commits.len(), 3);
+            assert_eq!(feed_commits.len(), 2);
             for c in &feed_commits {
                 assert!(!c.has_broad_change);
                 assert_eq!(c.point_keys, vec![("meta".to_owned(), b"commit_seq".to_vec())]);
             }
 
-            // `delete_range` on `"other"` MUST set `has_broad_change == true` and clear `point_keys`:
-            let before_other = feed_commits[2].txnid;
+            // `truncate` on `"other"` MUST set `has_broad_change == true` and clear `point_keys`:
+            let before_other = feed_commits[1].txnid;
             {
                 let mut w = fstore.begin_write().unwrap();
                 let other = w.open_subdb("other", DbFlags::DEFAULT).unwrap();
                 let meta = w.open_subdb("meta", DbFlags::DEFAULT).unwrap();
                 w.put(meta, b"commit_seq", &2u64.to_le_bytes()).unwrap();
-                assert_eq!(w.delete_range(other, Bound::Included(&b"o1"[..]), Bound::Unbounded).unwrap(), 2);
+                w.truncate(other).unwrap();
                 w.commit().unwrap();
             }
             let other_commits = fstore.journal_changes_since(before_other).unwrap().unwrap();

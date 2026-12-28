@@ -2,6 +2,15 @@ use super::*;
 use crate::catalog::{RawField, RawFieldKind, RawSchema, RawType};
 use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
 
+/// Loads `entities` as `dump::load` does. A failure can leave some of them behind.
+fn load_entities(
+    engine: &Engine<SimKvStore, SimClock>,
+    entities: &[LoadedEntitySpec],
+    next_entity_key: u64,
+) -> Result<()> {
+    engine.restore_staged_entity_batches(next_entity_key, |apply| apply(entities))
+}
+
 #[test]
 fn initialization_rechecks_the_store_after_another_consumer_commits() {
     let store = SimKvStore::new(SimKvConfig::default());
@@ -1075,10 +1084,6 @@ fn restore_archived_type_fields_set_null_sibling_ref_and_multi_field_tightening(
             ..Default::default()
         },
     );
-    s1.types
-        .insert("ArchA".into(), RawType { fields: BTreeMap::from([("f".into(), mk_str(true))]), ..Default::default() });
-    s1.types
-        .insert("ArchB".into(), RawType { fields: BTreeMap::from([("f".into(), mk_str(true))]), ..Default::default() });
     eng.set_schema(&s1).unwrap();
 
     // Create two Targets and a Holder referencing both (`r1 -> t1`, `r2 -> t2`).
@@ -1120,19 +1125,9 @@ fn restore_archived_type_fields_set_null_sibling_ref_and_multi_field_tightening(
     assert_eq!(h1.fields.get("r1"), Some(&CanonicalValue::Null));
     assert_eq!(h1.fields.get("r2"), Some(&CanonicalValue::String("t2".into())), "sibling ref must stay intact");
 
-    // Archive both ArchA and ArchB, then restore archived flag ONLY on ArchB.f (kills `== -> !=` on archived type name).
-    let mut s2 = s1.clone();
-    s2.types.remove("ArchA");
-    s2.types.remove("ArchB");
-    eng.set_schema(&s2).unwrap();
-    eng.restore_loaded_retired_fields(&[], &[], &[("ArchB".into(), "f".into())]).unwrap();
-    let sc = eng.schema();
-    assert!(!sc.type_by_name_any("ArchA").unwrap().fields()[0].archived);
-    assert!(sc.type_by_name_any("ArchB").unwrap().fields()[0].archived);
-
     // Tighten `opt_a` to required while leaving `opt_b` optional: `h1` has `opt_a` so tightening succeeds,
     // whereas tightening `opt_b` (missing on `h1`) fails validation (kills `f.id == nf.id` `== -> !=`).
-    let mut s3 = s2.clone();
+    let mut s3 = s1.clone();
     s3.types.get_mut("Holder").unwrap().fields.get_mut("opt_a").unwrap().optional = false;
     eng.set_schema(&s3).unwrap();
     let mut s4 = s3.clone();
@@ -2244,11 +2239,12 @@ fn stage1c2_commit_log_prev_seq_chain_trash_flags_preservation_and_unlink_archiv
     assert!(!pub_old, "historical disk epoch must report needs_publish = false");
     drop(ro_old_snap);
 
-    // 4. Verify `restore_loaded_entities` (`TrashTransition::Create` / `StampUnchanged`) in `--lib` tests.
+    // 4. Verify `restore_staged_entity_batches` (`TrashTransition::Create` / `StampUnchanged`) in `--lib` tests.
     let store2 = SimKvStore::new(SimKvConfig::default());
     let eng2 = Engine::open(store2, SimClock::new(2_000)).unwrap();
     eng2.set_schema(&raw).unwrap();
-    eng2.restore_loaded_entities(
+    load_entities(
+        &eng2,
         &[
             LoadedEntitySpec {
                 key: EntityKey(1),
@@ -2476,53 +2472,58 @@ fn stage1c2b_primary_integrity_bounds_and_restore_loaded_constraints() {
         .unwrap_err();
     assert_eq!(err_unlink.code, ErrorCode::Corrupted);
 
-    // 2. H7: `restore_loaded_entities` & `restore_loaded_relations` constraints.
-    let eng2 = open_sim("/sim-stage1c2b-h7");
-    eng2.set_schema(&schema).unwrap();
+    // 2. H7: `restore_staged_entity_batches` & `restore_loaded_relations` constraints.
+    let empty = || {
+        let engine = open_sim("/sim-stage1c2b-h7");
+        engine.set_schema(&schema).unwrap();
+        engine
+    };
 
     // Reject duplicate fields in `e.fields`:
-    let dup_err = eng2
-        .restore_loaded_entities(
-            &[LoadedEntitySpec {
-                key: EntityKey(1),
-                id: "dup-1".into(),
-                type_name: "Node".into(),
-                trashed: false,
-                created_at_ms: 1,
-                updated_at_ms: 1,
-                trashed_at_ms: 0,
-                fields: vec![
-                    ("req_str".into(), CanonicalValue::String("a".into())),
-                    ("req_str".into(), CanonicalValue::String("b".into())),
-                ],
-                extra: BTreeMap::new(),
-            }],
-            1,
-        )
-        .unwrap_err();
+    let dup_err = load_entities(
+        &empty(),
+        &[LoadedEntitySpec {
+            key: EntityKey(1),
+            id: "dup-1".into(),
+            type_name: "Node".into(),
+            trashed: false,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            trashed_at_ms: 0,
+            fields: vec![
+                ("req_str".into(), CanonicalValue::String("a".into())),
+                ("req_str".into(), CanonicalValue::String("b".into())),
+            ],
+            extra: BTreeMap::new(),
+        }],
+        1,
+    )
+    .unwrap_err();
     assert_eq!(dup_err.code, ErrorCode::ValidationFailed);
 
     // Reject `Null` on non-nullable field `req_str`:
-    let null_err = eng2
-        .restore_loaded_entities(
-            &[LoadedEntitySpec {
-                key: EntityKey(1),
-                id: "null-1".into(),
-                type_name: "Node".into(),
-                trashed: false,
-                created_at_ms: 1,
-                updated_at_ms: 1,
-                trashed_at_ms: 0,
-                fields: vec![("req_str".into(), CanonicalValue::Null)],
-                extra: BTreeMap::new(),
-            }],
-            1,
-        )
-        .unwrap_err();
+    let null_err = load_entities(
+        &empty(),
+        &[LoadedEntitySpec {
+            key: EntityKey(1),
+            id: "null-1".into(),
+            type_name: "Node".into(),
+            trashed: false,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            trashed_at_ms: 0,
+            fields: vec![("req_str".into(), CanonicalValue::Null)],
+            extra: BTreeMap::new(),
+        }],
+        1,
+    )
+    .unwrap_err();
     assert_eq!(null_err.code, ErrorCode::ValidationFailed);
 
     // Restore valid entities (including `Null` on nullable `ref_node`):
-    eng2.restore_loaded_entities(
+    let eng2 = empty();
+    load_entities(
+        &eng2,
         &[
             LoadedEntitySpec {
                 key: EntityKey(1),
@@ -2671,12 +2672,13 @@ fn stage1c2b_primary_integrity_bounds_and_restore_loaded_constraints() {
         ErrorCode::Corrupted
     );
 
-    // Also test `restore_loaded_entities` archived-field fallback (`or_else`) and `UnknownField`
+    // Also test `restore_staged_entity_batches` archived-field fallback (`or_else`) and `UnknownField`
     // (kills `.rev().find(|f| f.name == *fname)` `== -> !=`):
     let mut schema_arch_field = schema.clone();
     schema_arch_field.types.get_mut("Node").unwrap().fields.remove("req_str");
     eng2.set_schema(&schema_arch_field).unwrap();
-    eng2.restore_loaded_entities(
+    load_entities(
+        &eng2,
         &[LoadedEntitySpec {
             key: EntityKey(10),
             id: "arch-f".into(),
@@ -2696,7 +2698,8 @@ fn stage1c2b_primary_integrity_bounds_and_restore_loaded_constraints() {
         Some(&CanonicalValue::String("preserved".into()))
     );
     assert_eq!(
-        eng2.restore_loaded_entities(
+        load_entities(
+            &eng2,
             &[LoadedEntitySpec {
                 key: EntityKey(11),
                 id: "bad-f".into(),
@@ -3967,7 +3970,7 @@ fn stage_c_restore_loaded_dangling_ref_and_auto_id_hwm_unit_tests() {
             trashed_at_ms: 30,
         },
     ];
-    eng.restore_loaded_entities_with_options(&valid_entities, 2, true).unwrap();
+    load_entities(&eng, &valid_entities, 2).unwrap();
 
     // 3. `restore_loaded_auto_id_hwms` & `read_auto_id_hwms_in_txn` (`empty`, `UnknownType`, `cur.max(hwm)`):
     eng.restore_loaded_auto_id_hwms(&BTreeMap::new()).unwrap();
@@ -4546,7 +4549,6 @@ fn staged_entity_replay_requires_matching_id_type_and_trash_state() {
 
 #[test]
 fn restored_list_refs_enforce_target_type_and_later_policy_changes() {
-    let eng = Engine::open(SimKvStore::default(), SimClock::new(1)).unwrap();
     let schema = |on_delete| {
         let mut raw = RawSchema::default();
         raw.types.insert("Other".into(), RawType::default());
@@ -4560,7 +4562,12 @@ fn restored_list_refs_enforce_target_type_and_later_policy_changes() {
         );
         raw
     };
-    let (compiled, _) = eng.set_schema(&schema(OnDeletePolicy::AllowDangling)).unwrap();
+    let empty = || {
+        let eng = Engine::open(SimKvStore::default(), SimClock::new(1)).unwrap();
+        let (compiled, _) = eng.set_schema(&schema(OnDeletePolicy::AllowDangling)).unwrap();
+        (eng, compiled)
+    };
+    let (eng, compiled) = empty();
     let peers = compiled.type_by_name("Node").unwrap().field_by_name("peers").unwrap().id;
     let entity = |key, id: &str, ty: &str| LoadedEntitySpec {
         key: EntityKey(key),
@@ -4575,9 +4582,9 @@ fn restored_list_refs_enforce_target_type_and_later_policy_changes() {
     };
     let mut entities = [entity(1, "source", "Node"), entity(2, "target", "Other")];
     entities[0].fields.push(("peers".into(), CanonicalValue::Array(vec![CanonicalValue::String("target".into())])));
-    assert_eq!(eng.restore_loaded_entities(&entities, 2).unwrap_err().code, ErrorCode::ValidationFailed);
+    assert_eq!(load_entities(&empty().0, &entities, 2).unwrap_err().code, ErrorCode::ValidationFailed);
     entities[1].type_name = "Node".into();
-    eng.restore_loaded_entities(&entities, 2).unwrap();
+    load_entities(&eng, &entities, 2).unwrap();
 
     // Destroy uses the reverse reference index populated by restore to mark the list element dangling.
     eng.execute_batch(&[WireOp::Destroy { target: EntityTarget::ExternalId("target".into()) }]).unwrap();

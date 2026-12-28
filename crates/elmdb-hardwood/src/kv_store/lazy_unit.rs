@@ -571,16 +571,6 @@ pub(super) fn run_lazy_unit_loop(
                 });
                 reply.send(res);
             }
-            WriteCmd::DeleteRange { db, start, end, reply } => {
-                let res = state.run_write_storage(|tx, ov, cseq| {
-                    let owned_ov = std::mem::take(ov);
-                    let mut txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, owned_ov, cseq);
-                    let out = txn.delete_range(db, ref_bound(&start), ref_bound(&end));
-                    *ov = txn.into_overlay();
-                    out
-                });
-                reply.send(res);
-            }
             WriteCmd::AdvanceCursor { name, expected, spec, reply } => {
                 let res = state.run_write_hw(|tx| advance_cursor_in_unit(tx, &name, expected.as_ref(), &spec, issued));
                 reply.send(res);

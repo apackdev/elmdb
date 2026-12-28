@@ -84,14 +84,12 @@ fn engine_never_installs_collector_and_installed_collector_hears_every_operation
     assert_eq!(txns.len(), 1, "nested savepoint must not emit a duplicate transact span");
     assert_eq!(txns[0].field("durable"), "false");
     assert_eq!(txns[0].field(names::OUTCOME), "committed");
-    assert!(!txns[0].has(names::GROWTHS));
     assert!(txns[0].has(names::ELAPSED_US));
 
     let writes = named(names::WRITE);
     assert_eq!(writes.len(), 1);
     assert_eq!(writes[0].field("durable"), "false");
     assert_eq!(writes[0].field(names::OUTCOME), "committed");
-    assert!(!writes[0].has(names::GROWTHS));
     assert!(writes[0].has(names::ELAPSED_US));
 
     let rebuilds = named(names::REBUILD);
@@ -154,7 +152,5 @@ fn engine_never_installs_collector_and_installed_collector_hears_every_operation
     assert_eq!(txns.len(), 1);
     assert_eq!(txns[0].field("durable"), "true");
     assert_eq!(txns[0].field(names::OUTCOME), "durable");
-    // Hardwood auto-expands without fixed-mmap MapFull retries, so `growths` is omitted (0).
-    assert!(txns[0].0.get(names::GROWTHS).is_none(), "hardwood should not record LMDB map growths: {}", txns[0].0);
     db.close().unwrap();
 }

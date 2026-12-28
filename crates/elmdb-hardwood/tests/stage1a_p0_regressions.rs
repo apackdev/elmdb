@@ -177,52 +177,6 @@ fn p0_2_sync_seq_verifies_requested_commit_and_rejects_wrong_epoch() {
 }
 
 #[test]
-fn h1_write_txn_delete_range_deletes_half_open_bounds() {
-    use std::ops::Bound;
-
-    let dir = tempdir().expect("tempdir");
-    let store = HardwoodKvStore::open(dir.path(), false).expect("open");
-
-    let sub = {
-        let mut tx = store.begin_write().expect("seed");
-        let sub = KvMut::open_subdb(&mut tx, "entities", DbFlags::DEFAULT).expect("entities");
-        for k in [b"a", b"b", b"c", b"d", b"e"] {
-            KvMut::put(&mut tx, sub, k, k).expect("put");
-        }
-        tx.commit().expect("commit seed");
-        sub
-    };
-
-    {
-        let mut tx = store.begin_write().expect("delete_range tx");
-        let deleted = KvMut::delete_range(&mut tx, sub, Bound::Included(&b"b"[..]), Bound::Excluded(&b"d"[..]))
-            .expect("delete_range [b, d)");
-        assert_eq!(deleted, 2);
-        // Empty/inverted range deletes 0.
-        assert_eq!(
-            KvMut::delete_range(&mut tx, sub, Bound::Included(&b"d"[..]), Bound::Excluded(&b"b"[..]))
-                .expect("inverted"),
-            0
-        );
-        tx.commit().expect("commit delete_range");
-    }
-
-    let remaining = store
-        .with_read(|r| {
-            let mut out = Vec::new();
-            for k in [b"a", b"b", b"c", b"d", b"e"] {
-                if r.get(sub, k)?.is_some() {
-                    out.push(k.to_vec());
-                }
-            }
-            Ok::<_, StorageError>(out)
-        })
-        .expect("verify");
-    assert_eq!(remaining, vec![b"a".to_vec(), b"d".to_vec(), b"e".to_vec()]);
-    store.close();
-}
-
-#[test]
 fn p1_4_concurrent_close_waits_for_shutdown_latch() {
     run_with_timeout(Duration::from_secs(5), || {
         let dir = tempdir().expect("tempdir");

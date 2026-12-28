@@ -447,11 +447,11 @@ that it is longer than its preview. Then the largest fields go.
 
 The sort key is what ICU's collator gives, at most 240 bytes. In it `00` becomes `00 FF`, and `00 00` ends it.
 
-The stamp is a SHA-256 over the name of the collator's version, the locale, the version of this layout, the limit of 240 and
-the sort keys of 24 test strings (`compute_stamp`). So it changes when the collator would order differently. An index whose
-stamp differs is not read. Opening for writing marks it `Rebuilding`, and index maintenance rebuilds it. An index with no
-records, of a type with no entities, only gets the new stamp (`mark_mismatched_order_indexes_rebuilding` in
-[registry.rs](../../crates/elmdb-projections/src/registry.rs)).
+The stamp is a SHA-256 over the versions of the collator and of its CLDR data, the locale, the version of this layout, the
+limit of 240 and the sort keys of 24 test strings (`compute_stamp`). So it changes when the collator would order
+differently. An index whose stamp differs is not read. Opening for writing marks it `Rebuilding`, and index maintenance
+rebuilds it. An index with no records, of a type with no entities, only gets the new stamp
+(`mark_mismatched_order_indexes_rebuilding` in [registry.rs](../../crates/elmdb-projections/src/registry.rs)).
 
 ### 8.5 Text
 

@@ -326,6 +326,7 @@ dependencies = [
  "elmdb-storage",
  "elmdb-wire",
  "icu_collator",
+ "icu_collator_data",
  "icu_locale_core",
  "libm",
  "roaring",

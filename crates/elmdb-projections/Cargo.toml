@@ -15,6 +15,7 @@ elmdb-engine.workspace = true
 elmdb-storage.workspace = true
 elmdb-wire.workspace = true
 icu_collator.workspace = true
+icu_collator_data.workspace = true
 icu_locale_core.workspace = true
 libm.workspace = true
 roaring.workspace = true

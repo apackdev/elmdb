@@ -18,6 +18,8 @@ const TYPED_ARRAY_TAG_GETTER = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO
 const TYPED_ARRAY_BUFFER_GETTER = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, 'buffer')?.get;
 const TYPED_ARRAY_BYTE_OFFSET_GETTER = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, 'byteOffset')?.get;
 const TYPED_ARRAY_BYTE_LENGTH_GETTER = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, 'byteLength')?.get;
+/** Throws for a view that lies outside its buffer, which has shrunk or been transferred. `byteLength` is 0 for one. */
+const TYPED_ARRAY_KEYS = TYPED_ARRAY_PROTO.keys;
 const DATE_GET_TIME = Date.prototype.getTime;
 /**
  * Node's own type checks (Node 20.16 and 22.3 and later). They answer for any value without running its code. Elsewhere
@@ -49,6 +51,7 @@ function asRealUint8Array(v) {
     const buffer = /** @type {ArrayBufferLike} */ (TYPED_ARRAY_BUFFER_GETTER.call(v));
     const byteOffset = /** @type {number} */ (TYPED_ARRAY_BYTE_OFFSET_GETTER.call(v));
     const byteLength = /** @type {number} */ (TYPED_ARRAY_BYTE_LENGTH_GETTER.call(v));
+    if (byteLength === 0) TYPED_ARRAY_KEYS.call(v);
     return new Uint8Array(buffer, byteOffset, byteLength);
   } catch {
     return null;

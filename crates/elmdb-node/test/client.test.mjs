@@ -494,6 +494,21 @@ test('an array whose getter changes its length is written with the length it had
   }
 });
 
+test('a view whose buffer shrank or was transferred is refused, and an empty one is not', () => {
+  // TypeScript's ES2022 library knows no buffer that can be resized.
+  const buffer = new /** @type {any} */ (ArrayBuffer)(8, { maxByteLength: 8 });
+  const [fixed, tracking] = [new Uint8Array(buffer, 2, 4), new Uint8Array(buffer, 2)];
+  buffer.resize(4);
+  assert.throws(() => encodeWireValue(fixed), /Unsupported value type/);
+  assert.equal(/** @type {Uint8Array} */ (decodeWireValue(encodeWireValue(tracking))).length, 2);
+  buffer.resize(1);
+  assert.throws(() => encodeWireValue(tracking), /Unsupported value type/);
+  const moved = new Uint8Array(4);
+  structuredClone(moved.buffer, { transfer: [moved.buffer] });
+  assert.throws(() => encodeWireValue(moved), /Unsupported value type/);
+  assert.deepEqual(decodeWireValue(encodeWireValue(new Uint8Array(0))), new Uint8Array(0));
+});
+
 test('unlink needs all three arguments, and a missing one throws instead of removing more', () => {
   const b = new WireBatchBuilder();
   const missing = /** @type {any} */ (undefined);

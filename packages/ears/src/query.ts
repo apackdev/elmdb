@@ -35,7 +35,7 @@ import {
 } from './options.ts';
 import type { WatchHandle, WatchOptions, WatchPump, UnindexedWalkWarning } from './watch.ts';
 
-const TYPED_ARRAY_PROTO = Object.getPrototypeOf(Uint8Array.prototype) as object;
+const TYPED_ARRAY_PROTO = Object.getPrototypeOf(Uint8Array.prototype) as Pick<Uint8Array, 'keys'>;
 const TYPED_ARRAY_TAG_GETTER = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, Symbol.toStringTag)?.get;
 const TYPED_ARRAY_BUFFER_GETTER = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, 'buffer')?.get;
 const TYPED_ARRAY_BYTE_OFFSET_GETTER = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, 'byteOffset')?.get;
@@ -78,6 +78,8 @@ function typedArrayMemory(value: unknown, tag: string): [ArrayBufferLike, number
     const buffer = TYPED_ARRAY_BUFFER_GETTER.call(value) as ArrayBufferLike;
     const byteOffset = TYPED_ARRAY_BYTE_OFFSET_GETTER.call(value) as number;
     const byteLength = TYPED_ARRAY_BYTE_LENGTH_GETTER.call(value) as number;
+    // Throws for a view that lies outside its buffer, which has shrunk or been transferred. Its length reads as 0.
+    if (byteLength === 0) TYPED_ARRAY_PROTO.keys.call(value);
     return [buffer, byteOffset, byteLength];
   } catch {
     return null;

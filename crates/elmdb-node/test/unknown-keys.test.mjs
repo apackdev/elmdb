@@ -87,13 +87,14 @@ test('a misspelled open option is refused instead of opening the database anothe
   Database.open(join(dir, 'y'), /** @type {any} */ ({ readonly: undefined, unsafeTestNoSync: true })).close();
 });
 
-test('options that are no object are refused, not read as an object without keys', async (t) => {
+test('options that are no plain object are refused, not read as an object without keys', async (t) => {
   const { db, dir } = open(t);
   let ran = 0;
   const run = () => { ran += 1; };
   const spec = /** @type {any} */ ({ source: { kind: 'type', typeName: 'User' } });
-  const refused = (/** @type {string} */ name) => refusal('INVALID_ARGUMENT', /** @type {any} */ (undefined), new RegExp(`the ${name} must be an object`));
-  for (const options of /** @type {any[]} */ ([true, 'readOnly', 1, 1n, Symbol('readOnly'), () => {}, [], [{ readOnly: true }]])) {
+  const refused = (/** @type {string} */ name) => refusal('INVALID_ARGUMENT', /** @type {any} */ (undefined), new RegExp(`the ${name} must be a plain object`));
+  const notPlain = [new Map([['readOnly', true]]), new Date(), Object.create({ readonly: true }), new (class { readOnly = true; })()];
+  for (const options of /** @type {any[]} */ ([true, 'readOnly', 1, 1n, Symbol('readOnly'), () => {}, [], [{ readOnly: true }], ...notPlain])) {
     assert.throws(() => Database.open(join(dir, 'x'), options), refused('open options'));
     await assert.rejects(async () => Database.openAsync(join(dir, 'x'), options), refused('open options'));
     assert.throws(() => db.transact(run, options), refused('transact options'));

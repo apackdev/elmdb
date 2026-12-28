@@ -1,4 +1,4 @@
-use crate::codec::{get_own_prop_raw, own_keys, strict_raw_str};
+use crate::codec::{get_own_prop_raw, is_plain_js_object, own_keys, strict_raw_str};
 use crate::js_tree::extract_bounded_array;
 use crate::query_parse::parse_schema_js;
 use crate::*;
@@ -38,8 +38,9 @@ impl<Args: JsValuesTupleIntoVec, Return> FromNapiValue for Callback<'_, Args, Re
     }
 }
 
-/// Refuses what is not an object, which napi-rs takes as one without keys, so that `true` or `'readOnly'` would open a
-/// database for writing. Refuses an object with a key that is not one of `known` too, unless its value is `undefined`.
+/// Refuses what is not a plain object, which napi-rs takes as one without keys, so that `true`, `'readOnly'` or
+/// `new Map([['readOnly', true]])` would open a database for writing. Refuses an object with a key that is not one of
+/// `known` too, unless its value is `undefined`.
 fn refuse_unknown_keys(
     raw_env: napi::sys::napi_env,
     raw_val: napi::sys::napi_value,
@@ -56,8 +57,9 @@ fn refuse_unknown_keys(
         || array_st != napi::sys::Status::napi_ok
         || vtype != napi::sys::ValueType::napi_object
         || is_array
+        || !is_plain_js_object(raw_env, raw_val)?
     {
-        return Err(bad_arg(format!("the {owner} must be an object")));
+        return Err(bad_arg(format!("the {owner} must be a plain object")));
     }
     let keys = own_keys(raw_env, raw_val)?;
     extract_bounded_array(raw_env, keys, MAX_JS_JSON_NODES, owner, |env, key| {

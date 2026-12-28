@@ -361,3 +361,16 @@ test('deeply nested arguments do not end the process when the stack is nearly us
   const ran = spawnSync(process.execPath, ['--gc-interval=40', child, dir], { encoding: 'utf8' });
   assert.deepEqual([ran.status, ran.signal], [0, null], ran.stderr);
 });
+
+test('a Float16Array is no Uint8Array', { skip: typeof globalThis.Float16Array === 'undefined' }, (t) => {
+  const { db } = makeTempDb(t);
+  const Float16 = /** @type {any} */ (globalThis).Float16Array;
+  const refused = (err) => err.code === 'INVALID_ARGUMENT';
+  const frame = buildWireBatch((b) => { b.create('Note', { title: 'x' }, 'n1'); });
+  const padded = new Uint8Array(frame.length * 2);
+  padded.set(frame);
+  assert.throws(() => db.executeWireBatch(new Float16(padded.buffer, 0, frame.length)), refused);
+  assert.equal(db.get('n1'), null);
+  const expr = { op: 'eq', field: 'meta', value: new Float16([1, 2]) };
+  assert.throws(() => db.query({ source: { kind: 'type', typeName: 'Note' }, steps: [{ kind: 'filter', expr }], terminal: { kind: 'ids' } }), refused);
+});

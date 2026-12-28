@@ -211,7 +211,8 @@ fn typed_array(raw_env: napi::sys::napi_env, raw_val: napi::sys::napi_value) -> 
     if !is_typed_array {
         return Ok(None);
     }
-    let mut kind = napi::sys::TypedarrayType::uint8_array;
+    // Node leaves `kind` as it is for a type that it has no number for, as 24.11 to 24.13 do with `Float16Array`.
+    let mut kind = napi::sys::napi_typedarray_type::MAX;
     let mut len = 0usize;
     let mut data = std::ptr::null_mut();
     let mut buffer = std::ptr::null_mut();

@@ -1348,7 +1348,7 @@ fn hnsw_boundary_mutants_killed() {
     txn.put(db_beam, &node_key(1), &n1.encode()).unwrap();
     txn.put(db_beam, &node_key(2), &n2.encode()).unwrap();
     let q = PreparedQuery::new(&[1.0, 0.0, 0.0, 0.0]);
-    let beam = search_layer_beam(&txn, db_beam, &q, 0, 1, 0).unwrap();
+    let beam = search_layer_beam(&txn, db_beam, &q, 0, 1, 0, &mut ScanBudget::unbounded()).unwrap();
     assert_eq!(beam.len(), 1);
     assert_eq!(beam[0].id, 0, "d == worst_now at full ef must not expand equal-distance neighbor");
     drop(txn);
@@ -1614,9 +1614,9 @@ fn hnsw_comprehensive_mutant_killers() {
     assert_eq!(g_id, 2, "greedy_search_layer must take strictly closer node 2, not equal-dist node 1");
     assert!(g_dist < 0.5 && g_dist > 0.3);
 
-    let b1 = search_layer_beam(&ro, db, &q, 10, 1, 0).unwrap();
+    let b1 = search_layer_beam(&ro, db, &q, 10, 1, 0, budget).unwrap();
     assert_eq!(b1.iter().map(|r| r.id).collect::<Vec<_>>(), vec![12], "ef=1 must early-stop before expanding 11");
-    let b2 = search_layer_beam(&ro, db, &q, 10, 2, 0).unwrap();
+    let b2 = search_layer_beam(&ro, db, &q, 10, 2, 0, budget).unwrap();
     assert_eq!(b2.iter().map(|r| r.id).collect::<Vec<_>>(), vec![13, 12], "ef=2 must keep exact 2 closest");
 
     // Filtered beam: entry 10 is tombstoned (kills query.rs:289 `&& -> ||`), ef=1 early-stops before 11 (kills 308)!
@@ -3458,6 +3458,52 @@ fn write_chain(store: &SimKvStore, vectors: &[(EntityKey, u32, [f32; 4], bool)])
     w.put(db, &[TAG_META], &meta.encode()).unwrap();
     w.commit().unwrap();
     (dbs, def, db)
+}
+
+/// The nearest node on an upper layer can be a dead end, with the way to a nearer one through its neighbor.
+#[test]
+fn the_descent_goes_on_from_more_than_the_nearest_node() {
+    let store = SimKvStore::new(SimKvConfig::default());
+    let mut w = store.begin_write().unwrap();
+    let db = w.open_subdb("graph", DbFlags::DEFAULT).unwrap();
+    // The first part of each vector is its similarity to the query. The links are those of layers 2 and 1.
+    let nodes: [(f32, [&[u32]; 2]); 6] = [
+        (0.0, [&[1], &[]]),
+        (0.1, [&[], &[2, 3]]),
+        (0.5, [&[], &[]]),
+        (0.4, [&[], &[4]]),
+        (0.8, [&[], &[]]),
+        (0.9, [&[], &[]]),
+    ];
+    for (id, (similarity, [layer_2, layer_1])) in (0u32..).zip(nodes) {
+        let node = PackedHnswNode {
+            entity: EntityKey(u64::from(id) + 1),
+            chunk: 0,
+            vec_gen: 1,
+            level: 2,
+            shared: false,
+            parent: None,
+            children: 0,
+            vec: QuantVec::from_f32(&[similarity, (1.0 - similarity * similarity).sqrt()], Quantization::F32),
+            // The lowest layer leads to a nearer one yet, which is not for the descent.
+            neighbors: vec![vec![5], layer_1.to_vec(), layer_2.to_vec()],
+        };
+        w.put(db, &node_key(id), &node.encode()).unwrap();
+    }
+    w.commit().unwrap();
+    let ro = store.begin_read().unwrap();
+    let q = PreparedQuery::new(&[1.0, 0.0]);
+    let mut used = 0;
+    let budget = &mut ScanBudget::new(&mut used, usize::MAX, None);
+    assert_eq!(descend(&ro, db, &q, 0, 2, budget).unwrap(), 4);
+    assert_eq!(descend(&ro, db, &q, 0, 1, budget).unwrap(), 0, "node 0 has no link on layer 1");
+    assert_eq!(descend(&ro, db, &q, 1, 0, budget).unwrap(), 1);
+    assert_eq!(budget.used(), 4 * 48, "one charge for each node that it met");
+    let no_room = &mut ScanBudget::new(&mut used, 47, None);
+    assert_eq!(descend(&ro, db, &q, 0, 2, no_room).unwrap_err().code, ErrorCode::ResourceLimit);
+    let stop = std::sync::atomic::AtomicBool::new(true);
+    let cancelled = &mut ScanBudget::new(&mut used, usize::MAX, Some(&stop));
+    assert_eq!(descend(&ro, db, &q, 0, 2, cancelled).unwrap_err().code, ErrorCode::Cancelled);
 }
 
 /// The limit counts entities, and only those that the filter lets through.

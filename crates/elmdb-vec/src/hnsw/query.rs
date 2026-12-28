@@ -235,27 +235,14 @@ pub(super) fn greedy_search_layer<R: KvRead>(
     txn: &R,
     db: SubDbHandle,
     q: &PreparedQuery,
-    curr_id: u32,
-    curr_dist: f32,
-    layer: usize,
-) -> Result<(u32, f32)> {
-    greedy_search_layer_budgeted(txn, db, q, curr_id, curr_dist, layer, &ScanBudget::unbounded())
-}
-
-fn greedy_search_layer_budgeted<R: KvRead>(
-    txn: &R,
-    db: SubDbHandle,
-    q: &PreparedQuery,
     mut curr_id: u32,
     mut curr_dist: f32,
     layer: usize,
-    budget: &ScanBudget<'_>,
 ) -> Result<(u32, f32)> {
     let dims = q.dims();
     let mut nids: Vec<u32> = Vec::with_capacity(HNSW_M0);
     let mut nkeys: Vec<[u8; 5]> = Vec::with_capacity(HNSW_M0);
     loop {
-        budget.check_cancel()?;
         nids.clear();
         with_borrowed_node(txn, db, curr_id, dims, |node| {
             nids.extend(node.layer_neighbors(layer));
@@ -297,7 +284,10 @@ pub(super) fn search_layer_beam<R: KvRead>(
     entry_id: u32,
     ef: usize,
     layer: usize,
+    budget: &mut ScanBudget<'_>,
 ) -> Result<Vec<DistNode>> {
+    // The visited set and the two heaps.
+    const VISIT_BYTES: usize = 48;
     let dims = q.dims();
     let ef = ef.max(1);
     let ep_dist = with_borrowed_node(txn, db, entry_id, dims, |ep_node| {
@@ -316,6 +306,7 @@ pub(super) fn search_layer_beam<R: KvRead>(
     let mut nids: Vec<u32> = Vec::with_capacity(HNSW_M0);
     let mut nkeys: Vec<[u8; 5]> = Vec::with_capacity(HNSW_M0);
     while let Some(MinDistNode(curr)) = candidates.pop() {
+        budget.check_cancel()?;
         let worst = results.peek().map_or(f32::INFINITY, |r| r.dist);
         if curr.dist > worst && results.len() >= ef {
             break;
@@ -332,6 +323,7 @@ pub(super) fn search_layer_beam<R: KvRead>(
         if nids.is_empty() {
             continue;
         }
+        budget.charge(nids.len() * VISIT_BYTES)?;
         nids.sort_unstable();
         nkeys.clear();
         for &nid in &nids {
@@ -359,6 +351,28 @@ pub(super) fn search_layer_beam<R: KvRead>(
     let mut out = results.into_vec();
     out.sort_by(|a, b| a.dist.total_cmp(&b.dist).then_with(|| a.id.cmp(&b.id)));
     Ok(out)
+}
+
+/// How many nodes a search follows on each layer above the lowest. Few links lead from one tight topic to another, so
+/// a search that follows only the nearest node stays in the topic that it enters first.
+const DESCENT_WIDTH: usize = 8;
+
+/// Where the search of the lowest layer starts: the nearest node that the layers above it lead to.
+pub(super) fn descend<R: KvRead>(
+    txn: &R,
+    db: SubDbHandle,
+    q: &PreparedQuery,
+    entry_point: u32,
+    max_level: usize,
+    budget: &mut ScanBudget<'_>,
+) -> Result<u32> {
+    let mut nearest = entry_point;
+    for layer in (1..=max_level).rev() {
+        if let Some(found) = search_layer_beam(txn, db, q, nearest, DESCENT_WIDTH, layer, budget)?.first() {
+            nearest = found.id;
+        }
+    }
+    Ok(nearest)
 }
 
 /// Layer-0 HNSW beam search with **ACORN-style predicate-aware 2-hop expansion**, selectivity-adaptive
@@ -1069,15 +1083,7 @@ fn search_near_inner<R: KvRead>(
     if let Some(ep_id) = meta.graph.entry_point {
         let before_beam = budget.used();
         budget.charge(HNSW_M0 * (size_of::<u32>() + size_of::<[u8; 5]>()))?;
-        let mut curr_id = ep_id;
-        let mut curr_dist = with_borrowed_node(txn, db, ep_id, dims, |ep_node| {
-            Ok(cosine_distance_prepared_vs_quant_ref(&q, ep_node.vec))
-        })?;
-        for l in (1..=meta.graph.max_level as usize).rev() {
-            let (nid, nd) = greedy_search_layer_budgeted(txn, db, &q, curr_id, curr_dist, l, budget)?;
-            curr_id = nid;
-            curr_dist = nd;
-        }
+        let curr_id = descend(txn, db, &q, ep_id, meta.graph.max_level as usize, budget)?;
         let beam = search_layer_beam_filtered(
             txn,
             db,

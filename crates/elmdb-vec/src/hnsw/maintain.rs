@@ -684,7 +684,15 @@ pub(super) fn insert_hnsw_node<W: KvMut>(
     // Phase 2: Beam search from `min(level, max_level)` down to 0, choosing neighbors on each layer.
     let top_connect = (level as usize).min(max_l);
     for l in (0..=top_connect).rev() {
-        let cands = search_layer_beam(txn, db, &q, curr_id, HNSW_EF_CONSTRUCTION, l)?;
+        let cands = search_layer_beam(
+            txn,
+            db,
+            &q,
+            curr_id,
+            HNSW_EF_CONSTRUCTION,
+            l,
+            &mut elmdb_projections::ScanBudget::unbounded(),
+        )?;
         if let Some(best) = cands.first() {
             curr_id = best.id;
         }

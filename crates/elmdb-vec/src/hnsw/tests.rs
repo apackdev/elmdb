@@ -3508,9 +3508,9 @@ fn a_search_finds_what_lies_beyond_a_crowd_it_can_not_return() {
     }
 }
 
-/// A search that has all it asked for stops at the limit with what it has, and compares nothing else.
+/// A search that leaves a node out has not seen what is behind it, however many hits it has.
 #[test]
-fn a_full_beam_is_the_answer_at_the_visit_limit() {
+fn a_search_gives_up_only_if_its_limit_leaves_a_node_out() {
     let store = SimKvStore::new(SimKvConfig::default());
     // Every node is nearer than the one before, so a search would go on to the last one.
     let vectors: Vec<_> = (0..400).map(|i| (EntityKey(i + 1), 0, [i as f32, 400.0, 0.0, 0.0], true)).collect();
@@ -3522,12 +3522,12 @@ fn a_full_beam_is_the_answer_at_the_visit_limit() {
         search_layer_beam_filtered_with_caps(&ro, db, &q, 0, ef, max_visits, 0, 0, None, true, false, &mut budget)
             .unwrap()
     };
-    let full = search(4, 60);
-    assert_eq!((full.hits.len(), full.gave_up), (4, false));
-    let short = search(100, 60);
-    assert_eq!((short.hits.len(), short.gave_up), (60, true));
-    let all = search(500, 500);
-    assert_eq!((all.hits.len(), all.gave_up), (400, false));
+    for (ef, max_visits, hits, gave_up) in
+        [(4, 60, 4, true), (100, 60, 60, true), (4, 399, 4, true), (4, 400, 4, false), (500, 500, 400, false)]
+    {
+        let beam = search(ef, max_visits);
+        assert_eq!((beam.hits.len(), beam.gave_up), (hits, gave_up), "{ef} of {max_visits}");
+    }
 }
 
 /// Of the chunks of an entity, those that quantization can't tell from its hit are compared exactly too.

@@ -369,8 +369,8 @@ pub(super) struct Beam {
     pub(super) hits: Vec<(EntityKey, u32, f32)>,
     /// With one hit per entity: its other chunks that may be as near as its hit, for all that quantized vectors tell.
     pub(super) close_chunks: Vec<(EntityKey, u32, f32)>,
-    /// It reached its limit of visited nodes with fewer than `ef` hits. The nodes around the query were dead,
-    /// filtered out or chunks of a few entities, and any number of nearer vectors may be missing.
+    /// It left a node out at its limit of visited nodes. The nodes around the query were dead, filtered out or chunks
+    /// of a few entities, and any number of nearer vectors may be missing.
     pub(super) gave_up: bool,
 }
 
@@ -489,13 +489,9 @@ pub(super) fn search_layer_beam_filtered_with_caps<R: KvRead>(
 
     let mut raw_nbrs: Vec<u32> = Vec::with_capacity(HNSW_M0);
     let mut gave_up = false;
-    while let Some(MinDistNode(curr)) = candidates.pop() {
+    while !gave_up && let Some(MinDistNode(curr)) = candidates.pop() {
         budget.check_cancel()?;
         if hits.len() >= ef && curr.dist > hits.worst() {
-            break;
-        }
-        if visited.len() >= effective_max_visits {
-            gave_up = hits.len() < ef;
             break;
         }
         raw_nbrs.clear();
@@ -508,14 +504,17 @@ pub(super) fn search_layer_beam_filtered_with_caps<R: KvRead>(
         // adjacency order, then batch-fetch their `TAG_NODES` records in sorted `NodeId` order via `get_many_with`!
         let mut hop1_order: Vec<u32> = Vec::with_capacity(raw_nbrs.len());
         for &nid in &raw_nbrs {
-            if visited.len() == effective_max_visits {
+            if visited.contains(&nid) {
+                continue;
+            }
+            if visited.len() >= effective_max_visits {
+                // Nearer vectors may be behind this node. Even a full list is then only what the search met first.
+                gave_up = true;
                 break;
             }
-            if !visited.contains(&nid) {
-                budget.charge(VISIT_BYTES)?;
-                visited.insert(nid);
-                hop1_order.push(nid);
-            }
+            budget.charge(VISIT_BYTES)?;
+            visited.insert(nid);
+            hop1_order.push(nid);
         }
         if hop1_order.is_empty() {
             continue;
@@ -965,7 +964,7 @@ fn scan_exact<R: KvRead>(
 ///    predicate-unmatched / tombstoned nodes) + pre-rerank generation & tombstone filter via `TAG_LIVE_MAP`
 /// 3. Exact zero-copy F32 scan over `TAG_PENDING` for 100% read-your-writes freshness before drain
 /// 4. Exact zero-copy F32 cosine rerank of top candidates directly from `dbs.embeddings`
-/// 5. Exact F32 scan when the beam gives up at its visit limit with too few hits
+/// 5. Exact F32 scan when the beam gives up at its visit limit
 pub fn search_near<R: KvRead>(
     txn: &R,
     dbs: &SystemDbs,

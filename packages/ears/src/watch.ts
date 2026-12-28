@@ -1237,7 +1237,8 @@ export class WatchPump implements WatchController {
           }
           let drained: DrainDueWatchResult;
           try {
-            drained = fastDb.drainDueWatch(nowMs, elapsedTurnMs, this.#entries.size);
+            // This turn's length was checked above. The database would check it against a slice of its own.
+            drained = fastDb.drainDueWatch(nowMs, 0, this.#entries.size);
           } catch (drainErr) {
             if (!this.#handlePumpReadError(drainErr)) {
               nextWakeDelayMs =

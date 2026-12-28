@@ -72,6 +72,28 @@ describe('watches and time', () => {
       clock.advance(1100);
       expect(counts).toEqual([0, 1, 2, 3]);
     });
+
+    it(`a turn is as long as the engine's watchTurnSliceMs, ${how}`, () => {
+      const base = createFakeClock(START);
+      let spentMs = 0;
+      let turn = 0;
+      const clock: EarsClock = {
+        now: () => base.now() + spentMs,
+        setTimeout: (run, ms) => base.setTimeout(() => { turn++; run(); }, ms),
+        clearTimeout: base.clearTimeout,
+      };
+      const engine = createEarsEngine({
+        database: temps.open({ schema }).database, clock, watchTurnSliceMs: 100, ...(observer && { observer }),
+      });
+      const turns: number[] = [];
+      for (let i = 0; i < 20; i++) {
+        engine.query.of('Task').watchCount(() => { turns.push(turn); spentMs += 4; }, { immediate: false });
+      }
+      engine.create('Task', {});
+      base.advance(50);
+      expect(turns).toHaveLength(20);
+      expect(new Set(turns).size).toBe(1);
+    });
   }
 
   it('reads a closure watch again after a failure of the database, later each time, and is not settled until then', async () => {

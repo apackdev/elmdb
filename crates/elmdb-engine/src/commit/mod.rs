@@ -131,6 +131,9 @@ impl SystemDbs {
 }
 
 /// Coalesced per-entity mutation passed to `ProjectionSink` (called at most once per entity per flush).
+///
+/// The rows can lack a field: a value longer than 4 KiB that the transaction did not touch and no index reads is not
+/// loaded for an update, unless a [`BeforeCommitHook`] is registered by then. `changed_fields` never names such a field.
 #[derive(Debug, Clone)]
 pub struct EntityDelta {
     pub key: EntityKey,

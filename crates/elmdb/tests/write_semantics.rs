@@ -1,8 +1,11 @@
 //! What a single write changes, and what it leaves alone.
 
+use std::sync::Arc;
+
 use elmdb::protocol::Schema;
 use elmdb::{
-    CanonicalValue, Database, EntityTarget, ErrorCode, OpenOptions, TransactOptions, WatchPolicy, WireOp, encode_batch,
+    BeforeCommitHook, CanonicalValue, Database, EntityTarget, ErrorCode, OpenOptions, TransactOptions, TypeMask,
+    WatchPolicy, WireOp, encode_batch,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -251,4 +254,36 @@ fn a_nested_transaction_cannot_turn_the_hooks_off() {
     let nested = db.transact_scoped(TransactOptions::default(), || db.transact_scoped(off(), || Ok(())));
     assert_eq!(nested.unwrap_err().code, ErrorCode::InvalidArgument);
     db.transact_scoped(off(), || db.transact_scoped(TransactOptions::default(), || Ok(()))).unwrap();
+}
+
+/// A hook gets whole rows, which an update only loads if a hook is there to read them.
+#[test]
+fn a_hook_is_registered_outside_a_transaction_and_sees_the_values_it_left_alone() {
+    let (_dir, db) = open_notes();
+    let long = "x".repeat(20_000);
+    db.execute_batch(&[create("Note", "a", &[("body", text(&long)), ("score", CanonicalValue::Int(1))])]).unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hook = || {
+        let seen = Arc::clone(&seen);
+        BeforeCommitHook {
+            wants: TypeMask::all(),
+            callback: Arc::new(move |ctx| {
+                for delta in ctx.entity_deltas() {
+                    seen.lock().unwrap().push(delta.after.as_ref().unwrap().fields.len());
+                }
+                Ok(())
+            }),
+        }
+    };
+    let update = |n| [patch("a", &[("score", CanonicalValue::Int(n))])];
+    let within = db.transact_scoped(TransactOptions::default(), || {
+        db.execute_batch(&update(2))?;
+        db.register_before_commit(hook())
+    });
+    assert_eq!(within.unwrap_err().code, ErrorCode::InvalidArgument);
+    assert_eq!(db.get_row("a").unwrap().unwrap().fields["score"], CanonicalValue::Int(1));
+
+    db.register_before_commit(hook()).unwrap();
+    db.execute_batch(&update(3)).unwrap();
+    assert_eq!(*seen.lock().unwrap(), [2]);
 }

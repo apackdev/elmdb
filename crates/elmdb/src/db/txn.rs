@@ -608,7 +608,8 @@ impl Database {
 
     pub fn register_before_commit(&self, hook: BeforeCommitHook<HardwoodKvStore, SystemClock>) -> Result<u64> {
         let eng = self.enter_op()?;
-        self.forbid_inside_read_scope("registerBeforeCommit")?;
+        // The transaction can have left out values that nobody asked for by then (`EntityDelta`).
+        self.forbid_active_scope("registerBeforeCommit")?;
         self.require_writable()?;
         Ok(eng.register_before_commit(hook))
     }

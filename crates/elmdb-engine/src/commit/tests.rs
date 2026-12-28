@@ -574,6 +574,17 @@ fn check_primary_integrity_detects_all_table_corruptions() {
         .iter()
         .any(|m| m.contains("unknown kind") || m.contains("missing src"))
     );
+    // Of the three mismatches that this makes at once, no more are returned than were asked for.
+    let move_edge: MutateFn<'_> = &|t, _, d| {
+        let key = RelKey(1).to_ne_bytes();
+        let mut e = PackedEdge::decode(RelKey(1), &t.get(d.relations, &key).unwrap().unwrap()).unwrap();
+        (e.src, e.dst) = (EntityKey(88), EntityKey(89));
+        t.put(d.relations, &key, &e.encode()).unwrap();
+    };
+    assert!(check_with(move_edge, 16).len() > 2);
+    for most in 1..=2 {
+        assert_eq!(check_with(move_edge, most).len(), most);
+    }
     assert!(
         check_with(
             &|t, _, d| {
@@ -4398,6 +4409,18 @@ fn aborting_a_savepoint_preserves_a_counter_only_write() {
 }
 
 #[test]
+fn an_aborted_savepoint_forgets_the_indexes_written_in_it_alone() {
+    let engine = Arc::new(Engine::open(SimKvStore::new(SimKvConfig::default()), SimClock::new(1)).unwrap());
+    let mut ctx = engine.begin_owned_txn().unwrap();
+    ctx.write_index_data(|_, _, _| Ok(vec![IndexId(1)])).unwrap();
+    let child = ctx.push_savepoint().unwrap();
+    ctx.write_index_data(|_, _, _| Ok(vec![IndexId(2)])).unwrap();
+    ctx.abort_savepoint(child);
+    let outcome = ctx.finish_and_commit_with_sync(false, false).unwrap().unwrap();
+    assert_eq!(outcome.index_writes.unwrap().indexes, [IndexId(1)]);
+}
+
+#[test]
 fn aborting_parent_restores_active_hook_round_and_queued_changes() {
     let engine = Arc::new(Engine::open(SimKvStore::new(SimKvConfig::default()), SimClock::new(1)).unwrap());
     let types = BTreeMap::from([("Doc".into(), RawType::default())]);
@@ -4954,6 +4977,40 @@ fn a_field_that_returns_adopts_what_was_stored_under_its_name_meanwhile() {
     let row = read_packed_row(&engine.store.begin_read().unwrap(), &engine.dbs, key).unwrap().unwrap();
     assert_eq!(row.fields, BTreeMap::from([(title, CanonicalValue::String("undeclared".into()))]));
     assert_eq!(row.extra, BTreeMap::from([("other".into(), CanonicalValue::String("kept".into()))]));
+}
+
+#[test]
+fn an_archived_field_leaves_what_is_stored_under_its_name_meanwhile() {
+    let engine = Engine::open(SimKvStore::new(SimKvConfig::default()), SimClock::new(1)).unwrap();
+    engine.set_schema(&items_with(&[("title", RawFieldKind::String)], BTreeMap::new())).unwrap();
+    engine.set_schema(&items_with(&[], BTreeMap::new())).unwrap();
+    engine.execute_batch(&[create_item("one", &[("title", "undeclared")])]).unwrap();
+
+    engine.set_schema(&items_with(&[("mood", RawFieldKind::String)], BTreeMap::new())).unwrap();
+    let key = engine.get_row("one").unwrap().unwrap().key;
+    let row = read_packed_row(&engine.store.begin_read().unwrap(), &engine.dbs, key).unwrap().unwrap();
+    assert_eq!(row.fields, BTreeMap::new());
+    assert_eq!(row.extra, BTreeMap::from([("title".into(), CanonicalValue::String("undeclared".into()))]));
+}
+
+#[test]
+fn a_stored_null_is_adopted_by_a_nullable_field_only() {
+    let engine = Engine::open(SimKvStore::new(SimKvConfig::default()), SimClock::new(1)).unwrap();
+    engine.set_schema(&items_with(&[], BTreeMap::new())).unwrap();
+    let null = vec![("mood".into(), CanonicalValue::Null)];
+    let create = WireOp::Create { type_name: "Item".into(), external_id: Some("one".into()), fields: null };
+    engine.execute_batch(&[create]).unwrap();
+
+    let mut with_mood = items_with(&[("mood", RawFieldKind::String)], BTreeMap::new());
+    let error = engine.set_schema(&with_mood).unwrap_err();
+    assert!(error.message.ends_with("the field is not nullable"), "{error}");
+    with_mood.types.get_mut("Item").unwrap().fields.get_mut("mood").unwrap().nullable = true;
+    engine.set_schema(&with_mood).unwrap();
+    let mood = engine.schema().type_by_name("Item").unwrap().field_by_name("mood").unwrap().id;
+    let key = engine.get_row("one").unwrap().unwrap().key;
+    let row = read_packed_row(&engine.store.begin_read().unwrap(), &engine.dbs, key).unwrap().unwrap();
+    assert_eq!(row.fields, BTreeMap::from([(mood, CanonicalValue::Null)]));
+    assert_eq!(row.extra, BTreeMap::new());
 }
 
 #[test]
@@ -5754,4 +5811,66 @@ fn a_hook_round_and_the_whole_transaction_each_keep_what_a_row_was_before() {
     let told = |deltas: &[EntityDelta]| deltas.iter().map(|d| (state(&d.before), state(&d.after))).collect::<Vec<_>>();
     assert_eq!(told(&round), [(live("b"), live("d")), (mark(false), mark(true))]);
     assert_eq!(told(&whole), [(live("a"), live("d")), (None, mark(true))]);
+}
+
+#[test]
+fn a_check_judges_relations_by_what_is_declared_and_does_not_hide_a_failed_read() {
+    use crate::catalog::{Cardinality, RawEndpoint, RawRelation};
+
+    let engine = Engine::open(SimKvStore::new(SimKvConfig::default()), SimClock::new(1)).unwrap();
+    let mut raw = items_with(&[], BTreeMap::new());
+    let link = RawRelation {
+        cardinality: Cardinality::ManyToMany,
+        acyclic: false,
+        weighted: false,
+        endpoints: vec![RawEndpoint { source: "Item".into(), target: "Item".into() }],
+        declared_by: None,
+    };
+    raw.relations.insert("next".into(), link);
+    engine.set_schema(&raw).unwrap();
+    let target = |id: &str| EntityTarget::ExternalId(id.into());
+    let link = WireOp::Link {
+        source: target("one"),
+        rel_kind: "next".into(),
+        target: target("two"),
+        weight: None,
+        info: None,
+    };
+    engine.execute_batch(&[create_item("one", &[]), create_item("two", &[]), link]).unwrap();
+
+    // A weight that the relation does not have, the same in all three places that hold it.
+    let kind = engine.schema().relations[0].id;
+    engine
+        .run_maintenance_write(|txn, _, dbs| {
+            let mut edge = PackedEdge::decode(RelKey(1), &txn.get(dbs.relations, &RelKey(1).to_ne_bytes())?.unwrap())?;
+            edge.weight = 2.0;
+            txn.put(dbs.relations, &RelKey(1).to_ne_bytes(), &edge.encode())?;
+            for (tag, from, to) in [(TAG_ADJ_OUT, edge.src, edge.dst), (TAG_ADJ_IN, edge.dst, edge.src)] {
+                let value = [to.to_be_bytes(), edge.weight.to_bits().to_le_bytes()].concat();
+                txn.put(dbs.adj, &adj_key(tag, from, kind, RelKey(1)), &value)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let found = || engine.with_read_pinned(|ro, schema| check_primary_integrity(ro, schema, &engine.dbs, 8)).unwrap();
+    assert_eq!(found(), ["primary(constraints): relation 'next' from 'one' to 'two': weight 2 is not allowed"]);
+
+    let (ro, schema) = engine.begin_read_pinned().unwrap();
+    let edge = ro.get(engine.dbs.relations, &RelKey(1).to_ne_bytes()).unwrap().unwrap().into_owned();
+    let edge = PackedEdge::decode(RelKey(1), &edge).unwrap();
+    engine.store.inject_snapshot_expired_failures(1);
+    let judge = |report: &mut dyn FnMut(String)| {
+        let mut report = |violation| report(violation);
+        super::constraints::report_edge_violations(&ro, &schema, &engine.dbs, &schema.relations[0], &edge, &mut report)
+    };
+    let error = judge(&mut |violation| panic!("reported {violation}")).unwrap_err();
+    assert_eq!(error.code, ErrorCode::SnapshotExpired);
+    let mut reported = 0;
+    judge(&mut |_| reported += 1).unwrap();
+    assert_eq!(reported, 1);
+
+    // Nothing holds for the relation once it is no longer declared.
+    raw.relations.clear();
+    engine.set_schema(&raw).unwrap();
+    assert_eq!(found(), [""; 0]);
 }

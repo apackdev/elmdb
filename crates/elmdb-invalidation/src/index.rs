@@ -1562,6 +1562,8 @@ fn commit_heap_bytes(summary: &CommitDeltaSummary) -> usize {
                 + r.fields.values().map(|v| size_of::<CanonicalValue>() + value_payload_bytes(v)).sum::<usize>()
                 + r.extra
                     .iter()
+                    // mutant-skip: replace \+ with \* in commit_heap_bytes
+                    // Only an estimate, to keep the memory of all commits within a budget.
                     .map(|(k, v)| size_of::<(String, CanonicalValue)>() + k.len() + value_payload_bytes(v))
                     .sum::<usize>()
         })

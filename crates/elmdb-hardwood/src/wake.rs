@@ -628,8 +628,8 @@ fn run_wake_loop(
         // Native bounded `Db::wait_for_commit`: wakes immediately when another process commits
         // while still returning within `poll_interval` so `close()` joins promptly.
         let found = worker_store.wait_for_commit(prev, poll_interval).and_then(|head| match head {
-            Some(head) if head != prev => Ok(Some((head, shared.changes_since(&worker_store, prev)?.known()))),
-            _ => Ok(None),
+            Some(head) => Ok(Some((head, shared.changes_since(&worker_store, prev)?.known()))),
+            None => Ok(None),
         });
         shared.note_wake(found.as_ref().err());
         let (head_seq, changes) = match found {

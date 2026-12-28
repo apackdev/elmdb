@@ -662,6 +662,25 @@ mod tests {
     }
 
     #[test]
+    fn a_position_at_a_lost_commit_is_told_from_one_that_the_journal_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HardwoodStore::open(dir.path()).unwrap();
+        let [first, old] = ["first", "old"].map(|id| append(&store, &[id]));
+        store.close();
+        let store = HardwoodStore::open(dir.path()).unwrap();
+        append(&store, &["new"]);
+        *store.feed_journal().unwrap().unwrap().trimmed.lock().unwrap() = Some(first);
+
+        let unreadable = |at| store.feed_unreadable_through(&ChangedPosition::at(at)).unwrap();
+        assert_eq!(unreadable(first), Some(first));
+        assert_eq!(unreadable(old), Some(first), "the journal has all that came after it");
+        // The first session never got that far, so far as the history goes.
+        let lost = Seq::new(old.epoch(), old.place() + 1);
+        assert_eq!(unreadable(lost), Some(lost));
+        store.close();
+    }
+
+    #[test]
     fn deferred_maintenance_waits_for_a_published_write() {
         use elmdb_storage::{DbFlags, KvMut, KvStore, KvWrite};
 

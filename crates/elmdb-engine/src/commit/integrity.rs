@@ -23,6 +23,8 @@ pub fn check_primary_integrity<R: KvRead>(
 
     let mut violations: Vec<String> = Vec::new();
     let mut report = |violation: String| {
+        // mutant-skip: replace < with <= in check_primary_integrity
+        // One too many is cut off at the end.
         if violations.len() < max_mismatches {
             violations.push(format!("primary(constraints): {violation}"));
         }

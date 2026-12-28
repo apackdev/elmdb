@@ -1162,6 +1162,17 @@ mod phase2_optimizer_tests {
     }
 
     #[test]
+    fn a_class_of_the_most_characters_is_tried_one_by_one() {
+        // Three characters for each of eight folded ones, the most that any have. One more has a folded one of its own.
+        let most = "Kk\u{212a}Åå\u{212b}ǄǅǆǇǈǉǊǋǌǱǲǳΘθϴΣςσ";
+        assert_eq!((most.chars().count(), 8), MAX_CLASS_CHARS);
+        let alternatives = extract_regex_trigrams(&format!("[{most}]ab"));
+        assert_eq!(alternatives, ["kab", "åab", "ǆab", "ǉab", "ǌab", "ǳab", "θab", "σab"].map(|one| [one]));
+        assert!(extract_regex_trigrams(&format!("[{most}z]ab")).is_empty());
+        assert_eq!(extract_regex_trigrams("[a&&b]cde"), [["cde"]], "one of no characters is passed over");
+    }
+
+    #[test]
     fn texts_that_match_a_regex_contain_the_trigrams_of_an_alternative() {
         let patterns = [
             "(?i)task|tokio|disk|rust",

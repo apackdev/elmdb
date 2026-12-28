@@ -466,6 +466,8 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                 // Purge the embeddings of declared and retained vector indexes here, so primary storage
                 // never leaks them even if an index is `Failed`/`Degraded` or runs under `NoopProjectionSink`.
                 for idx in self.schema.indexes.iter().chain(&self.schema.retained_vectors) {
+                    // mutant-skip: replace && with \|\| in TxnCtx<'a, S, C>::apply_op
+                    // The entity has embeddings in no other index, so it would look for them in vain.
                     if idx.type_id == type_id && idx.kind.vector_dims().is_some() {
                         delete_entity_embeddings(&mut self.txn, &self.engine.dbs, idx.id, key)?;
                     }

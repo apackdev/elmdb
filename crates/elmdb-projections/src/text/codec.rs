@@ -213,6 +213,8 @@ impl PostingBlock {
         let bw_delta = if count > 1 { bit_width(max_delta) } else { 0 };
         let bw_tf = bit_width(max_tf);
 
+        // mutant-skip: replace - with / in PostingBlock::encode
+        // Only how much room is made at first.
         let body_len = packed_byte_len(count - 1, bw_delta) + packed_byte_len(count, bw_tf);
         let mut out = Vec::with_capacity(BP128_HEADER_BYTES + body_len);
         out.extend_from_slice(&self.max_weighted_tf.to_le_bytes());

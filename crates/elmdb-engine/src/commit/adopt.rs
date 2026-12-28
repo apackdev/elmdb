@@ -4,8 +4,7 @@ use crate::row::decode_row_header_ref;
 /// Fields that own a name which was open to undeclared values under `prev`: new fields, fields that
 /// return from the archive and renamed fields.
 fn newly_named_fields<'a>(prev: &TypeDef, next: &'a TypeDef) -> Vec<&'a FieldDef> {
-    let had = |field: &FieldDef| prev.fields().iter().any(|p| !p.archived && p.id == field.id && p.name == field.name);
-    next.fields().iter().filter(|field| !field.archived && !had(field)).collect()
+    next.fields().iter().filter(|field| !field.archived && prev.field_by_name(&field.name).is_none()).collect()
 }
 
 /// Moves undeclared values into the declared field that takes over their name.
@@ -22,6 +21,8 @@ pub(super) fn adopt_undeclared_values<W: KvMut>(
     next: &CompiledSchema,
     mut adopted: impl FnMut(&mut W, EntityDelta) -> Result<()>,
 ) -> Result<()> {
+    // mutant-skip: replace && with \|\| in adopt_undeclared_values
+    // Nothing gives an archived type a new field, and the rows of a type that may not hold extras have none.
     for tdef in next.types.iter().filter(|t| !t.archived && t.may_hold_extras) {
         let Some(prev_tdef) = prev.type_by_id(tdef.id) else { continue };
         let fields = newly_named_fields(prev_tdef, tdef);

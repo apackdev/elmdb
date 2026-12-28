@@ -139,6 +139,7 @@ impl<'a> LazyUnitState<'a> {
         };
         let store = self.store;
         let log = &mut self.log;
+        let head = store.committed()?;
         match u.write(|tx| {
             let tx = &mut Tx::new(tx, log);
             let (base, next) = check_tx_seq_in_js_safe_range(tx).map_err(LazyDoorErr::Inner)?;
@@ -161,7 +162,7 @@ impl<'a> LazyUnitState<'a> {
                         return Err(err);
                     }
                 };
-                let lg = store.begin_local_commit_guard();
+                let lg = store.begin_local_commit_guard(head);
                 lg.mark_in_flight(next);
                 self.local_guard = Some(lg);
                 self.snap_seq = next;

@@ -459,6 +459,10 @@ pub(super) enum ActorCmd {
     SyncCommitted {
         reply: ReplyTx<Result<(), StorageError>>,
     },
+    /// The durability worker cannot sync without the writer lock yet, and this thread may.
+    SyncOwnCommits {
+        seq: Seq,
+    },
     SyncSeq {
         seq: Seq,
         reply: ReplyTx<Result<(), StorageError>>,

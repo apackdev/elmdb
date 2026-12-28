@@ -602,6 +602,7 @@ pub(super) fn run_actor_thread(
                 let res = store.committed().and_then(|seq| store.wait_durable_strict(seq)).map_err(StorageError::from);
                 reply.send(res);
             }
+            ActorCmd::SyncOwnCommits { seq } => store.sync_own_commits(seq),
             ActorCmd::SyncSeq { seq, reply } => {
                 if read_only {
                     reply.send(Err(StorageError::ReadOnly));

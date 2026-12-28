@@ -589,6 +589,7 @@ impl HardwoodStore {
         let (created_dir, _) = preflight_open_dir(dir_path, mode, Some(test_no_sync))?;
 
         let backup = BackupLease::open(dir_path)?;
+        let makes = !dir_path.join("data").exists();
         let db = match Db::open_with(dir_path, options) {
             Ok(db) => db,
             Err(err) => {
@@ -618,13 +619,14 @@ impl HardwoodStore {
         }
 
         let last_reading = elmdb_storage::locks::sync::Arc::<crate::journal::LastReading>::default();
+        let wake_pump = ExternalChangePump::new(initial_head, elmdb_storage::locks::sync::Arc::clone(&last_reading));
+        if makes {
+            wake_pump.shared_handle().note_made(initial_head);
+        }
         Ok(Self {
             durability_worker: elmdb_storage::locks::sync::Arc::new(elmdb_storage::locks::sync::Mutex::new(None)),
             durability_sync_count: elmdb_storage::locks::sync::Arc::new(elmdb_storage::locks::sync::AtomicU64::new(0)),
-            wake_pump: RefCell::new(ExternalChangePump::new(
-                initial_head,
-                elmdb_storage::locks::sync::Arc::clone(&last_reading),
-            )),
+            wake_pump: RefCell::new(wake_pump),
             last_reading,
             handle: HardwoodHandle::ReadWrite(db),
             dir: canonical_dir,
@@ -803,7 +805,7 @@ impl HardwoodStore {
         let db = self.require_rw().map_err(E::from)?;
         let _guard = WriteActiveGuard::enter(&self.dir).map_err(E::from)?;
         let known = self.known_replacement_epoch.get();
-        let local_guard = LocalCommitGuard::new(self.wake_pump.borrow().shared_handle());
+        let local_guard = self.begin_local_commit_guard(db.committed());
         let mut reads_from = Seq::NONE;
         let mut log = ChangeLog::default();
         let (val, commit) = db
@@ -853,7 +855,7 @@ impl HardwoodStore {
         let db = self.require_rw().map_err(E::from)?;
         let _guard = WriteActiveGuard::enter(&self.dir).map_err(E::from)?;
         let known = self.known_replacement_epoch.get();
-        let local_guard = LocalCommitGuard::new(self.wake_pump.borrow().shared_handle());
+        let local_guard = self.begin_local_commit_guard(db.committed());
         let mut committed_epoch = known;
         let mut reads_from = Seq::NONE;
         // Everything changes, so nobody keeps what they read.
@@ -944,9 +946,9 @@ impl HardwoodStore {
     }
 
     /// Creates a [`LocalCommitGuard`] tied to this store's cross-process wake state for tracking
-    /// local commits in lazy read-to-write units.
-    pub(crate) fn begin_local_commit_guard(&self) -> LocalCommitGuard {
-        LocalCommitGuard::new(self.wake_pump.borrow().shared_handle())
+    /// local commits. `head` is the newest commit just before the write takes the writer lock.
+    pub(crate) fn begin_local_commit_guard(&self, head: Seq) -> LocalCommitGuard {
+        LocalCommitGuard::new(self.wake_pump.borrow().shared_handle(), head)
     }
 
     /// Enqueues an off-thread durability wait on this store's lazy coalescing durability worker
@@ -992,17 +994,32 @@ impl HardwoodStore {
         let rejected = {
             let mut slot = self.durability_worker.lock().unwrap_or_else(|e| e.into_inner());
             let spawn = || {
-                DurabilityWorker::spawn(
-                    self.dir.clone(),
-                    self.test_no_sync,
-                    elmdb_storage::locks::sync::Arc::clone(&self.durability_sync_count),
-                )
+                let sync_count = elmdb_storage::locks::sync::Arc::clone(&self.durability_sync_count);
+                // This thread is the caller's, and may not come back here for a sync.
+                DurabilityWorker::spawn(self.dir.clone(), self.test_no_sync, sync_count, |_| {})
             };
             DurabilityWorker::enqueue(&mut slot, spawn, seq, on_settled).err()
         };
         // Invoke synchronous rejection strictly AFTER `slot` lock is dropped.
         if let Some((cb, err)) = rejected {
             cb(Err(err));
+        }
+    }
+
+    /// Syncs `seq` if this handle can without the writer lock, and else does nothing.
+    ///
+    /// Hardwood syncs without the lock only what was written after the handle had opened the journal. That holds if the
+    /// commits that are not durable yet are all this handle's own.
+    pub(crate) fn sync_own_commits(&self, seq: Seq) {
+        let Some((before, last)) = self.wake_pump.borrow().shared_handle().own_commits() else { return };
+        if seq.epoch() == last.epoch()
+            && seq <= last
+            && self.committed().is_ok_and(|head| head == last)
+            && matches!(self.durable(before), Ok(Durability::Durable))
+            && matches!(self.durable(seq), Ok(Durability::NotYet))
+        {
+            // Whoever waits for it asks again.
+            let _ = self.wait_durable(seq);
         }
     }
 

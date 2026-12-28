@@ -20,6 +20,7 @@
 
 #[cfg(shuttle)]
 use shuttle::thread::JoinHandle;
+use std::cell::Cell;
 use std::path::PathBuf;
 #[cfg(not(shuttle))]
 use std::thread::JoinHandle;
@@ -49,6 +50,40 @@ impl DurabilityBackend for HardwoodStore {
 
     fn wait_durable(&self, target: Seq) -> Result<Durability, HardwoodError> {
         HardwoodStore::wait_durable(self, target)
+    }
+}
+
+/// The worker's own handle of a database that another thread commits to.
+///
+/// Hardwood syncs without the writer lock only what was written after the handle had opened the journal, and this one
+/// is opened for a commit made before. Until it can sync alone the committing thread does it too, whose handle was open
+/// before. Otherwise the first waits would last as long as a write that another process happens to be making.
+struct WorkerStore<A> {
+    store: HardwoodStore,
+    /// The newest commit when the handle was opened. The one after it may have been written by then as well.
+    opened_at: Seq,
+    syncs_alone: Cell<bool>,
+    ask_owner: A,
+}
+
+impl<A: Fn(Seq)> DurabilityBackend for WorkerStore<A> {
+    fn committed(&self) -> Result<Seq, HardwoodError> {
+        self.store.committed()
+    }
+
+    fn durable(&self, seq: Seq) -> Result<Durability, HardwoodError> {
+        self.store.durable(seq)
+    }
+
+    fn wait_durable(&self, target: Seq) -> Result<Durability, HardwoodError> {
+        if !self.syncs_alone.get() {
+            (self.ask_owner)(target);
+        }
+        let answer = self.store.wait_durable(target)?;
+        if target > self.opened_at && answer == Durability::Durable {
+            self.syncs_alone.set(true);
+        }
+        Ok(answer)
     }
 }
 
@@ -197,8 +232,19 @@ pub(crate) struct DurabilityWorker {
 }
 
 impl DurabilityWorker {
-    pub(crate) fn spawn(dir: PathBuf, test_no_sync: bool, sync_count: Arc<AtomicU64>) -> Result<Self, HardwoodError> {
-        Self::spawn_with_backend(move || HardwoodStore::open_existing_with_test_no_sync(&dir, test_no_sync), sync_count)
+    /// Starts a worker for the database in `dir`. `ask_owner` asks the thread that commits to it for a sync, and waits
+    /// for nothing.
+    pub(crate) fn spawn(
+        dir: PathBuf,
+        test_no_sync: bool,
+        sync_count: Arc<AtomicU64>,
+        ask_owner: impl Fn(Seq) + Send + 'static,
+    ) -> Result<Self, HardwoodError> {
+        let open = move || {
+            let store = HardwoodStore::open_existing_with_test_no_sync(&dir, test_no_sync)?;
+            Ok(WorkerStore { opened_at: store.committed()?, store, ask_owner, syncs_alone: Cell::new(false) })
+        };
+        Self::spawn_with_backend(open, sync_count)
     }
 
     pub(crate) fn spawn_with_backend<B, F>(open: F, sync_count: Arc<AtomicU64>) -> Result<Self, HardwoodError>
@@ -829,6 +875,24 @@ mod tests {
         assert_eq!(*mock.synced_targets.lock().unwrap(), vec![e2_s2, e2_s4]);
 
         worker.shutdown();
+    }
+
+    #[test]
+    fn a_worker_asks_for_help_until_it_has_synced_a_commit_made_after_it_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = HardwoodStore::open(dir.path()).unwrap();
+        let commit = || owner.write(|tx| tx.put(b"t", b"k", b"v").map_err(HardwoodError::from)).unwrap().1.seq;
+        let before = commit();
+        let store = HardwoodStore::open_existing_with_test_no_sync(dir.path(), false).unwrap();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let ask_owner = |seq| asked.borrow_mut().push(seq);
+        let worker = WorkerStore { opened_at: before, store, syncs_alone: Cell::new(false), ask_owner };
+        let sync = |seq| assert_eq!(worker.wait_durable(seq).unwrap(), Durability::Durable);
+        sync(before);
+        let [first, second] = [commit(), commit()];
+        sync(first);
+        sync(second);
+        assert_eq!(*asked.borrow(), [before, first]);
     }
 }
 

@@ -110,6 +110,9 @@ struct WakeState {
     epoch_at_open: u32,
     /// The newest epoch this session is known to have written in, or 0 before anything shows one.
     session_epoch: u32,
+    /// This handle's newest commits with none of another's among them: the commit before them, and the last of them.
+    /// There is none before if this handle began the epoch, since that puts all that came before on the disk.
+    own_commits: Option<(Seq, Seq)>,
     /// Sequence of an in-flight local write on this handle (set inside the write closure under the
     /// writer lock right before commit, cleared BEFORE releasing the writer lock on abort, and
     /// moved into `local_set` on commit) so neither false positives nor swallowed external commits
@@ -130,6 +133,7 @@ impl WakeState {
             last_observed: initial_head,
             epoch_at_open: initial_head.epoch(),
             session_epoch: 0,
+            own_commits: None,
             in_flight_local: None,
             local_set: HashSet::new(),
             local_order: VecDeque::new(),
@@ -277,6 +281,17 @@ impl WakeShared {
         seq.epoch() == head.epoch() && seq.epoch() == state.session_epoch
     }
 
+    /// This handle's newest commits with none of another's among them: the commit before them, [`Seq::NONE`] if this
+    /// handle began the epoch with them, and the last of them.
+    pub(crate) fn own_commits(&self) -> Option<(Seq, Seq)> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).own_commits
+    }
+
+    /// This handle made the database, up to `head`.
+    pub(crate) fn note_made(&self, head: Seq) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).own_commits = Some((Seq::NONE, head));
+    }
+
     pub(crate) fn unsubscribe(&self, id: u64) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let before = state.listeners.len();
@@ -289,17 +304,24 @@ impl WakeShared {
 /// commit AND never swallows an external commit on abort.
 pub(crate) struct LocalCommitGuard {
     shared: Arc<WakeShared>,
+    head: Seq,
     committed: bool,
 }
 
 impl LocalCommitGuard {
-    pub(crate) fn new(shared: Arc<WakeShared>) -> Self {
-        Self { shared, committed: false }
+    /// `head` is the newest commit just before the write takes the writer lock.
+    pub(crate) fn new(shared: Arc<WakeShared>, head: Seq) -> Self {
+        Self { shared, head, committed: false }
     }
 
+    /// Under the writer lock: the write commits as `seq`, if it does.
     pub(crate) fn mark_in_flight(&self, seq: Seq) {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         state.in_flight_local = Some(seq);
+        if self.head.epoch() < seq.epoch() && seq.place() == 2 {
+            // The write has begun the epoch, with a commit that stays whatever becomes of the write.
+            state.own_commits = Some((Seq::NONE, Seq::new(seq.epoch(), 1)));
+        }
     }
 
     /// Clears `in_flight_local` immediately while `Lock::Writer` is still held on an aborted write.
@@ -322,6 +344,8 @@ impl LocalCommitGuard {
         state.in_flight_local = None;
         if seq > reads_from {
             state.session_epoch = state.session_epoch.max(seq.epoch());
+            let before = state.own_commits.filter(|(_, last)| *last == reads_from).map_or(reads_from, |own| own.0);
+            state.own_commits = Some((before, seq));
             if state.last_observed == reads_from {
                 state.last_observed = seq;
                 state.prune_local_through(seq);
@@ -659,7 +683,7 @@ mod local_commit_guard_tests {
         let local = Seq::new(1, 3);
         let pump = ExternalChangePump::new(start, Arc::default());
         let shared = pump.shared_handle();
-        LocalCommitGuard::new(Arc::clone(&shared)).commit(Seq::new(1, 2), local);
+        LocalCommitGuard::new(Arc::clone(&shared), start).commit(Seq::new(1, 2), local);
         let mut state = shared.state.lock().unwrap();
         assert!(state.local_set.contains(&local));
         assert!(matches!(
@@ -678,7 +702,7 @@ mod local_commit_guard_tests {
         let shared = pump.shared_handle();
 
         // 1. `clear_in_flight()` clears `in_flight_local` BEFORE the guard drops.
-        let g1 = LocalCommitGuard::new(Arc::clone(&shared));
+        let g1 = LocalCommitGuard::new(Arc::clone(&shared), Seq::new(1, 1));
         g1.mark_in_flight(Seq::new(1, 2));
         assert_eq!(shared.state.lock().unwrap().in_flight_local, Some(Seq::new(1, 2)));
         g1.clear_in_flight();
@@ -687,14 +711,14 @@ mod local_commit_guard_tests {
 
         // 2. Dropping an uncommitted guard without calling `clear_in_flight()` clears `in_flight_local`.
         {
-            let g2 = LocalCommitGuard::new(Arc::clone(&shared));
+            let g2 = LocalCommitGuard::new(Arc::clone(&shared), Seq::new(1, 1));
             g2.mark_in_flight(Seq::new(1, 3));
             assert_eq!(shared.state.lock().unwrap().in_flight_local, Some(Seq::new(1, 3)));
         }
         assert_eq!(shared.state.lock().unwrap().in_flight_local, None);
 
         // 3. `commit()` clears `in_flight_local` and advances `last_observed`.
-        let g3 = LocalCommitGuard::new(Arc::clone(&shared));
+        let g3 = LocalCommitGuard::new(Arc::clone(&shared), Seq::new(1, 1));
         g3.mark_in_flight(Seq::new(1, 4));
         g3.commit(Seq::new(1, 1), Seq::new(1, 4));
         let st = shared.state.lock().unwrap();

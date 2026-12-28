@@ -26,7 +26,7 @@ use crate::cursors::{
     CursorAdvanceSpec, DumpCursorEntry, StoredCursorValue, advance_cursor_in_unit, list_cursors_for_dump_snap,
     prune_feed_to_active_cursors_tx, read_cursor_snap, read_cursor_tx, reset_cursor_tx,
 };
-use crate::durability::DurabilityCallback;
+use crate::durability::{DurabilityCallback, DurabilityWorker};
 use crate::error::HardwoodError;
 use crate::feed::{
     ChangedEntities, ChangedPosition, FeedDeltaEntry, changed_since_snap, changed_since_tx, write_feed_entries_tx,
@@ -505,13 +505,16 @@ impl HardwoodKvStore {
             let scope = self.actor.lock_scope;
             let guarded: DurabilityCallback = Box::new(move |result| run_store_callback(scope, || cb(result)));
             let spawn = || {
-                crate::durability::DurabilityWorker::spawn(
+                let queue = Arc::clone(&self.actor.cmd_queue);
+                DurabilityWorker::spawn(
                     self.actor.canonical_dir.clone(),
                     self.actor.test_no_sync,
                     Arc::clone(&self.actor.durability_sync_count),
+                    // A queue that is closed belongs to a database that has made its last sync.
+                    move |seq| drop(queue.send(ActorCmd::SyncOwnCommits { seq })),
                 )
             };
-            crate::durability::DurabilityWorker::enqueue(&mut slot, spawn, seq, guarded).err()
+            DurabilityWorker::enqueue(&mut slot, spawn, seq, guarded).err()
         };
         if let Some((cb, err)) = rejected {
             cb(Err(err));

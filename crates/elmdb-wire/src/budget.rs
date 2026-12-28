@@ -69,6 +69,11 @@ impl<'a> ScanBudget<'a> {
         self.heap_used.as_deref().copied().unwrap_or(0)
     }
 
+    /// How many more bytes this query may own.
+    pub fn left(&self) -> usize {
+        self.heap_used.as_deref().map_or(usize::MAX, |used| self.max_heap_bytes.saturating_sub(*used))
+    }
+
     /// Return a previous charge once its allocation is no longer live.
     pub fn release(&mut self, bytes: usize) {
         if let Some(used) = self.heap_used.as_deref_mut() {
@@ -135,6 +140,8 @@ mod tests {
         budget.release(retained);
         assert_eq!(budget.with_scratch(bytes.len() + 1, decode).unwrap_err().code, ErrorCode::ResourceLimit);
         assert_eq!(budget.used(), size_of::<(String, CanonicalValue)>() + 1);
+        assert_eq!(budget.left(), peak - budget.used());
+        assert_eq!(ScanBudget::unbounded().left(), usize::MAX);
         assert_eq!(budget.charge(usize::MAX).unwrap_err().code, ErrorCode::ResourceLimit);
     }
 }

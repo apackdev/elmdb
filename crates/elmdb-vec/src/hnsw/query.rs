@@ -391,6 +391,12 @@ pub(super) fn acorn_two_hop_caps(ef: usize, max_visits: usize) -> (usize, usize,
     (max_visits, max_two_hop, max_two_hop_probes)
 }
 
+/// What a visited node takes of the heap: the two heaps, visited set and the per-entity map (including hash table slack).
+const VISIT_BYTES: usize = 192;
+
+/// What a node takes that was looked at two hops away.
+const PROBE_BYTES: usize = 16;
+
 /// What a beam found.
 #[derive(Debug)]
 pub(super) struct Beam {
@@ -464,10 +470,7 @@ pub(super) fn search_layer_beam_filtered_with_caps<R: KvRead>(
             ))
         })?;
 
-    // Amortize the two heaps, visited set and the per-entity map
-    // (including hash table slack) over distinct visits. Also reserve
-    // one layer-zero expansion with its live checks and neighbor lists.
-    const VISIT_BYTES: usize = 192;
+    // Also reserve one layer-zero expansion with its live checks and neighbor lists.
     budget.charge(HNSW_M0 * (384 + HNSW_M0 * size_of::<u32>()) + VISIT_BYTES)?;
     let mut visited: FxHashSet<u32> = FxHashSet::default();
     visited.insert(entry_id);
@@ -711,7 +714,7 @@ pub(super) fn search_layer_beam_filtered_with_caps<R: KvRead>(
                         if visited.len() == effective_max_visits {
                             break;
                         }
-                        budget.charge(16)?; // Two-hop probe set, including rejected probes.
+                        budget.charge(PROBE_BYTES)?; // Including rejected probes.
                         two_hop_seen.insert(cand_nid2);
                         two_hop_probes += 1;
                         let Some(Hop2Hit { nid2, dist: d2, error, vectors, .. }) = opt_hit else {
@@ -1024,6 +1027,26 @@ pub fn search_near_budgeted<R: KvRead>(
     Ok(hits)
 }
 
+/// About how many live vectors the entities of a filter have, judged by some of them. Many may have none.
+pub(super) fn vectors_of<R: KvRead>(txn: &R, db: SubDbHandle, allowed: &FxHashSet<EntityKey>) -> Result<usize> {
+    use std::ops::{Bound, ControlFlow};
+
+    const MOST: usize = 1024;
+    let (mut entities, mut vectors) = (0usize, 0usize);
+    for &ek in allowed.iter().take(MOST) {
+        if vectors == MOST || (entities >= 32 && vectors >= 64) {
+            break;
+        }
+        entities += 1;
+        let (first, last) = (live_map_key(ek, 0), live_map_key(ek, u32::MAX));
+        txn.scan_with(db, Bound::Included(&first[..]), Bound::Included(&last[..]), false, |_, _| -> Result<_> {
+            vectors += 1;
+            Ok(if vectors == MOST { ControlFlow::Break(()) } else { ControlFlow::Continue(()) })
+        })?;
+    }
+    Ok((allowed.len() as f64 * vectors as f64 / entities.max(1) as f64).ceil() as usize)
+}
+
 /// About how many nodes hold `vectors` of the graph's vectors. The beam walks nodes, and equal vectors share one.
 pub(super) fn nodes_holding(vectors: usize, graph: &Graph) -> usize {
     let vectors_per_node = graph.live_vectors.max(1) as f64 / graph.live_nodes.max(1) as f64;
@@ -1074,9 +1097,22 @@ fn search_near_inner<R: KvRead>(
     if rerank_k > MAX_ANN_BEAM {
         return scan_exact(txn, dbs, db, def.id, &q, opts, ExactScan::Live, budget, |_, _| {});
     }
-    let matching_nodes = candidates.map(|allowed| nodes_holding(allowed.len(), &meta.graph));
-    let (ef_eff, max_visits, enable_two_hop) =
+    // What a comparison of every vector that may be returned has to read: those of each allowed entity, or all of the
+    // index if it has fewer than there are entities.
+    let all = total_live_vectors as usize;
+    let (source, entities) = match candidates {
+        Some(allowed) if allowed.len() < all => (ExactScan::Allowed, allowed.len()),
+        _ => (ExactScan::Live, all),
+    };
+    let vectors = candidates.map_or(Ok(all), |allowed| vectors_of(txn, db, allowed))?.min(all);
+    let to_read = vectors.max(entities);
+    let matching_nodes = candidates.map(|_| nodes_holding(vectors, &meta.graph));
+    let (ef_eff, needed_visits, enable_two_hop) =
         compute_filtered_ann_params(meta.graph.live_nodes, meta.graph.dead_nodes, matching_nodes, rerank_k);
+    // Comparing so few vectors takes less time than looking for the nearest of them among the others.
+    if candidates.is_some() && to_read < needed_visits {
+        return scan_exact(txn, dbs, db, def.id, &q, opts, source, budget, |_, _| {});
+    }
     let mut pool: FxHashMap<(EntityKey, u32), f32> = FxHashMap::default();
 
     // 1. HNSW search with zero-copy borrowed nodes + ACORN 2-hop predicate/tombstone bridging!
@@ -1090,7 +1126,7 @@ fn search_near_inner<R: KvRead>(
             &q,
             curr_id,
             ef_eff,
-            max_visits,
+            visit_limit(needed_visits, to_read, budget.left()),
             candidates,
             best_chunk_per_entity,
             enable_two_hop,
@@ -1098,7 +1134,6 @@ fn search_near_inner<R: KvRead>(
         )?;
         budget.release(budget.used() - before_beam);
         if beam.gave_up {
-            let source = if candidates.is_some() { ExactScan::Allowed } else { ExactScan::Live };
             return scan_exact(txn, dbs, db, def.id, &q, opts, source, budget, |_, _| {});
         }
         // Account for the beam, its deduplication table and reranking keys.
@@ -1230,31 +1265,38 @@ pub(super) fn should_exact_scan(allowed_len: usize, live_nodes: u64) -> bool {
     allowed_len <= EXACT_SCAN_THRESHOLD || (allowed_len <= 4096 && selectivity < 0.05)
 }
 
+/// The beam width, how many nodes a search of evenly spread vectors visits at most before it ends by itself, and whether
+/// it looks two hops far from the start. That passes over the nodes that can't be returned, and visits several times as
+/// many others, so it is worth it only if most can't be.
 #[inline]
 pub(super) fn compute_filtered_ann_params(
     live_nodes: u64,
     dead_nodes: u64,
-    cand_len: Option<usize>,
+    matching_nodes: Option<usize>,
     rerank_k: usize,
 ) -> (usize, usize, bool) {
     let total_nodes = live_nodes.saturating_add(dead_nodes).max(1) as f64;
     let live_ratio = ((live_nodes.max(1) as f64) / total_nodes).clamp(0.01, 1.0);
-    match cand_len {
-        Some(allowed_len) => {
-            let pred_s = ((allowed_len as f64) / (live_nodes.max(1) as f64)).clamp(0.001, 1.0);
-            let s = (pred_s * live_ratio).clamp(0.001, 1.0);
-            let ef_scaled = ((rerank_k as f64) / s.sqrt().max(0.25)).ceil() as usize;
-            let ef_clamped = ef_scaled.min(MAX_ANN_BEAM);
-            let visits_scaled = ((ef_clamped as f64) / s.max(0.02)).ceil() as usize;
-            let visits_clamped = visits_scaled.clamp(ef_clamped.saturating_mul(32).max(4096), 32_768);
-            (ef_clamped, visits_clamped, s < 0.35)
-        }
-        None => {
-            let ef_scaled = ((rerank_k as f64) / live_ratio.sqrt().max(0.25)).ceil() as usize;
-            let ef_clamped = ef_scaled.min(MAX_ANN_BEAM);
-            let visits_scaled = ((ef_clamped as f64) / live_ratio.max(0.02)).ceil() as usize;
-            let visits_clamped = visits_scaled.clamp(ef_clamped.saturating_mul(32).max(4096), 32_768);
-            (ef_clamped, visits_clamped, live_ratio < 0.85)
-        }
+    // The share of the nodes that can be returned
+    let share = match matching_nodes {
+        Some(matching) => ((matching as f64) / (live_nodes.max(1) as f64)).clamp(0.001, 1.0) * live_ratio,
+        None => live_ratio,
     }
+    .max(0.001);
+    let ef = (((rerank_k as f64) / share.sqrt().max(0.25)).ceil() as usize).min(MAX_ANN_BEAM);
+    // About `ef / share` nodes are expanded until `ef` are found, and each brings up to `HNSW_M0` new ones.
+    let visits = (((ef * HNSW_M0) as f64) / share).ceil() as usize;
+    (ef, visits, share < 0.35)
+}
+
+/// How many nodes a search visits before it compares every vector that it could return instead, and reads `vectors`.
+///
+/// Vectors in a crowd that can't be returned may take it any number of visits. It goes on for as long as they cost less
+/// than the comparison would, if `heap` has room, so that both together take at most about twice as long as that alone.
+pub(super) fn visit_limit(needed: usize, vectors: usize, heap: usize) -> usize {
+    /// A visit takes about as long as the comparison of this many vectors.
+    const VECTORS_PER_VISIT: usize = 4;
+    // Up to two nodes are looked at two hops away for each visited one. The rest of the heap is for the results.
+    let room = heap / 2 / (VISIT_BYTES + 2 * PROBE_BYTES);
+    needed.max(vectors / VECTORS_PER_VISIT).min(room.max(32_768))
 }

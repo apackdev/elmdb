@@ -20,28 +20,34 @@ fn peek_node_entity_and_should_exact_scan_boundaries() {
     assert!(!should_exact_scan(4096, 80_000)); // 5.12% >= 5%
     assert!(!should_exact_scan(4097, 1_000_000)); // > 4096
 
-    // `compute_filtered_ann_params` exact selectivity, tombstone ratio, ef, and visit budgets:
-    // (a) Filtered 25% selectivity, 0 dead -> s = 0.25 < 0.35 -> ef = 64 / 0.5 = 128, visits = max(4096, 512) = 4096, two_hop = true.
-    assert_eq!(compute_filtered_ann_params(10_000, 0, Some(2_500), 64), (128, 4096, true));
-    // (b) Filtered exact 35% selectivity -> s = 0.35 (NOT < 0.35!) -> two_hop = false!
-    let (ef35, vis35, th35) = compute_filtered_ann_params(10_000, 0, Some(3_500), 64);
-    assert_eq!(ef35, 109);
-    assert_eq!(vis35, 4096);
-    assert!(!th35);
-    // (c) Filtered with 50% dead + 20% pred -> s = 0.10 -> ef = ceil(64 / 0.31622) = 203, visits = max(6496, 2030) = 6496, two_hop = true.
-    assert_eq!(compute_filtered_ann_params(5_000, 5_000, Some(1_000), 64), (203, 6496, true));
-    // (d) Filtered low selectivity `s = 0.02` -> visits_scaled = 256 / 0.02 = 12800 > 256*32 = 8192!
-    assert_eq!(compute_filtered_ann_params(10_000, 0, Some(200), 64), (256, 12_800, true));
-    // (e) Unfiltered with 0 dead -> live_ratio = 1.0, two_hop = false!
-    assert_eq!(compute_filtered_ann_params(10_000, 0, None, 64), (64, 4096, false));
-    // (f) Unfiltered with exact 85% live (`8500` live, `1500` dead) -> NOT < 0.85 -> two_hop = false!
-    assert!(!compute_filtered_ann_params(8_500, 1_500, None, 64).2);
-    // (g) Unfiltered with 50% live (`5000` live, `5000` dead) -> ef = ceil(64 / 0.7071) = 91, visits = 4096, two_hop = true!
-    assert_eq!(compute_filtered_ann_params(5_000, 5_000, None, 64), (91, 4096, true));
-    // (h) Unfiltered heavy churn: `live_ratio = 0.02` (`20` live, `980` dead) scales visits above `ef*32 = 8192`
-    //     to `256 / 0.02 = 12_800` (kills `/` -> `%` and `*` at line 2171!).
-    assert_eq!(compute_filtered_ann_params(100, 900, None, 64), (203, 6496, true));
-    assert_eq!(compute_filtered_ann_params(20, 980, None, 64), (256, 12_800, true));
+    // Live and dead nodes, those that pass a filter, and the hits to compare exactly; then the beam width, the visits
+    // it needs, and whether it looks two hops far.
+    for (live, dead, matching, rerank, expected) in [
+        (10_000, 0, None, 64, (64, 2_048, false)),
+        (10_000, 0, Some(10_000), 64, (64, 2_048, false)),
+        (10_000, 0, Some(2_500), 64, (128, 16_384, true)),
+        (10_000, 0, Some(3_500), 64, (109, 9_966, false)),
+        (10_000, 0, Some(3_499), 64, (109, 9_969, true)),
+        // The deleted count as those do that the filter rejects.
+        (3_500, 6_500, None, 64, (109, 9_966, false)),
+        (3_499, 6_501, None, 64, (109, 9_969, true)),
+        (5_000, 5_000, Some(2_500), 64, (128, 16_384, true)),
+        (8_000, 2_000, None, 64, (72, 2_880, false)),
+        // Neither the width nor the share has no end.
+        (10_000, 0, Some(200), 64, (256, 409_600, true)),
+        (10_000, 0, Some(2_500), 400, (512, 65_536, true)),
+        (0, 0, Some(0), 64, (256, 8_192_000, true)),
+        (1, 1_000_000, None, 64, (256, 819_200, true)),
+    ] {
+        let params = compute_filtered_ann_params(live, dead, matching, rerank);
+        assert_eq!(params, expected, "{live} live, {dead} dead, {matching:?} match, {rerank}");
+    }
+    // No less than a search needs, or than costs a quarter of the comparison, if the heap has room for that.
+    assert_eq!(visit_limit(5_824, 8_000, usize::MAX), 5_824);
+    assert_eq!(visit_limit(5_824, 1_000_000, usize::MAX), 250_000);
+    assert_eq!(visit_limit(5_824, 1_000_000, 64 << 20), 149_796);
+    assert_eq!(visit_limit(5_824, 1_000_000, 0), 32_768);
+    assert_eq!(visit_limit(409_600, 409_600, 0), 32_768);
 }
 
 #[test]
@@ -2399,8 +2405,10 @@ fn stage_d2_pending_exact_scan_crossover_and_dynamic_acorn_two_hop_dedup() {
     meta.graph.live_nodes = 0;
     meta.pending_count = 100_000;
     w.put(vec_db, &[TAG_META], &meta.encode()).unwrap();
-    // Populate one real candidate `EntityKey(77)` in `TAG_LIVE_MAP` + `dbs.embeddings`, plus an unmatched pending entry.
-    w.put(vec_db, &live_map_key(EntityKey(77), 0), &LiveMapping::new(1, None).encode()).unwrap();
+    // Of the 3,000 candidates only `EntityKey(77)` has an embedding, and there is an unmatched pending entry.
+    for candidate in 1..=3_000 {
+        w.put(vec_db, &live_map_key(EntityKey(candidate), 0), &LiveMapping::new(1, None).encode()).unwrap();
+    }
     w.put(vec_db, &pending_key(EntityKey(77), 0), &PendingUpsert(1).encode()).unwrap();
     w.put(vec_db, &pending_key(EntityKey(999_999), 0), &PendingUpsert(1).encode()).unwrap();
     let emb_payload = encode_primary_emb(1, &[1.0f32, 0.0, 0.0, 0.0]);
@@ -3047,6 +3055,7 @@ fn near_and_like_keep_requested_k_across_the_beam_limit() {
         let quant = Quantization::parse(mode).unwrap();
         let mut meta = HnswMeta::new(4, quant, 42);
         meta.graph.live_nodes = 540;
+        meta.graph.live_vectors = 540;
         meta.graph.next_node_id = 540;
         meta.pending_count = 1;
         meta.graph.entry_point = Some(0);
@@ -3089,11 +3098,13 @@ fn near_and_like_keep_requested_k_across_the_beam_limit() {
                 let opts = SearchNearOpts { top_k: k, candidates, best_chunk_per_entity: true };
                 let near = search_near(&spy, &dbs, &def, db, &q, opts).unwrap();
                 assert_eq!(near.iter().map(|h| h.key).collect::<Vec<_>>(), expected[..k.min(expected.len())]);
-                assert_eq!(spy.pending_scans.get(), usize::from(k == limit));
+                // With a filter, so few vectors are compared directly.
+                let pending = usize::from(k == limit && candidates.is_none());
+                assert_eq!(spy.pending_scans.get(), pending);
                 let like_k = k - 1;
                 let like = search_like(&spy, &dbs, &def, db, EntityKey(1), like_k, candidates).unwrap();
                 assert_eq!(like.iter().map(|h| h.key).collect::<Vec<_>>(), expected[1..k.min(expected.len())]);
-                assert_eq!(spy.pending_scans.get(), 2 * usize::from(k == limit));
+                assert_eq!(spy.pending_scans.get(), 2 * pending);
             }
         }
         let again = search_near(&ro, &dbs, &def, db, &q, SearchNearOpts::new(1)).unwrap();
@@ -3560,9 +3571,9 @@ fn a_search_finds_what_lies_beyond_a_crowd_it_can_not_return() {
     let near = |i: u32| [1.0, i as f32 * 1e-5, 0.0, 0.0];
     let far = |i: u32| [0.2, 1.0, i as f32 * 1e-4, 0.0];
     let entity = |i: u32| EntityKey(u64::from(i) + 1);
-    let filter: FxHashSet<EntityKey> = (4500..6600).map(entity).collect();
+    let filter: FxHashSet<EntityKey> = (6000..12_000).map(entity).collect();
     let cases = [
-        ("rejected", 4500, 2100, Some(&filter), true, false),
+        ("rejected", 6000, 6000, Some(&filter), true, false),
         ("destroyed", 9000, 900, None, false, false),
         ("one entity", 4500, 500, None, true, true),
     ];
@@ -3581,6 +3592,72 @@ fn a_search_finds_what_lies_beyond_a_crowd_it_can_not_return() {
             one_entity.then(|| entity(0)).into_iter().chain((size..).map(entity)).take(10).collect();
         assert_eq!(found, nearest, "{crowd}");
     }
+}
+
+/// A search that takes the graph's word for what is near does not find a vector that no node links to. One that compares
+/// every vector does.
+#[test]
+fn a_search_compares_every_vector_only_if_that_is_faster() {
+    const HIDDEN: EntityKey = EntityKey(1 << 40);
+    let entity = |i: u32| EntityKey(u64::from(i) + 1);
+    // Each case has nodes, chunks for each entity, every how manieth entity is deleted or passes the filter, and whether
+    // the search compares all.
+    let cases = [
+        ("no filter", 6_000, 1, None, None, false),
+        ("a fifth deleted", 6_000, 1, Some(5), None, false),
+        ("half pass", 12_000, 1, None, Some(2), false),
+        ("half pass, with few of them", 10_000, 1, None, Some(2), true),
+        ("a third pass", 12_000, 1, None, Some(3), true),
+        ("half of the entities pass, with three chunks each", 12_600, 3, None, Some(2), false),
+    ];
+    for (case, nodes, chunks, deleted, passes, compares) in cases {
+        let every = |nth: Option<u32>, i: u32| nth.is_some_and(|nth| (i / chunks).is_multiple_of(nth));
+        let vectors: Vec<_> = (0..nodes)
+            .map(|i| (entity(i / chunks), i % chunks, [1.0, 1.0 + i as f32 * 1e-3, 0.0, 0.0], !every(deleted, i)))
+            .collect();
+        let store = SimKvStore::new(SimKvConfig::default());
+        let (dbs, def, db) = write_chain(&store, &vectors);
+        let mut w = store.begin_write().unwrap();
+        let query = [1.0, 0.0, 0.0, 0.0];
+        w.put(db, &live_map_key(HIDDEN, 0), &LiveMapping::new(1, None).encode()).unwrap();
+        w.put(dbs.embeddings, &primary_emb_key(def.id, HIDDEN, 0), &encode_primary_emb(1, &query)).unwrap();
+        w.commit().unwrap();
+        let allowed: Option<FxHashSet<EntityKey>> = passes
+            .map(|_| (0..nodes).filter(|&i| every(passes, i)).map(|i| entity(i / chunks)).chain([HIDDEN]).collect());
+        let ro = store.begin_read().unwrap();
+        let opts = SearchNearOpts { top_k: 10, candidates: allowed.as_ref(), best_chunk_per_entity: true };
+        let hits = search_near(&ro, &dbs, &def, db, &query, opts).unwrap();
+        let wanted = (0..nodes)
+            .step_by(chunks as usize)
+            .filter(|&i| !every(deleted, i) && (passes.is_none() || every(passes, i)));
+        let nearest: Vec<_> =
+            compares.then_some(HIDDEN).into_iter().chain(wanted.map(|i| entity(i / chunks))).take(10).collect();
+        assert_eq!(hits.iter().map(|hit| hit.key).collect::<Vec<_>>(), nearest, "{case}");
+    }
+}
+
+#[test]
+fn the_vectors_of_a_filter_are_counted_from_a_few_of_its_entities() {
+    let store = SimKvStore::new(SimKvConfig::default());
+    let mut w = store.begin_write().unwrap();
+    let db = w.open_subdb("graph", DbFlags::DEFAULT).unwrap();
+    let mut chunks = |entity: u64, count: u32| {
+        for chunk in 0..count {
+            w.put(db, &live_map_key(EntityKey(entity), chunk), &LiveMapping::new(1, None).encode()).unwrap();
+        }
+    };
+    (1..=100).for_each(|entity| chunks(entity, 3));
+    (201..=300).for_each(|entity| chunks(entity, 1));
+    chunks(1000, 5000);
+    let count = |allowed: &mut dyn Iterator<Item = u64>| vectors_of(&w, db, &allowed.map(EntityKey).collect()).unwrap();
+    assert_eq!(count(&mut (1..=100)), 300);
+    assert_eq!(count(&mut (1..=10)), 30);
+    assert_eq!(count(&mut (101..=300)).cmp(&200), std::cmp::Ordering::Less, "half of them have none");
+    assert_eq!(count(&mut (101..=200)), 0);
+    assert_eq!(count(&mut std::iter::empty()), 0);
+    assert_eq!(count(&mut std::iter::once(1000)), 1024, "and reads no more than that");
+    let rare = count(&mut (2000..12_000).chain(1..=100));
+    assert!((100..900).contains(&rare), "one entity in a hundred has three vectors, 300 in all: {rare}");
 }
 
 /// A search that leaves a node out has not seen what is behind it, however many hits it has.

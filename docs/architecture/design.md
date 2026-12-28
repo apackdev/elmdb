@@ -313,7 +313,7 @@ References sort by the internal keys of their targets, which follow the age of t
 
 ### 6.2 Optimizer Rewrites (Eliminating Every `Cell` Side-Channel)
 A clean set of deterministic tree rewrites runs in `< 5 µs` on `LogicalPlan`:
-1. **Universal Filter Pushdown:** Push `Filter` conjuncts into `Source` (multi-index `Spread`-adaptive Leapfrog over `EntityKey` posting streams), into `Score(Bm25f)` (BMW candidate bitmap), into `Score(VectorNear/Hybrid)` (predicate-filtered HNSW or exact SIMD scan if `|candidates| <= 2048`), and into `Filter(Contains/Regex)` (rarest-first trigram bitmap intersection — works even *after* `where` filters, fixing the first engine's `before == 0` cliff!).
+1. **Universal Filter Pushdown:** Push `Filter` conjuncts into `Source` (multi-index `Spread`-adaptive Leapfrog over `EntityKey` posting streams), into `Score(Bm25f)` (BMW candidate bitmap), into `Score(VectorNear/Hybrid)` (predicate-filtered HNSW, or an exact SIMD scan if the candidates have fewer vectors than the HNSW search would visit nodes: up to 2048, and up to about 6,000 where half of the vectors pass), and into `Filter(Contains/Regex)` (rarest-first trigram bitmap intersection — works even *after* `where` filters, fixing the first engine's `before == 0` cliff!).
 2. **Drive-from-Smaller-Side for `LinkedWith` / `HasLink`:** When `Filter(HasLink { target: X })` sits above `Source(TypeSet)`, count `X`'s links, up to a small bound, against the `TypeSet` cardinality and drive from `adj_in(X)` when smaller.
 3. **Top-K / Limit / Cursor Pushdown:** Fuse `OrderSlice(order, after, limit)` into:
    - `Score(Bm25f)` → BMW top-K heap (`k` entities, skipping pruned posting blocks!)

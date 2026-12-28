@@ -101,11 +101,13 @@ impl ChangedPosition {
 /// from. A later snapshot can show a newer commit. If a recovery then loses that commit, no page says so.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangedEntities {
-    /// Non-destroyed mutated entity IDs in `(Seq, TypeId, entity_id)` order.
+    /// IDs of the entities that a commit created or changed, in `(Seq, TypeId, entity_id)` order. One that a later commit
+    /// destroyed is here as well, and one that was destroyed and made again is in `destroyed` too. Only a look at the
+    /// snapshot of the page tells whether an entity exists.
     pub ids: Vec<String>,
     /// Commit `Seq` corresponding 1-to-1 with `ids`.
     pub sequences: Vec<Seq>,
-    /// Destroyed entity IDs in `(Seq, TypeId, entity_id)` order.
+    /// IDs of the entities that a commit destroyed, in `(Seq, TypeId, entity_id)` order.
     pub destroyed: Vec<String>,
     /// `true` when no further matching changes exist up to the snapshot boundary.
     pub done: bool,

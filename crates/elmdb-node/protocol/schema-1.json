@@ -53,8 +53,7 @@
           "type": [
             "string",
             "null"
-          ],
-          "default": null
+          ]
         },
         "changeOrder": {
           "type": "boolean",
@@ -64,8 +63,7 @@
           "type": [
             "string",
             "null"
-          ],
-          "default": null
+          ]
         }
       },
       "additionalProperties": false
@@ -657,8 +655,7 @@
           "type": [
             "string",
             "null"
-          ],
-          "default": null
+          ]
         }
       },
       "additionalProperties": false

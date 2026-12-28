@@ -158,13 +158,13 @@ pub struct TypeDefinition {
     #[serde(default)]
     #[cfg_attr(feature = "codegen", ts(as = "Option<bool>", optional))]
     pub additional_fields: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(optional))]
     pub short_code: Option<String>,
     #[serde(default)]
     #[cfg_attr(feature = "codegen", ts(as = "Option<bool>", optional))]
     pub change_order: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(optional))]
     pub declared_by: Option<String>,
 }
@@ -204,7 +204,7 @@ pub struct RelationDefinition {
     #[serde(default)]
     #[cfg_attr(feature = "codegen", ts(as = "Option<Vec<RelationEndpoint>>", optional))]
     pub endpoints: Vec<RelationEndpoint>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(optional))]
     pub declared_by: Option<String>,
 }

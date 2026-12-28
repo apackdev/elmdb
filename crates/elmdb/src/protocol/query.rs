@@ -422,7 +422,7 @@ pub struct QueryAnswer {
     #[serde(flatten)]
     pub body: QueryAnswerBody,
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "codegen", ts(type = "unknown | null"))]
+    #[cfg_attr(feature = "codegen", ts(optional, type = "unknown"))]
     pub explain: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(optional))]

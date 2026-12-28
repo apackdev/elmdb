@@ -64,6 +64,8 @@ test('a schema written by getSchema is accepted back, and a stored one still ope
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const db = Database.open(join(dir, 'db'), { schema: /** @type {any} */ (schema), unsafeTestNoSync: true });
   const stored = db.getSchema();
+  // The types say of a key without a value that it is absent, not null.
+  assert.doesNotMatch(JSON.stringify(stored), /:null/);
   db.setSchema(stored);
   assert.deepEqual(db.getSchema(), stored);
   db.executeWireBatch(buildWireBatch((b) => { b.create('Doc', { title: 'a' }, 'a'); }));

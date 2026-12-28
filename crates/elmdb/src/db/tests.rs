@@ -1871,6 +1871,11 @@ fn stage3b_drain_due_watch_and_rerun_registered_watch_unit() {
         Ok(())
     })
     .unwrap();
+    // The watch is still due, and runs once the pause after a failure is over.
+    match db.drain_due_watch(100_000, 0, Some(1)) {
+        DrainDueWatch::Ran { answer, .. } => assert_eq!(answer.into_json().body, QueryAnswerBody::Count { count: 3 }),
+        other => panic!("expected Ran, got {other:?}"),
+    }
 
     // Closed DB returns `Idle { settled: true }`.
     db.close().unwrap();

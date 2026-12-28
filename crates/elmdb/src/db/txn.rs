@@ -206,6 +206,12 @@ impl Database {
                     "holds cannot be used inside a nested transaction",
                 ));
             }
+            if !opts.run_before_commit {
+                return Err(ElmdbError::new(
+                    ErrorCode::InvalidArgument,
+                    "runBeforeCommit: false cannot be used inside a nested transaction, whose writes the outermost commits",
+                ));
+            }
             let (value, read_seq, _) = self.transact_scoped_with_receipt(&eng, opts, Begin::Reading, f)?;
             return Ok(ScopedTransactReceipt { value, seq: None, read_seq, durable: false });
         }

@@ -323,7 +323,7 @@ export interface EarsEngine {
    * - Reads (`get`, `getField`, `getEdges`, `query`, `getCounter`) and writes see all uncommitted writes immediately (RYOW).
    * - Throwing rolls back this transaction (or nested savepoint only, preserving outer writes).
    * - Returning a Promise or thenable aborts immediately with `EarsError('ASYNC_CALLBACK_FORBIDDEN')`.
-   * - `beforeCommit` hooks run once on the outermost commit unless `{ runBeforeCommit: false }`.
+   * - `beforeCommit` hooks run once, on the outermost commit, unless that one has `{ runBeforeCommit: false }`.
    */
   transact<T>(fn: SyncCallback<T>, opts?: TransactOptions): T;
   /**

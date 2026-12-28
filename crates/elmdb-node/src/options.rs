@@ -159,6 +159,7 @@ pub struct NextDueWatch {
 #[napi(object)]
 pub struct TransactOptions {
     /// Whether registered `beforeCommit` hooks run when the outermost transaction commits (default `true`).
+    /// Only the outermost can set it to `false`.
     pub run_before_commit: Option<bool>,
     /// When `true`, runs against ONE zero-hop pinned read-only snapshot (`Database::read_scoped`)
     /// without opening a write unit or hopping to the writer thread (default `false`).

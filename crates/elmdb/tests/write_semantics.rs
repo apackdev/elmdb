@@ -243,3 +243,12 @@ fn a_batch_reports_no_commit_unless_it_made_one() {
     let joined = joined.unwrap();
     assert_eq!((joined.value.commit_seq, joined.seq), (None, Some(db.last_commit().unwrap())));
 }
+
+#[test]
+fn a_nested_transaction_cannot_turn_the_hooks_off() {
+    let (_dir, db) = open_notes();
+    let off = || TransactOptions { run_before_commit: false, ..Default::default() };
+    let nested = db.transact_scoped(TransactOptions::default(), || db.transact_scoped(off(), || Ok(())));
+    assert_eq!(nested.unwrap_err().code, ErrorCode::InvalidArgument);
+    db.transact_scoped(off(), || db.transact_scoped(TransactOptions::default(), || Ok(()))).unwrap();
+}

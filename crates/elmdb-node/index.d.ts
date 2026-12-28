@@ -55,7 +55,7 @@ export declare class Database {
    *   see all uncommitted outer and inner writes immediately (RYOW).
    * - Throwing rolls back this transaction (or nested savepoint only, preserving outer writes).
    * - Returning a Promise or thenable aborts immediately with `ASYNC_CALLBACK_FORBIDDEN`.
-   * - `beforeCommit` hooks run once on the outermost commit unless `{ runBeforeCommit: false }`.
+   * - `beforeCommit` hooks run once, on the outermost commit, unless that one has `{ runBeforeCommit: false }`.
    * - Pass `{ readOnly: true }` to share ONE zero-hop pinned snapshot across all reads in the callback.
    */
   transact(callback: () => unknown, options?: TransactOptions | undefined | null): unknown
@@ -235,7 +235,10 @@ export interface TrackedWatchCheck {
  * JavaScript callers never block the JS thread on a sync and instead `await admin.waitDurable(...)`.
  */
 export interface TransactOptions {
-  /** Whether registered `beforeCommit` hooks run when the outermost transaction commits (default `true`). */
+  /**
+   * Whether registered `beforeCommit` hooks run when the outermost transaction commits (default `true`).
+   * Only the outermost can set it to `false`.
+   */
   runBeforeCommit?: boolean
   /**
    * When `true`, runs against ONE zero-hop pinned read-only snapshot (`Database::read_scoped`)

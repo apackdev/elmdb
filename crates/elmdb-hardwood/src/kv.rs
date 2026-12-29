@@ -1564,12 +1564,6 @@ impl KvMut for HardwoodWriteTxn<'_, '_> {
         }
         Ok(dropped)
     }
-
-    fn delete_range(&mut self, db: SubDbHandle, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<u64, StorageError> {
-        let (tree, flags) = self.resolve_arc(db)?;
-        let range = (encode_bound(flags, start)?, encode_bound(flags, end)?);
-        self.tx.get_mut().delete_range(&tree, &range).map_err(|e| StorageError::from(HardwoodError::from(e)))
-    }
 }
 
 impl HardwoodStore {

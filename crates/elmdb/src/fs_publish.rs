@@ -349,14 +349,14 @@ where
     Ok(())
 }
 
-const RUN_PREFIX: &str = ".elmdb-backup-run-";
+const RUN_PREFIX: &str = ".elmdb-run-";
 
 /// A directory prefix is never proof of ownership. The lock file binds an
 /// exclusively created run to its exact sibling destination. Compare native
 /// names as bytes so recovery never trims, decodes or guesses a pathname.
 fn owner_record(run_key: &str, target: &Path) -> Vec<u8> {
-    let name = target.file_name().expect("normalized backup target");
-    [b"elmdb-backup-run\0".as_slice(), run_key.as_bytes(), b"\0", name.as_encoded_bytes(), b"\0"].concat()
+    let name = target.file_name().expect("a target with a name");
+    [b"elmdb-run\0".as_slice(), run_key.as_bytes(), b"\0", name.as_encoded_bytes(), b"\0"].concat()
 }
 
 /// Whether a run that ended early left the backup it displaced in `old`, of which the file system says `found`. `None`
@@ -369,7 +369,9 @@ fn holds_displaced(old: &Path, found: std::io::Result<fs::Metadata>) -> Option<b
     }
 }
 
-pub(crate) struct BackupRunLock {
+/// A private directory beside the target in which a backup, dump or load prepares its output. It goes when the run
+/// ends. One that a killed process left goes with the next run for the same target that succeeds.
+pub(crate) struct PublishRun {
     // Drop the lock before TempDir cleanup, including on Windows.
     owner: fs::File,
     dir: tempfile::TempDir,
@@ -377,25 +379,48 @@ pub(crate) struct BackupRunLock {
     abandoned: Vec<(fs::File, PathBuf)>,
 }
 
-impl BackupRunLock {
+impl PublishRun {
+    /// For a database, which needs the locks of its filesystem as this does.
     pub(crate) fn acquire(target: &Path) -> Result<Self> {
+        Self::acquire_with(target, false, fs::File::lock)
+    }
+
+    /// For a file, which a filesystem without locks can hold as well. If the run is killed there, its directory stays.
+    pub(crate) fn acquire_for_file(target: &Path) -> Result<Self> {
+        Self::acquire_with(target, true, fs::File::lock)
+    }
+
+    fn acquire_with(target: &Path, for_file: bool, lock: impl Fn(&fs::File) -> std::io::Result<()>) -> Result<Self> {
         let parent = parent_dir(target);
-        if target.file_name().is_some_and(|name| name.as_encoded_bytes().starts_with(RUN_PREFIX.as_bytes())) {
-            return Err(ElmdbError::new(ErrorCode::InvalidArgument, "reserved backup run directory name"));
+        let name = target.file_name().map(std::ffi::OsStr::as_encoded_bytes);
+        if name.is_none_or(|name| name.starts_with(RUN_PREFIX.as_bytes())) {
+            return Err(ElmdbError::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "cannot publish to '{}': it needs a name that does not begin with {RUN_PREFIX}",
+                    target.display()
+                ),
+            ));
         }
-        let dir = tempfile::Builder::new()
-            .prefix(RUN_PREFIX)
-            .tempdir_in(parent)
-            .map_err(|e| ElmdbError::new(ErrorCode::Io, format!("cannot create backup run: {e}")))?;
+        let dir = tempfile::Builder::new().prefix(RUN_PREFIX).tempdir_in(parent).map_err(|e| {
+            ElmdbError::new(ErrorCode::Io, format!("cannot create a run directory beside '{}': {e}", target.display()))
+        })?;
         let owner = fs::File::create_new(dir.path().join("owner"))
-            .map_err(|e| ElmdbError::new(ErrorCode::Io, format!("cannot create backup record: {e}")))?;
-        owner.lock().map_err(|e| ElmdbError::new(ErrorCode::Io, format!("cannot lock backup run: {e}")))?;
+            .map_err(|e| ElmdbError::new(ErrorCode::Io, format!("cannot create the run's record: {e}")))?;
+        let locked = match lock(&owner) {
+            Ok(()) => true,
+            Err(e) if for_file && elmdb_os::is_lock_unsupported(&e) => false,
+            Err(e) => return Err(ElmdbError::new(ErrorCode::Io, format!("cannot lock the run: {e}"))),
+        };
         let mut run = Self { owner, dir, target: target.to_owned(), abandoned: Vec::new() };
-        let record = owner_record(run.run_key(), target);
-        run.owner
-            .write_all(&record)
-            .and_then(|()| run.owner.sync_all())
-            .map_err(|e| ElmdbError::new(ErrorCode::Io, format!("cannot record backup run: {e}")))?;
+        // Without a lock nothing shows that the run goes on. Without a record no other run takes its directory.
+        if locked {
+            let record = owner_record(run.run_key(), target);
+            run.owner
+                .write_all(&record)
+                .and_then(|()| run.owner.sync_all())
+                .map_err(|e| ElmdbError::new(ErrorCode::Io, format!("cannot write the run's record: {e}")))?;
+        }
         sync_dir(run.dir.path())?;
         sync_dir(parent)?;
         run.recover()?;
@@ -406,14 +431,18 @@ impl BackupRunLock {
         self.dir.path().file_name().and_then(|n| n.to_str()).expect("generated ASCII run name")
     }
 
+    pub(crate) fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
     pub(crate) fn staging(&self) -> PathBuf {
-        self.dir.path().join("new")
+        self.path().join("new")
     }
 
     fn recover(&mut self) -> Result<()> {
         let target = self.target.as_path();
         let entries = fs::read_dir(parent_dir(target))
-            .map_err(|e| ElmdbError::new(ErrorCode::Io, format!("cannot read backup parent: {e}")))?;
+            .map_err(|e| ElmdbError::new(ErrorCode::Io, format!("cannot read the directory of the target: {e}")))?;
         for entry in entries.flatten() {
             let Ok(key) = entry.file_name().into_string() else { continue };
             if !key.starts_with(RUN_PREFIX) || key == self.run_key() || !entry.file_type().is_ok_and(|t| t.is_dir()) {
@@ -465,11 +494,16 @@ impl BackupRunLock {
             BackupInto::New => atomic_publish_dir_new(&staging, &self.target)?,
             BackupInto::Backups => atomic_publish_dir_replace(&mut self.dir, &staging, &self.target, swap_fn)?,
         }
+        self.finish();
+        Ok(())
+    }
+
+    /// Removes what earlier runs left, once the target is in place.
+    pub(crate) fn finish(mut self) {
         for (owner, path) in self.abandoned.drain(..) {
             drop(owner);
             let _ = fs::remove_dir_all(path);
         }
-        Ok(())
     }
 }
 
@@ -486,7 +520,7 @@ mod tests {
     // Preserve the exact disk state after the first fallback rename, including
     // the ownership record, while releasing the OS lock as on process exit.
     fn interrupt(target: &Path) -> PathBuf {
-        let mut run = BackupRunLock::acquire(target).unwrap();
+        let mut run = PublishRun::acquire(target).unwrap();
         assert_eq!(run.dir.path().file_name().unwrap(), run.run_key());
         generation(&run.staging(), b"incoming");
         let path = run.dir.path().to_owned();
@@ -510,7 +544,7 @@ mod tests {
                 fs::create_dir(&target).unwrap();
             }
             db.set_counter("generation", 2).unwrap();
-            let retry = BackupRunLock::acquire(&target).unwrap();
+            let retry = PublishRun::acquire(&target).unwrap();
             // No new copy was produced. Publication must fail without losing the old one.
             assert_eq!(retry.publish(BackupInto::Backups).unwrap_err().code, ErrorCode::Io);
             let read_generation = || {
@@ -534,14 +568,14 @@ mod tests {
         generation(&target, b"previous");
         let abandoned = interrupt(&target);
         generation(&target, b"concurrent");
-        let retry = BackupRunLock::acquire(&target).unwrap();
+        let retry = PublishRun::acquire(&target).unwrap();
         generation(&retry.staging(), b"incoming");
         let err = retry.publish_with(BackupInto::Backups, |_, _| Err(ErrorKind::PermissionDenied.into())).unwrap_err();
         assert_eq!(err.code, ErrorCode::Io);
         assert_eq!(fs::read(target.join("data")).unwrap(), b"concurrent");
         assert_eq!(fs::read(abandoned.join("old/data")).unwrap(), b"previous");
 
-        let retry = BackupRunLock::acquire(&target).unwrap();
+        let retry = PublishRun::acquire(&target).unwrap();
         generation(&retry.staging(), b"final");
         let run_path = retry.dir.path().to_owned();
         retry.publish_with(BackupInto::Backups, |_, _| Err(ErrorKind::Unsupported.into())).unwrap();
@@ -555,7 +589,7 @@ mod tests {
         let parent = tempfile::tempdir().unwrap();
         let target = parent.path().join("backup");
         generation(&target, b"previous");
-        let run = BackupRunLock::acquire(&target).unwrap();
+        let run = PublishRun::acquire(&target).unwrap();
         generation(&run.staging(), b"incoming");
         let err = run
             .publish_with(BackupInto::Backups, |staging, _| {
@@ -569,6 +603,76 @@ mod tests {
     }
 
     #[test]
+    fn a_dump_and_a_load_remove_what_a_killed_run_left() {
+        use crate::{Database, OpenOptions};
+
+        let parent = tempfile::tempdir().unwrap();
+        let path = |name: &str| parent.path().join(name);
+        // A kill releases the lock and leaves the directory.
+        let killed = |target: &str| {
+            let mut run = PublishRun::acquire(&path(target)).unwrap();
+            fs::create_dir(run.staging()).unwrap();
+            run.dir.disable_cleanup(true);
+            run.path().to_owned()
+        };
+        let runs = || {
+            let names = fs::read_dir(parent.path()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap());
+            names.filter(|name| name.starts_with(RUN_PREFIX)).count()
+        };
+        let db = Database::open(path("live"), OpenOptions::default()).unwrap();
+        db.set_counter("generation", 1).unwrap();
+
+        let other = killed("other.json");
+        let running = PublishRun::acquire(&path("dump.json")).unwrap();
+        for _ in 0..2 {
+            killed("dump.json");
+        }
+        assert_eq!(runs(), 4);
+        crate::dump::dump(&db, path("dump.json")).unwrap();
+        assert!(other.exists() && running.path().exists());
+        assert_eq!(runs(), 2);
+
+        for _ in 0..2 {
+            killed("loaded");
+        }
+        fs::write(path("broken.json"), b"{").unwrap();
+        crate::dump::load(path("broken.json"), path("loaded")).unwrap_err();
+        assert_eq!(runs(), 4);
+        crate::dump::load(path("dump.json"), path("loaded")).unwrap();
+        assert_eq!(runs(), 2);
+        let loaded = Database::open_existing(path("loaded"), OpenOptions::default()).unwrap();
+        assert_eq!(loaded.get_counter("generation").unwrap(), 1);
+        assert_eq!(crate::dump::dump(&db, path(".elmdb-run-mine")).unwrap_err().code, ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn only_a_file_is_published_where_the_filesystem_has_no_locks() {
+        let parent = tempfile::tempdir().unwrap();
+        let target = parent.path().join("dump.json");
+        let no_locks = |_: &fs::File| Err(ErrorKind::Unsupported.into());
+        for (for_file, lock) in
+            [(false, &no_locks as &dyn Fn(&fs::File) -> _), (true, &|_| Err(ErrorKind::PermissionDenied.into()))]
+        {
+            let refused = PublishRun::acquire_with(&target, for_file, lock).err().unwrap();
+            assert_eq!(refused.code, ErrorCode::Io);
+            assert!(refused.message.contains("cannot lock the run"), "{}", refused.message);
+        }
+        assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 0);
+
+        let run = PublishRun::acquire_with(&target, true, no_locks).unwrap();
+        let path = run.path().to_owned();
+        let mut file = tempfile::NamedTempFile::new_in(run.path()).unwrap();
+        file.write_all(b"complete").unwrap();
+        // It looks abandoned to a run that can lock, for the same target.
+        PublishRun::acquire_for_file(&target).unwrap().finish();
+        assert!(path.exists());
+        atomic_publish_file_no_overwrite(file.into_temp_path(), &target).unwrap();
+        run.finish();
+        assert_eq!(fs::read(&target).unwrap(), b"complete");
+        assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn recovery_requires_exact_owner_and_released_lock() {
         let parent = tempfile::tempdir().unwrap();
         let target = parent.path().join(" backup");
@@ -576,7 +680,7 @@ mod tests {
         let abandoned = interrupt(&target);
         // The name is significant, including whitespace.
         let sibling = parent.path().join("backup");
-        let run = BackupRunLock::acquire(&sibling).unwrap();
+        let run = PublishRun::acquire(&sibling).unwrap();
         generation(&run.staging(), b"sibling");
         run.publish(BackupInto::New).unwrap();
         assert_eq!(fs::read(abandoned.join("old/data")).unwrap(), b"previous");
@@ -584,10 +688,10 @@ mod tests {
         let owner = abandoned.join("owner");
         let record = fs::read(&owner).unwrap();
         fs::remove_file(&owner).unwrap();
-        let keep = BackupRunLock::acquire(&target).unwrap();
+        let keep = PublishRun::acquire(&target).unwrap();
         generation(&keep.staging(), b"active");
         fs::write(&owner, &record[..record.len() - 1]).unwrap();
-        let run = BackupRunLock::acquire(&target).unwrap();
+        let run = PublishRun::acquire(&target).unwrap();
         generation(&run.staging(), b"final");
         run.publish(BackupInto::New).unwrap();
         assert_eq!(fs::read(abandoned.join("old/data")).unwrap(), b"previous");
@@ -604,13 +708,13 @@ mod tests {
         let unrelated = parent.path().join("saved");
         fs::create_dir(&unrelated).unwrap();
         fs::write(unrelated.join("owner"), owner_record("saved", &target)).unwrap();
-        let key = ".elmdb-backup-run-trailing";
+        let key = ".elmdb-run-trailing";
         let trailing = parent.path().join(key);
         fs::create_dir(&trailing).unwrap();
         let mut record = owner_record(key, &target);
         record.push(1);
         fs::write(trailing.join("owner"), record).unwrap();
-        let run = BackupRunLock::acquire(&target).unwrap();
+        let run = PublishRun::acquire(&target).unwrap();
         generation(&run.staging(), b"new");
         run.publish(BackupInto::New).unwrap();
         assert!(unrelated.join("owner").is_file());
@@ -623,11 +727,11 @@ mod tests {
         let parent = tempfile::tempdir().unwrap();
         let target = parent.path().join("latest");
         let external = tempfile::tempdir().unwrap();
-        let key = ".elmdb-backup-run-linked";
+        let key = ".elmdb-run-linked";
         fs::write(external.path().join("owner"), owner_record(key, &target)).unwrap();
         generation(&external.path().join("old"), b"other");
         std::os::unix::fs::symlink(external.path(), parent.path().join(key)).unwrap();
-        let _run = BackupRunLock::acquire(&target).unwrap();
+        let _run = PublishRun::acquire(&target).unwrap();
         assert!(!target.exists());
         assert_eq!(fs::read(external.path().join("old/data")).unwrap(), b"other");
     }
@@ -662,7 +766,7 @@ mod tests {
         generation(&target, b"previous");
         let abandoned = interrupt(&target);
         fs::write(&target, b"a file").unwrap();
-        let run = BackupRunLock::acquire(&target).unwrap();
+        let run = PublishRun::acquire(&target).unwrap();
         drop(run);
         assert_eq!(fs::read(&target).unwrap(), b"a file");
         assert_eq!(fs::read(abandoned.join("old/data")).unwrap(), b"previous");
@@ -677,7 +781,7 @@ mod tests {
         let target = parent.path().join(OsStr::from_bytes(b"latest-\xff"));
         generation(&target, b"previous");
         interrupt(&target);
-        let _retry = BackupRunLock::acquire(&target).unwrap();
+        let _retry = PublishRun::acquire(&target).unwrap();
         assert_eq!(fs::read(target.join("data")).unwrap(), b"previous");
     }
 

@@ -3,10 +3,12 @@
 // Symbol, non-finite floats, lone UTF-16 surrogates, and concurrent close() racing async ops.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 import fc from 'fast-check';
 
 const require = createRequire(import.meta.url);
@@ -323,4 +325,52 @@ test('concurrent close() racing off-thread queryAsync, executeWireBatchAsync, an
       rmSync(dir, { recursive: true, force: true });
     }
   }
+});
+
+test('a query refused within the reading of another leaves the handles of the other as they are', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'elmdb-scopes-'));
+  t.after(() => { rmSync(dir, { recursive: true, force: true }); });
+  // The refused query stops within two arrays that hold more handles than V8 keeps in one block. Had elmdb closed the
+  // scope of the outer one first, the collector would no longer see the handles with which the other query goes on.
+  const ran = spawnSync(process.execPath, ['--expose-gc', '-e', `
+    const { Database } = require(${JSON.stringify(require.resolve('../index.js'))});
+    const db = Database.open(${JSON.stringify(dir)}, { schema: ${JSON.stringify(baseSchema)}, unsafeTestNoSync: true });
+    const matching = (expr) => db.query({
+      source: { kind: 'type', typeName: 'Note' }, steps: [{ kind: 'filter', expr }], terminal: { kind: 'ids' },
+    });
+    const eq = { op: 'eq', field: 'title', value: 'x' };
+    const and = (...filters) => ({ op: 'and', filters });
+    const many = Array(400).fill(eq);
+    const answers = [];
+    const between = { op: 'eq', field: 'title', get value() {
+      try { matching(and(...many, and(...many, 'not a filter'))); } catch (error) { answers.push(error.code); }
+      gc();
+      return 'x';
+    } };
+    answers.push(matching(and(between, eq, eq)).kind);
+    db.close();
+    console.log(answers.join());
+  `], { encoding: 'utf8' });
+  assert.deepEqual([ran.status, ran.signal, ran.stdout.trim()], [0, null, 'INVALID_ARGUMENT,ids'], ran.stderr);
+});
+
+test('deeply nested arguments do not end the process when the stack is nearly used up', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'elmdb-stack-'));
+  t.after(() => { rmSync(dir, { recursive: true, force: true }); });
+  const child = fileURLToPath(new URL('./stack.child.mjs', import.meta.url));
+  const ran = spawnSync(process.execPath, ['--gc-interval=40', child, dir], { encoding: 'utf8' });
+  assert.deepEqual([ran.status, ran.signal], [0, null], ran.stderr);
+});
+
+test('a Float16Array is no Uint8Array', { skip: typeof globalThis.Float16Array === 'undefined' }, (t) => {
+  const { db } = makeTempDb(t);
+  const Float16 = /** @type {any} */ (globalThis).Float16Array;
+  const refused = (err) => err.code === 'INVALID_ARGUMENT';
+  const frame = buildWireBatch((b) => { b.create('Note', { title: 'x' }, 'n1'); });
+  const padded = new Uint8Array(frame.length * 2);
+  padded.set(frame);
+  assert.throws(() => db.executeWireBatch(new Float16(padded.buffer, 0, frame.length)), refused);
+  assert.equal(db.get('n1'), null);
+  const expr = { op: 'eq', field: 'meta', value: new Float16([1, 2]) };
+  assert.throws(() => db.query({ source: { kind: 'type', typeName: 'Note' }, steps: [{ kind: 'filter', expr }], terminal: { kind: 'ids' } }), refused);
 });

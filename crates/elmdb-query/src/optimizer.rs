@@ -120,7 +120,9 @@ pub(crate) fn is_index_ready_cached<R: KvRead>(
 }
 
 use crate::cache::{CachedStrategy, OrderPlan, PlanCache, PlanShapeKey, TOP_K_HEAP_THRESHOLD};
-use crate::ir::{Cursor, FilterExpr, LogicalNode, LogicalPlan, OrderDir, OrderSpec, SourceSpec, TerminalSpec};
+use crate::ir::{
+    Cursor, FilterExpr, LogicalNode, LogicalPlan, OrderDir, OrderSpec, SourceSpec, TerminalSpec, offset_of,
+};
 
 /// Structured `EXPLAIN` output. It describes what the query did, not what the planner expected.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -852,6 +854,11 @@ pub(crate) fn source_has_key_order(source: &SourceSpec, dir: OrderDir) -> bool {
     }
 }
 
+/// Whether a heap can hold the page and the rows that it skips.
+pub(crate) fn fits_top_k_heap(after: Option<&Cursor>, limit: Option<u64>) -> bool {
+    limit.is_some_and(|rows| rows.saturating_add(offset_of(after)) <= TOP_K_HEAP_THRESHOLD as u64)
+}
+
 /// Single authoritative ordering planner shared by `compute_strategy` (`PlanCache`) and
 /// `exec::order_slice::eval_order_slice` (for nested or uncached `OrderSlice` nodes).
 #[allow(clippy::too_many_arguments)]
@@ -941,12 +948,12 @@ pub(crate) fn plan_order_slice<R: KvRead>(
             if m.order_aligned && offset_ok {
                 return Ok((OrderPlan::CompoundValueOrder(m.index_id), Some(m)));
             }
-            let top_k_heap = !has_nonzero_offset && limit.is_some_and(|l| l <= TOP_K_HEAP_THRESHOLD as u64);
+            let top_k_heap = fits_top_k_heap(after, limit);
             return Ok((if top_k_heap { OrderPlan::TopKHeap } else { OrderPlan::FullSort }, Some(m)));
         }
     }
 
-    let top_k_heap = !has_nonzero_offset && limit.is_some_and(|l| l <= TOP_K_HEAP_THRESHOLD as u64);
+    let top_k_heap = fits_top_k_heap(after, limit);
 
     // 4. Push `limit` into `LogicalNode::Score` for `OrderSpec::Score(Desc)` with no cursor.
     if is_no_after(after)
@@ -1152,6 +1159,17 @@ mod phase2_optimizer_tests {
         for unbounded in [".*", "error|ab", "error|.*", "ab", "[a-z]{5}", "(?:abc)*", "(", ""] {
             assert!(extract_regex_trigrams(unbounded).is_empty(), "{unbounded}");
         }
+    }
+
+    #[test]
+    fn a_class_of_the_most_characters_is_tried_one_by_one() {
+        // Three characters for each of eight folded ones, the most that any have. One more has a folded one of its own.
+        let most = "Kk\u{212a}Åå\u{212b}ǄǅǆǇǈǉǊǋǌǱǲǳΘθϴΣςσ";
+        assert_eq!((most.chars().count(), 8), MAX_CLASS_CHARS);
+        let alternatives = extract_regex_trigrams(&format!("[{most}]ab"));
+        assert_eq!(alternatives, ["kab", "åab", "ǆab", "ǉab", "ǌab", "ǳab", "θab", "σab"].map(|one| [one]));
+        assert!(extract_regex_trigrams(&format!("[{most}z]ab")).is_empty());
+        assert_eq!(extract_regex_trigrams("[a&&b]cde"), [["cde"]], "one of no characters is passed over");
     }
 
     #[test]

@@ -206,6 +206,12 @@ impl Database {
                     "holds cannot be used inside a nested transaction",
                 ));
             }
+            if !opts.run_before_commit {
+                return Err(ElmdbError::new(
+                    ErrorCode::InvalidArgument,
+                    "runBeforeCommit: false cannot be used inside a nested transaction, whose writes the outermost commits",
+                ));
+            }
             let (value, read_seq, _) = self.transact_scoped_with_receipt(&eng, opts, Begin::Reading, f)?;
             return Ok(ScopedTransactReceipt { value, seq: None, read_seq, durable: false });
         }
@@ -467,8 +473,8 @@ impl Database {
                     // `get`, `query`, `nextCounter`, `executeWireBatch`, and nested `transact`!
                     match cb(delta) {
                         Ok(Some(wire_bytes)) => {
-                            decode_batch(&wire_bytes).and_then(|dec| {
-                                self.with_active_ctx_mut(|ctx| ctx.exec_batch_and_flush(&dec.ops).map(|_| ()))
+                            decode_batch(&wire_bytes).and_then(|ops| {
+                                self.with_active_ctx_mut(|ctx| ctx.exec_batch_and_flush(&ops).map(|_| ()))
                             })?;
                         }
                         Ok(None) => {}
@@ -492,7 +498,7 @@ impl Database {
             return self.with_active_ctx_mut(|ctx| {
                 let created_ids = ctx.exec_batch_and_flush(ops)?;
                 Ok(BatchOutcome {
-                    commit_seq: ctx.phase().reads_from(),
+                    commit_seq: None,
                     receipt: elmdb_storage::CommitReceipt { txnid: 0 },
                     created_ids,
                     summary: None,
@@ -516,24 +522,17 @@ impl Database {
                 self.with_active_ctx_mut(|ctx| ctx.exec_batch_and_flush(ops))
             })?;
         let (commit_seq, receipt) = match committed {
-            Some((seq, receipt, _durable)) => (seq, receipt),
-            None => retry_on_snapshot_expired(|| {
-                eng.with_read_pinned(|ro, _| {
-                    let seq = read_commit_seq(ro, &eng.dbs())?;
-                    let txnid = ro.txnid();
-                    Ok((seq, elmdb_storage::CommitReceipt { txnid }))
-                })
-            })?,
+            Some((seq, receipt, _durable)) => (Some(seq), receipt),
+            None => (None, elmdb_storage::CommitReceipt { txnid: 0 }),
         };
         Ok(BatchOutcome { commit_seq, receipt, created_ids, summary: None })
     }
 
     /// Decodes a binary `elmdb-wire` batch buffer, executes it atomically, and returns `BatchResult`.
     pub fn execute_wire_batch(&self, payload: &[u8]) -> Result<BatchResult> {
-        let decoded = decode_batch(payload)?;
-        let outcome = self.execute_batch(&decoded.ops)?;
+        let outcome = self.execute_batch(&decode_batch(payload)?)?;
         Ok(BatchResult {
-            commit_seq: (!self.has_active_txn()).then_some(outcome.commit_seq),
+            commit_seq: outcome.commit_seq,
             txnid: outcome.receipt.txnid,
             created_ids: outcome.created_ids,
         })
@@ -609,7 +608,8 @@ impl Database {
 
     pub fn register_before_commit(&self, hook: BeforeCommitHook<HardwoodKvStore, SystemClock>) -> Result<u64> {
         let eng = self.enter_op()?;
-        self.forbid_inside_read_scope("registerBeforeCommit")?;
+        // The transaction can have left out values that nobody asked for by then (`EntityDelta`).
+        self.forbid_active_scope("registerBeforeCommit")?;
         self.require_writable()?;
         Ok(eng.register_before_commit(hook))
     }

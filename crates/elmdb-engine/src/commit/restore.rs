@@ -2,7 +2,6 @@ use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EntityPass {
-    Both,
     Headers,
     Fields,
 }
@@ -18,7 +17,7 @@ pub struct LoadedEntitySpec {
     pub updated_at_ms: i64,
     pub trashed_at_ms: i64,
     /// Declared field values (may include `String(ext_id)` for live `EntityRef`s or `DanglingRef(ext_id)`
-    /// for explicitly dangling refs; retired `__archived_*` fields are restored in `restore_loaded_retired_fields`).
+    /// for explicitly dangling refs), those of archived fields included.
     pub fields: Vec<(String, CanonicalValue)>,
     pub extra: BTreeMap<String, CanonicalValue>,
 }
@@ -240,27 +239,11 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
 
     /// Restores primary entities with their exact `EntityKey`s, `SEQ_ENTITY_KEY` high-water mark,
     /// `ext_id`, `type_list`, live `EntityRef`s, preserved `DanglingRef`s (never re-bound to reused IDs),
-    /// `ref_in`, `extra`, trashed flags, and timestamps.
+    /// `ref_in`, `extra`, trashed flags, and timestamps. A required field that is not archived must be there.
     ///
-    /// Used exclusively by `dump::load` (which subsequently runs `db.rebuild(None)`).
-    pub fn restore_loaded_entities(&self, entities: &[LoadedEntitySpec], next_entity_key_hwm: u64) -> Result<()> {
-        self.restore_loaded_entities_with_options(entities, next_entity_key_hwm, false)
-    }
-
-    /// Like [`Self::restore_loaded_entities`], optionally enforcing `!fdef.archived && !fdef.optional`
-    /// required-field presence across both active and archived types (`enforce_required = true` in `dump::load`).
-    pub fn restore_loaded_entities_with_options(
-        &self,
-        entities: &[LoadedEntitySpec],
-        next_entity_key_hwm: u64,
-        enforce_required: bool,
-    ) -> Result<()> {
-        self.restore_entity_batch(entities, next_entity_key_hwm, enforce_required, EntityPass::Both)
-    }
-
-    /// For unpublished load staging only. Replay the same private spool twice,
-    /// so all forward and cyclic targets exist before resolving any fields.
-    /// The caller must discard the entire staging database on any error.
+    /// For unpublished load staging only (`dump::load`, which then runs `db.rebuild(None)`). `replay` gives all
+    /// entities to its argument, in batches, and is called twice, so that all forward and cyclic targets exist before
+    /// any field is resolved. The caller must discard the entire staging database on any error.
     #[doc(hidden)]
     pub fn restore_staged_entity_batches(
         &self,
@@ -268,7 +251,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         mut replay: impl FnMut(&mut dyn FnMut(&[LoadedEntitySpec]) -> Result<()>) -> Result<()>,
     ) -> Result<()> {
         for pass in [EntityPass::Headers, EntityPass::Fields] {
-            replay(&mut |batch| self.restore_entity_batch(batch, next_key, true, pass))?;
+            replay(&mut |batch| self.restore_entity_batch(batch, next_key, pass))?;
         }
         Ok(())
     }
@@ -277,7 +260,6 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         &self,
         entities: &[LoadedEntitySpec],
         next_entity_key_hwm: u64,
-        enforce_required: bool,
         pass: EntityPass,
     ) -> Result<()> {
         for e in entities {
@@ -304,7 +286,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         let (_, _) = self.run_maintenance_write(|txn, schema, dbs| {
             let seq = read_commit_seq(txn, dbs)?;
             let mut max_key = next_entity_key_hwm;
-            if pass != EntityPass::Fields {
+            if pass == EntityPass::Headers {
                 // Pass 1: register `ext_id`, `type_list`, and stub entity headers so forward/cyclic refs
                 // resolve cleanly in Pass 2.
                 for e in entities {
@@ -346,25 +328,28 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                         ));
                     }
                 }
-            }
-            if pass != EntityPass::Headers {
+            } else {
                 // Pass 2: validate/resolve declared fields (including live EntityRef & preserved DanglingRef),
                 // write `ref_in`, blobs, and final packed rows.
                 for e in entities {
                     let tdef = schema
                         .type_by_name_any(&e.type_name)
                         .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownType, "missing type during entity replay"))?;
-                    if pass == EntityPass::Fields {
-                        let raw = txn.get(dbs.entities, &e.key.to_ne_bytes())?.ok_or_else(|| {
-                            ElmdbError::new(ErrorCode::EntityNotFound, "missing entity header during replay")
-                        })?;
-                        let (header, _) = decode_row_header(&raw)?;
-                        if header.type_id != tdef.id || header.ext_id != e.id || header.is_trashed() != e.trashed {
-                            return Err(ElmdbError::new(
-                                ErrorCode::ValidationFailed,
-                                "entity header changed during replay",
-                            ));
-                        }
+                    let raw = txn.get(dbs.entities, &e.key.to_ne_bytes())?.ok_or_else(|| {
+                        ElmdbError::new(ErrorCode::EntityNotFound, "missing entity header during replay")
+                    })?;
+                    let (header, _) = decode_row_header(&raw)?;
+                    if header.type_id != tdef.id || header.ext_id != e.id || header.is_trashed() != e.trashed {
+                        return Err(ElmdbError::new(
+                            ErrorCode::ValidationFailed,
+                            "entity header changed during replay",
+                        ));
+                    }
+                    if let Some(name) = e.extra.keys().find(|name| tdef.field_by_name(name).is_some()) {
+                        return Err(ElmdbError::new(
+                            ErrorCode::ValidationFailed,
+                            format!("extra field '{name}' of loaded entity '{}' is declared by its type", e.id),
+                        ));
                     }
                     let mut declared = BTreeMap::new();
                     let mut seen_fields: FxHashSet<&str> = FxHashSet::default();
@@ -403,17 +388,15 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                         }
                         declared.insert(fdef.id, resolved);
                     }
-                    if enforce_required {
-                        for fdef in tdef.fields() {
-                            if !fdef.archived && !fdef.optional && !declared.contains_key(&fdef.id) {
-                                return Err(ElmdbError::new(
-                                    ErrorCode::ValidationFailed,
-                                    format!(
-                                        "missing required field '{}.{}' on loaded entity '{}'",
-                                        e.type_name, fdef.name, e.id
-                                    ),
-                                ));
-                            }
+                    for fdef in tdef.fields() {
+                        if !fdef.archived && !fdef.optional && !declared.contains_key(&fdef.id) {
+                            return Err(ElmdbError::new(
+                                ErrorCode::ValidationFailed,
+                                format!(
+                                    "missing required field '{}.{}' on loaded entity '{}'",
+                                    e.type_name, fdef.name, e.id
+                                ),
+                            ));
                         }
                     }
                     let mut row = PackedRow {
@@ -552,124 +535,6 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
             txn.put(dbs.sequences, SEQ_REL_KEY, &final_hwm.to_le_bytes())?;
             Ok(())
         })?;
-        Ok(())
-    }
-
-    /// Restores retired `__archived_*` declared field definitions, their per-entity values, and
-    /// per-field `archived: true` flags on archived types during lossless `dump::load`, with fresh
-    /// on-disk schema reads and monotonic schema publication.
-    pub fn restore_loaded_retired_fields(
-        &self,
-        retired_defs: &[(String, String, crate::catalog::RawField)],
-        retired_values: &[(String, Vec<(String, CanonicalValue)>)],
-        archived_type_fields: &[(String, String)],
-    ) -> Result<()> {
-        if retired_defs.is_empty() && retired_values.is_empty() && archived_type_fields.is_empty() {
-            return Ok(());
-        }
-        for (tname, fname, _) in retired_defs {
-            if !fname.starts_with("__archived_")
-                || fname.len() > crate::catalog::MAX_SYNTHETIC_ARCHIVED_NAME_LEN
-                || fname.contains('\0')
-            {
-                return Err(ElmdbError::new(
-                    ErrorCode::InvalidSchema,
-                    format!("invalid retired archived field name '{tname}.{fname}'"),
-                ));
-            }
-        }
-        let (mut txn, _) = self.begin_write_with_fresh_schema()?;
-        let mut next_schema = load_schema(&*txn, &self.dbs)?;
-        let type_name_to_id: BTreeMap<String, TypeId> =
-            next_schema.types.iter().map(|t| (t.name.clone(), t.id)).collect();
-        for (type_name, retired_name, rfield) in retired_defs {
-            let td = next_schema.types.iter_mut().find(|t| t.name == *type_name).ok_or_else(|| {
-                ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{type_name}' for retired field"))
-            })?;
-            if td.fields().iter().any(|f| f.name == *retired_name) {
-                continue;
-            }
-            let kind = crate::catalog::compile_detached_field_kind(
-                &rfield.kind,
-                &type_name_to_id,
-                true,
-                &format!("types.{type_name}.fields.{retired_name}"),
-            )?;
-            let fid = FieldId(td.next_field_id);
-            td.next_field_id = td
-                .next_field_id
-                .checked_add(1)
-                .ok_or_else(|| ElmdbError::new(ErrorCode::InvalidSchema, "FieldId u16 space exhausted"))?;
-            td.fields_mut().push(FieldDef {
-                id: fid,
-                name: retired_name.clone(),
-                kind,
-                optional: rfield.optional,
-                nullable: rfield.nullable,
-                archived: true,
-            });
-        }
-        for (type_name, fname) in archived_type_fields {
-            if let Some(td) = next_schema.types.iter_mut().find(|t| t.archived && t.name == *type_name) {
-                for f in td.fields_mut() {
-                    if f.name == *fname {
-                        f.archived = true;
-                    }
-                }
-            }
-        }
-        next_schema.epoch = next_schema.epoch.saturating_add(1);
-        let seq = self.next_commit_seq(&*txn)?;
-        persist_schema(&mut *txn, &self.dbs, &mut next_schema, seq)?;
-        bump_maint_seq(&mut *txn, &self.dbs, seq)?;
-
-        for (ext_id, field_vals) in retired_values {
-            let Some(key) = lookup_ext_id_in_txn(&*txn, &self.dbs, ext_id)? else {
-                continue;
-            };
-            let Some(raw) = txn.get(self.dbs.entities, &key.to_ne_bytes())? else {
-                continue;
-            };
-            let prev_blobs: FxHashSet<FieldId> = blob_field_ids_of(&raw)?.into_iter().collect();
-            let mut packed = decode_row(&raw, |fid| {
-                Ok(txn.get(self.dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned))
-            })?;
-            let Some(td) = next_schema.type_by_id(packed.header.type_id) else {
-                continue;
-            };
-            for (fname, raw_val) in field_vals {
-                raw_val.validate_canonical()?;
-                let Some(fdef) = td.fields().iter().find(|f| f.archived && f.name == *fname) else {
-                    continue;
-                };
-                let resolved = if matches!(raw_val, CanonicalValue::Null) {
-                    CanonicalValue::Null
-                } else {
-                    validate_and_resolve_loaded_field(&*txn, &self.dbs, &fdef.kind, raw_val, fname)?
-                };
-                let mut refs = FxHashSet::default();
-                collect_entity_refs(&resolved, fdef.id, &mut refs);
-                for (target_key, fid) in refs {
-                    txn.put(self.dbs.adj, &ref_in_key(target_key, key, fid), &[])?;
-                }
-                packed.fields.insert(fdef.id, resolved);
-            }
-            packed.header.field_count = packed.fields.len() as u16;
-            let enc = encode_row(&packed)?;
-            let new_blob_set: FxHashSet<FieldId> = enc.blob_field_ids.iter().copied().collect();
-            for (fid, blob_bytes) in enc.blobs {
-                txn.put(self.dbs.blobs, &blob_key(key, fid), &blob_bytes)?;
-            }
-            for old_fid in prev_blobs {
-                if !new_blob_set.contains(&old_fid) {
-                    txn.remove(self.dbs.blobs, &blob_key(key, old_fid))?;
-                }
-            }
-            txn.put(self.dbs.entities, &key.to_ne_bytes(), &enc.row_bytes)?;
-        }
-
-        txn.commit()?;
-        self.publish_schema_monotonic(Arc::new(next_schema));
         Ok(())
     }
 }

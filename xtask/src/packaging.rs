@@ -620,6 +620,8 @@ pub(crate) fn check_exact(root: &Path) -> Result<(), String> {
             problems.push(format!("crates/elmdb/Cargo.toml's [dependencies] doesn't name {name}"));
         }
     }
+    // The stamp takes the version of the data from the data itself, but the collator's crate has none to take
+    problems.extend(stale_collator_stamp(&lock, &read("crates/elmdb-projections/src/order.rs")?));
     // A name here that the lockfile no longer holds would be checked by nothing
     for name in INDEXED {
         if !indexed_found.contains(&name) {
@@ -634,6 +636,15 @@ pub(crate) fn check_exact(root: &Path) -> Result<(), String> {
             problems.join("\n  ")
         )),
     }
+}
+
+/// The problem with `order`, the source of the order indexes, if its stamp is not of the collator that `lock` holds
+pub(crate) fn stale_collator_stamp(lock: &str, order: &str) -> Option<String> {
+    let version =
+        lock.split_once("\nname = \"icu_collator\"\nversion = \"").and_then(|(_, rest)| rest.split('"').next());
+    let version = version.unwrap_or("which Cargo.lock lacks");
+    (!order.contains(&format!("\"icu_collator-{version}-cldr-\"")))
+        .then(|| format!("ICU_COLLATOR_STAMP_VERSION doesn't name icu_collator {version}"))
 }
 
 /// Real production target triples checked by target-aware `cargo tree` gates (avoiding `--target all`

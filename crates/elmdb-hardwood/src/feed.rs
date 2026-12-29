@@ -101,11 +101,13 @@ impl ChangedPosition {
 /// from. A later snapshot can show a newer commit. If a recovery then loses that commit, no page says so.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangedEntities {
-    /// Non-destroyed mutated entity IDs in `(Seq, TypeId, entity_id)` order.
+    /// IDs of the entities that a commit created or changed, in `(Seq, TypeId, entity_id)` order. One that a later commit
+    /// destroyed is here as well, and one that was destroyed and made again is in `destroyed` too. Only a look at the
+    /// snapshot of the page tells whether an entity exists.
     pub ids: Vec<String>,
     /// Commit `Seq` corresponding 1-to-1 with `ids`.
     pub sequences: Vec<Seq>,
-    /// Destroyed entity IDs in `(Seq, TypeId, entity_id)` order.
+    /// IDs of the entities that a commit destroyed, in `(Seq, TypeId, entity_id)` order.
     pub destroyed: Vec<String>,
     /// `true` when no further matching changes exist up to the snapshot boundary.
     pub done: bool,
@@ -657,6 +659,25 @@ mod tests {
         let crc = crate::layout::crc32c_castagnoli(&header[..40]);
         header[40..].copy_from_slice(&crc.to_le_bytes());
         std::fs::File::create_new(dir.join("journal-0000000000000003")).unwrap().write_all(&header).unwrap();
+    }
+
+    #[test]
+    fn a_position_at_a_lost_commit_is_told_from_one_that_the_journal_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HardwoodStore::open(dir.path()).unwrap();
+        let [first, old] = ["first", "old"].map(|id| append(&store, &[id]));
+        store.close();
+        let store = HardwoodStore::open(dir.path()).unwrap();
+        append(&store, &["new"]);
+        *store.feed_journal().unwrap().unwrap().trimmed.lock().unwrap() = Some(first);
+
+        let unreadable = |at| store.feed_unreadable_through(&ChangedPosition::at(at)).unwrap();
+        assert_eq!(unreadable(first), Some(first));
+        assert_eq!(unreadable(old), Some(first), "the journal has all that came after it");
+        // The first session never got that far, so far as the history goes.
+        let lost = Seq::new(old.epoch(), old.place() + 1);
+        assert_eq!(unreadable(lost), Some(lost));
+        store.close();
     }
 
     #[test]

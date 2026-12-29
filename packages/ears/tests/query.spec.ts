@@ -875,6 +875,19 @@ describe('@elmdb/ears algebraic QueryBuilder', () => {
       .all(['seq', 'text']);
     expect(previewed).toHaveLength(2);
     expect(String(previewed[0]?.fields['text']).length).toBeLessThanOrEqual(32);
+    // A spec with a rows terminal asks for what all() does. The terminal's own previews come first.
+    const cut = engine.query.of('Msg').where('threadId', 't1').orderBy('seq', 'asc').preview('text', 3);
+    const rowsOf = (answer: QueryAnswer): unknown[] => ('rows' in answer ? answer.rows.map(row => row.fields) : []);
+    const expected = cut.all().map(row => row.fields);
+    expect(String(expected[0]?.['text'])).toHaveLength(3);
+    expect(rowsOf(engine.query.raw(cut.toSpec({ kind: 'rows' })))).toEqual(expected);
+    expect(rowsOf(cut.explain({ kind: 'rows' }))).toEqual(expected);
+    expect(rowsOf(cut.filterLocal(() => true).explain({ kind: 'rows' }))).toEqual(expected);
+    expect(cut.toSpec({ kind: 'rows', fields: ['text'], previewFields: { text: 2, threadId: 1 } }).terminal).toEqual({
+      kind: 'rows', fields: ['text'], previewFields: { text: 2, threadId: 1 },
+    });
+    expect(cut.toSpec({ kind: 'count' }).terminal).toEqual({ kind: 'count' });
+    expect(cut.toSpec().terminal).toBeUndefined();
     expect(() => engine.query.of('Msg').preview('', 32)).toThrowError(
       expect.objectContaining({ code: 'INVALID_ARGUMENT' }),
     );

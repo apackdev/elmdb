@@ -261,6 +261,39 @@ fn panicking_callback_and_future_uncommitted_seq_do_not_wedge_worker_or_explode_
     assert!(saw_closed);
 }
 
+#[test]
+fn a_callback_that_closes_the_database_leaves_the_other_waits_their_answers() {
+    use std::sync::mpsc::channel;
+
+    use elmdb_storage::{DbFlags, KvMut, KvStore, KvWrite};
+
+    let dir = tempdir().expect("tempdir");
+    let kv = elmdb_hardwood::HardwoodKvStore::open(dir.path(), false).expect("open");
+    let commit = || {
+        let mut tx = kv.begin_write().expect("begin");
+        let db = tx.open_subdb("a", DbFlags::DEFAULT).expect("tree");
+        tx.put(db, b"k", b"v").expect("put");
+        elmdb_hardwood::u64_to_seq(tx.commit().expect("commit").txnid)
+    };
+    // While the worker is in the first callback the other two waits queue up, so that it then takes both at once.
+    let (entered, in_callback) = channel();
+    let (go_on, may_go_on) = channel::<()>();
+    let first = Box::new(move |_| {
+        entered.send(()).expect("the test is listening");
+        may_go_on.recv().expect("the test goes on");
+    });
+    kv.wait_durable_async(commit(), first);
+    in_callback.recv().expect("the first callback");
+    let seq = commit();
+    let closer = kv.clone();
+    kv.wait_durable_async(seq, Box::new(move |_| closer.close()));
+    let (settle, settled) = channel();
+    kv.wait_durable_async(seq, Box::new(move |answer| settle.send(answer).expect("the test is listening")));
+    go_on.send(()).expect("the first callback waits");
+    let answer = settled.recv_timeout(std::time::Duration::from_secs(20)).expect("settled");
+    assert!(matches!(answer, Ok(WaitDurableOutcome::Durable { .. })), "{answer:?}");
+}
+
 // Windows moves no directory that holds an open file.
 #[cfg(unix)]
 #[test]

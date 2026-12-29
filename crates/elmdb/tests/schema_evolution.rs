@@ -524,6 +524,62 @@ fn purging_an_archived_type_releases_its_definition() {
     }
 }
 
+#[test]
+fn purging_a_type_without_fields_releases_its_definition_too() {
+    let dir = tempdir().unwrap();
+    let db = open(dir.path());
+    let other = json!({ "fields": {} });
+    db.set_schema(&schema(json!({ "types": {
+        "Other": other,
+        "Pack": { "fields": {}, "additionalFields": true, "declaredBy": "old" }
+    } })))
+    .unwrap();
+    db.set_schema(&schema(json!({ "types": { "Other": other } }))).unwrap();
+    assert_eq!(db.purge_archived("Pack").unwrap(), 0);
+
+    let pack = json!({ "fields": { "title": { "type": "string", "optional": true } }, "declaredBy": "new" });
+    db.declare_schema(&schema(json!({ "types": { "Pack": pack } }))).unwrap();
+    assert_eq!(db.schema().unwrap().type_by_name("Pack").unwrap().declared_by.as_deref(), Some("new"));
+    let misspelled = db.execute_batch(&[create("Pack", "one", &[("titel", text("a"))])]).unwrap_err();
+    assert_eq!(misspelled.code, ErrorCode::UnknownField);
+    assert_clean(&db);
+}
+
+/// `works` between the given types, or between any if there are none.
+fn relation(types: &[&str], endpoints: &[(&str, &str)]) -> Schema {
+    let types: serde_json::Map<_, _> = types.iter().map(|t| ((*t).to_owned(), json!({ "fields": {} }))).collect();
+    let endpoints: Vec<_> = endpoints.iter().map(|(s, t)| json!({ "source": s, "target": t })).collect();
+    schema(json!({ "types": types, "relations": { "works": { "endpoints": endpoints } } }))
+}
+
+#[test]
+fn a_relation_can_be_narrowed_again_after_a_type_it_links_was_archived() {
+    let dir = tempdir().unwrap();
+    let db = open(dir.path());
+    let link = |a: &str, b: &str| {
+        let (source, target) = (entity(a), entity(b));
+        WireOp::Link { source, rel_kind: "works".into(), target, weight: None, info: None }
+    };
+    db.set_schema(&relation(&["Person", "Firm", "Club"], &[])).unwrap();
+    let rows = [("Person", "ann"), ("Person", "bob"), ("Firm", "acme"), ("Club", "chess")];
+    db.execute_batch(&rows.map(|(ty, id)| create(ty, id, &[]))).unwrap();
+    db.execute_batch(&[link("ann", "bob"), link("ann", "acme"), link("chess", "ann")]).unwrap();
+
+    // Between types that are still declared an edge outside the endpoints is refused, and the error says which.
+    let refused = db.set_schema(&relation(&["Person", "Firm", "Club"], &[("Person", "Person")])).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::EndpointMismatch);
+    let names = |name: &str| refused.message.contains(&format!("'{name}'"));
+    assert!(names("Person") && (names("Firm") || names("Club")), "{}", refused.message);
+
+    db.set_schema(&relation(&["Person"], &[])).unwrap();
+    db.set_schema(&relation(&["Person"], &[("Person", "Person")])).unwrap();
+    assert_clean(&db);
+    // The two types return with their edges, and no other pair is let in.
+    db.declare_schema(&relation(&["Person", "Firm", "Club"], &[("Person", "Person")])).unwrap();
+    assert_eq!(db.execute_batch(&[link("acme", "ann")]).unwrap_err().code, ErrorCode::EndpointMismatch);
+    assert_clean(&db);
+}
+
 fn tasks_beside_other_code() -> Schema {
     schema(json!({ "types": {
         "Other": { "shortCode": "TSK", "fields": {} },

@@ -234,7 +234,7 @@ fn replace_with_rejects_a_source_of_another_format_without_overwriting_the_live_
     assert!(dst.check(None).unwrap().clean);
     dst.close().unwrap();
 
-    // Reopen must also succeed cleanly at format version 4.
+    // It opens again as it is.
     let reopened = Database::open(
         dst_dir.path(),
         OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },

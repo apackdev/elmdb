@@ -301,12 +301,6 @@ pub(super) enum WriteCmd {
         name: String,
         reply: ReplyTx<Result<bool, StorageError>>,
     },
-    DeleteRange {
-        db: SubDbHandle,
-        start: Bound<Vec<u8>>,
-        end: Bound<Vec<u8>>,
-        reply: ReplyTx<Result<u64, StorageError>>,
-    },
     BeginSavepoint {
         reply: ReplyTx<Result<u32, StorageError>>,
     },
@@ -410,7 +404,6 @@ impl WriteCmd {
             Self::Del { reply, .. } => reply.refuse(why),
             Self::Truncate { reply, .. } => reply.refuse(why),
             Self::DropSubDb { reply, .. } => reply.refuse(why),
-            Self::DeleteRange { reply, .. } => reply.refuse(why),
             Self::BeginSavepoint { reply } => reply.refuse(why),
             Self::CommitSavepoint { reply } => reply.refuse(why),
             Self::AbortSavepoint { reply } => reply.refuse(why),
@@ -457,6 +450,14 @@ pub(super) enum ActorCmd {
         reply: ReplyTx<Result<Durability, HardwoodError>>,
     },
     SyncCommitted {
+        reply: ReplyTx<Result<(), StorageError>>,
+    },
+    /// The durability worker cannot sync without the writer lock yet, and this thread may.
+    SyncOwnCommits {
+        seq: Seq,
+    },
+    /// The last sync before a close
+    SyncOwn {
         reply: ReplyTx<Result<(), StorageError>>,
     },
     SyncSeq {

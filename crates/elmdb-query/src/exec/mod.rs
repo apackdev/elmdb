@@ -40,15 +40,15 @@ use crate::graph::{
 };
 use crate::ir::{
     Cursor, EdgeDir, FilterExpr, FuseMethod, GraphAnalyzeSpec, LogicalNode, LogicalPlan, OrderDir, OrderSpec,
-    ScoreSpec, SourceSpec, TerminalSpec, TraverseSpec,
+    ScoreSpec, SourceSpec, TerminalSpec, TraverseSpec, offset_of,
 };
 #[cfg(test)]
 use crate::optimizer::optimize_plan;
 use crate::optimizer::{
     CompoundIndexMatch, ExplainPlan, SnapshotMetaCache, extract_regex_trigrams,
     find_best_compound_value_index_with_meta, find_ready_trigram_index_with_meta, find_ready_value_index_with_meta,
-    flatten_and, is_index_ready_cached, is_no_after, leapfrog_intersect, match_compound_value_index_def,
-    optimize_plan_with_meta, plan_order_slice,
+    fits_top_k_heap, flatten_and, is_index_ready_cached, is_no_after, leapfrog_intersect,
+    match_compound_value_index_def, optimize_plan_with_meta, plan_order_slice,
 };
 
 mod covering;
@@ -80,6 +80,7 @@ use self::filter::*;
 use self::graph_eval::*;
 use self::hydrate::HydrationBatch;
 use self::order_slice::*;
+pub use self::ref_forms::shows_same_ids;
 use self::ref_forms::*;
 use self::score::*;
 use self::stream::*;

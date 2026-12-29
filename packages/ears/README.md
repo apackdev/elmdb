@@ -74,6 +74,8 @@ It prints `0 open`, `2 open`, `Write the report` and `1 open`.
 
 - `batch()` makes all its writes in one commit. `transact()` also lets you read in between, and a throw rolls it back. Its
   callback can't be `async`.
+- A batch holds at most 1,000,000 values, those inside lists and objects included, and 256 MiB. A larger import takes
+  several batches, in one `transact()` if they belong together.
 - `query…watch()` runs one query again when its answer may have changed. `engine.watch(read, heard)` does so for any
   function that reads. Both also notice what other processes write.
 - Vector and rank indexes do part of their work after the commit: pass `autoMaintain: {}`, or call `flush()`. Until that

@@ -4,12 +4,18 @@ pub struct ScanBudget<'a> {
     heap_used: Option<&'a mut usize>,
     max_heap_bytes: usize,
     cancel: Option<&'a std::sync::atomic::AtomicBool>,
+    values_left: usize,
 }
 
 impl<'a> ScanBudget<'a> {
     #[inline]
     pub const fn unbounded() -> Self {
-        Self { heap_used: None, max_heap_bytes: usize::MAX, cancel: None }
+        Self::for_values(usize::MAX)
+    }
+
+    /// No limit but that on how many values are decoded with it
+    pub(crate) const fn for_values(max: usize) -> Self {
+        Self { heap_used: None, max_heap_bytes: usize::MAX, cancel: None, values_left: max }
     }
 
     #[inline]
@@ -18,7 +24,7 @@ impl<'a> ScanBudget<'a> {
         max_heap_bytes: usize,
         cancel: Option<&'a std::sync::atomic::AtomicBool>,
     ) -> Self {
-        Self { heap_used: Some(heap_used), max_heap_bytes, cancel }
+        Self { heap_used: Some(heap_used), max_heap_bytes, cancel, values_left: usize::MAX }
     }
 
     #[inline]
@@ -28,6 +34,15 @@ impl<'a> ScanBudget<'a> {
         {
             return Err(crate::ElmdbError::new(crate::ErrorCode::Cancelled, "query cancelled"));
         }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn count_value(&mut self) -> crate::Result<()> {
+        self.values_left = self.values_left.checked_sub(1).ok_or_else(|| {
+            let message = format!("a batch holds at most {} values", crate::MAX_WIRE_BATCH_VALUES);
+            crate::ElmdbError::new(crate::ErrorCode::ResourceLimit, message)
+        })?;
         Ok(())
     }
 
@@ -52,6 +67,11 @@ impl<'a> ScanBudget<'a> {
     /// Bytes currently owned by this query. An unbounded scan does not keep a ledger.
     pub fn used(&self) -> usize {
         self.heap_used.as_deref().copied().unwrap_or(0)
+    }
+
+    /// How many more bytes this query may own.
+    pub fn left(&self) -> usize {
+        self.heap_used.as_deref().map_or(usize::MAX, |used| self.max_heap_bytes.saturating_sub(*used))
     }
 
     /// Return a previous charge once its allocation is no longer live.
@@ -120,6 +140,8 @@ mod tests {
         budget.release(retained);
         assert_eq!(budget.with_scratch(bytes.len() + 1, decode).unwrap_err().code, ErrorCode::ResourceLimit);
         assert_eq!(budget.used(), size_of::<(String, CanonicalValue)>() + 1);
+        assert_eq!(budget.left(), peak - budget.used());
+        assert_eq!(ScanBudget::unbounded().left(), usize::MAX);
         assert_eq!(budget.charge(usize::MAX).unwrap_err().code, ErrorCode::ResourceLimit);
     }
 }

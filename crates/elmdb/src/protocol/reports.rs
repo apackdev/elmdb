@@ -50,8 +50,9 @@ impl SchemaChange {
 #[cfg_attr(feature = "codegen", ts(export))]
 #[serde(rename_all = "camelCase")]
 pub struct BatchResult {
-    // Null while joined to an outer unit. Only its receipt can establish a commit.
+    /// The commit that the batch made. Null if it changed nothing, or joined a transaction, whose receipt then tells.
     pub commit_seq: Option<u64>,
+    /// 0 without a commit.
     pub txnid: u64,
     pub created_ids: Vec<String>,
 }

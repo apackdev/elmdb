@@ -136,3 +136,60 @@ fn a_prefix_of_many_words_finds_them_all_in_every_kind_of_snapshot() {
         .unwrap();
     }
 }
+
+/// The least heap that a page needs, in steps of 1 KiB.
+fn least_heap(db: &Database, order: serde_json::Value) -> usize {
+    let spec: QuerySpec = serde_json::from_value(
+        json!({"source":{"kind":"type","typeName":"Doc"},"steps":[order],"terminal":{"kind":"ids"}}),
+    )
+    .unwrap();
+    let fits =
+        |max_heap_bytes| match db.execute_query_spec(&spec, ExecBudgets { max_heap_bytes, ..ExecBudgets::default() }) {
+            Ok(_) => true,
+            Err(error) => {
+                assert_eq!(error.code, ErrorCode::ResourceLimit);
+                false
+            }
+        };
+    let (mut low, mut high) = (0, 64 << 20);
+    assert!(fits(high));
+    while high - low > 1024 {
+        let mid = usize::midpoint(low, high);
+        if fits(mid) { high = mid } else { low = mid }
+    }
+    high
+}
+
+#[test]
+fn a_page_after_an_offset_holds_the_rows_up_to_its_end_and_no_more() {
+    const ROWS: usize = 2_000;
+    let dir = tempfile::tempdir().unwrap();
+    let db = indexed(dir.path());
+    let body = |i: usize| format!("{:05}{}", i * 7919 % ROWS, "t".repeat(1_000));
+    let rows: Vec<WireOp> = (0..ROWS).map(|i| row(i, &body(i))).collect();
+    db.execute_batch(&rows).unwrap();
+    // No index has either order, so the query sorts.
+    for (by, field, locale) in [("field", json!("status"), json!("de")), ("score", json!(null), json!(null))] {
+        let order = |extra: serde_json::Value| {
+            let mut order = json!({"kind":"orderSlice","by":by,"field":field,"locale":locale,"dir":"asc"});
+            order.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            order
+        };
+        let long = least_heap(&db, order(json!({"limit":20})));
+        let later = least_heap(&db, order(json!({"offset":10,"limit":10})));
+        assert!(later <= long + 1024, "{by}: {later} B after an offset, {long} B for the same rows without");
+        let ids = |extra| {
+            let spec =
+                json!({"source":{"kind":"type","typeName":"Doc"},"steps":[order(extra)],"terminal":{"kind":"ids"}});
+            let answer = db.execute_query_spec(&serde_json::from_value(spec).unwrap(), ExecBudgets::default());
+            let QueryAnswerBody::Ids { ids } = answer.unwrap().body else { panic!("ids") };
+            ids
+        };
+        let all = ids(json!({}));
+        assert_eq!(all.len(), ROWS);
+        for (offset, limit) in [(0, 20), (10, 10), (990, 10), (1_995, 10), (2_000, 5)] {
+            let end = ROWS.min(offset + limit);
+            assert_eq!(ids(json!({"offset":offset,"limit":limit})), all[offset.min(end)..end], "{by} {offset} {limit}");
+        }
+    }
+}

@@ -264,8 +264,8 @@ pub trait KvRead {
     }
     fn cursor(&self, db: SubDbHandle) -> Result<Self::Cursor<'_>, StorageError>;
     fn entries(&self, db: SubDbHandle) -> Result<u64, StorageError>;
-    /// Optional O(log N) exact key count within `(start, end)` when natively supported by the backend
-    /// (`Some(n)` on Hardwood via `Snap::count_in` / `Tx::count_in`; `None` on Sim).
+    /// Optional exact key count within `(start, end)`, in O(log N), for a store whose trees count their keys: Hardwood
+    /// (`Snap::count_in`, `Tx::count_in`), and the simulator, which answers alike. `None` for any other.
     fn count_in(
         &self,
         _db: SubDbHandle,
@@ -275,12 +275,12 @@ pub trait KvRead {
         Ok(None)
     }
     /// Optional O(log N) 0-based positional rank of `key` in `db` (number of keys strictly `< key`)
-    /// when natively supported by order-statistic B-trees (`Some(rank)` on Hardwood; `None` on Sim).
+    /// for a store that has [`Self::count_in`].
     fn rank(&self, _db: SubDbHandle, _key: &[u8]) -> Result<Option<u64>, StorageError> {
         Ok(None)
     }
     /// Optional O(log N) positional lookup returning the `n`-th (0-based) `(key, value)` entry in `db`
-    /// when natively supported by order-statistic B-trees (`Some(opt_entry)` on Hardwood; `None` on Sim).
+    /// for a store that has [`Self::count_in`].
     fn select(&self, _db: SubDbHandle, _n: u64) -> Result<Option<Option<KvEntry<'_>>>, StorageError> {
         Ok(None)
     }
@@ -327,7 +327,7 @@ pub trait KvRead {
 
     /// Optional single-call bounded range scan returning up to `limit` `(key, value)` entries inside
     /// `(start, end)` in ascending (`reverse = false`) or descending (`reverse = true`) order without
-    /// geometric cursor prefetch ramp or overshoot past `end` (`Some(rows)` on Hardwood; `None` on Sim).
+    /// geometric cursor prefetch ramp or overshoot past `end`. Hardwood and the simulator have it.
     fn scan_range_bounded(
         &self,
         _db: SubDbHandle,
@@ -392,21 +392,6 @@ pub trait KvMut: KvRead {
         } else {
             Ok(false)
         }
-    }
-    /// Deletes all keys in `(start, end)` and returns how many keys were removed.
-    ///
-    /// Respects [`DbFlags::INTEGER_KEY`] numeric ordering (8-byte native-endian `u64`) when
-    /// `self.is_integer_key(db)?` is `true`. Backends with native range delete (such as Hardwood's
-    /// `Tx::delete_range`) override this for fast bulk pruning.
-    fn delete_range(&mut self, db: SubDbHandle, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<u64, StorageError> {
-        let keys = collect_keys_in_range(self, db, start, end)?;
-        let mut deleted = 0u64;
-        for key in keys {
-            if self.del(db, &key)? {
-                deleted += 1;
-            }
-        }
-        Ok(deleted)
     }
 }
 
@@ -528,20 +513,6 @@ fn default_scan_with<R: KvRead + ?Sized, B, E: From<StorageError>>(
         }
     }
     Ok(None)
-}
-
-fn collect_keys_in_range<R: KvRead + ?Sized>(
-    txn: &R,
-    db: SubDbHandle,
-    start: Bound<&[u8]>,
-    end: Bound<&[u8]>,
-) -> Result<Vec<Vec<u8>>, StorageError> {
-    let mut keys: Vec<Vec<u8>> = Vec::new();
-    let _: Option<()> = txn.scan_with(db, start, end, false, |k, _| {
-        keys.push(k.to_vec());
-        Ok::<_, StorageError>(ControlFlow::Continue(()))
-    })?;
-    Ok(keys)
 }
 
 /// Write transaction interface with native LIFO nested savepoints and streaming sorted bulk load.
@@ -969,6 +940,20 @@ mod kv_read_default_tests {
         }
     }
 
+    fn collect_keys_in_range<R: KvRead + ?Sized>(
+        txn: &R,
+        db: SubDbHandle,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+    ) -> Result<Vec<Vec<u8>>, StorageError> {
+        let mut keys: Vec<Vec<u8>> = Vec::new();
+        let _: Option<()> = txn.scan_with(db, start, end, false, |k, _| {
+            keys.push(k.to_vec());
+            Ok::<_, StorageError>(ControlFlow::Continue(()))
+        })?;
+        Ok(keys)
+    }
+
     #[test]
     fn a_prefix_ends_where_the_next_one_begins() {
         for (prefix, next) in [
@@ -1037,7 +1022,7 @@ mod kv_read_default_tests {
         assert_eq!(store.syncs.load(Ordering::SeqCst), 1);
         assert!(matches!(store.copy_compacted(std::path::Path::new("/tmp")), Err(StorageError::Io(_))));
 
-        // 3. `collect_keys_in_range`, `KvMut::delete_range`, `KvMut::drop_subdb`, `KvWrite::replace_subdb_sorted`.
+        // 3. The default `KvRead::scan_with` between bounds, `KvMut::drop_subdb`, `KvWrite::replace_subdb_sorted`.
         let mut rw = MemRw {
             map: BTreeMap::from([
                 (b"a".to_vec(), b"1".to_vec()),
@@ -1056,8 +1041,6 @@ mod kv_read_default_tests {
             collect_keys_in_range(&rw, sub, Bound::Excluded(&b"aa"[..]), Bound::Excluded(&b"d"[..])).unwrap(),
             vec![b"b".to_vec(), b"c".to_vec()]
         );
-        assert_eq!(rw.delete_range(sub, Bound::Included(&b"b"[..]), Bound::Excluded(&b"d"[..])).unwrap(), 2);
-        assert_eq!(rw.map.len(), 3);
 
         // Default `KvWrite::replace_subdb_sorted` truncates and loads sorted stream.
         let mut iter = [Ok((b"k1".to_vec(), b"v1".to_vec())), Ok((b"k2".to_vec(), b"v2".to_vec()))].into_iter();

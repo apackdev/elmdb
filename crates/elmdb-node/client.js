@@ -10,7 +10,7 @@ const MAX_SAFE_I64_BIGINT = 9007199254740991n;
 const MIN_SAFE_I64_BIGINT = -9007199254740991n;
 const MAX_WIRE_UINT32 = 0xffff_ffff;
 const MAX_WIRE_BATCH_BYTES = 256 * 1024 * 1024;
-const MAX_JS_JSON_NODES = 1_000_000;
+const MAX_VALUES = 1_000_000;
 const MAX_ECMA_DATE_MS = 8_640_000_000_000_000;
 const MAX_ECMA_DATE_MS_BIGINT = 8_640_000_000_000_000n;
 const TYPED_ARRAY_PROTO = Object.getPrototypeOf(Uint8Array.prototype);
@@ -18,6 +18,8 @@ const TYPED_ARRAY_TAG_GETTER = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO
 const TYPED_ARRAY_BUFFER_GETTER = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, 'buffer')?.get;
 const TYPED_ARRAY_BYTE_OFFSET_GETTER = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, 'byteOffset')?.get;
 const TYPED_ARRAY_BYTE_LENGTH_GETTER = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, 'byteLength')?.get;
+/** Throws for a view that lies outside its buffer, which has shrunk or been transferred. `byteLength` is 0 for one. */
+const TYPED_ARRAY_KEYS = TYPED_ARRAY_PROTO.keys;
 const DATE_GET_TIME = Date.prototype.getTime;
 /**
  * Node's own type checks (Node 20.16 and 22.3 and later). They answer for any value without running its code. Elsewhere
@@ -49,6 +51,7 @@ function asRealUint8Array(v) {
     const buffer = /** @type {ArrayBufferLike} */ (TYPED_ARRAY_BUFFER_GETTER.call(v));
     const byteOffset = /** @type {number} */ (TYPED_ARRAY_BYTE_OFFSET_GETTER.call(v));
     const byteLength = /** @type {number} */ (TYPED_ARRAY_BYTE_LENGTH_GETTER.call(v));
+    if (byteLength === 0) TYPED_ARRAY_KEYS.call(v);
     return new Uint8Array(buffer, byteOffset, byteLength);
   } catch {
     return null;
@@ -110,7 +113,11 @@ class BatchSlot {
   }
 }
 
-const MAX_WIRE_ARRAY_LEN = 1_000_000;
+/** @param {string} message */
+function limitError(message) {
+  return Object.assign(new RangeError(message), { code: 'RESOURCE_LIMIT' });
+}
+
 const ARRAY_BUFFER_BYTE_LENGTH = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength')?.get;
 const SHARED_ARRAY_BUFFER_BYTE_LENGTH =
   typeof SharedArrayBuffer === 'function'
@@ -167,7 +174,7 @@ class WireWriter {
     }
     const needed = this.len + extra;
     if (needed > MAX_WIRE_BATCH_BYTES) {
-      throw new RangeError(`Wire frame size ${needed} exceeds maximum ${MAX_WIRE_BATCH_BYTES} bytes`);
+      throw limitError(`Wire frame size ${needed} exceeds maximum ${MAX_WIRE_BATCH_BYTES} bytes`);
     }
     if (needed <= this.buf.length) return;
     let next = Math.max(this.buf.length, 64);
@@ -274,8 +281,8 @@ class WireWriter {
   /** @param {unknown} value @param {number} depth */
   value(value, depth = 0) {
     this.nodes += 1;
-    if (this.nodes > MAX_JS_JSON_NODES) {
-      throw new RangeError(`Wire payload exceeds maximum node count ${MAX_JS_JSON_NODES}`);
+    if (this.nodes > MAX_VALUES) {
+      throw limitError(`A batch or a value holds at most ${MAX_VALUES} values, those inside lists and objects included`);
     }
     if (depth > 64) {
       throw new RangeError('Value nesting depth exceeds 64');
@@ -337,15 +344,15 @@ class WireWriter {
       return;
     }
     if (Array.isArray(value)) {
-      if (value.length > MAX_WIRE_ARRAY_LEN) {
-        throw new RangeError(`Array length ${value.length} exceeds maximum ${MAX_WIRE_ARRAY_LEN}`);
-      }
+      // A getter of an element can change the length.
+      const { length } = value;
+      if (length > MAX_VALUES) throw limitError(`Array length ${length} exceeds maximum ${MAX_VALUES}`);
       this.u8(10); // Array
       const lenPos = this.len;
       this.u32(0);
-      this.u32(value.length);
+      this.u32(length);
       const start = this.len;
-      for (let i = 0; i < value.length; i++) {
+      for (let i = 0; i < length; i++) {
         this.value(value[i], depth + 1);
       }
       this.patchU32(lenPos, this.len - start + 4);
@@ -434,8 +441,8 @@ function compareBytes(a, b) {
   return a.length - b.length;
 }
 
-/** Bytes before the first op: the magic `EWB1`, the return flags and the op count. */
-const FRAME_HEADER_LEN = 9;
+/** Bytes before the first op: the magic `EWB1` and the op count. */
+const FRAME_HEADER_LEN = 8;
 
 /** @param {unknown} v @param {string} message @returns {string | BatchSlot} */
 function requireTarget(v, message) {
@@ -448,7 +455,8 @@ function requireTarget(v, message) {
  * Supports intra-batch references via `BatchSlot` handles returned by `create(...)`.
  *
  * Each call encodes its values before it returns, so changing an object afterwards does not change the batch. A call
- * that throws adds nothing.
+ * that throws adds nothing. A batch holds at most 1,000,000 values, those inside lists and objects included, and 256 MiB.
+ * A call beyond that throws `RESOURCE_LIMIT`.
  */
 class WireBatchBuilder {
   constructor() {
@@ -676,17 +684,13 @@ class WireBatchBuilder {
   /**
    * Returns the calls made so far as one contiguous `elmdb-wire` (`EWB1`) frame. The frame is a copy: it does not change
    * if the batch is added to afterwards.
-   * @param {number} [returnFlags]
    * @returns {Uint8Array}
    */
-  encode(returnFlags = 0) {
+  encode() {
     this._requireIdle();
-    if (typeof returnFlags !== 'number' || !Number.isInteger(returnFlags) || returnFlags < 0 || returnFlags > 0x07) {
-      throw new RangeError(`returnFlags must be an integer in [0, 7], got ${String(returnFlags)}`);
-    }
     const frame = this._w.finish().slice();
-    frame.set([0x45, 0x57, 0x42, 0x31, returnFlags]); // Magic "EWB1", then the flags
-    new DataView(frame.buffer).setUint32(5, this._length, true);
+    frame.set([0x45, 0x57, 0x42, 0x31]); // Magic "EWB1"
+    new DataView(frame.buffer).setUint32(4, this._length, true);
     return frame;
   }
 }
@@ -793,8 +797,8 @@ class WireReader {
    */
   value(depth = 0) {
     this.nodes += 1;
-    if (this.nodes > MAX_JS_JSON_NODES) {
-      throw new RangeError(`Wire payload exceeds maximum node count ${MAX_JS_JSON_NODES}`);
+    if (this.nodes > MAX_VALUES) {
+      throw limitError(`Wire payload exceeds maximum node count ${MAX_VALUES}`);
     }
     if (depth > 64) {
       throw new RangeError('Wire value nesting depth exceeds 64');
@@ -850,7 +854,7 @@ class WireReader {
         }
         const endPos = this.pos + byteLen;
         const count = this.u32();
-        if (count > byteLen - 4 || count > MAX_WIRE_ARRAY_LEN) {
+        if (count > byteLen - 4 || count > MAX_VALUES) {
           throw new RangeError('Array wire count invalid');
         }
         const out = [];

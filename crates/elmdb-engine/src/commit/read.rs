@@ -415,11 +415,12 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                     let func = f.take().expect("with_read_pinned closure invoked once");
                     return Ok(Step::Done(func(ro, &cached)?));
                 }
+                // mutant-skip: replace < with <= in Engine<S, C>::with_read_pinned_inner
+                // Equal epochs returned above, so from here on they differ.
                 if disk_epoch < cached.epoch && !looked_back {
                     return Ok(Step::LookBack);
                 }
-                // mutant-skip: replace < with <= in Engine<S, C>::with_read_pinned_inner
-                // Equal epochs returned above, so here they differ.
+                // mutant-skip: replace < with <= in Engine<S, C>::with_read_pinned_inner (as above)
                 if disk_epoch < cached.epoch {
                     let historical = load_schema(ro, &self.dbs)?;
                     let func = f.take().expect("with_read_pinned closure invoked once");
@@ -450,6 +451,8 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
     fn forget_lost_schema(&self) -> Result<()> {
         let mut state = self.schema_state.write();
         let stored = self.store.with_read(|ro| {
+            // mutant-skip: replace < with <= in Engine<S, C>::forget_lost_schema
+            // With equal epochs, which is so if another thread was first, it would load the same schema again.
             let lost = read_schema_epoch(ro, &self.dbs)? < state.schema.epoch;
             lost.then(|| load_schema(ro, &self.dbs)).transpose()
         })?;
@@ -487,14 +490,15 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                 }
                 return Ok((ro, cached));
             }
+            // mutant-skip: replace < with <= in Engine<S, C>::begin_read_pinned
+            // Equal epochs returned above, so from here on they differ.
             if disk_epoch < cached.epoch && !looked_back {
                 drop(ro);
                 self.forget_lost_schema()?;
                 looked_back = true;
                 continue;
             }
-            // mutant-skip: replace < with <= in Engine<S, C>::begin_read_pinned
-            // Equal epochs returned above, so here they differ.
+            // mutant-skip: replace < with <= in Engine<S, C>::begin_read_pinned (as above)
             if disk_epoch < cached.epoch {
                 let historical = load_schema(&ro, &self.dbs)?;
                 return Ok((ro, Arc::new(historical)));

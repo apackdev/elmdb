@@ -11,7 +11,7 @@ use std::time::Duration;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use elmdb_engine::{
-    BatchOutcome, BeforeCommitHook, CompiledSchema, DB_FORMAT_MAGIC, DB_FORMAT_VERSION, Engine, EntityKey,
+    BatchOutcome, BeforeCommitHook, CompiledSchema, DB_FORMAT_MAGIC, DB_FORMAT_VERSION, Engine, EntityKey, FieldId,
     HookRoundSnapshot, IndexDef, IndexId, IndexKind, MAX_HOOK_ROUNDS, RawSchema, StoredEdge, StoredRow, TxnCtx,
     TypeMask, check_primary_integrity, count_type_keys, get_counter_in_txn, list_counters_in_txn, lookup_ext_id_in_txn,
     read_commit_seq, read_maint_seq, read_relations_in_filtered_in_txn, read_relations_out_filtered_in_txn,
@@ -324,40 +324,33 @@ impl Database {
 }
 
 fn resolve_unique_index_id(schema: &CompiledSchema, name: &str) -> Result<IndexId> {
-    // Check exact unqualified matches first so dotted index names (e.g. `v1.emb`) resolve cleanly.
-    let exact: Vec<_> = schema.indexes.iter().filter(|i| i.name == name).collect();
-    match exact.as_slice() {
-        [one] => return Ok(one.id),
-        [] => {}
+    // An index may itself be called `v1.emb`, so its own name goes first.
+    let own: Vec<_> = schema.indexes.iter().filter(|i| i.name == name).collect();
+    let qualified = own.is_empty();
+    let found = if qualified { schema.indexes.iter().filter(|i| schema.qualifies(i, name)).collect() } else { own };
+    match found.as_slice() {
+        [one] => Ok(one.id),
+        [] => Err(ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index '{name}'"))),
         _ => {
-            let qualified: Vec<String> = exact
-                .iter()
-                .map(|i| {
-                    let tn = schema.type_by_id(i.type_id).map_or("?", |t| t.name.as_str());
-                    format!("{tn}.{}", i.name)
-                })
-                .collect();
-            return Err(ElmdbError::new(
-                ErrorCode::InvalidArgument,
+            let each = |say: fn(&str, &str) -> String, between: &str| {
+                let type_of = |i: &IndexDef| schema.type_by_id(i.type_id).map_or("?", |t| t.name.as_str());
+                found.iter().map(|i| say(type_of(i), &i.name)).collect::<Vec<_>>().join(between)
+            };
+            let message = if qualified {
+                // Types `app` and `app.Doc` can both have an index that `app.Doc.emb` names in full.
+                format!(
+                    "ambiguous index name '{name}': it is {}; use the index name alone if no other type has it, or rename one",
+                    each(|of, index| format!("index '{index}' of type '{of}'"), " and ")
+                )
+            } else {
                 format!(
                     "ambiguous index name '{name}' matches multiple types ({}); qualify as 'TypeName.{name}'",
-                    qualified.join(", ")
-                ),
-            ));
+                    each(|of, index| format!("{of}.{index}"), ", ")
+                )
+            };
+            Err(ElmdbError::new(ErrorCode::InvalidArgument, message))
         }
     }
-    if let Some((type_name, idx_name)) = name.split_once('.') {
-        let tdef = schema
-            .type_by_name_any(type_name)
-            .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{type_name}'")))?;
-        return schema
-            .indexes
-            .iter()
-            .find(|i| i.type_id == tdef.id && i.name == idx_name)
-            .map(|i| i.id)
-            .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index '{name}'")));
-    }
-    Err(ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index '{name}'")))
 }
 
 // The Hardwood adapter stages up to 32 lookup keys on the stack.
@@ -454,6 +447,7 @@ impl<'s, 'a> QueryIds<'s, 'a> {
         {
             notes.resolved_ext_ids.reserve_exact(ids.len());
         }
+        let mut read_fields = Vec::new();
         let lookup = |name: &str| {
             let found = match self.source.binary_search_by_key(&Some(name), |id| id.name) {
                 Ok(i) => self.source[i].key,
@@ -467,7 +461,16 @@ impl<'s, 'a> QueryIds<'s, 'a> {
             }
             Ok(found)
         };
-        let plan = crate::protocol::compile_budgeted(schema, spec, literals, lookup, self.compile_budget)?;
+        let stored = |key: EntityKey, field: FieldId| {
+            let Some(header) = elmdb_engine::read_row_header(ro, dbs, key)? else { return Ok(None) };
+            let Some(slot) = schema.physical_field(header.type_id, field) else { return Ok(None) };
+            read_fields.push((key, slot));
+            Ok(elmdb_engine::read_packed_field(ro, dbs, key, slot)?.flatten())
+        };
+        let plan = crate::protocol::compile_budgeted(schema, spec, literals, lookup, stored, self.compile_budget)?;
+        if let Some(notes) = notes {
+            notes.read_fields = read_fields;
+        }
         if !self.keep_reverse {
             return Ok((plan, Vec::new()));
         }

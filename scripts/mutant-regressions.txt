@@ -26,9 +26,12 @@ crates/elmdb-query/src/exec/score/rrf.rs:136:16: replace += with -= in bounds
 crates/elmdb-query/src/exec/score/rrf.rs:136:16: replace += with *= in bounds
 # A short final window must terminate. Replay the timeout as a required catch.
 crates/elmdb-query/src/exec/score/rrf.rs:38:55: replace < with > in RrfLeg<'_>::widen
-crates/elmdb/src/fs_publish.rs:409:45: replace || with && in BackupRunLock::recover
-crates/elmdb/src/fs_publish.rs:409:70: replace || with && in BackupRunLock::recover
-crates/elmdb/src/fs_publish.rs:423:55: replace + with * in BackupRunLock::recover
+# replaces: crates/elmdb/src/fs_publish.rs:409:45: replace || with && in BackupRunLock::recover
+crates/elmdb/src/fs_publish.rs:448:45: replace || with && in PublishRun::recover
+# replaces: crates/elmdb/src/fs_publish.rs:409:70: replace || with && in BackupRunLock::recover
+crates/elmdb/src/fs_publish.rs:448:70: replace || with && in PublishRun::recover
+# replaces: crates/elmdb/src/fs_publish.rs:423:55: replace + with * in BackupRunLock::recover
+crates/elmdb/src/fs_publish.rs:462:55: replace + with * in PublishRun::recover
 crates/elmdb/src/dump/stream.rs:100:46: replace != with == in stage_error
 crates/elmdb/src/dump/stream.rs:164:35: replace || with && in Spool<T>::batches
 crates/elmdb/src/dump/stream.rs:170:44: replace == with != in Spool<T>::batches
@@ -159,8 +162,9 @@ crates/elmdb/src/db/txn.rs:694:31: replace && with || in build_host_hook_delta
 # context: 45b7b3451520ace53b81
 crates/elmdb-vec/src/hnsw/query.rs:142:22: replace > with >= in search_layer_beam
 crates/elmdb-query/src/optimizer.rs:690:20: replace + with * in leapfrog_intersect
-# context: ee135e11ef22d575291b
-crates/elmdb-vec/src/hnsw/maintain.rs:108:48: replace && with || in resolve_vector_index_for_entity
+# The indexes of the row's type are picked first now, and their names compared after. Require both comparisons.
+# replaces: crates/elmdb-vec/src/hnsw/maintain.rs:108:48: replace && with || in resolve_vector_index_for_entity
+crates/elmdb-vec/src/hnsw/maintain.rs:100:61: replace == with != in resolve_vector_index_for_entity
 crates/elmdb-invalidation/src/read_set.rs:175:31: replace match guard prev == ea.dir with false in ReadSet::coalesce_edge_adjs
 crates/elmdb-engine/src/catalog.rs:1467:23: replace match guard errors.is_empty() with true in compile_detached_field_kind
 # Run 47701122574 on #299
@@ -184,8 +188,9 @@ crates/elmdb-sim/src/kv.rs:1306:24: replace || with && in <impl KvWrite for SimR
 crates/elmdb-engine/src/commit/vectors.rs:26:16: delete ! in delete_embeddings
 # context: f97ca76bd82a359f15b8
 crates/elmdb-vec/src/hnsw/codec.rs:323:61: replace ^ with | in deterministic_level
+# replaces: crates/elmdb-wire/src/wire.rs:224:17: replace > with >= in decode_batch_with_max_bytes
 # context: 18b6db4dba8f065ab9dc
-crates/elmdb-wire/src/wire.rs:224:17: replace > with >= in decode_batch_with_max_bytes
+crates/elmdb-wire/src/wire.rs:183:17: replace > with >= in decode_batch_within
 # The match has no wildcard any more, so no arm can be deleted. Require the text that the arms add instead.
 crates/elmdb-query/src/optimizer.rs:552:5: replace follow_regex -> Vec<RegexPath> with vec![Default::default()]
 crates/elmdb-engine/src/row.rs:1764:33: replace < with > in compress_blob
@@ -207,7 +212,8 @@ crates/elmdb-invalidation/src/lib.rs:498:9: replace LiveQueryHub::caught_up -> b
 # Runs 47590375881, 47415824613 on #299
 crates/elmdb-sim/src/kv.rs:1185:9: replace <impl KvMut for SimRwTxn>::put_no_overwrite -> Result<bool, StorageError> with Ok(true)
 # Run 47590375881 on #299
-crates/elmdb/src/fs_publish.rs:478:9: replace BackupRunLock::run_key -> &str with ""
+# replaces: crates/elmdb/src/fs_publish.rs:478:9: replace BackupRunLock::run_key -> &str with ""
+crates/elmdb/src/fs_publish.rs:431:9: replace PublishRun::run_key -> &str with ""
 # context: 9622279d01e1a0ff3250
 crates/elmdb-invalidation/src/index.rs:1785:9: replace && with || in entry_matches_cross_proc
 # Run 47470844412 on #299
@@ -228,8 +234,9 @@ crates/elmdb-query/src/exec/terminal.rs:239:51: replace == with != in materializ
 crates/elmdb-vec/src/hnsw/query.rs:169:18: replace < with == in search_layer_beam
 crates/elmdb-wire/src/value.rs:215:68: replace == with != in CanonicalValue::contains_proto_key
 crates/elmdb-wire/src/value.rs:167:13: delete match arm Self::Array(items) in CanonicalValue::validate_canonical_inner
-# context: 3e4f8902eee9062ce676
-crates/elmdb-query/src/exec/order_slice.rs:1234:62: replace || with && in eval_order_slice
+# Every page order compares with its cursor in one place now.
+# replaces: crates/elmdb-query/src/exec/order_slice.rs:1234:62: replace || with && in eval_order_slice
+crates/elmdb-query/src/exec/order_slice.rs:769:9: replace BoundaryTies::admits -> bool with true
 # context: 3f696c5c37798fd4a9d1
 crates/elmdb-wire/src/value.rs:261:31: replace && with || in <impl PartialEq for CanonicalValue>::eq
 # Run 47415824613 on #299

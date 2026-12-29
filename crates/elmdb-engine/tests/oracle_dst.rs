@@ -9,7 +9,7 @@ use elmdb_engine::{
 use elmdb_hardwood::HardwoodKvStore;
 use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimRng};
 use elmdb_storage::{KvMut, KvStore, KvWrite};
-use elmdb_wire::{CanonicalValue, CommitReturnFlags, ElmdbError, EntityTarget, ErrorCode, WireOp, encode_batch};
+use elmdb_wire::{CanonicalValue, ElmdbError, EntityTarget, ErrorCode, WireOp, encode_batch};
 use tempfile::TempDir;
 
 fn sample_schema() -> RawSchema {
@@ -277,40 +277,37 @@ fn intra_batch_slot_create_plus_link_and_graph_constraints() {
 
     // Single binary wire frame: create Project (slot 0), Task A (slot 1), Task B (slot 2),
     // link Task A -> Project (IN_PROJECT), link Task A -> Task B (DEPENDS_ON)!
-    let frame = encode_batch(
-        CommitReturnFlags::RESULTS,
-        &[
-            WireOp::Create {
-                type_name: "Project".into(),
-                external_id: Some("Project-alpha".into()),
-                fields: vec![("name".into(), CanonicalValue::String("Alpha".into()))],
-            },
-            WireOp::Create {
-                type_name: "Task".into(),
-                external_id: Some("Task-a".into()),
-                fields: vec![("title".into(), CanonicalValue::String("A".into()))],
-            },
-            WireOp::Create {
-                type_name: "Task".into(),
-                external_id: Some("Task-b".into()),
-                fields: vec![("title".into(), CanonicalValue::String("B".into()))],
-            },
-            WireOp::Link {
-                source: EntityTarget::BatchSlot(1),
-                rel_kind: "IN_PROJECT".into(),
-                target: EntityTarget::BatchSlot(0),
-                weight: None,
-                info: None,
-            },
-            WireOp::Link {
-                source: EntityTarget::BatchSlot(1),
-                rel_kind: "DEPENDS_ON".into(),
-                target: EntityTarget::BatchSlot(2),
-                weight: Some(2.5f64.to_bits()),
-                info: None,
-            },
-        ],
-    );
+    let frame = encode_batch(&[
+        WireOp::Create {
+            type_name: "Project".into(),
+            external_id: Some("Project-alpha".into()),
+            fields: vec![("name".into(), CanonicalValue::String("Alpha".into()))],
+        },
+        WireOp::Create {
+            type_name: "Task".into(),
+            external_id: Some("Task-a".into()),
+            fields: vec![("title".into(), CanonicalValue::String("A".into()))],
+        },
+        WireOp::Create {
+            type_name: "Task".into(),
+            external_id: Some("Task-b".into()),
+            fields: vec![("title".into(), CanonicalValue::String("B".into()))],
+        },
+        WireOp::Link {
+            source: EntityTarget::BatchSlot(1),
+            rel_kind: "IN_PROJECT".into(),
+            target: EntityTarget::BatchSlot(0),
+            weight: None,
+            info: None,
+        },
+        WireOp::Link {
+            source: EntityTarget::BatchSlot(1),
+            rel_kind: "DEPENDS_ON".into(),
+            target: EntityTarget::BatchSlot(2),
+            weight: Some(2.5f64.to_bits()),
+            info: None,
+        },
+    ]);
     let outcome = engine.execute_wire_batch(&frame).unwrap();
     assert_eq!(outcome.created_ids, vec!["Project-alpha", "Task-a", "Task-b"]);
     assert_eq!(engine.relations_out("Task-a", Some("IN_PROJECT")).unwrap().len(), 1);
@@ -871,8 +868,7 @@ fn batch_c_declared_over_extra_precedence_and_no_phantom_commit_seq() {
         (read_commit_seq(&ro, &engine.dbs()).unwrap(), ro.txnid())
     };
     let empty_batch = engine.execute_batch(&[]).unwrap();
-    assert_eq!(empty_batch.commit_seq, seq_before);
-    assert_eq!(empty_batch.receipt.txnid, txnid_before);
+    assert_eq!((empty_batch.commit_seq, empty_batch.receipt.txnid), (None, 0), "nothing was committed");
     assert!(empty_batch.summary.is_none());
 
     let (val, tx_receipt) = engine.transact(|tx| Ok(tx.get_row("e-patch-only")?.is_some())).unwrap();
@@ -1793,7 +1789,7 @@ fn stack2_review_hardening_format_catalog_loaded_validation_and_all_delta_undo_a
     use elmdb_engine::{
         BeforeCommitHook, EntityKey, LoadedEntitySpec, LoadedRelationSpec, RawEndpoint, RawRelation, RelKey, TypeMask,
     };
-    use elmdb_storage::{DbFlags, KvCursor, KvRead};
+    use elmdb_storage::DbFlags;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     // 1. Format validation edge cases & incompatible system sub-DB -> ErrorCode::Corrupted.
@@ -1952,7 +1948,7 @@ fn stack2_review_hardening_format_catalog_loaded_validation_and_all_delta_undo_a
     assert_eq!(eng_raw.schema().rename_field("Task", "title", "bad\0f").unwrap_err().code, ErrorCode::InvalidArgument);
     assert_eq!(eng_raw.schema().rename_relation("dep", "bad\0r").unwrap_err().code, ErrorCode::InvalidArgument);
 
-    // 3. `restore_loaded_entities` / `restore_loaded_relations` strict field-kind & key validation.
+    // 3. `restore_staged_entity_batches` / `restore_loaded_relations` strict field-kind & key validation.
     let bad_loaded_cases: Vec<(&str, Vec<(String, CanonicalValue)>)> = vec![
         ("int_in_string", vec![("title".into(), CanonicalValue::Int(42))]),
         (
@@ -1981,43 +1977,45 @@ fn stack2_review_hardening_format_catalog_loaded_validation_and_all_delta_undo_a
             ],
         ),
     ];
+    // Each into a database of its own, as a load that fails leaves some of its entities behind.
+    let load_error = |entity: LoadedEntitySpec, next_key| {
+        let staging = Engine::open(SimKvStore::default(), SimClock::default()).unwrap();
+        staging.set_schema(&schema).unwrap();
+        staging.restore_staged_entity_batches(next_key, |apply| apply(std::slice::from_ref(&entity))).unwrap_err()
+    };
     for (label, fields) in bad_loaded_cases {
-        let err = eng_raw
-            .restore_loaded_entities(
-                &[LoadedEntitySpec {
-                    key: EntityKey(500),
-                    id: "bad-loaded".into(),
-                    type_name: "Task".into(),
-                    trashed: false,
-                    created_at_ms: 1,
-                    updated_at_ms: 1,
-                    trashed_at_ms: 0,
-                    fields,
-                    extra: BTreeMap::new(),
-                }],
-                500,
-            )
-            .unwrap_err();
+        let err = load_error(
+            LoadedEntitySpec {
+                key: EntityKey(500),
+                id: "bad-loaded".into(),
+                type_name: "Task".into(),
+                trashed: false,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                trashed_at_ms: 0,
+                fields,
+                extra: BTreeMap::new(),
+            },
+            500,
+        );
         assert_eq!(err.code, ErrorCode::ValidationFailed, "case {label}");
     }
     assert_eq!(
-        eng_raw
-            .restore_loaded_entities(
-                &[LoadedEntitySpec {
-                    key: EntityKey(0),
-                    id: "zero-key".into(),
-                    type_name: "Task".into(),
-                    trashed: false,
-                    created_at_ms: 1,
-                    updated_at_ms: 1,
-                    trashed_at_ms: 0,
-                    fields: vec![("title".into(), CanonicalValue::String("z".into()))],
-                    extra: BTreeMap::new(),
-                }],
-                0,
-            )
-            .unwrap_err()
-            .code,
+        load_error(
+            LoadedEntitySpec {
+                key: EntityKey(0),
+                id: "zero-key".into(),
+                type_name: "Task".into(),
+                trashed: false,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                trashed_at_ms: 0,
+                fields: vec![("title".into(), CanonicalValue::String("z".into()))],
+                extra: BTreeMap::new(),
+            },
+            0
+        )
+        .code,
         ErrorCode::InvalidArgument
     );
     assert_eq!(
@@ -2117,8 +2115,7 @@ fn stack2_review_hardening_format_catalog_loaded_validation_and_all_delta_undo_a
     let eng = Arc::new(eng_raw);
 
     // 5b. Exercise `Engine::next_counter`, `TxnCtx::next_counter`, `next_counter_in_txn`,
-    //     `restore_loaded_entities` reserved extra names (`__proto__`, `__archived_*`), and
-    //     `restore_loaded_retired_fields` validation/guards/blob-cleanup!
+    //     `restore_staged_entity_batches` reserved extra names (`__proto__`, `__archived_*`).
     assert_eq!(elmdb_engine::MAX_SYNTHETIC_ARCHIVED_NAME_LEN, 156);
     assert_eq!(eng.next_counter("m_cnt").unwrap(), 1);
     assert_eq!(eng.next_counter("m_cnt").unwrap(), 2);
@@ -2131,74 +2128,21 @@ fn stack2_review_hardening_format_catalog_loaded_validation_and_all_delta_undo_a
     }
     assert_eq!(eng.get_counter("m_cnt").unwrap(), 4);
     for bad_extra in ["__proto__", "__archived_1_x"] {
-        let err = eng
-            .restore_loaded_entities(
-                &[LoadedEntitySpec {
-                    key: EntityKey(501),
-                    id: "bad-ex".into(),
-                    type_name: "Task".into(),
-                    trashed: false,
-                    created_at_ms: 1,
-                    updated_at_ms: 1,
-                    trashed_at_ms: 0,
-                    fields: vec![("title".into(), CanonicalValue::String("ok".into()))],
-                    extra: BTreeMap::from([(bad_extra.into(), CanonicalValue::Int(1))]),
-                }],
-                501,
-            )
-            .unwrap_err();
+        let err = load_error(
+            LoadedEntitySpec {
+                key: EntityKey(501),
+                id: "bad-ex".into(),
+                type_name: "Task".into(),
+                trashed: false,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                trashed_at_ms: 0,
+                fields: vec![("title".into(), CanonicalValue::String("ok".into()))],
+                extra: BTreeMap::from([(bad_extra.into(), CanonicalValue::Int(1))]),
+            },
+            501,
+        );
         assert_eq!(err.code, ErrorCode::ValidationFailed);
-    }
-    // `restore_loaded_retired_fields`: reject missing prefix, > 156 bytes, NUL byte; accept exact 156 bytes;
-    // do not archive active type's field; do not overwrite active field; delete orphaned retired blob when shrunk!
-    let rf_str = RawField { kind: RawFieldKind::String, optional: true, nullable: false };
-    assert_eq!(
-        eng.restore_loaded_retired_fields(&[("Task".into(), "not_archived".into(), rf_str.clone())], &[], &[])
-            .unwrap_err()
-            .code,
-        ErrorCode::InvalidSchema
-    );
-    let len_158 = format!("__archived_{}", "a".repeat(147));
-    assert_eq!(len_158.len(), 158);
-    assert_eq!(
-        eng.restore_loaded_retired_fields(&[("Task".into(), len_158, rf_str.clone())], &[], &[]).unwrap_err().code,
-        ErrorCode::InvalidSchema
-    );
-    assert_eq!(
-        eng.restore_loaded_retired_fields(&[("Task".into(), "__archived_\0x".into(), rf_str.clone())], &[], &[])
-            .unwrap_err()
-            .code,
-        ErrorCode::InvalidSchema
-    );
-    let len_156 = format!("__archived_{}", "a".repeat(145));
-    assert_eq!(len_156.len(), 156);
-    eng.restore_loaded_retired_fields(
-        &[("Task".into(), len_156.clone(), rf_str)],
-        &[(
-            "extra-unset".into(),
-            vec![
-                ("title".into(), CanonicalValue::String("must-not-clobber".into())),
-                (len_156.clone(), CanonicalValue::String("B".repeat(5000))),
-            ],
-        )],
-        &[("Task".into(), "title".into())],
-    )
-    .unwrap();
-    assert!(!eng.schema().type_by_name("Task").unwrap().field_by_name("title").unwrap().archived);
-    assert_eq!(eng.get_field("extra-unset", "title").unwrap(), Some(CanonicalValue::String("t".into())));
-    // Shrink spilled 5 KiB retired blob to tiny inline value -> must delete old blob!
-    eng.restore_loaded_retired_fields(
-        &[],
-        &[("extra-unset".into(), vec![(len_156.clone(), CanonicalValue::String("tiny".into()))])],
-        &[],
-    )
-    .unwrap();
-    assert_eq!(eng.get_field("extra-unset", &len_156).unwrap(), Some(CanonicalValue::String("tiny".into())));
-    {
-        let (ro, _) = eng.begin_read_pinned().unwrap();
-        let dbs = eng.dbs();
-        let mut cur = ro.cursor(dbs.blobs).unwrap();
-        assert!(cur.first().unwrap().is_none(), "shrinking spilled retired field must delete orphaned blob");
     }
 
     // 6a. `round_removed`: create + flush, then destroy + flush in same txn -> `take_hook_round()` MUST be None

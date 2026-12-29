@@ -34,10 +34,14 @@ const validSchema = {
   },
 };
 
+/** An answer to a query that did not ask for its plan @type {import('../protocol/QueryAnswer.js').QueryAnswer} */
+const unexplained = { kind: 'ids', ids: [] };
+
 test('protocol/schema-1.json declares the canonical $id and draft-2020-12 dialect', () => {
   const path = fileURLToPath(new URL('../protocol/schema-1.json', import.meta.url));
   const json = JSON.parse(readFileSync(path, 'utf8'));
   assert.equal(json.$id, 'https://elmdb.dev/schema/1.json');
   assert.equal(json.$schema, 'https://json-schema.org/draft/2020-12/schema');
   assert.equal(validSchema.$schema, json.$id);
+  assert.equal('explain' in unexplained, false);
 });

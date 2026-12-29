@@ -36,8 +36,6 @@ pub mod names {
     pub const ERROR: &str = "error";
     /// Microseconds elapsed from span start to span end.
     pub const ELAPSED_US: &str = "elapsed_us";
-    /// Legacy zero-growth counter name (the file grows on its own, so there is nothing to retry).
-    pub const GROWTHS: &str = "growths";
 }
 
 /// Spans drained from [`Collector::take`].
@@ -58,7 +56,6 @@ struct LiveOp {
     span: tracing::Span,
     started: Instant,
     durable: Cell<bool>,
-    growths: Cell<u64>,
 }
 
 impl Op {
@@ -66,12 +63,7 @@ impl Op {
     fn live(span: tracing::Span, durable: bool) -> Self {
         // A span nobody collects is disabled after its callsite's cached check: no clock is read for it.
         Self {
-            live: (!span.is_disabled()).then(|| LiveOp {
-                span,
-                started: Instant::now(),
-                durable: Cell::new(durable),
-                growths: Cell::new(0),
-            }),
+            live: (!span.is_disabled()).then(|| LiveOp { span, started: Instant::now(), durable: Cell::new(durable) }),
         }
     }
 
@@ -85,7 +77,6 @@ impl Op {
                     target: TARGET,
                     "write",
                     durable,
-                    growths = Empty,
                     outcome = Empty,
                     error = Empty,
                     elapsed_us = Empty
@@ -110,7 +101,6 @@ impl Op {
                     target: TARGET,
                     "transact",
                     durable,
-                    growths = Empty,
                     outcome = Empty,
                     error = Empty,
                     elapsed_us = Empty
@@ -185,26 +175,12 @@ impl Op {
         f()
     }
 
-    /// Increments the map-growth counter when this span is actively collected.
-    #[cfg(all(test, feature = "diagnostics"))]
-    #[inline(always)]
-    pub(crate) fn record_growth(&self) {
-        #[cfg(feature = "diagnostics")]
-        if let Some(live) = &self.live {
-            live.growths.set(live.growths.get().saturating_add(1));
-        }
-    }
-
     /// Ends the span from `result` and returns `result` unchanged.
     #[inline(always)]
     #[allow(unused_mut)]
     pub(crate) fn ended<T>(mut self, result: Result<T>) -> Result<T> {
         #[cfg(feature = "diagnostics")]
         if let Some(live) = self.live.take() {
-            let growths = live.growths.get();
-            if growths > 0 {
-                live.span.record(names::GROWTHS, growths);
-            }
             match &result {
                 Ok(_) => {
                     live.span.record(names::OUTCOME, if live.durable.get() { "durable" } else { "committed" });
@@ -224,10 +200,6 @@ impl Op {
 impl Drop for Op {
     fn drop(&mut self) {
         if let Some(live) = self.live.take() {
-            let growths = live.growths.get();
-            if growths > 0 {
-                live.span.record(names::GROWTHS, growths);
-            }
             live.span.record(names::OUTCOME, "abandoned");
             live.span.record(names::ELAPSED_US, micros(&live.started));
         }
@@ -443,38 +415,22 @@ mod tests {
         }
 
         #[test]
-        fn dropped_and_ended_ops_omit_zero_growths_and_measure_micros() {
+        fn dropped_and_ended_ops_say_so_and_measure_micros() {
             let collector = Arc::new(Collector::new(16));
             tracing::subscriber::with_default(Arc::clone(&collector), || {
-                let abandoned_with_growth = Op::write(false);
-                abandoned_with_growth.record_growth();
-                drop(abandoned_with_growth);
-
-                let abandoned_zero_growth = Op::write(false);
-                drop(abandoned_zero_growth);
-
-                let ended_zero_growth = Op::write(false);
+                drop(Op::write(false));
+                let ended = Op::write(false);
                 std::thread::sleep(Duration::from_millis(2));
-                let _ = ended_zero_growth.ended(Ok(()));
-
-                let ended_with_growth = Op::write(false);
-                ended_with_growth.record_growth();
-                let _ = ended_with_growth.ended(Ok(()));
+                ended.ended(Ok(())).unwrap();
             });
             let spans = heard(&collector);
-            assert_eq!(spans.len(), 4);
-            assert_eq!((&spans[3][names::OUTCOME], &spans[3][names::GROWTHS]), (&"committed".into(), &1.into()));
+            assert_eq!(spans.len(), 2);
             assert_eq!(spans[0]["span"], names::WRITE);
             assert_eq!(spans[0][names::OUTCOME], "abandoned");
-            assert_eq!(spans[0][names::GROWTHS], 1);
             assert!(spans[0].get(names::ELAPSED_US).is_some());
 
-            assert_eq!(spans[1][names::OUTCOME], "abandoned");
-            assert!(spans[1].get(names::GROWTHS).is_none(), "zero growths must not be recorded on drop");
-
-            assert_eq!(spans[2][names::OUTCOME], "committed");
-            assert!(spans[2].get(names::GROWTHS).is_none(), "zero growths must not be recorded on end");
-            let elapsed = spans[2][names::ELAPSED_US].as_u64().unwrap();
+            assert_eq!(spans[1][names::OUTCOME], "committed");
+            let elapsed = spans[1][names::ELAPSED_US].as_u64().unwrap();
             assert!(elapsed >= 1_000, "expected >= 1000us after 2ms sleep, got {elapsed}");
         }
 

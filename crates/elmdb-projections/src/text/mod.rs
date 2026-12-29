@@ -14,8 +14,9 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BinaryHeap};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read as _, Seek as _, SeekFrom, Write as _};
+use std::sync::LazyLock;
 
-use charabia::{Script, Tokenize};
+use charabia::{Language, Script, Tokenizer, TokenizerBuilder};
 use elmdb_engine::{EntityKey, FieldId, PackedRow, SystemDbs, TypeId, read_packed_row, scan_type_keys_in_range};
 use elmdb_storage::{KvCursor, KvRead, KvWrite, StorageError, SubDbHandle};
 use elmdb_wire::{CanonicalValue, ElmdbError, ErrorCode, Result};
@@ -79,13 +80,34 @@ struct WrittenWord {
     code: Option<AnalyzedToken>,
 }
 
+/// charabia with one language for every text. By itself it guesses one from all the Arabic letters of a text and reads
+/// a word as that language does, so a search for the word alone would look for another term than the text has.
+static TOKENIZER: LazyLock<Tokenizer<'static>> = LazyLock::new(|| {
+    let mut builder = TokenizerBuilder::<&[u8]>::new();
+    builder.allow_list(&[Language::Ara]);
+    builder.into_tokenizer()
+});
+
+/// Folds what charabia folds only in Persian texts: the digits, and the two forms of yeh and of kaf, which one word can
+/// have from different keyboards.
+fn fold_persian(term: &str) -> String {
+    let fold = |c| match c {
+        'ي' => 'ی',
+        'ك' => 'ک',
+        '۰'..='۹' => (b'0' + (u32::from(c) - u32::from('۰')) as u8) as char,
+        c => c,
+    };
+    term.chars().map(fold).collect()
+}
+
 /// charabia's words in `text`, which begins at `at` of a longer one
 fn charabia_words(text: &str, at: usize) -> Vec<AnalyzedToken> {
-    text.tokenize()
+    TOKENIZER
+        .tokenize(text)
         // The ellipsis character comes as the word `...`, which three typed dots are not.
         .filter(|token| token.is_word() && !token.lemma().chars().all(|c| c == '.'))
         .map(move |token| AnalyzedToken {
-            term: crate::trigram::fold_case(token.lemma()),
+            term: fold_persian(&crate::trigram::fold_case(token.lemma())),
             position: 0,
             width: 1,
             byte_start: at + token.byte_start,
@@ -97,8 +119,13 @@ fn charabia_words(text: &str, at: usize) -> Vec<AnalyzedToken> {
 /// charabia's words in `text`, one position each. Words with nothing between them are read as they are by themselves.
 ///
 /// charabia gives a character whose script it doesn't know the script of the one before it, or else after it, however far
-/// that is. Digits are such characters, and ligatures and some letters. So it cuts the `3d` of `печать 3d`.
+/// that is. Digits are such characters, and ligatures and some letters. So it cuts the `3d` of `печать 3d`. Whole
+/// alphabets are, too, and give words beside them another script, so that the `café` of `café Երևան` keeps its accent.
 fn separate_words(text: &str) -> Vec<AnalyzedToken> {
+    let is_unknown = |c: char| Script::from(c) == Script::Other;
+    // mutant-skip: replace && with \|\| in separate_words
+    // As below: more runs are read by themselves, and give the same words.
+    let has_unknown_letters = text.contains(|c: char| c.is_alphabetic() && is_unknown(c));
     let found = charabia_words(text, 0);
     let count = found.len();
     // How many words come before each run that has to be read by itself, how many it is, and where it is in `text`
@@ -107,12 +134,14 @@ fn separate_words(text: &str) -> Vec<AnalyzedToken> {
     for run in found.chunk_by(|prev, next| prev.byte_end == next.byte_start) {
         let bytes = run[0].byte_start..run[run.len() - 1].byte_end;
         let alone = &text[bytes.clone()];
-        let of_unknown_script = alone.chars().next().is_some_and(|c| Script::from(c) == Script::Other);
+        // mutant-skip: replace && with \|\| in separate_words
+        // As below.
+        let may_differ = alone.starts_with(is_unknown) || (has_unknown_letters && !alone.is_ascii());
         // A number is the same beside any script.
         // mutant-skip: replace && with \|\| in separate_words
         // mutant-skip: replace < with <= in separate_words
         // To read more runs by themselves takes time and gives the same words.
-        if of_unknown_script && alone.len() < text.len() && !alone.bytes().all(|b| b.is_ascii_digit()) {
+        if may_differ && alone.len() < text.len() && !alone.bytes().all(|b| b.is_ascii_digit()) {
             runs.push((before, run.len(), bytes));
         }
         before += run.len();

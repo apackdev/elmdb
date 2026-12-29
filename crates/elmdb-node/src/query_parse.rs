@@ -2,6 +2,7 @@ use crate::*;
 
 use crate::codec::*;
 use crate::hooks::read_failed;
+use crate::js_tree::*;
 
 /// Converts a JS `QueryFilter` object into structural JSON while extracting every filter literal
 /// (`eq.value`, `ne.value`, `in.values[*]`, `range.low[0]` THEN `range.high[0]`, recursively through
@@ -13,124 +14,172 @@ pub(crate) fn js_to_query_filter_with_literals(
     depth: usize,
     budget: &mut usize,
 ) -> Result<serde_json::Value, Code> {
-    if depth > MAX_JS_JSON_DEPTH {
-        return Err(bad_arg(format!("JSON nesting exceeds max depth {MAX_JS_JSON_DEPTH}")));
-    }
-    if *budget == 0 {
-        return Err(bad_arg(format!("JSON payload exceeds max node count {MAX_JS_JSON_NODES}")));
-    }
-    *budget -= 1;
-    let mut vtype = napi::sys::ValueType::napi_undefined;
-    // SAFETY: `raw_env` and `raw_val` are valid handles on the current JS thread.
-    let st = unsafe { napi::sys::napi_typeof(raw_env, raw_val, &mut vtype) };
-    if st != napi::sys::Status::napi_ok || vtype != napi::sys::ValueType::napi_object {
-        return Err(read_failed(raw_env, "invalid query filter: expected plain object"));
-    }
-    let mut is_arr = false;
-    // SAFETY: `raw_env` and `raw_val` are valid handles on the current JS thread.
-    let st = unsafe { napi::sys::napi_is_array(raw_env, raw_val, &mut is_arr) };
-    if st != napi::sys::Status::napi_ok || is_arr || !is_plain_js_object(raw_env, raw_val)? {
-        return Err(read_failed(raw_env, "invalid query filter: expected plain object"));
-    }
+    read_tree(&mut FilterReader { raw_env, literals, budget }, raw_val, depth)
+}
 
-    let op_raw =
-        get_own_prop_raw(raw_env, raw_val, "op")?.ok_or_else(|| bad_arg("invalid query filter: missing 'op'"))?;
-    let op = strict_raw_str(raw_env, op_raw)?;
+struct FilterReader<'a> {
+    raw_env: napi::sys::napi_env,
+    literals: &'a mut Vec<CanonicalValue>,
+    budget: &'a mut usize,
+}
 
-    let mut map = serde_json::Map::new();
-    map.insert("op".into(), serde_json::Value::String(op.clone()));
+/// A filter made of others
+struct FilterBranch {
+    raw: napi::sys::napi_value,
+    map: serde_json::Map<String, serde_json::Value>,
+    parts: FilterParts,
+}
 
-    match op.as_str() {
-        "eq" | "ne" => {
-            if let Some(f_raw) = get_own_prop_raw(raw_env, raw_val, "field")? {
-                map.insert("field".into(), js_to_strict_json(raw_env, f_raw, depth + 1, budget)?);
+enum FilterParts {
+    /// The `filters` of an `and` or `or`
+    Many(Elements<'static>, Vec<serde_json::Value>),
+    /// The `filter` of a `not`, until it is read
+    One(Option<napi::sys::napi_value>),
+}
+
+impl TreeReader for FilterReader<'_> {
+    type Value = serde_json::Value;
+    type Branch = FilterBranch;
+
+    fn read(&mut self, raw: napi::sys::napi_value, depth: usize) -> Result<Read<Self>, Code> {
+        let raw_env = self.raw_env;
+        if depth > MAX_JS_JSON_DEPTH {
+            return Err(bad_arg(format!("JSON nesting exceeds max depth {MAX_JS_JSON_DEPTH}")));
+        }
+        spend_node(self.budget, JSON_PAYLOAD)?;
+        let mut vtype = napi::sys::ValueType::napi_undefined;
+        // SAFETY: `raw_env` and `raw` are valid handles on the current JS thread.
+        let st = unsafe { napi::sys::napi_typeof(raw_env, raw, &mut vtype) };
+        if st != napi::sys::Status::napi_ok || vtype != napi::sys::ValueType::napi_object {
+            return Err(read_failed(raw_env, "invalid query filter: expected plain object"));
+        }
+        let mut is_arr = false;
+        // SAFETY: `raw_env` and `raw` are valid handles on the current JS thread.
+        let st = unsafe { napi::sys::napi_is_array(raw_env, raw, &mut is_arr) };
+        if st != napi::sys::Status::napi_ok || is_arr || !is_plain_js_object(raw_env, raw)? {
+            return Err(read_failed(raw_env, "invalid query filter: expected plain object"));
+        }
+
+        let op_raw =
+            get_own_prop_raw(raw_env, raw, "op")?.ok_or_else(|| bad_arg("invalid query filter: missing 'op'"))?;
+        let op = strict_raw_str(raw_env, op_raw)?;
+        let mut map = serde_json::Map::new();
+        match op.as_str() {
+            "and" | "or" => {
+                if let Some(filters) = get_own_prop_raw(raw_env, raw, "filters")? {
+                    let filters = Elements::of(raw_env, filters, *self.budget, "compound filters")?;
+                    let parts = FilterParts::Many(filters, Vec::new());
+                    map.insert("op".into(), op.into());
+                    return Ok(Read::Branch(FilterBranch { raw, map, parts }));
+                }
             }
-            if let Some(v_raw) = get_own_prop_raw(raw_env, raw_val, "value")? {
-                let cv = js_to_canonical_value(raw_env, v_raw, 0, budget)?;
-                literals.push(cv);
-                map.insert("value".into(), serde_json::Value::Null);
+            "not" => {
+                if let Some(filter) = get_own_prop_raw(raw_env, raw, "filter")? {
+                    map.insert("op".into(), op.into());
+                    return Ok(Read::Branch(FilterBranch { raw, map, parts: FilterParts::One(Some(filter)) }));
+                }
+            }
+            "eq" | "ne" | "in" | "range" => self.read_comparison(raw, &op, depth, &mut map)?,
+            _ => return js_to_strict_json(raw_env, raw, depth, self.budget).map(Read::Whole),
+        }
+        map.insert("op".into(), op.into());
+        add_unread_keys(raw_env, raw, &mut map)?;
+        Ok(Read::Whole(serde_json::Value::Object(map)))
+    }
+
+    fn next_part(&mut self, branch: &mut FilterBranch) -> Result<Option<napi::sys::napi_value>, Code> {
+        match &mut branch.parts {
+            FilterParts::Many(filters, _) => filters.next(),
+            FilterParts::One(filter) => Ok(filter.take()),
+        }
+    }
+
+    fn add_part(&mut self, branch: &mut FilterBranch, part: serde_json::Value) {
+        match &mut branch.parts {
+            FilterParts::Many(_, parts) => parts.push(part),
+            FilterParts::One(_) => {
+                branch.map.insert("filter".into(), part);
             }
         }
-        "in" => {
-            if let Some(f_raw) = get_own_prop_raw(raw_env, raw_val, "field")? {
-                map.insert("field".into(), js_to_strict_json(raw_env, f_raw, depth + 1, budget)?);
-            }
-            if let Some(vs_raw) = get_own_prop_raw(raw_env, raw_val, "values")? {
-                let cap = *budget;
-                let vals = extract_bounded_array(raw_env, vs_raw, cap, "in filter values", |env, elem| {
-                    js_to_canonical_value(env, elem, 0, budget)
-                })?;
-                let placeholders = vec![serde_json::Value::Null; vals.len()];
-                literals.extend(vals);
-                map.insert("values".into(), serde_json::Value::Array(placeholders));
-            }
+    }
+
+    fn finish(&mut self, FilterBranch { raw, mut map, parts }: FilterBranch) -> Result<serde_json::Value, Code> {
+        if let FilterParts::Many(_, parts) = parts {
+            map.insert("filters".into(), serde_json::Value::Array(parts));
         }
-        "range" => {
-            if let Some(f_raw) = get_own_prop_raw(raw_env, raw_val, "field")? {
-                map.insert("field".into(), js_to_strict_json(raw_env, f_raw, depth + 1, budget)?);
-            }
-            // Extract `low` strictly BEFORE `high` to match `compile_filter` traversal order!
-            for bound_key in ["low", "high"] {
-                if let Some(b_raw) = get_own_prop_raw(raw_env, raw_val, bound_key)? {
-                    let mut bt = napi::sys::ValueType::napi_undefined;
-                    // SAFETY: `b_raw` is the property N-API just returned.
-                    let st = unsafe { napi::sys::napi_typeof(raw_env, b_raw, &mut bt) };
-                    if st != napi::sys::Status::napi_ok {
-                        return Err(read_failed(raw_env, format!("invalid range '{bound_key}'")));
+        add_unread_keys(self.raw_env, raw, &mut map)?;
+        Ok(serde_json::Value::Object(map))
+    }
+}
+
+impl FilterReader<'_> {
+    /// Reads the field of an `eq`, `ne`, `in` or `range` into `map`, and what it is compared with into `literals`.
+    fn read_comparison(
+        &mut self,
+        raw: napi::sys::napi_value,
+        op: &str,
+        depth: usize,
+        map: &mut serde_json::Map<String, serde_json::Value>,
+    ) -> Result<(), Code> {
+        let raw_env = self.raw_env;
+        if let Some(field) = get_own_prop_raw(raw_env, raw, "field")? {
+            map.insert("field".into(), js_to_strict_json(raw_env, field, depth + 1, self.budget)?);
+        }
+        match op {
+            "in" => {
+                if let Some(values) = get_own_prop_raw(raw_env, raw, "values")? {
+                    let mut values = Elements::of(raw_env, values, *self.budget, "in filter values")?;
+                    let mut placeholders = Vec::with_capacity(values.capacity());
+                    while let Some(value) = values.next()? {
+                        self.literals.push(js_to_canonical_value(raw_env, value, 0, self.budget)?);
+                        placeholders.push(serde_json::Value::Null);
                     }
-                    if bt == napi::sys::ValueType::napi_null {
-                        map.insert(bound_key.into(), serde_json::Value::Null);
-                    } else {
-                        // Parse elements into owned Rust values *inside* `extract_bounded_array`'s
-                        // `RawHandleScope` so no raw `napi_value` escapes a closed handle scope.
-                        enum RangeSlot {
-                            Val(CanonicalValue),
-                            Inc(serde_json::Value),
-                        }
-                        let mut slot_idx = 0usize;
-                        let parsed_pair = extract_bounded_array(raw_env, b_raw, 2, bound_key, |env, elem| {
-                            let res = if slot_idx == 0 {
-                                RangeSlot::Val(js_to_canonical_value(env, elem, 0, budget)?)
-                            } else {
-                                RangeSlot::Inc(js_to_strict_json(env, elem, depth + 1, budget)?)
-                            };
-                            slot_idx += 1;
-                            Ok(res)
-                        })?;
-                        if parsed_pair.len() != 2 {
-                            return Err(bad_arg(format!("range '{bound_key}' must be a [value, inclusive] tuple")));
-                        }
-                        let mut iter = parsed_pair.into_iter();
-                        let (Some(RangeSlot::Val(cv)), Some(RangeSlot::Inc(inc))) = (iter.next(), iter.next()) else {
-                            return Err(bad_arg(format!("range '{bound_key}' must be a [value, inclusive] tuple")));
-                        };
-                        literals.push(cv);
-                        map.insert(bound_key.into(), serde_json::Value::Array(vec![serde_json::Value::Null, inc]));
+                    map.insert("values".into(), serde_json::Value::Array(placeholders));
+                }
+            }
+            // `low` comes before `high`, as in `compile_filter`, which takes the literals in this order.
+            "range" => {
+                for bound in ["low", "high"] {
+                    if let Some(pair) = get_own_prop_raw(raw_env, raw, bound)? {
+                        map.insert(bound.into(), self.read_bound(pair, bound, depth)?);
                     }
                 }
             }
-        }
-        "and" | "or" => {
-            if let Some(fs_raw) = get_own_prop_raw(raw_env, raw_val, "filters")? {
-                let cap = *budget;
-                let sub = extract_bounded_array(raw_env, fs_raw, cap, "compound filters", |env, elem| {
-                    js_to_query_filter_with_literals(env, elem, literals, depth + 1, budget)
-                })?;
-                map.insert("filters".into(), serde_json::Value::Array(sub));
+            _ => {
+                if let Some(value) = get_own_prop_raw(raw_env, raw, "value")? {
+                    self.literals.push(js_to_canonical_value(raw_env, value, 0, self.budget)?);
+                    map.insert("value".into(), serde_json::Value::Null);
+                }
             }
         }
-        "not" => {
-            if let Some(f_raw) = get_own_prop_raw(raw_env, raw_val, "filter")? {
-                let sub = js_to_query_filter_with_literals(raw_env, f_raw, literals, depth + 1, budget)?;
-                map.insert("filter".into(), sub);
-            }
-        }
-        _ => {
-            return js_to_strict_json(raw_env, raw_val, depth, budget);
-        }
+        Ok(())
     }
-    add_unread_keys(raw_env, raw_val, &mut map)?;
-    Ok(serde_json::Value::Object(map))
+
+    /// Reads one end of a range: `null`, or `[value, inclusive]`.
+    fn read_bound(
+        &mut self,
+        pair: napi::sys::napi_value,
+        bound: &str,
+        depth: usize,
+    ) -> Result<serde_json::Value, Code> {
+        let raw_env = self.raw_env;
+        let mut vtype = napi::sys::ValueType::napi_undefined;
+        // SAFETY: `pair` is a property that N-API just returned.
+        let st = unsafe { napi::sys::napi_typeof(raw_env, pair, &mut vtype) };
+        if st != napi::sys::Status::napi_ok {
+            return Err(read_failed(raw_env, format!("invalid range '{bound}'")));
+        }
+        if vtype == napi::sys::ValueType::napi_null {
+            return Ok(serde_json::Value::Null);
+        }
+        let not_a_pair = || bad_arg(format!("range '{bound}' must be a [value, inclusive] tuple"));
+        let mut pair = Elements::of(raw_env, pair, 2, bound)?;
+        let value = pair.next()?.ok_or_else(not_a_pair)?;
+        self.literals.push(js_to_canonical_value(raw_env, value, 0, self.budget)?);
+        let inclusive = pair.next()?.ok_or_else(not_a_pair)?;
+        let inclusive = js_to_strict_json(raw_env, inclusive, depth + 1, self.budget)?;
+        Ok(serde_json::Value::Array(vec![serde_json::Value::Null, inclusive]))
+    }
 }
 
 /// Adds the keys of `raw_obj` that `map` does not have, without their values, for the protocol types to refuse by name.
@@ -195,40 +244,22 @@ pub(crate) fn js_to_query_step_with_literals(
             Ok(serde_json::Value::Object(map))
         }
         "orderSlice" => {
-            let keys_arr = own_keys(raw_env, raw_val)?;
-            let cap = *budget;
             let mut map = serde_json::Map::new();
-            let mut deferred_after_val: Option<CanonicalValue> = None;
-            let _ = extract_bounded_array(raw_env, keys_arr, cap, "orderSlice keys", |env, key_raw| {
-                let key_str = strict_raw_str(env, key_raw)?;
-                let mut val_raw = std::ptr::null_mut();
-                // SAFETY: `raw_val` is a JS object and `key_raw` one of its own string keys.
-                let st = unsafe { napi::sys::napi_get_property(env, raw_val, key_raw, &mut val_raw) };
-                if st != napi::sys::Status::napi_ok {
-                    return Err(read_failed(env, format!("failed to read property '{key_str}'")));
-                }
-                let mut et = napi::sys::ValueType::napi_undefined;
-                // SAFETY: `val_raw` is the property N-API just returned.
-                let st = unsafe { napi::sys::napi_typeof(env, val_raw, &mut et) };
-                if st != napi::sys::Status::napi_ok {
-                    return Err(read_failed(env, format!("failed to inspect property '{key_str}'")));
-                }
-                if et == napi::sys::ValueType::napi_undefined {
-                    if *budget == 0 {
-                        return Err(bad_arg(format!("JSON payload exceeds max node count {MAX_JS_JSON_NODES}")));
+            let mut after_value: Option<CanonicalValue> = None;
+            let mut properties = Properties::of(raw_env, raw_val, *budget, "orderSlice keys")?;
+            while properties.advance()? {
+                match properties.value()? {
+                    None => spend_node(budget, JSON_PAYLOAD)?,
+                    Some(value) if properties.name == "afterValue" => {
+                        after_value = Some(js_to_canonical_value(raw_env, value, 0, budget)?);
                     }
-                    *budget -= 1;
-                    return Ok(());
+                    Some(value) => {
+                        let value = js_to_strict_json(raw_env, value, depth + 1, budget)?;
+                        map.insert(std::mem::take(&mut properties.name), value);
+                    }
                 }
-                if key_str == "afterValue" {
-                    // Parse into owned `CanonicalValue` BEFORE `extract_bounded_array`'s handle scope closes!
-                    deferred_after_val = Some(js_to_canonical_value(env, val_raw, 0, budget)?);
-                } else {
-                    map.insert(key_str, js_to_strict_json(env, val_raw, depth + 1, budget)?);
-                }
-                Ok(())
-            })?;
-            if let Some(cv) = deferred_after_val {
+            }
+            if let Some(cv) = after_value {
                 // The literal is what `compile_query_spec_canonical` reads. It needs to know here only whether that is null.
                 let given =
                     if cv == CanonicalValue::Null { serde_json::Value::Null } else { serde_json::Value::Bool(true) };
@@ -257,38 +288,22 @@ pub(crate) fn parse_query_spec_js(env: &Env, spec: Unknown<'_>) -> Result<Canoni
     if st != napi::sys::Status::napi_ok || is_arr || !is_plain_js_object(raw_env, raw_val)? {
         return Err(read_failed(raw_env, "invalid query spec: expected plain object"));
     }
-    let keys_arr = own_keys(raw_env, raw_val)?;
     let mut literals = Vec::new();
     let mut map = serde_json::Map::new();
-    let cap = budget;
-    let _ = extract_bounded_array(raw_env, keys_arr, cap, "query spec keys", |env2, key_raw| {
-        let key_str = strict_raw_str(env2, key_raw)?;
-        let mut val_raw = std::ptr::null_mut();
-        // SAFETY: `raw_val` is a JS object and `key_raw` one of its own string keys.
-        let st = unsafe { napi::sys::napi_get_property(env2, raw_val, key_raw, &mut val_raw) };
-        if st != napi::sys::Status::napi_ok {
-            return Err(read_failed(env2, format!("failed to read property '{key_str}'")));
-        }
-        let mut et = napi::sys::ValueType::napi_undefined;
-        // SAFETY: `val_raw` is the property N-API just returned.
-        let st = unsafe { napi::sys::napi_typeof(env2, val_raw, &mut et) };
-        if st != napi::sys::Status::napi_ok {
-            return Err(read_failed(env2, format!("failed to inspect property '{key_str}'")));
-        }
-        if et == napi::sys::ValueType::napi_undefined {
-            return Ok(());
-        }
-        if key_str == "steps" {
-            let cap2 = budget;
-            let steps = extract_bounded_array(env2, val_raw, cap2, "query steps", |env3, step_raw| {
-                js_to_query_step_with_literals(env3, step_raw, &mut literals, 1, &mut budget)
+    let mut properties = Properties::of(raw_env, raw_val, budget, "query spec keys")?;
+    while properties.advance()? {
+        let Some(value) = properties.value()? else { continue };
+        let value = if properties.name == "steps" {
+            let cap = budget;
+            let steps = extract_bounded_array(raw_env, value, cap, "query steps", |raw_env, step| {
+                js_to_query_step_with_literals(raw_env, step, &mut literals, 1, &mut budget)
             })?;
-            map.insert(key_str, serde_json::Value::Array(steps));
+            serde_json::Value::Array(steps)
         } else {
-            map.insert(key_str, js_to_strict_json(env2, val_raw, 1, &mut budget)?);
-        }
-        Ok(())
-    })?;
+            js_to_strict_json(raw_env, value, 1, &mut budget)?
+        };
+        map.insert(std::mem::take(&mut properties.name), value);
+    }
     let parsed = elmdb::protocol::parse_query_spec(&serde_json::Value::Object(map)).map_err(to_js)?;
     Ok(CanonicalQuerySpec { spec: parsed, literals })
 }

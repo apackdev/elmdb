@@ -80,7 +80,7 @@ Normal `Create` / `Update` / `Destroy` pay zero additional writes.
 - Gated on `!ctx.force_unoptimized` (`crates/elmdb-query/src/exec/mod.rs`) so differential oracles (`ExecMode::ForceUnoptimizedScan`) always exercise the independent streaming scan path.
 - Calls `count_type_keys(ctx.txn, &ctx.dbs, type_id, include_trashed)`:
   - When `Some(cnt)` is returned: records `ctx.recorder.record_type_scan(type_id)` once per unique type, sets `ctx.explain.count_pushdown = true`, and returns `QueryResult::Count(cnt)`.
-  - When `None` (backend without counted B-tree, e.g. `SimKvStore`): falls through cleanly without pre-recording `record_type_scan`.
+  - When `None` (a store without counted trees; Hardwood and `SimKvStore` both have them): falls through cleanly without pre-recording `record_type_scan`.
 
 ### 4.2 `Source::Type { include_trashed: true }` Ordering
 - `scan_type_keys_in_range` yields keys in ascending `EntityKey` order (required by `OrderPlan::TypeKeyOrder` and cursor pagination `after: Cursor::EntityKey`) by scanning up to `limit` keys from `TAG_TYPE_LIVE` and `TAG_TYPE_TRASHED` and merging/deduplicating them in sorted order. When `TAG_TYPE_TRASHED` is empty (the common case), the trashed scan returns immediately on its first probe.

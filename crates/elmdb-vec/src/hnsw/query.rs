@@ -168,8 +168,11 @@ impl BeamHits {
 }
 
 /// Lists up to `limit` live vectors of a shared node in `(entity, chunk)` order, keeping only `allowed`
-/// entities. All of them are equally far from any query, so the first ones are the best ones.
-fn list_members<R: KvRead>(
+/// entities. Quantized, all of them are equally far from any query, so the first ones are as good as any.
+///
+/// When `best_chunk_per_entity`, up to `limit` entities, each with up to [`MAX_CLOSE_CHUNKS`] chunks besides its first.
+/// Only an exact comparison tells which chunk of an entity is the nearest.
+pub(super) fn list_members<R: KvRead>(
     txn: &R,
     db: SubDbHandle,
     node: u32,
@@ -180,16 +183,28 @@ fn list_members<R: KvRead>(
 ) -> Result<Vec<(EntityKey, u32)>> {
     use std::ops::{Bound, ControlFlow};
     let mut out: Vec<(EntityKey, u32)> = Vec::new();
+    let (mut listed, mut more_of_entity) = (0, 0);
     let (start, end) = (member_count_key(node), member_count_key(node + 1));
     txn.scan_with(db, Bound::Excluded(&start), Bound::Excluded(&end), false, |k, _| -> Result<ControlFlow<()>> {
         budget.check_cancel()?;
         let (_, entity, chunk) = decode_member_key(k)?;
-        let repeats_entity = best_chunk_per_entity && out.last().is_some_and(|&(last, _)| last == entity);
-        if !repeats_entity && allowed.is_none_or(|set| set.contains(&entity)) {
-            budget.charge(size_of::<(EntityKey, u32)>())?;
-            out.push((entity, chunk));
+        if allowed.is_some_and(|set| !set.contains(&entity)) {
+            return Ok(ControlFlow::Continue(()));
         }
-        Ok(if out.len() == limit { ControlFlow::Break(()) } else { ControlFlow::Continue(()) })
+        if best_chunk_per_entity && out.last().is_some_and(|&(last, _)| last == entity) {
+            if more_of_entity == MAX_CLOSE_CHUNKS {
+                return Ok(ControlFlow::Continue(()));
+            }
+            more_of_entity += 1;
+        } else {
+            if listed == limit {
+                return Ok(ControlFlow::Break(()));
+            }
+            (listed, more_of_entity) = (listed + 1, 0);
+        }
+        budget.charge(size_of::<(EntityKey, u32)>())?;
+        out.push((entity, chunk));
+        Ok(ControlFlow::Continue(()))
     })?;
     Ok(out)
 }
@@ -220,27 +235,14 @@ pub(super) fn greedy_search_layer<R: KvRead>(
     txn: &R,
     db: SubDbHandle,
     q: &PreparedQuery,
-    curr_id: u32,
-    curr_dist: f32,
-    layer: usize,
-) -> Result<(u32, f32)> {
-    greedy_search_layer_budgeted(txn, db, q, curr_id, curr_dist, layer, &ScanBudget::unbounded())
-}
-
-fn greedy_search_layer_budgeted<R: KvRead>(
-    txn: &R,
-    db: SubDbHandle,
-    q: &PreparedQuery,
     mut curr_id: u32,
     mut curr_dist: f32,
     layer: usize,
-    budget: &ScanBudget<'_>,
 ) -> Result<(u32, f32)> {
     let dims = q.dims();
     let mut nids: Vec<u32> = Vec::with_capacity(HNSW_M0);
     let mut nkeys: Vec<[u8; 5]> = Vec::with_capacity(HNSW_M0);
     loop {
-        budget.check_cancel()?;
         nids.clear();
         with_borrowed_node(txn, db, curr_id, dims, |node| {
             nids.extend(node.layer_neighbors(layer));
@@ -282,7 +284,10 @@ pub(super) fn search_layer_beam<R: KvRead>(
     entry_id: u32,
     ef: usize,
     layer: usize,
+    budget: &mut ScanBudget<'_>,
 ) -> Result<Vec<DistNode>> {
+    // The visited set and the two heaps.
+    const VISIT_BYTES: usize = 48;
     let dims = q.dims();
     let ef = ef.max(1);
     let ep_dist = with_borrowed_node(txn, db, entry_id, dims, |ep_node| {
@@ -301,6 +306,7 @@ pub(super) fn search_layer_beam<R: KvRead>(
     let mut nids: Vec<u32> = Vec::with_capacity(HNSW_M0);
     let mut nkeys: Vec<[u8; 5]> = Vec::with_capacity(HNSW_M0);
     while let Some(MinDistNode(curr)) = candidates.pop() {
+        budget.check_cancel()?;
         let worst = results.peek().map_or(f32::INFINITY, |r| r.dist);
         if curr.dist > worst && results.len() >= ef {
             break;
@@ -317,6 +323,7 @@ pub(super) fn search_layer_beam<R: KvRead>(
         if nids.is_empty() {
             continue;
         }
+        budget.charge(nids.len() * VISIT_BYTES)?;
         nids.sort_unstable();
         nkeys.clear();
         for &nid in &nids {
@@ -346,6 +353,28 @@ pub(super) fn search_layer_beam<R: KvRead>(
     Ok(out)
 }
 
+/// How many nodes a search follows on each layer above the lowest. Few links lead from one tight topic to another, so
+/// a search that follows only the nearest node stays in the topic that it enters first.
+const DESCENT_WIDTH: usize = 8;
+
+/// Where the search of the lowest layer starts: the nearest node that the layers above it lead to.
+pub(super) fn descend<R: KvRead>(
+    txn: &R,
+    db: SubDbHandle,
+    q: &PreparedQuery,
+    entry_point: u32,
+    max_level: usize,
+    budget: &mut ScanBudget<'_>,
+) -> Result<u32> {
+    let mut nearest = entry_point;
+    for layer in (1..=max_level).rev() {
+        if let Some(found) = search_layer_beam(txn, db, q, nearest, DESCENT_WIDTH, layer, budget)?.first() {
+            nearest = found.id;
+        }
+    }
+    Ok(nearest)
+}
+
 /// Layer-0 HNSW beam search with **ACORN-style predicate-aware 2-hop expansion**, selectivity-adaptive
 /// beam sizing, and inline tombstone & entity-dedup filtering:
 /// - Traverses tombstoned and predicate-unmatched nodes transparently as graph bridges (bounded by
@@ -362,6 +391,12 @@ pub(super) fn acorn_two_hop_caps(ef: usize, max_visits: usize) -> (usize, usize,
     (max_visits, max_two_hop, max_two_hop_probes)
 }
 
+/// What a visited node takes of the heap: the two heaps, visited set and the per-entity map (including hash table slack).
+const VISIT_BYTES: usize = 192;
+
+/// What a node takes that was looked at two hops away.
+const PROBE_BYTES: usize = 16;
+
 /// What a beam found.
 #[derive(Debug)]
 pub(super) struct Beam {
@@ -369,8 +404,8 @@ pub(super) struct Beam {
     pub(super) hits: Vec<(EntityKey, u32, f32)>,
     /// With one hit per entity: its other chunks that may be as near as its hit, for all that quantized vectors tell.
     pub(super) close_chunks: Vec<(EntityKey, u32, f32)>,
-    /// It reached its limit of visited nodes with fewer than `ef` hits. The nodes around the query were dead,
-    /// filtered out or chunks of a few entities, and any number of nearer vectors may be missing.
+    /// It left a node out at its limit of visited nodes. The nodes around the query were dead, filtered out or chunks
+    /// of a few entities, and any number of nearer vectors may be missing.
     pub(super) gave_up: bool,
 }
 
@@ -435,10 +470,7 @@ pub(super) fn search_layer_beam_filtered_with_caps<R: KvRead>(
             ))
         })?;
 
-    // Amortize the two heaps, visited set and the per-entity map
-    // (including hash table slack) over distinct visits. Also reserve
-    // one layer-zero expansion with its live checks and neighbor lists.
-    const VISIT_BYTES: usize = 192;
+    // Also reserve one layer-zero expansion with its live checks and neighbor lists.
     budget.charge(HNSW_M0 * (384 + HNSW_M0 * size_of::<u32>()) + VISIT_BYTES)?;
     let mut visited: FxHashSet<u32> = FxHashSet::default();
     visited.insert(entry_id);
@@ -489,13 +521,9 @@ pub(super) fn search_layer_beam_filtered_with_caps<R: KvRead>(
 
     let mut raw_nbrs: Vec<u32> = Vec::with_capacity(HNSW_M0);
     let mut gave_up = false;
-    while let Some(MinDistNode(curr)) = candidates.pop() {
+    while !gave_up && let Some(MinDistNode(curr)) = candidates.pop() {
         budget.check_cancel()?;
         if hits.len() >= ef && curr.dist > hits.worst() {
-            break;
-        }
-        if visited.len() >= effective_max_visits {
-            gave_up = hits.len() < ef;
             break;
         }
         raw_nbrs.clear();
@@ -508,14 +536,17 @@ pub(super) fn search_layer_beam_filtered_with_caps<R: KvRead>(
         // adjacency order, then batch-fetch their `TAG_NODES` records in sorted `NodeId` order via `get_many_with`!
         let mut hop1_order: Vec<u32> = Vec::with_capacity(raw_nbrs.len());
         for &nid in &raw_nbrs {
-            if visited.len() == effective_max_visits {
+            if visited.contains(&nid) {
+                continue;
+            }
+            if visited.len() >= effective_max_visits {
+                // Nearer vectors may be behind this node. Even a full list is then only what the search met first.
+                gave_up = true;
                 break;
             }
-            if !visited.contains(&nid) {
-                budget.charge(VISIT_BYTES)?;
-                visited.insert(nid);
-                hop1_order.push(nid);
-            }
+            budget.charge(VISIT_BYTES)?;
+            visited.insert(nid);
+            hop1_order.push(nid);
         }
         if hop1_order.is_empty() {
             continue;
@@ -683,7 +714,7 @@ pub(super) fn search_layer_beam_filtered_with_caps<R: KvRead>(
                         if visited.len() == effective_max_visits {
                             break;
                         }
-                        budget.charge(16)?; // Two-hop probe set, including rejected probes.
+                        budget.charge(PROBE_BYTES)?; // Including rejected probes.
                         two_hop_seen.insert(cand_nid2);
                         two_hop_probes += 1;
                         let Some(Hop2Hit { nid2, dist: d2, error, vectors, .. }) = opt_hit else {
@@ -965,7 +996,7 @@ fn scan_exact<R: KvRead>(
 ///    predicate-unmatched / tombstoned nodes) + pre-rerank generation & tombstone filter via `TAG_LIVE_MAP`
 /// 3. Exact zero-copy F32 scan over `TAG_PENDING` for 100% read-your-writes freshness before drain
 /// 4. Exact zero-copy F32 cosine rerank of top candidates directly from `dbs.embeddings`
-/// 5. Exact F32 scan when the beam gives up at its visit limit with too few hits
+/// 5. Exact F32 scan when the beam gives up at its visit limit
 pub fn search_near<R: KvRead>(
     txn: &R,
     dbs: &SystemDbs,
@@ -994,6 +1025,26 @@ pub fn search_near_budgeted<R: KvRead>(
     let hits = result?;
     budget.charge(hits.capacity().saturating_mul(size_of::<VectorHit>()))?;
     Ok(hits)
+}
+
+/// About how many live vectors the entities of a filter have, judged by some of them. Many may have none.
+pub(super) fn vectors_of<R: KvRead>(txn: &R, db: SubDbHandle, allowed: &FxHashSet<EntityKey>) -> Result<usize> {
+    use std::ops::{Bound, ControlFlow};
+
+    const MOST: usize = 1024;
+    let (mut entities, mut vectors) = (0usize, 0usize);
+    for &ek in allowed.iter().take(MOST) {
+        if vectors == MOST || (entities >= 32 && vectors >= 64) {
+            break;
+        }
+        entities += 1;
+        let (first, last) = (live_map_key(ek, 0), live_map_key(ek, u32::MAX));
+        txn.scan_with(db, Bound::Included(&first[..]), Bound::Included(&last[..]), false, |_, _| -> Result<_> {
+            vectors += 1;
+            Ok(if vectors == MOST { ControlFlow::Break(()) } else { ControlFlow::Continue(()) })
+        })?;
+    }
+    Ok((allowed.len() as f64 * vectors as f64 / entities.max(1) as f64).ceil() as usize)
 }
 
 /// About how many nodes hold `vectors` of the graph's vectors. The beam walks nodes, and equal vectors share one.
@@ -1046,31 +1097,40 @@ fn search_near_inner<R: KvRead>(
     if rerank_k > MAX_ANN_BEAM {
         return scan_exact(txn, dbs, db, def.id, &q, opts, ExactScan::Live, budget, |_, _| {});
     }
-    let matching_nodes = candidates.map(|allowed| nodes_holding(allowed.len(), &meta.graph));
-    let (ef_eff, max_visits, enable_two_hop) =
+    // What a comparison of every vector that may be returned has to read: those of each allowed entity, or all of the
+    // index if it has fewer than there are entities.
+    let all = total_live_vectors as usize;
+    let (source, entities) = match candidates {
+        // mutant-skip: replace < with <= in search_near_inner
+        // With as many of one as of the other, both read the same.
+        Some(allowed) if allowed.len() < all => (ExactScan::Allowed, allowed.len()),
+        _ => (ExactScan::Live, all),
+    };
+    let vectors = candidates.map_or(Ok(all), |allowed| vectors_of(txn, db, allowed))?.min(all);
+    let to_read = vectors.max(entities);
+    let matching_nodes = candidates.map(|_| nodes_holding(vectors, &meta.graph));
+    let (ef_eff, needed_visits, enable_two_hop) =
         compute_filtered_ann_params(meta.graph.live_nodes, meta.graph.dead_nodes, matching_nodes, rerank_k);
+    // Comparing so few vectors takes less time than looking for the nearest of them among the others.
+    // mutant-skip: replace < with <= in search_near_inner
+    // Where both take as long, either will do.
+    if candidates.is_some() && to_read < needed_visits {
+        return scan_exact(txn, dbs, db, def.id, &q, opts, source, budget, |_, _| {});
+    }
     let mut pool: FxHashMap<(EntityKey, u32), f32> = FxHashMap::default();
 
     // 1. HNSW search with zero-copy borrowed nodes + ACORN 2-hop predicate/tombstone bridging!
     if let Some(ep_id) = meta.graph.entry_point {
         let before_beam = budget.used();
         budget.charge(HNSW_M0 * (size_of::<u32>() + size_of::<[u8; 5]>()))?;
-        let mut curr_id = ep_id;
-        let mut curr_dist = with_borrowed_node(txn, db, ep_id, dims, |ep_node| {
-            Ok(cosine_distance_prepared_vs_quant_ref(&q, ep_node.vec))
-        })?;
-        for l in (1..=meta.graph.max_level as usize).rev() {
-            let (nid, nd) = greedy_search_layer_budgeted(txn, db, &q, curr_id, curr_dist, l, budget)?;
-            curr_id = nid;
-            curr_dist = nd;
-        }
+        let curr_id = descend(txn, db, &q, ep_id, meta.graph.max_level as usize, budget)?;
         let beam = search_layer_beam_filtered(
             txn,
             db,
             &q,
             curr_id,
             ef_eff,
-            max_visits,
+            visit_limit(needed_visits, to_read, budget.left()),
             candidates,
             best_chunk_per_entity,
             enable_two_hop,
@@ -1078,7 +1138,6 @@ fn search_near_inner<R: KvRead>(
         )?;
         budget.release(budget.used() - before_beam);
         if beam.gave_up {
-            let source = if candidates.is_some() { ExactScan::Allowed } else { ExactScan::Live };
             return scan_exact(txn, dbs, db, def.id, &q, opts, source, budget, |_, _| {});
         }
         // Account for the beam, its deduplication table and reranking keys.
@@ -1210,31 +1269,38 @@ pub(super) fn should_exact_scan(allowed_len: usize, live_nodes: u64) -> bool {
     allowed_len <= EXACT_SCAN_THRESHOLD || (allowed_len <= 4096 && selectivity < 0.05)
 }
 
+/// The beam width, how many nodes a search of evenly spread vectors visits at most before it ends by itself, and whether
+/// it looks two hops far from the start. That passes over the nodes that can't be returned, and visits several times as
+/// many others, so it is worth it only if most can't be.
 #[inline]
 pub(super) fn compute_filtered_ann_params(
     live_nodes: u64,
     dead_nodes: u64,
-    cand_len: Option<usize>,
+    matching_nodes: Option<usize>,
     rerank_k: usize,
 ) -> (usize, usize, bool) {
     let total_nodes = live_nodes.saturating_add(dead_nodes).max(1) as f64;
     let live_ratio = ((live_nodes.max(1) as f64) / total_nodes).clamp(0.01, 1.0);
-    match cand_len {
-        Some(allowed_len) => {
-            let pred_s = ((allowed_len as f64) / (live_nodes.max(1) as f64)).clamp(0.001, 1.0);
-            let s = (pred_s * live_ratio).clamp(0.001, 1.0);
-            let ef_scaled = ((rerank_k as f64) / s.sqrt().max(0.25)).ceil() as usize;
-            let ef_clamped = ef_scaled.min(MAX_ANN_BEAM);
-            let visits_scaled = ((ef_clamped as f64) / s.max(0.02)).ceil() as usize;
-            let visits_clamped = visits_scaled.clamp(ef_clamped.saturating_mul(32).max(4096), 32_768);
-            (ef_clamped, visits_clamped, s < 0.35)
-        }
-        None => {
-            let ef_scaled = ((rerank_k as f64) / live_ratio.sqrt().max(0.25)).ceil() as usize;
-            let ef_clamped = ef_scaled.min(MAX_ANN_BEAM);
-            let visits_scaled = ((ef_clamped as f64) / live_ratio.max(0.02)).ceil() as usize;
-            let visits_clamped = visits_scaled.clamp(ef_clamped.saturating_mul(32).max(4096), 32_768);
-            (ef_clamped, visits_clamped, live_ratio < 0.85)
-        }
+    // The share of the nodes that can be returned
+    let share = match matching_nodes {
+        Some(matching) => ((matching as f64) / (live_nodes.max(1) as f64)).clamp(0.001, 1.0) * live_ratio,
+        None => live_ratio,
     }
+    .max(0.001);
+    let ef = (((rerank_k as f64) / share.sqrt().max(0.25)).ceil() as usize).min(MAX_ANN_BEAM);
+    // About `ef / share` nodes are expanded until `ef` are found, and each brings up to `HNSW_M0` new ones.
+    let visits = (((ef * HNSW_M0) as f64) / share).ceil() as usize;
+    (ef, visits, share < 0.35)
+}
+
+/// How many nodes a search visits before it compares every vector that it could return instead, and reads `vectors`.
+///
+/// Vectors in a crowd that can't be returned may take it any number of visits. It goes on for as long as they cost less
+/// than the comparison would, if `heap` has room, so that both together take at most about twice as long as that alone.
+pub(super) fn visit_limit(needed: usize, vectors: usize, heap: usize) -> usize {
+    /// A visit takes about as long as the comparison of this many vectors.
+    const VECTORS_PER_VISIT: usize = 4;
+    // Up to two nodes are looked at two hops away for each visited one. The rest of the heap is for the results.
+    let room = heap / 2 / (VISIT_BYTES + 2 * PROBE_BYTES);
+    needed.max(vectors / VECTORS_PER_VISIT).min(room.max(32_768))
 }

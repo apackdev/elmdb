@@ -531,7 +531,7 @@ impl Database {
         fs::create_dir_all(parent)
             .map_err(|e| ElmdbError::new(ErrorCode::Io, format!("cannot create backup parent: {e}")))?;
 
-        let run = crate::fs_publish::BackupRunLock::acquire(target)?;
+        let run = crate::fs_publish::PublishRun::acquire(target)?;
         let staging = run.staging();
         eng.store().copy_compacted(&staging)?;
         {

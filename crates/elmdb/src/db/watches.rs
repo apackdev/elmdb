@@ -612,7 +612,11 @@ impl Database {
         };
         match self.rerun_with_spec(wid, &spec, None, now_ms, None) {
             Ok((answer, changed, cost_ms)) => DrainDueWatch::Ran { watch_id: wid, answer, changed, cost_ms },
-            Err(error) => DrainDueWatch::WatchError { watch_id: wid, error },
+            Err(error) => {
+                // A run that never began, as inside a transaction, still holds what `next_due_watch` claimed.
+                let _ = self.abort_watch_run(wid, true, now_ms);
+                DrainDueWatch::WatchError { watch_id: wid, error }
+            }
         }
     }
 

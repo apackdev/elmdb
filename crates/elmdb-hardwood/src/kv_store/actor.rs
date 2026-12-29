@@ -240,13 +240,6 @@ pub(super) fn run_write_loop(
                 *overlay = txn.into_overlay();
                 reply.send(res);
             }
-            WriteCmd::DeleteRange { db, start, end, reply } => {
-                let ov = std::mem::take(overlay);
-                let mut txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, ov, commit_seq);
-                let res = txn.delete_range(db, ref_bound(&start), ref_bound(&end));
-                *overlay = txn.into_overlay();
-                reply.send(res);
-            }
             WriteCmd::BeginSavepoint { reply } => {
                 let ov_mark = overlay.checkpoint();
                 let next_depth = depth + 1;
@@ -369,7 +362,7 @@ pub(super) struct ActorStartupInfo {
     pub(super) registry: Arc<RwLock<SubDbRegistry>>,
     pub(super) known_trimmed_through: Arc<Mutex<Option<Seq>>>,
     pub(super) durability_sync_count: Arc<AtomicU64>,
-    pub(super) durability_worker: Arc<Mutex<Option<crate::durability::DurabilityWorker>>>,
+    pub(super) durability_worker: Arc<Mutex<Option<DurabilityWorker>>>,
     pub(super) readers: Arc<ReaderPool>,
     pub(super) questions: Arc<LockedQuestions>,
     pub(super) newest_shown: Arc<NewestShown>,
@@ -602,6 +595,11 @@ pub(super) fn run_actor_thread(
                 let res = store.committed().and_then(|seq| store.wait_durable_strict(seq)).map_err(StorageError::from);
                 reply.send(res);
             }
+            ActorCmd::SyncOwnCommits { seq } => store.sync_own_commits(seq),
+            ActorCmd::SyncOwn { reply } => {
+                let synced = store.sync_newest_own_commit();
+                reply.send(synced.map_err(StorageError::from));
+            }
             ActorCmd::SyncSeq { seq, reply } => {
                 if read_only {
                     reply.send(Err(StorageError::ReadOnly));
@@ -751,7 +749,7 @@ pub(super) struct HardwoodActorHandle {
     pub(super) registry: Arc<RwLock<SubDbRegistry>>,
     pub(super) known_trimmed_through: Arc<Mutex<Option<Seq>>>,
     pub(super) durability_sync_count: Arc<AtomicU64>,
-    pub(super) durability_worker: Arc<Mutex<Option<crate::durability::DurabilityWorker>>>,
+    pub(super) durability_worker: Arc<Mutex<Option<DurabilityWorker>>>,
     pub(super) readers: Arc<ReaderPool>,
     pub(super) questions: Arc<LockedQuestions>,
     pub(super) newest_shown: Arc<NewestShown>,
@@ -785,10 +783,25 @@ impl HardwoodActorHandle {
         self.thread.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(std::thread::JoinHandle::is_finished)
     }
 
+    /// Settles as `Closed` the durability waits that `take` takes from the worker, with no lock held.
+    fn fail_waits(&self, take: impl FnOnce(&DurabilityWorker) -> AbortedWaiters) {
+        let taken = self.durability_worker.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(take);
+        if let Some(taken) = taken {
+            taken.fail_closed();
+        }
+    }
+
     pub(super) fn shutdown(&self, timeout: Option<Duration>) {
+        self.shutdown_within(timeout, timeout.is_some());
+    }
+
+    /// With `abort_waits` the durability waits that no sync has begun for settle as `Closed` at once. Without it they
+    /// get their last sync, and settle so only when the time is up.
+    pub(super) fn shutdown_within(&self, timeout: Option<Duration>, abort_waits: bool) {
         // The final handle may be dropped by a callback. Queue shutdown and let
         // the actor join this worker after the callback has returned.
-        let timeout = if in_store_callback(self.lock_scope) { Some(Duration::ZERO) } else { timeout };
+        let (timeout, abort_waits) =
+            if in_store_callback(self.lock_scope) { (Some(Duration::ZERO), true) } else { (timeout, abort_waits) };
         if timeout.is_some() {
             self.bounded_shutdown_attempted.store(true, Ordering::Release);
         }
@@ -800,20 +813,12 @@ impl HardwoodActorHandle {
         // Atomically enqueue `Shutdown` AND close `cmd_queue` under the same mutex.
         let _ = self.cmd_queue.send_and_close(ActorCmd::Shutdown { reply: tx });
 
-        if timeout.is_some() {
+        if abort_waits {
             // Bounded `close_with_timeout(Some(_))` extracts queued `waitDurable` callbacks under
             // the lock and fails them with `Closed` outside the mutex (`HIGH-R2-1`); graceful
             // `shutdown(None)` lets `elmdb-hw-owner`'s `HardwoodStore::close()` run the final sync
             // and join `DurabilityWorker` before signaling `shutdown_done`.
-            let aborted = self
-                .durability_worker
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .map(crate::durability::DurabilityWorker::take_aborted_waiters);
-            if let Some(aborted) = aborted {
-                aborted.fail_closed();
-            }
+            self.fail_waits(DurabilityWorker::take_aborted_waiters);
         }
 
         // Wait on `shutdown_done` (signaled by `ActorExitGuard::drop` strictly AFTER `HardwoodStore`
@@ -848,12 +853,15 @@ impl HardwoodActorHandle {
                         break;
                     }
                 }
-                // mutant-skip: replace \|\| with && in HardwoodActorHandle::shutdown
+                // mutant-skip: replace \|\| with && in HardwoodActorHandle::shutdown_within
                 // As above: `ActorExitGuard` sets `*done = true` unless OS terminated background threads.
                 *done || self.is_actor_os_terminated()
             }
         };
         drop(done);
+        if !finished && !abort_waits {
+            self.fail_waits(DurabilityWorker::give_up);
+        }
         if finished && let Some(join) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = join.join();
         }

@@ -28,11 +28,15 @@ export interface ChangedPosition {
  * then takes back both.
  */
 export interface ChangedEntities {
-  /** The entities that were changed and still exist, one entry for each commit that changed one. */
+  /**
+   * The entities that were created or changed, one entry for each commit that did so. Look each of them up in the unit
+   * that read the page: one that is not there was destroyed since, and one that is may stand in `destroyed` as well,
+   * if it was made again.
+   */
   ids: string[];
   /** The commit of each entry of `ids`. */
   sequences: number[];
-  /** The entities that were destroyed. */
+  /** The entities that were destroyed. What `ids` names as well exists only if the lookup finds it. */
   destroyed: string[];
   /** Whether these are the last changes so far. If not, ask again from `next`. */
   done: boolean;

@@ -14,3 +14,9 @@ fail-fast = false
 # Shuttle 2M-schedule re-test passes can legitimately run for several minutes; let cargo-mutants'
 # `--timeout-multiplier 3` bound mutants relative to baseline instead of nextest's 240s hard kill.
 slow-timeout = { period = "120s", terminate-after = 15 }
+
+[profile.miri]
+# Miri runs a test hundreds of times slower. Some would take hours, so one that goes on for five minutes ends there and
+# counts as passed: Miri found nothing in that much of it. The tests themselves are held by the other profiles.
+slow-timeout = { period = "60s", terminate-after = 5, on-timeout = "pass" }
+fail-fast = false

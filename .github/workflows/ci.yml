@@ -5,9 +5,9 @@ name: CI
 # Windows (platforms.yml, `ears`). The rest of what a pull request ready for review must pass, the full tier, is
 # full.yml's: marking a pull request ready starts that workflow and not this one, whose run of the same commit goes on,
 # or stands.
-# A change to documentation alone runs nothing past `changes`, and a newer push to the same pull request or branch
-# cancels the run before it. `ci-pass` is the check a merge waits on, beside full.yml's `full-pass` and mutants.yml's
-# `mutants-pass`, for the mutants of a pull request's change.
+# A change to documentation alone runs `docs` instead: the checks and tests that read it. A newer push to the same pull
+# request or branch cancels the run before it. `ci-pass` is the check a merge waits on, beside full.yml's `full-pass` and
+# mutants.yml's `mutants-pass`, for the mutants of a pull request's change.
 #
 # Every job has a time limit, so one that hangs ends there and not at GitHub's six hours: about twice the job's slowest
 # successful run among the 400 workflow runs of 2026-11-03 to 2026-11-11, rounded up to five minutes. A
@@ -29,7 +29,7 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Whether the change holds anything but documentation, which no check reads, and whether it changes the lockfile or
+  # Whether the change holds anything but documentation, which only `docs` reads, and whether it changes the lockfile or
   # `deny.toml`, which the advisories are read against
   changes:
     runs-on: ubuntu-24.04
@@ -63,6 +63,29 @@ jobs:
           else
             echo "dependencies=true" >> "$GITHUB_OUTPUT"
           fi
+
+  # What reads the documentation, for a change to nothing else. For any other change `repo` and `ears` do so.
+  docs:
+    name: documentation (Linux x64)
+    needs: changes
+    if: needs.changes.outputs.code == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo xtask check-docs
+      - name: the README examples and the packed package
+        run: |
+          npm ci
+          npm run build:binding
+          node --test crates/elmdb-node/test/readme.test.mjs
+          npm run build:ears
+          npm run test:integration -w @elmdb/ears
 
   # The Linux checks, split two ways so they run beside each other: lint and the workspace suites; and the repository's
   # own checks and the binding
@@ -287,7 +310,7 @@ jobs:
   ci-pass:
     name: ${{ github.event_name != 'workflow_dispatch' && 'ci-pass' || 'CI (dispatched, not a merge gate)' }}
     if: always()
-    needs: [changes, checks, heap, repo, loom, shuttle, platforms, ears]
+    needs: [changes, docs, checks, heap, repo, loom, shuttle, platforms, ears]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

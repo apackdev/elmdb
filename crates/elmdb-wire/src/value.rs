@@ -731,6 +731,7 @@ fn decode_inner(r: &mut Reader<'_>, depth: usize, budget: &mut crate::ScanBudget
     if depth > MAX_VALUE_DEPTH {
         return Err(ElmdbError::new(ErrorCode::InvalidWireFrame, "value nesting depth exceeded"));
     }
+    budget.count_value()?;
     match ValueTag::from_u8(r.read_u8()?)? {
         ValueTag::Null => Ok(CanonicalValue::Null),
         ValueTag::BoolFalse => Ok(CanonicalValue::Bool(false)),

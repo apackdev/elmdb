@@ -232,6 +232,145 @@ describe('@elmdb/ears defineEars typed facade', () => {
     expect(typeof _typeChecks).toBe('function');
   });
 
+  it('compiles the calls that can work, and not those that always fail', () => {
+    interface Shape {
+      entities: {
+        Task: {
+          title: string;
+          state: 'open' | 'done';
+          size: number;
+          serial: bigint;
+          done: boolean;
+          due?: Date;
+          hash?: Uint8Array;
+          tags?: string[];
+          sizes?: number[];
+          extra?: { depth: number };
+          anything?: unknown;
+          parent?: EARS.EntityId<'Task'> | null;
+        };
+        Note: { title: number };
+      };
+    }
+    const schema: Schema = {
+      types: {
+        Task: {
+          fields: {
+            title: { type: 'string' },
+            state: { type: 'enum', values: ['open', 'done'] },
+            size: { type: 'integer' },
+            serial: { type: 'int64' },
+            done: { type: 'boolean' },
+            due: { type: 'timestamp', optional: true },
+            hash: { type: 'bytes', optional: true },
+            tags: { type: 'list', of: { type: 'string' }, optional: true },
+            sizes: { type: 'list', of: { type: 'integer' }, optional: true },
+            extra: { type: 'object', optional: true },
+            anything: { type: 'any', optional: true },
+            parent: { type: 'ref', to: ['Task'], optional: true, nullable: true },
+          },
+        },
+        Note: { fields: { title: { type: 'integer' } } },
+      },
+      relations: {},
+    };
+    const { database } = temps.open({ schema });
+    const engine = createEarsEngine({ database });
+    const typed = defineEars<Shape>(() => engine);
+    const due = new Date(5);
+    const id = typed.create('Task', { title: 'a', state: 'open', size: 1, serial: 1n, done: false });
+    typed.patch(id, { due, hash: new Uint8Array([1]), tags: ['x'], sizes: [1], extra: { depth: 1 }, anything: 'any', parent: id });
+
+    const tasks = typed.query.of('Task');
+    const some: string = 'a';
+    const accepted = [
+      tasks.where('title', some), tasks.where('title', { gte: 'a', startsWith: 'a', contains: 'a', regex: 'a', in: ['a', null] }),
+      tasks.where('state', 'open'), tasks.where('state', { ne: 'done', gt: some, startsWith: 'o' }),
+      tasks.where('size', 1), tasks.where('size', { eq: 1n, gt: 0.5 }),
+      tasks.where('serial', 1n), tasks.where('serial', { lte: 1 }),
+      tasks.where('done', false), tasks.where('done', { lt: true }),
+      tasks.where('due', due), tasks.where('due', 5), tasks.where('due', { gte: 5n, lte: { ms: 5, ns: 0 } }),
+      tasks.where('hash', new Uint8Array([1])), tasks.where('hash', { eq: [1] }),
+      tasks.where('tags', { eq: ['x'], contains: 'x', regex: 'x' }), tasks.where('sizes', { in: [[1]] }),
+      tasks.where('extra', { eq: { depth: 1 } }),
+      tasks.where('anything', 'any'), tasks.where('anything', { gte: 'any', contains: 'n' }),
+      tasks.where('parent', id), tasks.where('parent', { eq: 'Task-1' }), tasks.where('parent', { ne: null, isNull: false }),
+    ];
+    expect(accepted.map(query => query.count())).toEqual(accepted.map(() => 1));
+    expect(tasks.where('title', null).count()).toBe(0);
+
+    const refused: Array<() => unknown> = [
+      // @ts-expect-error a string is no title of a note
+      () => typed.query.of('Note').where('title', 'a').count(),
+      // @ts-expect-error
+      () => tasks.where('title', 1).count(),
+      // @ts-expect-error
+      () => tasks.where('size', 'a').count(),
+      // @ts-expect-error
+      () => tasks.where('size', { in: [1, 'a'] }).count(),
+      // @ts-expect-error
+      () => tasks.where('size', { gt: 'a' }).count(),
+      // @ts-expect-error
+      () => tasks.where('size', { startsWith: '1' }).count(),
+      // @ts-expect-error
+      () => tasks.where('done', 1).count(),
+      // @ts-expect-error
+      () => tasks.where('due', '1970-01-01').count(),
+      // @ts-expect-error
+      () => tasks.where('hash', 'a').count(),
+      // @ts-expect-error
+      () => tasks.where('hash', { lt: new Uint8Array([1]) }).count(),
+      // @ts-expect-error
+      () => tasks.where('tags', 'x').count(),
+      // @ts-expect-error
+      () => tasks.where('tags', { eq: 'x' }).count(),
+      // @ts-expect-error
+      () => tasks.where('tags', { gt: ['x'] }).count(),
+      // @ts-expect-error
+      () => tasks.where('tags', { startsWith: 'x' }).count(),
+      // @ts-expect-error
+      () => tasks.where('sizes', { contains: '1' }).count(),
+      // @ts-expect-error
+      () => tasks.where('extra', { eq: 'x' }).count(),
+      // @ts-expect-error
+      () => tasks.where('parent', 1).count(),
+      // @ts-expect-error a required field
+      () => typed.unset(id, ['title']),
+      // @ts-expect-error a required field
+      () => typed.batch(b => { b.unset(id, ['due', 'size']); }),
+      // @ts-expect-error a required field
+      () => typed.create('Task', { title: undefined, state: 'open', size: 1, serial: 1n, done: false }),
+      // @ts-expect-error a promise, if only sometimes
+      () => typed.transact(() => (some === 'a' ? Promise.resolve(1) : 1)),
+      // @ts-expect-error a promise, if only sometimes
+      () => typed.read(() => (some === 'a' ? { then: () => {} } as PromiseLike<number> : 1)),
+      // @ts-expect-error
+      () => typed.transactWithReceipt(async () => 1),
+    ];
+    for (const call of refused) expect(call, String(call)).toThrow(/expects|needs text|unset required|missing required|synchronous/);
+
+    // `undefined` counts as left out.
+    const maybe: { tags?: string[] | undefined } = {};
+    typed.patch(id, { due: undefined, tags: maybe.tags });
+    typed.upsert('Task', { id, due: undefined, title: undefined, size: 2 });
+    typed.batch(b => {
+      b.patch(id, { hash: undefined });
+      b.upsert('Task', { id, tags: undefined });
+      b.create('Task', { title: 'b', state: 'open', size: 1, serial: 1n, done: true, due: undefined }, 'b');
+    });
+    expect(typed.get(id)?.fields).toMatchObject({ title: 'a', size: 2, due, hash: new Uint8Array([1]), tags: ['x'] });
+    expect(typed.get(asEntityId<'Task'>('b'))?.fields).not.toHaveProperty('due');
+    typed.unset(id, ['due', 'tags']);
+    typed.batch(b => { b.unset(id, ['parent']); });
+    expect(typed.get(id)?.fields).not.toHaveProperty('due');
+
+    // What a callback without a promise returns keeps its type.
+    const one: 1 = typed.transact(() => 1 as const);
+    const looselyTyped: any = JSON.parse('2');
+    const two: number = typed.read(() => looselyTyped);
+    expect([one, two]).toEqual([1, 2]);
+  });
+
   it('gives back IDs and values with the types that went in', async () => {
     const { database } = temps.open({ schema: runtimeSchema });
     const typed = defineEars<WorkspaceSchema>(() => createEarsEngine({ database }));
@@ -309,7 +448,6 @@ describe('@elmdb/ears defineEars typed facade', () => {
       typed.get(issue)!.fields.projectId,
       typed.getField(issue, 'projectId'),
       typed.query.of('Issue').first()!.fields.projectId,
-      typed.query.of('Issue').minMax('projectId').min,
     ];
     for (const id of read) expect(typed.get(id!)!.fields.name).toBe('elmdb');
     typed.link(issue, 'belongsTo', typed.get(issue)!.fields.projectId!);

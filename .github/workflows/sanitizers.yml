@@ -1,7 +1,7 @@
 # Targeted Miri and Linux AddressSanitizer / UndefinedBehaviorSanitizer runs: weekly, and on a dispatch.
 #
 # Miri checks the pure-Rust crates (`elmdb-wire`, `elmdb-storage`, `elmdb-projections`, `elmdb-vec`,
-# `elmdb-query`, `elmdb-invalidation`, and `elmdb-sim`) without crossing zstd C FFI.
+# `elmdb-query`, `elmdb-invalidation`, and `elmdb-sim`). It can't run C, so nothing is compressed with zstd there.
 #
 # ASan + UBSan instruments both Rust (`-Zsanitizer=address`) and the bundled C library (`zstd-sys`)
 # across real Hardwood transactions, OS helpers, compression, and full E2E suites.
@@ -24,9 +24,24 @@ env:
 
 jobs:
   miri:
-    name: Miri (pure-Rust unit tests)
+    name: Miri (${{ matrix.package }})
+    strategy:
+      fail-fast: false
+      matrix:
+        package:
+          - elmdb-wire
+          - elmdb-storage
+          - elmdb-projections
+          - elmdb-vec
+          - elmdb-query
+          - elmdb-invalidation
+          - elmdb-sim
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 90
+    env:
+      # Some tests write temporary files. Without the first flag, Miri adds random errors to `powi` and its like, which
+      # tests use to say how large a rounding error may be.
+      MIRIFLAGS: -Zmiri-deterministic-floats -Zmiri-disable-isolation
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: install nightly toolchain with miri
@@ -34,43 +49,17 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: miri
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        with:
+          tool: cargo-nextest@0.9.148
       - name: prepare miri sysroot
         run: cargo +nightly miri setup
-      - name: run pure-Rust unit tests under Miri
-        run: |
-          set -euo pipefail
-          run_miri() {
-            local pkg="$1"
-            shift
-            local cargo_args=()
-            local test_args=()
-            local seen_sep=0
-            for arg in "$@"; do
-              if [ "$seen_sep" -eq 0 ] && [ "$arg" = "--" ]; then
-                seen_sep=1
-              elif [ "$seen_sep" -eq 0 ]; then
-                cargo_args+=("$arg")
-              else
-                test_args+=("$arg")
-              fi
-            done
-            local log
-            log=$(mktemp)
-            cargo +nightly miri test -p "$pkg" "${cargo_args[@]}" -- --color never "${test_args[@]}" 2>&1 | tee "$log"
-            # Guard against empty filters silently passing
-            grep -Eq 'test result: ok\. [1-9][0-9]* passed;' "$log"
-            rm -f "$log"
-          }
-          # Skip proptest! (reads filesystem/env under Miri isolation).
-          run_miri elmdb-wire --lib -- \
-            --skip unified_numeric_key_matches_exact_compare_for_all_ints_and_floats
-          run_miri elmdb-storage --lib
-          run_miri elmdb-projections --lib
-          run_miri elmdb-vec --lib
-          run_miri elmdb-query --lib
-          run_miri elmdb-invalidation --lib
-          run_miri elmdb-sim --lib
-          run_miri elmdb-invalidation --test invalidation_dst -- --exact sans_io_scheduler_adaptive_gap_turn_slicing_dedup_and_lifecycle
+      # Each test is a process of its own, and as many run at once as the runner has cores. nextest fails if none matches.
+      - run: cargo +nightly miri nextest run --profile miri -p ${{ matrix.package }} --lib
+      - if: matrix.package == 'elmdb-invalidation'
+        run: >-
+          cargo +nightly miri nextest run --profile miri -p elmdb-invalidation --test invalidation_dst
+          -E 'test(=sans_io_scheduler_adaptive_gap_turn_slicing_dedup_and_lifecycle)'
 
   asan-ubsan:
     name: ASan + UBSan (Linux x64)

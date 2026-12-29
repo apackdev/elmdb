@@ -2040,15 +2040,31 @@ fn stage1c2b_check_rank_reports_corrupt_meta_corrupt_node_and_stray_keys() {
     .unwrap();
 
     // 3. Corrupt `RankMeta` value reports `IndexMismatch` instead of returning `Err(Corrupted)`.
-    eng.run_maintenance_write(|txn, schema, _dbs| {
-        let def = schema.index_by_id(rid).unwrap();
-        let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
-        txn.put(db, &[TAG_META], &[0x01, 0x02])?;
-        Ok(())
-    })
-    .unwrap();
+    let (saved_meta, _) = eng
+        .run_maintenance_write(|txn, schema, _dbs| {
+            let def = schema.index_by_id(rid).unwrap();
+            let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
+            let prev = txn.get(db, &[TAG_META])?.unwrap().into_owned();
+            txn.put(db, &[TAG_META], &[0x01, 0x02])?;
+            Ok(prev)
+        })
+        .unwrap();
     let m_meta = run_check();
     assert!(m_meta.iter().any(|m| m.detail.contains("corrupt rank meta")), "got {m_meta:?}");
+
+    // 4. A readable `RankMeta` with another damping or threshold than this version's.
+    for (at, value) in [(0, 0.86), (8, 2.0 * DEFAULT_EPSILON)] {
+        eng.run_maintenance_write(|txn, schema, _dbs| {
+            let db = txn.open_subdb(&schema.index_by_id(rid).unwrap().tree_name(), DbFlags::DEFAULT)?;
+            let mut raw = saved_meta.clone();
+            raw[at..at + 8].copy_from_slice(&f64::to_le_bytes(value));
+            txn.put(db, &[TAG_META], &raw)?;
+            Ok(())
+        })
+        .unwrap();
+        let found = run_check();
+        assert!(matches!(&found[..], [m] if m.detail.starts_with("rank meta has damping")), "{found:?}");
+    }
 }
 
 #[test]

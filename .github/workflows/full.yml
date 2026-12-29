@@ -25,7 +25,7 @@ env:
 
 jobs:
   # Skipped for a draft, and every job below with it. Otherwise, whether the change holds anything but documentation,
-  # which no check reads
+  # which only ci.yml's `docs` job reads
   scope:
     name: full tier's scope
     if: github.event.pull_request.draft != true

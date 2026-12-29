@@ -309,9 +309,11 @@ Every query — structured filter, text search, regex, vector/hybrid search, gra
 7. `OrderSlice { order: OrderSpec, after: Option<Cursor>, limit: Option<u64> }` (with `limit: u64`, NEVER `f64`!)
 8. `Terminal(Ids | Rows(FieldMask) | Hits(HighlightSpec) | Count | Exists | Sum(FieldId) | MinMax(FieldId) | GroupBy(FieldId, counts_only: bool) | Degrees)`
 
+References sort by the internal keys of their targets, which follow the age of the targets and not their IDs. A range or `MinMax` over references would show that order as a wrong answer, so both are refused. `OrderSlice` by a reference is allowed: it is stable and puts the rows of one target together. The rows that hold the bare ID of a destroyed target come after those with a reference, also if a new entity has taken the ID (`crates/elmdb/tests/reference_forms.rs`).
+
 ### 6.2 Optimizer Rewrites (Eliminating Every `Cell` Side-Channel)
 A clean set of deterministic tree rewrites runs in `< 5 µs` on `LogicalPlan`:
-1. **Universal Filter Pushdown:** Push `Filter` conjuncts into `Source` (multi-index `Spread`-adaptive Leapfrog over `EntityKey` posting streams), into `Score(Bm25f)` (BMW candidate bitmap), into `Score(VectorNear/Hybrid)` (predicate-filtered HNSW or exact SIMD scan if `|candidates| <= 2048`), and into `Filter(Contains/Regex)` (rarest-first trigram bitmap intersection — works even *after* `where` filters, fixing the first engine's `before == 0` cliff!).
+1. **Universal Filter Pushdown:** Push `Filter` conjuncts into `Source` (multi-index `Spread`-adaptive Leapfrog over `EntityKey` posting streams), into `Score(Bm25f)` (BMW candidate bitmap), into `Score(VectorNear/Hybrid)` (predicate-filtered HNSW, or an exact SIMD scan if the candidates have fewer vectors than the HNSW search would visit nodes: up to 2048, and up to about 6,000 where half of the vectors pass), and into `Filter(Contains/Regex)` (rarest-first trigram bitmap intersection — works even *after* `where` filters, fixing the first engine's `before == 0` cliff!).
 2. **Drive-from-Smaller-Side for `LinkedWith` / `HasLink`:** When `Filter(HasLink { target: X })` sits above `Source(TypeSet)`, count `X`'s links, up to a small bound, against the `TypeSet` cardinality and drive from `adj_in(X)` when smaller.
 3. **Top-K / Limit / Cursor Pushdown:** Fuse `OrderSlice(order, after, limit)` into:
    - `Score(Bm25f)` → BMW top-K heap (`k` entities, skipping pruned posting blocks!)
@@ -425,7 +427,7 @@ sequenceDiagram
   1. JS encodes a single op or `batch(b => ...)` frame into a reusable `ArrayBuffer` (tag-prefixed binary frames, where entity targets are `EntityTarget::ExternalId(&str) | BatchSlot(u32)` so `create + link` flows stay in one frame!).
   2. Rust parses & validates in **one single pass** into typed `ParsedOp<'buf>` borrowing `&'buf [u8]` directly from the N-API buffer slice.
   3. Scalar/blob payloads are already in the canonical binary format — stored directly without `rmpv::Value` DOM construction or re-encoding!
-  4. Caller passes `CommitReturnFlags` (`RESULTS | TOUCHED_TOKENS | FULL_CHANGESET`). `@elmdb/ears` requests `RESULTS | TOUCHED_TOKENS` only — **eliminating serialization, copy, and V8 GC of unused `ChangeSet`s on every commit!**
+  4. The answer is a `BatchResult`: the commit's sequence and the IDs that the batch created. **It has no list of what changed**, which would cost serialization, a copy and V8 GC on every commit. `changedSince` gives that to a caller who needs it.
 - **Read Path (Interned Field Dictionary + O(unique_keys) `__proto__` Safety):**
   1. Rust writes query results into a compact binary frame with a **per-response string dictionary** for field names (`["id", "title", "status", "createdAt"]` written ONCE at the header, referenced by `u16` index per row → **3–5× smaller wire buffers** on multi-row reads!).
   2. JS `ResultDecoder` checks `key === '__proto__'` **once per unique dictionary key** (never scanning the whole byte buffer in Rust OR JS!), using `Object.defineProperty` only for that key.

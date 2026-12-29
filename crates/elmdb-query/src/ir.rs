@@ -268,6 +268,14 @@ pub struct LogicalPlan {
     pub cursor_identity: Option<[u8; 32]>,
 }
 
+/// How many rows a page skips before its first.
+pub(crate) fn offset_of(after: Option<&Cursor>) -> u64 {
+    match after {
+        Some(Cursor::Offset(rows)) => *rows,
+        _ => 0,
+    }
+}
+
 impl LogicalPlan {
     pub fn new(root: LogicalNode) -> Self {
         Self { root, cursor_identity: None }

@@ -247,7 +247,7 @@ fn hardwood_cursor_matches_sim_across_chunk_boundaries_and_integer_keys() {
     })
     .unwrap();
 
-    // Verify nested `with_unit` savepoint rollback & commit, `delete_range`, and `truncate`.
+    // Verify nested `with_unit` savepoint rollback & commit, and `truncate`.
     hw.write_kv(|tx| {
         let rolled: Result<(), StorageError> = tx.with_unit(|inner| {
             inner.put(hw_default_db, b"savepoint-aborted", b"nope")?;
@@ -264,13 +264,6 @@ fn hardwood_cursor_matches_sim_across_chunk_boundaries_and_integer_keys() {
         })?;
         assert_eq!(tx.get(hw_default_db, b"savepoint-kept")?.as_deref(), Some(b"yes".as_slice()));
 
-        // `delete_range` removes `[k-0100, k-0150)`.
-        tx.delete_range(hw_default_db, Bound::Included(b"k-0100".as_slice()), Bound::Excluded(b"k-0150".as_slice()))?;
-        assert_eq!(tx.get(hw_default_db, b"k-0099")?.as_deref(), Some(b"v-0099".as_slice()));
-        assert_eq!(tx.get(hw_default_db, b"k-0100")?, None);
-        assert_eq!(tx.get(hw_default_db, b"k-0149")?, None);
-        assert_eq!(tx.get(hw_default_db, b"k-0150")?.as_deref(), Some(b"v-0150".as_slice()));
-
         // `truncate` clears all entries in `hw_int_db`.
         tx.truncate(hw_int_db)?;
         assert_eq!(tx.cursor(hw_int_db)?.first()?, None);
@@ -279,7 +272,7 @@ fn hardwood_cursor_matches_sim_across_chunk_boundaries_and_integer_keys() {
     .unwrap();
 
     hw.read_kv(|ro| {
-        assert_eq!(ro.count_in(hw_default_db, Bound::Unbounded, Bound::Unbounded)?, Some(210 - 50 + 1));
+        assert_eq!(ro.count_in(hw_default_db, Bound::Unbounded, Bound::Unbounded)?, Some(210 + 1));
         assert_eq!(ro.count_in(hw_int_db, Bound::Unbounded, Bound::Unbounded)?, Some(0));
         Ok::<(), StorageError>(())
     })
@@ -1090,7 +1083,7 @@ fn extract_ids(out: &QueryOutput) -> Vec<EntityKey> {
 
 // ---------------------------------------------------------------------------
 // 4. Adversarial regressions: SubDbRegistry rollback, empty/truncated trees,
-//    post-replacement reconciliation, and INTEGER_KEY default delete_range
+//    post-replacement reconciliation, and INTEGER_KEY scans
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1188,45 +1181,26 @@ fn subdb_registry_rollback_empty_truncate_persistence_and_post_replacement_recon
 }
 
 #[test]
-fn default_kv_mut_delete_range_respects_integer_key_numeric_order_on_sim() {
-    // Regression test for Slice 3 H2: default `KvMut::delete_range` on little-endian CPUs must
-    // compare `u64::from_ne_bytes` numerically (never lexicographically) on `INTEGER_KEY` sub-DBs!
+fn a_scan_between_integer_keys_goes_by_number_on_sim() {
     let sim = SimKvStore::new(SimKvConfig::default());
     let mut tx = sim.begin_write().unwrap();
     let db = tx.open_subdb("entities", DbFlags::INTEGER_KEY).unwrap();
     for k in [1u64, 2, 100, 255, 256, 299, 300, 512, 768, 1024] {
         tx.put(db, &k.to_ne_bytes(), format!("v{k}").as_bytes()).unwrap();
     }
-    // Delete [1, 256] numerically -> must delete 5 keys (1, 2, 100, 255, 256), NOT 0!
-    let d1 =
-        KvMut::delete_range(&mut tx, db, Bound::Included(&1u64.to_ne_bytes()), Bound::Included(&256u64.to_ne_bytes()))
-            .unwrap();
-    assert_eq!(d1, 5);
-
-    // Delete [256, 300] numerically -> must delete 2 keys (299, 300) and MUST NOT touch 512 or 768!
-    let d2 = KvMut::delete_range(
-        &mut tx,
-        db,
-        Bound::Included(&256u64.to_ne_bytes()),
-        Bound::Included(&300u64.to_ne_bytes()),
-    )
-    .unwrap();
-    assert_eq!(d2, 2);
-
-    // Invalid bound length on INTEGER_KEY returns BadValSize.
-    assert!(matches!(
-        KvMut::delete_range(&mut tx, db, Bound::Unbounded, Bound::Included(b"bad")),
-        Err(StorageError::BadValSize { len: 3 })
-    ));
-
-    tx.commit().unwrap();
-    let ro = sim.begin_read().unwrap();
-    let mut remaining = Vec::new();
-    let mut cur = ro.cursor(db).unwrap();
-    let mut entry = cur.first().unwrap();
-    while let Some((k, _)) = entry {
-        remaining.push(u64::from_ne_bytes(k.as_ref().try_into().unwrap()));
-        entry = cur.next().unwrap();
-    }
-    assert_eq!(remaining, vec![512, 768, 1024]);
+    let between = |from: u64, to: u64| {
+        let (from, to) = (from.to_ne_bytes(), to.to_ne_bytes());
+        let mut keys = Vec::new();
+        tx.scan_with(db, Bound::Included(&from), Bound::Included(&to), false, |key, _| {
+            keys.push(u64::from_ne_bytes(key.try_into().unwrap()));
+            Ok::<_, StorageError>(std::ops::ControlFlow::<()>::Continue(()))
+        })
+        .unwrap();
+        keys
+    };
+    // The bytes of a small number are in another order on a little-endian machine.
+    assert_eq!(between(1, 256), [1, 2, 100, 255, 256]);
+    assert_eq!(between(256, 300), [256, 299, 300]);
+    let bad = tx.count_in(db, Bound::Unbounded, Bound::Included(b"bad"));
+    assert!(matches!(bad, Err(StorageError::BadValSize { len: 3 })));
 }

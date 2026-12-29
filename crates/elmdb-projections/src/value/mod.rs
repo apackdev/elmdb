@@ -1,6 +1,6 @@
 //! Single-partition total-ordered Value and Unique secondary index projection (1 sub-DB per index).
 //!
-//! Layout inside the index's named generation tree `idx/<id>/<tree_gen>` (format v9 — 1 `TAG_MAIN`
+//! Layout inside the index's named generation tree `idx/<id>/<tree_gen>` (1 `TAG_MAIN`
 //! B-tree entry per live entity across all 10 `CanonicalValue` ranks `0x00..=0x09`):
 //! - `0x01 || encoded_compound_fields... || EntityKey(8B BE)` ->
 //!   - Inline-capped (`<= 900 B`) covering value (`[flags, ext_len, ext_id, field_count, fields...]`)

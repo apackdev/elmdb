@@ -22,7 +22,7 @@ fn kv_store_actor_crud_cursors_savepoints_sorted_load_and_exit_sync() {
     assert!(store.was_fresh());
     assert!(!store.is_read_only());
 
-    // Eager write (`begin_write`): KvMut + KvWrite methods, integer keys, savepoints, delete_range.
+    // Eager write (`begin_write`): KvMut + KvWrite methods, integer keys, savepoints.
     let (str_db, int_db) = {
         let mut tx = store.begin_write().expect("begin_write");
         let str_db = KvMut::open_subdb(&mut tx, "items", DbFlags::DEFAULT).expect("open str");
@@ -52,9 +52,7 @@ fn kv_store_actor_crud_cursors_savepoints_sorted_load_and_exit_sync() {
         tx.commit_savepoint(d2).expect("commit sp2");
         assert_eq!(tx.savepoint_depth(), 0);
 
-        let removed = KvMut::delete_range(&mut tx, str_db, Bound::Included(b"c".as_slice()), Bound::Unbounded)
-            .expect("delete_range");
-        assert_eq!(removed, 1);
+        assert!(KvMut::del(&mut tx, str_db, b"c").expect("del c"));
 
         // Integer-key ordering and bulk sorted replace via `Tx::load` + `Tx::plant`.
         for n in [10u64, 2, 300] {
@@ -269,7 +267,7 @@ fn kv_store_actor_lazy_unit_precedence_poisoning_feed_prune_and_wake() {
     assert!(store_a.off_found_elsewhere(sub_id));
 
     // Backup, KvStore trait helpers (`Debug`, `open_subdb_ro`, `sync`, `map_size`, `page_size`,
-    // `copy_compacted`, `KvMut::truncate`, `KvMut::delete_range`), & clear.
+    // `copy_compacted`, `KvMut::truncate`), & clear.
     {
         assert!(format!("{store_a:?}").contains("HardwoodKvStore"));
         let ro = store_a.begin_read().expect("begin_read");
@@ -282,15 +280,7 @@ fn kv_store_actor_lazy_unit_precedence_poisoning_feed_prune_and_wake() {
             KvMut::put(&mut tx, tmp_db, b"a", b"1").expect("put a");
             KvMut::put(&mut tx, tmp_db, b"b", b"2").expect("put b");
             KvMut::put(&mut tx, tmp_db, b"c", b"3").expect("put c");
-            let deleted = KvMut::delete_range(
-                &mut tx,
-                tmp_db,
-                std::ops::Bound::Included(b"a".as_slice()),
-                std::ops::Bound::Excluded(b"c".as_slice()),
-            )
-            .expect("delete_range");
-            assert_eq!(deleted, 2);
-            assert_eq!(tx.entries(tmp_db).expect("entries after delete_range"), 1);
+            assert_eq!(tx.entries(tmp_db).expect("entries before KvMut::truncate"), 3);
             KvMut::truncate(&mut tx, tmp_db).expect("KvMut::truncate");
             assert_eq!(tx.entries(tmp_db).expect("entries after KvMut::truncate"), 0);
             let rc = tx.commit().expect("commit tmp_ops");

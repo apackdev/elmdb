@@ -7,8 +7,8 @@ use elmdb::protocol::{
     QueryStep, QueryTerminal, RelationDefinition, RelationEndpoint, Schema, TypeDefinition,
 };
 use elmdb::{
-    BackupInto, BuildPolicy, CanonicalValue, CommitReturnFlags, Database, EntityTarget, ErrorCode, ExecBudgets,
-    OpenOptions, WatchPolicy, WireOp, encode_batch,
+    BackupInto, BuildPolicy, CanonicalValue, Database, EntityTarget, ErrorCode, ExecBudgets, OpenOptions, WatchPolicy,
+    WireOp, encode_batch,
 };
 use tempfile::tempdir;
 
@@ -124,7 +124,7 @@ fn full_lifecycle_queries_watches_hooks_backup_dump_load() {
             info: None,
         },
     ];
-    let frame = encode_batch(CommitReturnFlags::default(), &ops);
+    let frame = encode_batch(&ops);
     let res = db.execute_wire_batch(&frame).unwrap();
     assert_eq!(res.created_ids, vec!["n-rust".to_owned(), "n-graph".to_owned()]);
     assert_eq!(hook_hits.load(Ordering::Relaxed), 1);
@@ -919,10 +919,10 @@ fn review_regressions_atomic_batch_in_transact_lock_guards_noop_seq_cross_proc_a
             .unwrap();
     db.set_schema(&schema).unwrap();
 
-    // P1 #7: Empty no-op batch must NOT return a phantom incremented commit_seq!
+    // An empty batch commits nothing, and says so
     let seq_before = db.stats().unwrap().commit_seq;
-    let noop_out = db.execute_batch(&[]).unwrap();
-    assert_eq!(noop_out.commit_seq, seq_before, "empty batch must not return phantom commit_seq");
+    assert_eq!(db.execute_batch(&[]).unwrap().commit_seq, None);
+    assert_eq!(db.stats().unwrap().commit_seq, seq_before);
 
     db.execute_batch(&[WireOp::Create {
         type_name: "Ticket".into(),

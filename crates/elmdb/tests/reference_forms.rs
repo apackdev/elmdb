@@ -437,3 +437,102 @@ fn a_count_of_other_references_needs_no_rows_while_no_row_has_the_bare_id() {
     db.execute_batch(&[chat("a"), message("new", "b", 11)]).unwrap();
     assert_eq!(count().0, QueryAnswerBody::Count { count: 8 });
 }
+
+/// One page in the order by `field`, after the last row of the page before it.
+fn page(db: &Database, field: &str, dir: &str, after: Option<(&str, &Value)>, limit: Option<u64>) -> Vec<String> {
+    let mut order = json!({"kind":"orderSlice","by":"field","field":field,"dir":dir});
+    if let Some((id, value)) = after {
+        order["afterId"] = json!(id);
+        order["afterValue"] = value.clone();
+    }
+    if let Some(limit) = limit {
+        order["limit"] = json!(limit);
+    }
+    let QueryAnswerBody::Ids { ids } = run(db, json!([order]), json!({"kind":"ids"})).body else { panic!("ids") };
+    ids
+}
+
+#[test]
+fn pages_after_the_value_that_a_row_shows_have_each_row_once() {
+    for indexes in layouts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path(), indexes.clone());
+        db.execute_batch(&[chat("c"), chat("d"), message("m1", "c", 1), message("m2", "c", 2)]).unwrap();
+        db.execute_batch(&[WireOp::Destroy { target: ext("c") }]).unwrap();
+        db.execute_batch(&[chat("c"), message("m3", "c", 3), message("m4", "d", 4)]).unwrap();
+        let mixed = CanonicalValue::Array(vec![text("c"), text("d")]);
+        db.execute_batch(&[WireOp::Patch { target: ext("m2"), fields: vec![("also".into(), mixed)] }]).unwrap();
+        for field in ["chat", "also"] {
+            let shown = fields_of(&db, field);
+            for dir in ["asc", "desc"] {
+                let whole = page(&db, field, dir, None, None);
+                assert_eq!(whole.len(), 4);
+                let mut walked: Vec<String> = Vec::new();
+                for _ in 0..whole.len() + 1 {
+                    let last = walked.last().cloned();
+                    walked.extend(page(&db, field, dir, last.as_ref().map(|id| (id.as_str(), &shown[id])), Some(1)));
+                }
+                assert_eq!(walked, whole, "{field} {dir} with {indexes}");
+            }
+        }
+    }
+}
+
+/// The last row of a page may have changed since. Its ID and the value that it showed then still name a place.
+#[test]
+fn a_page_after_a_row_that_changed_takes_the_id_for_a_reference() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path(), json!({}));
+    db.execute_batch(&[chat("c"), chat("d"), message("m1", "c", 1), message("m2", "d", 2)]).unwrap();
+    db.execute_batch(&[WireOp::Patch { target: ext("m1"), fields: vec![("chat".into(), text("d"))] }]).unwrap();
+    assert_eq!(page(&db, "chat", "asc", Some(("m1", &json!("c"))), None), ["m1", "m2"]);
+    assert_eq!(page(&db, "chat", "asc", Some(("m1", &json!("d"))), None), ["m2"]);
+}
+
+/// The boundary of a page moves when the last row before it changes how it stores the same ID, and no other row moves.
+#[test]
+fn a_watch_of_a_later_page_follows_how_the_last_row_stores_its_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path(), json!({"chat":{"kind":"value","fields":["chat"]}}));
+    db.execute_batch(&[chat("c"), chat("d"), message("m1", "c", 1), message("m2", "d", 2)]).unwrap();
+    let policy = WatchPolicy { mode: WatchMode::Declarative, min_gap_ms: 0, adaptive_multiplier: 0 };
+    let spec: QuerySpec = serde_json::from_value(json!({
+        "source": {"kind":"type","typeName":"Message"},
+        "steps": [{"kind":"orderSlice","by":"field","field":"chat","dir":"desc","afterId":"m1","afterValue":"c"}],
+        "terminal": {"kind":"ids"}
+    }))
+    .unwrap();
+    let ids = |body| match body {
+        QueryAnswerBody::Ids { ids } => ids,
+        _ => panic!("ids"),
+    };
+    let (watch, answer) = db.register_query_watch(&spec, policy, 1_000).unwrap();
+    assert!(ids(answer.body).is_empty());
+    db.execute_batch(&[WireOp::Destroy { target: ext("c") }]).unwrap();
+    assert_eq!(db.tick_watches(1_010).due_ids, [watch]);
+    assert_eq!(ids(db.rerun_registered_watch(watch, 1_010, Some(1)).unwrap().0.into_json().body), ["m2"]);
+}
+
+#[test]
+fn a_reference_has_no_range_and_no_least_or_greatest_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path(), json!({"chat":{"kind":"value","fields":["chat"]}}));
+    db.execute_batch(&[chat("c3"), chat("c1"), message("m1", "c1", 1), message("m3", "c3", 3)]).unwrap();
+    let failure = |steps: Value, terminal: Value| {
+        let source = json!({"kind":"type","typeName":"Message"});
+        let spec = serde_json::from_value(json!({"source":source,"steps":steps,"terminal":terminal})).unwrap();
+        let error = db.execute_query_spec(&spec, ExecBudgets::default()).unwrap_err();
+        assert_eq!(error.code, elmdb::ErrorCode::InvalidArgument);
+        error.message
+    };
+    let range = |field: &str, bound: Value| {
+        let expr = json!({"op":"range","field":field,"low":[bound, true]});
+        failure(json!([{"kind":"filter","expr":expr}]), json!({"kind":"ids"}))
+    };
+    let compares = "a range compares only strings, numbers, booleans and timestamps";
+    assert_eq!(range("chat", json!("c1")), format!("filter on field 'chat' expects ref, got \"c1\"; {compares}"));
+    assert_eq!(range("chat", json!("gone")), format!("filter on field 'chat' expects ref, got \"gone\"; {compares}"));
+    let min_max = |field: &str| failure(json!([]), json!({"kind":"minMax","field":field}));
+    assert_eq!(min_max("chat"), "minMax of field 'chat': a ref has no least or greatest value");
+    assert_eq!(min_max("also"), "minMax of field 'also': a list of ref has no least or greatest value");
+}

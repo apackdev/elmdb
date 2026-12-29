@@ -16,10 +16,12 @@
 //! 5. **Clean shutdown on `close()` / `Drop`:** runs one final sync pass covering any queued
 //!    waiters (settling covered waiters as `Durable`/`Lost`), rejects any remaining unsettled
 //!    waiters with [`HardwoodError::Closed`], and joins the worker thread so no background
-//!    `hardwood::Db` handle outlives the store.
+//!    `hardwood::Db` handle outlives the store. A close that has a time limit rejects them when it is up. The
+//!    worker, which only a write in another process can hold up that long, then ends by itself.
 
 #[cfg(shuttle)]
 use shuttle::thread::JoinHandle;
+use std::cell::Cell;
 use std::path::PathBuf;
 #[cfg(not(shuttle))]
 use std::thread::JoinHandle;
@@ -49,6 +51,40 @@ impl DurabilityBackend for HardwoodStore {
 
     fn wait_durable(&self, target: Seq) -> Result<Durability, HardwoodError> {
         HardwoodStore::wait_durable(self, target)
+    }
+}
+
+/// The worker's own handle of a database that another thread commits to.
+///
+/// Hardwood syncs without the writer lock only what was written after the handle had opened the journal, and this one
+/// is opened for a commit made before. Until it can sync alone the committing thread does it too, whose handle was open
+/// before. Otherwise the first waits would last as long as a write that another process happens to be making.
+struct WorkerStore<A> {
+    store: HardwoodStore,
+    /// The newest commit when the handle was opened. The one after it may have been written by then as well.
+    opened_at: Seq,
+    syncs_alone: Cell<bool>,
+    ask_owner: A,
+}
+
+impl<A: Fn(Seq)> DurabilityBackend for WorkerStore<A> {
+    fn committed(&self) -> Result<Seq, HardwoodError> {
+        self.store.committed()
+    }
+
+    fn durable(&self, seq: Seq) -> Result<Durability, HardwoodError> {
+        self.store.durable(seq)
+    }
+
+    fn wait_durable(&self, target: Seq) -> Result<Durability, HardwoodError> {
+        if !self.syncs_alone.get() {
+            (self.ask_owner)(target);
+        }
+        let answer = self.store.wait_durable(target)?;
+        if target > self.opened_at && answer == Durability::Durable {
+            self.syncs_alone.set(true);
+        }
+        Ok(answer)
     }
 }
 
@@ -163,13 +199,23 @@ impl DurabilityWaitHandle {
     }
 }
 
+/// One wait. Whoever settles it first takes its callback: the worker, or a close that gives up on the worker.
+#[derive(Clone)]
 struct Waiter {
     seq: Seq,
-    on_settled: DurabilityCallback,
+    on_settled: Arc<Mutex<Option<DurabilityCallback>>>,
+}
+
+impl Waiter {
+    fn new(seq: Seq, on_settled: DurabilityCallback) -> Self {
+        Self { seq, on_settled: Arc::new(Mutex::new(Some(on_settled))) }
+    }
 }
 
 struct WorkerState {
     waiters: Vec<Waiter>,
+    /// What the worker took from `waiters` and may still be busy with
+    in_flight: Vec<Waiter>,
     closing: bool,
     closed: bool,
     /// Non-`None` when the worker exited due to an open/fatal failure rather than clean `close()`.
@@ -197,8 +243,19 @@ pub(crate) struct DurabilityWorker {
 }
 
 impl DurabilityWorker {
-    pub(crate) fn spawn(dir: PathBuf, test_no_sync: bool, sync_count: Arc<AtomicU64>) -> Result<Self, HardwoodError> {
-        Self::spawn_with_backend(move || HardwoodStore::open_existing_with_test_no_sync(&dir, test_no_sync), sync_count)
+    /// Starts a worker for the database in `dir`. `ask_owner` asks the thread that commits to it for a sync, and waits
+    /// for nothing.
+    pub(crate) fn spawn(
+        dir: PathBuf,
+        test_no_sync: bool,
+        sync_count: Arc<AtomicU64>,
+        ask_owner: impl Fn(Seq) + Send + 'static,
+    ) -> Result<Self, HardwoodError> {
+        let open = move || {
+            let store = HardwoodStore::open_existing_with_test_no_sync(&dir, test_no_sync)?;
+            Ok(WorkerStore { opened_at: store.committed()?, store, ask_owner, syncs_alone: Cell::new(false) })
+        };
+        Self::spawn_with_backend(open, sync_count)
     }
 
     pub(crate) fn spawn_with_backend<B, F>(open: F, sync_count: Arc<AtomicU64>) -> Result<Self, HardwoodError>
@@ -207,7 +264,13 @@ impl DurabilityWorker {
         F: FnOnce() -> Result<B, HardwoodError> + Send + 'static,
     {
         let shared = Arc::new(WorkerShared {
-            state: Mutex::new(WorkerState { waiters: Vec::new(), closing: false, closed: false, terminal_error: None }),
+            state: Mutex::new(WorkerState {
+                waiters: Vec::new(),
+                in_flight: Vec::new(),
+                closing: false,
+                closed: false,
+                terminal_error: None,
+            }),
             cv: Condvar::new(),
             sync_count,
         });
@@ -269,7 +332,7 @@ impl DurabilityWorker {
             let err = state.terminal_error.as_ref().map_or(HardwoodError::Closed, clone_refusal);
             return Err((on_settled, err));
         }
-        state.waiters.push(Waiter { seq, on_settled });
+        state.waiters.push(Waiter::new(seq, on_settled));
         self.shared.cv.notify_one();
         Ok(())
     }
@@ -285,15 +348,37 @@ impl DurabilityWorker {
         AbortedWaiters(std::mem::take(&mut state.waiters))
     }
 
+    /// [`Self::take_aborted_waiters`] with those the worker is busy with, when it may be waiting for a write in another
+    /// process that nobody waits for any longer. What it finds out about them later goes nowhere.
+    pub(crate) fn give_up(&self) -> AbortedWaiters {
+        let mut waiters = self.take_aborted_waiters();
+        waiters.0.append(&mut self.shared.state.lock().unwrap_or_else(|e| e.into_inner()).in_flight);
+        waiters
+    }
+
     /// Signals graceful shutdown (one final sync covering queued waiters, then rejecting any
     /// leftovers with `HardwoodError::Closed`) and joins the worker thread.
     pub(crate) fn shutdown(&mut self) {
-        {
-            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.closing = true;
-            self.shared.cv.notify_all();
-        }
-        if let Some(handle) = self.thread.take() {
+        self.begin_end().finish();
+    }
+
+    /// The first half of [`Self::shutdown`], which waits for nothing
+    pub(crate) fn begin_end(&mut self) -> EndingWorker {
+        self.shared.state.lock().unwrap_or_else(|e| e.into_inner()).closing = true;
+        self.shared.cv.notify_all();
+        EndingWorker { shared: Arc::clone(&self.shared), thread: self.thread.take() }
+    }
+}
+
+/// A worker that is making its last sync
+pub(crate) struct EndingWorker {
+    shared: Arc<WorkerShared>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl EndingWorker {
+    pub(crate) fn finish(self) {
+        if let Some(handle) = self.thread {
             let _ = handle.join();
         }
         // Defense in depth: if the worker panicked before draining `state.waiters`, ensure every
@@ -326,9 +411,10 @@ fn clone_refusal(err: &HardwoodError) -> HardwoodError {
 /// Invokes a waiter callback inside `catch_unwind` so a panicking callback can never terminate the
 /// durability worker or wedge sibling waiters.
 fn settle_waiter(waiter: Waiter, outcome: WaitOutcome) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        (waiter.on_settled)(outcome);
-    }));
+    let on_settled = waiter.on_settled.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(on_settled) = on_settled {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || on_settled(outcome)));
+    }
 }
 
 fn fail_all_with(waiters: Vec<Waiter>, err: &HardwoodError) {
@@ -356,7 +442,9 @@ impl Drop for WorkerExitGuard {
             if state.terminal_error.is_none() {
                 state.terminal_error = Some(clone_refusal(&err));
             }
-            std::mem::take(&mut state.waiters)
+            let mut left = std::mem::take(&mut state.in_flight);
+            left.append(&mut state.waiters);
+            left
         };
         fail_all_with(drained, &err);
     }
@@ -395,7 +483,9 @@ where
                 state.closed = true;
                 break;
             }
-            (std::mem::take(&mut state.waiters), state.closing)
+            let batch = std::mem::take(&mut state.waiters);
+            state.in_flight.clone_from(&batch);
+            (batch, state.closing)
         };
 
         // 1. Fast-path check outside the mutex: settle anything already Durable or Lost.
@@ -544,7 +634,9 @@ where
                 // covered by the sync we just completed without needing a second sync!
                 let arrived = {
                     let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                    std::mem::take(&mut state.waiters)
+                    let arrived = std::mem::take(&mut state.waiters);
+                    state.in_flight.extend_from_slice(&arrived);
+                    arrived
                 };
                 for waiter in arrived {
                     match worker_store.durable(waiter.seq) {
@@ -820,8 +912,8 @@ mod tests {
         let (h_next, cb_next) = DurabilityWaitHandle::pair();
         {
             let mut state = worker.shared.state.lock().unwrap();
-            state.waiters.push(Waiter { seq: e2_s2, on_settled: cb_same });
-            state.waiters.push(Waiter { seq: e2_s4, on_settled: cb_next });
+            state.waiters.push(Waiter::new(e2_s2, cb_same));
+            state.waiters.push(Waiter::new(e2_s4, cb_next));
             worker.shared.cv.notify_one();
         }
         assert_eq!(h_same.wait().unwrap(), WaitDurableOutcome::Durable { durable_seq: e2_s2 });
@@ -829,6 +921,87 @@ mod tests {
         assert_eq!(*mock.synced_targets.lock().unwrap(), vec![e2_s2, e2_s4]);
 
         worker.shutdown();
+    }
+
+    #[test]
+    fn a_worker_asks_for_help_until_it_has_synced_a_commit_made_after_it_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = HardwoodStore::open(dir.path()).unwrap();
+        let commit = || owner.write(|tx| tx.put(b"t", b"k", b"v").map_err(HardwoodError::from)).unwrap().1.seq;
+        let before = commit();
+        let store = HardwoodStore::open_existing_with_test_no_sync(dir.path(), false).unwrap();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let ask_owner = |seq| asked.borrow_mut().push(seq);
+        let worker = WorkerStore { opened_at: before, store, syncs_alone: Cell::new(false), ask_owner };
+        let sync = |seq| assert_eq!(worker.wait_durable(seq).unwrap(), Durability::Durable);
+        sync(before);
+        let [first, second] = [commit(), commit()];
+        sync(first);
+        sync(second);
+        assert_eq!(*asked.borrow(), [before, first]);
+    }
+
+    /// Answers with what it is given
+    struct Scripted<F>(F);
+
+    impl<F: Fn() -> Result<Durability, HardwoodError>> DurabilityBackend for Scripted<F> {
+        fn committed(&self) -> Result<Seq, HardwoodError> {
+            Ok(Seq::new(1, 1))
+        }
+
+        fn durable(&self, _seq: Seq) -> Result<Durability, HardwoodError> {
+            (self.0)()
+        }
+
+        fn wait_durable(&self, _target: Seq) -> Result<Durability, HardwoodError> {
+            (self.0)()
+        }
+    }
+
+    #[test]
+    fn a_dropped_worker_has_let_go_of_the_database() {
+        let database = Arc::new(());
+        let opened = Arc::clone(&database);
+        let backend = Scripted(move || {
+            let _open = &opened;
+            Ok(Durability::Durable)
+        });
+        let worker = DurabilityWorker::spawn_with_backend(move || Ok(backend), Arc::new(AtomicU64::new(0))).unwrap();
+        let (wait, on_settled) = DurabilityWaitHandle::pair();
+        assert!(worker.try_enqueue(Seq::new(1, 1), on_settled).is_ok());
+        wait.wait().unwrap();
+        assert_eq!(Arc::strong_count(&database), 2);
+        drop(worker);
+        assert_eq!(Arc::strong_count(&database), 1);
+    }
+
+    #[test]
+    fn a_worker_that_panics_answers_the_waits_it_has_and_takes_no_more() {
+        use std::sync::mpsc::channel;
+
+        let (begin, began) = channel();
+        let (go_on, may_go_on) = channel::<()>();
+        let backend = Scripted(move || {
+            begin.send(()).unwrap();
+            may_go_on.recv().unwrap();
+            // Without the message that `panic!` prints
+            std::panic::resume_unwind(Box::new("a panic of the store"))
+        });
+        let worker = DurabilityWorker::spawn_with_backend(move || Ok(backend), Arc::new(AtomicU64::new(0))).unwrap();
+        let enqueue = || {
+            let (tx, rx) = channel();
+            let refused = worker.try_enqueue(Seq::new(1, 1), Box::new(move |answer| tx.send(answer).unwrap())).err();
+            (rx, refused.map(|(_, error)| error))
+        };
+        let (in_flight, _) = enqueue();
+        began.recv().unwrap();
+        let (queued, _) = enqueue();
+        go_on.send(()).unwrap();
+        for answer in [in_flight, queued] {
+            let answer = answer.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
+            assert!(matches!(answer, Err(HardwoodError::DurabilityUnknown(_))), "{answer:?}");
+        }
+        assert!(matches!(enqueue().1, Some(HardwoodError::DurabilityUnknown(_))));
     }
 }
 

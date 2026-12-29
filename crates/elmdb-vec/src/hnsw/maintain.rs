@@ -97,29 +97,23 @@ fn resolve_vector_index_for_entity<'a>(
     ext_id: &str,
     index_name: &str,
 ) -> Result<(&'a IndexDef, u32)> {
-    // Check exact unqualified index name on this entity's type first (supports dotted index names like `v1.emb`),
-    // then fall back to `TypeName.indexName` qualification.
-    let def = if let Some(exact) = schema.indexes.iter().find(|i| i.type_id == row_type_id && i.name == index_name) {
-        exact
-    } else if let Some((tn, short_name)) = index_name.split_once('.') {
-        let td = schema
-            .type_by_id(row_type_id)
-            .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "row references unknown TypeId"))?;
-        if td.name != tn {
-            return Err(ElmdbError::new(
+    let own = || schema.indexes.iter().filter(|i| i.type_id == row_type_id);
+    // An index may itself be called `v1.emb`, so its own name goes first.
+    let found = own().find(|i| i.name == index_name).or_else(|| own().find(|i| schema.qualifies(i, index_name)));
+    let Some(def) = found else {
+        let type_name = |id| schema.type_by_id(id).map_or("?", |t| t.name.as_str());
+        let other = schema.indexes.iter().find(|i| i.name == index_name || schema.qualifies(i, index_name));
+        return Err(match other {
+            Some(other) => ElmdbError::new(
                 ErrorCode::EndpointMismatch,
-                format!("entity '{ext_id}' has type '{}', not '{tn}'", td.name),
-            ));
-        }
-        schema
-            .indexes
-            .iter()
-            .find(|i| i.type_id == row_type_id && i.name == short_name)
-            .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index '{index_name}'")))?
-    } else if schema.indexes.iter().any(|i| i.name == index_name) {
-        return Err(ElmdbError::new(ErrorCode::EndpointMismatch, "entity type does not match vector index"));
-    } else {
-        return Err(ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index '{index_name}'")));
+                format!(
+                    "entity '{ext_id}' has type '{}', but index '{index_name}' is of type '{}'",
+                    type_name(row_type_id),
+                    type_name(other.type_id)
+                ),
+            ),
+            None => ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index '{index_name}'")),
+        });
     };
     let IndexKind::Vector { dims, .. } = &def.kind else {
         return Err(ElmdbError::new(ErrorCode::InvalidArgument, format!("index '{index_name}' is not a vector index")));
@@ -684,7 +678,15 @@ pub(super) fn insert_hnsw_node<W: KvMut>(
     // Phase 2: Beam search from `min(level, max_level)` down to 0, choosing neighbors on each layer.
     let top_connect = (level as usize).min(max_l);
     for l in (0..=top_connect).rev() {
-        let cands = search_layer_beam(txn, db, &q, curr_id, HNSW_EF_CONSTRUCTION, l)?;
+        let cands = search_layer_beam(
+            txn,
+            db,
+            &q,
+            curr_id,
+            HNSW_EF_CONSTRUCTION,
+            l,
+            &mut elmdb_projections::ScanBudget::unbounded(),
+        )?;
         if let Some(best) = cands.first() {
             curr_id = best.id;
         }

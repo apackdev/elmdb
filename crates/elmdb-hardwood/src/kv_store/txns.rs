@@ -880,11 +880,6 @@ impl KvMut for HardwoodActorWriteTxn {
         }
         Ok(dropped)
     }
-
-    fn delete_range(&mut self, db: SubDbHandle, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<u64, StorageError> {
-        self.ensure_write_upgraded()?;
-        self.call(|reply| WriteCmd::DeleteRange { db, start: own_bound(start), end: own_bound(end), reply })?
-    }
 }
 
 impl KvWrite for HardwoodActorWriteTxn {

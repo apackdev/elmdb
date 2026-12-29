@@ -876,18 +876,13 @@ fn h9d_standalone_counters_update_stats_commit_seq_without_watch_seq_gap() {
     let (_wid, _) = db.register_query_watch(&count_query("Item"), WatchPolicy::default(), 100).unwrap();
 
     assert_eq!(db.next_counter("seq").unwrap(), 1);
-    let noop1 = db.execute_batch(&[]).unwrap();
-    assert_eq!(
-        noop1.commit_seq, noop1.receipt.txnid,
-        "standalone next_counter must keep meta[\"commit_seq\"] synchronized with last_commit()"
-    );
+    let head = || (db.stats().unwrap().commit_seq, db.last_commit().unwrap());
+    let (stored, last) = head();
+    assert_eq!(stored, last, "standalone next_counter must keep meta[\"commit_seq\"] synchronized with last_commit()");
 
     db.set_counter("seq", 42).unwrap();
-    let noop2 = db.execute_batch(&[]).unwrap();
-    assert_eq!(
-        noop2.commit_seq, noop2.receipt.txnid,
-        "standalone set_counter must keep meta[\"commit_seq\"] synchronized with last_commit()"
-    );
+    let (stored, last) = head();
+    assert_eq!(stored, last, "standalone set_counter must keep meta[\"commit_seq\"] synchronized with last_commit()");
 
     // Mutate `Other`: `InvalidationIndex` must see contiguous `prev_seq == latest_seq` (no false
     // seq_gap full invalidation of `Item`'s watch!).

@@ -49,8 +49,11 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
             .find(|tdef| tdef.name == type_name)
             .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{type_name}'")))?;
         let type_id = tdef.id;
-        let released = tdef.fields().is_empty() && tdef.short_code.is_none();
-        if !tdef.archived || released || !scan_type_keys_in_range(&*txn, &self.dbs, type_id, None, None, 1)?.is_empty()
+        let mut released = tdef.clone();
+        released.release_definition();
+        if !tdef.archived
+            || *tdef == released
+            || !scan_type_keys_in_range(&*txn, &self.dbs, type_id, None, None, 1)?.is_empty()
         {
             return Ok(None);
         }
@@ -95,6 +98,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         }
         // Every index on such a field is new in this change, so it is built from the adopted values.
         adopt_undeclared_values(&mut *txn, &self.dbs, &cur_schema, &compiled, |_, _| Ok(()))?;
+        keep_archived_endpoints(&*txn, &self.dbs, &cur_schema, &mut compiled)?;
         validate_schema_tightening(&*txn, &self.dbs, &cur_schema, &compiled)?;
 
         // Drop any orphaned staging trees and retired index trees cleanly.
@@ -700,6 +704,35 @@ pub(super) fn cardinality_tightened(prev: Cardinality, next: Cardinality) -> boo
     }
 }
 
+/// Keeps the endpoints of edges to archived types when a relation stops accepting any endpoint. The new schema
+/// cannot name such a type, and `compile` finds no pair to keep behind a wildcard.
+fn keep_archived_endpoints<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    prev: &CompiledSchema,
+    next: &mut CompiledSchema,
+) -> Result<()> {
+    let archived: FxHashSet<TypeId> = next.types.iter().filter(|t| t.archived).map(|t| t.id).collect();
+    for rel in next.relations.iter_mut().filter(|r| !r.archived && !r.endpoints.is_empty()) {
+        // mutant-skip: replace && with \|\| in keep_archived_endpoints
+        // To scan the edges of a relation that named its pairs takes time and finds none that `compile` has not kept.
+        if !prev.relations.iter().any(|r| r.id == rel.id && r.endpoints.is_empty()) {
+            continue;
+        }
+        for edge in scan_edges_by_kind(txn, dbs, rel.id)? {
+            let (Some(src), Some(dst)) = (read_row_header(txn, dbs, edge.src)?, read_row_header(txn, dbs, edge.dst)?)
+            else {
+                continue;
+            };
+            let ends = (src.type_id, dst.type_id);
+            if (archived.contains(&ends.0) || archived.contains(&ends.1)) && !rel.endpoints.contains(&ends) {
+                rel.endpoints.push(ends);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Fails if an entity still references one of the types that `new` no longer names as a target.
 ///
 /// [`CompiledSchema::compile`] lets a field drop only the targets that were archived. They count again when their
@@ -865,9 +898,15 @@ pub(super) fn validate_schema_tightening<R: KvRead>(
                 let src_ty = resolve_type(e.src)?;
                 let dst_ty = resolve_type(e.dst)?;
                 if !nr.endpoints.contains(&(src_ty, dst_ty)) {
+                    let name = |id| next.type_by_id(id).map_or("?", |t| t.name.as_str());
                     return Err(ElmdbError::new(
                         ErrorCode::EndpointMismatch,
-                        format!("cannot narrow endpoints of relation '{}': existing edge violates endpoints", nr.name),
+                        format!(
+                            "cannot narrow endpoints of relation '{}': an existing edge links '{}' to '{}'",
+                            nr.name,
+                            name(src_ty),
+                            name(dst_ty)
+                        ),
                     ));
                 }
             }

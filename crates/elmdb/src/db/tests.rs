@@ -191,7 +191,7 @@ fn batch_b_fs_publish_guards_self_descendant_and_atomic_file_no_overwrite() {
 
     // A replacement accepts new or empty targets, and rejects unrelated data.
     let replace = |target: &Path| -> Result<()> {
-        let run = crate::fs_publish::BackupRunLock::acquire(target)?;
+        let run = crate::fs_publish::PublishRun::acquire(target)?;
         fs::create_dir(run.staging()).unwrap();
         fs::write(run.staging().join("ok.txt"), b"ok").unwrap();
         run.publish(BackupInto::Backups)
@@ -315,7 +315,7 @@ fn batch_b_fs_publish_guards_self_descendant_and_atomic_file_no_overwrite() {
     let stray_old = fs::read_dir(dir.path())
         .unwrap()
         .filter_map(|e| e.ok())
-        .any(|e| e.file_name().to_string_lossy().starts_with(".elmdb-backup-run-"));
+        .any(|e| e.file_name().to_string_lossy().starts_with(".elmdb-run-"));
     assert!(!stray_old, "replacement must remove its run directory");
 
     // `dump` refuses self/descendant target; `load` refuses overlapping or non-dir target; `backup_into` refuses regular file without leaking staging dir.
@@ -330,7 +330,7 @@ fn batch_b_fs_publish_guards_self_descendant_and_atomic_file_no_overwrite() {
     let stray_tmp = fs::read_dir(dir.path())
         .unwrap()
         .filter_map(|e| e.ok())
-        .any(|e| e.file_name().to_string_lossy().starts_with(".elmdb-backup-run-"));
+        .any(|e| e.file_name().to_string_lossy().starts_with(".elmdb-run-"));
     assert!(!stray_tmp, "backup must validate the target before creating a run");
     live_db.close().unwrap();
 }
@@ -660,13 +660,13 @@ fn read_only_open_propagates_and_backup_preserves_sibling_directories() {
     let weekly = parent.path().join(".elmdb-backup-tmp-weekly");
     db.backup_into(&weekly, BackupInto::New).unwrap();
     let latest = parent.path().join("latest");
-    let unrelated = [".elmdb-backup-tmp-999-1", ".elmdb-backup-old-999-1", ".elmdb-backup-run-999-1", "other"];
+    let unrelated = [".elmdb-backup-tmp-999-1", ".elmdb-backup-old-999-1", ".elmdb-run-999-1", "other"];
     for name in unrelated {
         let path = parent.path().join(name);
         fs::create_dir(&path).unwrap();
         fs::write(path.join("keep"), b"unrelated").unwrap();
     }
-    fs::write(parent.path().join(".elmdb-backup-run-999-1.lock"), b"").unwrap();
+    fs::write(parent.path().join(".elmdb-run-999-1.lock"), b"").unwrap();
     fs::write(parent.path().join(".elmdb-backup-old-999-1.target"), b"latest").unwrap();
     db.backup_into(&latest, BackupInto::New).unwrap();
     db.backup_into(&latest, BackupInto::Backups).unwrap();
@@ -679,7 +679,7 @@ fn read_only_open_propagates_and_backup_preserves_sibling_directories() {
         assert_eq!(fs::read(parent.path().join(name).join("keep")).unwrap(), b"unrelated");
     }
     assert_eq!(
-        db.backup_into(parent.path().join(".elmdb-backup-run-reserved"), BackupInto::New).unwrap_err().code,
+        db.backup_into(parent.path().join(".elmdb-run-reserved"), BackupInto::New).unwrap_err().code,
         ErrorCode::InvalidArgument
     );
     db.close().unwrap();
@@ -865,7 +865,7 @@ fn hardwood_feed_cursors_elsewhere_replace_and_close_at_exit_contract() {
     db.set_schema(&schema).unwrap();
 
     // 1. Feed entries across create, update, link/unlink (living endpoint), and destroy (destroyed endpoint skipped).
-    let r1 = db
+    let committed = db
         .execute_batch(&[
             WireOp::Create {
                 type_name: "Doc".into(),
@@ -878,6 +878,8 @@ fn hardwood_feed_cursors_elsewhere_replace_and_close_at_exit_contract() {
                 fields: vec![("title".into(), CanonicalValue::String("two".into()))],
             },
         ])
+        .unwrap()
+        .commit_seq
         .unwrap();
     let c1 = db.changed_since(&["Doc"], &ChangedPosition::at(Seq::NONE), 64).unwrap();
     assert_eq!(c1.ids, vec!["d1", "d2"]);
@@ -902,10 +904,10 @@ fn hardwood_feed_cursors_elsewhere_replace_and_close_at_exit_contract() {
     assert_eq!(c3.destroyed, vec!["d2"]);
 
     // 2. Durability queries + wait_durable_async settle.
-    assert_eq!(db.durable(r1.commit_seq).unwrap(), Durability::NotYet);
+    assert_eq!(db.durable(committed).unwrap(), Durability::NotYet);
     let (tx_d, rx_d) = std::sync::mpsc::channel();
     db.wait_durable_async(
-        r1.commit_seq,
+        committed,
         Box::new(move |res| {
             let _ = tx_d.send(res);
         }),
@@ -913,9 +915,9 @@ fn hardwood_feed_cursors_elsewhere_replace_and_close_at_exit_contract() {
     assert!(matches!(
         rx_d.recv().unwrap().unwrap(),
         elmdb_hardwood::WaitDurableOutcome::Durable { durable_seq }
-            if elmdb_hardwood::seq_to_u64(durable_seq) >= r1.commit_seq
+            if elmdb_hardwood::seq_to_u64(durable_seq) >= committed
     ));
-    assert_eq!(db.durable(r1.commit_seq).unwrap(), Durability::Durable);
+    assert_eq!(db.durable(committed).unwrap(), Durability::Durable);
 
     // 3. Cursors: read_cursor, advance_cursor (error outside txn, RYOW inside txn, prune), reset_cursor (in-txn & standalone).
     assert!(db.read_cursor("idx").unwrap().is_none());
@@ -1869,6 +1871,11 @@ fn stage3b_drain_due_watch_and_rerun_registered_watch_unit() {
         Ok(())
     })
     .unwrap();
+    // The watch is still due, and runs once the pause after a failure is over.
+    match db.drain_due_watch(100_000, 0, Some(1)) {
+        DrainDueWatch::Ran { answer, .. } => assert_eq!(answer.into_json().body, QueryAnswerBody::Count { count: 3 }),
+        other => panic!("expected Ran, got {other:?}"),
+    }
 
     // Closed DB returns `Idle { settled: true }`.
     db.close().unwrap();
@@ -2850,7 +2857,7 @@ fn a_compaction_step_wakes_the_watches_of_its_index_if_it_gives_searches_another
 fn a_wire_batch_has_a_commit_of_its_own_only_outside_a_transaction() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_two_vector_indexes(dir.path());
-    let batch = |id: &str| elmdb_wire::encode_batch(Default::default(), &[create_doc(id)]);
+    let batch = |id: &str| elmdb_wire::encode_batch(&[create_doc(id)]);
     let alone = db.execute_wire_batch(&batch("a")).unwrap();
     assert_eq!(alone.created_ids, ["a"]);
     let first = alone.commit_seq.expect("it committed");

@@ -7,6 +7,7 @@
 //! 4. Sync refusals preserve already-`Durable`/`Lost` waiters and NEVER report refusals as `Lost`.
 //! 5. Concurrent `try_enqueue` racing with `shutdown()` never leaks or wedges any waiter.
 //! 6. Open failure, panicking callbacks, and backend panics settle all queued waiters cleanly.
+//! 7. A close that gives up on the worker answers every waiter, whatever the worker holds and does meanwhile.
 
 use std::collections::BTreeMap;
 
@@ -334,6 +335,29 @@ fn concurrent_enqueue_and_shutdown_settles_every_waiter() {
     });
 }
 
+/// Model 2g: a close that gives up on a worker in the middle of a sync answers every waiter, and only the worker's
+/// answer can be `Durable`.
+#[test]
+fn a_close_that_gives_up_settles_every_waiter() {
+    explore(|| {
+        let (first, second) = (Seq::new(1, 1), Seq::new(1, 2));
+        let backend = MockBackend::new(second, &[(first, Durability::NotYet), (second, Durability::NotYet)]);
+        let sync_count = Arc::new(AtomicU64::new(0));
+        let mut worker = DurabilityWorker::spawn_with_backend(move || Ok(backend), sync_count).unwrap();
+        let handles = [(first, enqueue_wait(&worker, first)), (second, enqueue_wait(&worker, second))];
+        let ending = worker.begin_end();
+        worker.give_up().fail_closed();
+        for (seq, handle) in handles {
+            match handle.wait() {
+                Ok(WaitDurableOutcome::Durable { durable_seq }) => assert!(durable_seq >= seq),
+                Err(HardwoodError::Closed) => {}
+                other => panic!("{seq:?} settled as {other:?}"),
+            }
+        }
+        ending.finish();
+    });
+}
+
 /// Model 2e: Open failure, callback panic isolation, and `WorkerExitGuard` unwind drain all settle cleanly.
 #[test]
 fn open_failure_and_panic_isolation_settle_all_waiters() {
@@ -377,6 +401,7 @@ fn open_failure_and_panic_isolation_settle_all_waiters() {
         let shared = Arc::new(super::WorkerShared {
             state: Mutex::new(super::WorkerState {
                 waiters: Vec::new(),
+                in_flight: Vec::new(),
                 closing: false,
                 closed: false,
                 terminal_error: None,
@@ -385,7 +410,7 @@ fn open_failure_and_panic_isolation_settle_all_waiters() {
             sync_count: Arc::new(AtomicU64::new(0)),
         });
         let (h_unwound, cb_unwound) = DurabilityWaitHandle::pair();
-        shared.state.lock().unwrap().waiters.push(super::Waiter { seq: s1, on_settled: cb_unwound });
+        shared.state.lock().unwrap().waiters.push(super::Waiter::new(s1, cb_unwound));
         let _ = catch_expected_panic("simulated worker unwind", || {
             let _guard = super::WorkerExitGuard { shared: Arc::clone(&shared), clean: false };
             panic!("simulated worker unwind");

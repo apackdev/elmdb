@@ -139,6 +139,7 @@ impl<'a> LazyUnitState<'a> {
         };
         let store = self.store;
         let log = &mut self.log;
+        let head = store.committed()?;
         match u.write(|tx| {
             let tx = &mut Tx::new(tx, log);
             let (base, next) = check_tx_seq_in_js_safe_range(tx).map_err(LazyDoorErr::Inner)?;
@@ -161,7 +162,7 @@ impl<'a> LazyUnitState<'a> {
                         return Err(err);
                     }
                 };
-                let lg = store.begin_local_commit_guard();
+                let lg = store.begin_local_commit_guard(head);
                 lg.mark_in_flight(next);
                 self.local_guard = Some(lg);
                 self.snap_seq = next;
@@ -565,16 +566,6 @@ pub(super) fn run_lazy_unit_loop(
                     let owned_ov = std::mem::take(ov);
                     let mut txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, owned_ov, cseq);
                     let out = txn.drop_subdb(&name);
-                    *ov = txn.into_overlay();
-                    out
-                });
-                reply.send(res);
-            }
-            WriteCmd::DeleteRange { db, start, end, reply } => {
-                let res = state.run_write_storage(|tx, ov, cseq| {
-                    let owned_ov = std::mem::take(ov);
-                    let mut txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, owned_ov, cseq);
-                    let out = txn.delete_range(db, ref_bound(&start), ref_bound(&end));
                     *ov = txn.into_overlay();
                     out
                 });

@@ -5,6 +5,7 @@ const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 
 interface Wake {
   readonly deadlineMs: number;
+  readonly delayMs: number;
   cancel?: () => void;
 }
 
@@ -33,12 +34,16 @@ export class TimerSlot {
   // A background timer does not keep the process alive.
   arm(delayMs: number, onFire: () => void, nowMs = 0, background = false): void {
     if (this.#disposed) return;
-    const safeDelay = Number.isFinite(delayMs) ? Math.max(0, Math.floor(delayMs)) : 0;
+    let safeDelay = Number.isFinite(delayMs) ? Math.max(0, Math.floor(delayMs)) : 0;
     const previous = this.#wake;
-    const deadlineMs = nowMs + safeDelay;
-    if (previous && previous.deadlineMs <= deadlineMs) return;
+    if (previous) {
+      // The timer of `previous` does not follow a clock that is set ahead: past its deadline it can still have its whole
+      // delay to go. So it is kept only if that delay is no longer than this one.
+      if (previous.delayMs <= safeDelay) return;
+      safeDelay = Math.min(safeDelay, Math.max(0, previous.deadlineMs - nowMs));
+    }
 
-    const wake: Wake = { deadlineMs };
+    const wake: Wake = { deadlineMs: nowMs + safeDelay, delayMs: safeDelay };
     this.#wake = wake;
     let leftMs = safeDelay;
     const waitForNextPart = (): void => {

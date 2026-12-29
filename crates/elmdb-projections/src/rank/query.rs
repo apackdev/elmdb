@@ -227,6 +227,15 @@ pub fn check_rank<R: KvRead>(
         },
         None => (RankMeta::default(), RankBudget::new(RankMeta::default()), 0u64),
     };
+    // No option changes these, and each check below reads them from here.
+    if (meta.damping, meta.epsilon) != (DEFAULT_DAMPING, DEFAULT_EPSILON) {
+        mismatches.push(IndexMismatch {
+            index_id,
+            index_name: index_name.to_owned(),
+            detail: format!("rank meta has damping {} and epsilon {}", meta.damping, meta.epsilon),
+        });
+        return Ok(mismatches);
+    }
     let alpha = meta.damping;
     let teleport = 1.0 - alpha;
 

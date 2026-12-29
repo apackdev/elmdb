@@ -36,6 +36,7 @@ pub mod diagnostics;
 mod exit;
 mod hooks;
 mod jobs;
+mod js_tree;
 mod options;
 mod panics;
 mod process;
@@ -93,7 +94,8 @@ pub(crate) fn to_js_error_raw(env: &Env, error: elmdb::Error) -> napi::Error {
 }
 
 pub(crate) fn code_err_to_raw(env: &Env, err: napi::Error<Code>) -> napi::Error {
-    napi::Error::from(error_object(env, err))
+    // `Error::from` would turn the `cause` into a string, which throws for a Symbol.
+    napi::Error::from_unknown_without_coercion(error_object(env, err))
 }
 
 /// `err` as the error JavaScript catches, `path` and `declaredBy` included

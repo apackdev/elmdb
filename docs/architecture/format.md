@@ -55,9 +55,8 @@ and `replaceWith` takes the source's.
 
 The content of `.elmdb-backup` is the text `elmdb-backup` and a newline. Only the presence of the file counts.
 
-While a backup, a dump or a load runs, its unfinished output is in a sibling of the target: `.elmdb-backup-run-<random>`,
-`.elmdb-dump-tmp-<random>` or `.elmdb-load-tmp-<random>`
-([fs_publish.rs](../../crates/elmdb/src/fs_publish.rs), [dump.rs](../../crates/elmdb/src/dump.rs)).
+While a backup, a dump or a load runs, its unfinished output is in `.elmdb-run-<random>`, a sibling of the target
+(`PublishRun` in [fs_publish.rs](../../crates/elmdb/src/fs_publish.rs)).
 
 Elmdb reads two of Hardwood's headers itself before it opens a directory, to give an exact error
 (`validate_hardwood_data_header` and `validate_hardwood_journal_header` in [layout.rs][layout]). Hardwood defines both.
@@ -370,7 +369,6 @@ The value of `idx_state:` in `meta` is the JSON of `BuildState` in [state.rs](..
 | `{"Rebuilding":{"built_up_to":…,"high_water":…}}` | The index has to be rebuilt. Commits leave it alone |
 | `{"Degraded":{"code":…,"message":…}}` | The build failed repeatedly and is paused |
 | `{"Failed":{"code":…,"message":…}}` | The data doesn't allow the index, such as duplicates in a unique one |
-| `"RankCellsV3Ready"` | Ready. Only for a rank index, which has [score cells](#87-rank) |
 
 ### 8.2 Value and unique
 
@@ -448,11 +446,11 @@ that it is longer than its preview. Then the largest fields go.
 
 The sort key is what ICU's collator gives, at most 240 bytes. In it `00` becomes `00 FF`, and `00 00` ends it.
 
-The stamp is a SHA-256 over the name of the collator's version, the locale, the version of this layout, the limit of 240 and
-the sort keys of 24 test strings (`compute_stamp`). So it changes when the collator would order differently. An index whose
-stamp differs is not read. Opening for writing marks it `Rebuilding`, and index maintenance rebuilds it. An index with no
-records, of a type with no entities, only gets the new stamp (`mark_mismatched_order_indexes_rebuilding` in
-[registry.rs](../../crates/elmdb-projections/src/registry.rs)).
+The stamp is a SHA-256 over the versions of the collator and of its CLDR data, the locale, the version of this layout, the
+limit of 240 and the sort keys of 24 test strings (`compute_stamp`). So it changes when the collator would order
+differently. An index whose stamp differs is not read. Opening for writing marks it `Rebuilding`, and index maintenance
+rebuilds it. An index with no records, of a type with no entities, only gets the new stamp
+(`mark_mismatched_order_indexes_rebuilding` in [registry.rs](../../crates/elmdb-projections/src/registry.rs)).
 
 ### 8.5 Text
 
@@ -487,8 +485,10 @@ this list, 4 LE. The content is the number of fields as a varint, and for each f
 A list of positions is a count, then for each position a varint: twice the distance from the one before, plus 1 if the term
 covers more than one word there. In that case a varint with the number of words follows.
 
-Words come from charabia. A term longer than 128 bytes is not indexed. Elements of a list are 64 positions apart. The crates
-whose output is stored are required at exact versions, which `cargo xtask check-exact` holds.
+Words come from charabia, which reads every text as Arabic, the only language that changes how it reads Arabic letters. The
+Persian yeh, kaf and digits then stand for the Arabic yeh and kaf and for `0` to `9`. A term longer than 128 bytes is not
+indexed. Elements of a list are 64 positions apart. The crates whose output is stored are required at exact versions, which
+`cargo xtask check-exact` holds.
 
 ### 8.6 Trigram
 
@@ -613,7 +613,7 @@ is no cursor, about the newest 65,536 are kept (`prune_feed_below_tx`, `prune_un
 | 8 LE | Revision. Rises with each move |
 | 4 LE | Version that the projection gave |
 | 8 BE | Position: the Seq up to which it has processed changes |
-| 4 LE and text | If `0x01`: where it stopped within a commit, as `<TypeId, 4 hexadecimal digits>@<Seq, 16 hexadecimal digits>:<external ID>`. The Seq is that of the snapshot in which it read. Older versions wrote no `@` and Seq |
+| 4 LE and text | If `0x01`: where it stopped within a commit, as `<TypeId, 4 hexadecimal digits>@<Seq, 16 hexadecimal digits>:<external ID>`. The Seq is that of the snapshot in which it read |
 | 8 BE | If `0x02`: Seq at which its full pass started |
 | 8 BE | If `0x04`: the Seq that Hardwood's own cursor of this name has |
 

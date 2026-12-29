@@ -157,10 +157,9 @@ test('buildWireBatch rejects async/thenable callbacks, __proto__, non-plain obje
   ownerC.create('Item', { title: 'c' });
   assert.throws(() => ownerC.link(new BatchSlot(0), 'links', 'other'), /does not belong to this WireBatchBuilder/);
 
-  // Invalid BatchSlot index and invalid returnFlags rejected
+  // An invalid BatchSlot index is rejected
   assert.throws(() => new BatchSlot(-1), RangeError);
   const b2 = new WireBatchBuilder();
-  assert.throws(() => b2.encode(0xff), RangeError);
 
   // WireBatchBuilder.upsert hostile inputs: __proto__ bypass, non-plain, missing/empty/inherited id
   assert.throws(
@@ -450,10 +449,64 @@ test('encode() can be repeated, and an earlier frame does not change as the batc
   const copy = Uint8Array.from(first);
   assert.deepEqual(b.encode(), first);
   b.create('Item', { title: 'two' }, 'item-2');
-  const flagged = b.encode(3);
+  const second = b.encode();
   assert.deepEqual(first, copy);
-  assert.equal(flagged[4], 3);
-  assert.equal(new DataView(flagged.buffer, flagged.byteOffset).getUint32(5, true), 2);
+  assert.equal(new DataView(second.buffer, second.byteOffset).getUint32(4, true), 2);
+});
+
+test('a batch refuses its 1,000,001st value with a code, and the database refuses such a frame of another encoder', (t) => {
+  const b = new WireBatchBuilder();
+  // The list is a value as well.
+  b.create('Item', { tags: Array(999_998).fill('') }, 'item-1');
+  b.create('Item', { title: 'the last one' }, 'item-2');
+  assert.throws(() => b.create('Item', { title: 'x' }), { name: 'RangeError', code: 'RESOURCE_LIMIT' });
+  b.create('Item', {}, 'item-3');
+  assert.equal(b.length, 3);
+
+  const dir = mkdtempSync(join(tmpdir(), 'elmdb-batch-limit-'));
+  const db = Database.open(dir, { schema, unsafeTestNoSync: true });
+  t.after(() => {
+    try { db.close(); } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  // A null takes one byte in a frame, so `meta` is lengthened by `count` of them: an object, a key and a list in 9 bytes.
+  const op = buildWireBatch((x) => x.create('Item', { title: '', meta: { nulls: [] } }));
+  const list = op.length - 9;
+  const object = list - 1 - 4 - 4 - 4 - 'nulls'.length;
+  assert.deepEqual([op[object], op[list]], [11, 10]);
+  for (const count of [999_997, 999_998]) {
+    const frame = new Uint8Array(op.length + count);
+    frame.set(op);
+    const view = new DataView(frame.buffer);
+    for (const at of [object + 1, list + 1, list + 5]) view.setUint32(at, view.getUint32(at, true) + count, true);
+    if (count === 999_997) assert.equal(db.executeWireBatch(frame).createdIds.length, 1);
+    else assert.throws(() => db.executeWireBatch(frame), { code: 'RESOURCE_LIMIT' });
+  }
+});
+
+test('an array whose getter changes its length is written with the length it had', () => {
+  for (const change of [(/** @type {number[]} */ a) => a.push(9), (/** @type {number[]} */ a) => { a.length = 1; }]) {
+    const list = [1, 2];
+    Object.defineProperty(list, 0, { enumerable: true, get() { change(list); return 1; } });
+    const kept = list.length;
+    const [first, second, ...more] = /** @type {unknown[]} */ (decodeWireValue(encodeWireValue(list)));
+    assert.deepEqual([kept, first, more], [2, 1, []]);
+    assert.ok(second === 2 || second === null);
+  }
+});
+
+test('a view whose buffer shrank or was transferred is refused, and an empty one is not', () => {
+  // TypeScript's ES2022 library knows no buffer that can be resized.
+  const buffer = new /** @type {any} */ (ArrayBuffer)(8, { maxByteLength: 8 });
+  const [fixed, tracking] = [new Uint8Array(buffer, 2, 4), new Uint8Array(buffer, 2)];
+  buffer.resize(4);
+  assert.throws(() => encodeWireValue(fixed), /Unsupported value type/);
+  assert.equal(/** @type {Uint8Array} */ (decodeWireValue(encodeWireValue(tracking))).length, 2);
+  buffer.resize(1);
+  assert.throws(() => encodeWireValue(tracking), /Unsupported value type/);
+  const moved = new Uint8Array(4);
+  structuredClone(moved.buffer, { transfer: [moved.buffer] });
+  assert.throws(() => encodeWireValue(moved), /Unsupported value type/);
+  assert.deepEqual(decodeWireValue(encodeWireValue(new Uint8Array(0))), new Uint8Array(0));
 });
 
 test('unlink needs all three arguments, and a missing one throws instead of removing more', () => {

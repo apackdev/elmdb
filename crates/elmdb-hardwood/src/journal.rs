@@ -499,6 +499,26 @@ mod tests {
     }
 
     #[test]
+    fn only_the_second_reading_up_to_a_commit_takes_all_that_the_journal_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path()).unwrap();
+        let commit = |key: &[u8]| db.write(|tx| tx.put(b"t", key, b"")).unwrap().1.seq;
+        let [_, second, third] = [b"a", b"b", b"c"].map(|key| commit(key));
+        let floor = db.changes_floor().unwrap();
+        let last = LastReading::default();
+        let read_from = |after: Seq| {
+            assert!(matches!(last.window(&db, after).unwrap(), After::Known(_)));
+            last.0.lock().unwrap().window.as_ref().unwrap().after
+        };
+        let head = commit(b"d");
+        assert_eq!(read_from(third), third);
+        assert_eq!(db.committed(), head);
+        assert_eq!(read_from(second), floor);
+        commit(b"e");
+        assert_eq!(read_from(third), third, "of a new head, only what was asked for");
+    }
+
+    #[test]
     fn a_reading_begins_at_a_commit_unless_it_begins_right_before_the_one_asked_about() {
         assert!(begins_at_a_commit(seq(5), seq(5), seq(5)), "a commit of the newest epoch");
         assert!(!begins_at_a_commit(seq(4), seq(4), seq(5)), "nothing says that there is a commit 4");

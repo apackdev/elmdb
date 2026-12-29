@@ -589,6 +589,7 @@ impl HardwoodStore {
         let (created_dir, _) = preflight_open_dir(dir_path, mode, Some(test_no_sync))?;
 
         let backup = BackupLease::open(dir_path)?;
+        let makes = !dir_path.join("data").exists();
         let db = match Db::open_with(dir_path, options) {
             Ok(db) => db,
             Err(err) => {
@@ -613,18 +614,24 @@ impl HardwoodStore {
 
         let (epoch, _) = db.read(read_replacement_epoch_snap)?;
         let initial_head = db.committed();
+        // mutant-skip: replace && with \|\| in HardwoodStore::open_with_mode_options_and_no_sync
+        // It would sync more commits, which are often durable. That only takes time, and can wait for a write elsewhere.
+        if makes && initial_head == Seq::new(1, 1) {
+            // This is the commit that a new database begins with, which another process may have made meanwhile. Made
+            // durable now, it is out of the way of a sync for this handle's own commits. If that fails, a wait for them
+            // goes to the worker, which tells why.
+            let _ = db.wait_durable(initial_head);
+        }
         if let Some(backup) = backup {
             backup.retire(&canonical_dir)?;
         }
 
         let last_reading = elmdb_storage::locks::sync::Arc::<crate::journal::LastReading>::default();
+        let wake_pump = ExternalChangePump::new(initial_head, elmdb_storage::locks::sync::Arc::clone(&last_reading));
         Ok(Self {
             durability_worker: elmdb_storage::locks::sync::Arc::new(elmdb_storage::locks::sync::Mutex::new(None)),
             durability_sync_count: elmdb_storage::locks::sync::Arc::new(elmdb_storage::locks::sync::AtomicU64::new(0)),
-            wake_pump: RefCell::new(ExternalChangePump::new(
-                initial_head,
-                elmdb_storage::locks::sync::Arc::clone(&last_reading),
-            )),
+            wake_pump: RefCell::new(wake_pump),
             last_reading,
             handle: HardwoodHandle::ReadWrite(db),
             dir: canonical_dir,
@@ -803,7 +810,7 @@ impl HardwoodStore {
         let db = self.require_rw().map_err(E::from)?;
         let _guard = WriteActiveGuard::enter(&self.dir).map_err(E::from)?;
         let known = self.known_replacement_epoch.get();
-        let local_guard = LocalCommitGuard::new(self.wake_pump.borrow().shared_handle());
+        let local_guard = self.begin_local_commit_guard(db.committed());
         let mut reads_from = Seq::NONE;
         let mut log = ChangeLog::default();
         let (val, commit) = db
@@ -853,7 +860,7 @@ impl HardwoodStore {
         let db = self.require_rw().map_err(E::from)?;
         let _guard = WriteActiveGuard::enter(&self.dir).map_err(E::from)?;
         let known = self.known_replacement_epoch.get();
-        let local_guard = LocalCommitGuard::new(self.wake_pump.borrow().shared_handle());
+        let local_guard = self.begin_local_commit_guard(db.committed());
         let mut committed_epoch = known;
         let mut reads_from = Seq::NONE;
         // Everything changes, so nobody keeps what they read.
@@ -944,9 +951,9 @@ impl HardwoodStore {
     }
 
     /// Creates a [`LocalCommitGuard`] tied to this store's cross-process wake state for tracking
-    /// local commits in lazy read-to-write units.
-    pub(crate) fn begin_local_commit_guard(&self) -> LocalCommitGuard {
-        LocalCommitGuard::new(self.wake_pump.borrow().shared_handle())
+    /// local commits. `head` is the newest commit just before the write takes the writer lock.
+    pub(crate) fn begin_local_commit_guard(&self, head: Seq) -> LocalCommitGuard {
+        LocalCommitGuard::new(self.wake_pump.borrow().shared_handle(), head)
     }
 
     /// Enqueues an off-thread durability wait on this store's lazy coalescing durability worker
@@ -992,17 +999,32 @@ impl HardwoodStore {
         let rejected = {
             let mut slot = self.durability_worker.lock().unwrap_or_else(|e| e.into_inner());
             let spawn = || {
-                DurabilityWorker::spawn(
-                    self.dir.clone(),
-                    self.test_no_sync,
-                    elmdb_storage::locks::sync::Arc::clone(&self.durability_sync_count),
-                )
+                let sync_count = elmdb_storage::locks::sync::Arc::clone(&self.durability_sync_count);
+                // This thread is the caller's, and may not come back here for a sync.
+                DurabilityWorker::spawn(self.dir.clone(), self.test_no_sync, sync_count, |_| {})
             };
             DurabilityWorker::enqueue(&mut slot, spawn, seq, on_settled).err()
         };
         // Invoke synchronous rejection strictly AFTER `slot` lock is dropped.
         if let Some((cb, err)) = rejected {
             cb(Err(err));
+        }
+    }
+
+    /// Syncs `seq` if this handle can without the writer lock, and else does nothing.
+    ///
+    /// Hardwood syncs without the lock only what was written after the handle had opened the journal. That holds if the
+    /// commits that are not durable yet are all this handle's own.
+    pub(crate) fn sync_own_commits(&self, seq: Seq) {
+        let Some((before, last)) = self.wake_pump.borrow().shared_handle().own_commits() else { return };
+        if seq.epoch() == last.epoch()
+            && seq <= last
+            && self.committed().is_ok_and(|head| head == last)
+            && matches!(self.durable(before), Ok(Durability::Durable))
+            && matches!(self.durable(seq), Ok(Durability::NotYet))
+        {
+            // Whoever waits for it asks again.
+            let _ = self.wait_durable(seq);
         }
     }
 
@@ -1015,6 +1037,18 @@ impl HardwoodStore {
         let (handle, cb) = DurabilityWaitHandle::pair();
         self.wait_durable_async(seq, cb);
         handle
+    }
+
+    /// Waits until the newest commit of this handle is durable, and with it all of its others.
+    pub(crate) fn sync_newest_own_commit(&self) -> Result<(), HardwoodError> {
+        let own = self.wake_pump.borrow().shared_handle().own_commits();
+        let Some((_, last)) = own else { return Ok(()) };
+        // An epoch begins with a sync of all that came before it, so what became of these commits is settled. The head may
+        // be another process's commit, and is none of this handle's concern.
+        if last.epoch() < self.committed()?.epoch() {
+            return Ok(());
+        }
+        self.wait_durable_strict(last)
     }
 
     /// Returns the total number of sync rounds issued by this store's lazy durability worker
@@ -1042,9 +1076,10 @@ impl HardwoodStore {
     /// Idempotent; safe to call before closing or dropping the store.
     pub fn shutdown_durability_worker(&self) {
         self.closed.set(true);
-        let taken = self.durability_worker.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(mut worker) = taken {
-            worker.shutdown();
+        // It stays where it is, for a close that does not wait for the end of this one to give up on.
+        let ending = self.durability_worker.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(|w| w.begin_end());
+        if let Some(ending) = ending {
+            ending.finish();
         }
     }
 
@@ -1582,5 +1617,50 @@ mod store_unit_tests {
         std::fs::write(dir.path().join("journal-0000000000000002"), b"bad-seg-2").expect("corrupt seg2");
         let err2 = preflight_journal_segments(dir.path(), db_id).expect_err("corrupt segment in active run rejected");
         assert!(matches!(err2, HardwoodError::Corrupted(_)), "got {err2:?}");
+    }
+
+    /// Two processes can both find no database and then open the one that either of them made.
+    #[test]
+    fn a_sync_of_its_own_commits_waits_for_no_write_whoever_made_the_database() {
+        use std::sync::mpsc::channel;
+        for _ in 0..30 {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let together = std::sync::Barrier::new(2);
+            let open = || {
+                together.wait();
+                HardwoodStore::open(dir.path()).expect("open")
+            };
+            let (commits, committed) = channel();
+            let (writes, writing) = channel();
+            let (syncs, synced) = channel();
+            std::thread::scope(|threads| {
+                threads.spawn(move || {
+                    let store = open();
+                    committed.recv().expect("a commit elsewhere");
+                    let in_time = store.write(|_| {
+                        writes.send(()).expect("send");
+                        Ok::<_, HardwoodError>(synced.recv_timeout(Duration::from_secs(10)).is_ok())
+                    });
+                    assert!(in_time.expect("write").0, "the sync waited for the write");
+                });
+                threads.spawn(move || {
+                    let store = open();
+                    let put = store.write(|tx| tx.put(b"t", b"k", b"v").map_err(HardwoodError::from));
+                    commits.send(()).expect("send");
+                    writing.recv().expect("a write elsewhere");
+                    store.sync_own_commits(put.expect("commit").1.seq);
+                    let _ = syncs.send(());
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn a_new_database_begins_with_a_commit_that_is_durable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = HardwoodStore::open(dir.path()).expect("open");
+        assert_eq!(store.committed().expect("head"), Seq::new(1, 1));
+        assert_eq!(store.durable(Seq::new(1, 1)).expect("durable"), Durability::Durable);
+        assert_eq!(store.wake_shared_handle().own_commits(), None);
     }
 }

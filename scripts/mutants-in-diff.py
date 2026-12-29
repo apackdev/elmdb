@@ -2,7 +2,7 @@
 
 `python3 scripts/mutants-in-diff.py BASE [JOBS] [--shard K/N] [--windows-only] [--resume] [--file GLOB ...] [--re PATTERN ...] [--test-filter EXPR] [--plan] [--max-mutants N] [--seed STR] [--history PATH] [--recent PATH] [--expect-plan DIGEST] [--per-shard N] [--max-shards N] [--copy-target] [--single-stage] [--mutants-file PATH]`:
 cargo-mutants over `git diff BASE...HEAD`, what HEAD changed since it left BASE, once per workspace crate, testing each
-crate against its own suite (plus downstream integration/DST test packages for internal v2 layered crates). Exits
+crate against its own suite (plus downstream integration/DST test packages for internal layered crates). Exits
 nonzero when a mutant is missed, or when cargo-mutants itself fails (a bad diff, a baseline that doesn't pass): a
 survivor is a test missing, or an equivalent mutant a `// mutant-skip:` names with why. A timeout is reported separately. Required replays fail without a recorded catch. In GitHub Actions each is annotated on its line and written
 to the step summary.
@@ -57,7 +57,7 @@ except ImportError:
 TESTED = {0, 2, 3}
 # Optional per-crate extra nextest arguments when no explicit --test-filter is provided
 SUITE_ARGS = {}
-# Internal v2 layered crates whose mutants are tested against BOTH their own crate suite AND downstream DST/E2E suites
+# Internal layered crates whose mutants are tested against BOTH their own crate suite AND downstream DST/E2E suites
 LAYERED_TEST_PACKAGES = {
     "elmdb-storage": ("elmdb-sim", "elmdb-hardwood", "elmdb"),
     "elmdb-os": ("elmdb",),

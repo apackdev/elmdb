@@ -381,11 +381,12 @@ impl FilterField<'_> {
         if matches!(value, CanonicalValue::Null) || self.kinds().any(|kind| can_bound(kind, &value)) {
             return Ok(value);
         }
-        let has_order = |v| !matches!(v, &FieldKind::Bytes | &FieldKind::List(_) | &FieldKind::Object);
+        let has_order =
+            |v| !matches!(v, &FieldKind::Bytes | &FieldKind::List(_) | &FieldKind::Object | &FieldKind::Ref { .. });
         let note = if self.kinds().any(has_order) && !matches!(self.kind, FieldKind::Any) {
             ""
         } else {
-            "; a range compares only strings, numbers, booleans, timestamps and refs"
+            "; a range compares only strings, numbers, booleans and timestamps"
         };
         Err(self.unexpected(ErrorCode::InvalidArgument, given, note))
     }
@@ -472,8 +473,8 @@ fn can_bound(kind: &FieldKind, value: &CanonicalValue) -> bool {
         }
         V::Bool(_) => matches!(kind, FieldKind::Boolean | FieldKind::Any),
         V::Timestamp { .. } => matches!(kind, FieldKind::Timestamp | FieldKind::Any),
-        V::EntityRef(_) | V::DanglingRef(_) => matches!(kind, FieldKind::Ref { .. }),
-        V::Null | V::Bytes(_) | V::Array(_) | V::Object(_) => false,
+        // References sort by the age of their targets, which no row shows.
+        V::Null | V::EntityRef(_) | V::DanglingRef(_) | V::Bytes(_) | V::Array(_) | V::Object(_) => false,
     }
 }
 
@@ -810,6 +811,29 @@ impl<'a> LiteralCursor<'a> {
             Some(k) => coerce_json_for_field(json_val, k, resolve_ext_id),
             None => json_to_canonical(json_val),
         }
+    }
+
+    /// Reads the value that the last row of a page shows for the field that sorts the rows.
+    ///
+    /// A row shows a reference and a bare ID alike, but the two sort apart. Which one it has, only its `stored`
+    /// value tells. A row that shows something else by now gives no answer, and the ID counts as a reference.
+    pub(super) fn last_value<F, S>(
+        &mut self,
+        json: &serde_json::Value,
+        kind: Option<&FieldKind>,
+        resolve_ext_id: &mut F,
+        stored: S,
+    ) -> Result<CanonicalValue>
+    where
+        F: FnMut(&str) -> Result<Option<EntityKey>>,
+        S: FnOnce() -> Result<Option<CanonicalValue>>,
+    {
+        let given = self.next_literal(json);
+        let live = self.coerce(json, kind, resolve_ext_id)?;
+        let Some(kind) = kind.filter(|kind| kind.contains_ref()) else { return Ok(live) };
+        let bare = given.coerce(kind, &mut |_| Ok(None))?;
+        let stored = stored()?.filter(|stored| elmdb_query::shows_same_ids(stored, &live, &bare));
+        Ok(stored.unwrap_or(live))
     }
 
     pub(super) fn skip_one(&mut self) -> Result<()> {

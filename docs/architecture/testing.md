@@ -69,9 +69,9 @@ journal recovery and interactions among processes need separate tests against Ha
   recovery of missing or empty targets, ambiguous ownership and complete-file dump publication.
 - [Backup fidelity](../../crates/elmdb/tests/backup_fidelity.rs) covers open readers and values hidden by
   schema changes. [Replacement tests](../../crates/elmdb-hardwood/tests/replace_and_backup.rs) exercise
-  atomic tree replacement and write fencing. [The facade suite](../../crates/elmdb/tests/e2e.rs)
-  retains its historical filename and runs on Hardwood. [CLI tests](../../crates/elmdb-cli/tests/cli.rs)
-  cover inspect, check, rebuild, backup, dump and load.
+  atomic tree replacement and write fencing. [The facade suite](../../crates/elmdb/tests/e2e.rs) calls
+  `Database` as an app does. [CLI tests](../../crates/elmdb-cli/tests/cli.rs) cover inspect, check, rebuild,
+  backup, dump and load.
 
 ## Concurrency models (Loom & Shuttle)
 
@@ -154,9 +154,10 @@ The Linux `repo` job also runs two independent controls.
 ## Sanitizers (Miri, ASan, UBSan)
 
 `.github/workflows/sanitizers.yml` runs weekly and on dispatch:
-- Nightly **Miri** on pure-Rust unit tests across `elmdb-wire`, `elmdb-storage`, `elmdb-projections`, `elmdb-vec`,
-  `elmdb-query`, `elmdb-invalidation` (unit tests + sans-I/O scheduler suite), and `elmdb-sim` without crossing
-  zstd C FFI.
+- Nightly **Miri** on pure-Rust unit tests, with one job for each of `elmdb-wire`, `elmdb-storage`,
+  `elmdb-projections`, `elmdb-vec`, `elmdb-query`, `elmdb-invalidation` (unit tests + sans-I/O scheduler suite) and
+  `elmdb-sim`. Miri can't run C, so nothing is compressed with zstd there. A test that goes on for five minutes ends
+  there and counts as passed (`miri` in `.config/nextest.toml`).
 - Nightly Linux **ASan + UBSan** (`CC=clang`) across Rust and the bundled C library (`zstd-sys`).
 
 ## Fuzzing
@@ -172,7 +173,7 @@ assertions and overflow checks.
 | `fuzz_projection_codecs` | Value index keys, covering values and page cursors. Text input also goes through the text and trigram analyzers. |
 | `fuzz_protocol_coerce` | JSON values and query specifications against a schema with every field kind |
 | `fuzz_dump_load` | The dump parser and its value conversion |
-| `fuzz_query_equivalence` | Queries over a small database, which must give the same answer optimized and unoptimized |
+| `fuzz_query_equivalence` | Queries over a small database, some of it in the trash, which must give the same answer optimized and unoptimized |
 
 A run starts from the inputs that the last run on `main` kept (its `fuzz-corpus-<target>` artifact). A crash, or an input
 that takes a minute, fails the job and uploads the input as `fuzz-crash-<target>-attempt-<n>`. Pass that file to
@@ -329,7 +330,7 @@ above for current recovery evidence.
 
 - [Opt-in diagnostics](../../crates/elmdb/src/diagnostics.rs) emit one span per write, transaction or
   rebuild. Fields include outcome, elapsed time, error code and, where applicable, the durability flag
-  or index name. The `growths` field is omitted at zero. Entity values, IDs, query payloads and
+  or index name. Entity values, IDs, query payloads and
   filesystem paths stay out of these spans.
 - **Zero-cost default builds:** `cargo xtask check-diagnostics-off` proves default workspace builds do not depend on
   `tracing` in `elmdb`.
@@ -353,7 +354,8 @@ above for current recovery evidence.
 
 - On pull requests with code changes, `ci.yml` runs Linux checks (`checks`, `heap`, `repo`, `loom`,
   `shuttle`), macOS arm64 and Windows x64 via `platforms.yml`, and `@elmdb/ears` on Linux x64,
-  macOS arm64 and Windows x64. The aggregate check is `ci-pass`.
+  macOS arm64 and Windows x64. On a pull request with documentation alone, it runs what reads that (`docs`):
+  `cargo xtask check-docs`, the README examples and the packed package. The aggregate check is `ci-pass`.
 - **`full.yml`** runs the remaining five shipping targets beyond `ci.yml`'s fast tier (Linux glibc x64/arm64 and macOS
   x64 via `platforms.yml` across Node 22.17.0, Node 24, and Electron 37.2.4 via `scripts/runtime-binding.cjs`, plus
   Linux musl x64/arm64 inside `node:24-alpine`). The full tier also runs the deep oracles, Callgrind

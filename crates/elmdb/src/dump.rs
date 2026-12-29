@@ -24,6 +24,7 @@ use elmdb_wire::{EntityTarget, WireOp};
 use serde::{Deserialize, Serialize};
 
 use crate::db::{Database, OpenOptions, TransactOptions};
+use crate::fs_publish::PublishRun;
 use crate::protocol::{DumpReport, FieldDefinition, Schema, compiled_to_protocol_schema, field_kind_to_spec};
 #[cfg(test)]
 use crate::protocol::{FieldSpec, ProtocolCardinality};
@@ -118,8 +119,9 @@ impl DumpValue {
     }
 }
 
+// A key that nobody reads is an error: it is a damaged name, and what it held would be lost.
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DumpEntity {
     key: u64,
     id: String,
@@ -137,7 +139,7 @@ struct DumpEntity {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DumpRelation {
     key: u64,
     rel_kind: String,
@@ -150,7 +152,7 @@ struct DumpRelation {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DumpEmbedding {
     index: String,
     id: String,
@@ -162,7 +164,7 @@ struct DumpEmbedding {
 
 /// A vector index that is no longer declared but whose embeddings are still stored.
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DumpRetainedVectors {
     type_name: String,
     name: String,
@@ -172,7 +174,7 @@ struct DumpRetainedVectors {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DumpCursor {
     name: String,
     version: u32,
@@ -180,7 +182,7 @@ struct DumpCursor {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DumpPayload<E = Vec<DumpEntity>, R = Vec<DumpRelation>, V = Vec<DumpEmbedding>> {
     format_version: u32,
     schema: Schema,
@@ -219,17 +221,19 @@ pub fn dump(db: &Database, target: impl AsRef<Path>) -> Result<DumpReport> {
         ));
     }
     let parent = crate::fs_publish::parent_dir(target);
-    let (file, report) = db.with_dump_snapshot(|ro, schema, dbs| {
+    let (run, file, report) = db.with_dump_snapshot(|ro, schema, dbs| {
         fs::create_dir_all(parent).map_err(dump_io)?;
-        let mut file = tempfile::Builder::new().prefix(".elmdb-dump-tmp-").tempfile_in(parent).map_err(dump_io)?;
+        let run = PublishRun::acquire_for_file(target)?;
+        let mut file = tempfile::NamedTempFile::new_in(run.path()).map_err(dump_io)?;
         let mut writer = BufWriter::new(file.as_file_mut());
         let report = write_snapshot(ro, schema, dbs, &mut writer)?;
         writer.flush().map_err(dump_io)?;
         drop(writer);
-        Ok((file, report))
+        Ok((run, file, report))
     })?;
     file.as_file().sync_all().map_err(dump_io)?;
     crate::fs_publish::atomic_publish_file_no_overwrite(file.into_temp_path(), target)?;
+    run.finish();
     Ok(report)
 }
 
@@ -477,7 +481,8 @@ pub fn load(dump_file: impl AsRef<Path>, target_dir: impl AsRef<Path>) -> Result
         }
     }
 
-    let file = fs::File::open(dump_file).map_err(dump_io)?;
+    let file = fs::File::open(dump_file)
+        .map_err(|e| ElmdbError::new(ErrorCode::Io, format!("cannot open dump file '{}': {e}", dump_file.display())))?;
     // A dump of another version can have another shape, so its version explains why it does not parse.
     let mut payload = stage_dump(&file).map_err(|err| unsupported_version(&file).unwrap_or(err))?;
     check_dump_version(payload.format_version)?;
@@ -501,7 +506,8 @@ pub fn load(dump_file: impl AsRef<Path>, target_dir: impl AsRef<Path>) -> Result
 
     let parent = crate::fs_publish::parent_dir(target_dir);
     fs::create_dir_all(parent).map_err(|e| ElmdbError::new(ErrorCode::Io, e.to_string()))?;
-    let staging = tempfile::Builder::new().prefix(".elmdb-load-tmp-").tempdir_in(parent).map_err(dump_io)?;
+    let run = PublishRun::acquire(target_dir)?;
+    let staging = tempfile::tempdir_in(run.path()).map_err(dump_io)?;
 
     // Assemble and compile the exact target `CompiledSchema` once up front — preserving both
     // active constraints from `payload.schema` and exact archived type/field/relation constraints
@@ -642,6 +648,7 @@ pub fn load(dump_file: impl AsRef<Path>, target_dir: impl AsRef<Path>) -> Result
 
     crate::fs_publish::atomic_publish_dir_new(staging.path(), target_dir)?;
     let _ = staging.keep();
+    run.finish();
 
     Ok(DumpReport {
         entities: payload.entities.count,
@@ -736,6 +743,136 @@ mod stage1c2b_dump_tests {
         assert!(current.contains("expected an array of dump records"), "{current}");
         assert!(refusal(r#"{"entities":[]}"#).contains("invalid dump file"));
         assert!(refusal(r#"{"formatVersion":99,"#).contains("invalid dump file"));
+    }
+
+    /// Every record of a dump, with every key it can have.
+    fn full_dump(dir: &Path) -> serde_json::Value {
+        let db = Database::open(dir.join("src"), OpenOptions::default()).unwrap();
+        let schema = |indexes: serde_json::Value| -> Schema {
+            serde_json::from_value(serde_json::json!({
+                "types": {
+                    "Doc": {
+                        "fields": { "title": { "type": "string" }, "note": { "type": "string", "optional": true } },
+                        "indexes": indexes,
+                        "additionalFields": true,
+                        "shortCode": "DOC"
+                    },
+                    "Old": { "fields": { "x": { "type": "string", "optional": true } } }
+                },
+                "relations": { "cites": { "weighted": true } }
+            }))
+            .unwrap()
+        };
+        let vector = |name: &str| (name.to_owned(), serde_json::json!({"kind":"vector","fields":["title"],"dims":2}));
+        db.set_schema(&schema([vector("kept"), vector("emb")].into_iter().collect())).unwrap();
+        let text = |s: &str| CanonicalValue::String(s.into());
+        let create = |id: Option<&str>| WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: id.map(str::to_owned),
+            fields: vec![("title".into(), text("a")), ("more".into(), text("undeclared"))],
+        };
+        let target = |id: &str| EntityTarget::ExternalId(id.into());
+        let link = WireOp::Link {
+            source: target("d"),
+            rel_kind: "cites".into(),
+            target: target("e"),
+            weight: Some(2.0f64.to_bits()),
+            info: Some(CanonicalValue::Object(vec![("page".into(), CanonicalValue::Int(3))])),
+        };
+        db.execute_batch(&[create(Some("d")), create(Some("e")), create(None), link]).unwrap();
+        db.execute_batch(&[WireOp::Trash { target: target("e") }]).unwrap();
+        for index in ["kept", "emb"] {
+            db.set_embeddings(index, "d", &[vec![1.0, 0.0]]).unwrap();
+        }
+        db.set_schema(&schema([vector("emb")].into_iter().collect())).unwrap();
+        db.set_counter("jobs", 4).unwrap();
+        db.transact_scoped(TransactOptions::default(), || {
+            let spec = CursorAdvanceSpec {
+                position: CursorPositionTarget::ThisCommit,
+                pass: CursorPassTarget::None,
+                version: 1,
+            };
+            db.advance_cursor("seen", None, &spec)
+        })
+        .unwrap();
+        let file = dir.join("dump.json");
+        dump(&db, &file).unwrap();
+        serde_json::from_slice(&fs::read(file).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_damaged_key_of_a_dump_is_an_error_and_not_a_value_less() {
+        use serde_json::Value;
+        // Each key that elmdb chose, as the path to it. The keys of these objects are names of the database instead.
+        fn paths(value: &Value, at: &str, out: &mut Vec<String>) {
+            let named = ["/fields", "/extra", "/counters", "/autoIdHwms", "/types", "/relations", "/indexes"];
+            match value {
+                Value::Object(entries) => {
+                    for (key, inner) in entries {
+                        let path = format!("{at}/{key}");
+                        if !(named.iter().any(|name| at.ends_with(name))) {
+                            out.push(path.clone());
+                        }
+                        paths(inner, &path, out);
+                    }
+                }
+                Value::Array(items) => {
+                    (0..).zip(items).for_each(|(i, item): (usize, _)| paths(item, &format!("{at}/{i}"), out))
+                }
+                _ => {}
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let whole = full_dump(dir.path());
+        let mut found = Vec::new();
+        paths(&whole, "", &mut found);
+        let seen = |key: &str| found.iter().any(|path| path.ends_with(key));
+        for key in
+            ["/extra", "/info", "/createdAtMs", "/trashedAtMs", "/retained", "/caughtUp", "/counters", "/autoIdHwms"]
+        {
+            assert!(seen(key), "no {key} in {whole:#}");
+        }
+
+        assert!(parse_dump(whole.to_string().as_bytes()).is_ok());
+        for path in found {
+            let mut damaged = whole.clone();
+            let (parent, key) = path.rsplit_once('/').unwrap();
+            let entries = damaged.pointer_mut(parent).unwrap().as_object_mut().unwrap();
+            let value = entries.shift_remove(key).unwrap();
+            entries.insert(format!("{}~", &key[..key.len() - 1]), value);
+            assert!(parse_dump(damaged.to_string().as_bytes()).is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn load_refuses_an_undeclared_value_that_has_the_name_of_a_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut payload = full_dump(dir.path());
+        let file = dir.path().join("dump.json");
+        let mut load_with = |name: &str, target: &str| {
+            let extra = payload["entities"][0]["extra"].as_object_mut().unwrap();
+            extra.insert(name.into(), serde_json::json!({"t":"string","v":"b"}));
+            fs::write(&file, payload.to_string()).unwrap();
+            load(&file, dir.path().join(target))
+        };
+        load_with("free", "good").unwrap();
+        let loaded = Database::open(dir.path().join("good"), OpenOptions::default()).unwrap();
+        assert!(loaded.check(None).unwrap().clean);
+        // One field the entity has and one that it lacks
+        for field in ["title", "note"] {
+            let refused = load_with(field, field).unwrap_err();
+            assert_eq!(refused.code, ErrorCode::ValidationFailed);
+            assert!(refused.message.contains(&format!("'{field}'")) && refused.message.contains("'d'"), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn load_names_the_file_that_it_cannot_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let refused = load(dir.path().join("missing.json"), dir.path().join("loaded")).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Io);
+        assert!(refused.message.contains("missing.json"), "{}", refused.message);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]

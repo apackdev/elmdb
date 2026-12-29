@@ -343,9 +343,7 @@ pub enum IndexKind {
         fields: Vec<FieldId>,
         unique: bool,
         store_ext_id: bool,
-        #[serde(default)]
         include: Vec<FieldId>,
-        #[serde(default)]
         preview_field: Option<(FieldId, u16)>,
     },
     Order {
@@ -540,10 +538,6 @@ impl TypeFieldLookup {
     }
 }
 
-fn yes() -> bool {
-    true
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TypeDef {
     pub id: TypeId,
@@ -551,7 +545,6 @@ pub struct TypeDef {
     pub archived: bool,
     pub additional_fields: bool,
     /// Whether `additional_fields` was ever on, so that stored entities may hold undeclared values.
-    #[serde(default = "yes")]
     pub may_hold_extras: bool,
     pub short_code: Option<String>,
     pub change_order: bool,
@@ -912,6 +905,13 @@ impl CompiledSchema {
             .get(usize::from(id.0))
             .and_then(|slot| *slot)
             .and_then(|nz| self.types.get((nz.get() - 1) as usize))
+    }
+
+    /// Whether `name` is `<type>.<index>` of `def`. Both parts may hold dots, so `name` alone does not show where one ends.
+    pub fn qualifies(&self, def: &IndexDef, name: &str) -> bool {
+        self.type_by_id(def.type_id)
+            .and_then(|tdef| name.strip_prefix(tdef.name.as_str())?.strip_prefix('.'))
+            .is_some_and(|index| index == def.name)
     }
 
     pub fn relation_by_name(&self, name: &str) -> Option<&RelKindDef> {

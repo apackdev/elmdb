@@ -18,6 +18,4 @@ pub use value::{
     decode_value, decode_value_budgeted, decode_value_ref, encode_numeric_index_key, encode_numeric_index_key_total,
     encode_value, encode_value_if_at_most, encoded_value_len_capped, skip_value, type_rank,
 };
-pub use wire::{
-    CommitReturnFlags, DecodedBatch, EntityTarget, MAX_WIRE_BATCH_BYTES, WireOp, decode_batch, encode_batch,
-};
+pub use wire::{EntityTarget, MAX_WIRE_BATCH_BYTES, MAX_WIRE_BATCH_VALUES, WireOp, decode_batch, encode_batch};

@@ -24,7 +24,7 @@
 //!   which only its `diagnostics` feature may make it do.
 //! - `check-leiden-serial`: fails when the workspace builds `leiden-rs` with any feature, `rayon` among them, whose
 //!   parallel moves would make a partition depend on the threads' timing rather than on its seed alone.
-//! - `check-sync`: fails when v2 engine crate code outside `elmdb-storage/src/locks.rs` locks, waits or keeps per-thread
+//! - `check-sync`: fails when engine crate code outside `elmdb-storage/src/locks.rs` locks, waits or keeps per-thread
 //!   state through `std` or `parking_lot` directly rather than through `elmdb-storage::locks`, unless the file is listed
 //!   in `UNMODELLED` with its reason; a listed file that no longer does is stale.
 //! - `check-commits`: fails when non-test code under `crates/` reintroduces raw `commit_raw` or

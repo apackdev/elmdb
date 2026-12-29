@@ -28,7 +28,7 @@ fn insert(db: &Database, i: usize) -> Seq {
             fields: vec![("body".into(), CanonicalValue::Bytes(Vec::new()))],
         }])
         .unwrap();
-    u64_to_seq(result.commit_seq)
+    u64_to_seq(result.commit_seq.unwrap())
 }
 
 fn pin(db: &Database) -> ChangedPosition {
@@ -191,7 +191,7 @@ fn abandoned_cursor_keeps_the_exact_floor_and_its_continuations() {
                 fields: vec![("body".into(), CanonicalValue::Bytes(body.clone()))],
             })
             .collect();
-        u64_to_seq(db.execute_batch(&ops).unwrap().commit_seq)
+        u64_to_seq(db.execute_batch(&ops).unwrap().commit_seq.unwrap())
     };
     let first = batch(1);
     batch(2);

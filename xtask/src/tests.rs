@@ -3,7 +3,8 @@ use crate::docs::{find_broken_doc_refs, verify_model_parity};
 use crate::mutants::{Skip, exclude_res, skips_in, stale_exclusions, with_skips};
 use crate::packaging::{
     advisory_database_unreachable, check_deny, check_workspace_deps, direct_dependencies, lmdb_crates,
-    platform_package_mismatches, target_parity_mismatches, verify_no_failpoints_in_tree, version_mismatches,
+    platform_package_mismatches, stale_collator_stamp, target_parity_mismatches, verify_no_failpoints_in_tree,
+    version_mismatches,
 };
 use crate::rust_scan::{strip_cfg_test_items, strip_comments_and_strings};
 use crate::sync::{UNMODELLED, check_sync, locks_outside_sync, unmodelled_files, unmodelled_sync_primitives};
@@ -32,6 +33,16 @@ fn the_pair_is_held_to_the_workspace_version_and_the_peer_to_exactly_it() {
         version_mismatches("[workspace.package]\nedition = \"2024\"\n", &binding, &ears("0.1.0", "0.1.0".into()));
     assert_eq!(unversioned.len(), 1);
     assert!(unversioned[0].contains("holds no `version"), "{unversioned:?}");
+}
+
+#[test]
+fn the_stamp_of_order_indexes_names_the_locked_collator() {
+    let lock = "[[package]]\nname = \"icu_collator\"\nversion = \"2.4.0\"\n\n[[package]]\nname = \"icu_collator_data\"\nversion = \"9.0.0\"\n";
+    let order = |version: &str| format!("concat!(\"icu_collator-{version}-cldr-\", icu_collator_data::cldr_tag!())");
+    assert_eq!(stale_collator_stamp(lock, &order("2.4.0")), None);
+    for (lock, version) in [(lock, "2.3.0"), (lock, "9.0.0"), ("", "2.4.0")] {
+        assert!(stale_collator_stamp(lock, &order(version)).is_some(), "{version}");
+    }
 }
 
 #[test]

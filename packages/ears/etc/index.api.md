@@ -82,7 +82,7 @@ export { BatchSlot }
 export interface BatchWriter {
     create(typeName: string, fields: Record<string, unknown>, externalId?: string): BatchSlot;
     destroy(target: EntityTarget): this;
-    encode(returnFlags?: number): Uint8Array;
+    encode(): Uint8Array;
     readonly length: number;
     link(source: EntityTarget, relKind: string, target: EntityTarget, opts?: LinkOptions): this;
     patch(target: EntityTarget, fields: Record<string, unknown>): this;
@@ -469,7 +469,7 @@ export type EdgeDirection = 'out' | 'in' | 'both';
 export type EmbeddingVector = readonly number[] | Float32Array;
 
 // @public
-export function encodeBatch(fn: (batch: BatchWriter) => void, returnFlags?: number): Uint8Array;
+export function encodeBatch(fn: (batch: BatchWriter) => void): Uint8Array;
 
 // @public
 export interface EntityDeltaEvent {
@@ -477,6 +477,9 @@ export interface EntityDeltaEvent {
     readonly op: 'create' | 'update' | 'trash' | 'restore' | 'destroy';
     readonly typeName: string;
 }
+
+// @public
+export type EntityFieldFilter<TResult extends EntityRow, TField extends EntityFieldKey<TResult>> = WhereInput<TResult extends EntityRow ? (TField extends keyof TResult['fields'] ? TResult['fields'][TField] : never) : never>;
 
 // @public
 export type EntityFieldKey<TResult extends EntityRow> = TResult extends EntityRow ? Extract<keyof TResult['fields'], string> : never;
@@ -508,22 +511,34 @@ export { ErrorCode }
 export { FieldDefinition }
 
 // @public
-export interface FieldPredicate {
-    readonly contains?: string;
-    readonly eq?: unknown;
-    readonly gt?: unknown;
-    readonly gte?: unknown;
-    readonly in?: readonly unknown[];
+export interface FieldPredicate<TValue = unknown> {
+    readonly contains?: FilterText<TValue | ListItem<TValue>>;
+    readonly eq?: FilterValue<TValue> | null;
+    readonly gt?: FilterBound<TValue>;
+    readonly gte?: FilterBound<TValue>;
+    readonly in?: readonly (FilterValue<TValue> | null)[];
     readonly isNull?: boolean;
     readonly isPresent?: boolean;
-    readonly lt?: unknown;
-    readonly lte?: unknown;
-    readonly ne?: unknown;
-    readonly regex?: string;
-    readonly startsWith?: string;
+    readonly lt?: FilterBound<TValue>;
+    readonly lte?: FilterBound<TValue>;
+    readonly ne?: FilterValue<TValue> | null;
+    readonly regex?: FilterText<TValue | ListItem<TValue>>;
+    readonly startsWith?: FilterText<TValue>;
 }
 
 export { FieldSpec }
+
+// @public
+export type FilterBound<TValue> = unknown extends TValue ? unknown : (TValue extends string | number | bigint | boolean | Date ? FilterValue<TValue> : never) | null;
+
+// @public
+export type FilterText<TValue> = unknown extends TValue ? string : TValue extends string ? string : never;
+
+// @public
+export type FilterValue<TValue> = unknown extends TValue ? unknown : TValue extends string ? string : TValue extends number | bigint ? number | bigint : TValue extends boolean ? boolean : TValue extends Date ? Date | number | bigint | {
+    readonly ms: number | bigint;
+    readonly ns?: number;
+} : TValue extends Uint8Array ? Uint8Array | readonly number[] : TValue extends readonly (infer TItem)[] ? readonly (FilterValue<TItem> | null)[] : TValue extends object ? object : never;
 
 // @public
 export interface FuseOptions {
@@ -606,6 +621,9 @@ export interface LeidenOptions {
 export { LinkOptions }
 
 // @public
+export type ListItem<TValue> = TValue extends readonly (infer TItem)[] ? TItem : never;
+
+// @public
 export interface MinMaxResult<TValue = unknown> {
     readonly max: TValue | null;
     readonly min: TValue | null;
@@ -618,9 +636,24 @@ export { OpenOptions }
 export { OpenReport }
 
 // @public
+export type OptionalFieldKey<TFields extends object> = {
+    [K in keyof TFields]-?: {} extends Pick<TFields, K> ? K : undefined extends TFields[K] ? K : never;
+}[keyof TFields] & string;
+
+// @public
+export type OptionalOrUndefined<TFields extends object> = {
+    [K in keyof TFields]: {} extends Pick<TFields, K> ? TFields[K] | undefined : TFields[K];
+};
+
+// @public
 export interface OrderByOptions {
     readonly locale?: string;
 }
+
+// @public
+export type PartialOrUndefined<TFields extends object> = {
+    [K in keyof TFields]?: TFields[K] | undefined;
+};
 
 // @public
 export type PartialProjectedEntityRow<TResult extends EntityRow, TKey extends string = string> = TResult extends EntityRow ? Omit<TResult, 'fields'> & {
@@ -739,7 +772,7 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
     watchIds(callback: (ids: Array<TResult['id']>, watch: WatchHandle) => void, opts?: WatchOptions): WatchHandle;
     weakComponents(relKinds?: readonly string[]): QueryBuilder<EntityRow>;
     where(filter: QueryFilter): QueryBuilder<TResult>;
-    where(field: EntityFieldKey<TResult>, valueOrPredicate: WhereInput): QueryBuilder<TResult>;
+    where<TField extends EntityFieldKey<TResult>>(field: TField, valueOrPredicate: EntityFieldFilter<TResult, TField>): QueryBuilder<TResult>;
     whereAll(filters: readonly QueryFilter[]): QueryBuilder<TResult>;
     whereAny(filters: readonly QueryFilter[]): QueryBuilder<TResult>;
     whereNot(filter: QueryFilter): QueryBuilder<TResult>;
@@ -856,7 +889,7 @@ export interface SourceOptions {
 }
 
 // @public
-export type SyncCallback<T> = () => T & (T extends Promise<unknown> ? never : unknown);
+export type SyncCallback<T> = () => T & (0 extends 1 & T ? unknown : [Extract<T, PromiseLike<unknown>>] extends [never] ? unknown : never);
 
 // @public
 export function toEarsError(error: unknown, fallbackCode?: EarsErrorCode): EarsError;
@@ -873,20 +906,20 @@ export interface TransactReceipt<T = unknown> {
 
 // @public
 export interface TypedBatchWriter<TSchema extends EarsSchemaShape> {
-    create<TName extends EntityTypeName<TSchema>>(typeName: TName, fields: TSchema['entities'][TName], externalId?: EARS.UpsertId<NoInfer<TName>>): EARS.TypedBatchSlot<TName>;
+    create<TName extends EntityTypeName<TSchema>>(typeName: TName, fields: OptionalOrUndefined<TSchema['entities'][TName]>, externalId?: EARS.UpsertId<NoInfer<TName>>): EARS.TypedBatchSlot<TName>;
     destroy(target: EARS.EntityId<EntityTypeName<TSchema>> | EARS.TypedBatchSlot<EntityTypeName<TSchema>>): this;
     readonly length: number;
     link(source: EARS.EntityId<EntityTypeName<TSchema>> | EARS.TypedBatchSlot<EntityTypeName<TSchema>>, relKind: RelationKindName<TSchema>, target: EARS.EntityId<EntityTypeName<TSchema>> | EARS.TypedBatchSlot<EntityTypeName<TSchema>>, opts?: LinkOptions): this;
-    patch<TName extends EntityTypeName<TSchema>>(target: EARS.EntityId<TName> | EARS.TypedBatchSlot<TName>, fields: Partial<TSchema['entities'][TName]>): this;
+    patch<TName extends EntityTypeName<TSchema>>(target: EARS.EntityId<TName> | EARS.TypedBatchSlot<TName>, fields: PartialOrUndefined<TSchema['entities'][TName]>): this;
     restore(target: EARS.EntityId<EntityTypeName<TSchema>> | EARS.TypedBatchSlot<EntityTypeName<TSchema>>): this;
     trash(target: EARS.EntityId<EntityTypeName<TSchema>> | EARS.TypedBatchSlot<EntityTypeName<TSchema>>): this;
     unlink(source: EARS.EntityId<EntityTypeName<TSchema>> | EARS.TypedBatchSlot<EntityTypeName<TSchema>>, relKind: RelationKindName<TSchema>, target: EARS.EntityId<EntityTypeName<TSchema>> | EARS.TypedBatchSlot<EntityTypeName<TSchema>>): this;
     unlinkAll(source: EARS.EntityId<EntityTypeName<TSchema>> | EARS.TypedBatchSlot<EntityTypeName<TSchema>>): this;
     unlinkAll(source: EARS.EntityId<EntityTypeName<TSchema>> | EARS.TypedBatchSlot<EntityTypeName<TSchema>>, relKind: RelationKindName<TSchema>): this;
-    unset<TName extends EntityTypeName<TSchema>>(target: EARS.EntityId<TName> | EARS.TypedBatchSlot<TName>, fields: ReadonlyArray<Extract<keyof TSchema['entities'][TName], string>>): this;
+    unset<TName extends EntityTypeName<TSchema>>(target: EARS.EntityId<TName> | EARS.TypedBatchSlot<TName>, fields: ReadonlyArray<OptionalFieldKey<TSchema['entities'][TName]>>): this;
     upsert<TName extends EntityTypeName<TSchema>>(typeName: TName, row: {
         readonly id: EARS.UpsertId<NoInfer<TName>>;
-    } & Omit<Partial<TSchema['entities'][TName]>, 'id'>): this;
+    } & Omit<PartialOrUndefined<TSchema['entities'][TName]>, 'id'>): this;
 }
 
 // @public
@@ -897,7 +930,7 @@ export interface TypedEars<TSchema extends EarsSchemaShape> {
     readonly admin: () => EarsAdmin;
     batch(fn: (batch: TypedBatchWriter<TSchema>) => void): BatchResult;
     beforeCommit(typeNames: readonly EntityTypeName<TSchema>[] | null, callback: TypedBeforeCommitHook<TSchema>): () => void;
-    create<TName extends EntityTypeName<TSchema>>(typeName: TName, fields: TSchema['entities'][TName], externalId?: EARS.UpsertId<NoInfer<TName>>): EARS.EntityId<TName>;
+    create<TName extends EntityTypeName<TSchema>>(typeName: TName, fields: OptionalOrUndefined<TSchema['entities'][TName]>, externalId?: EARS.UpsertId<NoInfer<TName>>): EARS.EntityId<TName>;
     destroy(id: EARS.EntityId<EntityTypeName<TSchema>>): BatchResult;
     readonly engine: () => EarsEngine;
     get<TName extends EntityTypeName<TSchema>>(id: EARS.EntityId<TName>): TypedEntityRow<TSchema, TName> | null;
@@ -907,7 +940,7 @@ export interface TypedEars<TSchema extends EarsSchemaShape> {
     lastCommit(): number;
     link(sourceId: EARS.EntityId<EntityTypeName<TSchema>>, relKind: RelationKindName<TSchema>, targetId: EARS.EntityId<EntityTypeName<TSchema>>, opts?: LinkOptions): BatchResult;
     nextCounter(name: string): number;
-    patch<TName extends EntityTypeName<TSchema>>(id: EARS.EntityId<TName>, fields: Partial<TSchema['entities'][TName]>): BatchResult;
+    patch<TName extends EntityTypeName<TSchema>>(id: EARS.EntityId<TName>, fields: PartialOrUndefined<TSchema['entities'][TName]>): BatchResult;
     readonly query: TypedQueryRoot<TSchema>;
     read<T>(fn: SyncCallback<T>): T;
     restore(id: EARS.EntityId<EntityTypeName<TSchema>>): BatchResult;
@@ -919,10 +952,10 @@ export interface TypedEars<TSchema extends EarsSchemaShape> {
     unlink(sourceId: EARS.EntityId<EntityTypeName<TSchema>>, relKind: RelationKindName<TSchema>, targetId: EARS.EntityId<EntityTypeName<TSchema>>): BatchResult;
     unlinkAll(sourceId: EARS.EntityId<EntityTypeName<TSchema>>): BatchResult;
     unlinkAll(sourceId: EARS.EntityId<EntityTypeName<TSchema>>, relKind: RelationKindName<TSchema>): BatchResult;
-    unset<TName extends EntityTypeName<TSchema>>(id: EARS.EntityId<TName>, fields: ReadonlyArray<Extract<keyof TSchema['entities'][TName], string>>): BatchResult;
+    unset<TName extends EntityTypeName<TSchema>>(id: EARS.EntityId<TName>, fields: ReadonlyArray<OptionalFieldKey<TSchema['entities'][TName]>>): BatchResult;
     upsert<TName extends EntityTypeName<TSchema>>(typeName: TName, row: {
         readonly id: EARS.UpsertId<NoInfer<TName>>;
-    } & Omit<Partial<TSchema['entities'][TName]>, 'id'>): BatchResult;
+    } & Omit<PartialOrUndefined<TSchema['entities'][TName]>, 'id'>): BatchResult;
     watch<T>(read: SyncCallback<T>, heard: (value: T, commit: number) => void): ClosureWatchHandle;
     readonly watches: () => WatchController;
 }
@@ -1019,6 +1052,6 @@ export interface WatchRowsOptions<TField extends string = string> extends WatchO
 export { WatchTick }
 
 // @public
-export type WhereInput = string | number | bigint | boolean | null | Uint8Array | Date | FieldPredicate;
+export type WhereInput<TValue = unknown> = Extract<string | number | bigint | boolean | Uint8Array | Date, FilterValue<TValue>> | null | FieldPredicate<TValue>;
 
 ```

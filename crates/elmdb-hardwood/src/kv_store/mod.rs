@@ -26,7 +26,7 @@ use crate::cursors::{
     CursorAdvanceSpec, DumpCursorEntry, StoredCursorValue, advance_cursor_in_unit, list_cursors_for_dump_snap,
     prune_feed_to_active_cursors_tx, read_cursor_snap, read_cursor_tx, reset_cursor_tx,
 };
-use crate::durability::DurabilityCallback;
+use crate::durability::{AbortedWaiters, DurabilityCallback, DurabilityWorker};
 use crate::error::HardwoodError;
 use crate::feed::{
     ChangedEntities, ChangedPosition, FeedDeltaEntry, changed_since_snap, changed_since_tx, write_feed_entries_tx,
@@ -272,6 +272,24 @@ impl HardwoodKvStore {
         self.actor.shutdown(budget);
     }
 
+    /// Closes as [`Self::close`] does if that takes no longer than `budget`. After that every durability wait that is left
+    /// settles as `Closed`, and the threads end by themselves once a write in another process no longer holds them up.
+    pub fn close_within(&self, budget: Option<Duration>) {
+        self.actor.shutdown_within(budget, false);
+    }
+
+    /// Makes the commits of this handle durable, or answers `None` if that takes longer than `budget`. It is for the last
+    /// sync before a close: the close itself syncs the commits made elsewhere if it need not wait for the writer lock.
+    pub fn sync_own(&self, budget: Option<Duration>) -> Result<Option<()>, StorageError> {
+        self.ensure_not_in_actor_read().map_err(StorageError::from)?;
+        let (tx, rx) = oneshot();
+        self.actor.cmd_queue.send(ActorCmd::SyncOwn { reply: tx })?;
+        match budget {
+            Some(budget) => rx.recv_within(budget)?.transpose(),
+            None => rx.recv()?.map(Some),
+        }
+    }
+
     /// True while this thread is delivering a callback that shutdown may need to join.
     pub fn in_callback(&self) -> bool {
         in_store_callback(self.actor.lock_scope)
@@ -505,13 +523,16 @@ impl HardwoodKvStore {
             let scope = self.actor.lock_scope;
             let guarded: DurabilityCallback = Box::new(move |result| run_store_callback(scope, || cb(result)));
             let spawn = || {
-                crate::durability::DurabilityWorker::spawn(
+                let queue = Arc::clone(&self.actor.cmd_queue);
+                DurabilityWorker::spawn(
                     self.actor.canonical_dir.clone(),
                     self.actor.test_no_sync,
                     Arc::clone(&self.actor.durability_sync_count),
+                    // A queue that is closed belongs to a database that has made its last sync.
+                    move |seq| drop(queue.send(ActorCmd::SyncOwnCommits { seq })),
                 )
             };
-            crate::durability::DurabilityWorker::enqueue(&mut slot, spawn, seq, guarded).err()
+            DurabilityWorker::enqueue(&mut slot, spawn, seq, guarded).err()
         };
         if let Some((cb, err)) = rejected {
             cb(Err(err));

@@ -1,7 +1,12 @@
 //! What a single write changes, and what it leaves alone.
 
+use std::sync::Arc;
+
 use elmdb::protocol::Schema;
-use elmdb::{CanonicalValue, Database, EntityTarget, ErrorCode, OpenOptions, WatchPolicy, WireOp};
+use elmdb::{
+    BeforeCommitHook, CanonicalValue, Database, EntityTarget, ErrorCode, OpenOptions, TransactOptions, TypeMask,
+    WatchPolicy, WireOp, encode_batch,
+};
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -58,12 +63,13 @@ fn a_write_that_changes_nothing_records_nothing() {
     .unwrap();
     db.register_query_watch(&notes, WatchPolicy::default(), 0).unwrap();
     let before = db.get_row("one").unwrap().unwrap();
-    let head = db.execute_batch(&[]).unwrap().commit_seq;
+    let head = db.last_commit().unwrap();
     std::thread::sleep(std::time::Duration::from_millis(5));
 
     let upsert = WireOp::Upsert { type_name: "Note".into(), external_id: "one".into(), fields: named(&one) };
     for op in [patch("one", &one), patch("one", &[]), upsert, unset("one", "absent")] {
-        assert_eq!(db.execute_batch(&[op]).unwrap().commit_seq, head);
+        assert_eq!(db.execute_batch(&[op]).unwrap().commit_seq, None);
+        assert_eq!(db.last_commit().unwrap(), head);
     }
     let after = db.get_row("one").unwrap().unwrap();
     assert_eq!((after.updated_at_ms, &after.fields), (before.updated_at_ms, &before.fields));
@@ -73,7 +79,7 @@ fn a_write_that_changes_nothing_records_nothing() {
     let invalid = db.execute_batch(&[patch("one", &[("score", text("high"))])]).unwrap_err();
     assert_eq!(invalid.code, ErrorCode::ValidationFailed);
     let mixed = [("body", text(&long)), ("mood", text("tense"))];
-    assert_eq!(db.execute_batch(&[patch("one", &mixed)]).unwrap().commit_seq, head + 1);
+    assert_eq!(db.execute_batch(&[patch("one", &mixed)]).unwrap().commit_seq, Some(head + 1));
     assert!(db.get_row("one").unwrap().unwrap().updated_at_ms > before.updated_at_ms);
     assert!(!db.watches_settled());
 }
@@ -218,4 +224,66 @@ fn a_plain_write_waits_for_a_schema_change_of_another_handle() {
         }
     });
     assert!(writes.check(None).unwrap().clean);
+}
+
+#[test]
+fn a_batch_reports_no_commit_unless_it_made_one() {
+    let (dir, db) = open_notes();
+    let score = |n| [("score", CanonicalValue::Int(n))];
+    let made = db.execute_batch(&[create("Note", "a", &score(1))]).unwrap();
+    assert_eq!((made.commit_seq, made.receipt.txnid > 0), (Some(db.last_commit().unwrap()), true));
+
+    // The newest commit is another writer's, so it says nothing about this batch.
+    let other = Database::open(dir.path(), OpenOptions { unsafe_test_no_sync: true, ..Default::default() }).unwrap();
+    other.execute_batch(&[create("Note", "b", &score(1))]).unwrap();
+    let same = [patch("a", &score(1))];
+    let nothing = db.execute_batch(&same).unwrap();
+    assert_eq!((nothing.commit_seq, nothing.receipt.txnid), (None, 0));
+    let nothing = db.execute_wire_batch(&encode_batch(&same)).unwrap();
+    assert_eq!((nothing.commit_seq, nothing.txnid), (None, 0));
+
+    let joined = db.transact_scoped_receipt(TransactOptions::default(), || db.execute_batch(&[patch("a", &score(2))]));
+    let joined = joined.unwrap();
+    assert_eq!((joined.value.commit_seq, joined.seq), (None, Some(db.last_commit().unwrap())));
+}
+
+#[test]
+fn a_nested_transaction_cannot_turn_the_hooks_off() {
+    let (_dir, db) = open_notes();
+    let off = || TransactOptions { run_before_commit: false, ..Default::default() };
+    let nested = db.transact_scoped(TransactOptions::default(), || db.transact_scoped(off(), || Ok(())));
+    assert_eq!(nested.unwrap_err().code, ErrorCode::InvalidArgument);
+    db.transact_scoped(off(), || db.transact_scoped(TransactOptions::default(), || Ok(()))).unwrap();
+}
+
+/// A hook gets whole rows, which an update only loads if a hook is there to read them.
+#[test]
+fn a_hook_is_registered_outside_a_transaction_and_sees_the_values_it_left_alone() {
+    let (_dir, db) = open_notes();
+    let long = "x".repeat(20_000);
+    db.execute_batch(&[create("Note", "a", &[("body", text(&long)), ("score", CanonicalValue::Int(1))])]).unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hook = || {
+        let seen = Arc::clone(&seen);
+        BeforeCommitHook {
+            wants: TypeMask::all(),
+            callback: Arc::new(move |ctx| {
+                for delta in ctx.entity_deltas() {
+                    seen.lock().unwrap().push(delta.after.as_ref().unwrap().fields.len());
+                }
+                Ok(())
+            }),
+        }
+    };
+    let update = |n| [patch("a", &[("score", CanonicalValue::Int(n))])];
+    let within = db.transact_scoped(TransactOptions::default(), || {
+        db.execute_batch(&update(2))?;
+        db.register_before_commit(hook())
+    });
+    assert_eq!(within.unwrap_err().code, ErrorCode::InvalidArgument);
+    assert_eq!(db.get_row("a").unwrap().unwrap().fields["score"], CanonicalValue::Int(1));
+
+    db.register_before_commit(hook()).unwrap();
+    db.execute_batch(&update(3)).unwrap();
+    assert_eq!(*seen.lock().unwrap(), [2]);
 }

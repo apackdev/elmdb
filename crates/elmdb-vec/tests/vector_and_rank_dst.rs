@@ -732,7 +732,7 @@ fn phase3_sq4_vs_sq8_size_and_acorn_filtered_recall_pre_and_post_50pct_churn() {
     // Clustered embeddings across 16 clusters (dims = 32, N = 2,400) so:
     // - SQ4 sub-DB bytes are significantly smaller than SQ8
     // - Exact-scan crossover triggers at low selectivity (0.5%, 5%, 10%, 50%)
-    // - ACORN 2-hop HNSW filtered beam triggers when `|allowed| > EXACT_SCAN_THRESHOLD (2048)`
+    // - The graph is searched with a filter when more pass it than that search would visit nodes (96%)
     // - 50% churn (1,200 tombstones without compaction) keeps recall@10 >= 92%!
     let dims = 32usize;
     let n = 2_400usize;
@@ -838,12 +838,12 @@ fn phase3_sq4_vs_sq8_size_and_acorn_filtered_recall_pre_and_post_50pct_churn() {
         };
 
         let all_live = vec![true; n];
-        // Unfiltered + 0.5%, 5%, 10%, 50%, 90% (90% has |allowed| = 2,160 > 2048 -> exercises ACORN 2-hop!)
+        // Unfiltered + 0.5%, 5%, 10%, 50%, 96% (of 2,304 that pass, a search visits at most 2,200 nodes)
         let r_unfiltered = measure_recall(None, &all_live);
         assert!(r_unfiltered >= 0.92, "{quant} unfiltered recall@10 {r_unfiltered:.3} < 0.92");
 
         for (label, stride, keep_mod) in
-            [("0.5%", 200usize, 1usize), ("5%", 20, 1), ("10%", 10, 1), ("50%", 2, 1), ("90%_acorn", 10, 9)]
+            [("0.5%", 200usize, 1usize), ("5%", 20, 1), ("10%", 10, 1), ("50%", 2, 1), ("96%_acorn", 25, 24)]
         {
             let allowed: FxHashSet<EntityKey> =
                 keys.iter().enumerate().filter(|&(i, _)| (i % stride) < keep_mod).map(|(_, &ek)| ek).collect();

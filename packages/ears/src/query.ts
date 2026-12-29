@@ -35,7 +35,7 @@ import {
 } from './options.ts';
 import type { WatchHandle, WatchOptions, WatchPump, UnindexedWalkWarning } from './watch.ts';
 
-const TYPED_ARRAY_PROTO = Object.getPrototypeOf(Uint8Array.prototype) as object;
+const TYPED_ARRAY_PROTO = Object.getPrototypeOf(Uint8Array.prototype) as Pick<Uint8Array, 'keys'>;
 const TYPED_ARRAY_TAG_GETTER = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, Symbol.toStringTag)?.get;
 const TYPED_ARRAY_BUFFER_GETTER = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, 'buffer')?.get;
 const TYPED_ARRAY_BYTE_OFFSET_GETTER = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, 'byteOffset')?.get;
@@ -78,6 +78,8 @@ function typedArrayMemory(value: unknown, tag: string): [ArrayBufferLike, number
     const buffer = TYPED_ARRAY_BUFFER_GETTER.call(value) as ArrayBufferLike;
     const byteOffset = TYPED_ARRAY_BYTE_OFFSET_GETTER.call(value) as number;
     const byteLength = TYPED_ARRAY_BYTE_LENGTH_GETTER.call(value) as number;
+    // Throws for a view that lies outside its buffer, which has shrunk or been transferred. Its length reads as 0.
+    if (byteLength === 0) TYPED_ARRAY_PROTO.keys.call(value);
     return [buffer, byteOffset, byteLength];
   } catch {
     return null;
@@ -199,6 +201,12 @@ export type EntityFieldValue<
   ? TField extends keyof TResult['fields'] ? NonNullable<TResult['fields'][TField]> : never
   : never;
 
+/** What `field` of the entities of a query can be filtered by. */
+export type EntityFieldFilter<
+  TResult extends EntityRow,
+  TField extends EntityFieldKey<TResult>,
+> = WhereInput<TResult extends EntityRow ? (TField extends keyof TResult['fields'] ? TResult['fields'][TField] : never) : never>;
+
 /** An embedding: one number for each of the vector index's `dims`. */
 export type EmbeddingVector = readonly number[] | Float32Array;
 
@@ -220,49 +228,76 @@ export interface SourceOptions {
 }
 
 /**
- * Ergonomic field filter operator shorthand accepted by `QueryBuilder.where(field, predicate)`. The operators given are
- * all required to match, and one that holds `undefined` throws.
+ * What a filter can compare a field with that holds `TValue`: any value of that kind. So any string will do for a field
+ * of certain strings or of references. A timestamp can be given in milliseconds, or as `{ ms, ns }`.
  */
-export interface FieldPredicate {
+export type FilterValue<TValue> =
+  unknown extends TValue ? unknown
+  : TValue extends string ? string
+  : TValue extends number | bigint ? number | bigint
+  : TValue extends boolean ? boolean
+  : TValue extends Date ? Date | number | bigint | { readonly ms: number | bigint; readonly ns?: number }
+  : TValue extends Uint8Array ? Uint8Array | readonly number[]
+  : TValue extends readonly (infer TItem)[] ? readonly (FilterValue<TItem> | null)[]
+  : TValue extends object ? object
+  : never;
+
+/** The bound of a range of the values that a field with `TValue` holds: `null`, which fits none, for one without an order. */
+export type FilterBound<TValue> =
+  unknown extends TValue ? unknown
+  : (TValue extends string | number | bigint | boolean | Date ? FilterValue<TValue> : never) | null;
+
+/** The operand of a filter by a part of a text, for a field that holds `TValue`: only one with strings has a text. */
+export type FilterText<TValue> =
+  unknown extends TValue ? string : TValue extends string ? string : never;
+
+/**
+ * Ergonomic field filter operator shorthand accepted by `QueryBuilder.where(field, predicate)`, for a field that holds
+ * `TValue`. The operators given are all required to match, and one that holds `undefined` throws.
+ *
+ * `gt`, `gte`, `lt` and `lte` compare strings, numbers, booleans and timestamps. On a field of references, bytes, lists
+ * or objects they throw `INVALID_ARGUMENT`.
+ */
+export interface FieldPredicate<TValue = unknown> {
   /** Equal to this value. */
-  readonly eq?: unknown;
+  readonly eq?: FilterValue<TValue> | null;
   /** Not equal to this value. */
-  readonly ne?: unknown;
+  readonly ne?: FilterValue<TValue> | null;
   /** Equal to one of these values. */
-  readonly in?: readonly unknown[];
+  readonly in?: readonly (FilterValue<TValue> | null)[];
   /** Greater than this value. */
-  readonly gt?: unknown;
+  readonly gt?: FilterBound<TValue>;
   /** Greater than or equal to this value. */
-  readonly gte?: unknown;
+  readonly gte?: FilterBound<TValue>;
   /** Less than this value. */
-  readonly lt?: unknown;
+  readonly lt?: FilterBound<TValue>;
   /** Less than or equal to this value. */
-  readonly lte?: unknown;
+  readonly lte?: FilterBound<TValue>;
   /** A string that starts with this one, in the same case. */
-  readonly startsWith?: string;
+  readonly startsWith?: FilterText<TValue>;
   /** A string that this one is part of in any case, or a list with such a string. */
-  readonly contains?: string;
+  readonly contains?: FilterText<TValue | ListItem<TValue>>;
   /**
    * A string that this regular expression matches, or a list with such a string. Case counts, unless it starts with
    * `(?i)`. It can't look ahead or behind, nor refer back to a group.
    */
-  readonly regex?: string;
+  readonly regex?: FilterText<TValue | ListItem<TValue>>;
   /** `true` for entities whose value is `null` or missing, `false` for the others. */
   readonly isNull?: boolean;
   /** `true` for entities with a value that is not `null`, `false` for the others. */
   readonly isPresent?: boolean;
 }
 
-/** Value or predicate shorthand accepted by `QueryBuilder.where(field, valueOrPredicate)`. */
-export type WhereInput =
-  | string
-  | number
-  | bigint
-  | boolean
+/** The items of `TValue` if it is a list. */
+export type ListItem<TValue> = TValue extends readonly (infer TItem)[] ? TItem : never;
+
+/**
+ * Value or predicate shorthand accepted by `QueryBuilder.where(field, valueOrPredicate)`, for a field that holds `TValue`.
+ */
+export type WhereInput<TValue = unknown> =
+  | Extract<string | number | bigint | boolean | Uint8Array | Date, FilterValue<TValue>>
   | null
-  | Uint8Array
-  | Date
-  | FieldPredicate;
+  | FieldPredicate<TValue>;
 
 /** Options for `QueryBuilder.search(...)` (BM25F full-text search). */
 export interface SearchOptions {
@@ -667,7 +702,7 @@ function normalizeQueryValue(
   throw new EarsError('INVALID_ARGUMENT', `Unsupported non-plain query value of type '${ctorName}'`);
 }
 
-function compileFieldPredicate(field: string, valueOrPredicate: WhereInput): QueryFilter {
+function compileFieldPredicate(field: string, valueOrPredicate: unknown): QueryFilter {
   if (valueOrPredicate === undefined) {
     throw new EarsError('INVALID_ARGUMENT', `Filter value for field '${field}' cannot be undefined`);
   }
@@ -798,7 +833,10 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
   /** Adds a raw `QueryFilter` AST or a `where(field, valueOrPredicate)` filter step. */
   where(filter: QueryFilter): QueryBuilder<TResult>;
   /** Keeps the entities whose `field` equals a value or fits a predicate such as `{ gte: 3, lt: 7 }`. */
-  where(field: EntityFieldKey<TResult>, valueOrPredicate: WhereInput): QueryBuilder<TResult>;
+  where<TField extends EntityFieldKey<TResult>>(
+    field: TField,
+    valueOrPredicate: EntityFieldFilter<TResult, TField>,
+  ): QueryBuilder<TResult>;
   /** Adds a negated filter step (`NOT filter`). */
   whereNot(filter: QueryFilter): QueryBuilder<TResult>;
   /** Adds a disjunctive filter step (`OR filters`). */
@@ -864,7 +902,10 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
   /** Top-K Adamic-Adar neighborhood similarity graph step (consume via `hits()` / `hitsAsync()`). */
   adamicAdar(seedId: string, topK: number, opts?: SimilarityOptions): QueryBuilder<EntityRow>;
 
-  /** Orders results by a field (with optional ICU collation `locale`). */
+  /**
+   * Orders results by a field (with optional ICU collation `locale`). A field of references has a stable order that keeps
+   * the entities with the same target together, but it is not the order of the IDs.
+   */
   orderBy(field: EntityFieldKey<TResult>, dir?: SortDirection, opts?: OrderByOptions): QueryBuilder<TResult>;
   /** Orders results by computed score (default `'desc'`). */
   orderByScore(dir?: SortDirection): QueryBuilder<TResult>;
@@ -902,8 +943,9 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
   filterLocal(predicate: (row: TResult) => boolean): QueryBuilder<TResult>;
 
   /**
-   * Compiles this builder into the wire `QuerySpec` without executing it. A query with a `filterLocal()` throws
-   * `INVALID_ARGUMENT`: a spec can't hold a function, and without it the query would match more.
+   * Compiles this builder into the wire `QuerySpec` without executing it. Without a `terminal` it asks for IDs. A `rows`
+   * terminal also gets the `preview()`s of this query, except for fields that its own `previewFields` has. A query with
+   * a `filterLocal()` throws `INVALID_ARGUMENT`: a spec can't hold a function, and without it the query would match more.
    */
   toSpec(terminal?: QueryTerminal, explain?: boolean): QuerySpec;
   /** Executes this query with `explain: true` and returns the full `QueryAnswer` including its plan. */
@@ -995,9 +1037,9 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
   sum(field: EntityFieldKey<TResult>): number;
   /** Computes numeric sum of `field` asynchronously. */
   sumAsync(field: EntityFieldKey<TResult>, opts?: AsyncQueryOptions): Promise<number>;
-  /** Computes `{ min, max }` of `field` synchronously. */
+  /** Computes `{ min, max }` of `field` synchronously. A field of references has neither, and throws `INVALID_ARGUMENT`. */
   minMax<TField extends EntityFieldKey<TResult>>(field: TField): MinMaxResult<EntityFieldValue<TResult, TField>>;
-  /** Computes `{ min, max }` of `field` asynchronously. */
+  /** Computes `{ min, max }` of `field` asynchronously. A field of references has neither, and throws `INVALID_ARGUMENT`. */
   minMaxAsync<TField extends EntityFieldKey<TResult>>(
     field: TField,
     opts?: AsyncQueryOptions,
@@ -1356,10 +1398,15 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     return last !== undefined && last.kind === 'orderSlice' && last.limit === 0;
   }
 
-  where(filterOrField: QueryFilter | string, valueOrPredicate?: WhereInput): QueryBuilder<TResult> {
+  where(filter: QueryFilter): QueryBuilder<TResult>;
+  where<TField extends EntityFieldKey<TResult>>(
+    field: TField,
+    valueOrPredicate: EntityFieldFilter<TResult, TField>,
+  ): QueryBuilder<TResult>;
+  where(filterOrField: QueryFilter | string, valueOrPredicate?: unknown): QueryBuilder<TResult> {
     const expr =
       typeof filterOrField === 'string'
-        ? compileFieldPredicate(filterOrField, valueOrPredicate as WhereInput)
+        ? compileFieldPredicate(filterOrField, valueOrPredicate)
         : copyQueryInput(filterOrField);
     return this.#withStep({ kind: 'filter', expr });
   }
@@ -1676,6 +1723,12 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     };
   }
 
+  /** `terminal`, with the previews of this query if it gives rows. */
+  #withPreviews(terminal: QueryTerminal | undefined): QueryTerminal | undefined {
+    if (terminal?.kind !== 'rows' || this.#previewFields === undefined) return terminal;
+    return { ...terminal, previewFields: { ...this.#previewFields, ...terminal.previewFields } };
+  }
+
   #canTriggerUnindexedWalk(): boolean {
     if (this.#warnUnindexedWalk === undefined || this.#source.kind === 'ids') return false;
     for (const step of this.#steps) {
@@ -1728,7 +1781,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     if (this.#localFilters.length > 0) {
       throw new EarsError('INVALID_ARGUMENT', 'toSpec() cannot be called after filterLocal(): a spec cannot hold its function');
     }
-    return this.#ownSpec(terminal, explain);
+    return this.#ownSpec(this.#withPreviews(terminal), explain);
   }
 
   #ownSpec(terminal?: QueryTerminal, explain?: boolean): QuerySpec {
@@ -1793,7 +1846,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
 
   explain(terminal?: QueryTerminal): QueryAnswer {
     const last = this.#steps[this.#steps.length - 1];
-    const effectiveTerminal = terminal ?? (isGraphAnalyzeStep(last) ? undefined : this.#rowsTerminal(undefined, 'explain()'));
+    const effectiveTerminal = this.#withPreviews(terminal ?? (isGraphAnalyzeStep(last) ? undefined : this.#rowsTerminal()));
     if (this.#localFilters.length === 0) return this.#run(effectiveTerminal, true);
     if (effectiveTerminal?.kind !== 'rows') {
       throw new EarsError('INVALID_ARGUMENT', 'filterLocal() requires a rows terminal for explain()');

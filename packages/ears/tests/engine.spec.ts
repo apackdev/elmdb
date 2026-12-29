@@ -898,7 +898,7 @@ describe('@elmdb/ears engine, batches, hooks, schema evolution & durability', ()
         throw new Error('then getter boom');
       },
     };
-    expect(() => engine.transact(() => throwingThen)).toThrowError(
+    expect(() => engine.transact((): unknown => throwingThen)).toThrowError(
       expect.objectContaining({ code: 'INVALID_ARGUMENT' }),
     );
   });

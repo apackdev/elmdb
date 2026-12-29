@@ -13,7 +13,8 @@ export type { EntityTarget, LinkOptions };
  * in the same batch can target without waiting for a commit.
  *
  * Each call encodes its values before it returns, so changing an object afterwards does not change the batch. A call
- * that throws adds nothing.
+ * that throws adds nothing. A batch holds at most 1,000,000 values, those inside lists and objects included, and 256 MiB.
+ * A call beyond that throws `RESOURCE_LIMIT`.
  */
 export interface BatchWriter {
   /**
@@ -54,7 +55,7 @@ export interface BatchWriter {
   /** The number of operations so far. */
   readonly length: number;
   /** The batch as bytes for `executeWireBatch()`. `engine.batch()` does this itself. */
-  encode(returnFlags?: number): Uint8Array;
+  encode(): Uint8Array;
 }
 
 const MAX_BATCH_INPUT_ARRAY_LEN = 1_000_000;
@@ -158,10 +159,8 @@ class WireBatchWriterImpl implements BatchWriter {
     return this.#inner.length;
   }
 
-  encode(returnFlags?: number): Uint8Array {
-    return wrapBuilderOp(() =>
-      returnFlags === undefined ? this.#inner.encode() : this.#inner.encode(returnFlags),
-    );
+  encode(): Uint8Array {
+    return wrapBuilderOp(() => this.#inner.encode());
   }
 }
 
@@ -170,8 +169,12 @@ export function createBatchWriter(): BatchWriter {
   return new WireBatchWriterImpl();
 }
 
-/** A synchronous operation cannot consume a Promise returned from its callback. */
-export type SyncCallback<T> = () => T & (T extends Promise<unknown> ? never : unknown);
+/** A callback that returns no promise, not even sometimes: a synchronous operation cannot wait for one. */
+export type SyncCallback<T> = () => T & (
+  0 extends 1 & T ? unknown // `any`, which may be anything
+  : [Extract<T, PromiseLike<unknown>>] extends [never] ? unknown
+  : never
+);
 
 // Browser-compatible. Checking before invocation stops declared async functions,
 // including bound callbacks, from scheduling writes beyond the unit's lifetime.
@@ -226,12 +229,12 @@ export function runSyncCallback<TArg, TResult>(
  * Synchronously populates and encodes an atomic `elmdb-wire` binary batch.
  * Rejects Promises/thenables with `EarsError('ASYNC_CALLBACK_FORBIDDEN')`.
  */
-export function encodeBatch(fn: (batch: BatchWriter) => void, returnFlags?: number): Uint8Array {
+export function encodeBatch(fn: (batch: BatchWriter) => void): Uint8Array {
   const writer = createBatchWriter();
   runSyncCallback(
     fn,
     writer,
     'Batch callbacks must be synchronous (Promises and async callbacks are forbidden)',
   );
-  return writer.encode(returnFlags);
+  return writer.encode();
 }

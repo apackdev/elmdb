@@ -3,6 +3,7 @@ use crate::*;
 use crate::cancel::{Cancel, QueryAsyncOptions};
 use crate::codec::*;
 use crate::hooks::*;
+use crate::js_tree::extract_bounded_array;
 use crate::options::*;
 use crate::query_parse::*;
 use crate::read_view::*;
@@ -298,7 +299,7 @@ impl Database {
     ///   see all uncommitted outer and inner writes immediately (RYOW).
     /// - Throwing rolls back this transaction (or nested savepoint only, preserving outer writes).
     /// - Returning a Promise or thenable aborts immediately with `ASYNC_CALLBACK_FORBIDDEN`.
-    /// - `beforeCommit` hooks run once on the outermost commit unless `{ runBeforeCommit: false }`.
+    /// - `beforeCommit` hooks run once, on the outermost commit, unless that one has `{ runBeforeCommit: false }`.
     /// - Pass `{ readOnly: true }` to share ONE zero-hop pinned snapshot across all reads in the callback.
     #[napi(ts_return_type = "unknown")]
     pub fn transact(

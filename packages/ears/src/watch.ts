@@ -2,7 +2,7 @@
 import type { QueryAnswer, QuerySpec, WatchPolicyOptions } from 'elmdb';
 import type { EarsDatabase } from './database.ts';
 import { observeRejection } from './batch.ts';
-import { EarsError, isFatalHandleError, reportUnhandled, toEarsError, type EarsErrorCode } from './errors.ts';
+import { EarsError, hasKnownErrorCode, isFatalHandleError, reportUnhandled, toEarsError, type EarsErrorCode } from './errors.ts';
 import type { EarsOperationObserver } from './observer.ts';
 import { TimerSlot, unrefTimer } from './timer.ts';
 
@@ -126,8 +126,9 @@ export interface WatchController {
   catchUpCrossProcess(): number[];
   /**
    * Synchronously drains all watches currently due at `nowMs`, a time of the engine's clock (defaults to
-   * `clock.monotonic() ?? clock.now()`). Throws `INVALID_ARGUMENT` inside a transaction or a `read()`, as a watch reads
-   * the database after it.
+   * `clock.monotonic() ?? clock.now()`). At a time to come, each runs once at most, and as of now: its next run is not
+   * put off until after `nowMs`. Throws `INVALID_ARGUMENT` inside a transaction or a `read()`, as a watch reads the
+   * database after it.
    */
   flushSync(nowMs?: number): number;
   /** True when no watches are dirty or currently running. */
@@ -274,6 +275,16 @@ const WATCH_ERROR_POLICY: Readonly<Record<EarsErrorCode, WatchErrorPolicy>> = Ob
   DURABILITY_LOST: 'transient',
   NOT_IN_HISTORY: 'transient',
 });
+
+/**
+ * Whether a closure's read that threw `error` can work later without a commit in between. That is so for failures of the
+ * database itself. What else it can throw comes from what it read or from its own code, and a retry would find it again.
+ */
+export function isPassingReadFailure(error: unknown): boolean {
+  if (!hasKnownErrorCode(error)) return false;
+  const { code } = toEarsError(error);
+  return code === 'IO' || code === 'INTERNAL' || code === 'INDEX_NOT_READY' || code === 'SNAPSHOT_EXPIRED';
+}
 
 const INITIAL_TRANSIENT_BACKOFF_MS = 50;
 const MAX_TRANSIENT_BACKOFF_MS = 30_000;
@@ -855,9 +866,10 @@ export class WatchPump implements WatchController {
       }
       startMs = this.#time.at(Math.trunc(nowMs));
     }
+    const flushed = startMs > this.#time.lastMs ? new Set<number>() : undefined;
     let totalRan = 0;
     for (let pass = 0; pass < 16; pass++) {
-      const queryRan = this.#entries.size > 0 ? this.#drain(startMs, false) : 0;
+      const queryRan = this.#entries.size > 0 ? this.#drain(startMs, false, flushed) : 0;
       const closureRan = this.#closureBridge?.flushSync() ?? 0;
       const ran = queryRan + closureRan;
       totalRan += ran;
@@ -1166,7 +1178,11 @@ export class WatchPump implements WatchController {
     this.#backedOff.delete(entry);
   }
 
-  #drain(startNowMs: number, scheduleTail: boolean): number {
+  /**
+   * Runs the watches that are due at `startNowMs`, or when `scheduleTail` is set, during a turn that starts then. If
+   * `startNowMs` is a time to come, `flushed` collects those that ran, which run as of now and not again.
+   */
+  #drain(startNowMs: number, scheduleTail: boolean, flushed?: Set<number>): number {
     if (this.#pumping || this.#stopped) return 0;
     this.#group.unscheduledQueries.delete(this);
     this.#pumping = true;
@@ -1203,13 +1219,14 @@ export class WatchPump implements WatchController {
 
         // Single-crossing native fast path (`drainDueWatch`): claims & runs the next due watch
         // using its stored compiled spec in ONE N-API call (down from 3 crossings + JS QuerySpec re-parse).
-        // It cannot tell which watches wait out a failure here.
+        // It cannot tell which watches wait out a failure here, or have been flushed.
         if (
           due.length === 0 &&
           this.#entries.size <= MAX_WATCHES_TO_DRAIN_SINGLY &&
           !this.#hasBackedOffEntries(nowMs, failedThisTurn) &&
           directNative &&
           this.#observer === undefined &&
+          flushed === undefined &&
           typeof fastDb.drainDueWatch === 'function'
         ) {
           let runStart = nowMs;
@@ -1220,7 +1237,8 @@ export class WatchPump implements WatchController {
           }
           let drained: DrainDueWatchResult;
           try {
-            drained = fastDb.drainDueWatch(nowMs, elapsedTurnMs, this.#entries.size);
+            // This turn's length was checked above. The database would check it against a slice of its own.
+            drained = fastDb.drainDueWatch(nowMs, 0, this.#entries.size);
           } catch (drainErr) {
             if (!this.#handlePumpReadError(drainErr)) {
               nextWakeDelayMs =
@@ -1308,7 +1326,8 @@ export class WatchPump implements WatchController {
           for (const id of tick.dueIds) {
             // Never claim, abort, or unregister a watch of a sibling `EarsEngine` on the same `Database` handle!
             const owned = this.#entries.get(id);
-            if (owned?.active && !failedThisTurn.has(id) && owned.backoffUntilMs <= nowMs) due.push(id);
+            if (!owned?.active || failedThisTurn.has(id) || flushed?.has(id) || owned.backoffUntilMs > nowMs) continue;
+            due.push(id);
           }
           if (due.length === 0) {
             sawBackoff = true;
@@ -1326,6 +1345,10 @@ export class WatchPump implements WatchController {
         // A callback may have stopped it since the tick.
         const entry = this.#entries.get(due.pop()!);
         if (!entry?.active) continue;
+        if (flushed !== undefined) {
+          flushed.add(entry.id);
+          nowMs = this.#time.lastMs;
+        }
         // Mark running & clear dirty atomically so rerunWatch does not leave the watch
         // permanently dirty after completing!
         try {

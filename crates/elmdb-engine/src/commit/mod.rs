@@ -7,9 +7,7 @@ use elmdb_storage::{
     Clock, CommitReceipt, DbFlags, KvCursor, KvMut, KvRead, KvStore, KvWrite, LockScopeId, MetaLock,
     OrderedArcMutexGuard, SchemaEpochLock, StorageError, SubDbHandle, WriterLock,
 };
-use elmdb_wire::{
-    CanonicalValue, CommitReturnFlags, ElmdbError, EntityTarget, ErrorCode, Result, WireOp, decode_batch,
-};
+use elmdb_wire::{CanonicalValue, ElmdbError, EntityTarget, ErrorCode, Result, WireOp, decode_batch};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::catalog::{
@@ -78,7 +76,7 @@ pub const DB_FORMAT_MAGIC: &[u8; 8] = b"ELMDB\0\0\0";
 /// On-disk database format version stored in `meta["format_version"]`.
 ///
 /// It is 1 until a release has users: a change to what is stored edits the format in place, together with
-/// `docs/format.md`, and a database from before the change is made again.
+/// `docs/architecture/format.md`, and a database from before the change is made again.
 pub const DB_FORMAT_VERSION: u32 = 1;
 
 const META_FORMAT_MAGIC_KEY: &[u8] = b"format_magic";
@@ -133,6 +131,9 @@ impl SystemDbs {
 }
 
 /// Coalesced per-entity mutation passed to `ProjectionSink` (called at most once per entity per flush).
+///
+/// The rows can lack a field: a value longer than 4 KiB that the transaction did not touch and no index reads is not
+/// loaded for an update, unless a [`BeforeCommitHook`] is registered by then. `changed_fields` never names such a field.
 #[derive(Debug, Clone)]
 pub struct EntityDelta {
     pub key: EntityKey,
@@ -245,7 +246,9 @@ pub struct MaintReceipt {
 /// Result returned from `Engine::execute_batch`.
 #[derive(Debug, Clone)]
 pub struct BatchOutcome {
-    pub commit_seq: u64,
+    /// The commit that the batch made. `None` if it changed nothing or joined a transaction, which commits later.
+    pub commit_seq: Option<u64>,
+    /// `txnid` is 0 without a commit.
     pub receipt: CommitReceipt,
     /// External IDs created in slot order (`0..create_count`).
     pub created_ids: Vec<String>,

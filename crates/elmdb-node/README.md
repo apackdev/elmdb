@@ -47,19 +47,24 @@ It prints `[ 'Note-1', 'Note-2' ]` and `Database backups`.
 
 - `executeWireBatch()` makes all writes of a batch in one commit. `transact(callback)` also lets you read in between, and a
   throw rolls it back. Its callback can't be `async`.
+- A batch holds at most 1,000,000 values, those inside lists and objects included, and 256 MiB. A larger import takes
+  several batches, in one `transact()` if they belong together.
 - `queryAsync(spec, { signal })` and the other `Async` methods work on another thread. `signal` stops the query.
 - Vector and rank indexes do part of their work after the commit, in `flush()` or `driveBackgroundWork()`. Until that has
   happened once, a query that uses a rank index fails with `INDEX_NOT_READY`. A vector search is right without it, only
   slower.
 - `Date` and `Uint8Array` values come back as what they were. So does a `bigint` beyond `Number.MAX_SAFE_INTEGER`, which can
   have up to 64 bits with its sign. A smaller one comes back as a number.
-- Every error of elmdb has a `code`, such as `UNIQUE_VIOLATION`. `ErrorCode` lists them. An argument of another type than
-  the one declared can fail with a code of Node-API instead, such as `NumberExpected`.
+- Every error of the database has a `code`, such as `UNIQUE_VIOLATION`. `ErrorCode` lists them. An argument of another
+  type than the one declared can fail with a code of Node-API instead, such as `NumberExpected`, and `elmdb/client`
+  throws a plain `TypeError` or `RangeError` for a value that it can't encode.
 - An option, a schema key or a query key that elmdb does not know is an error, never ignored. `protocol/schema-1.json` is
   the JSON Schema of a schema.
 - Several processes can have one database open. In one process, load only one copy of this package.
 - Call `close()` when you are done. It waits up to five seconds for calls that still run on other threads, then closes the
-  database under them and throws. Await those calls first. A process that ends without `close()` closes its databases as it
+  database under them and throws. Await those calls first. A `waitDurable()` that a write in another process holds up is
+  rejected with `CLOSED`. If that write also keeps the newest commits of this process from becoming durable, `close()`
+  closes the database and throws `DURABILITY_FAILED`. A process that ends without `close()` closes its databases as it
   exits.
 
 It needs Node 22.17 or later, or Electron. There are builds for macOS and Linux (glibc and musl) on x64 and arm64, and for

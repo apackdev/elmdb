@@ -329,7 +329,6 @@ fn read_only_kv_store_zero_write_sync_unsynced_and_adapter() {
 #[test]
 fn stage1a_p0_and_high_unit_tests() {
     use crate::{CursorPassTarget, CursorPositionTarget};
-    use std::ops::Bound;
 
     let dir = tempfile::tempdir().expect("tempdir");
     let main_tid = std::thread::current().id();
@@ -342,7 +341,7 @@ fn stage1a_p0_and_high_unit_tests() {
     .unwrap();
     assert_eq!(store.actor.owner_thread, main_tid);
 
-    // Seed meta + entities + test H1 `HardwoodActorWriteTxn::delete_range` on eager & lazy txns.
+    // Seed meta + entities.
     let (meta, entities) = {
         let mut tx = store.begin_write().expect("begin_write");
         let meta = KvMut::open_subdb(&mut tx, "meta", DbFlags::DEFAULT).expect("meta");
@@ -351,10 +350,9 @@ fn stage1a_p0_and_high_unit_tests() {
         for k in [b"a", b"b", b"c", b"d"] {
             KvMut::put(&mut tx, entities, k, k).expect("put ent");
         }
-        assert_eq!(
-            KvMut::delete_range(&mut tx, entities, Bound::Included(&b"b"[..]), Bound::Excluded(&b"d"[..])).unwrap(),
-            2
-        );
+        for k in [b"b", b"c"] {
+            assert!(KvMut::del(&mut tx, entities, k).expect("del ent"));
+        }
         let receipt = tx.commit().expect("commit");
         // P0.2: `sync_seq` accepts exact committed seq and rejects fabricated other-epoch seq.
         store.sync_seq(receipt.txnid).expect("sync_seq ok");
@@ -417,9 +415,11 @@ fn stage1a_p0_and_high_unit_tests() {
         assert!(u5.commit_seq_override().is_some());
         u5.abort();
 
-        // Lazy unit delete_range + replace_subdb_sorted on invalid handle.
+        // Lazy unit truncate + replace_subdb_sorted on invalid handle.
         let mut u6 = store.begin_lazy_write().expect("u6");
-        assert!(KvMut::delete_range(&mut u6, entities, Bound::Unbounded, Bound::Unbounded).unwrap() >= 300);
+        assert!(u6.entries(entities).unwrap() >= 300);
+        KvMut::truncate(&mut u6, entities).unwrap();
+        assert_eq!(u6.entries(entities).unwrap(), 0);
         let mut bad_iter = std::iter::once(Ok((b"a".to_vec(), b"b".to_vec())));
         assert!(matches!(
             u6.replace_subdb_sorted(SubDbHandle::from_raw(999_998), &mut bad_iter),
